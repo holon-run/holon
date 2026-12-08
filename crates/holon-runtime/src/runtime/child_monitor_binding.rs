@@ -72,36 +72,6 @@ impl OriginalChildTaskProducer {
                 TaskStatus::Queued | TaskStatus::Running | TaskStatus::Cancelling
             ))
     }
-    pub(crate) fn monitor_binding_task_material(&self) -> Result<(usize, usize)> {
-        let stage = self
-            .monitor_stage()
-            .context("monitor binding stage absent")?;
-        let bytes = usize::try_from(serialized_bytes(&(
-            &stage.task,
-            &stage.detail,
-            &stage.child,
-            stage.baseline,
-            &stage.delivery,
-        ))?)?
-        .checked_add(1024)
-        .and_then(|n| n.checked_mul(8))
-        .context("monitor binding body estimate overflow")?;
-        let records = completion_value_nodes(stage.task.detail.as_ref())?
-            .checked_add(completion_value_nodes(Some(&stage.detail))?)
-            .and_then(|n| n.checked_add(32))
-            .and_then(|n| n.checked_mul(8))
-            .context("monitor binding nodes overflow")?;
-        Ok((
-            bytes
-                .checked_add(
-                    records
-                        .checked_mul(256)
-                        .context("monitor binding nodes bytes overflow")?,
-                )
-                .context("monitor binding total overflow")?,
-            records,
-        ))
-    }
     pub(crate) fn project_original_monitor_binding(
         &self,
         current: &TaskRecord,
@@ -114,11 +84,6 @@ impl OriginalChildTaskProducer {
         let stage = self
             .monitor_stage()
             .context("monitor binding stage absent")?;
-        let (bytes, records) = self.monitor_binding_task_material()?;
-        self.completion_material()?.observe_material(
-            u64::try_from(bytes)?,
-            u64::try_from(records)?.saturating_mul(256),
-        );
         let mut task = current.clone();
         let mut detail = current
             .detail

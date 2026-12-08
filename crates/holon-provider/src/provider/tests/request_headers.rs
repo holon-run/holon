@@ -205,7 +205,6 @@ async fn configured_headers_reach_existing_image_generation_paths() {
                 resolution: None,
                 background: None,
                 output_format: None,
-                material: Default::default(),
             })
             .await
             .unwrap();

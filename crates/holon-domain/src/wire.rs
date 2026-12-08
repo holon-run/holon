@@ -489,8 +489,6 @@ impl From<SlimChildObservabilityDto> for ChildAgentObservabilitySnapshot {
             work_summary: observability.work_summary,
             last_progress_brief: observability.last_progress_brief,
             last_result_brief: observability.last_result_brief,
-            _read_material: None,
-            _source_material: None,
         }
     }
 }

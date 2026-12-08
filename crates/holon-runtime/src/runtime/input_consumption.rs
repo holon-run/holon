@@ -5,7 +5,6 @@ pub(crate) mod projection;
 #[cfg(test)]
 use super::message_dispatch::message_text;
 use super::*;
-use crate::diagnostics::resource_io::{self, ResourceReadMaterial};
 use crate::runtime_db::task_result_settlement::TaskResultSettlementRecord;
 use crate::runtime_error::{
     IdleInputRecoveryPredicate as RecoveryPredicate, IdleInputRecoveryRejection,
@@ -50,14 +49,6 @@ fn move_admission_projection(
     destination: &mut BTreeMap<String, IdleInputBatchItem>,
     message_id: &str,
 ) -> Result<()> {
-    if !source.contains_key(message_id) {
-        return Ok(());
-    }
-    // Only the new map slot allocates; the original key and body move together.
-    resource_io::charge_owned_metadata(
-        std::mem::size_of::<(String, IdleInputBatchItem)>() as u64,
-        1,
-    )?;
     if let Some((key, item)) = source.remove_entry(message_id) {
         destination.insert(key, item);
     }
@@ -177,13 +168,6 @@ pub(super) fn item_evidence(
     message: &MessageEnvelope,
     limit: usize,
 ) -> Result<Option<IdleInputBatchItem>> {
-    // Rendering borrowed evidence allocates text, not a decoded JSON tree.
-    let bytes = crate::runtime::input_evidence_budget::serialized_bytes(message)?
-        .checked_mul(4)
-        .and_then(|bytes| bytes.checked_add(4096))
-        .context("idle evidence rendering material overflow")?;
-    resource_io::charge_owned_payload(bytes)?;
-    resource_io::charge_owned_metadata(4096, 64)?;
     let source_ref = format!("message:{}", message.id);
     let provenance = serde_json::to_string(&serde_json::json!({
         "id": message.id,
@@ -329,20 +313,10 @@ mod tests {
             .iter()
             .map(|(key, item)| (key.clone(), (key.as_ptr(), item.rendered.as_ptr())))
             .collect();
-        let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
-        let scope = InputEvidenceScope {
-            agent_id: "default".into(),
-            identity_incarnation: 1,
-        };
-        let material = ResourceReadMaterial::with_test_limits(&ledger, &scope, 1024 * 1024, 88)?;
-        let before = material.finish()?;
         let mut group = BTreeMap::new();
-        material.read(|| {
-            for id in ["source-a", "reply", "source-b", "reply", "missing"] {
-                move_admission_projection(&mut source, &mut group, id)?;
-            }
-            Ok(())
-        })?;
+        for id in ["source-a", "reply", "source-b", "reply", "missing"] {
+            move_admission_projection(&mut source, &mut group, id)?;
+        }
         assert_eq!(
             source.keys().map(String::as_str).collect::<Vec<_>>(),
             ["ordinary"]
@@ -355,51 +329,6 @@ mod tests {
             assert_eq!(key, &item.message_id);
             assert_eq!(item.source_ref, format!("message:{key}"));
             assert_eq!((key.as_ptr(), item.rendered.as_ptr()), pointers[key]);
-        }
-        let after = material.finish()?;
-        assert_eq!(after.1 - before.1, 3 * 8);
-        assert_eq!(
-            after.0 - before.0,
-            (3 * 8 * std::mem::size_of::<(String, IdleInputBatchItem)>()) as u64
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn idle_admission_projection_rejects_short_allowance_before_moving() -> Result<()> {
-        use crate::runtime::{
-            input_evidence_budget::InputEvidenceBudgetLedger,
-            resident_input_evidence::InputEvidenceScope,
-        };
-        let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
-        let scope = InputEvidenceScope {
-            agent_id: "default".into(),
-            identity_incarnation: 1,
-        };
-        let baseline = ResourceReadMaterial::new(&ledger, &scope)?.finish()?;
-        let slot_bytes = (8 * std::mem::size_of::<(String, IdleInputBatchItem)>()) as u64;
-        for (bytes, records) in [
-            (baseline.0 + slot_bytes - 1, baseline.1 + 8),
-            (baseline.0 + slot_bytes, baseline.1 + 8 - 1),
-        ] {
-            let mut source = BTreeMap::from([(
-                "source".to_owned(),
-                IdleInputBatchItem {
-                    message_id: "source".into(),
-                    source_ref: "message:source".into(),
-                    rendered: "original body".into(),
-                },
-            )]);
-            let original = source.clone();
-            let mut group = BTreeMap::new();
-            let material = ResourceReadMaterial::with_test_limits(&ledger, &scope, bytes, records)?;
-            let error = material
-                .read(|| move_admission_projection(&mut source, &mut group, "source"))
-                .unwrap_err();
-            assert!(error.to_string().contains("ResourceExhausted"));
-            assert_eq!(source, original);
-            assert!(group.is_empty());
-            assert!(material.finish().is_err());
         }
         Ok(())
     }
@@ -448,19 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn p1_rendering_json_evidence_charges_text_not_source_parser_nodes() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits,
-            runtime::{
-                input_evidence_budget::InputEvidenceBudgetLedger,
-                resident_input_evidence::InputEvidenceScope,
-            },
-        };
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let scope = InputEvidenceScope {
-            agent_id: "default".into(),
-            identity_incarnation: 1,
-        };
+    fn p1_rendering_json_evidence_includes_message_text() -> Result<()> {
         let message = MessageEnvelope::new(
             "default",
             MessageKind::InternalFollowup,
@@ -473,20 +390,8 @@ mod tests {
                 value: serde_json::Value::Array(vec![serde_json::Value::Bool(false); 2048]),
             },
         );
-        let bytes = crate::runtime::input_evidence_budget::serialized_bytes(&message)? * 4 + 4096;
-        let material = ResourceReadMaterial::with_test_limits(&ledger, &scope, 1024 * 1024, 576)?;
-        let before = material.finish()?;
-        let item = material
-            .read(|| item_evidence(&message, usize::MAX))?
-            .unwrap();
+        let item = item_evidence(&message, usize::MAX)?.unwrap();
         assert!(item.rendered.contains(&message_text(&message.body)));
-        assert_eq!(
-            material.finish()?,
-            (before.0 + (bytes + 4096) * 8, before.1 + 512)
-        );
-        let denied = ResourceReadMaterial::with_test_limits(&ledger, &scope, 1024 * 1024, 575)?;
-        assert!(denied.read(|| item_evidence(&message, usize::MAX)).is_err());
-        assert!(denied.finish().is_err());
         Ok(())
     }
 }
@@ -597,7 +502,6 @@ impl read::IdleRead<'_, '_> {
             if owner.agent_id != agent_id || owner.state != WorkItemState::Open {
                 return Ok(None);
             }
-            resource_io::admit_cloned_value(&owner_id)?;
             Ok(Some(InputScope::ReceiverOwner(owner_id.to_owned())))
         })
         .map(Option::flatten)
@@ -678,7 +582,6 @@ impl read::IdleRead<'_, '_> {
         let Some(record) = self.latest_for_message(message_id)? else {
             return Ok(false);
         };
-        resource_io::admit_cloned_value(&*record)?;
         let mut consuming_record = (*record).clone();
         consuming_record.work_item_id = work_item_id.map(str::to_owned);
         if record.agent_id != anchor.agent_id
@@ -743,7 +646,6 @@ impl read::IdleRead<'_, '_> {
             // Replay alone is not evidence of an admitted input batch.
             return Ok(None);
         };
-        resource_io::admit_cloned_value(&source.idle_input_batch)?;
         let Some(batch) = source.idle_input_batch.clone() else {
             return Ok(None);
         };
@@ -905,12 +807,8 @@ impl RuntimeHandle {
         let budget = available.into();
         let available_bytes = budget.bytes;
         let mut mutation = self.begin_mutation().await?;
-        let material = ResourceReadMaterial::new(
-            &self.inner.input_evidence_budget,
-            &mutation.input_evidence_scope(),
-        )?;
-        let (state, snapshot, cancelled) = mutation.idle_selection_snapshot(&material)?;
-        let selected = self.with_idle_preparation_read(&mutation, &material, |read| {
+        let (state, snapshot, cancelled) = mutation.idle_selection_snapshot()?;
+        let selected = self.with_idle_preparation_read(&mutation, |read| {
         let state = &state;
         let Some(binding) = state.current_execution_binding.as_ref() else {
             return Ok(None);
@@ -1002,11 +900,6 @@ impl RuntimeHandle {
             return Ok(None);
         }
         let admitted_records = read.admitted(activation_id)?;
-        resource_io::charge_owned_metadata(
-            u64::try_from(admitted_records.len()
-                * std::mem::size_of::<&TaskResultSettlementRecord>())?,
-            admitted_records.len(),
-        )?;
         let mut admitted: Vec<&TaskResultSettlementRecord> =
             admitted_records.iter().map(|record| &**record).collect();
         let cutoff = turn.created_at;
@@ -1163,7 +1056,6 @@ impl RuntimeHandle {
                         || (exact_waiter.as_ref().is_some_and(|exact| exact.result_identity == record.result_identity)
                             && read.reply_source_available_for_exact_wait(&record)?)
                     {
-                        resource_io::admit_cloned_value(&reply_id)?;
                         return Ok((true, Some(reply_id.to_owned())));
                     }
                     Ok((false, None))
@@ -1334,9 +1226,6 @@ impl RuntimeHandle {
                     projections.insert(item.message_id.clone(), item.clone());
                 }
                 selected.insert(record.result_identity.clone());
-                resource_io::charge_owned_metadata(
-                    std::mem::size_of::<&TaskResultSettlementRecord>() as u64, 1,
-                )?;
                 admitted.push(record);
                 continue;
             }
@@ -1381,17 +1270,9 @@ impl RuntimeHandle {
                 break;
             };
             for item in items {
-                resource_io::admit_cloned_value(&item.message_id)?;
-                resource_io::charge_owned_metadata(
-                    std::mem::size_of::<(String, IdleInputBatchItem)>() as u64, 1,
-                )?;
                 projections.insert(item.message_id.clone(), item);
             }
-            resource_io::admit_cloned_value(&record.result_identity)?;
             selected.insert(record.result_identity.clone());
-            resource_io::charge_owned_metadata(
-                std::mem::size_of::<&TaskResultSettlementRecord>() as u64, 1,
-            )?;
             admitted.push(record);
         }
         if selected.is_empty() && admitted.is_empty() {
@@ -1417,13 +1298,6 @@ impl RuntimeHandle {
         // message ids plus the one shared reply body it must admit and bill.
         let mut reply_group_projections = BTreeMap::new();
         for (reply_id, identities) in reply_selection {
-            resource_io::charge_owned_metadata(
-                std::mem::size_of::<(
-                    String,
-                    (BTreeSet<String>, BTreeMap<String, IdleInputBatchItem>),
-                )>() as u64,
-                1,
-            )?;
             let mut group = BTreeMap::new();
             for record in &admitted {
                 if reply_sources.get(&record.result_identity) != Some(&reply_id) {
@@ -1442,7 +1316,6 @@ impl RuntimeHandle {
             reply_group_projections.insert(reply_id, (identities, group));
         }
         let recovery_attachment = if result_recovery && turn.idle_input_batch.is_none() {
-            resource_io::admit_cloned_value(&*turn)?;
             let mut recovery_turn = (*turn).clone();
             let mut batch = recovered_batch.unwrap_or_else(|| IdleInputBatchRecord {
                 anchor_message_id: anchor.id.clone(), activation_id: Some(activation_id.to_owned()),
@@ -1478,9 +1351,7 @@ impl RuntimeHandle {
             return Ok(false);
         };
         if let Some((prior, turn)) = recovery_attachment {
-            mutation
-                .commit_idle_recovery_batch(prior, turn, &material)
-                .await?;
+            mutation.commit_idle_recovery_batch(prior, turn).await?;
         }
         if ordinary_selection.is_empty() && reply_group_projections.is_empty() {
             return Ok(already_admitted);
@@ -1499,53 +1370,36 @@ impl RuntimeHandle {
                 .into_iter()
                 .map(|(id, (ids, group))| (Some(id), ids, group)),
         ) {
-            let operation = material.read(|| {
-                resource_io::admit_cloned_value(&(
-                    &binding.work_item_id,
-                    activation_id,
-                    &anchor_message_id,
-                ))?;
-                Ok(
-                    crate::runtime_db::transitions::TaskResultOperation::AdmitSnapshot {
-                        work_item_id: binding.work_item_id.clone(),
-                        activation_id: activation_id.clone(),
-                        anchor_message_id: anchor_message_id.clone(),
-                        reply_message_id,
-                        selected: identities,
-                        projections: Some(group_projections),
-                        at: admission_at,
-                    },
-                )
-            })?;
+            let operation = crate::runtime_db::transitions::TaskResultOperation::AdmitSnapshot {
+                work_item_id: binding.work_item_id.clone(),
+                activation_id: activation_id.clone(),
+                anchor_message_id: anchor_message_id.clone(),
+                reply_message_id,
+                selected: identities,
+                projections: Some(group_projections),
+                at: admission_at,
+            };
             let read = mutation.commit_task_result_operation(operation).await?;
-            material.read(|| {
-                read.records()?;
-                resource_io::charge_owned_metadata(std::mem::size_of_val(&read) as u64, 1)?;
-                outcomes.push(read);
-                Ok(())
-            })?;
+            read.records()?;
+            outcomes.push(read);
         }
-        let admitted: Vec<_> = material.read(|| {
-            let mut identities = Vec::new();
-            for outcome in &outcomes {
-                let records = outcome.records()?;
-                resource_io::charge_owned_metadata(
-                    (records.len() * std::mem::size_of::<&str>()) as u64,
-                    records.len(),
-                )?;
-                identities.extend(records.iter().map(|record| record.result_identity.as_str()));
-            }
-            Ok(identities)
-        })?;
-        mutation.append_original_audit_event(AuditEvent::legacy(
-            "task_result_settlements_admitted",
-            material.read(|| { resource_io::admit_serialized_value(&(
-                &anchor.agent_id, &binding.work_item_id, activation_id, admission_at, &admitted,
-            ))?;
-                Ok(serde_json::json!({ "agent_id": anchor.agent_id, "work_item_id": binding.work_item_id,
-                    "activation_id": activation_id, "cutoff": admission_at,
-                    "result_identities": admitted })) })?,
-        )).await?;
+        let mut admitted = Vec::new();
+        for outcome in &outcomes {
+            let records = outcome.records()?;
+            admitted.extend(records.iter().map(|record| record.result_identity.as_str()));
+        }
+        mutation
+            .append_original_audit_event(AuditEvent::legacy(
+                "task_result_settlements_admitted",
+                serde_json::json!({
+                    "agent_id": anchor.agent_id,
+                    "work_item_id": binding.work_item_id,
+                    "activation_id": activation_id,
+                    "cutoff": admission_at,
+                    "result_identities": admitted
+                }),
+            ))
+            .await?;
         Ok(!admitted.is_empty())
     }
 
@@ -1554,12 +1408,8 @@ impl RuntimeHandle {
         anchor: &MessageEnvelope,
     ) -> Result<bool> {
         let mut mutation = self.begin_mutation().await?;
-        let material = ResourceReadMaterial::new(
-            &self.inner.input_evidence_budget,
-            &mutation.input_evidence_scope(),
-        )?;
-        let (state, _, cancelled) = mutation.idle_selection_snapshot(&material)?;
-        let plan = self.with_idle_read(Some(&state), &material, |read| {
+        let (state, _, cancelled) = mutation.idle_selection_snapshot()?;
+        let plan = self.with_idle_read(Some(&state), |read| {
             let binding = state
                 .current_execution_binding
                 .as_ref()
@@ -1581,8 +1431,6 @@ impl RuntimeHandle {
             let turn = read
                 .shared_turn(&binding.turn_id)?
                 .ok_or_else(|| anyhow!("provider result handoff turn missing"))?;
-            resource_io::admit_cloned_value(attempt)?;
-            resource_io::admit_cloned_value(&*turn)?;
             Ok((attempt.clone(), (*turn).clone()))
         })?;
         if !mutation
@@ -1600,12 +1448,8 @@ impl RuntimeHandle {
         anchor: &MessageEnvelope,
     ) -> Result<bool> {
         let mut mutation = self.begin_mutation().await?;
-        let material = ResourceReadMaterial::new(
-            &self.inner.input_evidence_budget,
-            &mutation.input_evidence_scope(),
-        )?;
-        let (state, _, cancelled) = mutation.idle_selection_snapshot(&material)?;
-        let plan = self.with_idle_preparation_read(&mutation, &material, |read| {
+        let (state, _, cancelled) = mutation.idle_selection_snapshot()?;
+        let plan = self.with_idle_preparation_read(&mutation, |read| {
             let expected = &state;
             let Some(binding) = expected.current_execution_binding.as_ref() else {
                 return Ok(None);
@@ -1649,9 +1493,6 @@ impl RuntimeHandle {
             if predecessor.live_input_batches.is_empty() {
                 return Ok(None);
             }
-            resource_io::admit_cloned_value(attempt)?;
-            resource_io::admit_cloned_value(&*turn)?;
-            resource_io::admit_cloned_value(&*predecessor)?;
             Ok(Some((
                 attempt.clone(),
                 (*turn).clone(),
@@ -1680,12 +1521,8 @@ impl RuntimeHandle {
         let budget = available.into();
         let available_bytes = budget.bytes;
         let mut mutation = self.begin_mutation().await?;
-        let material = ResourceReadMaterial::new(
-            &self.inner.input_evidence_budget,
-            &mutation.input_evidence_scope(),
-        )?;
-        let (expected, snapshot, cancelled) = mutation.idle_selection_snapshot(&material)?;
-        let plan = self.with_idle_preparation_read(&mutation, &material, |read| {
+        let (expected, snapshot, cancelled) = mutation.idle_selection_snapshot()?;
+        let plan = self.with_idle_preparation_read(&mutation, |read| {
             let Some(binding) = expected.current_execution_binding.as_ref() else {
                 return Ok(None);
             };
@@ -1736,7 +1573,6 @@ impl RuntimeHandle {
             {
                 return Ok(None);
             }
-            resource_io::admit_cloned_value(&turn)?;
             let mut turn = turn.clone();
             if let Some(mut batch) =
                 read.validated_recovered_idle_batch(anchor, attempt, &execution, &turn)?
@@ -1912,7 +1748,7 @@ impl RuntimeHandle {
         let Some(plan) = plan else {
             return Ok(false);
         };
-        mutation.commit_idle_attachment(plan, material).await?;
+        mutation.commit_idle_attachment(plan).await?;
         Ok(true)
     }
     pub(super) fn canonical_idle_batch_replay_source(
@@ -1987,7 +1823,6 @@ impl RuntimeHandle {
         {
             return Ok(None);
         }
-        resource_io::admit_cloned_value(&(id, turn))?;
         Ok(Some((id.clone(), turn.clone())))
     }
 
@@ -1995,12 +1830,7 @@ impl RuntimeHandle {
         &self,
         queue: &crate::queue::RuntimeQueue,
     ) -> Result<Option<String>> {
-        let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
-            agent_id: self.inner.mutation_owner.agent_id().to_owned(),
-            identity_incarnation: self.inner.identity_incarnation,
-        };
-        let material = ResourceReadMaterial::new(&self.inner.input_evidence_budget, &scope)?;
-        self.with_idle_read(None, &material, |read| {
+        self.with_idle_read(None, |read| {
             let mut result_anchor = None;
             for message in queue.shared_messages().take(INPUT_BATCH_SCAN) {
                 if message.priority == Priority::Interject
@@ -2033,7 +1863,6 @@ impl RuntimeHandle {
                     {
                         break;
                     }
-                    resource_io::admit_cloned_value(&message.id)?;
                     return Ok(Some(message.id.clone()));
                 }
             }
@@ -2046,12 +1875,7 @@ impl RuntimeHandle {
         anchor: &MessageEnvelope,
         binding: &crate::types::WorkItemExecutionBinding,
     ) -> Result<bool> {
-        let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
-            agent_id: anchor.agent_id.clone(),
-            identity_incarnation: self.inner.identity_incarnation,
-        };
-        let material = ResourceReadMaterial::new(&self.inner.input_evidence_budget, &scope)?;
-        self.with_idle_read(None, &material, |read| {
+        self.with_idle_read(None, |read| {
             read.idle_reply_recovery_source_valid(anchor, binding)
         })
     }

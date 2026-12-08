@@ -7,13 +7,11 @@ use crate::runtime_db::task_stop::{
 pub(in crate::runtime) struct PreparedTaskStopPartialKnown {
     original: crate::runtime_db::input_mutation_receipts::PreparedInputMutation,
     known: KnownCommit,
-    _material: Option<Arc<super::super::input_evidence_budget::BudgetViewGuard>>,
 }
 #[derive(Debug)]
 pub(in crate::runtime) struct TaskStopPartialKnown {
     evidence: TaskStopSparseRecoveryEvidence,
     known: KnownCommit,
-    _material: Option<Arc<super::super::input_evidence_budget::BudgetViewGuard>>,
 }
 impl PreparedTaskStopPartialKnown {
     pub(super) fn finish(
@@ -27,7 +25,6 @@ impl PreparedTaskStopPartialKnown {
         Ok(TaskStopPartialKnown {
             evidence,
             known: self.known,
-            _material: self._material,
         })
     }
 }
@@ -87,30 +84,16 @@ pub(super) fn prepare_partial_stop_known_tx(
         return Ok(Some(PreparedTaskStopPartialKnown {
             original: view.receipt().prepared.clone(),
             known,
-            _material: None,
         }));
     }
     // The phase really admitted its frozen source. Admit only bounded fresh
     // State/Queue/Episodes/Work/Input; never hydrate the incomplete Task domain.
-    let bytes:usize=tx.query_row("SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM agent_states WHERE agent_id=?1),0)+COALESCE((SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST(status AS BLOB)) FROM agent_identities WHERE agent_id=?1),0)",[&scope.agent_id],|r|r.get(0))?;
-    let bytes = bytes
-        .checked_mul(8)
-        .context("partial Stop State material overflow")?;
     let limits = budget.limits();
     let cap = usize::try_from(
         limits
             .history_per_agent_bytes
             .checked_add(limits.pending_per_agent_bytes)
             .context("partial Stop limit overflow")?,
-    )?;
-
-    let material = budget.register_owned_bytes(
-        scope,
-        super::super::input_evidence_budget::InputMemoryCategory::Candidate,
-        super::super::input_evidence_budget::OwnedBytesEstimate {
-            payload_bytes: u64::try_from(bytes)?,
-            metadata_estimate_bytes: 0,
-        },
     )?;
     let facts = ContextDurableRead::new(tx, &scope.agent_id).scope_facts()?;
     let state = facts
@@ -183,50 +166,6 @@ pub(super) fn prepare_partial_stop_known_tx(
         "partial Stop recovery prepared Task"
     );
     let work = current.work.context("partial Stop Work domain missing")?;
-    // This Queue is newly built for Known installation; shared body Weak views
-    // do not account for its independent containers / temporary charge IDs.
-    let slots = current.pending.len();
-    let mut id_bytes = 0u64;
-    for message in &current.pending {
-        id_bytes = id_bytes
-            .checked_add(serialized_bytes(&message.id)?)
-            .context("partial Queue IDs overflow")?;
-    }
-    let queue_bytes = u64::try_from(
-        std::mem::size_of::<super::super::RuntimeQueue>()
-            .checked_add(
-                slots
-                    .checked_mul(
-                        std::mem::size_of::<Arc<crate::types::MessageEnvelope>>()
-                            + std::mem::size_of::<PendingBodyCharge>(),
-                    )
-                    .context("partial Queue slots overflow")?,
-            )
-            .context("partial Queue metadata overflow")?,
-    )?
-    .checked_add(id_bytes)
-    .and_then(|n| n.checked_mul(4))
-    .context("partial Queue copies overflow")?;
-
-    let queue_metadata = budget.register_owned_bytes(
-        scope,
-        super::super::input_evidence_budget::InputMemoryCategory::Candidate,
-        super::super::input_evidence_budget::OwnedBytesEstimate {
-            payload_bytes: 0,
-            metadata_estimate_bytes: queue_bytes,
-        },
-    )?;
-    let charges = current
-        .pending
-        .iter()
-        .map(|message| {
-            Ok(PendingBodyCharge {
-                message_id: message.id.clone(),
-                body_bytes: serialized_bytes(&message.body)?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    budget.install_actual_pending(scope, &charges)?;
     // This phase cannot write Timer/External bodies. Preserve original selectors
     // and clear only those legacy Task cache keys; never populate raw Task bodies.
     ensure!(
@@ -254,8 +193,7 @@ pub(super) fn prepare_partial_stop_known_tx(
         view.receipt().outcome.applied,
         facts.identity,
         cache,
-    )?
-    .with_task_stop_queue_metadata(queue_metadata);
+    )?;
     if witness.input_storage_replayed() {
         runtime.suppress_observed_input_replay_publication();
     }
@@ -263,6 +201,5 @@ pub(super) fn prepare_partial_stop_known_tx(
     Ok(Some(PreparedTaskStopPartialKnown {
         original: view.receipt().prepared.clone(),
         known: runtime.partial_task_stop_known(),
-        _material: Some(material),
     }))
 }

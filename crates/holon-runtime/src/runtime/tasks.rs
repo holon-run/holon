@@ -1008,9 +1008,7 @@ impl RuntimeHandle {
             task_detail.clone(),
         )?;
         let mut task_handles = self.inner.task_handles.lock().await;
-        let runner_material = producer.runner_material()?;
         let monitor = async move {
-            let _runner_material = runner_material;
             #[cfg(test)]
             let clock_monitor_observation = producer.clone();
             if let Err(error) = runtime
@@ -1511,9 +1509,7 @@ impl RuntimeHandle {
         let task_record = task.clone();
         let task_id = task.id.clone();
         let mut task_handles = self.inner.task_handles.lock().await;
-        let runner_material = producer.runner_material()?;
         let handle = tokio::spawn(async move {
-            let _runner_material = runner_material;
             let subagent_result = runtime
                 .run_subagent_prompt_in_dedicated_worktree(
                     &agent_id,
@@ -1530,20 +1526,6 @@ impl RuntimeHandle {
                 Option<(PathBuf, String, Vec<String>)>,
             ) = match subagent_result {
                 Ok(result) => {
-                    if let Ok(completion) = producer.completion_material() {
-                        completion.observe_material(
-                            super::input_evidence_budget::serialized_bytes(&(
-                                &result.text,
-                                &result.worktree_path,
-                                &result.worktree_branch,
-                                &result.changed_files,
-                            ))
-                            .unwrap_or(u64::MAX)
-                            .saturating_mul(8),
-                            1024,
-                        );
-                    }
-
                     let worktree_path = result.worktree_path.clone();
                     let worktree_branch = result.worktree_branch.clone();
                     let changed_files = result.changed_files.clone();
@@ -1855,17 +1837,6 @@ impl RuntimeHandle {
             .await
     }
 
-    pub(super) async fn finish_agent_message_wait(
-        &self,
-        task: &TaskRecord,
-        status: TaskStatus,
-        detail: serde_json::Value,
-        failure_text: String,
-    ) -> Result<()> {
-        self.finish_agent_message_wait_with_material(task, status, detail, failure_text, (0, 0))
-            .await
-    }
-
     /// Commit one wait result under the monitor convergence policy.
     ///
     /// The commit is retried with bounded exponential backoff instead of an
@@ -1932,13 +1903,12 @@ impl RuntimeHandle {
         }
     }
 
-    async fn finish_agent_message_wait_with_material(
+    pub(super) async fn finish_agent_message_wait(
         &self,
         task: &TaskRecord,
         mut status: TaskStatus,
         mut detail: serde_json::Value,
         mut failure_text: String,
-        retained_material: (u64, usize),
     ) -> Result<()> {
         // A fenced projection can leave a Known recovery ticket that only the
         // standard owner reconciliation may resolve; finish never skips checks.
@@ -1967,12 +1937,6 @@ impl RuntimeHandle {
         if task_state_reducer::is_terminal_task_status(&current.status) {
             return Ok(());
         }
-        let _projection = self.agent_message_wait_projection_budget(
-            &selected,
-            &detail,
-            &failure_text,
-            retained_material,
-        )?;
         // Covers the short-lived owned fences returned by the canonical API too.
         self.validate_agent_message_wait_generation(task, current)?;
         let task = current;
@@ -2117,7 +2081,6 @@ impl RuntimeHandle {
         let active = self
             .capture_task_read(&super::task_reads::active_task_request())
             .await?;
-        let _active_references = self.agent_message_wait_reference_budget(&active.tasks)?;
         for task in super::task_reads::active_task_records(&active.tasks)? {
             let Some(TaskRecoverySpec::AgentMessageWait {
                 target_agent_id,
@@ -2141,40 +2104,6 @@ impl RuntimeHandle {
             else {
                 continue;
             };
-            let _reply_budget = self.inner.input_evidence_budget.register_owned_bytes(
-                &active.tasks.scope,
-                super::input_evidence_budget::InputMemoryCategory::Candidate,
-                super::input_evidence_budget::OwnedBytesEstimate {
-                    payload_bytes: super::input_evidence_budget::serialized_bytes(&reply)?
-                        .checked_mul(8)
-                        .context("message Wait outcome material overflow")?,
-                    metadata_estimate_bytes: u64::try_from(std::mem::size_of_val(&reply))?
-                        .checked_mul(8)
-                        .context("message Wait outcome metadata overflow")?,
-                },
-            )?;
-            let (response_delivery_id, response_message_id) = match &reply.reply {
-                crate::runtime_db::agent_message_delivery::MessageWaitReply::Explicit {
-                    delivery_id,
-                    message_id,
-                } => (delivery_id.as_str(), Some(message_id.as_str())),
-                crate::runtime_db::agent_message_delivery::MessageWaitReply::FinalBrief {
-                    message_id,
-                    ..
-                } => ("", Some(message_id.as_str())),
-                crate::runtime_db::agent_message_delivery::MessageWaitReply::ReplyTimeout {
-                    ..
-                } => ("", None),
-            };
-            let (_detail_budget, retained_material) = self.agent_message_wait_reply_detail_budget(
-                &active.tasks,
-                task,
-                target_agent_id,
-                &message.agent_id,
-                response_delivery_id,
-                response_message_id,
-                *boundary,
-            )?;
             let mut detail = task.detail.clone().unwrap_or_else(|| serde_json::json!({}));
             let result = reply.terminal_result(&self.inner.storage, *boundary)?;
             detail
@@ -2188,14 +2117,8 @@ impl RuntimeHandle {
                         .ok_or_else(|| anyhow!("invalid message wait outcome detail"))?
                         .clone(),
                 );
-            self.finish_agent_message_wait_with_material(
-                task,
-                result.status,
-                detail,
-                result.text,
-                retained_material,
-            )
-            .await?;
+            self.finish_agent_message_wait(task, result.status, detail, result.text)
+                .await?;
             changed = true;
         }
         Ok(if changed {
@@ -2605,24 +2528,6 @@ impl RuntimeHandle {
             };
             let (mut text, status, mut task_detail) = match result {
                 Ok(result) => {
-                    let completion = producer.completion_material()?;
-                    let nodes = super::child_task_terminal::completion_value_nodes(
-                        result.task_detail.as_ref(),
-                    )
-                    .unwrap_or(usize::MAX);
-                    completion.observe_material(
-                        super::input_evidence_budget::serialized_bytes(&(
-                            &result.text,
-                            &result.task_detail,
-                        ))
-                        .unwrap_or(u64::MAX)
-                        .saturating_mul(8),
-                        u64::try_from(nodes)
-                            .unwrap_or(u64::MAX)
-                            .saturating_add(1024)
-                            .saturating_mul(8 * 256),
-                    );
-
                     let mut detail = task_detail_for_result.clone();
                     if let Some(result_detail) = result.task_detail {
                         if let (Some(detail), Some(result_detail)) =
@@ -2838,10 +2743,7 @@ impl RuntimeHandle {
         };
         let proof = self.inner.runtime_db.transaction(|tx| {
             crate::runtime_db::child_task_terminal::observe_original_child_monitor_stop_handoff_tx(
-                tx,
-                source,
-                &request,
-                &self.inner.input_evidence_budget,
+                tx, source,
             )
         })?;
         if let Some(proof) = proof {
@@ -3260,7 +3162,6 @@ impl RuntimeHandle {
         let active = super::task_reads::active_task_records(&read.tasks)?;
         let total_active = active.len();
         let selected = active.into_iter().take(limit).collect::<Vec<_>>();
-        let owned_budget = self.task_projection_budget(&read.tasks, &selected, 2)?;
         let entries = selected
             .into_iter()
             .map(|task| TaskListEntry {
@@ -3277,7 +3178,6 @@ impl RuntimeHandle {
         Ok(super::task_reads::TaskListRead {
             total_active,
             entries,
-            _owned_budget: owned_budget,
         })
     }
 
@@ -3735,7 +3635,7 @@ impl RuntimeHandle {
         plan: Option<String>,
         todo_list: Vec<TodoItem>,
     ) -> Result<WorkItemRecord> {
-        self.create_work_item_inner(objective, plan_status, plan, todo_list, None, None)
+        self.create_work_item_inner(objective, plan_status, plan, todo_list, None)
             .await
     }
 
@@ -3744,18 +3644,7 @@ impl RuntimeHandle {
         objective: String,
         principal_id: String,
     ) -> Result<WorkItemRecord> {
-        self.create_work_item_inner(objective, None, None, vec![], None, Some(principal_id))
-            .await
-    }
-
-    #[cfg(test)]
-    pub(super) async fn create_work_item_with_plan_material(
-        &self,
-        objective: String,
-        plan: String,
-        material: crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> Result<WorkItemRecord> {
-        self.create_work_item_inner(objective, None, Some(plan), vec![], Some(material), None)
+        self.create_work_item_inner(objective, None, None, vec![], Some(principal_id))
             .await
     }
 
@@ -3765,7 +3654,6 @@ impl RuntimeHandle {
         plan_status: Option<WorkItemPlanStatus>,
         plan: Option<String>,
         todo_list: Vec<TodoItem>,
-        plan_material: Option<crate::diagnostics::resource_io::ResourceReadMaterial>,
         operator_principal: Option<String>,
     ) -> Result<WorkItemRecord> {
         let _admission = self.execution_admission_lease()?;
@@ -3775,7 +3663,7 @@ impl RuntimeHandle {
             record.plan_status = plan_status;
         }
         let (_, plan_preparation) = self
-            .prepare_work_plan_file_with_material(&mut record, plan.as_deref(), plan_material)
+            .prepare_work_plan_file(&mut record, plan.as_deref())
             .await?;
         record.todo_list = todo_list;
         record.workspace_id = self
@@ -5534,21 +5422,10 @@ impl RuntimeHandle {
                 }
                 Err(error)
                     if attempt + 1 < MAX_ATTEMPTS
-                        && (crate::runtime_db::retryable_state_transition_conflict(&error)
-                            .is_some()
-                            || (crate::runtime_db::persistence_certainty(&error)
-                                == Some(
-                                    crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted,
-                                )
-                                && matches!(
-                                    error.chain().find_map(|source| {
-                                        source.downcast_ref::<crate::runtime_db::work_snapshot::WorkSnapshotError>()
-                                    }),
-                                    Some(
-                                        crate::runtime_db::work_snapshot::WorkSnapshotError::CanonicalChanged { .. }
-                                            | crate::runtime_db::work_snapshot::WorkSnapshotError::RevisionMismatch { .. }
-                                    )
-                                ))) =>
+                        && super::versioned_domain::is_retryable_domain_conflict(
+                            &error,
+                            |drift| drift.work,
+                        ) =>
                 {
                     continue;
                 }
@@ -6079,7 +5956,6 @@ impl RuntimeHandle {
             index_changes,
             tool_execution: None,
             transcript_entries: Vec::new(),
-            _work_read_budget: Some(read.owned.clone()),
             plan_preparation: Some(plan_preparation),
         }))
     }

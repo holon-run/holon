@@ -98,7 +98,6 @@ impl AgentProvider for DelayedTextProvider {
         sleep(Duration::from_millis(250)).await;
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "Made changes in worktree".into(),
             }],

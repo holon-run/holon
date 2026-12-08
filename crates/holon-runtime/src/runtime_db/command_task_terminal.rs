@@ -142,34 +142,14 @@ pub(crate) struct OriginalCommandTaskTerminalIntent {
 pub(crate) struct CommandTaskOwnerObservation {
     pub mode: CommandTaskTerminalInstallMode,
     pub identity: Option<crate::types::AgentIdentityRecord>,
-    _material: std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>,
-    extra: Vec<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
 }
 /// Source provenance is checked by the caller. This reads identity metadata,
 /// never a successor State or a Task body, and creates no namespace or alias.
 pub(crate) fn observe_original_owner_tx(
     tx: &rusqlite::Transaction<'_>,
     scope: &InputEvidenceScope,
-    _request: &super::task_snapshot::TaskDomainLoadRequest,
-    ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
 ) -> Result<CommandTaskOwnerObservation> {
-    use crate::runtime::input_evidence_budget::{InputMemoryCategory, OwnedBytesEstimate};
-    use anyhow::Context;
     use rusqlite::OptionalExtension;
-    let n:usize=tx.query_row("SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST(status AS BLOB)) FROM agent_identities WHERE agent_id=?1),0)",[&scope.agent_id],|r|r.get(0))?;
-    let bytes = n
-        .checked_add(scope.agent_id.len() + 256)
-        .and_then(|n| n.checked_mul(8))
-        .context("Command owner metadata overflow")?;
-
-    let guard = ledger.register_owned_bytes(
-        scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: u64::try_from(bytes)?,
-            metadata_estimate_bytes: 0,
-        },
-    )?;
     let row: Option<(String, String, String)> = tx
         .query_row(
             "SELECT agent_id,status,payload_json FROM agent_identities WHERE agent_id=?1",
@@ -215,73 +195,13 @@ pub(crate) fn observe_original_owner_tx(
             CommandTaskTerminalInstallMode::NoState
         }
     };
-    Ok(CommandTaskOwnerObservation {
-        mode,
-        identity,
-        _material: guard,
-        extra: Vec::new(),
-    })
+    Ok(CommandTaskOwnerObservation { mode, identity })
 }
 
-impl CommandTaskOwnerObservation {
-    pub(crate) fn material(
-        &self,
-    ) -> std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard> {
-        self._material.clone()
-    }
-    pub(crate) fn retain(
-        &mut self,
-        guard: std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>,
-    ) {
-        self.extra.push(guard);
-    }
-    pub(crate) fn into_material(
-        self,
-    ) -> Vec<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>> {
-        let mut guards = self.extra;
-        guards.push(self._material);
-        guards
-    }
-}
-pub(crate) fn charge_material(
-    scope: &InputEvidenceScope,
-    bytes: usize,
-    _records: usize,
-    _request: &super::task_snapshot::TaskDomainLoadRequest,
-    ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-) -> Result<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>> {
-    use crate::runtime::input_evidence_budget::{InputMemoryCategory, OwnedBytesEstimate};
-
-    Ok(ledger.register_owned_bytes(
-        scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: u64::try_from(bytes)?,
-            metadata_estimate_bytes: 0,
-        },
-    )?)
-}
 pub(crate) fn read_original_state_tx(
     tx: &rusqlite::Transaction<'_>,
     scope: &InputEvidenceScope,
-    request: &super::task_snapshot::TaskDomainLoadRequest,
-    ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-) -> Result<(
-    crate::types::AgentState,
-    std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>,
-)> {
-    use anyhow::Context;
-    let bytes:usize=tx.query_row("SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+COALESCE(length(CAST(current_run_id AS BLOB)),0) FROM agent_states WHERE agent_id=?1",[&scope.agent_id],|r|r.get(0))?;
-    let guard = charge_material(
-        scope,
-        bytes
-            .checked_add(256)
-            .and_then(|n| n.checked_mul(8))
-            .context("Command State material overflow")?,
-        8,
-        request,
-        ledger,
-    )?;
+) -> Result<crate::types::AgentState> {
     let (agent, run, payload): (String, Option<String>, String) = tx.query_row(
         "SELECT agent_id,current_run_id,payload_json FROM agent_states WHERE agent_id=?1",
         [&scope.agent_id],
@@ -293,7 +213,7 @@ pub(crate) fn read_original_state_tx(
         agent == scope.agent_id && state.id == agent && state.current_run_id == run,
         "Command State normalized projection differs"
     );
-    Ok((state, guard))
+    Ok(state)
 }
 pub(crate) fn merge_original_cancel_flags(
     incoming: &mut crate::types::TaskRecord,
@@ -474,164 +394,6 @@ impl<'tx, 'connection, 'command> OriginalCommandTaskInputView<'tx, 'connection, 
     }
     pub(crate) fn message(&self) -> &crate::types::MessageEnvelope {
         self.message
-    }
-}
-
-/// Integer-only bounds for the existing D4 binding reader, not Start authority.
-/// Turn and checkpoint raw sizes conservatively cover selected JSON headers.
-/// Each scalar length gate precedes any JSON projection of that source.
-pub(crate) fn memory_binding_material_tx(
-    tx: &rusqlite::Transaction<'_>,
-    scope: &InputEvidenceScope,
-    state: &crate::types::AgentState,
-    request: &super::task_snapshot::TaskDomainLoadRequest,
-    ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-) -> Result<Vec<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>> {
-    use anyhow::Context;
-    let Some(turn) = state.current_turn_id.as_deref() else {
-        return Ok(Vec::new());
-    };
-    let turn_bytes: usize = tx.query_row(
-        "SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB))+length(CAST(turn_id AS BLOB))+length(CAST(agent_id AS BLOB))+COALESCE(length(CAST(run_id AS BLOB)),0)+COALESCE(length(CAST(current_work_item_id AS BLOB)),0)+COALESCE(length(CAST(trigger_message_id AS BLOB)),0)+COALESCE(length(CAST(terminal_kind AS BLOB)),0)+length(CAST(created_at AS BLOB))+COALESCE(length(CAST(completed_at AS BLOB)),0) FROM turn_records WHERE turn_id=?1),0)",
-        [turn],
-        |row| row.get(0),
-    )?;
-    let turn_material = charge_material(
-        scope,
-        turn_bytes
-            .checked_add(256)
-            .and_then(|n| n.checked_mul(8))
-            .context("Command original Turn material overflow")?,
-        8,
-        request,
-        ledger,
-    )?;
-    if state.current_execution_binding.is_none() {
-        return Ok(vec![turn_material]);
-    }
-    let message = state
-        .current_execution_binding
-        .as_ref()
-        .map(|binding| binding.source_message_id.as_str());
-    let checkpoint:usize=tx.query_row("SELECT COALESCE(SUM(length(CAST(payload_json AS BLOB))+length(CAST(state AS BLOB))+length(CAST(source_message_id AS BLOB))+length(CAST(seed_digest AS BLOB))),0) FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND identity_incarnation=?2 AND turn_id=?3",rusqlite::params![scope.agent_id,scope.identity_incarnation,turn],|r|r.get(0))?;
-    let first = charge_material(
-        scope,
-        checkpoint
-            .checked_add(1024)
-            .and_then(|n| n.checked_mul(8))
-            .context("Command Memory checkpoint material overflow")?,
-        8,
-        request,
-        ledger,
-    )?;
-    let other:usize=tx.query_row("SELECT COALESCE((SELECT length(CAST(agent_id AS BLOB))+COALESCE(length(CAST(json_extract(payload_json,'$.run_id') AS BLOB)),0) FROM turn_records WHERE turn_id=?3),0)+COALESCE((SELECT length(CAST(agent_id AS BLOB))+length(CAST(kind AS BLOB)) FROM messages WHERE evidence_id=?4),0)+COALESCE((SELECT SUM(length(CAST(command_digest AS BLOB))+length(CAST(scope_digest AS BLOB))+length(CAST(prepared_json AS BLOB))) FROM input_mutation_receipts WHERE command_nonce IN (SELECT json_extract(payload_json,'$.original_start.command_nonce') FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND identity_incarnation=?2 AND turn_id=?3)),0)+COALESCE((SELECT SUM(length(CAST(command_digest AS BLOB))+length(CAST(invocation_json AS BLOB))+COALESCE(length(CAST(finalized_episode_id AS BLOB)),0)+length(CAST(result_json AS BLOB))+length(CAST(committed_at AS BLOB))) FROM episode_memory_results WHERE agent_id=?1 AND identity_incarnation=?2 AND turn_id=?3),0)",rusqlite::params![scope.agent_id,scope.identity_incarnation,turn,message],|r|r.get(0))?;
-    let second = charge_material(
-        scope,
-        other
-            .checked_add(1024)
-            .and_then(|n| n.checked_mul(8))
-            .context("Command Memory binding material overflow")?,
-        40,
-        request,
-        ledger,
-    )?;
-    Ok(vec![turn_material, first, second])
-}
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod memory_material_tests {
-    use super::*;
-    use crate::{
-        runtime::{
-            input_evidence_budget::InputEvidenceBudgetLedger, resident_task::TaskCaptureRequest,
-        },
-        runtime_db::{
-            repositories::upsert_turn_record_tx, task_snapshot::TaskDomainLoadRequest, RuntimeDb,
-        },
-        types::{AgentState, TurnRecord, WorkItemExecutionBinding},
-    };
-
-    #[test]
-    fn original_command_turn_rejects_corruption_without_size_quota_in_both_binding_branches(
-    ) -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let db = RuntimeDb::open_and_migrate(
-            directory.path().join("runtime.sqlite"),
-            directory.path().join("runtime.lock"),
-        )?;
-        let scope = InputEvidenceScope {
-            agent_id: "command-turn-material".into(),
-            identity_incarnation: 1,
-        };
-        let mut turn = TurnRecord::new(&scope.agent_id, "original-command-turn", 1);
-        turn.created_at = "2026-10-01T00:00:00Z".parse()?;
-        turn.run_id = Some("original-command-run".into());
-        db.transaction(|tx| {
-            upsert_turn_record_tx(tx, &turn)?;
-            tx.execute("INSERT INTO dispatch_memory_checkpoints(agent_id,identity_incarnation,turn_id,source_message_id,turn_index,state,seed_digest,record_digest,payload_json) VALUES(?1,1,?2,'original-command-message',1,'started',?3,?3,?4)", rusqlite::params![scope.agent_id,turn.turn_id,"a".repeat(64),r#"{"original_start":{"command_nonce":"original-command-start"}}"#])?;
-            Ok(())
-        })?;
-        let raw: String = db.connection()?.query_row(
-            "SELECT payload_json FROM turn_records WHERE turn_id=?1",
-            [&turn.turn_id],
-            |row| row.get(0),
-        )?;
-        let request = TaskDomainLoadRequest {
-            recovery_at: None,
-            query: Default::default(),
-            capture: TaskCaptureRequest::current(),
-            byte_limit: 4096,
-            record_limit: 65536,
-        };
-        let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-        for has_binding in [false, true] {
-            let mut state = AgentState::new(&scope.agent_id);
-            state.current_turn_id = Some(turn.turn_id.clone());
-            state.current_run_id = turn.run_id.clone();
-            if has_binding {
-                state.current_execution_binding = Some(WorkItemExecutionBinding {
-                    activation_id: None,
-                    admission_provenance: None,
-                    source_message_id: "original-command-message".into(),
-                    turn_id: turn.turn_id.clone(),
-                    owner: None,
-                    work_item_id: None,
-                    claimed_work_revision: None,
-                });
-            }
-            db.connection()?.execute(
-                "UPDATE turn_records SET payload_json=?1 WHERE turn_id=?2",
-                rusqlite::params!["{".repeat(65536), turn.turn_id],
-            )?;
-            let observed = db.transaction(|tx| {
-                memory_binding_material_tx(tx, &scope, &state, &request, &ledger)
-            });
-            if has_binding {
-                let error = observed
-                    .err()
-                    .expect("bound malformed Turn must fail validation");
-                assert!(format!("{error:#}").contains("malformed JSON"));
-            } else {
-                let guards = observed?;
-                assert!(ledger.report()?.observed_bytes > 65536);
-                drop(guards);
-            }
-            assert_eq!(ledger.report()?.observed_bytes, 0);
-            db.connection()?.execute(
-                "UPDATE turn_records SET payload_json=?1 WHERE turn_id=?2",
-                rusqlite::params![raw, turn.turn_id],
-            )?;
-            let mut admitted = request.clone();
-            admitted.byte_limit = 1024 * 1024;
-            let guards = db.transaction(|tx| {
-                memory_binding_material_tx(tx, &scope, &state, &admitted, &ledger)
-            })?;
-            assert!(ledger.report()?.observed_bytes >= u64::try_from(raw.len() * 8)?);
-            drop(guards);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
-        }
-        Ok(())
     }
 }
 

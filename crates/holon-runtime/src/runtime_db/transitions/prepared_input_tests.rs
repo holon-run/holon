@@ -726,12 +726,7 @@ fn receipt_insert_rejection_rolls_back_entire_original_queue_transaction() -> Re
         .is_err());
     assert_eq!(f.state()?, before);
     assert_eq!(f.receipt_count()?, 0);
-    for table in [
-        "messages",
-        "queue_entries",
-        "input_evidence_current",
-        "runtime_index_outbox",
-    ] {
+    for table in ["messages", "queue_entries", "runtime_index_outbox"] {
         let count: i64 =
             f.db.connection()?
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
@@ -1810,11 +1805,9 @@ fn namespace_rows(fixture: &Fixture) -> Result<BTreeMap<String, Vec<String>>> {
         "runtime_index_outbox",
         "audit_events",
         "input_mutation_receipts",
-        "input_evidence_current",
         "runtime_sequences",
         "work_domain_current",
         "work_prune_tombstones",
-        "work_domain_result_heads",
     ] {
         let mut statement = connection.prepare(&format!("SELECT * FROM {table}"))?;
         let columns = statement.column_count();
@@ -2097,8 +2090,7 @@ fn primary_queue_commit_preserves_truly_readonly_absent_secondary() -> Result<()
     let child_rows: i64 = f.db.connection()?.query_row(
         "SELECT (SELECT COUNT(*) FROM agent_identities WHERE agent_id=?1)
               + (SELECT COUNT(*) FROM agent_states WHERE agent_id=?1)
-              + (SELECT COUNT(*) FROM queue_entries WHERE agent_id=?1)
-              + (SELECT COUNT(*) FROM input_evidence_current WHERE agent_id=?1)",
+              + (SELECT COUNT(*) FROM queue_entries WHERE agent_id=?1)",
         [&secondary.agent_id],
         |row| row.get(0),
     )?;

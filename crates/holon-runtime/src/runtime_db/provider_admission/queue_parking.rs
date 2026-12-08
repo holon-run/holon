@@ -96,39 +96,6 @@ pub(crate) fn read_parking(
     .transpose()
 }
 
-/// Observe these sizes in the caller's shared budget before decoding the proof.
-pub(crate) fn stopped_provider_pause_material_tx(
-    tx: &Transaction<'_>,
-    original: &crate::runtime_db::control_transition::ControlStoppedRun<'_>,
-) -> Result<(usize, usize)> {
-    let (bytes, records) = crate::runtime_db::control_transition::stopped_run_proof_material_tx(
-        tx,
-        &crate::runtime::resident_input_evidence::InputEvidenceScope {
-            agent_id: original.agent_id.to_owned(),
-            identity_incarnation: original.identity_incarnation,
-        },
-        original.run_id,
-        original.activation_id,
-    )?;
-    let (parking_bytes, parking_records): (usize, usize) = tx.query_row(
-        "SELECT COALESCE(SUM(length(CAST(agent_id AS BLOB))
-             + length(CAST(message_id AS BLOB)) + length(CAST(chain_fingerprint AS BLOB))
-             + length(CAST(episode_key AS BLOB)) + length(CAST(not_before AS BLOB))
-             + length(CAST(reason AS BLOB))), 0), COUNT(*)
-         FROM provider_queue_parking WHERE agent_id = ?1 AND message_id = ?2",
-        params![original.agent_id, original.source.id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    Ok((
-        bytes
-            .checked_add(parking_bytes)
-            .context("stopped provider pause proof byte overflow")?,
-        records
-            .checked_add(parking_records)
-            .context("stopped provider pause proof count overflow")?,
-    ))
-}
-
 /// A Stop may win after dispatch is parked. Only acknowledge that original
 /// pause; its Queue, Turn, attempt and AgentState remain the Stop's values.
 pub(crate) fn acknowledge_stopped_provider_pause_tx(
@@ -302,37 +269,6 @@ impl FrozenStoppedProviderPause {
         );
         Ok(())
     }
-}
-
-/// Observe the frozen proof material in the caller's same ledger and dispatch
-/// budget, and retain the returned guard until the queue transaction ends.
-pub(crate) fn charge_frozen_stopped_provider_pause_tx(
-    tx: &Transaction<'_>,
-    frozen: &FrozenStoppedProviderPause,
-    scope: &crate::runtime::resident_input_evidence::InputEvidenceScope,
-    request: &crate::runtime_db::task_snapshot::TaskDomainLoadRequest,
-    ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    memory_budget: Option<&mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget>,
-) -> Result<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>> {
-    frozen
-        .memory
-        .as_ref()
-        .context("stopped ACK omitted its memory observation")?
-        .require_budget(scope, ledger)?;
-    let (bytes, records) = stopped_provider_pause_material_tx(tx, &frozen.stopped_run())?;
-    let (memory_bytes, memory_records) = stopped_pause_memory::frozen_material_tx(tx, frozen)?;
-    let bytes = bytes
-        .checked_add(memory_bytes)
-        .context("stopped ACK material overflow")?;
-    let records = records
-        .checked_add(memory_records)
-        .context("stopped ACK records overflow")?;
-    if let Some(memory) = memory_budget {
-        memory.additional_material(bytes, records, 1)?;
-    }
-    crate::runtime_db::command_task_terminal::charge_material(
-        scope, bytes, records, request, ledger,
-    )
 }
 
 /// Re-verify the Stop and its unchanged parking inside the caller's final

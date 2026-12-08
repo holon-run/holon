@@ -12,10 +12,7 @@ use crate::{
         WorkItemExecutionRecord,
     },
     runtime::{
-        input_evidence_budget::{
-            serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-            OwnedBytesEstimate,
-        },
+        input_evidence_budget::InputEvidenceBudgetLedger,
         resident_input_evidence::InputEvidenceScope,
         resident_task::{CommittedTaskDelta, TaskCaptureRequest, TaskFamily, TaskKey},
     },
@@ -972,10 +969,6 @@ pub(in crate::runtime_db) struct PreparedMessageWaitTaskWrite {
     proof: tasks::TaskWriteProof,
     keys: BTreeSet<TaskKey>,
     request: tasks::TaskDomainLoadRequest,
-    original_material: tasks::TaskMaintenanceMaterial,
-    admitted_material: tasks::TaskMaintenanceMaterial,
-    state_bytes: usize,
-    guards: Vec<Arc<BudgetViewGuard>>,
 }
 
 fn message_wait_task_tx<'a>(
@@ -1010,16 +1003,6 @@ fn message_wait_task_tx<'a>(
     Ok((normalized == "agent_message_wait").then_some((task_id, owner)))
 }
 
-fn message_wait_state_bytes_tx(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<usize> {
-    tx.query_row(
-        "SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB))
-         FROM agent_states WHERE agent_id = ?1), 0)",
-        [&scope.agent_id],
-        |row| row.get(0),
-    )
-    .map_err(Into::into)
-}
-
 /// The caller's Task belongs to its own scope, not the target queue's scope.
 pub(in crate::runtime_db) fn prepare_message_wait_task_write_tx(
     tx: &Transaction<'_>,
@@ -1049,26 +1032,6 @@ pub(in crate::runtime_db) fn prepare_message_wait_task_write_tx(
         byte_limit: budget.request.byte_limit,
         record_limit: budget.request.record_limit,
     };
-    let before = tasks::task_maintenance_material_tx(tx, &scope, &keys)?;
-    let state_bytes = message_wait_state_bytes_tx(tx, &scope)?;
-    let target_identity_bytes: usize = tx.query_row(
-        "SELECT length(CAST(payload_json AS BLOB))
-         FROM agent_identities WHERE agent_id = ?1",
-        [&record.target_agent_id],
-        |row| row.get(0),
-    )?;
-    let delivery_bytes = usize::try_from(serialized_bytes(record)?)?;
-    let extra_bytes = state_bytes
-        .checked_add(target_identity_bytes)
-        .and_then(|n| n.checked_add(delivery_bytes))
-        .context("message wait writer material overflow")?;
-    let mut material =
-        tasks::read_preparation::TaskReadMaterial::new(&scope, &request, Some(budget.ledger))
-            .with_memory_budget(budget.memory.as_deref_mut());
-    material.charge(before.bytes, before.records, 1, false)?;
-    material.charge(extra_bytes, 3, 8, false)?;
-    let admitted_material = material.material_estimate();
-    let guards = material.into_guards();
     let proof = tasks::prepare_task_write_tx(tx, &scope, &keys)?;
     let task = proof.task_before(task_id)?;
     anyhow::ensure!(
@@ -1076,22 +1039,12 @@ pub(in crate::runtime_db) fn prepare_message_wait_task_write_tx(
             && super::repositories::is_active_task_status(&task.status),
         "message wait is no longer active"
     );
-    tasks::preflight_task_write_snapshot_with_memory_budget_tx(
-        tx,
-        &proof,
-        &request,
-        budget.ledger,
-        budget.memory.as_deref_mut(),
-    )?
-    .require_current()?;
+    tasks::preflight_task_write_snapshot_with_budget_tx(tx, &proof, &request, budget.ledger)?
+        .require_current()?;
     Ok(Some(PreparedMessageWaitTaskWrite {
         proof,
         keys,
         request,
-        original_material: before,
-        admitted_material,
-        state_bytes,
-        guards,
     }))
 }
 
@@ -1101,67 +1054,24 @@ impl PreparedMessageWaitTaskWrite {
     }
 
     pub(in crate::runtime_db) fn finish(
-        mut self,
+        self,
         tx: &Transaction<'_>,
         budget: &mut MessageWaitTaskWriteBudget<'_>,
-    ) -> Result<(CommittedTaskDelta, Vec<Arc<BudgetViewGuard>>)> {
+    ) -> Result<CommittedTaskDelta> {
         let scope = self.proof.scope();
-        let after = tasks::task_maintenance_material_tx(tx, scope, &self.keys)?;
-        let state_growth = message_wait_state_bytes_tx(tx, scope)?
-            .saturating_sub(self.state_bytes)
-            .checked_mul(8)
-            .context("message wait final State material overflow")?;
-        let extra_bytes = after
-            .bytes
-            .saturating_sub(self.original_material.bytes)
-            .checked_add(state_growth)
-            .context("message wait final material overflow")?;
-        let mut material = tasks::read_preparation::TaskReadMaterial::new(
-            scope,
-            &self.request,
-            Some(budget.ledger),
-        )
-        .with_memory_budget(budget.memory.as_deref_mut())
-        .with_admitted_material(self.admitted_material)?;
-        material.charge(
-            extra_bytes,
-            after.records.saturating_sub(self.original_material.records),
-            1,
-            false,
-        )?;
         let state = super::context_inputs::ContextDurableRead::new(tx, &scope.agent_id)
             .scope_facts()?
             .state
             .context("message wait finalizer requires actual final State")?;
-        let facts = tasks::register_original_task_writes_using_material_tx(
+        let facts = tasks::register_task_writes_with_budget_tx(
             tx,
             &self.proof,
             &self.keys,
             &state,
             &self.request,
             budget.ledger,
-            &mut material,
         )?;
-        self.guards.extend(material.into_guards());
-        self.guards.push(budget.ledger.register_task_view(
-            scope,
-            InputMemoryCategory::Candidate,
-            facts.delta.records.iter(),
-        )?);
-        self.guards.push(budget.ledger.register_task_stop_view(
-            scope,
-            InputMemoryCategory::Candidate,
-            facts.delta.stop_records.iter(),
-        )?);
-        self.guards.push(budget.ledger.register_owned_bytes(
-            scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: serialized_bytes(&facts.delta.coverage)?,
-            },
-        )?);
-        Ok((facts.delta, self.guards))
+        Ok(facts.delta)
     }
 }
 

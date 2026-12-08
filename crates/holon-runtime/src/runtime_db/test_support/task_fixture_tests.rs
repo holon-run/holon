@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    diagnostics::resource_io::{assert_retryable_resource_error, ResourceReadMaterial},
     runtime::resident_task::{TaskCaptureRequest, TaskFamily, TaskKey},
     runtime_db::{
         evidence::{upsert_agent_identity_tx, upsert_agent_state_tx},
@@ -66,20 +65,13 @@ impl Fixture {
 
     fn task_and_qualification_counts(&self) -> Result<Vec<u64>> {
         let connection = self.db.connection()?;
-        [
-            "tasks",
-            "task_domain_current",
-            "task_domain_records",
-            "task_domain_captures",
-            "task_domain_eligibility",
-            "task_domain_import_inventory",
-            "task_domain_seed_recovery_current",
-        ]
-        .iter()
-        .map(|table| {
-            Ok(connection.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?)
-        })
-        .collect()
+        ["tasks", "task_domain_current", "task_prune_tombstones"]
+            .iter()
+            .map(|table| {
+                Ok(connection
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?)
+            })
+            .collect()
     }
 }
 
@@ -106,7 +98,7 @@ fn assert_scenario_and_scope(error: &anyhow::Error, scenario: &str, scope: &Inpu
 #[test]
 fn state_only_stays_cold_until_explicit_prepare_and_can_prepare_again() -> Result<()> {
     let f = Fixture::state_only()?;
-    assert_eq!(f.task_and_qualification_counts()?, vec![0; 7]);
+    assert_eq!(f.task_and_qualification_counts()?, vec![0; 3]);
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     for limit in [4096, 65536] {
         let current = f.prepare("explicit opt-in", &request(limit), &ledger)?;
@@ -115,12 +107,8 @@ fn state_only_stays_cold_until_explicit_prepare_and_can_prepare_again() -> Resul
         assert!(current.resident.coverage().unsettled_result_ids.is_empty());
         assert!(current.resident.coverage().terminal.keys.is_empty());
         // Only the explicit domain metadata is installed, never Task/qualification data.
-        assert_eq!(
-            f.task_and_qualification_counts()?,
-            vec![0, 1, 0, 0, 0, 0, 0]
-        );
+        assert_eq!(f.task_and_qualification_counts()?, vec![0, 1, 0]);
         drop(current);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -163,43 +151,6 @@ fn unqualified_task_is_not_adopted_and_rejection_preserves_original_cause() -> R
         f.db.tasks().latest(&task.id)?.unwrap().summary,
         task.summary
     );
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn budget_rejection_is_not_retried_or_expanded_and_keeps_its_cause() -> Result<()> {
-    let f = Fixture::state_only()?;
-    let before = f.task_and_qualification_counts()?;
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    let load = request(4096);
-    let header = ResourceReadMaterial::new(&ledger, &f.scope)?.finish()?;
-    // Exercise real SQL preparation under the existing material fault budget.
-    // A header-only allowance cannot admit the next read; no helper mock is used.
-    let reject = |helper| {
-        f.db.transaction(|tx| {
-            let material =
-                ResourceReadMaterial::with_test_limits(&ledger, &f.scope, header.0, header.1)?;
-            material.read(|| {
-                if helper {
-                    prepare_current_task_fixture_tx(tx, "budget negative", &f.scope, &load, &ledger)
-                } else {
-                    prepare_task_domain_snapshot_with_budget_tx(tx, &f.scope, &load, &ledger)?
-                        .require_current()
-                }
-            })
-        })
-    };
-    let original = reject(false).unwrap_err();
-    let error = reject(true).unwrap_err();
-    assert_scenario_and_scope(&error, "budget negative", &f.scope);
-    assert_retryable_resource_error(&error);
-    assert_eq!(
-        error.root_cause().to_string(),
-        original.root_cause().to_string()
-    );
-    assert_eq!(f.task_and_qualification_counts()?, before);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 

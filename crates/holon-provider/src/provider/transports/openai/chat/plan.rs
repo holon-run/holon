@@ -68,33 +68,25 @@ pub fn plan_chat_completion_request(
     let body_messages = full_body
         .get("messages")
         .and_then(|messages| messages.as_array())
-        .map(|items| request.material.cloned(items))
-        .transpose()?
+        .cloned()
         .unwrap_or_default();
 
     // Calculate continuation scope
     let scope = continuation_scope(request);
     let full_messages = body_messages;
     let full_message_count = full_messages.len();
-    super::super::continuation::admit_openai_request_shape(
-        &full_body,
-        request,
-        &["messages", "prompt_cache_key"],
-    )?;
     let request_shape = request_shape_for_chat_completion(&full_body, request);
-    request.material.admit_value(&request_shape)?;
 
     // Check for continuation opportunity
     let Some(scope_ref) = scope.as_ref() else {
         // No continuation scope - send full request
         return Ok((
-            request.material.cloned(&full_body)?,
+            full_body.clone(),
             OpenAiRequestPlan {
-                material: request.material.clone(),
                 body: full_body,
                 fallback_replay: None,
                 scope,
-                append_match_input: request.material.cloned(&full_messages)?,
+                append_match_input: full_messages.clone(),
                 provider_input: full_messages,
                 replay_loss_reason: None,
                 request_shape,
@@ -120,13 +112,12 @@ pub fn plan_chat_completion_request(
     let Some(previous) = previous else {
         // No previous state - send full request
         return Ok((
-            request.material.cloned(&full_body)?,
+            full_body.clone(),
             OpenAiRequestPlan {
-                material: request.material.clone(),
                 body: full_body,
                 fallback_replay: None,
                 scope,
-                append_match_input: request.material.cloned(&full_messages)?,
+                append_match_input: full_messages.clone(),
                 provider_input: full_messages,
                 replay_loss_reason: None,
                 request_shape,
@@ -149,15 +140,14 @@ pub fn plan_chat_completion_request(
         // Request changed - send full request
         let request_shape_hash = request_shape_hash(&request_shape);
         return Ok((
-            request.material.cloned(&full_body)?,
+            full_body.clone(),
             OpenAiRequestPlan {
-                material: request.material.clone(),
                 body: full_body,
                 fallback_replay: None,
                 scope,
-                append_match_input: request.material.cloned(&full_messages)?,
+                append_match_input: full_messages.clone(),
                 provider_input: full_messages,
-                replay_loss_reason: request.material.cloned(&previous.replay_loss_reason)?,
+                replay_loss_reason: previous.replay_loss_reason.clone(),
                 request_shape,
                 diagnostics: incremental_diagnostics(
                     "full_request",
@@ -183,15 +173,14 @@ pub fn plan_chat_completion_request(
     // continuation would be unreliable here. Send the full request instead.
     let request_shape_hash = request_shape_hash(&request_shape);
     return Ok((
-        request.material.cloned(&full_body)?,
+        full_body.clone(),
         OpenAiRequestPlan {
-            material: request.material.clone(),
             body: full_body,
             fallback_replay: None,
             scope,
-            append_match_input: request.material.cloned(&full_messages)?,
+            append_match_input: full_messages.clone(),
             provider_input: full_messages,
-            replay_loss_reason: request.material.cloned(&previous.replay_loss_reason)?,
+            replay_loss_reason: previous.replay_loss_reason.clone(),
             request_shape,
             diagnostics: incremental_diagnostics(
                 "full_request",

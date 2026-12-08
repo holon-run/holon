@@ -24,22 +24,13 @@ async fn actual_timer_tool_reads_hold_material_through_serialization_without_tim
     drop(runtime.acquire_scheduling_records_read(100).await?);
     // This output-only delta must not race the initial Context resource refresh.
     runtime.join_resource_worker().await?;
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     let read = runtime.acquire_timer_record_read(&timer.id).await?;
-    let owned = Arc::downgrade(&read._owned);
-    assert!(runtime.inner.input_evidence_budget.report()?.observed_bytes > baseline);
     let wire = crate::tool::tools::serialize_success(
         crate::tool::names::GET_TIMER,
         read.record()?.unwrap(),
     )?;
     assert_eq!(wire.envelope.result.as_ref().unwrap()["id"], timer.id);
-    assert!(owned.upgrade().is_some());
     drop(read);
-    assert!(owned.upgrade().is_none());
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch("ALTER TABLE timers RENAME TO wire_timers_forbidden; ALTER TABLE timer_wakes RENAME TO wire_wakes_forbidden; ALTER TABLE external_triggers RENAME TO wire_triggers_forbidden")?;Ok(())
     })?;
@@ -50,10 +41,6 @@ async fn actual_timer_tool_reads_hold_material_through_serialization_without_tim
     assert_eq!(
         list.envelope.result.as_ref().unwrap()["timers"][0]["id"],
         timer.id
-    );
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
     );
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch("ALTER TABLE wire_triggers_forbidden RENAME TO external_triggers; ALTER TABLE wire_wakes_forbidden RENAME TO timer_wakes; ALTER TABLE wire_timers_forbidden RENAME TO timers")?;Ok(())
@@ -93,7 +80,6 @@ async fn exact_timer_query_rejects_foreign_before_body_decode_and_never_adopts_r
         Ok(())
     })?;
     let root = runtime.inner.mutation_owner.capture()?.unwrap();
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     let error = runtime
         .acquire_timer_record_read(&foreign.id)
         .await
@@ -106,10 +92,6 @@ async fn exact_timer_query_rejects_foreign_before_body_decode_and_never_adopts_r
             .descriptor()
             .code,
         "timer_not_found"
-    );
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
     );
     assert_eq!(
         runtime.inner.mutation_owner.capture()?.unwrap().token,
@@ -144,13 +126,11 @@ async fn exact_timer_query_rejects_foreign_before_body_decode_and_never_adopts_r
         runtime.inner.mutation_owner.capture()?.unwrap().token,
         root.token
     );
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
-    let aliases:usize=runtime.runtime_db().connection()?.query_row(
-        "SELECT COUNT(*) FROM scheduling_domain_records WHERE record_id IN ('foreign-wire-timer','raw-late-own-timer')",
-        [],|row|row.get(0))?;
+    let aliases: usize = runtime.runtime_db().connection()?.query_row(
+        "SELECT COUNT(*) FROM timers WHERE timer_id IN ('foreign-wire-timer','raw-late-own-timer') AND scheduling_publication_revision IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
     assert_eq!(aliases, 0);
     Ok(())
 }
@@ -167,22 +147,10 @@ async fn loaded_host_scheduling_dto_keeps_material_until_synchronous_wire_build(
         .operator_agent_state_projection(runtime.instance_agent_id(), 40, 50)
         .await
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    let material = projection
-        .material
-        ._scheduling
-        .as_ref()
-        .context("loaded Scheduling material missing")?;
-    let owned = Arc::downgrade(&material._owned);
-    let before = runtime.inner.input_evidence_budget.report()?.observed_bytes;
+    assert!(projection.material._scheduling.is_some());
     let value = serde_json::to_value(&projection.timers)?;
     assert_eq!(value[0]["id"], timer.id);
-    assert!(owned.upgrade().is_some());
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        before
-    );
     drop(projection);
-    assert!(owned.upgrade().is_none());
     runtime.cancel_timer(&timer.id).await?;
     drop(refresh);
     drop(run_loop);

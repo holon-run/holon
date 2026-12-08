@@ -8,10 +8,8 @@ use super::current_read_writes::{
     address_was_pruned, current_revision, CommittedEventRead, CurrentAddressFact, CurrentFamily,
     CurrentRecord, OwnedCurrentRecord,
 };
-use super::input_evidence_snapshot::read_material::InputReadMaterial;
 use crate::runtime::{
-    input_evidence_budget::{BudgetViewGuard, InputEvidenceBudgetLedger},
-    resident_input_evidence::InputEvidenceScope,
+    input_evidence_budget::InputEvidenceBudgetLedger, resident_input_evidence::InputEvidenceScope,
 };
 
 mod event_page;
@@ -174,9 +172,6 @@ pub(crate) struct CurrentQuery {
     queue: BTreeMap<String, Option<Arc<OwnedCurrentRecord>>>,
     events: BTreeMap<u64, Arc<OwnedCurrentRecord>>,
     ledger: InputEvidenceBudgetLedger,
-    _material: Arc<BudgetViewGuard>,
-    _scope_material: Option<Arc<BudgetViewGuard>>,
-    _identity_material: Option<Arc<BudgetViewGuard>>,
 }
 
 /// Frozen under the mutation owner before business SQL. It owns no Root.
@@ -199,7 +194,6 @@ pub(crate) struct CapturedCurrent {
     pub event_cursor: u64,
     pub events: Vec<Arc<OwnedCurrentRecord>>,
     _queue: Vec<Option<Arc<OwnedCurrentRecord>>>,
-    _material: crate::diagnostics::resource_io::ResourceReadMaterial,
 }
 
 impl CapturedCurrent {
@@ -228,8 +222,6 @@ impl CurrentQuery {
             self.scope == *scope && self.ledger.same_ledger(ledger),
             "Current query scope or ledger differs"
         );
-        self._material
-            .validate_owned_material_binding(scope, ledger, 0)?;
         Ok(())
     }
 
@@ -246,47 +238,26 @@ impl CurrentQuery {
                     .is_none_or(|after| after <= self.event_cursor),
             "Current query needs preparation"
         );
-        let material =
-            crate::diagnostics::resource_io::ResourceReadMaterial::new(ledger, &self.scope)?;
-        let (events, queue) = material.read(|| {
-            let count = self
-                .events
-                .iter()
-                .filter(|(seq, _)| selection.events_after.is_some_and(|after| **seq > after))
-                .count()
-                .checked_add(selection.queue_ids.len())
-                .context("Current capture count overflow")?;
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                u64::try_from(
-                    count
-                        .checked_mul(64)
-                        .context("Current capture bytes overflow")?,
-                )?,
-                count,
-            )?;
-            let events = self
-                .events
-                .iter()
-                .filter(|(seq, _)| selection.events_after.is_some_and(|after| **seq > after))
-                .map(|(_, body)| body.clone())
-                .collect();
-            let queue = selection
-                .queue_ids
-                .iter()
-                .map(|id| {
-                    self.queue
-                        .get(id)
-                        .cloned()
-                        .context("Current Queue membership needs preparation")
-                })
-                .collect::<Result<_>>()?;
-            Ok((events, queue))
-        })?;
+        let events = self
+            .events
+            .iter()
+            .filter(|(seq, _)| selection.events_after.is_some_and(|after| **seq > after))
+            .map(|(_, body)| body.clone())
+            .collect();
+        let queue = selection
+            .queue_ids
+            .iter()
+            .map(|id| {
+                self.queue
+                    .get(id)
+                    .cloned()
+                    .context("Current Queue membership needs preparation")
+            })
+            .collect::<Result<_>>()?;
         Ok(CapturedCurrent {
             event_cursor: self.event_cursor,
             events,
             _queue: queue,
-            _material: material,
         })
     }
 }
@@ -297,13 +268,12 @@ impl CurrentQuerySource {
         tx: &Transaction<'_>,
         scope: &InputEvidenceScope,
         revision: u64,
-        material: &InputReadMaterial<'_>,
+        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<()> {
         self.roles
             .validate(scope, self.owner_epoch, &self.selection)?;
         self.baseline.validate_binding(scope, self.roles.ledger())?;
-        material.validate_binding(scope)?;
-        material.validate_guard_binding(&self.baseline._material)?;
+        self.baseline.validate_binding(scope, ledger)?;
         ensure!(
             revision == self.baseline.revision
                 && self.baseline.selection.covers(&self.selection)
@@ -362,37 +332,7 @@ impl CurrentQuerySource {
         &self,
         tx: &Transaction<'_>,
         writes: &super::current_read_writes::CommittedCurrentWrites,
-        material: &mut InputReadMaterial<'_>,
     ) -> Result<CurrentQueryPublication> {
-        let mut count = self.selection.queue_ids.len();
-        let mut bytes = 1024usize;
-        for id in &self.selection.queue_ids {
-            bytes = bytes
-                .checked_add(id.len() + 256)
-                .context("Current query bytes overflow")?;
-        }
-        for body in self.baseline.events.values().chain(writes.records()) {
-            if matches!(body.record(), CurrentRecord::Event(event)
-                if self.selection.events_after.is_some_and(|after| event.event_seq > after))
-            {
-                count = count
-                    .checked_add(1)
-                    .context("Current query count overflow")?;
-            }
-        }
-        bytes = bytes
-            .checked_add(
-                count
-                    .checked_mul(256)
-                    .context("Current query bytes overflow")?,
-            )
-            .context("Current query bytes overflow")?;
-        let guard = material.observe_native_footprint(
-            bytes,
-            count
-                .checked_add(8)
-                .context("Current query nodes overflow")?,
-        )?;
         let mut queue = BTreeMap::new();
         for id in &self.selection.queue_ids {
             let body = match writes.outcome(CurrentFamily::Queue, id) {
@@ -462,9 +402,6 @@ impl CurrentQuerySource {
             queue,
             events,
             ledger: self.roles.ledger().clone(),
-            _material: guard,
-            _scope_material: None,
-            _identity_material: self.baseline._identity_material.clone(),
         });
         Ok(CurrentQueryPublication {
             baseline: self.baseline.clone(),
@@ -532,11 +469,10 @@ fn prepare_inner(
     scope: &InputEvidenceScope,
     selection: Option<&CurrentSelection>,
     ledger: &InputEvidenceBudgetLedger,
-    limits: (usize, usize),
+    _limits: (usize, usize),
     scope_read: Option<&super::context_inputs::ContextScopeRead<'_>>,
 ) -> Result<Arc<CurrentQuery>> {
     let mut timer = crate::diagnostics::attribution::CURRENT_QUERY_PREPARE.start();
-    let mut material = InputReadMaterial::new(scope, ledger, limits, None)?;
     let active = tx.query_row(
         "SELECT status='active' AND json_extract(payload_json,'$.agent_id')=?1 AND CASE WHEN json_type(payload_json,'$.incarnation') IS NULL THEN 1 WHEN json_type(payload_json,'$.incarnation')='integer' THEN json_extract(payload_json,'$.incarnation') END=?2 AND json_extract(payload_json,'$.status')=status FROM agent_identities WHERE agent_id=?1",
         params![scope.agent_id, scope.identity_incarnation], |row| row.get::<_, bool>(0),
@@ -549,7 +485,6 @@ fn prepare_inner(
             .identity
             .as_ref()
             .context("Current identity is absent")?;
-        crate::diagnostics::resource_io::admit_cloned_value(identity)?;
         Arc::new(identity.clone())
     } else {
         Arc::new(
@@ -575,32 +510,11 @@ fn prepare_inner(
         "Current query frontier is not prepared"
     );
     let revision = u64::try_from(current_revision(tx, scope)?)?;
-    let (count, raw): (usize, usize) = match selection.events_after {
-        Some(after) => tx.query_row(
-            &format!("SELECT COUNT(*),COALESCE(SUM(length(CAST(audit_event_id AS BLOB))),0) FROM audit_events WHERE {CURRENT_EVENT_SCOPE} AND event_seq>?3 AND event_seq<=?4"),
-            params![scope.agent_id, scope.identity_incarnation, after, cursor], |row| Ok((row.get(0)?,row.get(1)?)),
-        )?,
-        None => (0, 0),
-    };
-    let nodes = count
-        .checked_add(selection.queue_ids.len())
-        .and_then(|n| n.checked_add(8))
-        .context("Current source nodes overflow")?;
-    timer.rows(nodes - 8);
-    let selected_bytes = usize::try_from(crate::runtime::input_evidence_budget::serialized_bytes(
-        selection,
-    )?)?;
-    let bytes = nodes
-        .checked_mul(256)
-        .and_then(|n| n.checked_add(raw))
-        .and_then(|n| n.checked_add(selected_bytes))
-        .context("Current source bytes overflow")?;
-    let guard = material.observe_native_footprint(bytes, nodes)?;
     let mut queue = BTreeMap::new();
     for id in &selection.queue_ids {
         queue.insert(
             id.clone(),
-            load_body(tx, scope, CurrentFamily::Queue, id, &mut material)?,
+            load_body(tx, scope, ledger, CurrentFamily::Queue, id)?,
         );
     }
     let mut events = BTreeMap::new();
@@ -615,10 +529,9 @@ fn prepare_inner(
             cursor
         ])?;
         while let Some(row) = rows.next()? {
-            ensure!(events.len() < count, "Current source interval changed");
             let id = row.get_ref(0)?.as_str()?;
             let seq: u64 = row.get(1)?;
-            let body = load_body(tx, scope, CurrentFamily::Event, id, &mut material)?
+            let body = load_body(tx, scope, ledger, CurrentFamily::Event, id)?
                 .context("Current Event body is absent")?;
             ensure!(
                 matches!(body.record(), CurrentRecord::Event(event) if event.event_seq == seq),
@@ -626,11 +539,8 @@ fn prepare_inner(
             );
             events.insert(seq, body);
         }
-        ensure!(
-            count == events.len(),
-            "Current source interval is incomplete"
-        );
     }
+    timer.rows(events.len().saturating_add(queue.len()));
     Ok(Arc::new(CurrentQuery {
         scope: scope.clone(),
         revision,
@@ -644,9 +554,6 @@ fn prepare_inner(
         queue,
         events,
         ledger: ledger.clone(),
-        _material: guard,
-        _scope_material: Some(material.scope_guard()?),
-        _identity_material: crate::diagnostics::resource_io::ResourceReadMaterial::active_guard()?,
     }))
 }
 
@@ -655,15 +562,14 @@ pub(crate) fn restore_tool_result_event_reads_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     ledger: &InputEvidenceBudgetLedger,
-    limits: (usize, usize),
+    _limits: (usize, usize),
     events: &mut [super::transitions::AuditEventAck],
 ) -> Result<()> {
     if events.is_empty() {
         return Ok(());
     }
-    let mut material = InputReadMaterial::new(scope, ledger, limits, None)?;
     for event in events {
-        let body = load_body(tx, scope, CurrentFamily::Event, &event.id, &mut material)?
+        let body = load_body(tx, scope, ledger, CurrentFamily::Event, &event.id)?
             .context("committed tool result Event is absent")?;
         let read = CommittedEventRead(body);
         ensure!(
@@ -678,9 +584,9 @@ pub(crate) fn restore_tool_result_event_reads_tx(
 fn load_body(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
+    ledger: &InputEvidenceBudgetLedger,
     family: CurrentFamily,
     id: &str,
-    material: &mut InputReadMaterial<'_>,
 ) -> Result<Option<Arc<OwnedCurrentRecord>>> {
     if address_was_pruned(tx, family, id)? {
         return Ok(None);
@@ -703,72 +609,20 @@ fn load_body(
         row.get::<_, Option<u64>>(2)? == Some(scope.identity_incarnation),
         "Current body generation differs"
     );
-    decode_body(
-        tx,
-        scope,
-        family,
-        id,
-        payload,
-        Some(revision),
-        material,
-        None,
-    )
-    .map(Some)
+    decode_body(scope, ledger, family, id, payload, Some(revision), None).map(Some)
 }
 
-// Shared decoding and accounting, not read authority. Live callers validate
-// qualification first; finite history selects committed rows by exact owner.
+// Shared decoding, not read authority. Live callers validate qualification
+// first; finite history selects committed rows by exact owner.
 fn decode_body(
-    tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
+    ledger: &InputEvidenceBudgetLedger,
     family: CurrentFamily,
     id: &str,
     payload: &str,
     revision: Option<i64>,
-    material: &mut InputReadMaterial<'_>,
-    mut costs: Option<&mut event_page::EventPageCosts>,
+    costs: Option<&mut event_page::EventPageCosts>,
 ) -> Result<Arc<OwnedCurrentRecord>> {
-    let (address_material, guard) = if family == CurrentFamily::Event {
-        // One typed Event, not a completion/resolver aggregate. Gate SQLite
-        // traversal before counting nodes, and owning cells before decoding.
-        let raw = material.observe_native_footprint(
-            payload
-                .len()
-                .checked_add(256)
-                .context("Event raw bytes overflow")?,
-            1,
-        )?;
-        let started = std::time::Instant::now();
-        let nodes: usize =
-            match tx.query_row("SELECT COUNT(*) FROM json_tree(?1)", [payload], |row| {
-                row.get(0)
-            }) {
-                Ok(nodes) => nodes,
-                Err(error) => {
-                    let (bytes, nodes) =
-                        crate::diagnostics::resource_io::json_payload_material(payload)?;
-                    material.observe_native_footprint(bytes, nodes)?;
-                    // Preserve the canonical decoder's field/syntax error order.
-                    serde_json::from_str::<crate::types::AuditEvent>(payload)?;
-                    return Err(error.into());
-                }
-            };
-        if let Some(costs) = costs.as_deref_mut() {
-            costs.nodes += started.elapsed();
-        }
-        let decoded = material.observe_native_footprint(
-            nodes
-                .checked_mul(std::mem::size_of::<serde_json::Value>())
-                .and_then(|bytes| bytes.checked_add(std::mem::size_of::<OwnedCurrentRecord>()))
-                .context("Event node bytes overflow")?,
-            nodes,
-        )?;
-        (raw, decoded)
-    } else {
-        let (bytes, nodes) = crate::diagnostics::resource_io::json_payload_material(payload)?;
-        let guard = material.observe_native_footprint(bytes, nodes)?;
-        (guard.clone(), guard)
-    };
     let record = match family {
         CurrentFamily::Queue => {
             let queue: crate::types::QueueEntryRecord = serde_json::from_str(payload)?;
@@ -791,7 +645,7 @@ fn decode_body(
     Ok(Arc::new(OwnedCurrentRecord {
         record,
         revision,
-        _address_material: address_material,
-        _material: guard,
+        scope: scope.clone(),
+        ledger: ledger.clone(),
     }))
 }

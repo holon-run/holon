@@ -1,15 +1,8 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use crate::types::WorkItemRecord;
 
 type Entry = (String, WorkItemRecord, usize);
-
-#[cfg(holon_lib_test_shard = "d")]
-#[cfg(test)]
-mod tests;
-
-#[cfg(all(test, holon_lib_test_shard = "d"))]
-mod state_tests;
 
 type StateEntry = (WorkItemRecord, usize);
 
@@ -20,17 +13,7 @@ pub(super) struct StateQueueWorkBuilder(Vec<StateEntry>);
 impl StateQueueWorkBuilder {
     pub(super) fn push(&mut self, record: WorkItemRecord) -> Result<()> {
         if self.0.len() == self.0.capacity() {
-            let capacity = self.0.capacity();
-            let additional = capacity.max(4);
-            let bytes = capacity
-                .checked_add(additional)
-                .and_then(|_| additional.checked_mul(std::mem::size_of::<StateEntry>()))
-                .and_then(|bytes| u64::try_from(bytes).ok())
-                .ok_or_else(|| {
-                    std::io::Error::other("ResourceExhausted: state queue latest slots")
-                })?;
-            crate::diagnostics::resource_io::charge_owned_metadata(bytes, additional)
-                .context("state queue latest slots admission")?;
+            let additional = self.0.capacity().max(4);
             self.0.try_reserve_exact(additional).map_err(|_| {
                 std::io::Error::other("ResourceExhausted: state queue latest allocation")
             })?;
@@ -82,15 +65,7 @@ pub(crate) struct QueueWorkBuilder(Vec<Entry>);
 impl QueueWorkBuilder {
     pub(crate) fn push(&mut self, key: String, record: WorkItemRecord) -> Result<()> {
         if self.0.len() == self.0.capacity() {
-            let capacity = self.0.capacity();
-            let additional = capacity.max(4);
-            let bytes = capacity
-                .checked_add(additional)
-                .and_then(|_| additional.checked_mul(std::mem::size_of::<Entry>()))
-                .and_then(|bytes| u64::try_from(bytes).ok())
-                .ok_or_else(|| std::io::Error::other("ResourceExhausted: queue latest slots"))?;
-            crate::diagnostics::resource_io::charge_owned_metadata(bytes, additional)
-                .context("queue latest slots admission")?;
+            let additional = self.0.capacity().max(4);
             self.0
                 .try_reserve_exact(additional)
                 .map_err(|_| std::io::Error::other("ResourceExhausted: queue latest allocation"))?;

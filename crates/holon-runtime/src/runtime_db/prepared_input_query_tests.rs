@@ -75,12 +75,6 @@ fn original_query_publication_advances_complete_frontier_and_preserves_old_captu
     else {
         anyhow::bail!("original publication must commit");
     };
-    let weak = value
-        .input_delta
-        .query_advance
-        .as_ref()
-        .unwrap()
-        .weak_guard_for_fixture();
     let next = original
         .with_committed(&value.input_delta, Default::default())?
         .context("published Input query")?;
@@ -170,16 +164,9 @@ fn original_query_publication_advances_complete_frontier_and_preserves_old_captu
         noop,
         request,
     ));
-    assert!(
-        weak.upgrade().is_some(),
-        "selected capture owns original writer material"
-    );
-    assert!(ledger.report()?.observed_bytes > 0);
     drop(f);
     assert!(captured.lookup(&key)?.is_some());
     drop(captured);
-    assert!(weak.upgrade().is_none());
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -207,7 +194,6 @@ fn original_query_publication_rejects_foreign_ledger_stale_source_and_equal_othe
     );
     assert_eq!(f.count("transcript_entries")?, 0);
     assert_eq!(f.count("input_mutation_receipts")?, 0);
-    assert_eq!(foreign.report()?.observed_bytes, 0);
     let InputMutationExecution::Committed { value, .. } = commit(&f, &prepared, &ledger, &source)?
     else {
         anyhow::bail!("first original source");
@@ -245,7 +231,6 @@ fn original_query_publication_rejects_foreign_ledger_stale_source_and_equal_othe
         0
     );
     drop((original, equal_other_base, source, value, request));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -258,7 +243,6 @@ fn original_query_publication_receipt_fault_rolls_back_and_preserves_prepared_ba
     let source = original
         .original_query_source()?
         .context("original source")?;
-    let before = ledger.report()?.observed_bytes;
     f.db.connection()?.execute_batch(
         "CREATE TRIGGER reject_query_receipt BEFORE INSERT ON input_mutation_receipts BEGIN SELECT RAISE(ABORT,'query receipt fault'); END;",
     )?;
@@ -278,7 +262,6 @@ fn original_query_publication_receipt_fault_rolls_back_and_preserves_prepared_ba
     }
     assert_eq!(f.transcript_birth_count()?, 0);
     assert_eq!(f.birth_cursor()?, None);
-    assert_eq!(ledger.report()?.observed_bytes, before);
     assert_eq!(
         original
             .capture_for_request(&request)?
@@ -288,7 +271,6 @@ fn original_query_publication_receipt_fault_rolls_back_and_preserves_prepared_ba
         0
     );
     drop((original, source, request));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 

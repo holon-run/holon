@@ -40,20 +40,10 @@ pub(super) struct RunningFrontierRow {
 pub(super) fn prepare_frontier_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    material: &mut read_preparation::TaskReadMaterial<'_>,
 ) -> Result<Vec<RunningFrontierRow>> {
-    let (count, bytes): (usize, usize) = tx.query_row(
-        &format!(
-            "SELECT COUNT(*),COALESCE(SUM(length(CAST(m.evidence_id AS BLOB))+
-                length(CAST(t.task_id AS BLOB))+128),0) {FRONTIER}"
-        ),
-        params![scope.agent_id, scope.identity_incarnation],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    material.charge_ids(bytes, count)?;
     let mut statement = tx.prepare(&frontier_select())?;
     let mut rows = statement.query(params![scope.agent_id, scope.identity_incarnation])?;
-    let mut frontier = Vec::with_capacity(count);
+    let mut frontier = Vec::new();
     while let Some(row) = rows.next()? {
         frontier.push(RunningFrontierRow {
             source_id: row.get(0)?,
@@ -98,7 +88,6 @@ pub(super) fn observe_tx(
     _scope: &InputEvidenceScope,
     _seed: Option<&str>,
     _fixed: &[super::super::episode_snapshot::task_checkpoint::TaskContinuityCheckpoint],
-    _charge: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<TaskRunningSourceCoverage> {
     Ok(TaskRunningSourceCoverage::default())
 }

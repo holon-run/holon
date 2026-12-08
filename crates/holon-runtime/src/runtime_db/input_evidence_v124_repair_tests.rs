@@ -18,6 +18,7 @@ use holon_domain::{TurnRecord, TurnTerminalKind, TurnTerminalSummary};
 /// fixed-seed admission path the migration has to keep consistent.
 fn bind_agent_a(db: &RuntimeDb) -> Result<()> {
     db.transaction(|tx| {
+        crate::runtime_db::migrations::recreate_retired_pre_v133_tables_for_test(tx)?;
         upsert_agent_identity_tx(tx, &identity())?;
         upsert_agent_state_tx(tx, &AgentState::new("agent-a"))?;
         tx.execute_batch(

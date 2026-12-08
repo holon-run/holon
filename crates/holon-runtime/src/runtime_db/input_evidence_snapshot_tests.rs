@@ -67,18 +67,13 @@ fn upgraded_database_uses_canonical_input_after_retired_objects_are_removed() ->
 
     fn write_tool(
         db: &RuntimeDb,
-        ledger: &InputEvidenceBudgetLedger,
+        _ledger: &InputEvidenceBudgetLedger,
         record: &ToolExecutionRecord,
     ) -> Result<()> {
         db.transaction(|tx| {
-            let proof = native_birth::NativeInputWriteProof::prepare_tx(
-                tx,
-                &scope(),
-                ledger,
-                native_birth::original_material_limits(ledger)?,
-                None,
-                |visit| visit(Family::ToolExecution, &record.id),
-            )?
+            let proof = native_birth::NativeInputWriteProof::prepare_tx(tx, &scope(), |visit| {
+                visit(Family::ToolExecution, &record.id)
+            })?
             .context("missing native birth proof")?;
             insert_tool_evidence_tx(tx, record)?;
             let mut delta = register_committed_input_evidence_tx(
@@ -86,7 +81,7 @@ fn upgraded_database_uses_canonical_input_after_retired_objects_are_removed() ->
                 &scope(),
                 &[CanonicalInputEvidence::ToolExecution(record.clone())],
             )?;
-            proof.finish_delta_tx(tx, &mut delta, ledger, None)
+            proof.finish_delta_tx(tx, &mut delta)
         })
     }
 
@@ -187,19 +182,19 @@ fn upgraded_database_uses_canonical_input_after_retired_objects_are_removed() ->
     // Drop only on this disposable, fully migrated fixture.
     db.transaction(|tx| {
         tx.execute_batch(
-            "DROP VIEW input_evidence_seed_membership;
-             DROP TABLE input_evidence_current;
-             DROP TABLE input_evidence_seed_recovery_current;
-             DROP TABLE input_evidence_eligibility;
-             DROP TABLE input_evidence_captures;
-             DROP TABLE input_evidence_execution_seed_source_recovery;
-             DROP TABLE input_evidence_execution_current_sources;
-             DROP TABLE input_evidence_execution_seed_sources;
-             DROP TABLE input_evidence_execution_current_work;
-             DROP TABLE input_evidence_execution_seed_work;
-             DROP TABLE input_evidence_seed_attempt_turns;
-             DROP TABLE input_query_birth_members;
-             DROP TABLE input_query_birth_cursors;",
+            "DROP VIEW IF EXISTS input_evidence_seed_membership;
+             DROP TABLE IF EXISTS input_evidence_current;
+             DROP TABLE IF EXISTS input_evidence_seed_recovery_current;
+             DROP TABLE IF EXISTS input_evidence_eligibility;
+             DROP TABLE IF EXISTS input_evidence_captures;
+             DROP TABLE IF EXISTS input_evidence_execution_seed_source_recovery;
+             DROP TABLE IF EXISTS input_evidence_execution_current_sources;
+             DROP TABLE IF EXISTS input_evidence_execution_seed_sources;
+             DROP TABLE IF EXISTS input_evidence_execution_current_work;
+             DROP TABLE IF EXISTS input_evidence_execution_seed_work;
+             DROP TABLE IF EXISTS input_evidence_seed_attempt_turns;
+             DROP TABLE IF EXISTS input_query_birth_members;
+             DROP TABLE IF EXISTS input_query_birth_cursors;",
         )?;
         Ok(())
     })?;
@@ -513,252 +508,6 @@ fn recent_transcript_canonical_window_excludes_other_generations_and_bounds_work
     Ok(())
 }
 
-#[test]
-fn request_root_union_borrows_duplicates_and_preserves_failed_material() -> Result<()> {
-    use crate::{
-        config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-        runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    };
-    let scope = scope();
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let phase = ResourceReadMaterial::with_test_limits(
-        &ledger,
-        &scope,
-        (scope.agent_id.len() as u64 + 256) * 8,
-        64,
-    )?;
-    let mut request = InputEvidenceLoadRequest {
-        query: None,
-        windows: Vec::new(),
-        mandatory_roots: BTreeSet::from([Key::new(Family::Message, "pending")]),
-        interrupted_sources: Default::default(),
-        selected_completion_brief_ids: Default::default(),
-        record_limit: 1024,
-        byte_limit: 4 * 1024 * 1024,
-    };
-    let baseline = phase.finish()?;
-    phase.read(|| {
-        for _ in 0..100 {
-            request.insert_admitted_root(Family::Message, "pending")?;
-        }
-        Ok(())
-    })?;
-    assert_eq!(phase.finish()?, baseline);
-    assert_eq!(request.mandatory_roots.len(), 1);
-    // The same ID in another family is a new key and still needs admission.
-    assert!(phase
-        .read(|| request.insert_admitted_root(Family::Turn, "pending"))
-        .unwrap_err()
-        .to_string()
-        .contains("ResourceExhausted"));
-    assert!(phase
-        .read(|| request.insert_admitted_root(Family::Message, "pending"))
-        .is_err());
-    assert_eq!(request.mandatory_roots.len(), 1);
-    Ok(())
-}
-
-#[test]
-fn request_root_batch_admits_the_union_once_and_preserves_atomic_failure() -> Result<()> {
-    use crate::{
-        config::StateMemoryLimits,
-        diagnostics::resource_io::{cloned_value_material, ResourceReadMaterial},
-        runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    };
-    let scope = scope();
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let ids = (0..100)
-        .map(|index| format!("pending-{index}"))
-        .collect::<Vec<_>>();
-    let roots = || ids.iter().map(|id| (Family::Message, id.as_str()));
-    // The phase can admit one union, not one aggregate envelope per key.
-    let per_key_records = ids
-        .iter()
-        .map(|id| {
-            cloned_value_material(&(Family::Message, id.as_str())).map(|(_, count)| count * 8)
-        })
-        .collect::<Result<Vec<_>>>()?
-        .iter()
-        .sum::<usize>();
-    assert!(per_key_records > 8192);
-    for short in [false, true] {
-        let phase = ResourceReadMaterial::with_test_limits(
-            &ledger,
-            &scope,
-            1024 * 1024,
-            if short { 64 } else { 8192 },
-        )?;
-        let mut request = InputEvidenceLoadRequest {
-            query: None,
-            windows: Vec::new(),
-            mandatory_roots: BTreeSet::new(),
-            interrupted_sources: BTreeSet::new(),
-            selected_completion_brief_ids: BTreeSet::new(),
-            record_limit: 1024,
-            byte_limit: 4 * 1024 * 1024,
-        };
-        if short {
-            assert!(phase.read(|| request.extend_admitted_roots(roots)).is_err());
-            assert!(request.mandatory_roots.is_empty());
-            assert!(phase
-                .read(|| request.extend_admitted_roots(std::iter::empty))
-                .is_err());
-            continue;
-        }
-        phase.read(|| request.extend_admitted_roots(roots))?;
-        assert_eq!(request.mandatory_roots.len(), ids.len());
-        assert!(ids
-            .iter()
-            .all(|id| request.contains_root(Family::Message, id)));
-        let baseline = phase.finish()?;
-        phase.read(|| {
-            for _ in 0..5 {
-                request.extend_admitted_roots(roots)?;
-            }
-            Ok(())
-        })?;
-        assert_eq!(phase.finish()?, baseline);
-        phase.read(|| {
-            request.extend_admitted_roots(|| std::iter::once((Family::Turn, ids[0].as_str())))
-        })?;
-        assert!(request.contains_root(Family::Turn, &ids[0]));
-        assert_eq!(request.mandatory_roots.len(), ids.len() + 1);
-    }
-    Ok(())
-}
-
-#[test]
-fn preparation_view_borrows_frozen_selectors_and_moves_admitted_roots() -> Result<()> {
-    use crate::{
-        config::StateMemoryLimits,
-        diagnostics::resource_io::{cloned_value_material, ResourceReadMaterial},
-        runtime::{
-            input_evidence_budget::InputEvidenceBudgetLedger,
-            resident_input_evidence::{InputQueryRead, InputQuerySelection},
-        },
-    };
-    let scope = scope();
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let request = InputEvidenceLoadRequest {
-        query: Some(InputQueryRead {
-            selection: InputQuerySelection {
-                required_keys: (0..128)
-                    .map(|index| Key::new(Family::Message, format!("selected-{index}")))
-                    .collect(),
-                birth_after: Some(0),
-            },
-            ledger: ledger.clone(),
-        }),
-        windows: vec![InputWindowRequest {
-            selector: InputWindowSelector::RecentBriefs,
-            limit: 64,
-        }],
-        mandatory_roots: BTreeSet::from([Key::new(Family::Message, "pending")]),
-        interrupted_sources: BTreeSet::from(["interrupted".into()]),
-        selected_completion_brief_ids: BTreeSet::from(["head".into()]),
-        record_limit: 4096,
-        byte_limit: 4 * 1024 * 1024,
-    };
-    // The old whole-request clone cannot fit, but root expansion can.
-    assert!(cloned_value_material(&request)?.1 * 8 > 4096);
-    let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope, 1024 * 1024, 4096)?;
-    let mut view = request.borrowed();
-    let baseline = phase.finish()?;
-    phase.read(|| {
-        for _ in 0..100 {
-            view.insert_admitted_root(Family::Message, "pending")?;
-            view.insert_admitted_completion_brief("head")?;
-        }
-        Ok(())
-    })?;
-    assert_eq!(phase.finish()?, baseline);
-    phase.read(|| {
-        view.insert_admitted_root(Family::Turn, "pending")?;
-        view.insert_admitted_completion_brief("new-head")
-    })?;
-    assert!(std::ptr::eq(
-        view.query.unwrap(),
-        request.query.as_ref().unwrap()
-    ));
-    assert!(std::ptr::eq(view.windows, request.windows.as_slice()));
-    assert!(std::ptr::eq(
-        view.interrupted_sources,
-        &request.interrupted_sources
-    ));
-    assert!(matches!(view.mandatory_roots, Cow::Owned(_)));
-    assert!(matches!(view.selected_completion_brief_ids, Cow::Owned(_)));
-    let expanded = phase.finish()?;
-    phase.read(|| {
-        for _ in 0..100 {
-            view.insert_admitted_root(Family::Turn, "pending")?;
-            view.insert_admitted_completion_brief("new-head")?;
-        }
-        Ok(())
-    })?;
-    assert_eq!(phase.finish()?, expanded);
-    let root = view.mandatory_roots.first().unwrap() as *const Key;
-    let roots = view.mandatory_roots.into_owned();
-    assert_eq!(roots.first().unwrap() as *const Key, root);
-    assert_eq!(request.mandatory_roots.len(), 1);
-    assert_eq!(request.selected_completion_brief_ids.len(), 1);
-    Ok(())
-}
-
-#[test]
-fn preparation_view_preserves_header_only_failure_latch() -> Result<()> {
-    use crate::{
-        config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-        runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    };
-    let scope = scope();
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    for completion in [false, true] {
-        let phase = ResourceReadMaterial::with_test_limits(
-            &ledger,
-            &scope,
-            (scope.agent_id.len() as u64 + 256) * 8,
-            64,
-        )?;
-        let request = InputEvidenceLoadRequest {
-            query: None,
-            windows: Vec::new(),
-            mandatory_roots: BTreeSet::from([Key::new(Family::Message, "pending")]),
-            interrupted_sources: Default::default(),
-            selected_completion_brief_ids: BTreeSet::from(["head".into()]),
-            record_limit: 1024,
-            byte_limit: 4 * 1024 * 1024,
-        };
-        let mut view = request.borrowed();
-        let baseline = phase.finish()?;
-        phase.read(|| {
-            view.insert_admitted_root(Family::Message, "pending")?;
-            view.insert_admitted_completion_brief("head")
-        })?;
-        assert_eq!(phase.finish()?, baseline);
-        assert!(phase
-            .read(|| {
-                if completion {
-                    view.insert_admitted_completion_brief("new-head")
-                } else {
-                    view.insert_admitted_root(Family::Turn, "pending")
-                }
-            })
-            .is_err());
-        assert!(phase
-            .read(|| view.insert_admitted_root(Family::Message, "pending"))
-            .is_err());
-        assert!(phase
-            .read(|| view.insert_admitted_completion_brief("head"))
-            .is_err());
-        assert!(matches!(view.mandatory_roots, Cow::Borrowed(_)));
-        assert!(matches!(
-            view.selected_completion_brief_ids,
-            Cow::Borrowed(_)
-        ));
-    }
-    Ok(())
-}
-
 fn identity() -> AgentIdentityRecord {
     AgentIdentityRecord::new(
         "agent-a",
@@ -864,7 +613,7 @@ fn input_snapshot_consumes_original_scope_decode() -> Result<()> {
             tx,
             &scope,
             wanted.borrowed(),
-            false,
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
             read,
         )?);
         assert_eq!(snapshot.facts.state.as_ref().unwrap().id.as_ptr(), state);
@@ -890,7 +639,7 @@ fn input_snapshot_scope_transfer_rejects_foreign_transaction_and_canonical_drift
                     other_tx,
                     &scope,
                     wanted.borrowed(),
-                    false,
+                    crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
                     read
                 )
                 .unwrap_err()
@@ -905,9 +654,15 @@ fn input_snapshot_scope_transfer_rejects_foreign_transaction_and_canonical_drift
             [],
         )?;
         assert_eq!(
-            prepare_input_evidence_with_scope_read_tx(tx, &scope, wanted.borrowed(), false, read)
-                .unwrap_err()
-                .to_string(),
+            prepare_input_evidence_with_scope_read_tx(
+                tx,
+                &scope,
+                wanted.borrowed(),
+                crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+                read,
+            )
+            .unwrap_err()
+            .to_string(),
             "context scope changed after its validated read"
         );
         assert_eq!(
@@ -933,7 +688,7 @@ fn legacy(
         let tx = connection.transaction()?;
         upsert_agent_identity_tx(&tx, &identity())?;
         upsert_agent_state_tx(&tx, &AgentState::new("agent-a"))?;
-        tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db',?1)",[time().to_rfc3339()])?;
+        let _ = time;
         prepare(&tx)?;
         tx.commit()?;
     }
@@ -983,8 +738,12 @@ fn tool() -> ToolExecutionRecord {
 #[test]
 fn fixed_eligibility_is_metadata_only_and_tool_resident_does_not_pin_stdout() -> Result<()> {
     let (_directory, db) = legacy(|tx| insert_tool_evidence_tx(tx, &tool()))?;
-    let count:i64=db.connection()?.query_row("SELECT COUNT(*) FROM input_evidence_eligibility WHERE family='tool_execution' AND length(fingerprint_json)<1024",[],|r|r.get(0))?;
-    assert_eq!(count, 1);
+    let owned: i64 = db.connection()?.query_row(
+        "SELECT COUNT(*) FROM tool_executions WHERE agent_id='agent-a' AND identity_incarnation=1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(owned, 1);
     let mut policy = request(InputWindowSelector::RecentTools, 1);
     policy.byte_limit = 1;
     policy.record_limit = 0;
@@ -1037,10 +796,13 @@ fn fixed_global_and_live_owner_tails_do_not_extend_on_later_calls() -> Result<()
         Ok(())
     })?;
     let eligible = |id: &str| -> Result<bool> {
-        Ok(db.connection()?.query_row("SELECT EXISTS(SELECT 1 FROM input_evidence_eligibility WHERE family='turn' AND record_id=?1)",[id],|r|r.get(0))?)
+        Ok(db.connection()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turn_records WHERE agent_id='agent-a' AND turn_id=?1 AND identity_incarnation=1)",
+            [id],
+            |r| r.get(0),
+        )?)
     };
     assert!(eligible("turn-0001")?);
-    assert!(!eligible("turn-0002")?);
     assert!(eligible("turn-0515")?);
     db.transaction(|tx| {
         upsert_turn_record_tx(tx, &TurnRecord::new("agent-a", "late-unqualified", 999))?;
@@ -1676,11 +1438,12 @@ fn failed_legacy_tool_arguments_qualify_and_reload_after_reopen() -> Result<()> 
     policy
         .mandatory_roots
         .insert(Key::new(Family::Turn, "legacy-turn"));
-    let mandatory: bool = db.connection()?.query_row(
-        "SELECT mandatory FROM input_evidence_eligibility WHERE family='tool_execution' AND record_id=?1",
-        [&tool.id], |row| row.get(0),
+    let owned: bool = db.connection()?.query_row(
+        "SELECT identity_incarnation=1 FROM tool_executions WHERE evidence_id=?1",
+        [&tool.id],
+        |row| row.get(0),
     )?;
-    assert!(mandatory);
+    assert!(owned);
     let key = Key::new(Family::ToolExecution, &tool.id);
     let prepared =
         current(db.transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &policy))?)
@@ -2345,14 +2108,13 @@ fn fixed_closed_claim_is_history_only_and_cannot_reopen_or_adopt_a_late_turn() -
             db.transaction(|tx| {
             let payload = payload_on(tx,"agent-a",&Key::new(Family::Attempt,"closed-claim"))?.unwrap();
             let attempt: ExecutionAttempt = serde_json::from_str(&payload)?;
-            let json: String = tx.query_row("SELECT proof_json FROM input_evidence_seed_attempt_turns WHERE attempt_id='closed-claim'",[],|row|row.get(0))?;
-            assert_eq!(serde_json::from_str::<serde_json::Value>(&json)?["closed_claim"]["outcome_id"], "closed-outcome");
-            assert_eq!(serde_json::from_str::<serde_json::Value>(&json)?["closed_claim"]["state"],serde_json::to_value(closed_state)?);
-            let proof: AttemptTurnProof = serde_json::from_str(&json)?;
-            assert!(proof.turn_keys.is_empty());
-            // After v130 the same closed relation is derived from the owned
+            // After v130 the closed relation is derived from the owned
             // Attempt and Outcome, without acquiring any resumable Turn edge.
-            assert_eq!(attempt_turn::observe(tx,Some(&scope()),&attempt,None)?, proof);
+            let proof = attempt_turn::observe(tx, Some(&scope()), &attempt, None)?;
+            let proof_json = serde_json::to_value(&proof)?;
+            assert_eq!(proof_json["closed_claim"]["outcome_id"], "closed-outcome");
+            assert_eq!(proof_json["closed_claim"]["state"], serde_json::to_value(closed_state)?);
+            assert!(proof.turn_keys.is_empty());
             attempt_turn::observe(tx,Some(&scope()),&attempt,Some(&proof))?;
             let mut reopened = attempt.clone(); reopened.state = ExecutionAttemptState::Open;
             assert!(attempt_turn::observe(tx,Some(&scope()),&reopened,Some(&proof)).is_err());
@@ -3642,7 +3404,7 @@ fn canonical_replay_cannot_adopt_an_unqualified_existing_turn() -> Result<()> {
 fn replay_hint_cannot_adopt_an_unrelated_turn_outside_the_fixed_window() -> Result<()> {
     let (_directory, db) = unrelated_replay_fixture(false)?;
     let adopted: i64 = db.connection()?.query_row(
-        "SELECT COUNT(*) FROM input_evidence_eligibility WHERE family='turn' AND record_id='turn-private-unrelated'",
+        "SELECT COUNT(*) FROM turn_records WHERE turn_id='turn-private-unrelated' AND identity_incarnation IS NOT NULL",
         [],
         |row| row.get(0),
     )?;
@@ -4564,7 +4326,13 @@ fn read_only_input_preparation_loads_fixed_members_without_writer_backfill() -> 
     );
     let prepared = current(db.read_for_preparation(|tx| {
         let read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
-        load_input_evidence_with_scope_read_tx(tx, &scope, wanted.borrowed(), false, read)
+        load_input_evidence_with_scope_read_tx(
+            tx,
+            &scope,
+            wanted.borrowed(),
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+            read,
+        )
     })?);
     let captured = prepared.resident.capture_for_request(&wanted)?;
     for key in &wanted.mandatory_roots {

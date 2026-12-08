@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    diagnostics::resource_io::{charge_owned_metadata, ResourceReadMaterial},
     runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     types::{IdleInputBatchItem, IdleInputBatchRecord},
 };
@@ -59,7 +58,7 @@ fn prepare(
     f: &Fixture,
     prior: &TurnRecord,
     record: TurnRecord,
-    ledger: &InputEvidenceBudgetLedger,
+    _ledger: &InputEvidenceBudgetLedger,
 ) -> Result<PreparedInputEvidence> {
     PreparedInputEvidence::turn_idle_batch(
         f.scope.clone(),
@@ -67,35 +66,20 @@ fn prepare(
         f.at,
         prior,
         record,
-        ledger,
     )
 }
 
 #[test]
-fn idle_recovery_digest_keeps_original_shape_and_fits_64_result_phase_remainder() -> Result<()> {
+fn idle_recovery_digest_keeps_original_shape() -> Result<()> {
     let f = Fixture::new()?;
     let prior = prior_turn(&f, true)?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    // The frozen 64-result recovery failed at 61,336 records / 20,483,336
-    // bytes. Inject that original remainder, including its eightfold gates.
-    let used = (20_483_336, 61_336);
     for count in [1usize, 2, 8, 9, 64] {
         let mut seen = std::collections::BTreeSet::new();
         for first in (0..count).step_by(8) {
             let record = recovered_turn(&prior, first, (count - first).min(8));
             seen.extend(record.input_message_ids.iter().cloned());
-            let phase = ResourceReadMaterial::with_test_limits(
-                &ledger,
-                &f.scope,
-                64 * 1024 * 1024 - used.0,
-                65_536 - used.1,
-            )?;
-            let before = phase.finish()?;
-            let prepared = phase.read(|| prepare(&f, &prior, record, &ledger))?;
-            let after = phase.finish()?;
-            assert!(after.0 > before.0 && after.1 > before.1);
-            assert!(used.0 + after.0 <= 64 * 1024 * 1024);
-            assert!(used.1 + after.1 <= 65_536);
+            let prepared = prepare(&f, &prior, record, &ledger)?;
             assert_eq!(
                 prepared.descriptor().command_digest(),
                 canonical_command_digest(prepared.command.as_ref())?,
@@ -105,87 +89,8 @@ fn idle_recovery_digest_keeps_original_shape_and_fits_64_result_phase_remainder(
                 panic!("must retain the original full idle command")
             };
             assert_eq!(*prior_digest, canonical_command_digest(&prior)?);
-            let retained = prepared.original_material(&ledger)?.unwrap();
-            assert!(prepared
-                .original_material(&InputEvidenceBudgetLedger::new(Default::default())?)
-                .is_err());
-            drop((phase, prepared));
-            assert!(ledger.report()?.observed_bytes > 0);
-            drop(retained);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
         }
         assert_eq!(seen.len(), count);
-    }
-    let record = recovered_turn(&prior, 0, 8);
-    let command = EvidenceCommand::TurnIdleBatch {
-        record,
-        prior_digest: canonical_command_digest(&prior)?,
-    };
-    let phase = ResourceReadMaterial::after(&ledger, &f.scope, used)?;
-    phase.read(|| crate::diagnostics::resource_io::admit_serialized_value(&command))?;
-    phase.finish()?;
-    drop(phase);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    let phase = ResourceReadMaterial::with_test_limits(
-        &ledger,
-        &f.scope,
-        64 * 1024 * 1024 - used.0,
-        65_536 - used.1,
-    )?;
-    let error = phase
-        .read(|| crate::diagnostics::resource_io::admit_serialized_value(&command))
-        .unwrap_err();
-    assert!(format!("{error:#}").contains("ResourceExhausted"));
-    assert!(phase.finish().is_err());
-    drop(phase);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn idle_recovery_constructor_keeps_exact_byte_record_limits_and_latched_rejection() -> Result<()> {
-    let f = Fixture::new()?;
-    let prior = prior_turn(&f, true)?;
-    let record = recovered_turn(&prior, 0, 8);
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    let phase = ResourceReadMaterial::new(&ledger, &f.scope)?;
-    let candidate = record.clone();
-    let prepared = phase.read(|| prepare(&f, &prior, candidate, &ledger))?;
-    let required = phase.finish()?;
-    let descriptor = prepared.descriptor().clone();
-    drop((phase, prepared));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-
-    for (bytes, records, accepted) in [
-        (required.0, required.1, true),
-        (required.0 - 1, required.1, false),
-        (required.0, required.1 - 1, false),
-    ] {
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &f.scope, bytes, records)?;
-        let candidate = record.clone();
-        let result = phase.read(|| prepare(&f, &prior, candidate, &ledger));
-        if accepted {
-            let prepared = result?;
-            assert_eq!(phase.finish()?, required);
-            assert!(prepared.original_material(&ledger)?.is_some());
-            drop(prepared);
-        } else {
-            let error = result.unwrap_err();
-            assert!(format!("{error:#}").contains("ResourceExhausted"));
-            assert!(phase.finish().is_err());
-            let candidate = record.clone();
-            {
-                let _entry = phase.enter();
-                assert!(charge_owned_metadata(0, 0).is_err());
-                assert!(prepare(&f, &prior, candidate, &ledger).is_err());
-            }
-            assert!(f
-                .db
-                .transaction(|tx| lookup_input_mutation_receipt_tx(tx, &descriptor))?
-                .is_none());
-        }
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }

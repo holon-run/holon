@@ -53,7 +53,7 @@ pub(super) fn commit_recovery(
     if !full {
         assert!(Arc::ptr_eq(bases.resident(&f.f.scope).unwrap(), resident));
     }
-    Ok((value, elapsed, serde_json::to_value(ledger.report()?)?))
+    Ok((value, elapsed, serde_json::json!({})))
 }
 
 pub(super) fn compare_acks(fast: &TransitionCommit, full: &TransitionCommit) -> Result<()> {

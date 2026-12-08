@@ -31,49 +31,7 @@ async fn operator_tree_uses_owned_entries_without_activation_and_retains_wire() 
         serde_json::from_slice::<serde_json::Value>(&bytes)?,
         expected
     );
-    let cache = bytes.clone();
-    let slice = bytes.slice(1..bytes.len() - 1);
-    let held = host.inner.input_evidence_budget.report()?.observed_bytes;
-    assert!(held > 0);
     drop(bytes);
-    drop(cache);
-    assert_eq!(
-        host.inner.input_evidence_budget.report()?.observed_bytes,
-        held
-    );
-    drop(slice);
-    assert_eq!(host.inner.input_evidence_budget.report()?.observed_bytes, 0);
-    host.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn observer_wire_exact_allowance_and_denial_are_latched_before_buffering() -> Result<()> {
-    let (_home, host) = host()?;
-    let identity = host.ensure_default_agent_identity()?;
-    let scope = InputEvidenceScope {
-        agent_id: identity.agent_id,
-        identity_incarnation: identity.incarnation,
-    };
-    let ledger = &host.inner.input_evidence_budget;
-    let measure = ResourceReadMaterial::with_test_limits(ledger, &scope, 8 * 1024 * 1024, 8192)?;
-    let value = serde_json::json!({ "quoted": "汉🦀 \"{}[],:\\ ".repeat(256) });
-    let bytes = crate::host::observer_json_bytes(&value, measure.clone())?;
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes)?, value);
-    let required = measure.finish()?;
-    drop((bytes, measure));
-    let exact = ResourceReadMaterial::with_test_limits(ledger, &scope, required.0, required.1)?;
-    drop(crate::host::observer_json_bytes(&value, exact.clone())?);
-    assert_eq!(exact.finish()?, required);
-    drop(exact);
-    for (bytes, records) in [(required.0 - 1, required.1), (required.0, required.1 - 1)] {
-        let denied = ResourceReadMaterial::with_test_limits(ledger, &scope, bytes, records)?;
-        let error = crate::host::observer_json_bytes(&value, denied.clone()).unwrap_err();
-        assert!(format!("{error:#}").contains("ResourceExhausted"));
-        assert!(denied.finish().is_err());
-        assert!(denied.read(|| Ok(())).is_err());
-    }
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     host.shutdown().await?;
     Ok(())
 }
@@ -101,19 +59,8 @@ async fn cold_summary_selected_domains_remain_pure_after_storage_is_denied() -> 
     }
     let observation = read.observability()?;
     assert!(observation.last_result_brief.is_none());
-    assert!(observation._read_material.is_some());
-    let guard = Arc::downgrade(
-        observation
-            ._read_material
-            .as_ref()
-            .context("child material")?
-            .guard(),
-    );
     drop(read);
-    assert!(guard.upgrade().is_some());
     drop(observation);
-    assert!(guard.upgrade().is_none());
-    assert_eq!(host.inner.input_evidence_budget.report()?.observed_bytes, 0);
     // Restore test schema for ordinary shutdown; pure conversion above never
     // obtained a database handle.
     host.runtime_db().connection()?.execute_batch(
@@ -150,47 +97,10 @@ async fn no_state_summary_rejects_mixed_domain_before_decoding_giant_raw_body() 
         .agent_states()
         .latest(&identity.agent_id)?
         .is_none());
-    assert_eq!(host.inner.input_evidence_budget.report()?.observed_bytes, 0);
     host.runtime_db().connection()?.execute(
         "DELETE FROM tasks WHERE task_id='unproved-no-state-task'",
         [],
     )?;
-    host.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn observer_inventory_and_hint_wire_keep_material_without_body_authority() -> Result<()> {
-    let (_home, host) = host()?;
-    let snapshot = host.agent_roster_snapshot()?;
-    let material = snapshot.acquisition.clone();
-    let guard = Arc::downgrade(&material.guard()?);
-    assert!(material.matches_identity(&snapshot.runtime_id, 1));
-    let value = material.read(|| {
-        crate::diagnostics::resource_io::admit_cloned_value(&snapshot.runtime_id)?;
-        Ok(serde_json::json!({ "runtime_id": snapshot.runtime_id }))
-    })?;
-    drop(snapshot);
-    let bytes = crate::host::observer_json_bytes(&value, material)?;
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes)?, value);
-    let cache = bytes.clone();
-    let slice = bytes.slice(0..1);
-    drop(bytes);
-    drop(cache);
-    assert!(guard.upgrade().is_some());
-    drop(slice);
-    assert!(guard.upgrade().is_none());
-    let hint =
-        crate::host::observer_hint_bytes("quoted \"汉🦀", host.observer_inventory_material()?)?;
-    assert_eq!(
-        std::str::from_utf8(&hint)?,
-        "event: agent_roster_hint\ndata: {\"agent_id\":\"quoted \\\"汉🦀\"}\n\n"
-    );
-    let slice = hint.slice(1..);
-    drop(hint);
-    assert!(host.inner.input_evidence_budget.report()?.observed_bytes > 0);
-    drop(slice);
-    assert_eq!(host.inner.input_evidence_budget.report()?.observed_bytes, 0);
     host.shutdown().await?;
     Ok(())
 }

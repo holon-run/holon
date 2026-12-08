@@ -1,9 +1,7 @@
 //! Scheduling observations follow the original summary DTO until serialization.
-use super::input_evidence_budget::{BudgetViewGuard, InputEvidenceBudgetLedger};
 use super::resident_scheduling::CapturedScheduling;
 use super::scheduling_output::{project_selected_scheduling_records, SchedulingReadMaterial};
 use super::*;
-use crate::diagnostics::resource_io::{self, ResourceReadMaterial};
 use crate::types::AgentPostureProjection;
 use std::ops::Deref;
 
@@ -14,8 +12,6 @@ pub struct OwnedAgentSummaryRead {
 }
 pub(crate) struct AgentSummaryReadMaterial {
     _scheduling: SchedulingReadMaterial,
-    _owned: Vec<Arc<BudgetViewGuard>>,
-    acquisition: Option<crate::diagnostics::resource_io::ResourceReadMaterial>,
     _resources: Option<super::resource_observation::InstructionResourceRead>,
 }
 struct SummaryWire {
@@ -28,47 +24,14 @@ impl AsRef<[u8]> for SummaryWire {
     }
 }
 impl OwnedAgentSummaryRead {
-    pub(crate) fn new(
-        summary: AgentSummary,
-        scheduling: SchedulingReadMaterial,
-        owned: Vec<Arc<BudgetViewGuard>>,
-    ) -> Self {
+    pub(crate) fn new(summary: AgentSummary, scheduling: SchedulingReadMaterial) -> Self {
         Self {
             summary,
             material: AgentSummaryReadMaterial {
                 _scheduling: scheduling,
-                _owned: owned,
-                acquisition: None,
                 _resources: None,
             },
         }
-    }
-
-    pub(crate) fn with_acquisition(
-        mut self,
-        acquisition: crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> Result<Self> {
-        acquisition.read(|| {
-            for child in &self.summary.active_children {
-                for guard in [
-                    child.observability._read_material.as_ref(),
-                    child.observability._source_material.as_ref(),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    crate::runtime_db::repositories::reserve_source_vec_slot(
-                        &mut self.material._owned,
-                    )?;
-                    self.material
-                        ._owned
-                        .push(super::agent_observation::retain_observation_guard(guard));
-                }
-            }
-            Ok(())
-        })?;
-        self.material.acquisition = Some(acquisition);
-        Ok(self)
     }
 
     pub(super) fn with_resources(
@@ -79,51 +42,8 @@ impl OwnedAgentSummaryRead {
         self
     }
 
-    pub(crate) fn with_fleet_inventory(
-        mut self,
-        inventory: &crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> Result<Self> {
-        anyhow::ensure!(
-            inventory.matches_identity(
-                &self.summary.identity.agent_id,
-                self.summary.identity.incarnation,
-            ),
-            "fleet Summary inventory scope differs"
-        );
-        let guard = inventory.guard()?;
-        inventory.read(|| {
-            crate::runtime_db::repositories::reserve_source_vec_slot(&mut self.material._owned)?;
-            self.material._owned.push(guard);
-            Ok(())
-        })?;
-        Ok(self)
-    }
-
     pub fn into_json_bytes(self) -> Result<tokio_util::bytes::Bytes> {
-        let acquisition = self
-            .material
-            .acquisition
-            .as_ref()
-            .context("Summary wire requires its original acquisition")?;
-        let bytes = acquisition.read(|| {
-            use crate::diagnostics::resource_io;
-            let size = usize::try_from(super::input_evidence_budget::serialized_bytes(
-                &self.summary,
-            )?)?;
-            resource_io::charge_owned_payload(u64::try_from(size)?)?;
-            resource_io::charge_owned_metadata(
-                u64::try_from(std::mem::size_of::<SummaryWire>() + 128)?,
-                1,
-            )?;
-            let mut bytes = vec![0; size];
-            let mut writer = std::io::Cursor::new(bytes.as_mut_slice());
-            serde_json::to_writer(&mut writer, &self.summary)?;
-            anyhow::ensure!(
-                usize::try_from(writer.position())? == size,
-                "Summary JSON size changed"
-            );
-            Ok(bytes)
-        })?;
+        let bytes = serde_json::to_vec(&self.summary)?;
         Ok(tokio_util::bytes::Bytes::from_owner(SummaryWire {
             bytes,
             _material: self.material,
@@ -199,11 +119,8 @@ impl RuntimeHandle {
         super::resource_observation::InstructionResourceRead,
     )> {
         let (read, identity, metadata) = self.roster_scheduler_from_root(root)?;
-        let resources = self.capture_instruction_resources(
-            root,
-            &self.inner.config_snapshot.load_full(),
-            &read.acquisition,
-        )?;
+        let resources =
+            self.capture_instruction_resources(root, &self.inner.config_snapshot.load_full())?;
         Ok((read, identity, metadata, resources))
     }
 
@@ -219,13 +136,8 @@ impl RuntimeHandle {
             .roster_query_from_root(root)?
             .context("Summary Current identity needs preparation")?;
         let read = self.capture_operator_scheduler_from_root(root, self.now())?;
-        let identity = read.acquisition.read(|| {
-            crate::diagnostics::resource_io::admit_cloned_value(&query.identity.as_ref())?;
-            Ok(AgentIdentityView::from_record(
-                &query.identity,
-                &self.inner.default_agent_id,
-            ))
-        })?;
+        let identity =
+            AgentIdentityView::from_record(&query.identity, &self.inner.default_agent_id);
         Ok((read, identity, query.scheduler))
     }
 
@@ -276,7 +188,6 @@ impl RuntimeHandle {
     pub(crate) async fn agent_tree_entry_read(
         &self,
         expected_identity: &crate::types::AgentIdentityRecord,
-        material: &ResourceReadMaterial,
     ) -> Result<crate::types::AgentListEntry> {
         self.check_roster_identity(expected_identity)?;
         let root = self
@@ -285,18 +196,17 @@ impl RuntimeHandle {
         let query = self
             .roster_query_from_root(&root)?
             .context("Summary Current identity needs preparation")?;
-        let posture = material.read(|| {
-            if let Some(posture) = crate::storage::derive_agent_posture_from_state(
-                &root.state,
-                query.scheduler.has_queued_input,
-            )? {
-                return Ok(posture);
+        let posture = match crate::storage::derive_agent_posture_from_state(
+            &root.state,
+            query.scheduler.has_queued_input,
+        )? {
+            Some(posture) => posture,
+            None => {
+                self.capture_operator_scheduler_from_root(&root, self.now())?
+                    .scheduling_posture
             }
-            Ok(self
-                .capture_operator_scheduler_from_root(&root, self.now())?
-                .scheduling_posture)
-        })?;
-        self.agent_list_entry_from_state(&root.state, &query.identity, posture, material)
+        };
+        self.agent_list_entry_from_state(&root.state, &query.identity, posture)
     }
 
     fn check_roster_identity(&self, identity: &crate::types::AgentIdentityRecord) -> Result<()> {
@@ -313,42 +223,33 @@ impl RuntimeHandle {
         agent: &AgentState,
         identity: &crate::types::AgentIdentityRecord,
         scheduling_posture: AgentPostureProjection,
-        material: &ResourceReadMaterial,
     ) -> Result<crate::types::AgentListEntry> {
-        material.read(|| {
-            let model = super::try_agent_model_list_summary_for_catalog(
-                &self.inner.config_snapshot.load_full().model_catalog,
-                agent,
-            )?;
-            let attached_workspaces = self
-                .inner
-                .runtime_db
-                .agent_secondary_workspace_list_entries(agent);
-            resource_io::admit_cloned_value(&(
-                identity,
-                &agent.current_run_id,
-                &agent.active_workspace_entry,
-                &attached_workspaces,
-            ))?;
-            Ok(crate::types::AgentListEntry {
-                observation: None,
-                identity: AgentIdentityView::from_record(identity, &self.inner.default_agent_id),
-                lifecycle: crate::runtime::agent_observation::read_lifecycle_hint(
-                    &agent.id,
-                    agent.status.clone(),
-                )?,
-                status: agent.status.clone(),
-                scheduling_posture,
-                pending: agent.pending,
-                current_run_id: agent.current_run_id.clone(),
-                waiting_reason: super::lightweight_agent_list_waiting_reason(agent),
-                model,
-                active_workspace_entry: agent
-                    .active_workspace_entry
-                    .clone()
-                    .map(crate::types::ActiveWorkspaceEntry::without_projection_metadata),
-                attached_workspaces,
-            })
+        let model = super::try_agent_model_list_summary_for_catalog(
+            &self.inner.config_snapshot.load_full().model_catalog,
+            agent,
+        )?;
+        let attached_workspaces = self
+            .inner
+            .runtime_db
+            .agent_secondary_workspace_list_entries(agent);
+        Ok(crate::types::AgentListEntry {
+            observation: None,
+            identity: AgentIdentityView::from_record(identity, &self.inner.default_agent_id),
+            lifecycle: holon_domain::AgentLifecycleHint::from_status(
+                &agent.id,
+                agent.status.clone(),
+            ),
+            status: agent.status.clone(),
+            scheduling_posture,
+            pending: agent.pending,
+            current_run_id: agent.current_run_id.clone(),
+            waiting_reason: super::lightweight_agent_list_waiting_reason(agent),
+            model,
+            active_workspace_entry: agent
+                .active_workspace_entry
+                .clone()
+                .map(crate::types::ActiveWorkspaceEntry::without_projection_metadata),
+            attached_workspaces,
         })
     }
 
@@ -356,22 +257,7 @@ impl RuntimeHandle {
         &self,
         selected: CapturedScheduling,
     ) -> Result<(Vec<ExternalTriggerSummary>, SchedulingReadMaterial)> {
-        let ledger: &InputEvidenceBudgetLedger = &self.inner.input_evidence_budget;
-        let limits = ledger.limits();
-        let (timers, triggers, material) = project_selected_scheduling_records(
-            selected,
-            0,
-            ledger,
-            usize::try_from(
-                limits
-                    .history_per_agent_bytes
-                    .checked_add(limits.pending_per_agent_bytes)
-                    .context("summary Scheduling byte limit overflow")?,
-            )?,
-            usize::try_from(limits.record_limit)?,
-            (0, 0),
-            Vec::new(),
-        )?;
+        let (timers, triggers, material) = project_selected_scheduling_records(selected, 0)?;
         debug_assert!(timers.is_empty());
         // Only the final public scalar subset is copied; the body stays shared.
         Ok((

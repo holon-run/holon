@@ -8,7 +8,6 @@ use std::{future::Future, pin::Pin};
 pub(super) struct MessageDispatchPlan {
     pub(super) prior_closure: ClosureDecision,
     pub(super) task: Result<Option<TaskRecord>>,
-    pub(super) _task_budget: Option<Arc<input_evidence_budget::BudgetViewGuard>>,
     pub(super) continuation_trigger: Option<ContinuationTrigger>,
     pub(super) continuation_resolution: Option<ContinuationResolution>,
     pub(super) model_turn_allowed: bool,
@@ -134,35 +133,13 @@ impl RuntimeHandle {
         } else {
             None
         };
-        // The plan's Task copy outlives this selected capture in ScheduledMessage.
-        // Reserve before parsing/copying either original metadata or fallback.
-        let budget = if matches!(
-            message.kind,
-            MessageKind::TaskStatus | MessageKind::TaskResult
-        ) {
-            let _limits = self.inner.input_evidence_budget.limits();
-            let (bytes, _records) = super::task_reads::dispatch_plan_material(message, task)?;
-
-            Some(self.inner.input_evidence_budget.register_owned_bytes(
-                &tasks.scope,
-                input_evidence_budget::InputMemoryCategory::Pins,
-                input_evidence_budget::OwnedBytesEstimate {
-                    payload_bytes: bytes,
-                    metadata_estimate_bytes: 0,
-                },
-            )?)
-        } else {
-            None
-        };
-        let mut plan = self.build_message_dispatch_plan_with_waits(
+        self.build_message_dispatch_plan_with_waits(
             message,
             prior_closure,
             scheduler_state,
             &waits,
             task,
-        )?;
-        plan._task_budget = budget;
-        Ok(plan)
+        )
     }
 
     fn build_message_dispatch_plan_with_waits(
@@ -280,7 +257,6 @@ impl RuntimeHandle {
         Ok(MessageDispatchPlan {
             prior_closure,
             task,
-            _task_budget: None,
             continuation_trigger,
             continuation_resolution,
             model_turn_allowed,
@@ -448,7 +424,6 @@ impl RuntimeHandle {
             continuation_trigger,
             continuation_resolution,
             execution_admission_provenance,
-            _task_budget,
             task_result_replay,
             ..
         } = plan;
@@ -642,12 +617,7 @@ impl RuntimeHandle {
             let read = owner
                 .prepare_scheduler_read(None, Default::default(), Default::default(), self.now())
                 .await?;
-            Self::closure_decision_from_projection(
-                &read.state,
-                &read.projection,
-                None,
-                &read.acquisition,
-            )?
+            Self::closure_decision_from_projection(&read.state, &read.projection, None)?
         };
         {
             use crate::memory::episode_transition::{
@@ -771,15 +741,6 @@ impl RuntimeHandle {
         let Some(selected) = work.work_item(work_item_id)? else {
             return Ok(None);
         };
-        let _owned = self.inner.input_evidence_budget.register_owned_bytes(
-            &work.scope,
-            super::input_evidence_budget::InputMemoryCategory::Candidate,
-            super::input_evidence_budget::OwnedBytesEstimate {
-                payload_bytes: super::input_evidence_budget::serialized_bytes(selected)?
-                    .saturating_mul(3),
-                metadata_estimate_bytes: 0,
-            },
-        )?;
         let mut record = selected.clone();
         if record.state != WorkItemState::Open {
             return Ok(None);

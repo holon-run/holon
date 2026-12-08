@@ -504,31 +504,6 @@ impl RuntimeHandle {
         seed: &ManagedWorktreeSeed,
     ) -> Result<()> {
         let mut mutation = self.begin_mutation().await?;
-        let scope = mutation.input_evidence_scope();
-        let limits = self.inner.input_evidence_budget.limits();
-        let request = crate::runtime_db::task_snapshot::TaskDomainLoadRequest {
-            recovery_at: None,
-            query: Default::default(),
-            capture: super::resident_task::TaskCaptureRequest::current(),
-            record_limit: usize::try_from(limits.record_limit)?,
-            byte_limit: usize::try_from(
-                limits
-                    .history_per_agent_bytes
-                    .checked_add(limits.pending_per_agent_bytes)
-                    .context("worktree Task limits overflow")?,
-            )?,
-        };
-        let _selector = crate::runtime_db::command_task_terminal::charge_material(
-            &scope,
-            task_id
-                .len()
-                .checked_add(256)
-                .and_then(|n| n.checked_mul(8))
-                .context("worktree Task selector overflow")?,
-            8,
-            &request,
-            &self.inner.input_evidence_budget,
-        )?;
         let mut capture = super::resident_task::TaskCaptureRequest::current();
         capture
             .required_keys
@@ -547,25 +522,6 @@ impl RuntimeHandle {
         let super::resident_task::CanonicalTaskFact::Task(task) = &fact.fact else {
             anyhow::bail!("worktree Task producer selected another family")
         };
-        let _owned = crate::runtime_db::command_task_terminal::charge_material(
-            &scope,
-            usize::try_from(super::input_evidence_budget::serialized_bytes(&(
-                task,
-                &seed.original_cwd,
-                &seed.original_branch,
-                &seed.worktree_path,
-                &seed.worktree_branch,
-            ))?)?
-            .checked_add(1024)
-            .and_then(|n| n.checked_mul(8))
-            .context("worktree Task material overflow")?,
-            super::child_task_terminal::completion_value_nodes(task.detail.as_ref())?
-                .checked_add(16)
-                .and_then(|n| n.checked_mul(8))
-                .context("worktree Task nodes overflow")?,
-            &request,
-            &self.inner.input_evidence_budget,
-        )?;
         let task = task.clone();
         let mut detail = task.detail.clone().unwrap_or_else(|| serde_json::json!({}));
         if let Some(detail) = detail.as_object_mut() {
@@ -615,25 +571,21 @@ impl RuntimeHandle {
         task_id: &str,
         detail: &mut serde_json::Value,
         reason: &str,
-        completion: Arc<super::input_evidence_budget::OwnedCompletionBudget>,
-        request: &crate::runtime_db::task_snapshot::TaskDomainLoadRequest,
     ) -> Result<Option<cleanup::ObservedOriginalControlCleanup>> {
         let Some(worktree) = detail.get_mut("worktree") else {
             return Ok(None);
         };
         let reason = if reason == "agent_deleted"
             || worktree["cleanup_reason"].as_str() == Some("agent_deleted")
-            || cleanup::original_task_deletion_fenced(self, task_id, request)?
+            || cleanup::original_task_deletion_fenced(self, task_id)?
         {
             "agent_deleted"
         } else {
             reason
         };
-        cleanup::cleanup_original_control_metadata(
-            self, task_id, worktree, reason, completion, request,
-        )
-        .await
-        .map(Some)
+        cleanup::cleanup_original_control_metadata(self, task_id, worktree, reason)
+            .await
+            .map(Some)
     }
     pub async fn summarize_worktree_tasks(&self) -> Result<String> {
         let tasks = self.latest_task_records().await?;

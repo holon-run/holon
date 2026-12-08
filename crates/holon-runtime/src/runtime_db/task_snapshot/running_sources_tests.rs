@@ -59,12 +59,11 @@ fn original(tx: &Transaction<'_>) -> Result<()> {
 fn receipt_running_frontier_fences_canonical_changes_without_body_reads() -> Result<()> {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     let (_home, db) = legacy(true, original)?;
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
+    let _ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     let scope = scope();
-    let request = request();
+    let _request = request();
     db.transaction(|tx| {
-        let mut material = read_preparation::TaskReadMaterial::new(&scope, &request, Some(&ledger));
-        let frontier = running_sources::prepare_frontier_tx(tx, &scope, &mut material)?;
+        let frontier = running_sources::prepare_frontier_tx(tx, &scope)?;
         assert_eq!(frontier.len(), 1);
         tx.authorizer(Some(|context: AuthContext<'_>| match context.action {
             AuthAction::Read {
@@ -88,7 +87,6 @@ fn receipt_running_frontier_fences_canonical_changes_without_body_reads() -> Res
         tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         result
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 

@@ -28,8 +28,9 @@ use crate::{
             InputEvidenceFamily as Family, InputEvidenceScope, ResidentInputEvidence,
         },
         resident_state::ResidentEpisodes,
+        versioned_domain::{ScopeLiveness, SnapshotLoadAccess},
     },
-    types::{AgentRegistryStatus, AgentState, MessageEnvelope},
+    types::{AgentState, MessageEnvelope},
 };
 
 pub(crate) struct PreparedInputRead {
@@ -62,13 +63,12 @@ pub(crate) fn prepare_input_domains_tx(
         request,
         recent_episode_limit,
         budget,
-        false,
+        ScopeLiveness::ActiveOnly,
         None,
         None,
         None,
         None,
-        None,
-        true,
+        SnapshotLoadAccess::PublishCoverage,
     )
 }
 
@@ -90,13 +90,12 @@ pub(crate) fn prepare_existing_admission_cleanup_domains_tx(
         request,
         recent_episode_limit,
         budget,
-        true,
+        ScopeLiveness::ActiveOrDeletingRecovery,
         None,
         None,
         None,
         None,
-        None,
-        true,
+        SnapshotLoadAccess::PublishCoverage,
     )
 }
 
@@ -120,13 +119,12 @@ pub(crate) fn prepare_original_input_recovery_with_work_tx(
         request,
         recent_episode_limit,
         budget,
-        true,
+        ScopeLiveness::ActiveOrDeletingRecovery,
         Some(work_request),
         Some(task_request),
         None,
         None,
-        None,
-        true,
+        SnapshotLoadAccess::PublishCoverage,
     )
 }
 
@@ -148,13 +146,12 @@ pub(crate) fn prepare_original_input_recovery_with_queries_tx(
         request,
         recent_episode_limit,
         budget,
-        true,
+        ScopeLiveness::ActiveOrDeletingRecovery,
         Some(work),
         Some(tasks),
         query,
         None,
-        None,
-        true,
+        SnapshotLoadAccess::PublishCoverage,
     )
 }
 
@@ -180,13 +177,12 @@ pub(crate) fn prepare_original_input_recovery_with_task_candidate_tx(
         request,
         recent_episode_limit,
         budget,
-        true,
+        ScopeLiveness::ActiveOrDeletingRecovery,
         Some(work),
         Some(tasks),
         query,
         None,
-        None,
-        true,
+        SnapshotLoadAccess::PublishCoverage,
         Some(candidate),
     )
 }
@@ -209,13 +205,12 @@ pub(crate) fn prepare_control_recovery_with_queries_tx(
         request,
         recent_episode_limit,
         budget,
-        true,
+        ScopeLiveness::ActiveOrDeletingRecovery,
         Some(work),
         Some(tasks),
         query,
         None,
-        None,
-        true,
+        SnapshotLoadAccess::PublishCoverage,
     )
 }
 
@@ -240,13 +235,12 @@ pub(crate) fn prepare_episode_recovery_domains_tx(
         request,
         recent_episode_limit,
         budget,
-        true,
+        ScopeLiveness::ActiveOrDeletingRecovery,
         Some(work),
         Some(tasks),
         query,
         None,
-        None,
-        true,
+        SnapshotLoadAccess::PublishCoverage,
     )
 }
 
@@ -278,13 +272,12 @@ pub(crate) fn prepare_partial_task_stop_input_recovery_tx(
         request,
         recent_episode_limit,
         budget,
-        true,
+        ScopeLiveness::ActiveOrDeletingRecovery,
         Some(work),
         None,
         None,
         None,
-        None,
-        true,
+        SnapshotLoadAccess::PublishCoverage,
     )
 }
 
@@ -306,13 +299,12 @@ pub(crate) fn prepare_input_with_scheduling_tx(
         request,
         recent_episode_limit,
         budget,
-        false,
-        None,
+        ScopeLiveness::ActiveOnly,
         None,
         None,
         None,
         Some(scheduling),
-        true,
+        SnapshotLoadAccess::PublishCoverage,
     )
 }
 pub(in crate::runtime_db) fn prepare_child_terminal_input_recovery_tx(
@@ -325,7 +317,6 @@ pub(in crate::runtime_db) fn prepare_child_terminal_input_recovery_tx(
     work: &crate::runtime::resident_work::WorkCaptureRequest,
     tasks: &crate::runtime::resident_task::TaskCaptureRequest,
     query: Option<&crate::runtime::task_queries::TaskQuerySelection>,
-    material: &mut super::task_snapshot::read_preparation::TaskReadMaterial<'_>,
 ) -> Result<PreparedInputRead> {
     let super::input_mutation_receipts::InputMutationResult::ChildTaskTerminal { ack } =
         &view.receipt().outcome.result
@@ -345,13 +336,12 @@ pub(in crate::runtime_db) fn prepare_child_terminal_input_recovery_tx(
         request,
         recent_episode_limit,
         budget,
-        true,
+        ScopeLiveness::ActiveOrDeletingRecovery,
         Some(work),
         Some(tasks),
         query,
-        Some(material),
         None,
-        true,
+        SnapshotLoadAccess::PublishCoverage,
     )
 }
 
@@ -364,7 +354,7 @@ pub(crate) fn load_input_with_scheduling_tx(
     recent_episode_limit: usize,
     budget: &InputEvidenceBudgetLedger,
     scheduling: &crate::runtime::resident_scheduling::SchedulingCaptureRequest,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
 ) -> Result<PreparedInputRead> {
     prepare_input_domains_inner_tx(
         tx,
@@ -373,13 +363,12 @@ pub(crate) fn load_input_with_scheduling_tx(
         request,
         recent_episode_limit,
         budget,
-        original_recovery,
-        None,
+        liveness,
         None,
         None,
         None,
         Some(scheduling),
-        false,
+        SnapshotLoadAccess::ReadOnly,
     )
 }
 
@@ -390,10 +379,10 @@ pub(crate) fn prepare_scheduling_for_input_tx(
     request: &InputEvidenceLoadRequest,
     budget: &InputEvidenceBudgetLedger,
     scheduling: &crate::runtime::resident_scheduling::SchedulingCaptureRequest,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
 ) -> Result<()> {
     let read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
-    validate_preparation_scope(read.facts(), scope, published_state, original_recovery)?;
+    validate_preparation_scope(read.facts(), scope, published_state, liveness)?;
     let scheduling = scheduling_capture::PreparedSchedulingRequest::new(
         scope,
         Some(scheduling),
@@ -406,7 +395,7 @@ pub(crate) fn prepare_scheduling_for_input_tx(
         scope,
         &scheduling.request,
         budget,
-        original_recovery,
+        liveness,
         &read,
     )?
     .require_current()?;
@@ -417,10 +406,10 @@ pub(crate) fn prepare_scheduling_scope_for_read_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     published_state: &AgentState,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
 ) -> Result<()> {
     let read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
-    validate_preparation_scope(read.facts(), scope, published_state, original_recovery)?;
+    validate_preparation_scope(read.facts(), scope, published_state, liveness)?;
     let budget = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
     let limits = budget.limits();
     let record_limit = usize::try_from(limits.record_limit)?;
@@ -434,7 +423,7 @@ pub(crate) fn prepare_scheduling_scope_for_read_tx(
             byte_limit,
         },
         &budget,
-        original_recovery,
+        liveness,
         &read,
     )?
     .require_current()?;
@@ -445,13 +434,12 @@ fn validate_preparation_scope(
     facts: &ContextScopeFacts,
     scope: &InputEvidenceScope,
     published_state: &AgentState,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
 ) -> Result<()> {
     if !facts.identity.as_ref().is_some_and(|identity| {
         identity.agent_id == scope.agent_id
             && identity.incarnation == scope.identity_incarnation
-            && (identity.status == AgentRegistryStatus::Active
-                || (original_recovery && identity.status == AgentRegistryStatus::Deleting))
+            && liveness.accepts(identity.status)
     }) {
         return Err(InputEvidenceSnapshotError::RetiredScope.into());
     }
@@ -462,6 +450,7 @@ fn validate_preparation_scope(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_input_domains_inner_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
@@ -469,13 +458,12 @@ fn prepare_input_domains_inner_tx(
     request: &InputEvidenceLoadRequest,
     recent_episode_limit: usize,
     budget: &InputEvidenceBudgetLedger,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     work_request: Option<&crate::runtime::resident_work::WorkCaptureRequest>,
     task_request: Option<&crate::runtime::resident_task::TaskCaptureRequest>,
     query: Option<&crate::runtime::task_queries::TaskQuerySelection>,
-    task_material: Option<&mut super::task_snapshot::read_preparation::TaskReadMaterial<'_>>,
     scheduling_capture: Option<&crate::runtime::resident_scheduling::SchedulingCaptureRequest>,
-    prepare: bool,
+    access: SnapshotLoadAccess,
 ) -> Result<PreparedInputRead> {
     prepare_input_domains_with_task_candidate_tx(
         tx,
@@ -484,17 +472,17 @@ fn prepare_input_domains_inner_tx(
         request,
         recent_episode_limit,
         budget,
-        original_recovery,
+        liveness,
         work_request,
         task_request,
         query,
-        task_material,
         scheduling_capture,
-        prepare,
+        access,
         None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_input_domains_with_task_candidate_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
@@ -502,18 +490,17 @@ fn prepare_input_domains_with_task_candidate_tx(
     request: &InputEvidenceLoadRequest,
     recent_episode_limit: usize,
     budget: &InputEvidenceBudgetLedger,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     work_request: Option<&crate::runtime::resident_work::WorkCaptureRequest>,
     task_request: Option<&crate::runtime::resident_task::TaskCaptureRequest>,
     query: Option<&crate::runtime::task_queries::TaskQuerySelection>,
-    task_material: Option<&mut super::task_snapshot::read_preparation::TaskReadMaterial<'_>>,
     scheduling_capture: Option<&crate::runtime::resident_scheduling::SchedulingCaptureRequest>,
-    prepare: bool,
+    access: SnapshotLoadAccess,
     task_candidate: Option<super::task_recovery::TaskRecoveryCandidate>,
 ) -> Result<PreparedInputRead> {
     let scope_read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
     let facts = scope_read.facts();
-    validate_preparation_scope(facts, scope, published_state, original_recovery)?;
+    validate_preparation_scope(facts, scope, published_state, liveness)?;
     // The owned Scheduling selector must be admitted before its first clone.
     // Its guard lives beside the request through the nested Scheduling read.
     let scheduling_request = scheduling_capture::PreparedSchedulingRequest::new(
@@ -539,7 +526,7 @@ fn prepare_input_domains_with_task_candidate_tx(
         identity_incarnation: scope.identity_incarnation,
     };
     let episode_timer = attribution::INPUT_PREPARE_EPISODES.start();
-    let current = if original_recovery {
+    let current = if liveness.allows_deleting_recovery() {
         super::episode_snapshot::load_episode_memory_for_input_recovery_in(
             tx,
             &episode_scope,
@@ -571,19 +558,6 @@ fn prepare_input_domains_with_task_candidate_tx(
                 budget,
                 query,
                 candidate,
-            )?
-        } else if let Some(material) = task_material {
-            super::task_recovery::prepare_original_task_domains_using_material_tx(
-                tx,
-                scope,
-                published_state,
-                capture,
-                &pending,
-                request.record_limit,
-                request.byte_limit,
-                budget,
-                query,
-                material,
             )?
         } else {
             super::task_recovery::prepare_original_task_domains_with_queries_tx(
@@ -677,16 +651,19 @@ fn prepare_input_domains_with_task_candidate_tx(
         None
     };
     let scheduling_timer = attribution::INPUT_PREPARE_SCHEDULING.start();
-    let scheduling = (if prepare {
-        super::scheduling_snapshot::prepare_scheduling_with_context_scope_tx
-    } else {
-        super::scheduling_snapshot::load_scheduling_with_context_scope_tx
-    })(
+    let scheduling = match access {
+        SnapshotLoadAccess::PublishCoverage => {
+            super::scheduling_snapshot::prepare_scheduling_with_context_scope_tx
+        }
+        SnapshotLoadAccess::ReadOnly => {
+            super::scheduling_snapshot::load_scheduling_with_context_scope_tx
+        }
+    }(
         tx,
         scope,
         &scheduling_request.request,
         budget,
-        original_recovery,
+        liveness,
         &scope_read,
     )?
     .require_current()?;
@@ -701,22 +678,15 @@ fn prepare_input_domains_with_task_candidate_tx(
     }
     let scheduling = std::sync::Arc::new(scheduling.resident);
     drop(scheduling_timer);
-    let prepared = if prepare {
-        prepare_input_evidence_with_scope_read_tx(
-            tx,
-            scope,
-            request,
-            original_recovery,
-            scope_read,
-        )?
-    } else {
-        super::input_evidence_snapshot::load_input_evidence_with_scope_read_tx(
-            tx,
-            scope,
-            request,
-            original_recovery,
-            scope_read,
-        )?
+    let prepared = match access {
+        SnapshotLoadAccess::PublishCoverage => {
+            prepare_input_evidence_with_scope_read_tx(tx, scope, request, liveness, scope_read)?
+        }
+        SnapshotLoadAccess::ReadOnly => {
+            super::input_evidence_snapshot::load_input_evidence_with_scope_read_tx(
+                tx, scope, request, liveness, scope_read,
+            )?
+        }
     };
     let input = match prepared {
         InputEvidenceBootstrapSnapshot::Current(input) => input,
@@ -750,7 +720,8 @@ fn prepare_input_domains_with_task_candidate_tx(
         inputs: input.resident,
         pending,
         queue_posture,
-        scheduler_events: original_recovery
+        scheduler_events: liveness
+            .allows_deleting_recovery()
             .then(|| super::current_query::SchedulerEventFacts::read(tx, &scope.agent_id))
             .transpose()?,
         work,

@@ -90,11 +90,7 @@ pub fn load_skills_runtime_view(
 
     discoverable_skills = retain_highest_precedence_skills(discoverable_skills);
     discoverable_skills.sort_by(|left, right| left.skill_id.cmp(&right.skill_id));
-    let active_skills = retain_active_skills_for_catalog(io, &discoverable_skills, active_skills)?;
-    io.charge_owned_metadata(
-        std::mem::size_of::<Vec<SkillCatalogEntry>>() as u64 + 128,
-        1,
-    )?;
+    let active_skills = retain_active_skills_for_catalog(&discoverable_skills, active_skills);
     let discoverable_skills = std::sync::Arc::new(discoverable_skills);
     let attached_skills = discoverable_skills.clone();
 
@@ -309,7 +305,6 @@ pub fn load_catalog_for_root(
             let description = parsed
                 .description
                 .unwrap_or_else(|| first_body_paragraph(&content));
-            io.charge_owned_metadata(1024, 12)?;
             entries.push(SkillCatalogEntry {
                 skill_id: format!("{root_id}:{skill_name}"),
                 root_id: root_id.clone(),
@@ -368,7 +363,7 @@ pub struct EffectiveSkillCatalog {
 }
 
 pub fn skills_runtime_view_from_catalog(
-    io: &'static dyn PackageIo,
+    _io: &'static dyn PackageIo,
     catalog: EffectiveSkillCatalog,
     roots: &[SkillRootRegistration],
     active_skills: &[ActiveSkillRecord],
@@ -383,15 +378,11 @@ pub fn skills_runtime_view_from_catalog(
             .then_with(|| left.skill_id.cmp(&right.skill_id))
             .then_with(|| left.path.cmp(&right.path))
     });
-    let active_skills = retain_active_skills_for_catalog(io, &catalog, active_skills)?;
-    io.charge_owned_metadata(
-        std::mem::size_of::<Vec<SkillCatalogEntry>>() as u64 + 128,
-        1,
-    )?;
+    let active_skills = retain_active_skills_for_catalog(&catalog, active_skills);
     let catalog = std::sync::Arc::new(catalog);
     Ok(SkillsRuntimeView {
         agent_templates_catalog: Vec::new(),
-        discovered_roots: collect_discovered_roots_from_registrations(io, roots)?,
+        discovered_roots: collect_discovered_roots_from_registrations(roots),
         catalog_only_roots,
         discoverable_skills: catalog.clone(),
         attached_skills: catalog,
@@ -400,17 +391,8 @@ pub fn skills_runtime_view_from_catalog(
 }
 
 fn collect_discovered_roots_from_registrations(
-    io: &'static dyn PackageIo,
     registrations: &[SkillRootRegistration],
-) -> Result<Vec<SkillRootView>> {
-    // Admit an upper bound before probing directories or cloning their paths.
-    let bytes = registrations.iter().fold(
-        registrations
-            .len()
-            .saturating_mul(std::mem::size_of::<SkillRootView>()),
-        |bytes, registration| bytes.saturating_add(registration.root_path.as_os_str().len()),
-    );
-    io.charge_owned_metadata(u64::try_from(bytes)?, registrations.len().saturating_mul(2))?;
+) -> Vec<SkillRootView> {
     let mut roots = Vec::with_capacity(registrations.len());
     for registration in registrations {
         if !registration.root_path.is_dir() {
@@ -431,7 +413,7 @@ fn collect_discovered_roots_from_registrations(
             .then_with(|| left.path.cmp(&right.path))
     });
     roots.dedup_by(|left, right| left.scope == right.scope && left.path == right.path);
-    Ok(roots)
+    roots
 }
 
 pub fn skill_root_registration(
@@ -495,44 +477,27 @@ fn retain_highest_precedence_skills(skills: Vec<SkillCatalogEntry>) -> Vec<Skill
 }
 
 fn retain_active_skills_for_catalog(
-    io: &'static dyn PackageIo,
     catalog: &[SkillCatalogEntry],
     active_skills: &[ActiveSkillRecord],
-) -> Result<Vec<ActiveSkillRecord>> {
-    let selected = || {
-        active_skills.iter().filter_map(|record| {
+) -> Vec<ActiveSkillRecord> {
+    active_skills
+        .iter()
+        .filter_map(|record| {
             catalog
                 .iter()
                 .find(|entry| entry.skill_id == record.skill_id)
-                .map(|entry| (record, entry))
+                .map(|entry| ActiveSkillRecord {
+                    skill_id: entry.skill_id.clone(),
+                    name: entry.name.clone(),
+                    path: entry.path.clone(),
+                    scope: entry.scope,
+                    agent_id: record.agent_id.clone(),
+                    activation_source: record.activation_source,
+                    activation_state: record.activation_state,
+                    activated_at_turn: record.activated_at_turn,
+                })
         })
-    };
-    let (count, bytes) = selected().fold((0usize, 0usize), |(count, bytes), (record, entry)| {
-        (
-            count.saturating_add(1),
-            bytes
-                .saturating_add(std::mem::size_of::<ActiveSkillRecord>())
-                .saturating_add(entry.skill_id.len())
-                .saturating_add(entry.name.len())
-                .saturating_add(entry.path.as_os_str().len())
-                .saturating_add(record.agent_id.len()),
-        )
-    });
-    io.charge_owned_metadata(u64::try_from(bytes)?, count.saturating_mul(5))?;
-    let mut active = Vec::with_capacity(count);
-    for (record, entry) in selected() {
-        active.push(ActiveSkillRecord {
-            skill_id: entry.skill_id.clone(),
-            name: entry.name.clone(),
-            path: entry.path.clone(),
-            scope: entry.scope,
-            agent_id: record.agent_id.clone(),
-            activation_source: record.activation_source,
-            activation_state: record.activation_state,
-            activated_at_turn: record.activated_at_turn,
-        });
-    }
-    Ok(active)
+        .collect()
 }
 
 pub fn skill_wins_catalog_selection(

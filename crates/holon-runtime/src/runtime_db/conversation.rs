@@ -25,9 +25,7 @@ pub use holon_storage::conversation::{
 };
 
 pub(super) const REVISION_WRITES: holon_storage::conversation::RevisionWrites =
-    holon_storage::conversation::RevisionWrites::new(
-        crate::diagnostics::resource_io::admit_serialized_value,
-    );
+    holon_storage::conversation::RevisionWrites::new(|_| Ok(()));
 
 mod locate;
 pub use locate::{ConversationLocateResult, ConversationLocateTarget};
@@ -426,11 +424,3 @@ impl ConversationRepository<'_> {
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]
 mod tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod revision_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod assignment_budget_tests;

@@ -50,34 +50,14 @@ fn payload_digest(db: &RuntimeDb, id: &str) -> Result<String> {
     })
 }
 
-fn eligibility_digests(db: &RuntimeDb, id: &str) -> Result<Vec<String>> {
+fn frozen_bytes(db: &RuntimeDb) -> Result<String> {
     db.transaction(|tx| {
-        let mut stmt = tx.prepare(
-            "SELECT content_digest FROM work_domain_eligibility
-             WHERE family='work' AND record_id=?1 ORDER BY seed_id, capture_phase",
-        )?;
-        let rows = stmt
-            .query_map([id], |row| row.get(0))?
-            .collect::<std::result::Result<Vec<String>, _>>()?;
-        Ok(rows)
-    })
-}
-
-fn frozen_bytes(db: &RuntimeDb) -> Result<(String, String)> {
-    db.transaction(|tx| {
-        let roots: String = tx.query_row(
+        tx.query_row(
             "SELECT roots_json FROM episode_continuity_seeds ORDER BY seed_id",
             [],
             |row| row.get(0),
-        )?;
-        let captures: String = tx.query_row(
-            "SELECT group_concat(metadata_digest, ',') FROM (
-               SELECT metadata_digest FROM work_domain_captures ORDER BY seed_id, capture_phase
-             )",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok((roots, captures))
+        )
+        .map_err(Into::into)
     })
 }
 
@@ -100,15 +80,6 @@ fn upgrade_normalizes_blocker_without_mutating_the_capture() -> Result<()> {
         Ok(())
     })?;
     let digest = payload_digest(&db, "provenance-work")?;
-    let eligibility = eligibility_digests(&db, "provenance-work")?;
-    ensure!(
-        !eligibility.is_empty(),
-        "upgrade did not capture work eligibility"
-    );
-    ensure!(
-        eligibility.iter().all(|item| item != &digest),
-        "upgrade rewrote the frozen digest or did not normalize the blocker"
-    );
     ensure!(revision(&db, "provenance-work")? == 1);
     db.transaction(|tx| {
         let loaded =
@@ -136,7 +107,6 @@ fn upgrade_normalizes_blocker_without_mutating_the_capture() -> Result<()> {
     drop(db);
     let db = reopen(dir.path())?;
     ensure!(payload_digest(&db, "provenance-work")? == digest);
-    ensure!(eligibility_digests(&db, "provenance-work")? == eligibility);
     ensure!(frozen_bytes(&db)? == frozen);
     ensure!(revision(&db, "provenance-work")? == 1);
     Ok(())
@@ -189,9 +159,6 @@ fn upgrade_accepts_previous_blocker_only_reconciliation() -> Result<()> {
     drop(conn);
     let db = reopen(dir.path())?;
     ensure!(payload_digest(&db, "stuck-work")? == digest);
-    ensure!(eligibility_digests(&db, "stuck-work")?
-        .iter()
-        .all(|item| item == &digest));
     ensure!(revision(&db, "stuck-work")? == 1);
     db.transaction(|tx| {
         let loaded =

@@ -169,12 +169,11 @@ pub(super) fn recover_missing_results_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     turn: &mut crate::types::TurnRecord,
-    ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
+    _ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
 ) -> Result<Vec<crate::runtime::resident_input_evidence::CommittedInputEvidenceDelta>> {
     use super::input_evidence_snapshot::{
-        native_birth::{original_material_limits, NativeInputWriteProof},
-        register_committed_input_evidence_tx, validate_existing_input_evidence_tx,
-        CanonicalInputEvidence,
+        native_birth::NativeInputWriteProof, register_committed_input_evidence_tx,
+        validate_existing_input_evidence_tx, CanonicalInputEvidence,
     };
     use crate::runtime::resident_input_evidence::{
         InputEvidenceFamily as Family, InputEvidenceKey as Key,
@@ -210,58 +209,48 @@ pub(super) fn recover_missing_results_tx(
     let mut deltas = Vec::new();
     for id in ids {
         validate_existing_input_evidence_tx(tx, scope, &Key::new(Family::ToolExecution, &id))?;
-        let material = crate::diagnostics::resource_io::ResourceReadMaterial::new(ledger, scope)?;
-        let entry = material.read(|| {
-            let record = committed_tool_tx(tx, &scope.agent_id, &id)?;
-            let round = assistant_round_tx(tx, scope, &record)?;
-            let binding = record
-                .call_binding
-                .context("external command result has no call binding")?;
-            crate::diagnostics::resource_io::admit_cloned_value(&record.output)?;
-            let result: crate::tool::ToolResult = serde_json::from_value(record.output)?;
-            let provider_visible_text = if result.is_error() {
-                crate::tool::tools::render_tool_result_for_model(&result)?
-            } else {
-                crate::tool::tools::render_tool_result_for_model_with_context(
-                    &result,
-                    &crate::tool::tools::ToolModelRenderContext {
-                        tool_execution_id: &id,
-                        tool_output_budget_estimated_tokens: binding.model_output_budget,
-                    },
-                )?
-            };
-            let mut entry = TranscriptEntry::new(
-                &scope.agent_id,
-                TranscriptEntryKind::ToolResults,
-                Some(round),
-                None,
-                serde_json::to_value(ToolResultData::RefsWithWrapper {
-                    turn_id: Some(turn_id.to_owned()),
-                    refs: vec![ToolResultRef {
-                        tool_call_id: binding.tool_call_id,
-                        tool_execution_id: Some(id.clone()),
-                        provider_visible_text: Some(provider_visible_text),
-                        content_truncated: false,
-                        is_error: result.is_error(),
-                    }],
-                })?,
-            );
-            entry.data["recovered_exec_command_result"] = serde_json::Value::Bool(true);
-            entry.id = format!("transcript:recovered-tool-result:{id}");
-            entry.created_at = record
-                .completed_at
-                .context("settled external command has no completion time")?;
-            Ok(entry)
-        })?;
-        validate_existing_input_evidence_tx(tx, scope, &Key::new(Family::Transcript, &entry.id))?;
-        let native = NativeInputWriteProof::prepare_tx(
-            tx,
-            scope,
-            ledger,
-            original_material_limits(ledger)?,
+        let record = committed_tool_tx(tx, &scope.agent_id, &id)?;
+        let round = assistant_round_tx(tx, scope, &record)?;
+        let binding = record
+            .call_binding
+            .context("external command result has no call binding")?;
+        let result: crate::tool::ToolResult = serde_json::from_value(record.output)?;
+        let provider_visible_text = if result.is_error() {
+            crate::tool::tools::render_tool_result_for_model(&result)?
+        } else {
+            crate::tool::tools::render_tool_result_for_model_with_context(
+                &result,
+                &crate::tool::tools::ToolModelRenderContext {
+                    tool_execution_id: &id,
+                    tool_output_budget_estimated_tokens: binding.model_output_budget,
+                },
+            )?
+        };
+        let mut entry = TranscriptEntry::new(
+            &scope.agent_id,
+            TranscriptEntryKind::ToolResults,
+            Some(round),
             None,
-            |visit| visit(Family::Transcript, &entry.id),
-        )?;
+            serde_json::to_value(ToolResultData::RefsWithWrapper {
+                turn_id: Some(turn_id.to_owned()),
+                refs: vec![ToolResultRef {
+                    tool_call_id: binding.tool_call_id,
+                    tool_execution_id: Some(id.clone()),
+                    provider_visible_text: Some(provider_visible_text),
+                    content_truncated: false,
+                    is_error: result.is_error(),
+                }],
+            })?,
+        );
+        entry.data["recovered_exec_command_result"] = serde_json::Value::Bool(true);
+        entry.id = format!("transcript:recovered-tool-result:{id}");
+        entry.created_at = record
+            .completed_at
+            .context("settled external command has no completion time")?;
+        validate_existing_input_evidence_tx(tx, scope, &Key::new(Family::Transcript, &entry.id))?;
+        let native = NativeInputWriteProof::prepare_tx(tx, scope, |visit| {
+            visit(Family::Transcript, &entry.id)
+        })?;
         let (entry, inserted) = super::evidence::append_transcript_entry_tx(tx, &entry)?;
         ensure!(
             inserted,
@@ -273,7 +262,7 @@ pub(super) fn recover_missing_results_tx(
             &[CanonicalInputEvidence::Transcript(entry)],
         )?;
         if let Some(native) = native {
-            native.finish_delta_tx(tx, &mut delta, ledger, None)?;
+            native.finish_delta_tx(tx, &mut delta)?;
         }
         if !turn.tool_execution_ids.contains(&id) {
             turn.tool_execution_ids.push(id);

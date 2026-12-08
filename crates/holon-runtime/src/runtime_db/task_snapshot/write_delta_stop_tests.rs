@@ -59,8 +59,7 @@ fn incremental_stop_ack_matches_oracle_with_original_same_transaction_receipt() 
                 canonical_command_digest(&intent)?,
                 at(),
             )?;
-            let stop_proof =
-                prepare_task_stop_tx(tx, &prepared, &intent, &original, &load, &ledger)?;
+            let stop_proof = prepare_task_stop_tx(tx, &prepared, &intent, &original)?;
             let mut expected = value.clone();
             expected.status = TaskStatus::Cancelling;
             expected.detail.as_mut().unwrap()["cancel_requested"] = serde_json::json!(true);
@@ -68,8 +67,6 @@ fn incremental_stop_ack_matches_oracle_with_original_same_transaction_receipt() 
             let (record, inserted) =
                 insert_task_stop_with_observation_ack_tx(&stop_proof, &expected)?;
             let facts = if use_delta {
-                let mut material =
-                    read_preparation::TaskReadMaterial::new(&scope, &load, Some(&ledger));
                 original.register_incremental_tx(
                     tx,
                     baseline,
@@ -77,7 +74,6 @@ fn incremental_stop_ack_matches_oracle_with_original_same_transaction_receipt() 
                     &AgentState::new("task-agent"),
                     &load,
                     &ledger,
-                    &mut material,
                     Some(&inserted),
                 )?
             } else {
@@ -88,7 +84,6 @@ fn incremental_stop_ack_matches_oracle_with_original_same_transaction_receipt() 
                     &AgentState::new("task-agent"),
                     &load,
                     &ledger,
-                    None,
                     &inserted,
                 )?
             };

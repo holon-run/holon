@@ -78,12 +78,10 @@ pub(super) fn completion_input<'a>(
         work.scope == inputs.scope,
         "completion source scope mismatch"
     );
-    crate::diagnostics::resource_io::admit_cloned_value(&work_item_id)?;
     let Some(head) = work.latest_result(work_item_id)? else {
         return Ok(None);
     };
     let read = |family, id: &str| {
-        crate::diagnostics::resource_io::admit_cloned_value(&id)?;
         let key = InputEvidenceKey::new(family, id);
         let record = inputs
             .lookup(&key)?
@@ -159,11 +157,9 @@ pub(crate) fn selected_completion_brief_ids(
     work: &CapturedWork,
     work_item_ids: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>> {
-    crate::diagnostics::resource_io::check_active_budget()?;
     let mut heads = BTreeSet::new();
     for id in work_item_ids {
         if let Some(head) = work.latest_result(id)? {
-            crate::diagnostics::resource_io::admit_cloned_value(&head.brief_id)?;
             heads.insert(head.brief_id.clone());
         }
     }
@@ -238,7 +234,6 @@ pub(super) mod tests {
                 .collect(),
             records,
             budget: None,
-            budget_views: Vec::new(),
         }
     }
     fn evidence(record: PreparedInputEvidence) -> Arc<QualifiedInputEvidence> {
@@ -261,13 +256,11 @@ pub(super) mod tests {
     fn inputs(records: Vec<PreparedInputEvidence>) -> CapturedInputEvidence {
         CapturedInputEvidence {
             query: None,
-            query_acquisition: None,
             selected_completion_brief_ids: Default::default(),
             completion_source_observations: Default::default(),
             recovery_source_absences: Default::default(),
             execution: Default::default(),
             budget: None,
-            budget_views: Vec::new(),
             scope: scope(),
             windows: Vec::new(),
             records: records.into_iter().map(evidence).collect(),
@@ -357,176 +350,6 @@ pub(super) mod tests {
 
     #[cfg(holon_lib_test_shard = "d")]
     #[test]
-    fn completion_admits_borrowed_lookup_ids_before_constructing_missing_keys() {
-        use crate::{
-            config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let large_id = "x".repeat(64 * 1024);
-        for large_source_id in [false, true] {
-            let (work, work_item_id) = if large_source_id {
-                let mut head = completion().3;
-                head.brief_id = large_id.clone();
-                (
-                    capture(
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                        BTreeMap::from([("work".into(), Some(head))]),
-                    ),
-                    "work",
-                )
-            } else {
-                (
-                    capture(Vec::new(), Vec::new(), Vec::new(), BTreeMap::new()),
-                    large_id.as_str(),
-                )
-            };
-            let selected = inputs(Vec::new());
-            let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default()).unwrap();
-            let phase =
-                ResourceReadMaterial::with_test_limits(&ledger, &scope(), 16 * 1024, 1024).unwrap();
-            {
-                let _active = phase.enter();
-                let error = completion_input(&work, &selected, work_item_id).unwrap_err();
-                assert!(error.to_string().contains("ResourceExhausted"), "{error:#}");
-            }
-            assert!(phase.finish().is_err());
-            drop(phase);
-            // Without a resource phase, preserve the original missing-key errors.
-            let error = completion_input(&work, &selected, work_item_id).unwrap_err();
-            if large_source_id {
-                assert!(matches!(
-                    error.downcast_ref::<InputEvidenceReadError>(),
-                    Some(InputEvidenceReadError::NeedsPreparation(_))
-                ));
-            } else {
-                assert!(matches!(
-                    error.downcast_ref::<WorkReadError>(),
-                    Some(WorkReadError::NeedsPreparation(_))
-                ));
-            }
-        }
-    }
-
-    #[cfg(holon_lib_test_shard = "d")]
-    #[test]
-    fn completion_borrows_large_source_but_refuses_owning_resolution_at_original_limit() {
-        use crate::{
-            config::StateMemoryLimits,
-            diagnostics::resource_io::{charge_owned_metadata, ResourceReadMaterial},
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let (brief, transcript, mut message, head) = completion();
-        message.body = MessageBody::Json {
-            value: serde_json::json!({"text": "\\\"[{},:]\n".repeat(4096)}),
-        };
-        let work = capture(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            BTreeMap::from([("work".into(), Some(head))]),
-        );
-        let selected = inputs(vec![
-            PreparedInputEvidence::Brief(brief),
-            PreparedInputEvidence::Transcript(transcript),
-            PreparedInputEvidence::Message(message),
-        ]);
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default()).unwrap();
-        let phase =
-            ResourceReadMaterial::with_test_limits(&ledger, &scope(), 2 * 1024 * 1024, 8192)
-                .unwrap();
-        {
-            let _active = phase.enter();
-            // Consume the same original phase; a fresh full allowance would fit.
-            charge_owned_metadata(128 * 1024, 0).unwrap();
-            let input = completion_input(&work, &selected, "work").unwrap().unwrap();
-            assert!(matches!(input.brief, std::borrow::Cow::Borrowed(_)));
-            assert!(matches!(
-                input.content_source,
-                Some(std::borrow::Cow::Borrowed(_))
-            ));
-            assert!(matches!(
-                input.source_message,
-                Some(std::borrow::Cow::Borrowed(_))
-            ));
-            let error = crate::context::resolved_brief_text_from_values(
-                &input.brief,
-                input.content_source.as_deref(),
-                input.source_message.as_deref(),
-            )
-            .unwrap_err();
-            assert!(error.to_string().contains("ResourceExhausted"), "{error:#}");
-        }
-        assert!(phase.finish().is_err());
-        drop(phase);
-        let fresh =
-            ResourceReadMaterial::with_test_limits(&ledger, &scope(), 2 * 1024 * 1024, 8192)
-                .unwrap();
-        {
-            let _active = fresh.enter();
-            let input = completion_input(&work, &selected, "work").unwrap().unwrap();
-            assert!(input.source_message.is_some());
-            let text = crate::context::resolved_brief_text_from_values(
-                &input.brief,
-                input.content_source.as_deref(),
-                input.source_message.as_deref(),
-            )
-            .unwrap();
-            assert!(text.contains("text"));
-            assert_eq!(
-                input.into_brief().unwrap().work_item_id.as_deref(),
-                Some("work")
-            );
-        }
-        fresh.finish().unwrap();
-    }
-
-    #[cfg(holon_lib_test_shard = "d")]
-    #[test]
-    fn completion_final_brief_copy_obeys_exact_byte_and_record_limits() {
-        use crate::{
-            config::StateMemoryLimits,
-            diagnostics::resource_io::{cloned_value_material, ResourceReadMaterial},
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let brief = completion().0;
-        let (bytes, records) = cloned_value_material(&brief).unwrap();
-        let header_bytes = (scope().agent_id.len() as u64 + 256) * 8;
-        let exact_bytes = header_bytes + bytes as u64 * 8;
-        let exact_records = 64 + records * 8;
-        for (bytes, records, accepted) in [
-            (exact_bytes - 1, exact_records, false),
-            (exact_bytes, exact_records - 1, false),
-            (exact_bytes, exact_records, true),
-        ] {
-            let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default()).unwrap();
-            let phase =
-                ResourceReadMaterial::with_test_limits(&ledger, &scope(), bytes, records).unwrap();
-            let result = phase.read(|| {
-                CompletionBriefInput {
-                    brief: std::borrow::Cow::Borrowed(&brief),
-                    content_source: None,
-                    source_message: None,
-                }
-                .into_brief()
-            });
-            assert_eq!(result.is_ok(), accepted);
-            if accepted {
-                assert_eq!(result.unwrap(), brief);
-                assert_eq!(phase.finish().unwrap(), (exact_bytes, exact_records));
-            } else {
-                assert!(result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("ResourceExhausted"));
-                assert!(phase.finish().is_err());
-            }
-        }
-    }
-
-    #[cfg(holon_lib_test_shard = "d")]
-    #[test]
     fn frozen_optional_absence_preserves_fallback_but_missing_selected_body_is_not_absence() {
         let (brief, _, _, mut head) = completion();
         let selected = inputs(vec![PreparedInputEvidence::Brief(brief.clone())]);
@@ -600,51 +423,6 @@ pub(super) mod tests {
             BTreeMap::from([(record.id.clone(), None)]),
         );
         assert_eq!(work_item(&work, &record.id).unwrap(), Some(record));
-    }
-
-    #[cfg(holon_lib_test_shard = "d")]
-    #[test]
-    fn completion_selector_borrows_known_absence_but_admits_missing_key_errors() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let id = "x".repeat(64 * 1024);
-        let work = capture(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            BTreeMap::from([(id.clone(), None)]),
-        );
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 4096, 64)?;
-        let header = phase.finish()?;
-        {
-            let _active = phase.enter();
-            assert!(selected_completion_brief_ids(&work, &BTreeSet::from([id])).is_ok());
-        }
-        assert_eq!(
-            phase.finish()?,
-            header,
-            "a borrowed proven absence allocates nothing"
-        );
-        drop(phase);
-        let missing = BTreeSet::from(["missing".repeat(16 * 1024)]);
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 4096, 64)?;
-        {
-            let _active = phase.enter();
-            let error = selected_completion_brief_ids(&work, &missing).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .to_ascii_lowercase()
-                    .contains("resourceexhausted"),
-                "{error:#}"
-            );
-            assert!(selected_completion_brief_ids(&work, &BTreeSet::new()).is_err());
-        }
-        assert!(phase.finish().is_err());
-        Ok(())
     }
 
     #[cfg(holon_lib_test_shard = "d")]

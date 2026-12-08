@@ -1,7 +1,5 @@
 use super::*;
 use crate::{
-    config::StateMemoryLimits,
-    diagnostics::resource_io::ResourceReadMaterial,
     types::{
         CallbackDeliveryMode, ExternalTriggerScope, ExternalTriggerStatus, TodoItem, TodoItemState,
         WaitConditionKind, WakeSource, WorkItemPlanStatus,
@@ -141,7 +139,6 @@ fn context_selection_matches_full_queue_for_all_candidate_classes() -> Result<()
         last_delivered_at: Some(at),
         delivery_count: 1,
     };
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     // Include a blocked focus, task wait focus, completed focus and no focus;
     // trigger revocation must also preserve the full queue's classification.
     for focused in [None, Some(0), Some(1), Some(5), Some(7)] {
@@ -153,15 +150,11 @@ fn context_selection_matches_full_queue_for_all_candidate_classes() -> Result<()
             trigger.status = status;
             let triggers = [trigger.clone()];
             let full = captured.work_queue(&state, triggers.to_vec())?;
-            let phase = ResourceReadMaterial::new(&ledger, &scope())?;
-            let shared = captured.state_work_queue_with_material(&state, &triggers, &phase)?;
+            let shared = captured.state_work_queue(&state, &triggers)?;
             assert_eq!(queue_wire(&shared)?, queue_wire(&full)?);
-            phase.finish()?;
             let expected = ContextWorkQueue::from(full.clone());
-            let phase = ResourceReadMaterial::new(&ledger, &scope())?;
-            let actual = captured.context_work_queue_with_material(&state, &triggers, &phase)?;
+            let actual = captured.context_work_queue(&state, &triggers)?;
             assert_eq!(actual, expected);
-            phase.finish()?;
             let waits = captured.queue_active_waits().cloned().collect::<Vec<_>>();
             for has_queued_input in [false, true] {
                 let expected_posture =
@@ -183,51 +176,47 @@ fn context_selection_matches_full_queue_for_all_candidate_classes() -> Result<()
                         observations(),
                         at,
                     );
-                let phase = ResourceReadMaterial::new(&ledger, &scope())?;
-                phase.read(|| {
-                    let ranked = captured.queue_work_ranks(&state, &triggers)?;
-                    for rank in &ranked {
-                        let expected = full
-                            .items
-                            .iter()
-                            .find(|item| item.work_item.id == rank.work_item.id)
-                            .expect("ranked Work must belong to the full queue");
-                        assert_eq!(rank.has_active_waits, expected.has_active_waits);
-                    }
-                    let selected = captured.scheduler_work_selection(&state, &ranked)?;
-                    let posture = captured.scheduler_work_posture(
-                        &state,
-                        has_queued_input,
-                        &ranked,
-                        waits.iter(),
-                    )?;
-                    assert_eq!(posture, expected_posture);
-                    let projection =
-                        crate::runtime::scheduler::SchedulerProjection::from_selected_observations(
-                            crate::runtime::scheduler::SchedulerAgentSnapshot::from_state(&state),
-                            usize::from(has_queued_input),
-                            selected,
-                            observations(),
-                            at,
-                        );
-                    assert_eq!(projection, expected_projection);
-                    assert_eq!(
-                        crate::runtime::scheduler::scheduling_advisories_for_selected_facts(
-                            &state,
-                            &projection,
-                            &posture,
-                            &waits,
-                        ),
-                        crate::runtime::scheduler::scheduling_advisories_for_facts(
-                            &state,
-                            &projection,
-                            &posture,
-                            &full,
-                            &waits,
-                        ),
+                let ranked = captured.queue_work_ranks(&state, &triggers)?;
+                for rank in &ranked {
+                    let expected = full
+                        .items
+                        .iter()
+                        .find(|item| item.work_item.id == rank.work_item.id)
+                        .expect("ranked Work must belong to the full queue");
+                    assert_eq!(rank.has_active_waits, expected.has_active_waits);
+                }
+                let selected = captured.scheduler_work_selection(&state, &ranked)?;
+                let posture = captured.scheduler_work_posture(
+                    &state,
+                    has_queued_input,
+                    &ranked,
+                    waits.iter(),
+                )?;
+                assert_eq!(posture, expected_posture);
+                let projection =
+                    crate::runtime::scheduler::SchedulerProjection::from_selected_observations(
+                        crate::runtime::scheduler::SchedulerAgentSnapshot::from_state(&state),
+                        usize::from(has_queued_input),
+                        selected,
+                        observations(),
+                        at,
                     );
-                    Ok(())
-                })?;
+                assert_eq!(projection, expected_projection);
+                assert_eq!(
+                    crate::runtime::scheduler::scheduling_advisories_for_selected_facts(
+                        &state,
+                        &projection,
+                        &posture,
+                        &waits,
+                    ),
+                    crate::runtime::scheduler::scheduling_advisories_for_facts(
+                        &state,
+                        &projection,
+                        &posture,
+                        &full,
+                        &waits,
+                    ),
+                );
             }
         }
     }
@@ -235,27 +224,15 @@ fn context_selection_matches_full_queue_for_all_candidate_classes() -> Result<()
 }
 
 #[test]
-fn state_queue_shares_complete_inventory_and_keeps_pin_until_last_loan() -> Result<()> {
-    let mut captured = capture(
+fn state_queue_shares_complete_inventory() -> Result<()> {
+    let captured = capture(
         (0..200)
             .map(|index| CanonicalWorkRecord::Work(work(index, WorkItemState::Open)))
             .collect(),
     )?;
     let state = AgentState::new(scope().agent_id);
     let expected = queue_wire(&captured.work_queue(&state, vec![])?)?;
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let guard = ledger.register_owned_bytes(
-        &scope(),
-        InputMemoryCategory::Pins,
-        OwnedBytesEstimate {
-            payload_bytes: 123,
-            metadata_estimate_bytes: 0,
-        },
-    )?;
-    let weak = Arc::downgrade(&guard);
-    captured.budget_views.push(guard);
-    let phase = ResourceReadMaterial::new(&ledger, &scope())?;
-    let shared = captured.state_work_queue_with_material(&state, &[], &phase)?;
+    let shared = captured.state_work_queue(&state, &[])?;
     assert_eq!(shared.items.len(), 200);
     assert_eq!(shared.queued_blocked.len(), 200);
     assert_eq!(shared.queued_runnable.len(), 5);
@@ -270,35 +247,10 @@ fn state_queue_shares_complete_inventory_and_keeps_pin_until_last_loan() -> Resu
         })
         .unwrap();
     assert!(std::ptr::eq(first.record(), original));
-    let (bytes, records) = phase.finish()?;
-    drop(phase);
-    let exact = ResourceReadMaterial::with_test_limits(&ledger, &scope(), bytes, records)?;
-    let again = captured.state_work_queue_with_material(&state, &[], &exact)?;
-    assert_eq!(queue_wire(&again)?, expected);
-    exact.finish()?;
-    drop((again, exact));
-    for (bytes, records) in [(bytes - 1, records), (bytes, records - 1)] {
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), bytes, records)?;
-        let error = captured
-            .state_work_queue_with_material(&state, &[], &phase)
-            .unwrap_err();
-        assert_eq!(
-            crate::runtime_error::describe_runtime_error(&error).code,
-            "context_resource_exhausted",
-        );
-        assert!(phase.finish().is_err());
-    }
     let loan = shared.items[0].work_item.clone();
-    let held = ledger.report()?.observed_bytes;
     drop(captured);
-    assert!(weak.upgrade().is_some());
     drop(shared);
-    assert!(weak.upgrade().is_some());
-    assert_eq!(ledger.report()?.observed_bytes, held);
     assert_eq!(loan.id, "context-000");
-    drop(loan);
-    assert!(weak.upgrade().is_none());
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -321,69 +273,30 @@ fn scheduler_borrows_full_inventory_and_preserves_exact_claim_outside_candidate_
             .collect(),
     )?;
     let state = AgentState::new(scope().agent_id);
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let baseline = ledger.report()?.observed_bytes;
-    let read = |phase: &ResourceReadMaterial| {
-        phase.read(|| {
-            let ranked = captured.queue_work_ranks(&state, &[])?;
-            assert_eq!(ranked.len(), 200);
-            let selected = captured.scheduler_work_selection(&state, &ranked)?;
-            assert_eq!(selected.queued_runnable.len(), 5);
-            crate::diagnostics::resource_io::admit_cloned_value(&selected)?;
-            let retained = selected.clone();
-            let exact = captured
-                .scheduler_work_projection(&state, &[], "context-199")?
-                .unwrap();
-            assert_eq!(
-                exact.work_item,
-                *ranked
-                    .iter()
-                    .find(|rank| rank.work_item.id == "context-199")
-                    .unwrap()
-                    .work_item
-            );
-            assert!(selected
-                .queued_runnable
-                .iter()
-                .all(|work| work.id != exact.id));
-            assert_eq!(selected, retained);
-            assert!(captured
-                .scheduler_work_projection(&state, &[], "missing")?
-                .is_none());
-            Ok(())
-        })
-    };
-    let phase = ResourceReadMaterial::new(&ledger, &scope())?;
-    read(&phase)?;
-    let (bytes, records) = phase.finish()?;
-    drop(phase);
-    assert_eq!(ledger.report()?.observed_bytes, baseline);
-    let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), bytes, records)?;
-    read(&phase)?;
-    phase.finish()?;
-    drop(phase);
-    for (bytes, records) in [(bytes - 1, records), (bytes, records - 1)] {
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), bytes, records)?;
-        let error = read(&phase).unwrap_err();
-        assert_eq!(
-            crate::runtime_error::describe_runtime_error(&error).code,
-            "context_resource_exhausted"
-        );
-        assert!(phase.finish().is_err());
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, baseline);
-    }
-    let phase = ResourceReadMaterial::new(&ledger, &scope())?;
-    let queue = captured.work_queue_with_material(&state, &[], &phase)?;
-    assert_eq!(queue.items.len(), 200);
-    assert_eq!(queue.queued_runnable.len(), 5);
+    let ranked = captured.queue_work_ranks(&state, &[])?;
+    assert_eq!(ranked.len(), 200);
+    let selected = captured.scheduler_work_selection(&state, &ranked)?;
+    assert_eq!(selected.queued_runnable.len(), 5);
+    let retained = selected.clone();
+    let exact = captured
+        .scheduler_work_projection(&state, &[], "context-199")?
+        .unwrap();
     assert_eq!(
-        queue_wire(&queue)?,
-        queue_wire(&captured.work_queue(&state, vec![])?)?
+        exact.work_item,
+        *ranked
+            .iter()
+            .find(|rank| rank.work_item.id == "context-199")
+            .unwrap()
+            .work_item
     );
-    phase.finish()?;
-    drop((queue, phase));
-    assert_eq!(ledger.report()?.observed_bytes, baseline);
+    assert!(selected
+        .queued_runnable
+        .iter()
+        .all(|work| work.id != exact.id));
+    assert_eq!(selected, retained);
+    assert!(captured
+        .scheduler_work_projection(&state, &[], "missing")?
+        .is_none());
     Ok(())
 }
 
@@ -402,35 +315,8 @@ fn context_borrows_complete_inventory_and_owns_only_original_display_window() ->
     )?;
     let state = AgentState::new(scope().agent_id);
     let expected = ContextWorkQueue::from(captured.work_queue(&state, vec![])?);
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let baseline = ledger.report()?.observed_bytes;
-    let phase = ResourceReadMaterial::new(&ledger, &scope())?;
-    let actual = captured.context_work_queue_with_material(&state, &[], &phase)?;
+    let actual = captured.context_work_queue(&state, &[])?;
     assert_eq!(actual, expected);
     assert_eq!(actual.queued_runnable.len(), 5);
-    let (bytes, records) = phase.finish()?;
-    drop(phase);
-    assert_eq!(ledger.report()?.observed_bytes, baseline);
-    // The exact admitted phase succeeds; either short axis still latches.
-    let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), bytes, records)?;
-    assert_eq!(
-        captured.context_work_queue_with_material(&state, &[], &phase)?,
-        expected
-    );
-    phase.finish()?;
-    drop(phase);
-    for (bytes, records) in [(bytes - 1, records), (bytes, records - 1)] {
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), bytes, records)?;
-        let error = captured
-            .context_work_queue_with_material(&state, &[], &phase)
-            .unwrap_err();
-        assert_eq!(
-            crate::runtime_error::describe_runtime_error(&error).code,
-            "context_resource_exhausted"
-        );
-        assert!(phase.finish().is_err());
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, baseline);
-    }
     Ok(())
 }

@@ -247,10 +247,6 @@ fn capture_message(
     id: &str,
     expected: Option<&str>,
 ) -> Result<()> {
-    let source_bytes:usize=connection.query_row("SELECT length(CAST(payload_json AS BLOB)) FROM messages WHERE agent_id=?1 AND evidence_id=?2",params![agent,id],|row|row.get(0))?;
-    material(source_bytes)?;
-    let native: usize = connection.query_row("SELECT COUNT(*) FROM messages m,json_tree(m.payload_json) WHERE m.agent_id=?1 AND m.evidence_id=?2",params![agent,id],|row|row.get(0))?;
-    native_material(native)?;
     let (message, digest, fingerprint) =
         super::super::super::input_evidence_snapshot::fixed_task_query_message_on(
             connection, agent, id,
@@ -282,17 +278,8 @@ fn capture_message(
     connection.execute("INSERT INTO task_query_fixed_messages(inventory_id,evidence_id,message_id,message_seq,created_at,source_task_id,is_result,content_digest,fingerprint_json,message_status,running_created_at,running_generation_digest) SELECT ?1,m.evidence_id,m.message_id,m.message_seq,m.created_at,?2,?3,?4,?5,?8,?9,?10 FROM messages m WHERE m.agent_id=?6 AND m.evidence_id=?7 ON CONFLICT(inventory_id,evidence_id) DO UPDATE SET message_id=excluded.message_id,message_seq=excluded.message_seq,created_at=excluded.created_at,source_task_id=excluded.source_task_id,is_result=excluded.is_result,content_digest=excluded.content_digest,fingerprint_json=excluded.fingerprint_json,message_status=excluded.message_status,running_created_at=CASE WHEN task_query_fixed_messages.content_digest=excluded.content_digest THEN task_query_fixed_messages.running_created_at ELSE NULL END,running_generation_digest=CASE WHEN task_query_fixed_messages.content_digest=excluded.content_digest THEN task_query_fixed_messages.running_generation_digest ELSE NULL END",params![inventory,task,message.kind==MessageKind::TaskResult,digest,fingerprint,agent,id,status.as_str().context("Task Source status is not a string")?,association.as_ref().map(|value|value.0.as_str()),association.as_ref().map(|value|value.1.as_str())])?;
     Ok(())
 }
-fn native_material(nodes: usize) -> Result<()> {
-    tracing::trace!(nodes, "fixed Task node observation");
+fn native_task_material(_connection: &Connection, _task: &str) -> Result<()> {
     Ok(())
-}
-fn native_task_material(connection: &Connection, task: &str) -> Result<()> {
-    let nodes: usize = connection.query_row(
-        "SELECT COUNT(*) FROM tasks t,json_tree(t.payload_json) WHERE t.task_id=?1",
-        [task],
-        |row| row.get(0),
-    )?;
-    native_material(nodes)
 }
 fn fixed_running_association(
     connection: &Connection,
@@ -323,20 +310,6 @@ fn fixed_running_association(
         return Ok(None);
     }
     let key = TaskKey::new(TaskFamily::Task, id);
-    let Some(size) =
-        super::super::super::task_snapshot::checkpoint_material_size_on(connection, &key)?
-    else {
-        return Ok(None);
-    };
-    let source_bytes = usize::try_from(crate::runtime::input_evidence_budget::serialized_bytes(
-        source,
-    )?)?;
-    material(
-        size.checked_add(source_bytes)
-            .context("fixed Running joint material overflow")?,
-    )?;
-    let nodes:usize=connection.query_row("SELECT (SELECT COUNT(*) FROM tasks t,json_tree(t.payload_json) WHERE t.task_id=?1)+(SELECT COUNT(*) FROM messages m,json_tree(m.payload_json) WHERE m.agent_id=?2 AND m.evidence_id=?3)",params![id,agent,source.id],|row|row.get(0))?;
-    native_material(nodes)?;
     let Some((CanonicalTaskFact::Task(task), raw, projection)) =
         super::super::super::task_snapshot::checkpoint_fact_on(connection, agent, &key)?
     else {

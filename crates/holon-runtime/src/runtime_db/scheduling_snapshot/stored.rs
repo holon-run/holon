@@ -56,7 +56,6 @@ pub(super) struct StoredScheduling {
     pub status: String,
     pub sort_at: String,
     pub created_at: String,
-    source_material: Option<Arc<BudgetViewGuard>>,
 }
 impl StoredScheduling {
     /// The canonical status alone decides the live window (#4708): no shadow
@@ -82,16 +81,14 @@ impl StoredScheduling {
             content_digest: self.content.clone(),
             projection_digest: self.projection.clone(),
         };
-        let resident_bytes = usize::try_from(
-            serialized_bytes(&(&locator, &self.fact))?
-                .checked_add(128)
-                .context("Scheduling body estimate overflow")?,
-        )?;
+        let resident_bytes = serde_json::to_vec(&(&locator, &self.fact))?
+            .len()
+            .checked_add(128)
+            .context("Scheduling body estimate overflow")?;
         let qualified = Arc::new(QualifiedSchedulingFact {
             locator,
             fact: self.fact.clone(),
             resident_bytes,
-            _source_material: self.source_material.clone(),
         });
         qualified.validate(scope)?;
         Ok(qualified)
@@ -101,7 +98,6 @@ pub(super) fn read_stored(
     connection: &Connection,
     key: &SchedulingKey,
     agent: &str,
-    material: Option<&mut Material<'_, '_>>,
 ) -> Result<Option<StoredScheduling>> {
     let (from, id, owner, _, sort) = source(key.family);
     let projection = projection(key.family);
@@ -110,27 +106,14 @@ pub(super) fn read_stored(
     } else {
         "c.payload_json"
     };
-    let sql=format!("SELECT length(CAST({raw} AS BLOB))+length(CAST({projection} AS BLOB))+length(CAST({owner} AS BLOB))+length(CAST({id} AS BLOB))+length(CAST({sort} AS BLOB))+length(CAST(c.created_at AS BLOB))+128 FROM {from} WHERE {id}=?1");
-    let Some(bytes) = connection
-        .query_row(&sql, [&key.id], |r| r.get::<_, usize>(0))
-        .optional()?
-    else {
-        return Ok(None);
-    };
-    let source_material = if let Some(material) = material {
-        material.charge(bytes, 1)?;
-        crate::diagnostics::resource_io::ResourceReadMaterial::active_guard()?
-    } else {
-        None
-    };
     // Owner is compared before decoding a foreign body.
     let mut statement = connection.prepare(&format!(
         "SELECT {owner},{raw},{projection},c.status,{sort},c.created_at FROM {from} WHERE {id}=?1"
     ))?;
     let mut rows = statement.query([&key.id])?;
-    let row = rows
-        .next()?
-        .context("Scheduling row disappeared in same view")?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
     let actual_owner: String = row.get(0)?;
     ensure!(
         actual_owner == agent,
@@ -173,7 +156,6 @@ pub(super) fn read_stored(
         status,
         sort_at,
         created_at,
-        source_material,
     }))
 }
 fn expected_projection(fact: &CanonicalSchedulingFact, sort_at: &str) -> Result<Option<Value>> {

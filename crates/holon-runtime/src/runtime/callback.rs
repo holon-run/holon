@@ -109,10 +109,8 @@ impl RuntimeHandle {
                             )
                     })
                 {
-                    return observed.with_command_phase(|| {
-                        capability_from_record(&self.inner.callback_base_url, descriptor)
-                            .map(|capability| (capability, false))
-                    });
+                    return capability_from_record(&self.inner.callback_base_url, descriptor)
+                        .map(|capability| (capability, false));
                 }
             }
         }
@@ -133,7 +131,6 @@ impl RuntimeHandle {
         let (commit, outcome) = mutation
             .commit_prepared_external_trigger_transition(prepared)
             .await?;
-        let _ack_material = commit.effects.scheduling_material_budget_views.clone();
         drop(mutation);
         self.apply_transition_commit(commit).await;
         let ExternalTriggerMutationOutcome::Ensured {
@@ -252,7 +249,6 @@ impl RuntimeHandle {
         let (commit, outcome) = mutation
             .commit_prepared_external_trigger_transition(prepared)
             .await?;
-        let _ack_material = commit.effects.scheduling_material_budget_views.clone();
         drop(mutation);
         self.apply_transition_commit(commit).await;
         let ExternalTriggerMutationOutcome::Accounted {
@@ -349,7 +345,6 @@ impl RuntimeHandle {
         let (commit, outcome) = mutation
             .commit_prepared_external_trigger_transition(prepared)
             .await?;
-        let _ack_material = commit.effects.scheduling_material_budget_views.clone();
         drop(mutation);
         self.apply_transition_commit(commit).await;
         let ExternalTriggerMutationOutcome::Revoked {
@@ -411,7 +406,6 @@ impl RuntimeHandle {
         let (commit, outcome) = mutation
             .commit_prepared_external_trigger_transition(prepared)
             .await?;
-        let _ack_material = commit.effects.scheduling_material_budget_views.clone();
         drop(mutation);
         self.apply_transition_commit(commit).await;
         let ExternalTriggerMutationOutcome::Reset {

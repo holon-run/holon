@@ -1,6 +1,84 @@
-//! v125 is the only new reader of retired Work qualification evidence.
-use super::{qualification::checkpoint_key, *};
+//! v125 and pre-v125 historical upgrade readers of retired Work qualification evidence.
+use super::*;
 use crate::runtime_db::episode_snapshot::work_checkpoint;
+
+pub(in crate::runtime_db) fn capture_work_domain_upgrade_tx(tx: &Transaction<'_>) -> Result<()> {
+    let mut statement =
+        tx.prepare("SELECT seed_id,source_kind FROM episode_continuity_seeds ORDER BY seed_id")?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for (seed, kind) in rows {
+        capture_work_domain_seed_tx(
+            tx,
+            &seed,
+            if kind.starts_with("upgrade_") {
+                "upgrade"
+            } else {
+                "legacy_import"
+            },
+        )?;
+        let imported: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM episode_continuity_imports WHERE seed_id=?1)",
+            [&seed],
+            |row| row.get(0),
+        )?;
+        if imported {
+            capture_work_domain_seed_tx(tx, &seed, "first_import")?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn capture_work_domain_seed_tx(
+    tx: &Transaction<'_>,
+    seed: &str,
+    phase: &str,
+) -> Result<()> {
+    let checkpoint = work_checkpoint::load(tx, seed, phase)?;
+    let json = serde_json::to_vec(&checkpoint)?;
+    observe_metadata(checkpoint.record_digests.len(), json.len())?;
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT metadata_digest FROM work_domain_captures WHERE seed_id=?1 AND capture_phase=?2",
+            params![seed, phase],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let expected = digest(&json);
+    if let Some(previous) = previous {
+        ensure!(previous == expected, "fixed Work manifest was replaced");
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO work_domain_captures(seed_id,capture_phase,metadata_digest) VALUES(?1,?2,?3)",
+        params![seed, phase, expected],
+    )?;
+    for (typed, digest) in &checkpoint.record_digests {
+        let key = checkpoint_key(typed)?;
+        tx.execute(
+            "INSERT INTO work_domain_eligibility(seed_id,capture_phase,family,record_id,content_digest) VALUES(?1,?2,?3,?4,?5)",
+            params![seed, phase, family_name(key.family), key.id, digest],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn checkpoint_key(value: &str) -> Result<WorkKey> {
+    let (family, id) = value.split_once(':').context("invalid fixed Work key")?;
+    ensure!(!id.is_empty(), "empty fixed Work ID");
+    Ok(WorkKey::new(
+        match family {
+            "work_item" => WorkFamily::Work,
+            "wait" => WorkFamily::Wait,
+            "continuation" => WorkFamily::Frame,
+            _ => anyhow::bail!("invalid fixed Work family"),
+        },
+        id,
+    ))
+}
 
 const FAMILIES: [WorkFamily; 3] = [WorkFamily::Work, WorkFamily::Wait, WorkFamily::Frame];
 

@@ -1,9 +1,7 @@
 //! Original unloaded deletion jobs may maintain existing Task qualification only.
 use super::*;
 use crate::{
-    runtime::input_evidence_budget::{
-        BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory, OwnedBytesEstimate,
-    },
+    runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     runtime_db::RuntimeDb,
     types::{
         AgentDeletionJob, AgentDeletionMode, AgentDeletionPhase, AgentDeletionStatus,
@@ -14,61 +12,13 @@ use chrono::{DateTime, Utc};
 
 const BATCH: usize = 128;
 const ACTIVE: &str = "status IN ('queued','running','cancelling')";
-const JOB_MATERIAL: &str = "length(CAST(payload_json AS BLOB))+length(CAST(deletion_id AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST(status AS BLOB))+length(CAST(phase AS BLOB))+length(CAST(created_at AS BLOB))+length(CAST(updated_at AS BLOB))+COALESCE(length(CAST(completed_at AS BLOB)),0)";
 
 /// Only IDs; no body, resident root, or permission to create a Task.
 pub(crate) struct DeletionTaskBatch {
     pub(crate) ids: Vec<String>,
-    _guards: Vec<Arc<BudgetViewGuard>>,
 }
-/// Retained through the original metadata ACK/publication, then immediately dropped.
 pub(crate) struct DeletionTaskAck {
     pub(crate) changed: bool,
-    pub(crate) guards: Vec<Arc<BudgetViewGuard>>,
-}
-fn charge(
-    scope: &InputEvidenceScope,
-    ledger: &InputEvidenceBudgetLedger,
-    material: TaskMaintenanceMaterial,
-) -> Result<Arc<BudgetViewGuard>> {
-    let limits = ledger.limits();
-    let request = TaskDomainLoadRequest {
-        recovery_at: None,
-        query: Default::default(),
-        capture: TaskCaptureRequest::current(),
-        byte_limit: usize::try_from(
-            limits
-                .history_per_agent_bytes
-                .checked_add(limits.pending_per_agent_bytes)
-                .context("deletion Task limits overflow")?,
-        )?
-        .min(MAX_BYTES),
-        record_limit: usize::try_from(limits.record_limit)?.min(MAX_RECORDS),
-    };
-    observe_material(material.records, material.bytes, Some(&request))?;
-    Ok(ledger.register_owned_bytes(
-        scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: u64::try_from(material.bytes)?,
-            metadata_estimate_bytes: 0,
-        },
-    )?)
-}
-fn job_material(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    job: &AgentDeletionJob,
-) -> Result<TaskMaintenanceMaterial> {
-    let bytes:usize=tx.query_row(&format!("SELECT COALESCE((SELECT {JOB_MATERIAL} FROM agent_deletion_jobs WHERE deletion_id=?1),0)+COALESCE((SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST(status AS BLOB)) FROM agent_identities WHERE agent_id=?2),0)"),
-        params![job.deletion_id,scope.agent_id],|r|r.get(0))?;
-    Ok(TaskMaintenanceMaterial {
-        bytes: bytes
-            .checked_add(scope.agent_id.len() + job.deletion_id.len() + 1024)
-            .and_then(|n| n.checked_mul(8))
-            .context("deletion Task job material overflow")?,
-        records: 16,
-    })
 }
 fn validate_job(
     tx: &Transaction<'_>,
@@ -123,44 +73,38 @@ fn validate_job(
     Ok(identity)
 }
 impl RuntimeDb {
-    /// Scope discovery is metadata only. The guard also covers the original
-    /// metadata ACK's later identity/State read, before that decoder is entered.
+    /// Scope discovery is metadata only.
     pub(crate) fn deletion_task_scope_with_budget(
         &self,
         agent_id: &str,
-        ledger: &InputEvidenceBudgetLedger,
-    ) -> Result<(InputEvidenceScope, Arc<BudgetViewGuard>)> {
+        _ledger: &InputEvidenceBudgetLedger,
+    ) -> Result<InputEvidenceScope> {
         self.transaction(|tx| {
-            let raw_bytes: usize=tx.query_row(
-                "SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST(status AS BLOB)) FROM agent_identities WHERE agent_id=?1),0)+COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM agent_states WHERE agent_id=?1),0)",
-                [agent_id], |row|row.get(0))?;
-            let bytes=raw_bytes.checked_add(agent_id.len()+512).and_then(|n|n.checked_mul(8)).context("deletion Task scope material overflow")?;
             // Only a scalar is returned; no identity/State body is decoded here.
             let incarnation: Option<u64>=tx.query_row(
                 "SELECT CASE WHEN json_valid(payload_json) THEN CASE WHEN json_extract(payload_json,'$.agent_id')=agent_id AND json_extract(payload_json,'$.status')=status THEN CASE WHEN json_type(payload_json,'$.incarnation') IS NULL THEN 1 WHEN json_type(payload_json,'$.incarnation')='integer' AND json_extract(payload_json,'$.incarnation')>0 THEN json_extract(payload_json,'$.incarnation') END END END FROM agent_identities WHERE agent_id=?1", [agent_id], |row|row.get(0))?;
-            let scope=InputEvidenceScope { agent_id:agent_id.into(), identity_incarnation:incarnation.context("deletion Task scope header is invalid")? };
-            let guard=charge(&scope,ledger,TaskMaintenanceMaterial { bytes,records:16 })?;
-            Ok((scope,guard))
+            Ok(InputEvidenceScope {
+                agent_id: agent_id.into(),
+                identity_incarnation: incarnation
+                    .context("deletion Task scope header is invalid")?,
+            })
         })
     }
     pub(crate) fn deletion_task_batch(
         &self,
         scope: &InputEvidenceScope,
         job: &AgentDeletionJob,
-        ledger: &InputEvidenceBudgetLedger,
+        _ledger: &InputEvidenceBudgetLedger,
     ) -> Result<DeletionTaskBatch> {
         self.transaction(|tx| {
-            let guard=charge(scope,ledger,job_material(tx,scope,job)?)?;
-            validate_job(tx,scope,job)?;
-            let (bytes,count):(usize,usize)=tx.query_row(&format!("SELECT COALESCE(SUM(length(CAST(task_id AS BLOB))+128),0),COUNT(*) FROM (SELECT task_id FROM tasks WHERE owner_agent_id=?1 AND {ACTIVE} ORDER BY task_id LIMIT {BATCH})"),
-                [&scope.agent_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-            let ids_guard=charge(scope,ledger,TaskMaintenanceMaterial {
-                bytes:bytes.checked_mul(4).context("deletion Task IDs overflow")?,
-                records:count.checked_mul(4).context("deletion Task count overflow")?,
-            })?;
-            let mut query=tx.prepare(&format!("SELECT task_id FROM tasks WHERE owner_agent_id=?1 AND {ACTIVE} ORDER BY task_id LIMIT {BATCH}"))?;
-            let ids=query.query_map([&scope.agent_id],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(DeletionTaskBatch { ids, _guards:vec![guard,ids_guard] })
+            validate_job(tx, scope, job)?;
+            let mut query = tx.prepare(&format!(
+                "SELECT task_id FROM tasks WHERE owner_agent_id=?1 AND {ACTIVE} ORDER BY task_id LIMIT {BATCH}"
+            ))?;
+            let ids = query
+                .query_map([&scope.agent_id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(DeletionTaskBatch { ids })
         })
     }
     /// The original raw cancellation remains one transaction per Task. There is
@@ -171,28 +115,10 @@ impl RuntimeDb {
         job: &AgentDeletionJob,
         task_id: &str,
         now: DateTime<Utc>,
-        ledger: &InputEvidenceBudgetLedger,
+        _ledger: &InputEvidenceBudgetLedger,
     ) -> Result<(DeletionTaskAck, AgentIdentityRecord)> {
         self.transaction(|tx| {
-            let mut guards = vec![charge(scope, ledger, job_material(tx, scope, job)?)?];
-            guards.push(charge(
-                scope,
-                ledger,
-                TaskMaintenanceMaterial {
-                    bytes: task_id
-                        .len()
-                        .checked_add(256)
-                        .and_then(|n| n.checked_mul(4))
-                        .context("deletion Task address overflow")?,
-                    records: 4,
-                },
-            )?);
             let keys = BTreeSet::from([TaskKey::new(TaskFamily::Task, task_id)]);
-            guards.push(charge(
-                scope,
-                ledger,
-                task_maintenance_material_tx(tx, scope, &keys)?,
-            )?);
             let identity = validate_job(tx, scope, job)?;
             let proof = if identity.status == AgentRegistryStatus::Deleting {
                 Some(prepare_existing_task_maintenance_tx(tx, scope, &keys)?)
@@ -230,7 +156,7 @@ impl RuntimeDb {
             }
             // Deleted CleanupRepair deliberately leaves the retired aliases and
             // namespace untouched. It has no path to successor qualification.
-            Ok((DeletionTaskAck { changed, guards }, identity))
+            Ok((DeletionTaskAck { changed }, identity))
         })
     }
 }

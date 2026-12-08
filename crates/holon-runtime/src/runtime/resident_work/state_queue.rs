@@ -16,23 +16,10 @@ enum StateWorkOwner {
 }
 
 impl StateWorkRecord {
-    pub(crate) fn cold_mapper(
-        acquisition: &crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> Result<impl Fn(WorkItemRecord) -> Result<Self> + '_> {
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            std::mem::size_of::<Vec<Arc<BudgetViewGuard>>>() as u64 + 2 * 16,
-            1,
-        )?;
-        let pins = Arc::new(Vec::new());
+    pub(crate) fn cold_mapper() -> Result<impl Fn(WorkItemRecord) -> Result<Self>> {
         Ok(move |work| {
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                std::mem::size_of::<WorkItemRecord>() as u64 + 2 * 16,
-                1,
-            )?;
             Ok(Self {
                 owner: StateWorkOwner::Cold(Arc::new(work)),
-                _pins: pins.clone(),
-                _acquisition: acquisition.clone(),
             })
         })
     }
@@ -41,9 +28,6 @@ impl StateWorkRecord {
 #[derive(Debug, Clone)]
 pub struct StateWorkRecord {
     owner: StateWorkOwner,
-    // Keep the captured pin accounting with every surviving record loan.
-    _pins: Arc<Vec<Arc<BudgetViewGuard>>>,
-    _acquisition: crate::diagnostics::resource_io::ResourceReadMaterial,
 }
 
 impl Deref for StateWorkRecord {
@@ -78,43 +62,26 @@ fn shared_slots<T>(count: usize) -> Result<Vec<T>> {
 fn clone_projection(
     item: &WorkItemSchedulingProjection<StateWorkRecord>,
 ) -> Result<WorkItemSchedulingProjection<StateWorkRecord>> {
-    // The source loan is shared. Admit only the metadata actually cloned here.
-    crate::diagnostics::resource_io::admit_cloned_value(&(
-        &item.current_todo,
-        &item.active_wait_conditions,
-        &item.diagnostics,
-    ))?;
     Ok(item.clone())
 }
 
 impl CapturedWork {
     #[cfg(all(test, holon_lib_test_shard = "a"))]
-    pub(crate) fn state_work_queue_with_material(
+    pub(crate) fn state_work_queue(
         &self,
         state: &AgentState,
         triggers: &[ExternalTriggerRecord],
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
     ) -> Result<StateWorkQueue> {
-        let _entry = material.enter();
         let ranked = self.queue_work_ranks(state, triggers)?;
-        self.state_work_queue_from_ranks(state, triggers, material, &ranked)
+        self.state_work_queue_from_ranks(state, triggers, &ranked)
     }
 
     pub(crate) fn state_work_queue_from_ranks(
         &self,
         state: &AgentState,
         triggers: &[ExternalTriggerRecord],
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
         ranked: &[QueueWorkRank<'_>],
     ) -> Result<StateWorkQueue> {
-        let _entry = material.enter();
-        let mut source = shared_slots(self.budget_views.len())?;
-        source.extend(self.budget_views.iter().cloned());
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            std::mem::size_of::<Vec<Arc<BudgetViewGuard>>>() as u64 + 2 * 16,
-            1,
-        )?;
-        let pins = Arc::new(source);
         let mut sources = shared_slots(self.records.len())?;
         sources.extend(
             self.records
@@ -136,8 +103,6 @@ impl CapturedWork {
                 .map_err(|_| anyhow::anyhow!("State Work loan source differs"))?;
             let record = StateWorkRecord {
                 owner: StateWorkOwner::Resident(sources[index].clone()),
-                _pins: pins.clone(),
-                _acquisition: material.clone(),
             };
             items.push(derive_borrowed_queue_work_item_scheduling(
                 record,
@@ -195,10 +160,6 @@ impl StateWorkQueue {
         let mut queued_blocked = shared_slots(rows.clone().count())?;
         queued_blocked.extend(rows.map(|item| item.work_item.clone()));
         queued_blocked.sort_unstable_by(|left, right| compare_queue_display_order(left, right));
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            std::mem::size_of::<StateWorkQueue>() as u64,
-            1,
-        )?;
         Ok(WorkQueueReadModel {
             current,
             queued_blocked,
@@ -222,41 +183,36 @@ impl StateWorkQueue {
 #[cfg(test)]
 impl WorkQueueReadModel {
     /// Cold adapters already own their records. Move them; do not decode or clone again.
-    pub(crate) fn into_state_queue(
-        self,
-        acquisition: &crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> Result<StateWorkQueue> {
-        acquisition.read(|| {
-            let record = StateWorkRecord::cold_mapper(acquisition)?;
-            let projection =
-                |item: WorkItemSchedulingProjection| -> Result<_> { item.try_map_record(&record) };
-            let records = |rows: Vec<WorkItemRecord>| -> Result<Vec<_>> {
-                let mut values = shared_slots(rows.len())?;
-                for row in rows {
-                    values.push(record(row)?);
-                }
-                Ok(values)
-            };
-            let projections = |rows: Vec<WorkItemSchedulingProjection>| -> Result<Vec<_>> {
-                let mut values = shared_slots(rows.len())?;
-                for row in rows {
-                    values.push(projection(row)?);
-                }
-                Ok(values)
-            };
-            Ok(WorkQueueReadModel {
-                current: self.current.map(&record).transpose()?,
-                queued_blocked: records(self.queued_blocked)?,
-                items: projections(self.items)?,
-                current_runnable: self.current_runnable.map(projection).transpose()?,
-                triggered_blocked: projections(self.triggered_blocked)?,
-                queued_runnable: projections(self.queued_runnable)?,
-                yielded: projections(self.yielded)?,
-                waiting_for_operator: projections(self.waiting_for_operator)?,
-                blocked: projections(self.blocked)?,
-                completing: projections(self.completing)?,
-                completed_recent: projections(self.completed_recent)?,
-            })
+    pub(crate) fn into_state_queue(self) -> Result<StateWorkQueue> {
+        let record = StateWorkRecord::cold_mapper()?;
+        let projection =
+            |item: WorkItemSchedulingProjection| -> Result<_> { item.try_map_record(&record) };
+        let records = |rows: Vec<WorkItemRecord>| -> Result<Vec<_>> {
+            let mut values = shared_slots(rows.len())?;
+            for row in rows {
+                values.push(record(row)?);
+            }
+            Ok(values)
+        };
+        let projections = |rows: Vec<WorkItemSchedulingProjection>| -> Result<Vec<_>> {
+            let mut values = shared_slots(rows.len())?;
+            for row in rows {
+                values.push(projection(row)?);
+            }
+            Ok(values)
+        };
+        Ok(WorkQueueReadModel {
+            current: self.current.map(&record).transpose()?,
+            queued_blocked: records(self.queued_blocked)?,
+            items: projections(self.items)?,
+            current_runnable: self.current_runnable.map(projection).transpose()?,
+            triggered_blocked: projections(self.triggered_blocked)?,
+            queued_runnable: projections(self.queued_runnable)?,
+            yielded: projections(self.yielded)?,
+            waiting_for_operator: projections(self.waiting_for_operator)?,
+            blocked: projections(self.blocked)?,
+            completing: projections(self.completing)?,
+            completed_recent: projections(self.completed_recent)?,
         })
     }
 }

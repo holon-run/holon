@@ -92,76 +92,10 @@ const BRIEFS_APPEND: RuntimeDbWriteContext = RuntimeDbWriteContext::sync("briefs
 
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]
-#[path = "repositories/active_wait_material_tests.rs"]
-mod active_wait_material_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "repositories/trigger_body_budget_tests.rs"]
-mod trigger_body_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "repositories/trigger_sql_budget_tests.rs"]
-mod trigger_sql_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "repositories/trigger_read_budget_tests.rs"]
-mod trigger_read_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "repositories/timer_read_budget_tests.rs"]
-mod timer_read_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "repositories/work_queue_material_tests.rs"]
-mod work_queue_material_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "repositories/continuation_material_tests.rs"]
-mod continuation_material_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "repositories/timer_sql_budget_tests.rs"]
-mod timer_sql_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "repositories/state_sql_budget_tests.rs"]
-mod state_sql_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "repositories/occupancy_read_budget_tests.rs"]
-mod occupancy_read_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
 #[path = "repositories/advisory_read_tests.rs"]
 mod advisory_read_tests;
 
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "repositories/wait_sql_budget_tests.rs"]
-mod wait_sql_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "repositories/wait_owner_budget_tests.rs"]
-mod wait_owner_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "repositories/wait_writes_budget_tests.rs"]
-mod wait_writes_budget_tests;
-
 pub(in crate::runtime_db) fn clone_timer_body<T: Clone + serde::Serialize>(value: &T) -> Result<T> {
-    crate::diagnostics::resource_io::admit_typed_cloned_value(value)?;
     Ok(value.clone())
 }
 
@@ -546,9 +480,7 @@ impl AgentStateRepository<'_> {
         BTreeMap<String, AgentState>,
         Option<super::scheduling_snapshot::StartupSchedulingAck>,
     )> {
-        use super::{
-            input_evidence_snapshot::legacy_recovery::legacy_seed_recovery_scope_tx, work_snapshot,
-        };
+        use super::work_snapshot;
         use crate::runtime::resident_input_evidence::InputEvidenceScope;
         use crate::runtime_db::transitions::{StartupInputRecoveryScope, TransitionFaultPoint};
 
@@ -645,11 +577,17 @@ impl AgentStateRepository<'_> {
                         StartupInputRecoveryScope::Current(scope)=>{
                             super::input_evidence_writes::validate_input_evidence_scope_tx(tx,scope,agent)?;
                             if !ids.is_empty() {
-                                prepared_bound.insert(agent.to_owned(),work_snapshot::prepare_existing_work_wait_cleanup_tx(tx,scope,&ids,request,false)?);
+                                prepared_bound.insert(
+                                    agent.to_owned(),
+                                    work_snapshot::prepare_existing_work_wait_cleanup_tx(
+                                        tx,
+                                        scope,
+                                        &ids,
+                                        request,
+                                        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+                                    )?,
+                                );
                             }
-                        }
-                        StartupInputRecoveryScope::Unbound(scope)=>{
-                            anyhow::ensure!(legacy_seed_recovery_scope_tx(tx,agent)?==*scope,"startup Wait seed proof changed");
                         }
                         StartupInputRecoveryScope::Retired{identity_incarnation,status,..}=>{
                             anyhow::ensure!(*identity_incarnation>0 && *status!=crate::types::AgentRegistryStatus::Active,"invalid retired startup Wait scope");
@@ -659,7 +597,16 @@ impl AgentStateRepository<'_> {
                                 && serde_json::to_value(&identity.status)?.as_str()==Some(normalized.as_str()),"retired startup Wait identity changed");
                             if *status == crate::types::AgentRegistryStatus::Deleting && !ids.is_empty() {
                                 let scope=InputEvidenceScope{agent_id:agent.into(),identity_incarnation:*identity_incarnation};
-                                prepared_bound.insert(agent.to_owned(),work_snapshot::prepare_existing_work_wait_cleanup_tx(tx,&scope,&ids,request,true)?);
+                                prepared_bound.insert(
+                                    agent.to_owned(),
+                                    work_snapshot::prepare_existing_work_wait_cleanup_tx(
+                                        tx,
+                                        &scope,
+                                        &ids,
+                                        request,
+                                        crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery,
+                                    )?,
+                                );
                             }
                         }
                     }
@@ -895,7 +842,6 @@ impl WorkspaceOccupancyRepository<'_> {
             let mut records = Vec::new();
             while let Some(row) = rows.next()? {
                 let payload = borrowed_sql_text(row, 0)?;
-                crate::diagnostics::resource_io::admit_json_payload(payload)?;
                 reserve_source_vec_slot(&mut records)?;
                 records.push(decode_workspace_occupancy_payload(payload)?);
             }
@@ -1026,8 +972,6 @@ pub(crate) struct IdentityRenameFacts {
 fn reject_unowned_agent_records_on(connection: &Connection, agent_id: &str) -> Result<()> {
     let claims_incarnation: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_episode_continuity WHERE agent_id = ?1)
-             OR EXISTS(SELECT 1 FROM current_read_qualification WHERE agent_id = ?1)
-             OR EXISTS(SELECT 1 FROM current_read_revisions WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM queue_entries
                        WHERE agent_id = ?1 AND identity_incarnation > 0)
              OR EXISTS(SELECT 1 FROM audit_events
@@ -1266,10 +1210,8 @@ impl AgentIdentityRepository<'_> {
                 agent_id: identity.agent_id.clone(),
                 identity_incarnation: identity.incarnation,
             };
-            let phase = crate::diagnostics::resource_io::ResourceReadMaterial::new(ledger, &scope)?;
-            phase.read(|| {
+            {
                 use super::current_read_writes::{CurrentFamily, OriginalCurrentWrites};
-                use super::input_evidence_snapshot::read_material::InputReadMaterial;
 
                 let event = AuditEvent::legacy(
                     "agent_recreated",
@@ -1281,26 +1223,17 @@ impl AgentIdentityRepository<'_> {
                         "requested_by": requested_by,
                     }),
                 );
-                let mut material = InputReadMaterial::new(
-                    &scope,
-                    ledger,
-                    super::input_evidence_snapshot::native_birth::original_material_limits(ledger)?,
-                    None,
-                )?;
                 // The fresh identity is active in this TX; observe the original
                 // Event address before its writer allocates the final sequence.
-                let current = OriginalCurrentWrites::prepare(tx, &scope, &mut material, |visit| {
+                let current = OriginalCurrentWrites::prepare(tx, &scope, ledger, |visit| {
                     visit(CurrentFamily::Event, &event.id)
                 })?
                 .context("agent reincarnation requires the Current source")?;
                 let (ack, _) = append_audit_event_ack_tx(tx, Some(agent_id), &event)?;
-                current.finish_with_audit_acks(
-                    &mut material,
-                    std::slice::from_ref(&ack),
-                    |visit| visit(CurrentFamily::Event, &event.id),
-                )?;
-                Ok(())
-            })?;
+                current.finish_with_audit_acks(std::slice::from_ref(&ack), |visit| {
+                    visit(CurrentFamily::Event, &event.id)
+                })?;
+            }
             Ok(identity)
         })
     }
@@ -3195,20 +3128,10 @@ impl ExternalTriggerRepository<'_> {
             while let Some(row) = rows.next()? {
                 if page.len() == page.capacity() {
                     let additional = page.capacity().max(4);
-                    crate::diagnostics::resource_io::charge_owned_metadata(
-                        u64::try_from(
-                            additional
-                                .checked_mul(std::mem::size_of::<ExternalTriggerRecord>())
-                                .context("trigger page capacity overflow")?,
-                        )?,
-                        additional,
-                    )
-                    .context("trigger page slots admission")?;
                     page.try_reserve_exact(additional)
                         .context("trigger page slots allocation")?;
                 }
                 let payload = row.get_ref(0)?.as_str()?;
-                crate::diagnostics::resource_io::admit_json_payload(payload)?;
                 let created_at = row.get_ref(1)?.as_str()?.to_string();
                 page.push((decode_external_trigger_payload(payload)?, created_at));
             }
@@ -3224,7 +3147,6 @@ impl ExternalTriggerRepository<'_> {
             while let Some(row) = rows.next()? {
                 reserve_source_vec_slot(&mut records)?;
                 let payload = row.get_ref(0)?.as_str()?;
-                crate::diagnostics::resource_io::admit_typed_json_payload(payload)?;
                 records.push(decode_external_trigger_payload(payload)?);
             }
             Ok(records)
@@ -3316,7 +3238,6 @@ pub(crate) fn read_operator_notifications_on(
     while let Some(row) = rows.next()? {
         let payload = borrowed_sql_text(row, 0)?;
         reserve_source_vec_slot(&mut records)?;
-        crate::diagnostics::resource_io::admit_json_payload(payload)?;
         records.push(decode_operator_notification_payload(payload)?);
     }
     Ok(records)
@@ -3699,24 +3620,6 @@ impl WaitConditionRepository<'_> {
     /// `find` selections keep identical semantics while skipping the
     /// full-table decode of every other agent's rows.
     pub fn latest_for_agent(&self, agent_id: &str) -> Result<Vec<WaitConditionRecord>> {
-        self.latest_for_agent_with_optional_material(agent_id, None)
-    }
-
-    /// Cold scheduler source reads keep the caller's original phase and holder.
-    pub(crate) fn latest_for_agent_with_material(
-        &self,
-        agent_id: &str,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> Result<Vec<WaitConditionRecord>> {
-        material.finish()?;
-        self.latest_for_agent_with_optional_material(agent_id, Some(material))
-    }
-
-    fn latest_for_agent_with_optional_material(
-        &self,
-        agent_id: &str,
-        material: Option<&crate::diagnostics::resource_io::ResourceReadMaterial>,
-    ) -> Result<Vec<WaitConditionRecord>> {
         self.db.with_read(|connection| {
             let mut statement = connection.prepare(
                 "SELECT wait_condition_id, agent_id, work_item_id, status, kind, source,
@@ -3727,12 +3630,6 @@ impl WaitConditionRepository<'_> {
              WHERE agent_id = ?1
              ORDER BY wait_condition_id ASC",
             )?;
-            if let Some(material) = material {
-                let _entry = material.enter();
-                // Same columns/decoder as active waits, but decode every status
-                // before the scheduler's original eligibility filter.
-                return active_wait_records(&mut statement, [agent_id]);
-            }
             let rows = statement.query_map([agent_id], |row| {
                 decode_wait_condition_row(row).map_err(wait_condition_decode_error)
             })?;
@@ -4577,7 +4474,6 @@ fn cancelled_timers_with_waits_tx(tx: &Transaction<'_>, agent: &str) -> Result<V
     let mut timers = Vec::new();
     while let Some(row) = rows.next()? {
         let payload = borrowed_sql_text(row, 0)?;
-        crate::diagnostics::resource_io::admit_json_payload(payload)?;
         reserve_source_vec_slot(&mut timers)?;
         timers.push(decode_timer_payload(payload)?);
     }
@@ -4948,7 +4844,6 @@ impl TimerRepository<'_> {
                 current_read_writes: None,
                 work_delta: None,
                 task_delta: None,
-                task_material_budget_views: Vec::new(),
                 record: TimerFireResult {
                     advanced: false,
                     wake_created: false,
@@ -5012,7 +4907,6 @@ impl TimerRepository<'_> {
                 current_read_writes: None,
                 work_delta: None,
                 task_delta: None,
-                task_material_budget_views: Vec::new(),
                 record: TimerFireResult {
                     advanced: true,
                     wake_created: false,
@@ -5049,22 +4943,16 @@ impl TimerRepository<'_> {
         }
         // Freeze the original reducer's possible Wait writes before it
         // changes any qualified body. Existing admission/no-match is empty.
-        let (predicted_wait, projection_guard) =
-            if let Some((scope, request, _, ledger)) = scoped_work.filter(|_| !defer_work) {
-                super::transitions::predicted_trigger_wait_tx(
-                    tx,
-                    scope,
-                    &command.message,
-                    &command.queue_entry,
-                    request,
-                    ledger,
-                    memory.as_deref_mut(),
-                )?
-            } else {
-                (None, None)
-            };
-        // A no-match still materializes the original reducer's pool below.
-        let _projection_guard = projection_guard;
+        let predicted_wait = if let Some((scope, _, _, _)) = scoped_work.filter(|_| !defer_work) {
+            super::transitions::predicted_trigger_wait_tx(
+                tx,
+                scope,
+                &command.message,
+                &command.queue_entry,
+            )?
+        } else {
+            None
+        };
         let work_proof = if let (Some((scope, _, _, _)), Some(wait)) = (scoped_work, predicted_wait)
         {
             let keys = super::work_snapshot::work_wait_write_keys_tx(tx, &[wait])?;
@@ -5152,7 +5040,7 @@ impl TimerRepository<'_> {
                     .delta,
                 );
             }
-            if let Some((delta, guards)) = super::task_snapshot::register_task_source_metadata_tx(
+            if let Some(delta) = super::task_snapshot::register_task_source_metadata_tx(
                 tx,
                 scope,
                 &acknowledgement.input_delta,
@@ -5161,7 +5049,6 @@ impl TimerRepository<'_> {
                 memory.as_deref_mut(),
             )? {
                 acknowledgement.task_delta = Some(delta);
-                acknowledgement.task_material_budget_views = guards;
             }
             acknowledgement.agent_state = Some(super::transitions::AgentStateMutation {
                 expected: Some(Box::new(clone_timer_body(&command.agent_state.0)?)),
@@ -5173,7 +5060,6 @@ impl TimerRepository<'_> {
                 current_read_writes: None,
                 work_delta: None,
                 task_delta: None,
-                task_material_budget_views: Vec::new(),
                 record: result,
                 input_delta: Default::default(),
                 agent_state: None,
@@ -5447,12 +5333,6 @@ const TIMER_CANCELLATION_WAITS_SQL: &str =
          ORDER BY w.wait_condition_id";
 
 pub(in crate::runtime_db) fn timer_suppression_event_id(timer: &TimerRecord) -> Result<String> {
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        u64::try_from(timer.id.len())?
-            .checked_add(64)
-            .context("Timer audit address overflow")?,
-        1,
-    )?;
     Ok(format!(
         "audit:timer-wake-suppressed:{}:{}",
         timer.id, timer.fire_count
@@ -5460,12 +5340,6 @@ pub(in crate::runtime_db) fn timer_suppression_event_id(timer: &TimerRecord) -> 
 }
 
 fn timer_work_cancellation_event_id(work_id: &str, revision: u64) -> Result<String> {
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        u64::try_from(work_id.len())?
-            .checked_add(64)
-            .context("Timer audit address overflow")?,
-        1,
-    )?;
     Ok(format!(
         "audit:timer-work-item-cancelled:{work_id}:{revision}"
     ))
@@ -5552,7 +5426,6 @@ pub(in crate::runtime_db) fn timer_cancellation_waits_tx(
     let mut records = Vec::new();
     while let Some(row) = rows.next()? {
         let payload = borrowed_sql_text(row, 0)?;
-        crate::diagnostics::resource_io::admit_json_payload(payload)?;
         reserve_source_vec_slot(&mut records)?;
         records.push(decode_wait_condition_payload(payload)?);
     }
@@ -6423,7 +6296,6 @@ impl EvidenceRepository<'_> {
         let mut records = Vec::new();
         for row in payloads {
             reserve_source_vec_slot(&mut records)?;
-            crate::diagnostics::resource_io::admit_typed_json_payload(&row.payload_json)?;
             records.push(serde_json::from_str(&row.payload_json)?);
         }
         Ok(records)
@@ -6704,7 +6576,6 @@ impl AuditEventSink<'_> {
                 None => statement.query(params![evidence])?,
             };
             while let Some(row) = rows.next()? {
-                crate::diagnostics::resource_io::charge_owned_metadata(0, 1)?;
                 if parse_timestamp(borrowed_sql_text(row, 0)?)? > since {
                     return Ok(true);
                 }
@@ -7024,7 +6895,6 @@ pub(crate) fn upsert_external_trigger_with_write_tx(
     if record.status == ExternalTriggerStatus::Active {
         super::reclamation::ensure_work_admission_tx(tx, &record.target_agent_id)?;
     }
-    crate::diagnostics::resource_io::admit_serialized_value(record)?;
     let payload_json = serde_json::to_string(record)?;
     let status = match record.status {
         ExternalTriggerStatus::Active => "active",
@@ -7179,12 +7049,10 @@ fn active_default_for_agent_tx(
 }
 
 fn external_trigger_timestamp(value: DateTime<Utc>) -> Result<String> {
-    crate::diagnostics::resource_io::admit_serialized_value(&value)?;
     Ok(timestamp(value))
 }
 
 fn clone_external_trigger_text(text: &str) -> Result<String> {
-    crate::diagnostics::resource_io::admit_cloned_value(&text)?;
     Ok(text.to_owned())
 }
 
@@ -7198,9 +7066,6 @@ fn default_external_trigger_record(
     let external_trigger_id = clone_external_trigger_text(external_trigger_id)?;
     let target_agent_id = clone_external_trigger_text(agent_id)?;
     let token = clone_external_trigger_text(token)?;
-    crate::diagnostics::resource_io::admit_cloned_value(
-        &"0000000000000000000000000000000000000000000000000000000000000000",
-    )?;
     let token_hash = crate::callbacks::hash_callback_token(&token);
     Ok(ExternalTriggerRecord {
         external_trigger_id,
@@ -7391,10 +7256,6 @@ pub(crate) struct WaitConditionWrites {
 impl WaitConditionWrites {
     fn insert_id(ids: &mut BTreeSet<String>, id: &str) -> Result<()> {
         if !ids.contains(id) {
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                (id.len() + std::mem::size_of::<String>()) as u64,
-                1,
-            )?;
             ids.insert(id.to_owned());
         }
         Ok(())
@@ -7406,10 +7267,6 @@ impl WaitConditionWrites {
         if nodes > 0 {
             // Strings move; only new destination slots allocate. Admit both
             // sets before changing either set or the primary outcome.
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                (nodes * std::mem::size_of::<String>()) as u64,
-                nodes,
-            )?;
         }
         self.primary_applied |= other.primary_applied;
         for id in other.wait_ids {
@@ -7450,7 +7307,6 @@ pub(crate) fn upsert_wait_condition_with_writes_tx(
         .next()?
         .map(|row| {
             let payload = row.get_ref(0)?.as_str()?;
-            crate::diagnostics::resource_io::admit_json_payload(payload)?;
             decode_wait_condition_payload(payload)
         })
         .transpose()?;
@@ -7468,7 +7324,6 @@ pub(crate) fn upsert_wait_condition_with_writes_tx(
         writes.extend(cancel_stale_unresolved_wait_owner_rows_tx(tx, record)?)?;
     }
 
-    crate::diagnostics::resource_io::admit_serialized_value(record)?;
     let payload_json = serde_json::to_string(record)?;
     let status = match record.status {
         WaitConditionStatus::Active => "active",
@@ -7484,15 +7339,11 @@ pub(crate) fn upsert_wait_condition_with_writes_tx(
         crate::types::WaitConditionKind::Timer => "timer",
         crate::types::WaitConditionKind::System => "system",
     };
-    crate::diagnostics::resource_io::admit_serialized_value(&record.wake_sources)?;
     let wake_sources_json = serde_json::to_string(&record.wake_sources)?;
     let continuation_json = record
         .continuation
         .as_ref()
-        .map(|value| {
-            crate::diagnostics::resource_io::admit_serialized_value(value)?;
-            serde_json::to_string(value).map_err(anyhow::Error::from)
-        })
+        .map(|value| serde_json::to_string(value).map_err(anyhow::Error::from))
         .transpose()?;
     let created_at = wait_sql_timestamp(record.created_at)?;
     let updated_at = wait_sql_timestamp(record.updated_at)?;
@@ -7546,7 +7397,6 @@ pub(crate) fn upsert_wait_condition_with_writes_tx(
 }
 
 fn wait_sql_timestamp(value: DateTime<Utc>) -> Result<String> {
-    crate::diagnostics::resource_io::admit_serialized_value(&value)?;
     Ok(timestamp(value))
 }
 
@@ -7571,12 +7421,7 @@ fn cancel_stale_unresolved_wait_owner_rows_tx(
         while let Some(row) = cursor.next()? {
             let wait_id = row.get_ref(0)?.as_str()?;
             let payload = row.get_ref(1)?.as_str()?;
-            crate::diagnostics::resource_io::admit_json_payload(payload)?;
             let stale = decode_wait_condition_payload(payload)?;
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                (wait_id.len() + std::mem::size_of::<(String, WaitConditionRecord)>()) as u64,
-                1,
-            )?;
             rows.push((wait_id.to_owned(), stale));
         }
         rows
@@ -7593,7 +7438,6 @@ fn cancel_stale_unresolved_wait_owner_rows_tx(
         stale.updated_at = record.updated_at;
         stale.resolved_at = None;
         stale.cancelled_at = Some(record.updated_at);
-        crate::diagnostics::resource_io::admit_serialized_value(&stale)?;
         let payload_json = serde_json::to_string(&stale)?;
         let updated_at = wait_sql_timestamp(record.updated_at)?;
         let changed =
@@ -7620,10 +7464,6 @@ fn cancel_stale_unresolved_wait_owner_rows_tx(
             let _ =
                 bump_turn_revision_tx(tx, &stale.agent_id, turn_id, true, true, stale.updated_at)?;
         }
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            std::mem::size_of::<String>() as u64,
-            1,
-        )?;
         cancelled.push(wait_id);
     }
     if !cancelled.is_empty() {
@@ -7682,15 +7522,6 @@ fn timer_message_has_unsettled_consumption_tx(
 }
 
 pub(crate) fn timer_terminal_retirement_event_id(message: &str) -> Result<String> {
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        u64::try_from(
-            message
-                .len()
-                .checked_add(64)
-                .context("Timer retirement ID overflow")?,
-        )?,
-        1,
-    )?;
     Ok(format!("audit:timer-wake-terminal-retired:{message}"))
 }
 
@@ -8189,7 +8020,6 @@ pub(in crate::runtime_db) fn edit_timer_content_tx(
     tx: &Transaction<'_>,
     record: &TimerRecord,
 ) -> Result<()> {
-    crate::diagnostics::resource_io::admit_serialized_value(record)?;
     let changed = tx.execute(
         "UPDATE timers SET summary=?3, payload_json=?4 WHERE timer_id=?1 AND agent_id=?2",
         params![
@@ -8214,7 +8044,6 @@ pub(in crate::runtime_db) fn reschedule_timer_tx(
         TimerStatus::Paused => "paused",
         _ => anyhow::bail!("timer reschedule target is not live"),
     };
-    crate::diagnostics::resource_io::admit_serialized_value(record)?;
     let changed = tx.execute(
         "UPDATE timers SET status=?3, next_fire_at=?4, updated_at=?5, payload_json=?6
          WHERE timer_id=?1 AND agent_id=?2",
@@ -8254,7 +8083,6 @@ fn upsert_timer_updated_at_with_write_tx(
     if record.status == TimerStatus::Active {
         super::reclamation::ensure_work_admission_tx(tx, &record.agent_id)?;
     }
-    crate::diagnostics::resource_io::admit_serialized_value(record)?;
     let payload_json = serde_json::to_string(record)?;
     let status = match record.status {
         TimerStatus::Active => "active",
@@ -8330,7 +8158,6 @@ fn upsert_timer_updated_at_with_write_tx(
 }
 
 fn timer_sql_timestamp(value: DateTime<Utc>) -> Result<String> {
-    crate::diagnostics::resource_io::admit_serialized_value(&value)?;
     Ok(timestamp(value))
 }
 
@@ -8461,7 +8288,6 @@ pub(super) fn projected_agent_state_on(
         return Ok(None);
     };
     let payload = borrowed_sql_text(row, 0)?;
-    crate::diagnostics::resource_io::admit_json_payload(payload)?;
     Ok(Some(decode_agent_state_projection(payload, row.get(1)?)?))
 }
 
@@ -8582,7 +8408,6 @@ pub(crate) fn decode_timer_payload(payload: &str) -> Result<TimerRecord> {
 // Inspection without an active phase remains unaccounted and unqualified.
 fn timer_row(row: &rusqlite::Row<'_>) -> Result<TimerRecord> {
     let payload = row.get_ref(0)?.as_str()?;
-    crate::diagnostics::resource_io::admit_typed_json_payload(payload)?;
     decode_timer_payload(payload)
 }
 
@@ -8595,10 +8420,6 @@ fn timer_list_on(
     let mut rows = statement.query(params)?;
     let mut records = Vec::new();
     while let Some(row) = rows.next()? {
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            u64::try_from(std::mem::size_of::<TimerRecord>())?,
-            1,
-        )?;
         records.push(timer_row(row)?);
     }
     Ok(records)
@@ -8670,17 +8491,8 @@ fn work_queue_records_into(
         let payload = borrowed_sql_text(row, 0)?;
         if records.len() == records.capacity() {
             let additional = records.capacity().max(4);
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                u64::try_from(
-                    additional
-                        .checked_mul(std::mem::size_of::<WorkItemRecord>())
-                        .context("work queue capacity overflow")?,
-                )?,
-                additional,
-            )?;
             records.try_reserve_exact(additional)?;
         }
-        crate::diagnostics::resource_io::admit_typed_json_payload(payload)?;
         records.push(decode_work_item_payload(payload)?);
     }
     Ok(())
@@ -8701,15 +8513,6 @@ pub(crate) fn context_active_continuations_on(
     while let Some(row) = rows.next()? {
         if records.len() == records.capacity() {
             let additional = records.capacity().max(4);
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                u64::try_from(
-                    additional
-                        .checked_mul(std::mem::size_of::<WorkItemContinuationFrame>())
-                        .context("continuation capacity overflow")?,
-                )?,
-                additional,
-            )
-            .context("continuation slots admission")?;
             records
                 .try_reserve_exact(additional)
                 .context("continuation slots allocation")?;
@@ -8727,8 +8530,6 @@ pub(crate) fn context_active_continuations_on(
                 rusqlite::Error::FromSqlConversionFailure(0, value.data_type(), Box::new(error))
             }
         })?;
-        crate::diagnostics::resource_io::admit_json_payload(payload)
-            .context("continuation JSON admission")?;
         records.push(decode_work_item_continuation_payload(payload)?);
     }
     Ok(records)
@@ -8762,7 +8563,6 @@ fn external_trigger_on(
 
 fn external_trigger_row(row: &rusqlite::Row<'_>) -> Result<ExternalTriggerRecord> {
     let payload = row.get_ref(0)?.as_str()?;
-    crate::diagnostics::resource_io::admit_json_payload(payload)?;
     decode_external_trigger_payload(payload)
 }
 
@@ -8777,15 +8577,6 @@ fn external_trigger_list_on(
     while let Some(row) = rows.next()? {
         if records.len() == records.capacity() {
             let additional = records.capacity().max(4);
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                u64::try_from(
-                    additional
-                        .checked_mul(std::mem::size_of::<ExternalTriggerRecord>())
-                        .context("trigger list capacity overflow")?,
-                )?,
-                additional,
-            )
-            .context("trigger list slots admission")?;
             records
                 .try_reserve_exact(additional)
                 .context("trigger list slots allocation")?;
@@ -8820,15 +8611,8 @@ pub(crate) fn context_tasks_query_on(
         let payload = borrowed_sql_text(row, 0)?;
         if records.len() == records.capacity() {
             let additional = records.capacity().max(4);
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                u64::try_from(additional)?
-                    .checked_mul(std::mem::size_of::<TaskRecord>() as u64)
-                    .context("Task source Vec slots overflow")?,
-                additional,
-            )?;
             records.try_reserve_exact(additional)?;
         }
-        crate::diagnostics::resource_io::admit_json_payload(payload)?;
         records.push(decode_task_payload(payload)?);
     }
     Ok(records)
@@ -8867,10 +8651,6 @@ pub(crate) fn context_recent_evidence_on(
         |row, records| {
             let payload = borrowed_sql_text(row, 0)?;
             reserve_source_vec_slot(records)?;
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                u64::try_from(payload.len())?,
-                1,
-            )?;
             records.push(EvidencePayloadRow {
                 payload_json: payload.to_owned(),
             });
@@ -8882,12 +8662,6 @@ pub(crate) fn context_recent_evidence_on(
 pub(crate) fn reserve_source_vec_slot<T>(records: &mut Vec<T>) -> Result<()> {
     if records.len() == records.capacity() {
         let additional = records.capacity().max(4);
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            u64::try_from(additional)?
-                .checked_mul(std::mem::size_of::<T>() as u64)
-                .context("source Vec capacity overflow")?,
-            additional,
-        )?;
         records.try_reserve_exact(additional)?;
     }
     Ok(())
@@ -8941,7 +8715,6 @@ pub(crate) fn audit_event_records(
     while let Some(row) = rows.next()? {
         let payload = borrowed_sql_text(row, 0)?;
         reserve_source_vec_slot(&mut records)?;
-        crate::diagnostics::resource_io::admit_json_payload(payload)?;
         records.push(serde_json::from_str(payload)?);
     }
     Ok(records)

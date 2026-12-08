@@ -1,9 +1,6 @@
 //! The original accepted Wait prepares Scheduling under its already-held owner.
 use super::*;
 use crate::runtime::{
-    input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputMemoryCategory, OwnedBytesEstimate,
-    },
     resident_scheduling::{SchedulingCaptureRequest, SchedulingReadError},
     waiting::{PrepareWaitForOutcome, WaitForWakeKind},
 };
@@ -14,7 +11,6 @@ pub(in crate::runtime) struct WaitSchedulingRead {
     wake_at: Option<chrono::DateTime<chrono::Utc>>,
     pending: Option<TimerWakeRecord>,
     trigger_id: Option<String>,
-    material: Arc<BudgetViewGuard>,
 }
 impl WaitSchedulingRead {
     pub(in crate::runtime) fn into_parts(
@@ -23,9 +19,8 @@ impl WaitSchedulingRead {
         Option<chrono::DateTime<chrono::Utc>>,
         Option<TimerWakeRecord>,
         Option<String>,
-        Arc<BudgetViewGuard>,
     ) {
-        (self.wake_at, self.pending, self.trigger_id, self.material)
+        (self.wake_at, self.pending, self.trigger_id)
     }
 }
 impl RuntimeMutation {
@@ -124,7 +119,6 @@ impl RuntimeMutation {
                     wake_at: Some(wake_at),
                     pending,
                     trigger_id: None,
-                    material: read.material,
                 }))
             }
             WaitForWakeKind::External => {
@@ -141,14 +135,7 @@ impl RuntimeMutation {
                     Err(error) => return Err(error),
                 }
                 let read = self.capture_scheduling_read(&request)?;
-                let (_, record_limit, byte_limit) = self.context_input_evidence_policy()?;
-                external_wait_read(
-                    &read.scheduling,
-                    &self.runtime.inner.input_evidence_budget,
-                    record_limit,
-                    byte_limit,
-                )
-                .map(Some)
+                external_wait_read(&read.scheduling).map(Some)
             }
             _ => Ok(None),
         }
@@ -157,31 +144,13 @@ impl RuntimeMutation {
 
 fn external_wait_read(
     scheduling: &crate::runtime::resident_scheduling::CapturedScheduling,
-    ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    _record_limit: usize,
-    _byte_limit: usize,
 ) -> Result<WaitSchedulingRead> {
     let trigger = scheduling.active_default_trigger()?;
-    let bytes = serialized_bytes(&trigger.map(|trigger| &trigger.external_trigger_id))?
-        .checked_add(512)
-        .and_then(|n| n.checked_mul(32))
-        .context("Wait Trigger material overflow")?;
-    let (_selected, _records) = scheduling.selected_material_estimate()?;
-
-    let material = ledger.register_owned_bytes(
-        &scheduling.scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: bytes,
-            metadata_estimate_bytes: 0,
-        },
-    )?;
     let trigger_id = trigger.map(|trigger| trigger.external_trigger_id.clone());
     Ok(WaitSchedulingRead {
         wake_at: None,
         pending: None,
         trigger_id,
-        material,
     })
 }
 

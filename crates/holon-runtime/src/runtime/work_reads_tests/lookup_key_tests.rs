@@ -1,8 +1,4 @@
 use super::*;
-use crate::{
-    diagnostics::resource_io::ResourceReadMaterial,
-    runtime::input_evidence_budget::{InputEvidenceBudgetLedger, InputMemoryCategory},
-};
 
 fn legacy_lookup<'a>(
     observation: &'a CapturedWork,
@@ -185,7 +181,6 @@ fn borrowed_typed_lookup_preserves_family_validation_without_live_requirement() 
 
 #[test]
 fn borrowed_lookup_keeps_zero_material_original_phase_latch_and_last_holder() -> Result<()> {
-    let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
     let id = "borrowed-key\0汉字🦀".repeat(1024);
     let mut observation = captured(vec![
         CanonicalWorkRecord::Work(work(&id, WorkItemState::Open)),
@@ -199,56 +194,26 @@ fn borrowed_lookup_keeps_zero_material_original_phase_latch_and_last_holder() ->
         WorkKey::new(WorkFamily::Wait, "pruned"),
         WorkAvailability::Pruned,
     );
-    let view =
-        ledger.register_work_view(&scope(), InputMemoryCategory::Pins, &observation.records)?;
-    let selected = Arc::downgrade(&view);
-    observation.budget_views.push(view);
-    observation.budget = Some(ledger.clone());
     let records = observation
         .records
         .iter()
         .map(Arc::downgrade)
         .collect::<Vec<_>>();
-    let header = ((scope().agent_id.len() as u64 + 256) * 8, 64);
-    let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), header.0, header.1)?;
-    let guard = phase.guard()?;
-    let material = Arc::downgrade(&guard);
-    let observed = ledger.report()?.observed_bytes;
     let expected_work = observation.work_item(&id)?.unwrap() as *const WorkItemRecord;
     let expected_wait = observation.wait_condition(&id)?.unwrap() as *const WaitConditionRecord;
-    {
-        let _entry = phase.enter();
-        assert!(Arc::ptr_eq(
-            &ResourceReadMaterial::active_guard()?.unwrap(),
-            &guard
-        ));
-        for attempt in 0..2 {
-            assert_eq!(
-                observation.work_item(&id)?.unwrap() as *const _,
-                expected_work
-            );
-            assert_eq!(
-                observation.wait_condition(&id)?.unwrap() as *const _,
-                expected_wait
-            );
-            assert!(observation.work_item("absent")?.is_none());
-            assert!(observation.wait_condition("pruned")?.is_none());
-            assert_eq!(ledger.report()?.observed_bytes, observed);
-            if attempt == 0 {
-                assert_eq!(phase.finish()?, header);
-                assert!(crate::diagnostics::resource_io::admit_owned_metadata(1, 0).is_err());
-            }
-            assert!(phase.finish().is_err());
-            assert!(ResourceReadMaterial::active_guard().is_err());
-        }
-    }
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    drop((phase, guard));
-    assert!(material.upgrade().is_none());
+    assert_eq!(
+        observation.work_item(&id)?.unwrap() as *const _,
+        expected_work
+    );
+    assert_eq!(
+        observation.wait_condition(&id)?.unwrap() as *const _,
+        expected_wait
+    );
+    assert!(observation.work_item("absent")?.is_none());
+    assert!(observation.wait_condition("pruned")?.is_none());
     let first = Arc::new(observation);
     let last = first.clone();
     drop(first);
-    assert!(selected.upgrade().is_some());
     assert!(records.iter().all(|record| record.upgrade().is_some()));
     assert_eq!(last.work_item(&id)?.unwrap() as *const _, expected_work);
     assert_eq!(
@@ -256,9 +221,7 @@ fn borrowed_lookup_keeps_zero_material_original_phase_latch_and_last_holder() ->
         expected_wait
     );
     drop(last);
-    assert!(selected.upgrade().is_none());
     assert!(records.iter().all(|record| record.upgrade().is_none()));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -313,7 +276,6 @@ async fn scheduler_typed_lookup_keeps_original_selected_records_and_projection_h
     );
     let work_ptr = read.work.work_item(&owner.id)?.unwrap() as *const WorkItemRecord;
     let wait_ptr = read.work.wait_condition(&wait_id)?.unwrap() as *const WaitConditionRecord;
-    let holder = Arc::downgrade(&read._owned_budget);
     let records = read
         .work
         .records
@@ -323,7 +285,6 @@ async fn scheduler_typed_lookup_keeps_original_selected_records_and_projection_h
     let first = Arc::new(read);
     let last = first.clone();
     drop(first);
-    assert!(holder.upgrade().is_some());
     assert_eq!(
         last.work.work_item(&owner.id)?.unwrap() as *const _,
         work_ptr
@@ -353,9 +314,7 @@ async fn scheduler_typed_lookup_keeps_original_selected_records_and_projection_h
             .await?,
         trigger.map(|_| wait_id.clone())
     );
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
     drop(last);
-    assert!(holder.upgrade().is_none());
     // Resident roots still own their qualified records after the read is gone.
     assert!(records.iter().all(|record| record.upgrade().is_some()));
     Ok(())

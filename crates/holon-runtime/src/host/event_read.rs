@@ -1,7 +1,6 @@
 //! Finite committed historical Event reads under the active incarnation owner.
 use super::*;
 use crate::{
-    diagnostics::resource_io::{self, ResourceReadMaterial},
     runtime_db::current_query::{prepare_event_page_with_scan, EventPageScan, PreparedEventPage},
     storage::EventLogPageOrder,
     types::AuditEvent,
@@ -12,7 +11,7 @@ use crate::runtime_db::current_query::prepare_event_page;
 
 struct EventPageMaterial {
     page: PreparedEventPage,
-    material: ResourceReadMaterial,
+    ledger: crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     scope: crate::runtime::resident_input_evidence::InputEvidenceScope,
 }
 
@@ -43,27 +42,11 @@ impl std::ops::Deref for OwnedEventPageRead {
 
 impl OwnedEventPageRead {
     pub fn json_bytes(&self, value: &impl serde::Serialize) -> Result<tokio_util::bytes::Bytes> {
-        self.0.material.read(|| {
-            let size = usize::try_from(crate::runtime::input_evidence_budget::serialized_bytes(
-                value,
-            )?)?;
-            resource_io::charge_owned_buffer(u64::try_from(size)?)?;
-            resource_io::charge_owned_metadata(
-                u64::try_from(std::mem::size_of::<EventPageWire>() + 128)?,
-                1,
-            )?;
-            let mut bytes = vec![0; size];
-            let mut writer = std::io::Cursor::new(bytes.as_mut_slice());
-            serde_json::to_writer(&mut writer, value)?;
-            anyhow::ensure!(
-                usize::try_from(writer.position())? == size,
-                "Event JSON size changed"
-            );
-            Ok(tokio_util::bytes::Bytes::from_owner(EventPageWire {
-                bytes,
-                _read: self.0.clone(),
-            }))
-        })
+        let bytes = serde_json::to_vec(value)?;
+        Ok(tokio_util::bytes::Bytes::from_owner(EventPageWire {
+            bytes,
+            _read: self.0.clone(),
+        }))
     }
 }
 
@@ -96,43 +79,33 @@ impl RuntimeHost {
                 agent_id: identity.agent_id,
                 identity_incarnation: identity.incarnation,
             };
-            let material = ResourceReadMaterial::new(&self.inner.input_evidence_budget, &scope)?;
-            let page = material.read(|| {
-                let storage = AppStorage::open_read_only_for_agent(
-                    self.agent_data_dir(agent_id),
-                    agent_id.to_owned(),
-                    db.clone(),
+            let storage = AppStorage::open_read_only_for_agent(
+                self.agent_data_dir(agent_id),
+                agent_id.to_owned(),
+                db.clone(),
+            )?;
+            let mut filter = prepare_filter(&storage)?;
+            let page = db.with_read(|connection| {
+                let tx = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+                let page = prepare_event_page_with_scan(
+                    &tx,
+                    &scope,
+                    &self.inner.input_evidence_budget,
+                    before_seq,
+                    after_seq,
+                    limit,
+                    order,
+                    scan,
+                    &mut filter,
                 )?;
-                let mut filter = prepare_filter(&storage)?;
-                db.with_read(|connection| {
-                    let tx = connection
-                        .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
-                    let page = prepare_event_page_with_scan(
-                        &tx,
-                        &scope,
-                        &self.inner.input_evidence_budget,
-                        before_seq,
-                        after_seq,
-                        limit,
-                        order,
-                        scan,
-                        &mut filter,
-                    )?;
-                    tx.commit()?;
-                    Ok(page)
-                })
+                tx.commit()?;
+                Ok(page)
             })?;
             db.check_read_scope()?;
-            material.read(|| {
-                resource_io::charge_owned_metadata(
-                    u64::try_from(std::mem::size_of::<EventPageMaterial>() + 128)?,
-                    1,
-                )?;
-                Ok(())
-            })?;
             Ok(OwnedEventPageRead(Arc::new(EventPageMaterial {
                 page,
-                material,
+                ledger: self.inner.input_evidence_budget.clone(),
                 scope,
             })))
         })();
@@ -163,33 +136,23 @@ impl RuntimeHost {
                 agent_id: identity.agent_id,
                 identity_incarnation: identity.incarnation,
             };
-            let material = ResourceReadMaterial::new(&self.inner.input_evidence_budget, &scope)?;
-            let page = material.read(|| {
-                let storage = self.agent_storage_read_only(agent_id)?;
-                let mut filter = prepare_filter(&storage)?;
-                self.runtime_db().transaction(|tx| {
-                    prepare_event_page(
-                        tx,
-                        &scope,
-                        &self.inner.input_evidence_budget,
-                        before_seq,
-                        after_seq,
-                        limit,
-                        order,
-                        &mut filter,
-                    )
-                })
-            })?;
-            material.read(|| {
-                resource_io::charge_owned_metadata(
-                    u64::try_from(std::mem::size_of::<EventPageMaterial>() + 128)?,
-                    1,
-                )?;
-                Ok(())
+            let storage = self.agent_storage_read_only(agent_id)?;
+            let mut filter = prepare_filter(&storage)?;
+            let page = self.runtime_db().transaction(|tx| {
+                prepare_event_page(
+                    tx,
+                    &scope,
+                    &self.inner.input_evidence_budget,
+                    before_seq,
+                    after_seq,
+                    limit,
+                    order,
+                    &mut filter,
+                )
             })?;
             Ok(OwnedEventPageRead(Arc::new(EventPageMaterial {
                 page,
-                material,
+                ledger: self.inner.input_evidence_budget.clone(),
                 scope,
             })))
         })();

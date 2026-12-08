@@ -3,12 +3,9 @@ use std::{borrow::Borrow, ops::Deref, sync::Arc};
 use anyhow::{ensure, Result};
 use serde::{Serialize, Serializer};
 
-use super::{
-    turns::HistoryTurnMaterial, MessageEnvelope, PreparedInputEvidence, QualifiedInputEvidence,
-};
-use crate::diagnostics::resource_io;
+use super::{MessageEnvelope, PreparedInputEvidence, QualifiedInputEvidence};
 
-/// Read-only history body retaining its original qualification and allocation.
+/// Read-only history body retaining its original qualification.
 #[derive(Debug, Clone)]
 pub(crate) struct ContextHistoryMessage(HistoryMessage);
 
@@ -16,32 +13,20 @@ pub(crate) struct ContextHistoryMessage(HistoryMessage);
 enum HistoryMessage {
     Qualified {
         evidence: Arc<QualifiedInputEvidence>,
-        _material: Arc<HistoryTurnMaterial>,
     },
     Owned(Arc<MessageEnvelope>),
 }
 
 impl ContextHistoryMessage {
-    pub(super) fn qualified(
-        evidence: Arc<QualifiedInputEvidence>,
-        material: Arc<HistoryTurnMaterial>,
-    ) -> Result<Self> {
+    pub(super) fn qualified(evidence: Arc<QualifiedInputEvidence>) -> Result<Self> {
         ensure!(
             matches!(evidence.record, PreparedInputEvidence::Message(_)),
             "resident history Message family mismatch"
         );
-        resource_io::charge_owned_metadata(std::mem::size_of::<Self>() as u64, 1)?;
-        Ok(Self(HistoryMessage::Qualified {
-            evidence,
-            _material: material,
-        }))
+        Ok(Self(HistoryMessage::Qualified { evidence }))
     }
 
     pub(crate) fn owned(record: MessageEnvelope) -> Result<Self> {
-        resource_io::charge_owned_metadata(
-            (std::mem::size_of::<MessageEnvelope>() + 2 * std::mem::size_of::<usize>()) as u64,
-            1,
-        )?;
         Ok(Self(HistoryMessage::Owned(Arc::new(record))))
     }
 }

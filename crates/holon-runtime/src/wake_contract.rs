@@ -1,6 +1,5 @@
-//! Apply the runtime read budget to the selected wait evidence.
+//! Wait-trigger matching contract.
 
-use crate::diagnostics::resource_io::admit_cloned_value;
 use crate::types::{MessageEnvelope, WaitConditionRecord};
 use anyhow::Result;
 use holon_domain::wake_matching::{self, WaitTriggerSelection as BorrowedWaitTriggerSelection};
@@ -23,7 +22,6 @@ pub(crate) fn select_wait_to_trigger<'a>(
                 WaitTriggerSelection::Match { condition, wake }
             }
             BorrowedWaitTriggerSelection::StaleExact { wait_id } => {
-                admit_cloned_value(&wait_id)?;
                 WaitTriggerSelection::StaleExact {
                     wait_id: wait_id.to_owned(),
                 }
@@ -42,8 +40,6 @@ mod tests {
         MessageOrigin, Priority, WaitConditionKind, WaitConditionStatus, WakeSource,
     };
     use chrono::Utc;
-
-    mod selector_budget_tests;
 
     fn task_wait(id: &str, work_item_id: Option<&str>, task_id: &str) -> WaitConditionRecord {
         let now = Utc::now();

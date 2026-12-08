@@ -466,11 +466,9 @@ async fn p1_shared_reply_oversize_and_ordinary_inputs_share_identity_and_byte_li
 #[async_trait]
 impl AgentProvider for SharedReplyProvider {
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
-        let material = request.material.clone();
         self.requests.lock().await.push(request);
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material,
             blocks: vec![ModelBlock::Text {
                 text: "shared reply handled".into(),
             }],
@@ -487,9 +485,6 @@ impl AgentProvider for SharedReplyProvider {
 
 #[tokio::test]
 async fn shared_reply_source_predicates_borrow_one_qualified_body_cut() -> Result<()> {
-    use crate::diagnostics::resource_io::{self, ResourceReadMaterial};
-    use crate::runtime::resident_input_evidence::InputEvidenceScope;
-
     let harness = LifecycleHarness::with_provider(Arc::new(SharedReplyProvider::default()));
     let runtime = harness.runtime();
     runtime.await_initial_resources().await;
@@ -521,11 +516,6 @@ async fn shared_reply_source_predicates_borrow_one_qualified_body_cut() -> Resul
         "the oversized original must be independently consumed"
     );
     let turn_id = runtime.storage().read_recent_turns(1)?.remove(0).turn_id;
-    let scope = InputEvidenceScope {
-        agent_id: "default".into(),
-        identity_incarnation: runtime.inner.identity_incarnation,
-    };
-    let material = ResourceReadMaterial::new(&runtime.inner.input_evidence_budget, &scope)?;
     let identities = sources
         .iter()
         .map(|source| {
@@ -537,19 +527,8 @@ async fn shared_reply_source_predicates_borrow_one_qualified_body_cut() -> Resul
                 .result_identity)
         })
         .collect::<Result<Vec<_>>>()?;
-    let grouped = runtime.with_idle_read(None, &material, |read| {
-        // The ordinary unsettled selector deliberately excludes shared replies.
-        let before_capture = material.finish()?;
+    runtime.with_idle_read(None, |read| {
         read.prepare_result_sources(identities.iter().map(String::as_str))?;
-        let captured = material.finish()?;
-        assert!(
-            captured.0 > before_capture.0,
-            "fresh owning source captures remain charged",
-        );
-        assert!(
-            captured.1 > before_capture.1,
-            "fresh source capture records remain charged",
-        );
         let records = identities
             .iter()
             .map(|id| {
@@ -571,29 +550,10 @@ async fn shared_reply_source_predicates_borrow_one_qualified_body_cut() -> Resul
                 .status,
             QueueEntryStatus::Dropped,
         );
-        let before_delivery = material.finish()?;
-        assert!(read.source_matches(&records[0], true)?);
-        assert!(read.reply_source_recoverable(&records[0])?);
-        assert!(read.reply_source_available_for_exact_wait(&records[0])?);
-        let admitted_delivery = material.finish()?;
-        assert!(
-            admitted_delivery.0 > before_delivery.0,
-            "the first owning Delivery decode remains charged",
-        );
-        assert!(
-            admitted_delivery.1 > before_delivery.1,
-            "the first owning Delivery records remain charged",
-        );
         for record in &records {
-            let before = material.finish()?;
             assert!(read.source_matches(record, true)?);
             assert!(read.reply_source_recoverable(record)?);
             assert!(read.reply_source_available_for_exact_wait(record)?);
-            let after = material.finish()?;
-            assert_eq!(
-                after, before,
-                "same-phase Task/Delivery loans must not own another payload or record",
-            );
             assert_eq!(
                 &*read.shared_message(&original.id)?.unwrap() as *const _,
                 message_address
@@ -603,43 +563,16 @@ async fn shared_reply_source_predicates_borrow_one_qualified_body_cut() -> Resul
                 turn_address
             );
         }
-        let failed = ResourceReadMaterial::with_test_limits(
-            &runtime.inner.input_evidence_budget,
-            &scope,
-            1_000_000,
-            64,
-        )?;
-        failed
-            .read(|| {
-                resource_io::charge_owned_metadata(0, 65)?;
-                Ok(())
-            })
-            .expect_err("the test phase must latch exhaustion");
-        assert!(failed
-            .read(|| read.source_matches(&records[0], true))
-            .is_err());
-        material.finish()
+        Ok(())
     })?;
-    let mut independent = (0, 0);
     for source in &sources {
         let record = runtime
             .runtime_db()
             .task_result_settlements()
             .latest_for_message(source)?
             .unwrap();
-        let material = ResourceReadMaterial::new(&runtime.inner.input_evidence_budget, &scope)?;
-        runtime.with_idle_read(None, &material, |read| {
-            let before_capture = material.finish()?;
+        runtime.with_idle_read(None, |read| {
             read.prepare_result_sources([record.result_identity.as_str()])?;
-            let captured = material.finish()?;
-            assert!(
-                captured.0 > before_capture.0,
-                "each independent material phase pays for its source capture",
-            );
-            assert!(
-                captured.1 > before_capture.1,
-                "each independent material phase pays for source records",
-            );
             read.prepare_reply_source_work_records([&record])?;
             assert_ne!(
                 read.queue(&original.id)?
@@ -652,12 +585,7 @@ async fn shared_reply_source_predicates_borrow_one_qualified_body_cut() -> Resul
             assert!(read.reply_source_available_for_exact_wait(&record)?);
             Ok(())
         })?;
-        let usage = material.finish()?;
-        independent.0 += usage.0;
-        independent.1 += usage.1;
     }
-    assert!(grouped.0 < independent.0, "{grouped:?} vs {independent:?}");
-    assert!(grouped.1 < independent.1, "{grouped:?} vs {independent:?}");
     Ok(())
 }
 
@@ -2053,7 +1981,6 @@ async fn live_shared_reply_fixture(
 #[async_trait]
 impl AgentProvider for LiveSharedReplyProvider {
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
-        let material = request.material.clone();
         let round = {
             let mut requests = self.requests.lock().await;
             requests.push(request);
@@ -2080,7 +2007,6 @@ impl AgentProvider for LiveSharedReplyProvider {
         };
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material,
             blocks,
             stop_reason: None,
             input_tokens: 10,

@@ -51,7 +51,6 @@ async fn live_turn_scoped_context_rounds(provider_name: &str, model: &str) -> Re
                 .complete_turn(ProviderTurnRequest {
                     dispatch_guard: None,
                     provider_session_id: None,
-                    material: Default::default(),
                     continuation_scope_id: None,
                     prompt_frame: frame.clone(),
                     conversation: conversation.clone(),
@@ -190,7 +189,6 @@ async fn provider_accepts_context_management(provider_id: &str, model: &str) -> 
         .complete_turn(ProviderTurnRequest {
             dispatch_guard: None,
             provider_session_id: None,
-            material: Default::default(),
             continuation_scope_id: None,
             prompt_frame: prompt_frame.clone(),
             conversation: vec![
@@ -220,7 +218,6 @@ async fn provider_accepts_context_management(provider_id: &str, model: &str) -> 
         .complete_turn(ProviderTurnRequest {
             dispatch_guard: None,
             provider_session_id: None,
-            material: Default::default(),
             continuation_scope_id: None,
             prompt_frame,
             conversation: vec![
@@ -312,7 +309,6 @@ async fn provider_builtin_web_search_reports_backend(
         .complete_turn(ProviderTurnRequest {
             dispatch_guard: None,
             provider_session_id: None,
-            material: Default::default(),
             continuation_scope_id: None,
             prompt_frame: ProviderPromptFrame::plain(
                 "Use web search if needed. Reply in one short sentence.",

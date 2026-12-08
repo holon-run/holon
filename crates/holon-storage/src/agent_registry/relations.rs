@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
-use super::AgentRegistryMaterial;
+use crate::codec::timestamp;
 
 use holon_domain::{
     AgentCanonicalDurability, AgentCanonicalProjectionIssue, AgentCanonicalProjectionSources,
@@ -28,9 +28,8 @@ pub struct LegacySupervisionTaskEvidence {
     pub delegated_from_work_item_id: Option<String>,
 }
 
-pub struct AgentRelations {
-    pub material: AgentRegistryMaterial,
-}
+#[derive(Clone, Copy, Default)]
+pub struct AgentRelations;
 
 impl AgentRelations {
     pub fn backfill_agent_relations_tx(
@@ -54,8 +53,6 @@ impl AgentRelations {
                 )
                 .optional()?;
             if let Some((migrated_axes, issues)) = checkpoint {
-                (self.material.admit_json_payload)(&migrated_axes)?;
-                (self.material.admit_json_payload)(&issues)?;
                 return Ok((
                     serde_json::from_str(&migrated_axes)
                         .context("decoding relation backfill checkpoint axes")?,
@@ -69,7 +66,6 @@ impl AgentRelations {
             [agent_id],
             |row| self.relation_text(row, 0),
         )?;
-        (self.material.admit_json_payload)(&payload)?;
         let identity: AgentIdentityRecord = serde_json::from_str(&payload)
             .context("decoding agent identity for relation backfill")?;
         let canonical = AgentCanonicalRecordSet {
@@ -140,35 +136,30 @@ impl AgentRelations {
         if projection.sources.lineage == Some(AgentCanonicalValueSource::Legacy)
             && can_migrate(AgentCanonicalRelationAxis::Lineage)
         {
-            self.material.reserve_slot(&mut axes)?;
             records.lineage = projection.lineage.take();
             axes.push(AgentCanonicalRelationAxis::Lineage);
         }
         if projection.sources.supervision == Some(AgentCanonicalValueSource::Legacy)
             && can_migrate(AgentCanonicalRelationAxis::Supervision)
         {
-            self.material.reserve_slot(&mut axes)?;
             records.supervision = projection.supervision.take();
             axes.push(AgentCanonicalRelationAxis::Supervision);
         }
         if projection.sources.durability == Some(AgentCanonicalValueSource::Legacy)
             && can_migrate(AgentCanonicalRelationAxis::Durability)
         {
-            self.material.reserve_slot(&mut axes)?;
             records.durability = projection.durability.take();
             axes.push(AgentCanonicalRelationAxis::Durability);
         }
         if projection.sources.lifecycle_attachment == Some(AgentCanonicalValueSource::Legacy)
             && can_migrate(AgentCanonicalRelationAxis::LifecycleAttachment)
         {
-            self.material.reserve_slot(&mut axes)?;
             records.lifecycle_attachment = projection.lifecycle_attachment.take();
             axes.push(AgentCanonicalRelationAxis::LifecycleAttachment);
         }
         if projection.sources.capability_policy == Some(AgentCanonicalValueSource::Legacy)
             && can_migrate(AgentCanonicalRelationAxis::CapabilityPolicy)
         {
-            self.material.reserve_slot(&mut axes)?;
             records.capability_policy = projection.capability_policy.take();
             axes.push(AgentCanonicalRelationAxis::CapabilityPolicy);
         }
@@ -176,7 +167,6 @@ impl AgentRelations {
             && can_migrate(AgentCanonicalRelationAxis::MessagePolicy)
             && can_migrate(AgentCanonicalRelationAxis::Supervision)
         {
-            self.material.reserve_slot(&mut axes)?;
             records.message_policy = projection.message_policy.take();
             axes.push(AgentCanonicalRelationAxis::MessagePolicy);
         }
@@ -273,7 +263,6 @@ impl AgentRelations {
             )
             .optional()?
             .map(|payload| {
-                (self.material.admit_json_payload)(&payload)?;
                 serde_json::from_str::<AgentIdentityRecord>(&payload)
                     .context("decoding agent identity for canonical projection")
             })
@@ -510,7 +499,6 @@ impl AgentRelations {
 
     #[doc(hidden)]
     pub fn enum_string<T: serde::Serialize>(&self, value: &T) -> Result<String> {
-        self.material.admit_serialized_value(value)?;
         match serde_json::to_value(value)? {
             serde_json::Value::String(value) => Ok(value),
             _ => anyhow::bail!("enum did not serialize as a string"),
@@ -519,40 +507,20 @@ impl AgentRelations {
 
     #[doc(hidden)]
     pub fn relation_timestamp(&self, value: chrono::DateTime<Utc>) -> Result<String> {
-        self.material.timestamp(value)
+        Ok(timestamp(value))
     }
 
     #[doc(hidden)]
     pub fn relation_json(&self, value: &impl serde::Serialize) -> Result<String> {
-        self.material.admit_serialized_value(value)?;
         Ok(serde_json::to_string(value)?)
     }
 
     #[doc(hidden)]
     pub fn relation_formatted_text(&self, arguments: std::fmt::Arguments<'_>) -> Result<String> {
-        struct Length(usize);
-        impl std::fmt::Write for Length {
-            fn write_str(&mut self, text: &str) -> std::fmt::Result {
-                self.0 = self.0.checked_add(text.len()).ok_or(std::fmt::Error)?;
-                Ok(())
-            }
-        }
-        let mut length = Length(0);
-        std::fmt::write(&mut length, arguments).context("relation text length overflow")?;
-        (self.material.charge_owned_metadata)(
-            length.0.saturating_add(std::mem::size_of::<String>()) as u64,
-            1,
-        )?;
-        let mut text = String::with_capacity(length.0);
-        std::fmt::write(&mut text, arguments).context("formatting relation text")?;
-        Ok(text)
+        Ok(std::fmt::format(arguments))
     }
 
     fn relation_owned_text(&self, text: &str) -> Result<String> {
-        (self.material.charge_owned_metadata)(
-            text.len().saturating_add(std::mem::size_of::<String>()) as u64,
-            1,
-        )?;
         Ok(text.to_owned())
     }
 
@@ -761,10 +729,6 @@ impl AgentRelations {
                 family: decode_enum(&family, "capability family")?,
                 effect: decode_enum(&effect, "capability policy effect")?,
             };
-            (self.material.charge_owned_metadata)(
-                std::mem::size_of::<AgentCapabilityPolicyRule>() as u64,
-                1,
-            )?;
             rules.push(rule);
         }
         Ok(Some(AgentCapabilityPolicyRecord {
@@ -816,10 +780,6 @@ impl AgentRelations {
                 route,
                 effect: decode_enum(&effect, "message policy effect")?,
             };
-            (self.material.charge_owned_metadata)(
-                std::mem::size_of::<AgentMessagePolicyRule>() as u64,
-                1,
-            )?;
             rules.push(rule);
         }
         Ok(Some(AgentMessagePolicyRecord {
@@ -856,7 +816,6 @@ impl AgentRelations {
                 |(owner_agent_id, child_agent_id, kind, payload)| -> Result<_> {
                     let kind: TaskKind = serde_json::from_value(serde_json::Value::String(kind))
                         .context("decoding legacy supervision task kind")?;
-                    (self.material.admit_json_payload)(&payload)?;
                     let task: TaskRecord = serde_json::from_str(&payload)
                         .context("decoding legacy supervision task")?;
                     Ok(LegacySupervisionTaskEvidence {
@@ -1137,13 +1096,6 @@ impl AgentRelations {
             )?;
             return Ok(None);
         }
-        (self.material.charge_owned_metadata)(
-            task_id
-                .len()
-                .saturating_add("legacy:".len())
-                .saturating_add(std::mem::size_of::<String>()) as u64,
-            1,
-        )?;
         Ok(Some(AgentSupervisionRecord {
             supervision_id: format!("legacy:{task_id}"),
             supervisor_agent_id: self.relation_owned_text(supervisor_agent_id)?,
@@ -1262,10 +1214,6 @@ impl AgentRelations {
             AgentCapabilityFamily::AuthorityExpanding,
             AgentCapabilityFamily::ExternalTrigger,
         ];
-        (self.material.charge_owned_metadata)(
-            std::mem::size_of::<AgentCapabilityPolicyRule>().saturating_mul(families.len()) as u64,
-            families.len(),
-        )?;
         let rules = families
             .into_iter()
             .map(|family| {
@@ -1308,10 +1256,6 @@ impl AgentRelations {
             )
         });
         let rule_count = 2 + usize::from(supervision.is_some());
-        (self.material.charge_owned_metadata)(
-            std::mem::size_of::<AgentMessagePolicyRule>().saturating_mul(rule_count) as u64,
-            rule_count,
-        )?;
         let mut rules = Vec::with_capacity(rule_count);
         rules.push(AgentMessagePolicyRule {
             principal_kind: AgentMessagePrincipalKind::Operator,
@@ -1537,31 +1481,10 @@ impl AgentRelations {
         resolution: AgentCanonicalResolution,
         detail: std::fmt::Arguments<'_>,
     ) -> Result<()> {
-        struct Length(usize);
-        impl std::fmt::Write for Length {
-            fn write_str(&mut self, text: &str) -> std::fmt::Result {
-                self.0 = self.0.checked_add(text.len()).ok_or(std::fmt::Error)?;
-                Ok(())
-            }
-        }
-        let mut length = Length(0);
-        std::fmt::write(&mut length, detail).context("relation diagnostic length overflow")?;
-        (self.material.charge_owned_metadata)(
-            length
-                .0
-                .saturating_add(std::mem::size_of::<String>())
-                .saturating_add(std::mem::size_of::<AgentCanonicalProjectionIssue>())
-                as u64,
-            2,
-        )?;
-        // Reserve only the admitted slot, not Vec's amortized growth capacity.
-        issues.try_reserve_exact(1)?;
-        let mut text = String::with_capacity(length.0);
-        std::fmt::write(&mut text, detail).context("formatting relation diagnostic")?;
         issues.push(AgentCanonicalProjectionIssue {
             axis,
             resolution,
-            detail: text,
+            detail: std::fmt::format(detail),
         });
         Ok(())
     }
@@ -1629,10 +1552,8 @@ impl AgentRelations {
         while let Some(row) = rows.next()? {
             let child_agent_id = lineage_sql_text(row, 0)?;
             let payload_json = lineage_sql_text(row, 1)?;
-            (self.material.admit_json_payload)(payload_json)?;
             let lineage = serde_json::from_str(payload_json)
                 .context("decoding canonical lineage child record")?;
-            self.material.reserve_slot(&mut records)?;
             records.push((
                 self.relation_owned_text(child_agent_id)?,
                 records.len(),
@@ -1648,7 +1569,6 @@ impl AgentRelations {
         let mut identities = identity_statement.query([])?;
         while let Some(row) = identities.next()? {
             let payload_json = lineage_sql_text(row, 0)?;
-            (self.material.admit_json_payload)(payload_json)?;
             let identity: AgentIdentityRecord = serde_json::from_str(payload_json)
                 .context("decoding agent identity for legacy lineage children")?;
             let Some(lineage) = self.legacy_lineage(&identity, &mut Vec::new())? else {
@@ -1659,7 +1579,6 @@ impl AgentRelations {
                     .binary_search_by(|(key, _, _)| key.cmp(&identity.agent_id))
                     .is_err()
                 {
-                    self.material.reserve_slot(&mut records)?;
                     records.push((identity.agent_id, records.len(), lineage));
                 }
             }
@@ -1669,15 +1588,7 @@ impl AgentRelations {
             left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1))
         });
         records.dedup_by(|left, right| left.0 == right.0);
-        (self.material.charge_owned_metadata)(
-            records
-                .len()
-                .saturating_mul(std::mem::size_of::<AgentLineageRecord>()) as u64,
-            records.len(),
-        )?;
-        let mut children = Vec::new();
-        children.try_reserve_exact(records.len())?;
-        children.extend(records.into_iter().map(|(_, _, lineage)| lineage));
+        let mut children: Vec<_> = records.into_iter().map(|(_, _, lineage)| lineage).collect();
         children.sort_unstable_by(|left, right| left.child_agent_id.cmp(&right.child_agent_id));
         Ok(children)
     }
@@ -1743,7 +1654,6 @@ impl AgentRelations {
         let mut rows = statement.query([])?;
         let mut agent_ids = Vec::new();
         while let Some(row) = rows.next()? {
-            self.material.reserve_slot(&mut agent_ids)?;
             agent_ids.push(self.relation_text(row, 0)?);
         }
         Ok(agent_ids)

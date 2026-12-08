@@ -238,7 +238,6 @@ async fn live_llm_baseline_anthropic_prompt_cache_hit() -> Result<()> {
         .complete_turn(ProviderTurnRequest {
             dispatch_guard: None,
             provider_session_id: None,
-            material: Default::default(),
             continuation_scope_id: None,
             prompt_frame: frame.clone(),
             conversation: vec![ConversationMessage::UserText(
@@ -254,7 +253,6 @@ async fn live_llm_baseline_anthropic_prompt_cache_hit() -> Result<()> {
         .complete_turn(ProviderTurnRequest {
             dispatch_guard: None,
             provider_session_id: None,
-            material: Default::default(),
             continuation_scope_id: None,
             prompt_frame: frame,
             conversation: vec![ConversationMessage::UserText(

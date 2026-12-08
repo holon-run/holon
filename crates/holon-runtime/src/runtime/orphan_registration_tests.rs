@@ -51,14 +51,13 @@ const ORIGINAL_ROWS: &[&str] = &[
        FROM briefs ORDER BY evidence_id",
     "SELECT * FROM agent_episode_continuity ORDER BY agent_id, identity_incarnation",
     "SELECT * FROM episode_continuity_seeds ORDER BY seed_id",
-    "SELECT * FROM current_read_qualification ORDER BY agent_id, identity_incarnation, family, record_id",
     "SELECT message_id, agent_id, priority, status, created_at, updated_at, payload_json
        FROM queue_entries ORDER BY message_id",
 ];
 const WRITES_TO_FORBID: &[&str] = &[
     "SELECT * FROM agent_identities ORDER BY agent_id",
     "SELECT * FROM agent_identity_reservations ORDER BY agent_id",
-    "SELECT * FROM current_read_revisions ORDER BY agent_id, identity_incarnation",
+    "SELECT * FROM current_read_prune_tombstones ORDER BY agent_id, identity_incarnation, family, record_id",
     "SELECT * FROM dispatch_memory_checkpoints ORDER BY agent_id, identity_incarnation, turn_id",
     "SELECT * FROM input_mutation_receipts ORDER BY 1",
 ];
@@ -212,7 +211,6 @@ fn upgraded_orphan_history_and_unproven_incarnations_cannot_be_registered() -> R
         ("only-brief", "agent_orphan_records"),
         ("only-unbound-seed", "agent_orphan_records"),
         ("only-binding", "agent_ownership_inconsistent"),
-        ("only-qualification", "agent_ownership_inconsistent"),
         ("only-positive-seed", "agent_ownership_inconsistent"),
     ] {
         let error = db

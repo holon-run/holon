@@ -30,38 +30,6 @@ impl TaskQueryCoverage {
                 .flat_map(|ids| ids.iter().map(String::as_str)),
         )
     }
-    pub(crate) fn owned_metadata_record_count(&self) -> Result<usize> {
-        let relation_records =
-            self.parent_turn_tasks
-                .values()
-                .try_fold(self.parent_turn_tasks.len(), |n, rows| {
-                    n.checked_add(
-                        rows.len()
-                            .checked_mul(14)
-                            .context("parent Turn Task header count overflow")?,
-                    )
-                    .context("parent Turn Task header count overflow")
-                })?;
-        let pruned_records = self.pruned_parent_turn_tasks.values().try_fold(
-            self.pruned_parent_turn_tasks.len(),
-            |n, ids| {
-                n.checked_add(ids.len())
-                    .context("pruned parent Turn Task count overflow")
-            },
-        )?;
-        self.reply_task_ids.values().try_fold(
-            self.born_task_seqs
-                .len()
-                .checked_add(self.reply_task_ids.len())
-                .and_then(|n| n.checked_add(relation_records))
-                .and_then(|n| n.checked_add(pruned_records))
-                .context("Task query metadata count overflow")?,
-            |n, ids| {
-                n.checked_add(ids.len())
-                    .context("Task query metadata count overflow")
-            },
-        )
-    }
     pub(super) fn validate(&self, coverage: &TaskCoverage) -> Result<()> {
         if let Some(after) = self.birth_after {
             let cursor = self.birth_cursor.ok_or(TaskReadError::IncompleteQuery)?;
@@ -156,42 +124,14 @@ impl TaskQueryCoverage {
 
 impl ResidentTaskDomain {
     pub(crate) fn capture_query(&self, query: &TaskQuerySelection) -> Result<CapturedTasks> {
-        let count = self
-            .coverage
-            .query
-            .owned_metadata_record_count()?
-            .checked_add(query.required_keys.len())
-            .context("Task query capture count overflow")?;
-        let bytes = serialized_bytes(&self.coverage.query)?
-            .checked_add(serialized_bytes(query)?)
-            .and_then(|n| n.checked_add(u64::try_from(count).ok()?.checked_mul(256)?))
-            .and_then(|n| n.checked_mul(4))
-            .context("Task query capture bytes overflow")?;
-
-        let selector = self
-            .budget
-            .as_ref()
-            .map(|ledger| {
-                ledger.register_owned_bytes(
-                    &self.scope,
-                    InputMemoryCategory::Pins,
-                    OwnedBytesEstimate {
-                        payload_bytes: 0,
-                        metadata_estimate_bytes: bytes,
-                    },
-                )
-            })
-            .transpose()?;
         let request = TaskCaptureRequest {
             include_active: false,
             include_unsettled: false,
             terminal_limit: 0,
             recovery_source_ids: Default::default(),
-            required_keys: self.coverage.query.selected_keys(query)?,
+            required_keys: self.coverage().query.selected_keys(query)?,
         };
-        let mut captured = self.capture(&request)?;
-        captured._budget_views.extend(selector);
-        Ok(captured)
+        self.capture(&request)
     }
 }
 impl CapturedTasks {

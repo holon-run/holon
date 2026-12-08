@@ -36,13 +36,8 @@ impl RuntimeHostBridge {
             }
         }
         let ledger = &host.inner.input_evidence_budget;
-        let selected = select_original_control_status_head(
-            &reservations[0],
-            capsule.task_id(),
-            request,
-            ledger,
-        )?;
-        let prepared = capsule.prepare(selected, None, request)?;
+        let selected = select_original_control_status_head(&reservations[0], capsule.task_id())?;
+        let prepared = capsule.prepare(selected, None)?;
         let result = execute_original_control_metadata(
             host.runtime_db(),
             &mut reservations,

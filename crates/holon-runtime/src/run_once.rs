@@ -669,7 +669,6 @@ impl CandidateCompletion {
 struct RunPollView {
     new_task_ids: Vec<String>,
     _run_retention: crate::runtime::task_queries::RunOnceRead,
-    _event_task_budget: std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>,
     turn_terminal_observed: bool,
     operator_visible_assistant_text_observed: bool,
     runtime_error: bool,
@@ -716,12 +715,6 @@ async fn collect_run_poll_view(
             && event.data["has_text"].as_bool() == Some(true)
     });
 
-    // Borrow all extra selectors before their first owned copies. The guard
-    // follows RunPollView through active-task / stop awaits in its caller.
-    let event_task_budget = runtime.task_session_id_budget(
-        task_session,
-        read.task_ids()?.chain(read.referenced_task_ids()),
-    )?;
     let mut new_task_ids = read.task_ids()?.map(str::to_owned).collect::<Vec<_>>();
     new_task_ids.extend(read.referenced_task_ids().map(str::to_owned));
     new_task_ids.sort();
@@ -750,7 +743,6 @@ async fn collect_run_poll_view(
     Ok(RunPollView {
         new_task_ids,
         _run_retention: read,
-        _event_task_budget: event_task_budget,
         turn_terminal_observed,
         operator_visible_assistant_text_observed,
         runtime_error,
@@ -767,11 +759,10 @@ async fn collect_run_view(runtime: &RuntimeHandle, baseline: &RunBaseline) -> Re
     let (read, prepared_outputs) = runtime.prepare_run_once_task_outputs(task_session).await?;
     // Explicit final product-history I/O; polling uses only qualified metadata.
     // Accepted birth membership, not a LIMIT or a history baseline, selects IDs.
-    let (new_tools, tool_material) = runtime.run_once_tools(&read)?;
+    let new_tools = runtime.run_once_tools(&read)?;
     let state = read.state.clone();
-    let (new_tasks, new_messages, mut run_retention) = runtime.run_once_records(read)?;
+    let (new_tasks, new_messages, run_retention) = runtime.run_once_records(read)?;
     let new_events = run_retention.events().cloned().collect();
-    run_retention.retain_tools(tool_material);
     let task_outputs = runtime
         .render_run_once_task_outputs(prepared_outputs)
         .await?;
@@ -900,11 +891,6 @@ async fn build_response(
     let workspace_root = runtime.workspace_root();
     let mut changed_files = changed_files_from_tools(&view.new_tools, &workspace_root);
     let mut task_summaries = Vec::new();
-    let mut task_summary_budgets = Vec::new();
-    let task_session = baseline
-        .task_session
-        .as_ref()
-        .context("RunOnce Task session missing")?;
     anyhow::ensure!(
         view.new_tasks.len() == view.task_outputs.snapshots.len(),
         "RunOnce output Task set differs"
@@ -914,9 +900,6 @@ async fn build_response(
             task.id == output.task_id,
             "RunOnce output Task order differs"
         );
-        // Remaining carrier fields retain the source/render/file allocations
-        // until the original RunOnce summary guard has taken responsibility.
-        task_summary_budgets.push(runtime.task_session_wire_budget(task_session, &output)?);
         let worktree =
             worktree_summary_for_task(task.id.as_str(), &view.new_messages).or_else(|| {
                 output

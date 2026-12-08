@@ -163,7 +163,7 @@ fn joint_task_receipt_selectors_do_not_force_old_terminal_input_bodies_or_raw_ad
             .is_err());
         assert_eq!(
             tx.query_row(
-                "SELECT COUNT(*) FROM task_domain_records WHERE record_id='raw-cleanup-target'",
+                "SELECT COUNT(*) FROM tasks WHERE task_id='raw-cleanup-target' AND identity_incarnation IS NOT NULL",
                 [],
                 |row| row.get::<_, usize>(0)
             )?,
@@ -248,7 +248,7 @@ fn current_valid_task_source_is_strict_while_malformed_pair_reaches_authority() 
         // Message for authority; neither asserted raw Task becomes qualified.
         assert_eq!(malformed.task_id.as_deref(),Some("different-task"));
         assert!(matches!(&malformed.origin,MessageOrigin::Task{task_id} if task_id == "raw-current"));
-        assert_eq!(tx.query_row("SELECT COUNT(*) FROM task_domain_records WHERE record_id IN ('raw-current','different-task')",[],|row|row.get::<_,usize>(0))?,0);
+        assert_eq!(tx.query_row("SELECT COUNT(*) FROM tasks WHERE task_id IN ('raw-current','different-task') AND identity_incarnation IS NOT NULL",[],|row|row.get::<_,usize>(0))?,0);
         Ok(())
     })?;
 
@@ -549,36 +549,25 @@ fn joint_current_task_keeps_legacy_detail_work_owner_without_adopting_work() -> 
 }
 
 #[test]
-fn current_source_header_reserves_real_metadata_before_decode_and_releases_it() -> Result<()> {
-    let (_dir, db, _state, budget) = fixture()?;
+fn current_source_header_reads_valid_header_and_rejects_malformed_payload() -> Result<()> {
+    let (_dir, db, _state, _budget) = fixture()?;
     db.transaction(|tx| {
-        let original_scope = scope();
         let (source, _) = append_message_tx(tx, &result_message("header-task", "bound-header"))?;
-        let baseline = budget.report()?.owned.metadata_estimate_bytes;
-        let mut material = TaskSelectorMaterial::new(&original_scope, &budget, 4096, 4 * 1024 * 1024, None);
-        let header = current_source_header_tx(tx, &source.id, &mut material)?.unwrap();
+        let header = current_source_header_tx(tx, &source.id)?.unwrap();
         assert_eq!(header.5.as_deref(), Some("header-task"));
         assert_eq!(header.6.as_deref(), Some("header-task"));
-        assert!(budget.report()?.owned.metadata_estimate_bytes > baseline);
         drop(header);
-        assert!(budget.report()?.owned.metadata_estimate_bytes > baseline);
-        drop(material);
-        assert_eq!(budget.report()?.owned.metadata_estimate_bytes, baseline);
 
-        // Oversized malformed metadata must fail before row.get::<String>.
-        // A binding may name a nonpending row, so no pending charge is assumed.
         let long_id = "x".repeat(64 * 1024);
         tx.execute(
             "UPDATE messages SET payload_json=json_set(payload_json,'$.id',7,'$.task_id',?2,'$.origin.task_id',?2) WHERE message_id=?1",
             rusqlite::params![source.id, long_id],
         )?;
-        let mut small = TaskSelectorMaterial::new(&original_scope, &budget, 4096, 4096, None);
-        let error = current_source_header_tx(tx, &source.id, &mut small).err().unwrap();
-        assert!(!matches!(error.downcast_ref::<TaskSnapshotError>(),
-            Some(TaskSnapshotError::ResourceExhausted("current selectors"))));
-        drop(small);
-        assert_eq!(budget.report()?.owned.metadata_estimate_bytes, baseline);
-        assert_eq!(tx.query_row("SELECT COUNT(*) FROM task_domain_records WHERE record_id='header-task'",[],|row|row.get::<_,usize>(0))?,0);
+        let error = current_source_header_tx(tx, &source.id).err().unwrap();
+        assert!(!matches!(
+            error.downcast_ref::<TaskSnapshotError>(),
+            Some(TaskSnapshotError::ResourceExhausted("current selectors"))
+        ));
         Ok(())
     })
 }
@@ -628,7 +617,6 @@ fn joint_invalid_result_uses_focused_relation_without_raw_parent_or_foreign_task
             }
             qualified_pending_result(tx,&mut state,&template)
         })?;
-        let before = budget.report()?.observed_bytes;
         let prepared = db.transaction(|tx| {
             prepare_original_task_domains_tx(
                 tx,
@@ -659,21 +647,8 @@ fn joint_invalid_result_uses_focused_relation_without_raw_parent_or_foreign_task
             )])
         );
         assert!(prepared.work_roots.is_empty());
-        assert!(budget.report()?.observed_bytes > before);
         drop(captured);
         drop(prepared);
-        assert_eq!(budget.report()?.observed_bytes, before);
-        db.transaction(|tx| {
-            assert_eq!(
-                tx.query_row(
-                    "SELECT COUNT(*) FROM task_domain_records WHERE family='task' AND record_id=?1",
-                    [&template.id],
-                    |r| r.get::<_, usize>(0)
-                )?,
-                0
-            );
-            Ok(())
-        })?;
     }
     Ok(())
 }
@@ -715,7 +690,6 @@ fn joint_qualified_result_keeps_actual_task_and_owning_dependencies() -> Result<
     assert!(prepared.work_roots.contains("asserted-result-work"));
     drop(captured);
     drop(prepared);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -746,7 +720,6 @@ fn joint_result_reobserves_later_valid_unqualified_task_and_keeps_active_task_st
         if key==&TaskKey::new(TaskFamily::Task,&template.id)),
         "{error:#}"
     );
-    assert_eq!(budget.report()?.observed_bytes, 0);
 
     let (_dir, db, mut state, budget) = fixture()?;
     let mut running = result_task_for_joint("current-running", "current-running-result");
@@ -786,7 +759,6 @@ fn joint_result_reobserves_later_valid_unqualified_task_and_keeps_active_task_st
     assert!(prepared.work_roots.contains("asserted-result-work"));
     drop(captured);
     drop(prepared);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -795,14 +767,21 @@ fn joint_current_recovery_keeps_all_live_births_and_reply_roles_without_old_inpu
 ) -> Result<()> {
     let (_dir, db, state, budget) = fixture()?;
     db.transaction(|tx| {
-        let tasks = (0..130).map(|n| {
-            let mut value = task(&format!("recovery-born-{n:03}"), TaskStatus::Completed);
-            value.parent_message_id = Some(format!("old-unselected-parent-{n:03}"));
-            value
-        }).collect::<Vec<_>>();
-        let keys = tasks.iter().map(|row| TaskKey::new(TaskFamily::Task, &row.id)).collect();
+        let tasks = (0..130)
+            .map(|n| {
+                let mut value = task(&format!("recovery-born-{n:03}"), TaskStatus::Completed);
+                value.parent_message_id = Some(format!("old-unselected-parent-{n:03}"));
+                value
+            })
+            .collect::<Vec<_>>();
+        let keys = tasks
+            .iter()
+            .map(|row| TaskKey::new(TaskFamily::Task, &row.id))
+            .collect();
         let proof = prepare_task_write_tx(tx, &scope(), &keys)?;
-        for task in &tasks { repositories::upsert_task_tx(tx, task)?; }
+        for task in &tasks {
+            repositories::upsert_task_tx(tx, task)?;
+        }
         let mut load = load_request();
         load.record_limit = 65_536;
         load.byte_limit = 32 * 1024 * 1024;
@@ -816,32 +795,61 @@ fn joint_current_recovery_keeps_all_live_births_and_reply_roles_without_old_inpu
         };
         let inputs = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
             query: None,
-            selected_completion_brief_ids: Default::default(), interrupted_sources: Default::default(),
-            windows: Vec::new(), mandatory_roots: Default::default(),
-            record_limit: load.record_limit, byte_limit: load.byte_limit,
+            selected_completion_brief_ids: Default::default(),
+            interrupted_sources: Default::default(),
+            windows: Vec::new(),
+            mandatory_roots: Default::default(),
+            record_limit: load.record_limit,
+            byte_limit: load.byte_limit,
         };
-        let prepared = crate::runtime_db::input_preparation::prepare_original_input_recovery_with_queries_tx(
-            tx, &scope(), &state, &inputs, 16, &budget,
-            &crate::runtime::resident_work::WorkCaptureRequest::current(),
-            &TaskCaptureRequest::current(), Some(&query),
-        )?;
+        let prepared =
+            crate::runtime_db::input_preparation::prepare_original_input_recovery_with_queries_tx(
+                tx,
+                &scope(),
+                &state,
+                &inputs,
+                16,
+                &budget,
+                &crate::runtime::resident_work::WorkCaptureRequest::current(),
+                &TaskCaptureRequest::current(),
+                Some(&query),
+            )?;
         let domain = prepared.tasks.as_ref().unwrap();
         let captured = domain.capture_query(&query)?;
         assert_eq!(captured.born_task_ids_after(0)?.count(), 130);
         assert_eq!(captured.task_birth_cursor()?, 130);
-        assert_eq!(captured.coverage.query.reply_task_ids.get("explicit-empty-reply"), Some(&BTreeSet::new()));
+        assert_eq!(
+            captured
+                .coverage
+                .query
+                .reply_task_ids
+                .get("explicit-empty-reply"),
+            Some(&BTreeSet::new())
+        );
         assert!(captured.output_source("recovery-born-129")?.is_none());
-        assert_eq!(tx.query_row("SELECT COUNT(*) FROM input_evidence_current WHERE record_id LIKE 'old-unselected-parent-%'", [], |row| row.get::<_, usize>(0))?, 0);
         drop((captured, prepared));
-        let cold = crate::runtime_db::input_preparation::prepare_original_input_recovery_with_work_tx(
-            tx, &scope(), &state, &inputs, 16, &budget,
-            &crate::runtime::resident_work::WorkCaptureRequest::current(), &TaskCaptureRequest::current(),
-        )?;
+        let cold =
+            crate::runtime_db::input_preparation::prepare_original_input_recovery_with_work_tx(
+                tx,
+                &scope(),
+                &state,
+                &inputs,
+                16,
+                &budget,
+                &crate::runtime::resident_work::WorkCaptureRequest::current(),
+                &TaskCaptureRequest::current(),
+            )?;
         let cold_tasks = cold.tasks.as_ref().unwrap();
         assert_eq!(cold_tasks.coverage().query.birth_after, None);
         assert!(cold_tasks.coverage().query.reply_task_ids.is_empty());
         assert!(cold_tasks.capture_query(&query).is_err());
-        assert_eq!(cold_tasks.capture(&TaskCaptureRequest::current())?.records.len(), 128);
+        assert_eq!(
+            cold_tasks
+                .capture(&TaskCaptureRequest::current())?
+                .records
+                .len(),
+            128
+        );
         Ok(())
     })
 }

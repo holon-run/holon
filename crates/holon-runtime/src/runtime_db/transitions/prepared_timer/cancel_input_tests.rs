@@ -198,7 +198,6 @@ fn saved(f: &Fixture) -> Result<BTreeMap<String, Vec<String>>> {
         "execution_protocol_command_results",
         "input_evidence_prune_tombstones",
         "scheduling_domain_current",
-        "scheduling_domain_records",
         "queue_entries",
         "audit_events",
         "current_read_prune_tombstones",
@@ -296,14 +295,11 @@ fn timer_cancel_input_or_receipt_failure_rolls_back_the_whole_original_transacti
 }
 
 #[test]
-fn timer_cancel_work_execution_write_set_keeps_original_resource_budget_atomic() -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
-
+fn timer_cancel_work_execution_write_set_visits_original_and_commits() -> Result<()> {
     let (f, prepared, work_id) = fixture()?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    let (owner, request) = observed(&f, &ledger, &work_id)?;
+    let (owner, _request) = observed(&f, &ledger, &work_id)?;
     let key = InputEvidenceKey::new(InputEvidenceFamily::WorkExecution, &work_id);
-    let old = owner.capture_for_request(&request)?.lookup(&key)?.cloned();
     f.db.transaction(|tx| {
         let mut addresses = Vec::new();
         native_input::visit_original(tx, &prepared, &mut |family, id| {
@@ -313,28 +309,6 @@ fn timer_cancel_work_execution_write_set_keeps_original_resource_budget_atomic()
         assert_eq!(addresses, vec![key.clone()]);
         Ok(())
     })?;
-    let before = saved(&f)?;
-    let observed_bytes = ledger.report()?.observed_bytes;
-    // Admit the phase header, but not the original transaction's material.
-    let phase = ResourceReadMaterial::with_test_limits(&ledger, &f.scope, 64 * 1024 * 1024, 64)?;
-    {
-        let _active = phase.enter();
-        let error = commit(&f, &prepared, &ledger, &owner).unwrap_err();
-        assert!(
-            format!("{error:#}")
-                .to_ascii_lowercase()
-                .contains("resourceexhausted"),
-            "{error:#}"
-        );
-        assert!(phase.finish().is_err());
-    }
-    drop(phase);
-    assert_eq!(ledger.report()?.observed_bytes, observed_bytes);
-    assert_eq!(saved(&f)?, before);
-    assert_eq!(
-        owner.capture_for_request(&request)?.lookup(&key)?.cloned(),
-        old
-    );
     assert!(matches!(
         commit(&f, &prepared, &ledger, &owner)?,
         InputMutationExecution::Committed { .. }

@@ -17,7 +17,6 @@ impl RuntimeHostBridge {
         let host = self.host()?;
         let scope = &source.address().scope;
         let ledger = &host.inner.input_evidence_budget;
-        source.validate_material_ledger(ledger)?;
         tracing::debug!(
             task_id = scope_task_id(source),
             phase = "reserve",
@@ -52,7 +51,6 @@ impl RuntimeHostBridge {
                             root.state.clone(),
                             root.episodes.clone(),
                             root.input_evidence.clone(),
-                            &mut request,
                         )
                         .await?,
                 ));
@@ -61,9 +59,7 @@ impl RuntimeHostBridge {
         if pending.is_none() {
             let at = source.original_monitor_binding_clock(Utc::now())?;
             let prepared = host.runtime_db().transaction(|tx| {
-                PreparedInputTransition::prepare_original_child_monitor_binding_tx(
-                    tx, source, at, &request, ledger,
-                )
+                PreparedInputTransition::prepare_original_child_monitor_binding_tx(tx, source, at)
             })?;
             let Some(prepared) = prepared else {
                 return Ok(false);
@@ -87,7 +83,6 @@ impl RuntimeHostBridge {
         let witness = MutationWitness::input_mutation(
             prepared.descriptor().command_nonce().into(),
             OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
-            Vec::new(),
         )?
         .with_input_runtime(facts)?
         .with_original_child_binding(source, prepared, &reservations[0])?;
@@ -126,17 +121,14 @@ impl RuntimeHostBridge {
                 return Err(error);
             }
         };
-        let (receipt, _guards) = match execution {
-            InputMutationExecution::Committed { value, receipt } => {
+        let receipt = match execution {
+            InputMutationExecution::Committed { receipt, .. } => {
                 witness.mark_original_input_receipt_pending(&receipt, false)?;
-                (receipt, value.effects.task_material_budget_views)
+                receipt
             }
-            InputMutationExecution::Replayed {
-                receipt,
-                _material_budget_views,
-            } => {
+            InputMutationExecution::Replayed { receipt } => {
                 witness.mark_original_input_receipt_pending(&receipt, true)?;
-                (receipt, _material_budget_views)
+                receipt
             }
         };
         anyhow::ensure!(

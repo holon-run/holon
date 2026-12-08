@@ -44,76 +44,14 @@ pub(crate) use storage::{EpisodeContinuityBinding, EpisodeMemoryLoadScope, Episo
 
 #[cfg(test)]
 use storage::{
-    ensure_no_prior_binding, episode_import_complete, has_any_binding, member_content_digest,
-    member_qualification_json, CandidatePayloadDigest, SeedIdentityDigest,
-    LEGACY_EPISODE_RECENT_CANDIDATES,
+    ensure_no_prior_binding, has_any_binding, member_content_digest, member_qualification_json,
+    CandidatePayloadDigest, SeedIdentityDigest, LEGACY_EPISODE_RECENT_CANDIDATES,
 };
 
-const EPISODE_STORAGE: EpisodeContinuityStorage = EpisodeContinuityStorage {
-    material: super::AGENT_REGISTRY_MATERIAL,
-    active_material: crate::runtime::agent_observation::active_observation_material,
-};
+const EPISODE_STORAGE: EpisodeContinuityStorage = EpisodeContinuityStorage;
 
 #[path = "current_read_upgrade.rs"]
 pub(super) mod current_upgrade;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_fresh_timestamp_tests.rs"]
-mod fresh_timestamp_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_legacy_timestamp_tests.rs"]
-mod legacy_timestamp_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_list_input_tests.rs"]
-mod list_input_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_member_digest_tests.rs"]
-mod member_digest_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_member_explicit_ref_tests.rs"]
-mod member_explicit_ref_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_member_qualification_tests.rs"]
-mod member_qualification_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_member_reason_tests.rs"]
-mod member_reason_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_member_recent_tests.rs"]
-mod member_recent_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_member_sort_tests.rs"]
-mod member_sort_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_seed_boundary_tests.rs"]
-mod seed_boundary_tests;
-#[cfg(test)]
-#[path = "episode_snapshot_seed_candidate_tests.rs"]
-mod seed_candidate_tests;
-#[cfg(test)]
-#[path = "episode_snapshot_seed_id_tests.rs"]
-mod seed_id_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_seed_identity_hex_tests.rs"]
-mod seed_identity_hex_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_seed_identity_tests.rs"]
-mod seed_identity_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_seed_timestamp_tests.rs"]
-mod seed_timestamp_tests;
 #[path = "episode_snapshot_task.rs"]
 pub(super) mod task_checkpoint;
 #[path = "episode_snapshot_upgrade.rs"]
@@ -159,11 +97,6 @@ impl EpisodeMemoryBootstrapSnapshot {
 }
 
 impl RuntimeDb {
-    /// Detect an unfinished retired import before admitting SQLite-only work.
-    pub(crate) fn pending_legacy_episode_import_agent_ids(&self) -> Result<Vec<String>> {
-        self.read_for_preparation(|tx| storage::pending_legacy_episode_import_agent_ids(tx))
-    }
-
     /// This fresh read transaction is also the receipt resolver's observation.
     /// Receipt absence alone never authorizes opening a mutation gate.
     pub(crate) fn load_episode_memory_snapshot(
@@ -186,7 +119,13 @@ pub(crate) fn load_episode_memory_snapshot_in(
     recent_limit: usize,
     witness: Option<(&EpisodeMemoryKey, &str, &EpisodeMemoryInvocation)>,
 ) -> Result<EpisodeMemoryBootstrapSnapshot> {
-    load_episode_memory_snapshot_inner(connection, scope, recent_limit, witness, false)
+    load_episode_memory_snapshot_inner(
+        connection,
+        scope,
+        recent_limit,
+        witness,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+    )
 }
 /// Bounded read by an already accepted original input receipt. It grants no new
 /// Episode writer or activation permission to a Deleting identity.
@@ -195,14 +134,20 @@ pub(crate) fn load_episode_memory_for_input_recovery_in(
     scope: &EpisodeMemoryLoadScope,
     recent_limit: usize,
 ) -> Result<EpisodeMemoryBootstrapSnapshot> {
-    load_episode_memory_snapshot_inner(connection, scope, recent_limit, None, true)
+    load_episode_memory_snapshot_inner(
+        connection,
+        scope,
+        recent_limit,
+        None,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery,
+    )
 }
 fn load_episode_memory_snapshot_inner(
     connection: &Connection,
     scope: &EpisodeMemoryLoadScope,
     recent_limit: usize,
     witness: Option<(&EpisodeMemoryKey, &str, &EpisodeMemoryInvocation)>,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
 ) -> Result<EpisodeMemoryBootstrapSnapshot> {
     ensure!(
         !scope.agent_id.is_empty() && scope.identity_incarnation > 0,
@@ -222,9 +167,7 @@ fn load_episode_memory_snapshot_inner(
         None
     };
     let Some(identity) = identity.filter(|identity| {
-        identity.incarnation == scope.identity_incarnation
-            && (identity.status == AgentRegistryStatus::Active
-                || (original_recovery && identity.status == AgentRegistryStatus::Deleting))
+        identity.incarnation == scope.identity_incarnation && liveness.accepts(identity.status)
     }) else {
         return Ok(EpisodeMemoryBootstrapSnapshot::Retired {
             requested_scope: scope.clone(),
@@ -468,7 +411,7 @@ pub(super) fn prepare_imported_identity_continuity_tx(
                 Some(identity),
                 "legacy_identity_import",
                 &roots,
-                !episode_import_complete(tx)?,
+                false,
                 captured_at,
             )?;
             capture_members_tx(
@@ -541,33 +484,6 @@ fn insert_seed_with_candidates_tx(
         captured_at,
         records,
     )?;
-    let seed_id = &seed.id;
-    if matches!(
-        source_kind,
-        "legacy_identity_import" | "legacy_state_import"
-    ) {
-        // Pre-v130 migration replay still needs the old capture format. A
-        // live import has no authority to adopt historical InputEvidence.
-        let canonical_input: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=130)",
-            [],
-            |row| row.get(0),
-        )?;
-        if !canonical_input {
-            super::input_evidence_snapshot::capture_input_evidence_seed_tx(
-                tx,
-                seed_id,
-                "legacy_import",
-                true,
-            )?;
-        }
-        super::task_snapshot::capture_task_domain_seed_if_ready_tx(tx, seed_id, "legacy_import")?;
-        super::scheduling_snapshot::capture_scheduling_seed_if_ready_tx(
-            tx,
-            seed_id,
-            "legacy_import",
-        )?;
-    }
     Ok(seed)
 }
 
@@ -609,13 +525,6 @@ fn all_episode_rows(connection: &Connection, agent_id: &str) -> Result<Vec<Episo
         let receipted = row.get::<_, bool>(1)?;
         bytes = bytes.saturating_add(payload.len());
 
-        crate::diagnostics::resource_io::admit_json_payload(payload)?;
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            u64::try_from(payload.len())?
-                .checked_add(u64::try_from(std::mem::size_of::<EpisodeRow>())?)
-                .context("continuity input row material overflow")?,
-            1,
-        )?;
         records.push(EpisodeRow {
             record: decode_context_episode_payload(payload)?,
             payload: payload.to_owned(),
@@ -676,10 +585,6 @@ fn member_capture_order(records: &[EpisodeRow]) -> Result<Vec<usize>> {
     if records.len() < 2 {
         return Ok(Vec::new());
     }
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        (records.len() as u64).saturating_mul(std::mem::size_of::<usize>() as u64),
-        records.len(),
-    )?;
     let mut order: Vec<usize> = (0..records.len()).collect();
     order.sort_unstable_by(|&left, &right| {
         records[right]
@@ -1685,10 +1590,7 @@ mod tests {
                 record.created_at.to_rfc3339(), record.finalized_at.to_rfc3339(), serde_json::to_string(record).unwrap()],
         ).unwrap();
     }
-    fn import_complete(tx: &Transaction<'_>) {
-        tx.execute("INSERT INTO storage_domains (domain, schema_version, import_status, canonical_source, updated_at)
-                    VALUES ('context_episode_anchors', 1, 'complete', 'db', ?1)", [time().to_rfc3339()]).unwrap();
-    }
+    fn import_complete(_tx: &Transaction<'_>) {}
     fn insert_work(tx: &Transaction<'_>, work: &WorkItemRecord) {
         tx.execute("INSERT INTO work_items (work_item_id, agent_id, state, objective, revision, created_at, updated_at, payload_json)
            VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5, ?6)",
@@ -1697,7 +1599,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_episode_import_stays_pending_after_ordinary_write_and_reopen() {
+    fn retired_episode_import_stays_pending_after_ordinary_write_and_blocks_v134_cutover() {
         let fixture = Fixture::legacy(|tx| {
             upsert_agent_identity_tx(tx, &identity("agent-a")).unwrap();
             upsert_agent_state_tx(tx, &state("agent-a")).unwrap();
@@ -1719,59 +1621,35 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(
-            fixture
-                .db
-                .pending_legacy_episode_import_agent_ids()
-                .unwrap(),
-            ["agent-a"]
-        );
-        let before = fixture.db.storage_domains().unwrap();
         let appended = episode("agent-a", "ordinary-after-cutover", 2, None);
         fixture.db.context_episodes().upsert(&appended).unwrap();
-        let reopened = RuntimeDb::open_and_migrate(
-            fixture._directory.path().join("runtime.sqlite"),
-            fixture._directory.path().join("runtime.lock"),
-        )
-        .unwrap();
-        for db in [&fixture.db, &reopened] {
-            assert_eq!(
-                db.pending_legacy_episode_import_agent_ids().unwrap(),
-                ["agent-a"]
-            );
-            assert!(db
-                .initialize_sqlite_storage_domains()
-                .unwrap_err()
-                .to_string()
-                .contains("no longer supported"));
-            let error = db
-                .load_episode_memory_snapshot(&scope("agent-a", 1), 12, None)
-                .unwrap_err();
-            assert!(matches!(
-                error.downcast_ref::<EpisodeSnapshotError>(),
-                Some(EpisodeSnapshotError::LegacyImportPending)
-            ));
-            assert_eq!(db.storage_domains().unwrap(), before);
-            let connection = db.connection().unwrap();
-            assert_eq!(
-                connection
-                    .query_row(
-                        "SELECT count(*) FROM episode_continuity_imports",
-                        [],
-                        |row| { row.get::<_, u64>(0) }
-                    )
-                    .unwrap(),
-                0
-            );
-            assert_eq!(
-                connection
-                    .query_row("SELECT count(*) FROM context_episode_anchors", [], |row| {
-                        row.get::<_, u64>(0)
-                    })
-                    .unwrap(),
-                2
-            );
-        }
+        let error = fixture
+            .db
+            .load_episode_memory_snapshot(&scope("agent-a", 1), 12, None)
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<EpisodeSnapshotError>(),
+            Some(EpisodeSnapshotError::LegacyImportPending)
+        ));
+        let connection = fixture.db.connection().unwrap();
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT count(*) FROM episode_continuity_imports",
+                    [],
+                    |row| { row.get::<_, u64>(0) }
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM context_episode_anchors", [], |row| {
+                    row.get::<_, u64>(0)
+                })
+                .unwrap(),
+            2
+        );
     }
 
     #[test]
@@ -2939,8 +2817,6 @@ mod tests {
             let roots: String = tx.query_row("SELECT roots_json FROM episode_continuity_seeds WHERE agent_id='agent-a'", [], |r|r.get(0))?;
             let roots: EpisodeContinuityRoots = serde_json::from_str(&roots)?;
             assert!(!roots.record_digests.contains_key("attempt:closed-claim"));
-            let proof_count: usize = tx.query_row("SELECT count(*) FROM input_evidence_seed_attempt_turns WHERE attempt_id='closed-claim'", [], |r|r.get(0))?;
-            assert_eq!(proof_count, 0, "no authority is invented from a missing Turn");
             let payload: String = tx.query_row("SELECT payload_json FROM execution_protocol_attempts WHERE attempt_id='closed-claim'", [], |r|r.get(0))?;
             let attempt: ExecutionAttempt = serde_json::from_str(&payload)?;
             let tables = tx.prepare("SELECT name FROM sqlite_master WHERE type='table'")?

@@ -1,17 +1,13 @@
 //! The original Stop's frozen Result continuation, never a synthetic Task no-op.
 use super::*;
 use crate::runtime::{
-    input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-        OwnedBytesEstimate,
-    },
+    input_evidence_budget::InputEvidenceBudgetLedger,
     resident_task::{TaskFamily, TaskKey},
     resident_work::{WorkFamily, WorkKey},
 };
 use crate::runtime_db::{
     task_result_settlement as result, task_snapshot as tasks, task_stop as stops,
 };
-use std::sync::Arc;
 
 #[derive(Debug, serde::Serialize)]
 pub(super) struct PreparedTaskStopResultCommand {
@@ -21,8 +17,6 @@ pub(super) struct PreparedTaskStopResultCommand {
     ready_runtime_only: bool,
     #[serde(skip)]
     fault: Option<TransitionFaultPoint>,
-    #[serde(skip)]
-    _material: Arc<BudgetViewGuard>,
 }
 impl PreparedTaskStopResultCommand {
     pub(super) fn scope(&self) -> &InputEvidenceScope {
@@ -59,40 +53,17 @@ impl PreparedInputTransition {
         command.fault = fault;
         Ok(self)
     }
-    pub(crate) fn task_stop_result(
-        expected: &stops::TaskStopRecord,
-        request: &tasks::TaskDomainLoadRequest,
-        ledger: &InputEvidenceBudgetLedger,
-    ) -> Result<Self> {
+    pub(crate) fn task_stop_result(expected: &stops::TaskStopRecord) -> Result<Self> {
         let plan = expected
             .intent
             .result
             .as_ref()
             .context("Stop has no original Result template")?;
-        // No current progress/revision or new ID/time enters this original intent.
-        let bytes = usize::try_from(serialized_bytes(&(
-            &expected.prepared,
-            &expected.intent.task.scope,
-            expected.effect_seq,
-            &expected.intent_digest,
-            &expected.generation_digest,
-            &expected.ack_task_digest,
-            plan,
-        ))?)?;
-        let material = super::task_stop_phase::charge(
-            ledger,
-            &expected.intent.task.scope,
-            request,
-            bytes,
-            8,
-            8,
-        )?;
         let command = PreparedTaskStopResultCommand {
             address: stops::TaskStopResultAddress::from_record(expected)?,
             plan: plan.clone(),
             ready_runtime_only: false,
             fault: None,
-            _material: material,
         };
         Self::prepare(
             expected.intent.task.scope.clone(),
@@ -130,13 +101,6 @@ pub(super) fn commit_result_tx(
         )),
         "Stop Result cannot start/finish a dispatch"
     );
-    let receipt_guard = super::super::prepared_task_result::receipt_budget_tx(
-        tx,
-        &prepared.descriptor,
-        scope,
-        request,
-        ledger,
-    )?;
     if let Some(receipt) = lookup_input_mutation_receipt_tx(tx, &prepared.descriptor)? {
         let InputMutationResult::TaskStopPhase { ack } = &receipt.outcome.result else {
             anyhow::bail!("Stop Result receipt has another family")
@@ -145,16 +109,7 @@ pub(super) fn commit_result_tx(
             ack.result.is_some(),
             "Stop Result receipt has another phase"
         );
-        let mut guards = vec![receipt_guard];
         if command.ready_runtime_only {
-            guards.push(super::task_stop_phase::charge(
-                ledger,
-                scope,
-                request,
-                stops::task_stop_phase_identity_material_tx(tx, scope)?,
-                1,
-                8,
-            )?);
             anyhow::ensure!(
                 ack.install_mode == stops::TaskStopPhaseInstallMode::Current
                     && stops::observe_task_stop_phase_mode_tx(tx, scope)?
@@ -162,63 +117,14 @@ pub(super) fn commit_result_tx(
                 stops::TaskStopPhaseError::RequiresMetadataActor
             );
         }
-        return Ok(InputMutationExecution::Replayed {
-            receipt,
-            _material_budget_views: guards,
-        });
+        return Ok(InputMutationExecution::Replayed { receipt });
     }
-    let mut guards = vec![
-        receipt_guard,
-        super::task_stop_phase::charge(
-            ledger,
-            scope,
-            request,
-            stops::task_stop_phase_identity_material_tx(tx, scope)?,
-            1,
-            8,
-        )?,
-    ];
     let mode = stops::observe_task_stop_phase_mode_tx(tx, scope)?;
     anyhow::ensure!(
         !command.ready_runtime_only || mode == stops::TaskStopPhaseInstallMode::Current,
         stops::TaskStopPhaseError::RequiresMetadataActor
     );
-    let mut memory_budget = prepared
-        .memory
-        .as_ref()
-        .map(|memory| {
-            crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget::prepare_tx(
-                tx,
-                memory,
-                work_request,
-                ledger,
-            )
-        })
-        .transpose()?;
-    let selected = stops::prepare_task_stop_result_tx(
-        tx,
-        &command.address,
-        &command.plan,
-        |bytes, records| {
-            if let Some(budget) = &mut memory_budget {
-                budget.additional_material(bytes, records, 8)?;
-            }
-            super::task_stop_phase::charge(ledger, scope, request, bytes, records, 8)
-        },
-    )?;
-    guards.push(selected.budget_view());
-    // Own original Task predicate material is counted before SQLite JSON checks;
-    // no foreign Task body will be decoded to decide this old generation's fate.
-    if matches!(
-        mode,
-        stops::TaskStopPhaseInstallMode::Current | stops::TaskStopPhaseInstallMode::Incomplete
-    ) {
-        let task_bytes:usize=tx.query_row("SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB))+length(CAST(owner_agent_id AS BLOB)) FROM tasks WHERE task_id=?1),0)",
-        [&selected.record().ack_task.id],|r|r.get(0))?;
-        guards.push(super::task_stop_phase::charge(
-            ledger, scope, request, task_bytes, 1, 8,
-        )?);
-    }
+    let selected = stops::prepare_task_stop_result_tx(tx, &command.address, &command.plan)?;
     let unavailable = match mode {
         stops::TaskStopPhaseInstallMode::NoState => {
             Some(stops::TaskStopResultUnavailable::OwnerNoState)
@@ -235,32 +141,9 @@ pub(super) fn commit_result_tx(
     // preserves TaskNone instead of hydrating an unrelated complete domain.
     let (mut value, actual, sparse_invalidation) = if let Some(reason) = unavailable {
         let proof = if mode == stops::TaskStopPhaseInstallMode::Current {
-            let material = tasks::task_maintenance_material_tx(tx, scope, &BTreeSet::new())?;
-            guards.push(super::task_stop_phase::charge(
-                ledger,
-                scope,
-                request,
-                material.bytes,
-                material.records,
-                1,
-            )?);
-            let bytes: usize = tx.query_row(
-                "SELECT length(CAST(payload_json AS BLOB)) FROM agent_states WHERE agent_id=?1",
-                [&scope.agent_id],
-                |r| r.get(0),
-            )?;
-            guards.push(super::task_stop_phase::charge(
-                ledger, scope, request, bytes, 1, 8,
-            )?);
             let proof = tasks::prepare_original_task_cleanup_tx(tx, scope, &BTreeSet::new())?;
-            tasks::preflight_task_write_snapshot_with_memory_budget_tx(
-                tx,
-                &proof,
-                request,
-                ledger,
-                memory_budget.as_mut(),
-            )?
-            .require_current()?;
+            tasks::preflight_task_write_snapshot_with_budget_tx(tx, &proof, request, ledger)?
+                .require_current()?;
             Some(proof)
         } else {
             None
@@ -280,66 +163,46 @@ pub(super) fn commit_result_tx(
                 &state,
                 request,
                 ledger,
-                memory_budget.as_mut(),
                 &actual,
             )?;
-            guards.push(ledger.register_task_view(
-                scope,
-                InputMemoryCategory::Candidate,
-                facts.delta.records.iter(),
-            )?);
-            guards.push(ledger.register_task_stop_view(
-                scope,
-                InputMemoryCategory::Candidate,
-                facts.delta.stop_records.iter(),
-            )?);
-            guards.push(ledger.register_owned_bytes(
-                scope,
-                InputMemoryCategory::Candidate,
-                OwnedBytesEstimate {
-                    payload_bytes: 0,
-                    metadata_estimate_bytes: serialized_bytes(&facts.delta.coverage)?,
-                },
-            )?);
             value.effects.task_delta = Some(facts.delta);
             value.effects.task_delta_requires_prepared_domain = true;
         }
         (value, actual, None)
     } else {
         let frozen_task = &selected.record().ack_task;
-        let mut native_input = crate::runtime_db::input_evidence_snapshot::native_birth::NativeInputWriteProof::prepare_tx(
-            tx, scope, ledger, crate::runtime_db::input_evidence_snapshot::native_birth::original_material_limits(ledger)?,
-            memory_budget.as_mut(),
-            |visit| visit(crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
-                &command.plan.message.id),
-        )?;
+        let mut native_input =
+            crate::runtime_db::input_evidence_snapshot::native_birth::NativeInputWriteProof::prepare_tx(
+                tx,
+                scope,
+                |visit| {
+                    visit(
+                        crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
+                        &command.plan.message.id,
+                    )
+                },
+            )?;
         if let Some(native) = &mut native_input {
             native.bind_query_source(input_query_source, ledger)?;
         }
-        let original_current = if let Some(native) = &mut native_input {
-            native.with_input_phase(tx, ledger, memory_budget.as_mut(), |material| {
-                let mut current =
-                    crate::runtime_db::current_read_writes::OriginalCurrentWrites::prepare(
-                        tx,
-                        scope,
-                        material,
-                        |visit| {
-                            visit(
-                                crate::runtime_db::current_read_writes::CurrentFamily::Queue,
-                                &command.plan.message.id,
-                            )
-                        },
-                    )?;
-                if let Some(current) = &mut current {
-                    current.bind_query_source(current_query_source, material)?;
-                    current.prepare_trigger_events(
-                        &command.plan.message.id,
-                        std::iter::empty(),
-                        material,
-                    )?;
-                }
-                Ok(current)
-            })?
+        let original_current = if native_input.is_some() {
+            let mut current =
+                crate::runtime_db::current_read_writes::OriginalCurrentWrites::prepare(
+                    tx,
+                    scope,
+                    ledger,
+                    |visit| {
+                        visit(
+                            crate::runtime_db::current_read_writes::CurrentFamily::Queue,
+                            &command.plan.message.id,
+                        )
+                    },
+                )?;
+            if let Some(current) = &mut current {
+                current.bind_query_source(current_query_source)?;
+                current.prepare_trigger_events(&command.plan.message.id, std::iter::empty())?;
+            }
+            current
         } else {
             None
         };
@@ -348,16 +211,6 @@ pub(super) fn commit_result_tx(
             &command.plan.message,
             command.plan.message.created_at,
         )?;
-        guards.extend(super::task_writes::prepare_stop_result_material_tx(
-            tx,
-            scope,
-            frozen_task,
-            pending.as_ref(),
-            &command.plan.message,
-            request,
-            ledger,
-            memory_budget.as_mut(),
-        )?);
         let original_task_proof = tasks::prepare_original_task_cleanup_tx(
             tx,
             scope,
@@ -428,43 +281,28 @@ pub(super) fn commit_result_tx(
                     && matches!(status.as_str(), "queued" | "interrupted")),
             "Stop Result cannot requeue a foreign, claimed or terminal input"
         );
-        let (predicted, projection_guard) = predicted_trigger_wait_tx(
-            tx,
-            scope,
-            &command.plan.message,
-            &queue,
-            work_request,
-            ledger,
-            memory_budget.as_mut(),
-        )?;
-        guards.extend(projection_guard);
+        let predicted = predicted_trigger_wait_tx(tx, scope, &command.plan.message, &queue)?;
         let waits: Vec<_> = predicted.into_iter().collect();
         let mut work_keys = crate::runtime_db::work_snapshot::work_wait_write_keys_tx(tx, &waits)?;
         if let Some(work) = &command.plan.message.work_item_id {
             work_keys.insert(WorkKey::new(WorkFamily::Work, work));
         }
         if mode == stops::TaskStopPhaseInstallMode::Current {
-            tasks::preflight_task_write_snapshot_with_memory_budget_tx(
+            tasks::preflight_task_write_snapshot_with_budget_tx(
                 tx,
                 &original_task_proof,
                 request,
                 ledger,
-                memory_budget.as_mut(),
             )?
             .require_current()?;
         }
         let work_proof = crate::runtime_db::work_snapshot::prepare_original_work_write_tx(
             tx, scope, &work_keys,
         )?;
-        let preflight_request = memory_budget
-            .as_ref()
-            .map(|budget| budget.work_request(work_request))
-            .transpose()?
-            .unwrap_or_else(|| work_request.clone());
         crate::runtime_db::work_snapshot::preflight_work_write_snapshot_tx(
             tx,
             &work_proof,
-            &preflight_request,
+            work_request,
         )?
         .require_current()?;
         let detached = match &prepared.memory {
@@ -484,19 +322,6 @@ pub(super) fn commit_result_tx(
             }
             _ => None,
         };
-        let state_bytes: usize = tx.query_row(
-            "SELECT length(CAST(payload_json AS BLOB)) FROM agent_states WHERE agent_id=?1",
-            [&scope.agent_id],
-            |r| r.get(0),
-        )?;
-        guards.push(super::task_stop_phase::charge(
-            ledger,
-            scope,
-            request,
-            state_bytes,
-            1,
-            8,
-        )?);
         let old = agent_state_tx(tx, &scope.agent_id)?
             .context("Stop Result actual owner State missing")?;
         let mut next = old.clone();
@@ -569,14 +394,6 @@ pub(super) fn commit_result_tx(
             .iter()
             .map(|id| WorkKey::new(WorkFamily::Wait, id))
             .collect();
-        if let Some(budget) = &mut memory_budget {
-            budget.before_finalizer_tx(tx)?;
-        }
-        let final_request = memory_budget
-            .as_ref()
-            .map(|budget| budget.work_request(work_request))
-            .transpose()?
-            .unwrap_or_else(|| work_request.clone());
         let final_state =
             agent_state_tx(tx, &scope.agent_id)?.context("Stop Result final State missing")?;
         let work = crate::runtime_db::work_snapshot::register_work_writes_tx(
@@ -585,7 +402,7 @@ pub(super) fn commit_result_tx(
             &actual_work,
             &BTreeSet::new(),
             &final_state,
-            &final_request,
+            work_request,
         )?;
         value.effects.work_input_preparation = Some(WorkInputPreparation {
             scope: scope.clone(),
@@ -611,9 +428,6 @@ pub(super) fn commit_result_tx(
                 );
                 if let Some(work) = &value.effects.work_input_preparation {
                     refs.extend(work.owning_roots.iter().cloned());
-                }
-                if let Some(budget) = &mut memory_budget {
-                    budget.detached_member(&actual_work, &refs, &prepared.descriptor)?;
                 }
                 crate::runtime_db::dispatch_memory::record_detached_memory_tx(
                     token,
@@ -663,27 +477,8 @@ pub(super) fn commit_result_tx(
                 &final_state,
                 request,
                 ledger,
-                memory_budget.as_mut(),
                 &actual,
             )?;
-            guards.push(ledger.register_task_view(
-                scope,
-                InputMemoryCategory::Candidate,
-                facts.delta.records.iter(),
-            )?);
-            guards.push(ledger.register_task_stop_view(
-                scope,
-                InputMemoryCategory::Candidate,
-                facts.delta.stop_records.iter(),
-            )?);
-            guards.push(ledger.register_owned_bytes(
-                scope,
-                InputMemoryCategory::Candidate,
-                OwnedBytesEstimate {
-                    payload_bytes: 0,
-                    metadata_estimate_bytes: serialized_bytes(&facts.delta.coverage)?,
-                },
-            )?);
             value.effects.task_delta = Some(facts.delta);
             value.effects.task_delta_requires_prepared_domain = true;
         }
@@ -693,25 +488,16 @@ pub(super) fn commit_result_tx(
                 revision: change.revision,
             }
         });
-        if let (Some(current), Some(native)) = (original_current, native_input.as_mut()) {
-            value.effects.current_read_writes = Some(native.with_input_phase(
-                tx,
-                ledger,
-                memory_budget.as_mut(),
-                |material| {
-                    current.finish_with_audit_acks(material, &value.effects.audit_events, |visit| {
-                        crate::runtime_db::current_read_writes::visit_effects(&value.effects, visit)
-                    })
+        if let Some(current) = original_current {
+            value.effects.current_read_writes = Some(current.finish_with_audit_acks(
+                &value.effects.audit_events,
+                |visit| {
+                    crate::runtime_db::current_read_writes::visit_effects(&value.effects, visit)
                 },
             )?);
         }
         if let Some(native) = native_input {
-            native.finish_delta_tx(
-                tx,
-                &mut value.effects.input_evidence_delta,
-                ledger,
-                memory_budget.as_mut(),
-            )?;
+            native.finish_delta_tx(tx, &mut value.effects.input_evidence_delta)?;
         }
         (value, actual, invalidation)
     };
@@ -722,9 +508,7 @@ pub(super) fn commit_result_tx(
     } else {
         tasks::invalidate_task_scope_for_stop_progress_tx(tx, actual.actual())?
     };
-    guards.push(actual.actual().budget_view());
     value.applied |= actual.actual().changed();
-    value.effects.task_material_budget_views.extend(guards);
     let mut ack = actual.actual().ack(invalidation, mode);
     ack.result = Some(actual.result_ack().clone());
     let mut install_keys =

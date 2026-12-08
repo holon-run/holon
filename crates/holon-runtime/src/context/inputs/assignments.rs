@@ -6,7 +6,6 @@ use anyhow::{ensure, Result};
 use serde::{ser::SerializeMap, Serialize, Serializer};
 
 use super::{Family, Key, PreparedInputEvidence, ResidentContextInputs};
-use crate::diagnostics::resource_io;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ContextHistoryAssignments(HistoryAssignments);
@@ -17,8 +16,6 @@ enum HistoryAssignments {
     Qualified {
         assignments: Arc<BTreeMap<String, Option<String>>>,
         selected: Arc<BTreeMap<String, bool>>,
-        _material: Arc<super::turns::HistoryTurnMaterial>,
-        _allocation: Option<Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
     },
 }
 
@@ -71,17 +68,6 @@ impl Serialize for ContextHistoryAssignments {
 pub(super) fn selection<'id>(
     ids: impl Iterator<Item = &'id str> + Clone,
 ) -> Result<BTreeSet<String>> {
-    let mut bytes = std::mem::size_of::<BTreeSet<String>>() as u64;
-    let mut records = 1usize;
-    for id in ids.clone() {
-        bytes = bytes
-            .checked_add((id.len() + std::mem::size_of::<String>() + 128) as u64)
-            .ok_or_else(|| anyhow::anyhow!("ResourceExhausted: history assignment selection"))?;
-        records = records
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("ResourceExhausted: history assignment selection"))?;
-    }
-    resource_io::charge_owned_metadata(bytes, records)?;
     Ok(ids.map(str::to_owned).collect())
 }
 
@@ -93,29 +79,12 @@ pub(super) fn capture_view<'id>(
     for id in ids.clone() {
         borrowed(inputs, id)?;
     }
-    let mut bytes = std::mem::size_of::<BTreeMap<String, bool>>() as u64;
-    let mut records = 1usize;
-    for id in ids.clone() {
-        bytes = bytes
-            .checked_add(
-                (id.len() + std::mem::size_of::<String>() + std::mem::size_of::<bool>() + 128)
-                    as u64,
-            )
-            .ok_or_else(|| anyhow::anyhow!("ResourceExhausted: history assignment selection"))?;
-        records = records
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("ResourceExhausted: history assignment selection"))?;
-    }
-    resource_io::charge_owned_metadata(bytes, records)?;
     let selected = ids
         .map(|id| Ok((id.to_owned(), borrowed(inputs, id)?.is_some())))
         .collect::<Result<BTreeMap<_, _>>>()?;
-    resource_io::charge_owned_metadata((2 * std::mem::size_of::<usize>()) as u64, 0)?;
     Ok(ContextHistoryAssignments(HistoryAssignments::Qualified {
         assignments: inputs.captured.message_turn_keys.clone(),
         selected: Arc::new(selected),
-        _material: inputs.history_material()?,
-        _allocation: resource_io::ResourceReadMaterial::active_guard()?,
     }))
 }
 
@@ -134,15 +103,12 @@ pub(super) fn borrowed<'a>(
     );
     match inputs.captured.message_turn_keys.get(id) {
         Some(assignment) => Ok(Some(assignment)),
-        None => {
-            resource_io::admit_cloned_value(&(Family::Message, id))?;
-            Err(
-                crate::runtime::resident_input_evidence::InputEvidenceReadError::NeedsPreparation(
-                    Key::new(Family::Message, id),
-                )
-                .into(),
+        None => Err(
+            crate::runtime::resident_input_evidence::InputEvidenceReadError::NeedsPreparation(
+                Key::new(Family::Message, id),
             )
-        }
+            .into(),
+        ),
     }
 }
 
@@ -153,26 +119,9 @@ pub(super) fn capture(
     if ids.is_empty() {
         return Ok(BTreeMap::new());
     }
-    // Validate the finite selection before admitting its single owning map.
-    // No Message body or canonical assignment is copied during this preflight.
     for id in &ids {
         borrowed(inputs, id)?;
     }
-    struct Batch<'read, 'capture> {
-        inputs: &'read ResidentContextInputs<'capture>,
-        ids: &'read BTreeSet<String>,
-    }
-    impl Serialize for Batch<'_, '_> {
-        fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-            let mut map = serializer.serialize_map(Some(self.ids.len()))?;
-            for id in self.ids {
-                let assignment = borrowed(self.inputs, id).map_err(serde::ser::Error::custom)?;
-                map.serialize_entry(id, &assignment)?;
-            }
-            map.end()
-        }
-    }
-    resource_io::admit_cloned_value(&Batch { inputs, ids: &ids })?;
     ids.into_iter()
         .map(|id| {
             let assignment = borrowed(inputs, &id)?.cloned().flatten();

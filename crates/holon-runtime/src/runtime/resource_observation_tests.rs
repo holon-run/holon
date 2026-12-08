@@ -39,7 +39,6 @@ fn reserve(source: &ContextResourceSource) -> Result<MutationReservation> {
 }
 
 fn body(text: &str) -> Result<ContextResourceBody> {
-    resource_io::charge_owned_metadata(text.len() as u64, 1)?;
     Ok(ContextResourceBody {
         notes: Some(text.to_owned()),
         ..Default::default()
@@ -56,87 +55,17 @@ fn refresh(
         .unwrap()
 }
 
-fn raw_candidate(
-    registry: &ContextResourceRegistry,
-    source: &ContextResourceSource,
-    text: &str,
-) -> (ContextResourceBody, ResourceReadMaterial) {
-    let phase = ResourceReadMaterial::new(&registry.ledger, &source.scope).unwrap();
-    let value = {
-        let _io = phase.enter();
-        resource_io::charge_owned_metadata(8192, 128).unwrap();
-        body(text).unwrap()
-    };
-    (value, phase)
-}
-
-#[test]
-fn context_resource_projection_borrows_catalog_and_admits_private_bodies() -> Result<()> {
-    let (registry, source) = fixture();
-    let catalog = Arc::new(vec![crate::types::SkillCatalogEntry {
-        skill_id: "shared".into(),
-        root_id: "root".into(),
-        skill_dir: "shared".into(),
-        name: "shared".into(),
-        description: "catalog body".repeat(4096),
-        path: "/skills/shared/SKILL.md".into(),
-        scope: crate::types::SkillScope::Agent,
-    }]);
-    let value = ContextResourceBody {
-        skills: SkillsRuntimeView {
-            discoverable_skills: catalog.clone(),
-            attached_skills: catalog.clone(),
-            ..Default::default()
-        },
-        memory: LoadedAgentMemory {
-            operator_source: Some(AgentMemorySource {
-                path: "/memory/operator.md".into(),
-                content: "private memory".repeat(4096),
-                truncated: false,
-                total_chars: 0,
-            }),
-            ..Default::default()
-        },
-        notes: Some("private notes".repeat(4096)),
-        ..Default::default()
-    };
-    let phase =
-        ResourceReadMaterial::with_test_limits(&registry.ledger, &source.scope, 64 * 1024, 4096)?;
-    let _entry = phase.enter();
-    let before = phase.finish()?;
-    value.admit_skills_projection()?;
-    // The only cloned fields serialize to [[],[],[]]: 10 bytes, 10 slots.
-    assert_eq!(
-        phase.finish()?,
-        (
-            before.0 + (4 * 10 + 128 * 10 + 512) * 8,
-            before.1 + (10 + 16) * 8
-        )
-    );
-    let skills = value.skills.clone();
-    assert!(Arc::ptr_eq(&skills.discoverable_skills, &catalog));
-    assert!(Arc::ptr_eq(&skills.attached_skills, &catalog));
-    assert!(value.admit_guidance_memory_projection().is_err());
-    assert!(phase.finish().is_err());
-    drop(_entry);
-    drop(phase);
-    let phase =
-        ResourceReadMaterial::with_test_limits(&registry.ledger, &source.scope, 64 * 1024, 4096)?;
-    let _entry = phase.enter();
-    assert!(value.admit_plan_notes_projection().is_err());
-    assert!(phase.finish().is_err());
-    Ok(())
+fn raw_candidate(text: &str) -> ContextResourceBody {
+    body(text).unwrap()
 }
 
 #[test]
 fn prompt_resources_keep_original_private_bodies_until_the_last_holder() -> Result<()> {
     use crate::types::{AgentsMdKind, AgentsMdScope, AgentsMdSource};
     let (registry, source) = fixture();
-    let ledger = registry.ledger.clone();
     let observation = registry.refresh(
         &source,
         || {
-            resource_io::charge_owned_metadata(32 * 1024, 16)?;
             Ok(ContextResourceBody {
                 guidance: LoadedAgentsMd {
                     agent_source: Some(AgentsMdSource {
@@ -173,26 +102,14 @@ fn prompt_resources_keep_original_private_bodies_until_the_last_holder() -> Resu
         serde_json::to_value(&memory)?,
         serde_json::to_value(&observation.body().memory)?
     );
-    let phase = ResourceReadMaterial::with_test_limits(&ledger, &source.scope, 4096, 128)?;
-    let entry = phase.enter();
-    let before = phase.finish()?;
     let last = memory.clone();
     let guidance_clone = guidance.clone();
     assert!(std::ptr::eq(&*guidance_clone, &observation.body().guidance));
     assert!(std::ptr::eq(&*last, &observation.body().memory));
-    assert_eq!(phase.finish()?, before);
-    assert!(observation
-        .body()
-        .admit_guidance_memory_projection()
-        .is_err());
-    assert!(phase.finish().is_err());
-    drop((entry, phase));
     registry.close()?;
     drop((registry, observation, guidance, guidance_clone, memory));
-    assert!(ledger.report()?.observed_bytes > 0);
     assert_eq!(last.self_source.as_ref().unwrap().content.len(), 14 * 1024);
     drop(last);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -200,9 +117,7 @@ fn ticket(
     registry: &ContextResourceRegistry,
     source: &ContextResourceSource,
 ) -> ResourceRefreshTicket {
-    registry
-        .begin_refresh(PreparedSource::new(source, &registry.ledger).unwrap())
-        .unwrap()
+    registry.begin_refresh(PreparedSource::new(source)).unwrap()
 }
 
 #[test]
@@ -282,10 +197,10 @@ fn late_refresh_cannot_overwrite_new_source_generation_or_newer_read() {
             _ => {}
         }
         let newest = refresh(&registry, &current, "newest");
-        let (old_body, phase) = raw_candidate(&registry, &source, "late");
+        let old_body = raw_candidate("late");
         assert!(matches!(
             registry
-                .install(late, SealedResourceBody::new(old_body, &phase).unwrap())
+                .install(late, SealedResourceBody::new(old_body).unwrap())
                 .unwrap_err()
                 .downcast_ref(),
             Some(ResourceObservationError::ObsoleteRefresh)
@@ -342,14 +257,11 @@ fn buffered_resource_digest_matches_exact_json_bytes() -> Result<()> {
 #[test]
 fn content_digest_and_final_pins_release_cover_private_guidance_bytes() {
     let (registry, mut source) = fixture();
-    let ledger = registry.ledger.clone();
     let dir = tempfile::tempdir().unwrap();
     source.agent_home = dir.path().to_owned();
     let path = dir.path().join("AGENTS.md");
     let read = || -> Result<ContextResourceBody> {
         let guidance = crate::agents_md::load_agents_md(None, dir.path(), None)?;
-        // This synthetic memory source obeys the same before-allocation gate.
-        resource_io::charge_owned_metadata((14 * 1024 + 1024) as u64, 8)?;
         let content = "private-memory".repeat(1024);
         Ok(ContextResourceBody {
             guidance,
@@ -369,6 +281,7 @@ fn content_digest_and_final_pins_release_cover_private_guidance_bytes() {
     let first = registry
         .refresh(&source, read, || reserve(&source), |_, _| Ok(()))
         .unwrap();
+    let first_weak = Arc::downgrade(&first);
     let first_pin = first.clone();
     let first_digest = *first.digest();
     let first_public = serde_json::to_value(&first.body().guidance).unwrap();
@@ -381,42 +294,19 @@ fn content_digest_and_final_pins_release_cover_private_guidance_bytes() {
         first_public,
         serde_json::to_value(&second.body().guidance).unwrap()
     );
-    assert!(
-        ledger.report().unwrap().observed_bytes
-            > (first
-                .body()
-                .guidance
-                .agent_source
-                .as_ref()
-                .unwrap()
-                .content
-                .len()
-                + second
-                    .body()
-                    .guidance
-                    .agent_source
-                    .as_ref()
-                    .unwrap()
-                    .content
-                    .len()) as u64
-    );
-    let peak = ledger.report().unwrap().observed_bytes;
     drop(first);
-    assert_eq!(ledger.report().unwrap().observed_bytes, peak);
     registry.close().unwrap();
     drop(registry);
-    assert!(ledger.report().unwrap().observed_bytes > 0);
     drop(second);
-    assert!(ledger.report().unwrap().observed_bytes > 0);
+    assert!(first_weak.upgrade().is_some());
     drop(first_pin);
-    assert_eq!(ledger.report().unwrap().observed_bytes, 0);
+    assert!(first_weak.upgrade().is_none());
 }
 
 #[test]
 fn every_private_guidance_and_memory_record_participates_in_digest_and_material() {
     use crate::types::{AgentsMdKind, AgentsMdScope, AgentsMdSource};
     fn hidden_body(changed: Option<usize>) -> Result<ContextResourceBody> {
-        resource_io::charge_owned_metadata(6 * 4096, 32)?;
         let text = |index| if changed == Some(index) { "b" } else { "a" }.repeat(4096);
         let guidance = |index, scope| AgentsMdSource {
             scope,
@@ -454,8 +344,6 @@ fn every_private_guidance_and_memory_record_participates_in_digest_and_material(
             |_, _| Ok(()),
         )
         .unwrap();
-    let (bytes, records) = original.body().retained_material().unwrap();
-    assert!(bytes >= 5 * 4096 && records >= 26);
     let public =
         serde_json::to_value((&original.body().guidance, &original.body().memory)).unwrap();
     for slot in 0..5 {
@@ -488,13 +376,13 @@ fn exhausted_invalidation_cannot_reinstall_the_preexisting_last_generation_ticke
             .downcast_ref(),
         Some(ResourceObservationError::GenerationExhausted)
     ));
-    let (body, phase) = raw_candidate(&registry, &source, "stale");
+    let body = raw_candidate("stale");
     assert!(registry
-        .install(last_ticket, SealedResourceBody::new(body, &phase).unwrap())
+        .install(last_ticket, SealedResourceBody::new(body).unwrap())
         .is_err());
     assert!(registry.capture(&source).is_err());
     assert!(registry
-        .begin_refresh(PreparedSource::new(&source, &registry.ledger).unwrap())
+        .begin_refresh(PreparedSource::new(&source))
         .is_err());
     assert!(matches!(
         registry.freshness().unwrap(),
@@ -512,7 +400,7 @@ fn epoch_and_nonce_exhaustion_permanently_fence_older_tickets() {
         if nonce_overflow {
             registry.lock().unwrap().nonce = u64::MAX;
             assert!(registry
-                .begin_refresh(PreparedSource::new(&source, &registry.ledger).unwrap())
+                .begin_refresh(PreparedSource::new(&source))
                 .is_err());
         } else {
             registry.lock().unwrap().epoch = u64::MAX;
@@ -525,9 +413,9 @@ fn epoch_and_nonce_exhaustion_permanently_fence_older_tickets() {
                 )
                 .is_err());
         }
-        let (body, phase) = raw_candidate(&registry, &source, "late");
+        let body = raw_candidate("late");
         assert!(registry
-            .install(late, SealedResourceBody::new(body, &phase).unwrap())
+            .install(late, SealedResourceBody::new(body).unwrap())
             .is_err());
         assert!(registry.capture(&source).is_err());
         assert_eq!(old.body().notes.as_deref(), Some("stable"));
@@ -535,10 +423,10 @@ fn epoch_and_nonce_exhaustion_permanently_fence_older_tickets() {
 }
 
 #[test]
-fn oversized_invalid_utf8_and_directory_count_reject_before_owned_decode() {
+fn invalid_utf8_fails_refresh_and_directory_read_stays_complete() {
     if io_probe::run_isolated_test(
         module_path!(),
-        "oversized_invalid_utf8_and_directory_count_reject_before_owned_decode",
+        "invalid_utf8_fails_refresh_and_directory_read_stays_complete",
     ) {
         return;
     }
@@ -547,16 +435,7 @@ fn oversized_invalid_utf8_and_directory_count_reject_before_owned_decode() {
     std::fs::write(&oversized, vec![0xff; 1024 * 1024]).unwrap();
     let small_invalid = dir.path().join("invalid");
     std::fs::write(&small_invalid, [0xff]).unwrap();
-    let limits = StateMemoryLimits {
-        history_per_agent_bytes: 128 * 1024,
-        pending_per_agent_bytes: 1,
-        record_limit: 1600,
-        ..Default::default()
-    };
-    let ledger = InputEvidenceBudgetLedger::new(limits).unwrap();
-    let registry = ContextResourceRegistry::new(ledger);
-    let source = source();
-    // State-memory estimates are observations, not a production reader quota.
+    let (registry, source) = fixture();
     let probe = IoProbe::start();
     let error = registry
         .refresh(
@@ -576,36 +455,6 @@ fn oversized_invalid_utf8_and_directory_count_reject_before_owned_decode() {
         io::ErrorKind::InvalidData
     );
     assert_eq!(probe.snapshot().counters.file_read_attempts, 1);
-    drop(probe);
-
-    let material =
-        ResourceReadMaterial::with_test_limits(&registry.ledger, &source.scope, 128 * 1024, 65_536)
-            .unwrap();
-    let body_started = Cell::new(false);
-    let probe = IoProbe::start();
-    let error = registry
-        .refresh_with_material_for_test(
-            &source,
-            &material,
-            || {
-                body_started.set(true);
-                Ok(ContextResourceBody {
-                    notes: read_optional_text(&oversized)?,
-                    ..Default::default()
-                })
-            },
-            || -> Result<MutationReservation> { panic!("quota failure precedes owner") },
-            |_, _| Ok(()),
-        )
-        .unwrap_err();
-    let described = crate::runtime_error::describe_runtime_error(&error);
-    assert_eq!(described.code, "context_resource_exhausted");
-    assert!(body_started.get(), "source and body headers must fit first");
-    assert!(
-        material.finish().is_err(),
-        "the injected fault stays latched"
-    );
-    assert_eq!(probe.snapshot().counters.file_read_bytes, 0);
     drop(probe);
     assert_eq!(
         registry.freshness().unwrap(),
@@ -628,13 +477,6 @@ fn oversized_invalid_utf8_and_directory_count_reject_before_owned_decode() {
         error.downcast_ref::<io::Error>().unwrap().kind(),
         io::ErrorKind::InvalidData
     );
-    let registry = ContextResourceRegistry::new(
-        InputEvidenceBudgetLedger::new(StateMemoryLimits {
-            record_limit: 1600,
-            ..Default::default()
-        })
-        .unwrap(),
-    );
     for index in 0..8 {
         std::fs::write(dir.path().join(format!("entry-{index}")), "").unwrap();
     }
@@ -653,75 +495,6 @@ fn oversized_invalid_utf8_and_directory_count_reject_before_owned_decode() {
         )
         .unwrap();
     assert_eq!(complete, 10, "ordinary inventories must not be truncated");
-
-    // Calibrate the same source and fixed body headers before injecting a
-    // record fault. Source and body retain separate child ownership while
-    // charging the one explicit phase cumulatively.
-    let header_material = ResourceReadMaterial::with_test_limits(
-        &registry.ledger,
-        &source.scope,
-        64 * 1024 * 1024,
-        65_536,
-    )
-    .unwrap();
-    let headers = Cell::new((0, 0));
-    registry
-        .refresh_with_material_for_test(
-            &source,
-            &header_material,
-            || {
-                headers.set(header_material.finish()?);
-                Ok(ContextResourceBody::default())
-            },
-            || reserve(&source),
-            |_, _| Ok(()),
-        )
-        .unwrap();
-    let header_bytes = (source.scope.agent_id.len() as u64 + 256) * 8;
-    assert_eq!(
-        headers.get(),
-        (
-            header_bytes * 3 + (serialized_bytes(&source).unwrap() + 1024 + 8192) * 8,
-            64 * 3 + (32 + 128) * 8,
-        )
-    );
-    let material = ResourceReadMaterial::with_test_limits(
-        &registry.ledger,
-        &source.scope,
-        64 * 1024 * 1024,
-        // One path record, then exactly two eight-record iterator entries.
-        headers.get().1 + 8 + 2 * 8 * 8,
-    )
-    .unwrap();
-    let decoded = Cell::new(0usize);
-    let admitted = Cell::new(0usize);
-    let error = registry
-        .refresh_with_material_for_test(
-            &source,
-            &material,
-            || {
-                // Iterator admission must fail before this collected inventory is decoded.
-                let entries = io_probe::read_dir(dir.path())?
-                    .inspect(|entry| {
-                        if entry.is_ok() {
-                            admitted.set(admitted.get() + 1);
-                        }
-                    })
-                    .collect::<io::Result<Vec<_>>>()?;
-                decoded.set(entries.len());
-                Ok(ContextResourceBody::default())
-            },
-            || reserve(&source),
-            |_, _| Ok(()),
-        )
-        .unwrap_err();
-    assert_eq!(
-        crate::runtime_error::describe_runtime_error(&error).code,
-        "context_resource_exhausted"
-    );
-    assert!(material.finish().is_err());
-    assert_eq!(decoded.get(), 0);
-    assert_eq!(admitted.get(), 2);
 }
 
 #[test]
@@ -791,7 +564,6 @@ fn refresh_ends_io_before_owner_and_busy_preserves_ready_or_dirty() {
             },
             || {
                 order.borrow_mut().push("owner");
-                assert!(resource_io::read_to_end(&mut io::empty(), &mut Vec::new()).is_none());
                 Ok(owner.try_reserve()?)
             },
             |reservation, current| {
@@ -1028,42 +800,34 @@ fn only_published_current_source_read_failure_changes_posture() {
 
 #[test]
 fn changed_source_is_published_only_after_validation_and_retained_seal() {
-    for underaccounted in [false, true] {
-        let (registry, current) = fixture();
-        let published = refresh(&registry, &current, "current");
-        let mut candidate = current.clone();
-        candidate.execution_root_id = Some("root-b".into());
-        let generation = registry.lock().unwrap().generation;
-        let assert_unpublished = || {
-            assert_eq!(registry.freshness().unwrap(), ResourceFreshness::Ready);
-            assert_eq!(registry.lock().unwrap().generation, generation);
-            assert!(Arc::ptr_eq(
-                &published,
-                &registry.capture(&current).unwrap()
-            ));
-            assert!(matches!(
-                registry.capture(&candidate).unwrap_err().downcast_ref(),
-                Some(ResourceObservationError::SourceChanged)
-            ));
-        };
-        let owner_attempted = Cell::new(false);
-        let result = registry.refresh(
+    let (registry, current) = fixture();
+    let published = refresh(&registry, &current, "current");
+    let mut candidate = current.clone();
+    candidate.execution_root_id = Some("root-b".into());
+    let generation = registry.lock().unwrap().generation;
+    let assert_unpublished = || {
+        assert_eq!(registry.freshness().unwrap(), ResourceFreshness::Ready);
+        assert_eq!(registry.lock().unwrap().generation, generation);
+        assert!(Arc::ptr_eq(
+            &published,
+            &registry.capture(&current).unwrap()
+        ));
+        assert!(matches!(
+            registry.capture(&candidate).unwrap_err().downcast_ref(),
+            Some(ResourceObservationError::SourceChanged)
+        ));
+    };
+    let owner_attempted = Cell::new(false);
+    let replacement = registry
+        .refresh(
             &candidate,
             || {
                 assert_unpublished();
-                if underaccounted {
-                    Ok(ContextResourceBody {
-                        notes: Some(String::with_capacity(1024 * 1024)),
-                        ..Default::default()
-                    })
-                } else {
-                    body("replacement")
-                }
+                body("replacement")
             },
             || {
                 owner_attempted.set(true);
                 assert_unpublished();
-                assert!(resource_io::read_to_end(&mut io::empty(), &mut Vec::new()).is_none());
                 reserve(&candidate)
             },
             |_, source| {
@@ -1071,27 +835,18 @@ fn changed_source_is_published_only_after_validation_and_retained_seal() {
                 assert_unpublished();
                 Ok(())
             },
-        );
-        assert_eq!(owner_attempted.get(), !underaccounted);
-        if underaccounted {
-            assert_eq!(
-                crate::runtime_error::describe_runtime_error(&result.unwrap_err()).code,
-                "context_resource_exhausted"
-            );
-            assert_unpublished();
-        } else {
-            let replacement = result.unwrap();
-            assert!(replacement.generation() > generation);
-            assert!(replacement.epoch() > published.epoch());
-            assert!(Arc::ptr_eq(
-                &replacement,
-                &registry.capture(&candidate).unwrap()
-            ));
-            assert!(registry.capture(&current).is_err());
-        }
-        assert_eq!(published.source(), &current);
-        assert_eq!(published.body().notes.as_deref(), Some("current"));
-    }
+        )
+        .unwrap();
+    assert!(owner_attempted.get());
+    assert!(replacement.generation() > generation);
+    assert!(replacement.epoch() > published.epoch());
+    assert!(Arc::ptr_eq(
+        &replacement,
+        &registry.capture(&candidate).unwrap()
+    ));
+    assert!(registry.capture(&current).is_err());
+    assert_eq!(published.source(), &current);
+    assert_eq!(published.body().notes.as_deref(), Some("current"));
 }
 
 #[test]
@@ -1202,10 +957,10 @@ fn changed_source_generation_overflow_fences_without_publishing_candidate() {
     assert_eq!(state.source.as_ref().unwrap().key, source);
     assert!(Arc::ptr_eq(state.value.as_ref().unwrap(), &old));
     drop(state);
-    let (body, phase) = raw_candidate(&registry, &source, "late");
+    let body = raw_candidate("late");
     assert!(matches!(
         registry
-            .install(stale, SealedResourceBody::new(body, &phase).unwrap())
+            .install(stale, SealedResourceBody::new(body).unwrap())
             .unwrap_err()
             .downcast_ref(),
         Some(ResourceObservationError::ObsoleteRefresh)
@@ -1216,7 +971,7 @@ fn changed_source_generation_overflow_fences_without_publishing_candidate() {
 }
 
 #[test]
-fn source_revalidation_failure_and_underaccounted_spare_capacity_fail_closed() {
+fn source_revalidation_failure_fails_closed() {
     let (registry, source) = fixture();
     let old = refresh(&registry, &source, "stable");
     let error = registry
@@ -1235,42 +990,16 @@ fn source_revalidation_failure_and_underaccounted_spare_capacity_fail_closed() {
         registry.freshness().unwrap(),
         ResourceFreshness::RefreshFailed
     );
-    let error = registry
-        .refresh(
-            &source,
-            || {
-                Ok(ContextResourceBody {
-                    notes: Some(String::with_capacity(1024 * 1024)),
-                    ..Default::default()
-                })
-            },
-            || panic!("retained admission failure must precede owner acquisition"),
-            |_, _| -> Result<()> { panic!("unsealed candidate must not be validated") },
-        )
-        .unwrap_err();
-    assert_eq!(
-        crate::runtime_error::describe_runtime_error(&error).code,
-        "context_resource_exhausted"
-    );
-    assert_eq!(
-        registry.freshness().unwrap(),
-        ResourceFreshness::RefreshFailed
-    );
     assert_eq!(old.body().notes.as_deref(), Some("stable"));
 }
 
 #[test]
-fn sealed_candidate_stays_private_and_releases_its_guard_after_invalidation() {
+fn sealed_candidate_stays_private_after_invalidation() {
     let (registry, source) = fixture();
     let old = refresh(&registry, &source, "published");
-    let baseline = registry.ledger.report().unwrap().observed_bytes;
     let ticket = ticket(&registry, &source);
-    let (body, material) = raw_candidate(&registry, &source, "unpublished");
-    let sealed = SealedResourceBody::new(body, &material).unwrap();
-    let guard = Arc::downgrade(&sealed.material);
-    drop(material);
-    assert!(guard.upgrade().is_some());
-    assert!(registry.ledger.report().unwrap().observed_bytes > baseline);
+    let body = raw_candidate("unpublished");
+    let sealed = SealedResourceBody::new(body).unwrap();
     assert!(Arc::ptr_eq(&old, &registry.capture(&source).unwrap()));
 
     registry
@@ -1280,8 +1009,6 @@ fn sealed_candidate_stays_private_and_releases_its_guard_after_invalidation() {
         registry.install(ticket, sealed).unwrap_err().downcast_ref(),
         Some(ResourceObservationError::ObsoleteRefresh)
     ));
-    assert!(guard.upgrade().is_none());
-    assert_eq!(registry.ledger.report().unwrap().observed_bytes, baseline);
     assert_eq!(old.body().notes.as_deref(), Some("published"));
     assert_eq!(
         registry.freshness().unwrap(),
@@ -1319,53 +1046,33 @@ fn refresh_rejects_an_owner_from_another_agent_or_incarnation() {
 }
 
 #[test]
-fn candidate_old_snapshot_and_installed_version_keep_the_actual_original_guards() {
+fn candidate_old_snapshot_and_installed_version_keep_independent_lifetimes() {
     let (registry, source) = fixture();
-    let ledger = registry.ledger.clone();
     let old = refresh(&registry, &source, "old snapshot");
-    let old_guard = Arc::downgrade(&old._material);
-    let source_guard = Arc::downgrade(&old.source._material);
-    let baseline = ledger.report().unwrap().observed_bytes;
-
-    let (abandoned, material) = raw_candidate(&registry, &source, "abandoned");
-    let abandoned_guard = Arc::downgrade(&material.guard().unwrap());
-    assert!(ledger.report().unwrap().observed_bytes > baseline);
-    drop(abandoned);
-    assert!(abandoned_guard.upgrade().is_some());
-    drop(material);
-    assert!(abandoned_guard.upgrade().is_none());
-    assert_eq!(ledger.report().unwrap().observed_bytes, baseline);
+    let old_weak = Arc::downgrade(&old);
 
     let ticket = ticket(&registry, &source);
-    let (candidate, material) = raw_candidate(&registry, &source, "installed version");
-    let candidate_guard = material.guard().unwrap();
-    let installed_guard = Arc::downgrade(&candidate_guard);
-    let sealed = SealedResourceBody::new(candidate, &material).unwrap();
+    let candidate = raw_candidate("installed version");
+    let sealed = SealedResourceBody::new(candidate).unwrap();
     let digest = sealed.digest;
-    assert!(Arc::ptr_eq(&candidate_guard, &sealed.material));
     let installed = registry.install(ticket, sealed).unwrap();
+    let installed_weak = Arc::downgrade(&installed);
     assert_eq!(installed.digest(), &digest);
-    assert!(Arc::ptr_eq(&candidate_guard, &installed._material));
-    drop(candidate_guard);
-    drop(material);
     let snapshot = registry.capture(&source).unwrap();
     assert!(Arc::ptr_eq(&snapshot, &installed));
-    assert!(installed_guard.upgrade().is_some());
-    assert!(old_guard.upgrade().is_some());
+    assert!(installed_weak.upgrade().is_some());
+    assert!(old_weak.upgrade().is_some());
     assert_eq!(old.body().notes.as_deref(), Some("old snapshot"));
 
     registry.close().unwrap();
     drop(registry);
     drop(installed);
-    assert!(installed_guard.upgrade().is_some());
+    assert!(installed_weak.upgrade().is_some());
     drop(snapshot);
-    assert!(installed_guard.upgrade().is_none());
-    assert!(old_guard.upgrade().is_some());
-    assert!(source_guard.upgrade().is_some());
+    assert!(installed_weak.upgrade().is_none());
+    assert!(old_weak.upgrade().is_some());
     drop(old);
-    assert!(old_guard.upgrade().is_none());
-    assert!(source_guard.upgrade().is_none());
-    assert_eq!(ledger.report().unwrap().observed_bytes, 0);
+    assert!(old_weak.upgrade().is_none());
 }
 
 #[test]
@@ -1426,15 +1133,12 @@ fn instruction_read_keeps_original_guard_and_rejects_invalidated_resources() -> 
         return Ok(());
     }
     let (registry, mut source) = fixture();
-    let ledger = registry.ledger.clone();
     let original = refresh(&registry, &source, "instructions");
-    let guard = Arc::downgrade(&original._material);
-    let source_guard = Arc::downgrade(&original.source._material);
+    let observation = Arc::downgrade(&original);
     source.plans.push(ContextPlanSource {
         work_item_id: "work-a".into(),
         recorded_hash: None,
     });
-    let before = ledger.report()?.observed_bytes;
     let probe = IoProbe::start();
     let instructions = registry.capture_instructions(&source)?;
     assert!(std::ptr::eq(
@@ -1442,7 +1146,6 @@ fn instruction_read_keeps_original_guard_and_rejects_invalidated_resources() -> 
         &original.body().guidance
     ));
     assert!(std::ptr::eq(instructions.skills(), &original.body().skills));
-    assert_eq!(ledger.report()?.observed_bytes, before);
     assert_eq!(probe.snapshot().counters.file_read_bytes, 0);
     assert_eq!(probe.snapshot().counters.directory_read_attempts, 0);
     registry.invalidate(ResourceInvalidation::KnownWrite)?;
@@ -1457,11 +1160,8 @@ fn instruction_read_keeps_original_guard_and_rejects_invalidated_resources() -> 
     ));
     registry.close()?;
     drop(original);
-    assert!(guard.upgrade().is_some());
-    assert!(source_guard.upgrade().is_some());
+    assert!(observation.upgrade().is_some());
     drop(instructions);
-    assert!(guard.upgrade().is_none());
-    assert!(source_guard.upgrade().is_none());
-    assert_eq!(ledger.report()?.observed_bytes, 0);
+    assert!(observation.upgrade().is_none());
     Ok(())
 }

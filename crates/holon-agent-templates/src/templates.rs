@@ -1885,9 +1885,10 @@ fn parse_skill_refs(
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let content = environment.io.read_to_string(&path);
-    environment.io.check_active_budget()?;
-    let content = content.with_context(|| format!("failed to read {}", path.display()))?;
+    let content = environment
+        .io
+        .read_to_string(&path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
     crate::parse_template(environment.io, &content, || {
         let manifest: TemplateSkillsManifest = toml::from_str(&content)
             .with_context(|| format!("failed to parse {}", path.display()))?;

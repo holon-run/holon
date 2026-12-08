@@ -44,7 +44,6 @@ async fn chat_output_truncation_does_not_capture_raw_arguments_in_http_trace() {
         Some(&trace),
         Some("truncation-test"),
         None,
-        &ProviderRequestMaterial::default(),
     )
     .await
     .unwrap_err();

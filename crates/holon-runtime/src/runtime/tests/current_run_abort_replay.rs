@@ -55,7 +55,6 @@ impl AgentProvider for AbortReplayProvider {
         }
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "fresh input completed".into(),
             }],

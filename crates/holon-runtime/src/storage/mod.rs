@@ -39,7 +39,6 @@ mod events;
 mod index_outbox;
 pub(crate) mod read_models;
 mod recovery;
-mod sqlite_only;
 mod store;
 mod work_queue;
 
@@ -1089,14 +1088,13 @@ impl AppStorage {
         &self,
         state: &AgentState,
         triggers: I,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
     ) -> Result<crate::runtime::resident_work::StateWorkQueue>
     where
         I: IntoIterator<Item = &'a ExternalTriggerRecord>,
         I::IntoIter: Clone,
     {
         self.read_models()
-            .active_state_work_queue_with_observed_scheduling(state, triggers, material)
+            .active_state_work_queue_with_observed_scheduling(state, triggers)
     }
 
     pub fn agent_posture_projection(&self, agent: &AgentState) -> Result<AgentPostureProjection> {
@@ -1287,16 +1285,6 @@ impl AppStorage {
     ) -> Result<Vec<WaitConditionRecord>> {
         let runtime_db = self.runtime_db.clone();
         return runtime_db.wait_conditions().latest_for_agent(agent_id);
-    }
-
-    pub(crate) fn latest_wait_conditions_for_agent_with_material(
-        &self,
-        agent_id: &str,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> Result<Vec<WaitConditionRecord>> {
-        self.runtime_db
-            .wait_conditions()
-            .latest_for_agent_with_material(agent_id, material)
     }
 
     pub fn latest_external_triggers(&self) -> Result<Vec<ExternalTriggerRecord>> {
@@ -1915,7 +1903,6 @@ mod tests {
             storage.runtime_dir().join("state/runtime.lock"),
         )
         .unwrap();
-        runtime_db.initialize_sqlite_storage_domains().unwrap();
         storage
             .enable_audit_event_index(runtime_db.clone(), Some("agent-test".to_string()))
             .unwrap();
@@ -1959,7 +1946,6 @@ mod tests {
             storage.runtime_dir().join("state/runtime.lock"),
         )
         .unwrap();
-        runtime_db.initialize_sqlite_storage_domains().unwrap();
         storage
             .enable_audit_event_index(runtime_db.clone(), Some("agent-test".to_string()))
             .unwrap();
@@ -1988,12 +1974,11 @@ mod tests {
         storage
             .write_agent_for_fixture(&AgentState::new("agent-test"))
             .unwrap();
-        let runtime_db = RuntimeDb::open_and_migrate(
+        let _runtime_db = RuntimeDb::open_and_migrate(
             storage.runtime_dir().join("state/runtime.sqlite"),
             storage.runtime_dir().join("state/runtime.lock"),
         )
         .unwrap();
-        runtime_db.initialize_sqlite_storage_domains().unwrap();
 
         storage
             .append_event(&AuditEvent::legacy(
@@ -2016,12 +2001,11 @@ mod tests {
     fn scheduler_control_plane_storage_uses_runtime_db_after_cutover() {
         let dir = tempdir().unwrap();
         let storage = AppStorage::new_for_test(dir.path()).unwrap();
-        let runtime_db = RuntimeDb::open_and_migrate(
+        let _runtime_db = RuntimeDb::open_and_migrate(
             storage.runtime_dir().join("state/runtime.sqlite"),
             storage.runtime_dir().join("state/runtime.lock"),
         )
         .unwrap();
-        runtime_db.initialize_sqlite_storage_domains().unwrap();
         let now = truncate_to_millis(Utc::now());
         let wait_condition = WaitConditionRecord {
             id: "wait-1".into(),
@@ -2163,12 +2147,11 @@ mod tests {
         storage
             .write_agent_for_fixture(&AgentState::new("default"))
             .unwrap();
-        let runtime_db = RuntimeDb::open_and_migrate(
+        let _runtime_db = RuntimeDb::open_and_migrate(
             storage.runtime_dir().join("state/runtime.sqlite"),
             storage.runtime_dir().join("state/runtime.lock"),
         )
         .unwrap();
-        runtime_db.initialize_sqlite_storage_domains().unwrap();
         let now = truncate_to_millis(Utc::now());
         let task = TaskRecord {
             id: "task-db-only".into(),
@@ -4910,12 +4893,11 @@ mod tests {
         storage
             .write_agent_for_fixture(&AgentState::new("default"))
             .unwrap();
-        let runtime_db = RuntimeDb::open_and_migrate(
+        let _runtime_db = RuntimeDb::open_and_migrate(
             storage.runtime_dir().join("state/runtime.sqlite"),
             storage.runtime_dir().join("state/runtime.lock"),
         )
         .unwrap();
-        runtime_db.initialize_sqlite_storage_domains().unwrap();
         let mut current = WorkItemRecord::new("default", "current agent item", WorkItemState::Open);
         current.updated_at = Utc::now();
         let mut other_agent =

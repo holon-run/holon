@@ -9,8 +9,11 @@ mod input_evidence_ownership_repair;
 #[path = "input_evidence_ownership_upgrade.rs"]
 mod input_evidence_ownership_upgrade;
 
-pub use migrations::Migration;
 pub(crate) use migrations::*;
+pub use migrations::{
+    Migration, RETIRED_SHADOW_QUALIFICATION_TABLES, RETIRED_SHADOW_QUALIFICATION_VIEWS,
+    STORAGE_DOMAINS_RETIREMENT_VERSION,
+};
 
 #[cfg(test)]
 pub(crate) fn apply_migration(connection: &mut Connection, migration: &Migration) -> Result<()> {
@@ -18,7 +21,47 @@ pub(crate) fn apply_migration(connection: &mut Connection, migration: &Migration
 }
 
 #[cfg(test)]
+pub(crate) fn recreate_retired_pre_v133_tables_for_test(connection: &Connection) -> Result<()> {
+    connection.execute_batch(
+        r#"
+CREATE TABLE IF NOT EXISTS storage_domains (
+  domain TEXT PRIMARY KEY,
+  schema_version INTEGER NOT NULL,
+  import_status TEXT NOT NULL,
+  canonical_source TEXT NOT NULL,
+  source_checkpoint_json TEXT,
+  imported_at TEXT,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_storage_domains_import_status
+  ON storage_domains(import_status);
+"#,
+    )?;
+    for ddl in [
+        holon_storage::schema::INPUT_EVIDENCE_SCHEMA,
+        holon_storage::schema::INPUT_NATIVE_BIRTH_SCHEMA,
+        holon_storage::schema::CURRENT_READ_WRITES_SCHEMA,
+        holon_storage::schema::WORK_DOMAIN_SCHEMA,
+        holon_storage::schema::TASK_DOMAIN_SCHEMA,
+        holon_storage::schema::SCHEDULING_SCHEMA,
+    ] {
+        let idempotent = ddl
+            .replace("CREATE TABLE IF NOT EXISTS ", "CREATE TABLE ")
+            .replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ")
+            .replace("CREATE UNIQUE INDEX IF NOT EXISTS ", "CREATE UNIQUE INDEX ")
+            .replace("CREATE UNIQUE INDEX ", "CREATE UNIQUE INDEX IF NOT EXISTS ")
+            .replace("CREATE INDEX IF NOT EXISTS ", "CREATE INDEX ")
+            .replace("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ")
+            .replace("CREATE VIEW IF NOT EXISTS ", "CREATE VIEW ")
+            .replace("CREATE VIEW ", "CREATE VIEW IF NOT EXISTS ");
+        connection.execute_batch(&idempotent)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn rewind_canonical_task_schema_for_test(connection: &Connection) -> Result<()> {
+    recreate_retired_pre_v133_tables_for_test(connection)?;
     let installed: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_prune_tombstones')",
         [],
@@ -192,6 +235,9 @@ fn apply_runtime_backfill(transaction: &Transaction<'_>, step: RuntimeBackfill) 
         }
         RuntimeBackfill::RepairInputEvidenceOwnership => {
             input_evidence_ownership_repair::backfill_tx(transaction)?;
+        }
+        RuntimeBackfill::RetireShadowQualificationTables => {
+            input_evidence_ownership_repair::reclaim_before_shadow_drop_tx(transaction)?;
         }
         RuntimeBackfill::DispatchMemory => {
             super::dispatch_memory::capture_legacy_dispatches_at_upgrade_tx(transaction)?;

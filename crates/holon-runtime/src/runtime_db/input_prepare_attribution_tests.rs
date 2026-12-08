@@ -142,7 +142,13 @@ fn scope_read_prepare_distinguishes_generic_and_validated_recovery() -> Result<(
     let request = exact_roots(&["msg-a"]);
     db.transaction(|tx| {
         let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
-        prepare_input_evidence_with_scope_read_tx(tx, &scope(), request.borrowed(), false, read)
+        prepare_input_evidence_with_scope_read_tx(
+            tx,
+            &scope(),
+            request.borrowed(),
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+            read,
+        )
     })?;
     assert_eq!(
         prepare_attribution::take_last_run()
@@ -153,7 +159,13 @@ fn scope_read_prepare_distinguishes_generic_and_validated_recovery() -> Result<(
     let request = exact_roots(&["msg-a"]);
     db.transaction(|tx| {
         let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
-        prepare_input_evidence_with_scope_read_tx(tx, &scope(), request.borrowed(), true, read)
+        prepare_input_evidence_with_scope_read_tx(
+            tx,
+            &scope(),
+            request.borrowed(),
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery,
+            read,
+        )
     })?;
     assert_eq!(
         prepare_attribution::take_last_run()
@@ -213,7 +225,13 @@ fn limit_rejected_prepare_attempt_is_still_attributed() -> Result<()> {
     let error = db
         .transaction(|tx| {
             let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
-            prepare_input_evidence_with_scope_read_tx(tx, &scope(), request.borrowed(), false, read)
+            prepare_input_evidence_with_scope_read_tx(
+                tx,
+                &scope(),
+                request.borrowed(),
+                crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+                read,
+            )
         })
         .err()
         .context("over-limit window is rejected")?;
@@ -306,7 +324,13 @@ fn history_window_bounds_the_closure_selection_size() -> Result<()> {
     };
     db.transaction(|tx| {
         let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
-        prepare_input_evidence_with_scope_read_tx(tx, &scope(), windowed(3).borrowed(), false, read)
+        prepare_input_evidence_with_scope_read_tx(
+            tx,
+            &scope(),
+            windowed(3).borrowed(),
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+            read,
+        )
     })?;
     let bounded = prepare_attribution::take_last_run().expect("published run");
     // The window picks the three newest turns; the closure then adds each
@@ -316,7 +340,13 @@ fn history_window_bounds_the_closure_selection_size() -> Result<()> {
     assert_eq!(bounded.records, 6);
     db.transaction(|tx| {
         let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
-        prepare_input_evidence_with_scope_read_tx(tx, &scope(), windowed(6).borrowed(), false, read)
+        prepare_input_evidence_with_scope_read_tx(
+            tx,
+            &scope(),
+            windowed(6).borrowed(),
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+            read,
+        )
     })?;
     let full = prepare_attribution::take_last_run().expect("published run");
     assert_eq!(full.roots, 6);

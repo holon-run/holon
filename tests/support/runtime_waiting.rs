@@ -225,7 +225,6 @@ impl AgentProvider for WaitForDispatchProvider {
 
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 10,
@@ -409,7 +408,6 @@ impl AgentProvider for QueuedTaskResultWaitProvider {
 
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 10,

@@ -1,5 +1,4 @@
-//! Weak live-role registry; frozen roles retain only selectors and accounting.
-use super::input_evidence_budget::{serialized_bytes, BudgetViewGuard, InputMemoryCategory};
+//! Weak live-role registry; frozen roles retain only selectors.
 use super::resident_input_evidence::InputEvidenceScope;
 use super::*;
 use crate::runtime_db::current_query::{CurrentQuerySource, CurrentSelection};
@@ -13,7 +12,6 @@ struct CurrentLeaseInner {
     epoch: u64,
     selection: Arc<CurrentSelection>,
     registry: Weak<StdMutex<Vec<Weak<CurrentLeaseInner>>>>,
-    _budget: Arc<BudgetViewGuard>,
 }
 
 #[cfg(holon_lib_test_shard = "a")]
@@ -35,7 +33,6 @@ pub(crate) struct CurrentRoles {
     selection: Arc<CurrentSelection>,
     leases: Vec<Arc<CurrentLeaseInner>>,
     ledger: super::input_evidence_budget::InputEvidenceBudgetLedger,
-    _budget: Arc<BudgetViewGuard>,
 }
 
 impl std::fmt::Debug for CurrentRoles {
@@ -73,58 +70,30 @@ impl CurrentRoles {
                 && self.selection.as_ref() == selection,
             "Current roles scope, owner or selection differs"
         );
-        self._budget
-            .validate_owned_material_binding(scope, &self.ledger, 0)?;
         for lease in &self.leases {
             anyhow::ensure!(
                 lease.scope == *scope && lease.epoch == epoch,
                 "Current live role binding differs"
             );
-            lease
-                ._budget
-                .validate_owned_material_binding(scope, &self.ledger, 0)?;
         }
         Ok(())
     }
 }
 
 impl CurrentQueryRegistry {
-    fn account(
-        scope: &InputEvidenceScope,
-        ledger: &super::input_evidence_budget::InputEvidenceBudgetLedger,
-        bytes: usize,
-        _count: usize,
-    ) -> Result<Arc<BudgetViewGuard>> {
-        let _limits = ledger.limits();
-
-        Ok(ledger.register_owned_bytes(
-            scope,
-            InputMemoryCategory::Candidate,
-            super::input_evidence_budget::OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: u64::try_from(bytes)?,
-            },
-        )?)
-    }
-
     pub(super) fn register(
         &self,
         scope: &InputEvidenceScope,
         epoch: u64,
         selection: CurrentSelection,
-        ledger: &super::input_evidence_budget::InputEvidenceBudgetLedger,
+        _ledger: &super::input_evidence_budget::InputEvidenceBudgetLedger,
     ) -> Result<CurrentQueryLease> {
         anyhow::ensure!(epoch > 0, "Current role requires a published owner");
-        let bytes = usize::try_from(serialized_bytes(&selection)?)?
-            .checked_add(1024)
-            .context("Current lease size overflow")?;
-        let guard = Self::account(scope, ledger, bytes, selection.queue_ids.len() + 8)?;
         let lease = Arc::new(CurrentLeaseInner {
             scope: scope.clone(),
             epoch,
             selection: Arc::new(selection),
             registry: Arc::downgrade(&self.0),
-            _budget: guard,
         });
         let mut slots = self
             .0
@@ -140,7 +109,7 @@ impl CurrentQueryRegistry {
         lease: &CurrentQueryLease,
         scope: &InputEvidenceScope,
         epoch: u64,
-        ledger: &super::input_evidence_budget::InputEvidenceBudgetLedger,
+        _ledger: &super::input_evidence_budget::InputEvidenceBudgetLedger,
     ) -> Result<()> {
         anyhow::ensure!(
             lease.0.scope == *scope
@@ -148,10 +117,6 @@ impl CurrentQueryRegistry {
                 && Weak::ptr_eq(&lease.0.registry, &Arc::downgrade(&self.0)),
             "Current lease belongs to a foreign runtime"
         );
-        lease
-            .0
-            ._budget
-            .validate_owned_material_binding(scope, ledger, 0)?;
         Ok(())
     }
 
@@ -168,32 +133,6 @@ impl CurrentQueryRegistry {
             .lock()
             .map_err(|_| anyhow::anyhow!("Current roles poisoned"))?;
         slots.retain(|slot| slot.strong_count() > 0);
-        let mut bytes = 1024usize;
-        let mut count = 8usize;
-        if let Some(extra) = extra {
-            bytes = bytes
-                .checked_add(usize::try_from(serialized_bytes(extra)?)? + 1024)
-                .context("Current union bytes overflow")?;
-            count = count
-                .checked_add(extra.queue_ids.len() + 8)
-                .context("Current union count overflow")?;
-        }
-        for lease in slots
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter(|lease| lease.scope == *scope && lease.epoch == epoch)
-        {
-            lease
-                ._budget
-                .validate_owned_material_binding(scope, ledger, 0)?;
-            bytes = bytes
-                .checked_add(usize::try_from(serialized_bytes(lease.selection.as_ref())?)? + 1024)
-                .context("Current union bytes overflow")?;
-            count = count
-                .checked_add(lease.selection.queue_ids.len() + 8)
-                .context("Current union count overflow")?;
-        }
-        let guard = Self::account(scope, ledger, bytes, count)?;
         let leases = slots
             .iter()
             .filter_map(Weak::upgrade)
@@ -219,7 +158,6 @@ impl CurrentQueryRegistry {
             selection: Arc::new(selection),
             leases,
             ledger: ledger.clone(),
-            _budget: guard,
         })
     }
 

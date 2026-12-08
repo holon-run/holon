@@ -59,7 +59,6 @@ impl AgentProvider for MaxOutputRecoveryProvider {
 
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: extensive_text.into(),
                 }],
@@ -88,7 +87,6 @@ impl AgentProvider for MaxOutputRecoveryProvider {
 
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "sleep-1".into(),
                     name: "Sleep".into(),
@@ -144,7 +142,6 @@ impl AgentProvider for RepeatedCompactionProvider {
         match call_count {
             1 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::Text {
                         text: "Round 1: initial reconnaissance. ".repeat(140),
@@ -170,7 +167,6 @@ impl AgentProvider for RepeatedCompactionProvider {
             }),
             2 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::Text {
                         text: "Round 2: follow-up probing continues. ".repeat(140),
@@ -196,7 +192,6 @@ impl AgentProvider for RepeatedCompactionProvider {
             }),
             3 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::Text {
                         text: "Round 3: checkpoint anchor remains unchanged. ".repeat(140),
@@ -222,7 +217,6 @@ impl AgentProvider for RepeatedCompactionProvider {
             }),
             4 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "Round 4: checkpoint-ready continuation with deterministic next step. "
                         .repeat(140),
@@ -237,7 +231,6 @@ impl AgentProvider for RepeatedCompactionProvider {
             }),
             _ => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "Checkpointed review complete; carry the current discovery forward."
                         .into(),
@@ -286,7 +279,6 @@ impl AgentProvider for MaxOutputThenCompactionProvider {
         match call_count {
             1 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "[analysis] ".repeat(260),
                 }],
@@ -300,7 +292,6 @@ impl AgentProvider for MaxOutputThenCompactionProvider {
             }),
             2 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::Text {
                         text:
@@ -328,7 +319,6 @@ impl AgentProvider for MaxOutputThenCompactionProvider {
             }),
             3 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::Text {
                         text: "Round 3: continued verification without dropping context. "
@@ -355,7 +345,6 @@ impl AgentProvider for MaxOutputThenCompactionProvider {
             }),
             4 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "Round 4: follow-up synthesis for compacted checkpoint continuity."
                         .into(),
@@ -370,7 +359,6 @@ impl AgentProvider for MaxOutputThenCompactionProvider {
             }),
             _ => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "Recovery path complete.".into(),
                 }],
@@ -449,7 +437,6 @@ impl AgentProvider for MultiPassCompactionRecoveryFlowProvider {
         match call_index {
             1 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: format!(
                         "Round 1 planning {} {}",
@@ -467,7 +454,6 @@ impl AgentProvider for MultiPassCompactionRecoveryFlowProvider {
             }),
             2 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::Text {
                         text: format!(
@@ -503,7 +489,6 @@ impl AgentProvider for MultiPassCompactionRecoveryFlowProvider {
                     .unwrap_or_else(|| "missing-task".into());
                 Ok(ProviderTurnResponse {
                     normalized_token_usage: None,
-                    material: Default::default(),
                     blocks: vec![
                         ModelBlock::Text {
                             text: format!(
@@ -544,7 +529,6 @@ impl AgentProvider for MultiPassCompactionRecoveryFlowProvider {
                 }).expect("TaskStatus must confirm the seed task output path");
                 Ok(ProviderTurnResponse {
                     normalized_token_usage: None,
-                    material: Default::default(),
                 blocks: vec![
                     ModelBlock::Text {
                         text: format!(
@@ -584,7 +568,6 @@ impl AgentProvider for MultiPassCompactionRecoveryFlowProvider {
             },
             _ => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "Completed after bounded repeated compaction.".into()
                 }],

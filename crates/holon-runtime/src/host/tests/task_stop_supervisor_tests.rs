@@ -46,15 +46,11 @@ async fn supervisor_original_retired_stop_without_task_queue_or_state_keeps_exac
         .bridge()
         .mutation_owner_for(&scope.agent_id, scope.identity_incarnation)?;
     assert!(owner.capture()?.is_none());
-    let inventory = host.runtime_db().transaction(|tx| {
-        crate::runtime_db::task_stop::pending_task_stop_host_scope_inventory_tx(
-            tx,
-            &request(),
-            &host.inner.input_evidence_budget,
-        )
-    })?;
+    let inventory = host
+        .runtime_db()
+        .transaction(crate::runtime_db::task_stop::pending_task_stop_host_scope_inventory_tx)?;
     assert_eq!(inventory.scopes().collect::<Vec<_>>(), vec![(&scope, 1)]);
-    let (rows, guard, loaded) = host
+    let (rows, loaded) = host
         .load_task_stop_supervisor_scope(&scope, &request())
         .await?;
     assert!(loaded.is_none());
@@ -71,8 +67,7 @@ async fn supervisor_original_retired_stop_without_task_queue_or_state_keeps_exac
         |r| r.get(0),
     )?;
     assert_eq!(state, "poisoned-successor-state");
-    drop((inventory, rows, guard, source, source_guard));
-    assert_eq!(host.inner.input_evidence_budget.report()?.observed_bytes, 0);
+    drop((inventory, rows, source, source_guard));
     host.shutdown().await?;
     Ok(())
 }
@@ -107,14 +102,6 @@ async fn supervisor_owned_workers_survive_abandoned_caller_and_shutdown_waits_fo
         }
     });
     registered.notified().await;
-    assert!(
-        host.inner
-            .input_evidence_budget
-            .report()?
-            .host_owned
-            .metadata_estimate_bytes
-            > 0
-    );
     caller.abort();
     let _ = caller.await;
     let shutdown = tokio::spawn({
@@ -127,14 +114,6 @@ async fn supervisor_owned_workers_survive_abandoned_caller_and_shutdown_waits_fo
     release.notify_one();
     shutdown.await??;
     assert!(completed.load(Ordering::Acquire));
-    assert_eq!(
-        host.inner
-            .input_evidence_budget
-            .report()?
-            .host_owned
-            .metadata_estimate_bytes,
-        0
-    );
     Ok(())
 }
 
@@ -156,14 +135,6 @@ async fn supervisor_worker_error_does_not_abort_other_owned_responsibilities() -
     let error = workers.finish().await.err().context("worker failure")?;
     assert!(format!("{error:#}").contains("durable responsibility retained"));
     assert!(completed.load(Ordering::Acquire));
-    assert_eq!(
-        host.inner
-            .input_evidence_budget
-            .report()?
-            .host_owned
-            .metadata_estimate_bytes,
-        0
-    );
     host.shutdown().await?;
     Ok(())
 }
@@ -191,23 +162,13 @@ async fn supervisor_cold_no_state_result_is_unavailable_without_runtime_or_activ
     )?;
     host.sweep_pending_task_stops_at_startup().await?;
     let rows = host.runtime_db().transaction(|tx| {
-        crate::runtime_db::task_stop::load_task_stop_by_sequence_tx(
-            tx,
-            &scope,
-            source.effect_seq,
-            request().byte_limit,
-            &host.inner.input_evidence_budget,
-        )
+        crate::runtime_db::task_stop::load_task_stop_by_sequence_tx(tx, &scope, source.effect_seq)
     })?;
     assert_eq!(
         rows.records[0].progress.result,
         crate::runtime_db::task_stop::TaskStopResultState::NeedsAttention
     );
-    let phase = PreparedInputTransition::task_stop_result(
-        &source,
-        &request(),
-        &host.inner.input_evidence_budget,
-    )?;
+    let phase = PreparedInputTransition::task_stop_result(&source)?;
     let receipt = host
         .runtime_db()
         .transaction(|tx| {
@@ -279,7 +240,7 @@ async fn supervisor_open_discovery_carries_loaded_original_runtime_without_repla
         [],
         |r| r.get(0),
     )?;
-    let (selected, _selected_guard, loaded) = host
+    let (selected, loaded) = host
         .load_task_stop_supervisor_scope(&scope, &request())
         .await?;
     assert!(loaded
@@ -299,13 +260,7 @@ async fn supervisor_open_discovery_carries_loaded_original_runtime_without_repla
         "cold discovery cannot replace a live original worker"
     );
     let rows = host.runtime_db().transaction(|tx| {
-        crate::runtime_db::task_stop::load_task_stop_by_sequence_tx(
-            tx,
-            &scope,
-            source.effect_seq,
-            request().byte_limit,
-            &host.inner.input_evidence_budget,
-        )
+        crate::runtime_db::task_stop::load_task_stop_by_sequence_tx(tx, &scope, source.effect_seq)
     })?;
     assert_eq!(
         rows.records[0].progress.result,
@@ -328,7 +283,7 @@ async fn supervisor_retained_fleet_deduplicates_actual_instances_without_metadat
         .await
         .unloading_mutations
         .insert(u64::MAX, runtime.clone());
-    let (fleet, guard) = host
+    let fleet = host
         .retained_task_stop_runtime_inventory(&request())
         .await?;
     assert_eq!(fleet.len(), 1);
@@ -336,30 +291,17 @@ async fn supervisor_retained_fleet_deduplicates_actual_instances_without_metadat
         fleet[0].original_process_registry_id(),
         runtime.original_process_registry_id()
     );
-    assert!(
-        host.inner
-            .input_evidence_budget
-            .report()?
-            .host_owned
-            .metadata_estimate_bytes
-            > 0
-    );
-    drop((fleet, guard));
-    let before = host.inner.input_evidence_budget.report()?.host_owned;
+    drop(fleet);
     let mut tiny = request();
     tiny.record_limit = 1;
     tiny.byte_limit = 1;
-    let (fleet, guard) = host.retained_task_stop_runtime_inventory(&tiny).await?;
+    let fleet = host.retained_task_stop_runtime_inventory(&tiny).await?;
     assert_eq!(fleet.len(), 1);
     assert_eq!(
         fleet[0].original_process_registry_id(),
         runtime.original_process_registry_id()
     );
-    drop((fleet, guard));
-    assert_eq!(
-        host.inner.input_evidence_budget.report()?.host_owned,
-        before
-    );
+    drop(fleet);
     host.inner
         .runtimes
         .write()

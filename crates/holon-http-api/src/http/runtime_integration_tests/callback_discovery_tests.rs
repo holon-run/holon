@@ -25,28 +25,12 @@ async fn callback_locator_is_read_only_and_actual_revocation_fence_prevents_deli
     })
     .await
     .context("original idle transition did not finish")??;
-    let baseline =
-        crate::runtime::http_test_support::input_evidence_budget(&host).report_for_http_test()?;
     let (locator, _) = host
         .resolve_external_trigger_locator(token)?
         .context("original token missing")?;
     assert_eq!(locator.target_agent_id, runtime.instance_agent_id());
     assert_eq!(locator.external_trigger_id, capability.external_trigger_id);
-    // Discovery owns Host guards; concurrent runtime scopes are independent.
-    assert!(
-        crate::runtime::http_test_support::input_evidence_budget(&host)
-            .report_for_http_test()?
-            .host_owned
-            .payload_bytes
-            > baseline.host_owned.payload_bytes
-    );
     drop(locator);
-    let released =
-        crate::runtime::http_test_support::input_evidence_budget(&host).report_for_http_test()?;
-    assert_eq!(
-        released.host_owned, baseline.host_owned,
-        "before: {baseline:?}; after: {released:?}"
-    );
     let (locator, incarnation) = host
         .resolve_external_trigger_locator(token)?
         .context("second original route missing")?;

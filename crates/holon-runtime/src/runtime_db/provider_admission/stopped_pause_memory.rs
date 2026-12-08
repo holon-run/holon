@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     runtime::{
-        input_evidence_budget::{BudgetViewGuard, InputEvidenceBudgetLedger},
+        input_evidence_budget::InputEvidenceBudgetLedger,
         resident_input_evidence::InputEvidenceScope,
     },
     runtime_db::{
@@ -10,18 +10,14 @@ use crate::{
         dispatch_memory::{self, DispatchMemoryBinding, DispatchMemoryRecord},
         episode_memory::{EpisodeMemoryInvocation, EpisodeMemoryKey},
         input_mutation_receipts::canonical_command_digest,
-        task_snapshot::TaskDomainLoadRequest,
     },
 };
-use std::sync::Arc;
 
 /// Sealed observation, not a Finish, absence exemption or producer-ended proof.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct StoppedProviderPauseMemory {
     original_digest: String,
     observed: Observation,
-    #[serde(skip)]
-    guards: Vec<Arc<BudgetViewGuard>>,
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
@@ -58,45 +54,13 @@ impl StoppedProviderPauseMemory {
         );
         Ok(())
     }
-
-    pub(super) fn require_budget(
-        &self,
-        scope: &InputEvidenceScope,
-        ledger: &InputEvidenceBudgetLedger,
-    ) -> Result<()> {
-        for guard in &self.guards {
-            guard.validate_owned_material_binding(scope, ledger, 0)?;
-        }
-        Ok(())
-    }
-}
-
-fn charge(
-    scope: &InputEvidenceScope,
-    ledger: &InputEvidenceBudgetLedger,
-    bytes: usize,
-    records: usize,
-) -> Result<Arc<BudgetViewGuard>> {
-    crate::runtime_db::command_task_terminal::charge_material(
-        scope,
-        bytes,
-        records,
-        &TaskDomainLoadRequest {
-            query: Default::default(),
-            capture: crate::runtime::resident_task::TaskCaptureRequest::current(),
-            recovery_at: None,
-            byte_limit: 64 * 1024 * 1024,
-            record_limit: usize::try_from(ledger.limits().record_limit)?.min(65536),
-        },
-        ledger,
-    )
 }
 
 pub(crate) fn load_stopped_provider_pause_memory_tx(
     tx: &Transaction<'_>,
     ack: &StoppedProviderPauseAck<'_>,
     scope: &InputEvidenceScope,
-    ledger: &InputEvidenceBudgetLedger,
+    _ledger: &InputEvidenceBudgetLedger,
 ) -> Result<StoppedProviderPauseMemory> {
     let frozen = ack.frozen;
     ensure!(
@@ -104,8 +68,6 @@ pub(crate) fn load_stopped_provider_pause_memory_tx(
             && scope.identity_incarnation == frozen.identity_incarnation,
         "stopped memory observation has another scope"
     );
-    let (bytes, records) = stopped_provider_pause_material_tx(tx, &frozen.stopped_run())?;
-    let mut guards = vec![charge(scope, ledger, bytes, records)?];
     let proof = crate::runtime_db::control_transition::find_committed_control_stop_for_run_tx(
         tx,
         &frozen.stopped_run(),
@@ -118,73 +80,10 @@ pub(crate) fn load_stopped_provider_pause_memory_tx(
             == Some(&frozen.pause.parking),
         "stopped provider pause parking changed before memory observation"
     );
-    if let Some(dispatch) = proof.dispatch() {
-        let (bytes, records) = dispatch_material_tx(tx, scope, dispatch.turn_id())?;
-        guards.push(charge(scope, ledger, bytes, records)?);
-    }
     Ok(StoppedProviderPauseMemory {
         original_digest: original_digest(frozen)?,
         observed: observe_tx(tx, frozen, &proof)?,
-        guards,
     })
-}
-
-/// SQL sizes precede decoding either the seed, its original receipt or Done.
-fn dispatch_material_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    turn_id: &str,
-) -> Result<(usize, usize)> {
-    let (bytes, records): (usize, usize) = tx.query_row(
-        "SELECT COALESCE(SUM(bytes),0),COALESCE(SUM(records),0) FROM (
-           SELECT length(CAST(payload_json AS BLOB)) AS bytes,
-             1+COALESCE(json_array_length(payload_json,'$.obligation.members'),0) AS records
-             FROM dispatch_memory_checkpoints
-             WHERE agent_id=?1 AND identity_incarnation=?2 AND turn_id=?3
-           UNION ALL SELECT length(CAST(source_message_id AS BLOB))+length(CAST(turn_id AS BLOB))+32,1
-             FROM dispatch_memory_legacy_dispatches
-             WHERE agent_id=?1 AND identity_incarnation=?2 AND turn_id=?3
-           UNION ALL SELECT length(CAST(prepared_json AS BLOB))+length(CAST(outcome_json AS BLOB)),1
-             FROM input_mutation_receipts WHERE command_nonce IN (
-               SELECT json_extract(payload_json,'$.original_start.command_nonce')
-               FROM dispatch_memory_checkpoints
-               WHERE agent_id=?1 AND identity_incarnation=?2 AND turn_id=?3)
-           UNION ALL SELECT length(CAST(invocation_json AS BLOB))+length(CAST(result_json AS BLOB))
-             +length(CAST(command_digest AS BLOB))+length(CAST(committed_at AS BLOB))
-             +COALESCE(length(CAST(finalized_episode_id AS BLOB)),0),1
-             FROM episode_memory_results
-             WHERE agent_id=?1 AND identity_incarnation=?2 AND turn_id=?3)",
-        params![scope.agent_id, scope.identity_incarnation, turn_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    Ok((
-        bytes
-            .checked_mul(4)
-            .context("stopped memory material overflow")?,
-        records,
-    ))
-}
-
-pub(super) fn frozen_material_tx(
-    tx: &Transaction<'_>,
-    frozen: &FrozenStoppedProviderPause,
-) -> Result<(usize, usize)> {
-    let memory = frozen
-        .memory
-        .as_ref()
-        .context("stopped ACK omitted its memory observation")?;
-    memory.require_original(frozen)?;
-    match &memory.observed {
-        Observation::ClaimOnly => Ok((0, 0)),
-        Observation::Dispatch { key, .. } => dispatch_material_tx(
-            tx,
-            &InputEvidenceScope {
-                agent_id: frozen.agent_id.clone(),
-                identity_incarnation: frozen.identity_incarnation,
-            },
-            &key.actual_dispatch_turn_id,
-        ),
-    }
 }
 
 fn observe_tx(

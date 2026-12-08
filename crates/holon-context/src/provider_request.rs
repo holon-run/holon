@@ -97,7 +97,6 @@ pub fn build_continuation_request(
 ) -> ProviderTurnRequest {
     ProviderTurnRequest {
         dispatch_guard: None,
-        material: Default::default(),
         continuation_scope_id,
         provider_session_id,
         prompt_frame,

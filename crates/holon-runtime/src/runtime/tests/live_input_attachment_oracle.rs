@@ -60,14 +60,9 @@ async fn fresh_attachment(
     .await;
 
     let mutation = runtime.begin_mutation().await?;
-    let scope = mutation.input_evidence_scope();
-    let material = crate::diagnostics::resource_io::ResourceReadMaterial::new(
-        &runtime.inner.input_evidence_budget,
-        &scope,
-    )?;
-    let (expected_state, _, cancelled) = mutation.idle_selection_snapshot(&material)?;
+    let (expected_state, _, cancelled) = mutation.idle_selection_snapshot()?;
     assert!(!cancelled);
-    let command = runtime.with_idle_read(Some(&expected_state), &material, |read| {
+    let command = runtime.with_idle_read(Some(&expected_state), |read| {
         let binding = expected_state
             .current_execution_binding
             .as_ref()
@@ -147,7 +142,7 @@ async fn fresh_attachment(
         .iter()
         .any(|record| record.fact == CanonicalTaskFact::Task(unrelated.clone())));
     let prepared = PreparedInputTransition::live_input_attachment(
-        scope,
+        mutation.input_evidence_scope(),
         crate::ids::audit_event_id(),
         runtime.now(),
         command,

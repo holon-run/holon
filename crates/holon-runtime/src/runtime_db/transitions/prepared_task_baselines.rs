@@ -1,8 +1,7 @@
 //! Per-attempt Task preparation, separate from the frozen command and nonce.
 use super::*;
 use crate::runtime::{
-    input_evidence_budget::{InputEvidenceBudgetLedger, InputMemoryCategory, OwnedBytesEstimate},
-    resident_task::ResidentTaskDomain,
+    input_evidence_budget::InputEvidenceBudgetLedger, resident_task::ResidentTaskDomain,
 };
 use crate::runtime_db::task_snapshot::{self as tasks, TaskWriteBaselineStale};
 use std::sync::Arc;
@@ -34,8 +33,8 @@ pub(super) fn with_reader_barrier<T>(
 #[derive(Debug, Default)]
 pub(crate) struct PreparedTaskBaselines {
     entries: Vec<PreparedTaskBaseline>,
-    // Borrowed body Arcs need no new body charge. Delay coverage encoding until
-    // typed preflight: exact replay / NoState / Retired must win over admission.
+    // Delay coverage encoding until typed preflight: exact replay / NoState /
+    // Retired must win over admission.
     roots: Vec<Arc<ResidentTaskDomain>>,
     /// Test-only: every reprepare resolves as a silent no-op while the write
     /// preflight still reports the baseline stale. Emulates the concurrent
@@ -63,7 +62,7 @@ impl PreparedTaskBaselines {
         Ok(bases)
     }
 
-    /// Root borrowing must not charge or encode before the exact receipt lookup.
+    /// Root borrowing must not encode before the exact receipt lookup.
     pub(crate) fn defer_roots(&mut self, residents: Vec<Arc<ResidentTaskDomain>>) {
         for resident in residents {
             if self.entries.iter().any(|entry| {
@@ -82,12 +81,12 @@ impl PreparedTaskBaselines {
     #[cfg(test)]
     pub(crate) fn new(
         residents: Vec<Arc<ResidentTaskDomain>>,
-        ledger: &InputEvidenceBudgetLedger,
+        _ledger: &InputEvidenceBudgetLedger,
     ) -> Result<Self> {
         Ok(Self {
             entries: residents
                 .into_iter()
-                .map(|resident| PreparedTaskBaseline::new(resident, ledger))
+                .map(PreparedTaskBaseline::new)
                 .collect::<Result<_>>()?,
             roots: Vec::new(),
             #[cfg(test)]
@@ -134,8 +133,7 @@ impl PreparedTaskBaselines {
             .position(|resident| resident.scope() == scope)
         {
             let resident = self.roots.remove(index);
-            self.entries
-                .push(PreparedTaskBaseline::new(resident, ledger)?);
+            self.entries.push(PreparedTaskBaseline::new(resident)?);
             #[cfg(all(test, holon_lib_test_shard = "a"))]
             tasks::test_probe::record_borrowed_root();
             return Ok(());
@@ -145,60 +143,50 @@ impl PreparedTaskBaselines {
             let candidate = {
                 let _reader = tracing::trace_span!("prepared_task_baseline_reader").entered();
                 db.read_for_preparation(|tx| {
-                #[cfg(all(test, holon_lib_test_shard = "a"))]
-                let _lane = tasks::test_probe::enter(tasks::test_probe::LoadLane::PreparationReader);
-                let reader =
-                    crate::runtime_db::context_inputs::ContextDurableRead::new(tx, &scope.agent_id);
-                let identity = reader.identity_fact()?;
-                if !identity.as_ref().is_some_and(|identity| {
-                    identity.incarnation == scope.identity_incarnation
-                        && matches!(
-                            identity.status,
-                            crate::types::AgentRegistryStatus::Active
-                                | crate::types::AgentRegistryStatus::Deleting
-                        )
-                }) {
-                    // The original writer owns its exact sparse/retired ACK.
-                    return Ok(None);
-                }
-                let bytes: u64 = tx.query_row(
-                    "SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM agent_states WHERE agent_id=?1),0)",
-                    [&scope.agent_id],
-                    |row| row.get(0),
-                )?;
-                let state_guard = ledger.register_owned_bytes(
-                    scope,
-                    InputMemoryCategory::Candidate,
-                    OwnedBytesEstimate {
-                        payload_bytes: bytes.checked_mul(8).context("Task preparation State bytes overflow")?,
-                        metadata_estimate_bytes: 256,
-                    },
-                )?;
-                let facts = reader.scope_facts()?;
-                let Some(state) = facts.state else {
-                    return Ok(None);
-                };
-                #[cfg(test)]
-                if let Some(barrier) = READER_BARRIER.with(|slot| slot.borrow_mut().take()) {
-                    barrier()?;
-                }
-                let candidate = tasks::prepare_task_candidate_tx(
-                    tx,
-                    scope,
-                    &state,
-                    &stale.request,
-                    ledger,
-                )?
-                .context("Task preparation requires an initialized original domain")?;
-                Ok(Some((candidate, state_guard)))
+                    #[cfg(all(test, holon_lib_test_shard = "a"))]
+                    let _lane =
+                        tasks::test_probe::enter(tasks::test_probe::LoadLane::PreparationReader);
+                    let reader = crate::runtime_db::context_inputs::ContextDurableRead::new(
+                        tx,
+                        &scope.agent_id,
+                    );
+                    let identity = reader.identity_fact()?;
+                    if !identity.as_ref().is_some_and(|identity| {
+                        identity.incarnation == scope.identity_incarnation
+                            && matches!(
+                                identity.status,
+                                crate::types::AgentRegistryStatus::Active
+                                    | crate::types::AgentRegistryStatus::Deleting
+                            )
+                    }) {
+                        // The original writer owns its exact sparse/retired ACK.
+                        return Ok(None);
+                    }
+                    let facts = reader.scope_facts()?;
+                    let Some(state) = facts.state else {
+                        return Ok(None);
+                    };
+                    #[cfg(test)]
+                    if let Some(barrier) = READER_BARRIER.with(|slot| slot.borrow_mut().take()) {
+                        barrier()?;
+                    }
+                    let candidate = tasks::prepare_task_candidate_tx(
+                        tx,
+                        scope,
+                        &state,
+                        &stale.request,
+                        ledger,
+                    )?
+                    .context("Task preparation requires an initialized original domain")?;
+                    Ok(Some(candidate))
                 })?
             };
-            let Some((candidate, _state_guard)) = candidate else {
+            let Some(candidate) = candidate else {
                 return Ok(());
             };
             match db.transaction_once(|tx| tasks::commit_task_candidate_tx(tx, scope, candidate)) {
                 Ok(resident) => {
-                    let mut entry = PreparedTaskBaseline::new(Arc::new(resident), ledger)?;
+                    let mut entry = PreparedTaskBaseline::new(Arc::new(resident))?;
                     entry.unpublished = true;
                     if let Some(old) = self
                         .entries

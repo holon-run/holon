@@ -111,7 +111,7 @@ async fn input_preparation_releases_exited_current_event_interval() -> Result<()
     }
     let retained = runtime.capture_run_once(&session)?;
     assert_eq!(retained.events().count(), 128);
-    let body = retained.current.events[0].weak_material();
+    let body = Arc::downgrade(&retained.current.events[0]);
     drop(session);
     let mut mutation = runtime.begin_mutation().await?;
     let (_, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
@@ -475,11 +475,7 @@ async fn current_event_interval_is_same_cut_pure_and_does_not_retain_old_root() 
     assert!(weak.upgrade().is_none());
     assert_eq!(read.events().count(), 1);
     runtime.runtime_db().transaction(|tx| {
-        tx.execute_batch(
-            "ALTER TABLE audit_events RENAME TO events_current_forbidden;
-             ALTER TABLE current_read_qualification RENAME TO qualification_current_forbidden;
-             ALTER TABLE current_read_revisions RENAME TO revisions_current_forbidden;",
-        )?;
+        tx.execute_batch("ALTER TABLE audit_events RENAME TO events_current_forbidden;")?;
         Ok(())
     })?;
     for _ in 0..4 {
@@ -506,7 +502,7 @@ async fn current_event_role_exit_trims_query_and_last_holder_releases_body() -> 
         .append_original_audit_event(AuditEvent::legacy("early", serde_json::json!({})))
         .await?;
     let read = runtime.capture_run_once(&early)?;
-    let guard = read.current.events[0].weak_material();
+    let guard = Arc::downgrade(&read.current.events[0]);
     let (_, late) = runtime.begin_task_birth_session().await?;
     drop(early);
     runtime
@@ -607,7 +603,6 @@ async fn current_interval_excludes_unowned_events_and_rejects_foreign_ledger() -
         ..Default::default()
     };
     let ledger = &runtime.inner.input_evidence_budget;
-    let material = crate::diagnostics::resource_io::ResourceReadMaterial::new(ledger, &scope)?;
     runtime.runtime_db().transaction(|tx| {
         assert_eq!(
             tx.execute(
@@ -619,16 +614,14 @@ async fn current_interval_excludes_unowned_events_and_rejects_foreign_ledger() -
         );
         Ok(())
     })?;
-    let prepared = material.read(|| {
-        runtime.runtime_db().transaction(|tx| {
-            crate::runtime_db::current_query::prepare(
-                tx,
-                &scope,
-                Some(&selection),
-                ledger,
-                (16 * 1024 * 1024, 65_536),
-            )
-        })
+    let prepared = runtime.runtime_db().transaction(|tx| {
+        crate::runtime_db::current_query::prepare(
+            tx,
+            &scope,
+            Some(&selection),
+            ledger,
+            (16 * 1024 * 1024, 65_536),
+        )
     })?;
     assert_eq!(
         prepared

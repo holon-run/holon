@@ -1,6 +1,6 @@
 //! A named reader candidate carries observations, never admission authority.
 use super::*;
-use crate::runtime::input_evidence_budget::{BudgetViewGuard, InputEvidenceBudgetLedger};
+use crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger;
 
 #[derive(Debug, thiserror::Error)]
 #[error("Task preparation dependency changed: {0}")]
@@ -32,27 +32,10 @@ fn result_target_dependency_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     key: TaskKey,
-    material: Option<&mut read_preparation::TaskReadMaterial<'_>>,
 ) -> Result<CandidateResultTargetDependency> {
     // Task revisions are millisecond timestamps, not unique generations.
     // Re-observe only the exact predicate projection, never the Task body.
     let predicate = result_relation::TASK_PREDICATE_SQL;
-    let bytes: Option<usize> = tx
-        .query_row(
-            &format!("SELECT length(CAST({predicate} AS BLOB)) FROM tasks WHERE task_id=?1"),
-            [&key.id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let metadata_bytes = bytes
-        .unwrap_or_default()
-        .checked_add(key.id.len())
-        .and_then(|bytes| bytes.checked_add(256))
-        .context("Task target predicate bytes overflow")?;
-    observe_material(1, metadata_bytes, None)?;
-    if let Some(material) = material {
-        material.charge_relation(metadata_bytes)?;
-    }
     let raw: Option<String> = tx
         .query_row(
             &format!("SELECT {predicate} FROM tasks WHERE task_id=?1"),
@@ -63,7 +46,7 @@ fn result_target_dependency_tx(
     Ok(CandidateResultTargetDependency {
         predicate_digest: raw.map(|raw| digest(raw.as_bytes())),
         publication: publication(tx, scope, &key)?,
-        known: qualification::known_anywhere(tx, &key)?,
+        known: known_anywhere(tx, &key)?,
         key,
     })
 }
@@ -83,7 +66,6 @@ pub(crate) struct TaskPreparationCandidate {
     base_coverage_json: String,
     binding: Option<String>,
     invalid_targets: Vec<CandidateResultTargetDependency>,
-    _guards: Vec<Arc<BudgetViewGuard>>,
 }
 
 pub(in crate::runtime_db) fn qualified_recovery_selectors_tx(
@@ -138,7 +120,6 @@ pub(crate) fn prepare_task_candidate_tx(
         identity.agent_id == scope.agent_id && identity.incarnation == scope.identity_incarnation,
         "Task preparation incarnation differs"
     );
-    let mut base_material = read_preparation::TaskReadMaterial::new(scope, request, Some(budget));
     let base_coverage_json = {
         let mut statement = tx.prepare_cached(
             "SELECT coverage_json FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
@@ -147,16 +128,19 @@ pub(crate) fn prepare_task_candidate_tx(
         let row = rows
             .next()?
             .context("Task preparation current coverage missing")?;
-        let json = repositories::borrowed_payload(row)?;
-        base_material.charge_ids(json.len(), 1)?;
-        json.to_owned()
+        repositories::borrowed_payload(row)?.to_owned()
     };
     let mut qualification = CandidateQualification::default();
-    let (snapshot, mut guards) = loader::load_preparation_candidate_tx(
+    let liveness = if identity.status == AgentRegistryStatus::Deleting {
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery
+    } else {
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly
+    };
+    let snapshot = loader::load_preparation_candidate_tx(
         tx,
         scope,
         request,
-        identity.status == AgentRegistryStatus::Deleting,
+        liveness,
         budget,
         &mut qualification,
     )?;
@@ -180,25 +164,14 @@ pub(crate) fn prepare_task_candidate_tx(
                 | TaskDependencyTarget::CanonicalObserved { task_id, .. } => task_id,
             };
             if target_keys.insert(task_id.as_str()) {
-                // The key, tuple and four validated digest strings are bounded
-                // metadata; no Task body is retained or re-read by the writer.
-                base_material.charge_ids(
-                    task_id
-                        .len()
-                        .checked_add(512)
-                        .context("Task target bytes overflow")?,
-                    1,
-                )?;
                 invalid_targets.push(result_target_dependency_tx(
                     tx,
                     scope,
                     TaskKey::new(TaskFamily::Task, task_id),
-                    Some(&mut base_material),
                 )?);
             }
         }
     }
-    guards.extend(base_material.into_guards());
     read_stage.rows(qualification.records.len());
     Ok(Some(TaskPreparationCandidate {
         snapshot,
@@ -208,7 +181,6 @@ pub(crate) fn prepare_task_candidate_tx(
         base_coverage_json,
         binding,
         invalid_targets,
-        _guards: guards,
     }))
 }
 
@@ -291,14 +263,13 @@ fn commit_task_candidate_snapshot_tx(
     for dependency in &candidate.qualification.absent {
         ensure!(
             publication(tx, scope, &dependency.key)? == dependency.publication
-                && (dependency.publication.is_some()
-                    || !qualification::known_anywhere(tx, &dependency.key)?),
+                && (dependency.publication.is_some() || !known_anywhere(tx, &dependency.key)?),
             TaskPreparationCandidateStale("negative canonical row")
         );
     }
     for dependency in &candidate.invalid_targets {
         ensure!(
-            result_target_dependency_tx(tx, scope, dependency.key.clone(), None,)? == *dependency,
+            result_target_dependency_tx(tx, scope, dependency.key.clone())? == *dependency,
             TaskPreparationCandidateStale("Result target predicate")
         );
     }

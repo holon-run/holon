@@ -72,21 +72,11 @@ fn current_timer_cancellation_addresses_use_original_unadmitted_wait_selection()
                 updated_at: f.at,
             },
         )?;
-        let mut native = NativeInputWriteProof::prepare_tx(
-            tx,
-            &f.scope,
-            &ledger,
-            (4 * 1024 * 1024, 4096),
-            None,
-            |_| Ok(()),
-        )?
-        .context("original Native source")?;
-        let current = native.with_input_phase(tx, &ledger, None, |material| {
-            let mut current = OriginalCurrentWrites::prepare(tx, &f.scope, material, |_| Ok(()))?
-                .context("original Current source")?;
-            current.prepare_timer_cancellation_events(&command, material)?;
-            Ok(current)
-        })?;
+        let native = NativeInputWriteProof::prepare_tx(tx, &f.scope, |_| Ok(()))?
+            .context("original Native source")?;
+        let mut current = OriginalCurrentWrites::prepare(tx, &f.scope, &ledger, |_| Ok(()))?
+            .context("original Current source")?;
+        current.prepare_timer_cancellation_events(&command)?;
         crate::runtime_db::repositories::upsert_wait_condition_tx(
             tx,
             &wait("late-路", "active", "timer-路")?,
@@ -96,15 +86,13 @@ fn current_timer_cancellation_addresses_use_original_unadmitted_wait_selection()
             event.id = id.clone();
             append_audit_event_tx(tx, Some(&f.scope.agent_id), &event)?;
         }
-        let ack = native.with_input_phase(tx, &ledger, None, |material| {
-            current.finish(material, |visit| {
-                for id in &ids {
-                    visit(CurrentFamily::Event, id)?;
-                }
-                Ok(())
-            })
+        let ack = current.finish(|visit| {
+            for id in &ids {
+                visit(CurrentFamily::Event, id)?;
+            }
+            Ok(())
         })?;
-        native.finish_delta_tx(tx, &mut Default::default(), &ledger, None)?;
+        native.finish_delta_tx(tx, &mut Default::default())?;
         Ok(ack)
     })?;
     for (index, id) in ids.iter().enumerate() {
@@ -120,6 +108,5 @@ fn current_timer_cancellation_addresses_use_original_unadmitted_wait_selection()
         }
     }
     drop(ack);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }

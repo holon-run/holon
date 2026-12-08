@@ -28,18 +28,11 @@ async fn context_plan_moves_its_capture_without_second_admission_or_retaining_do
     let root = owner.capture_published_root()?;
     let source = root.scheduling.as_ref().unwrap();
     let holders = Arc::strong_count(source);
-    let material = crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new(
-        &runtime.inner.input_evidence_budget,
-        source.scope(),
-    )?;
-    let _entered = material.enter();
     let plan = owner.capture_context_scheduling_plan()?;
     assert_eq!(Arc::strong_count(source), holders + 1);
     let records = plan.read.scheduling.records.as_ptr();
-    let before = material.finish()?;
     let captured = plan.into_current_capture(&root.state, source)?;
     assert_eq!(captured.records.as_ptr(), records);
-    assert_eq!(material.finish()?, before);
     assert_eq!(Arc::strong_count(source), holders);
 
     let plan = owner.capture_context_scheduling_plan()?;
@@ -65,11 +58,9 @@ async fn context_plan_moves_its_capture_without_second_admission_or_retaining_do
             },
         )?,
     );
-    let before = material.finish()?;
     let refreshed = plan.into_current_capture(&root.state, &changed)?;
     assert_eq!(refreshed.revision, previous_revision + 1);
     assert_ne!(refreshed.records.as_ptr(), previous_records);
-    assert!(material.finish()?.1 > before.1);
 
     let plan = owner.capture_context_scheduling_plan()?;
     let mut changed_state = root.state.as_ref().clone();

@@ -4,9 +4,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension, Transaction};
 
-use super::input_evidence_snapshot::read_material::InputReadMaterial;
 use crate::runtime::{
-    input_evidence_budget::BudgetViewGuard, resident_input_evidence::InputEvidenceScope,
+    input_evidence_budget::InputEvidenceBudgetLedger, resident_input_evidence::InputEvidenceScope,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -133,8 +132,8 @@ pub(crate) struct OwnedCurrentRecord {
     pub(super) record: CurrentRecord,
     // Finite Event history decodes bodies without conferring live authority.
     pub(super) revision: Option<i64>,
-    pub(super) _material: Arc<BudgetViewGuard>,
-    pub(super) _address_material: Arc<BudgetViewGuard>,
+    pub(super) scope: InputEvidenceScope,
+    pub(super) ledger: InputEvidenceBudgetLedger,
 }
 
 enum CanonicalEvents<'a> {
@@ -169,11 +168,6 @@ impl OwnedCurrentRecord {
     pub(crate) fn record(&self) -> &CurrentRecord {
         &self.record
     }
-
-    #[cfg(test)]
-    pub(crate) fn weak_material(&self) -> std::sync::Weak<BudgetViewGuard> {
-        Arc::downgrade(&self._material)
-    }
 }
 
 /// Only an original qualified Current ACK can supply a live notification body.
@@ -191,14 +185,12 @@ impl CommittedEventRead {
     pub(crate) fn validate(
         &self,
         scope: &InputEvidenceScope,
-        ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
+        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<()> {
-        self.0
-            ._material
-            .validate_owned_material_binding(scope, ledger, 0)?;
-        self.0
-            ._address_material
-            .validate_owned_material_binding(scope, ledger, 0)?;
+        ensure!(
+            self.0.scope == *scope && self.0.ledger.same_ledger(ledger),
+            "committed Event read scope or ledger differs"
+        );
         Ok(())
     }
 }
@@ -268,15 +260,15 @@ pub(super) fn address_was_pruned(
     )?)
 }
 
-/// Accounting and original-address authority are separate. This proof is not
-/// Clone/Serde and cannot be rebound to another transaction.
+/// Original-address authority. This proof is not Clone/Serde and cannot be
+/// rebound to another transaction.
 pub(in crate::runtime_db) struct OriginalCurrentWrites<'tx, 'conn> {
     tx: &'tx Transaction<'conn>,
     scope: InputEvidenceScope,
+    ledger: InputEvidenceBudgetLedger,
     base_revision: i64,
     active: bool,
     observed: BTreeMap<(CurrentFamily, String), CurrentAddressSlot>,
-    guards: Vec<Arc<BudgetViewGuard>>,
     query_source: Option<Arc<super::current_query::CurrentQuerySource>>,
 }
 
@@ -289,7 +281,7 @@ pub(crate) struct CommittedCurrentWrites {
     pub(crate) scheduler_events: Option<super::current_query::SchedulerEventFacts>,
     /// Actual outcomes in original address slots, not complete-domain proof.
     addresses: BTreeMap<(CurrentFamily, String), CurrentAddressSlot>,
-    _material: Vec<Arc<BudgetViewGuard>>,
+    ledger: Option<InputEvidenceBudgetLedger>,
     pub(crate) query: Option<Arc<super::current_query::CurrentQuery>>,
     pub(crate) query_publication: Option<Arc<super::current_query::CurrentQueryPublication>>,
 }
@@ -298,14 +290,13 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
     pub(in crate::runtime_db) fn bind_query_source(
         &mut self,
         source: Option<&Arc<super::current_query::CurrentQuerySource>>,
-        material: &InputReadMaterial<'_>,
     ) -> Result<()> {
         if let Some(source) = source {
             source.validate_tx(
                 self.tx,
                 &self.scope,
                 u64::try_from(self.base_revision)?,
-                material,
+                &self.ledger,
             )?;
             self.query_source = Some(source.clone());
         }
@@ -326,31 +317,12 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
     pub(in crate::runtime_db) fn prepare(
         tx: &'tx Transaction<'conn>,
         scope: &InputEvidenceScope,
-        material: &mut InputReadMaterial<'_>,
+        ledger: &InputEvidenceBudgetLedger,
         mut visit: impl FnMut(&mut dyn FnMut(CurrentFamily, &str) -> Result<()>) -> Result<()>,
     ) -> Result<Option<Self>> {
-        material.validate_binding(scope)?;
         if !canonical_current_schema_installed(tx)? {
             return Ok(None);
         }
-        // Scope and address map share one owner and one material reservation.
-        let mut bytes = scope
-            .agent_id
-            .len()
-            .checked_add(1024)
-            .context("Current scope overflow")?;
-        let mut nodes = 8usize;
-        visit(&mut |_, id| {
-            bytes = bytes
-                .checked_add(id.len())
-                .and_then(|n| n.checked_add(1024))
-                .context("Current address overflow")?;
-            nodes = nodes
-                .checked_add(8)
-                .context("Current address nodes overflow")?;
-            Ok(())
-        })?;
-        let guard = material.observe_native_footprint(bytes, nodes)?;
         let active: bool = tx.query_row(
             "SELECT status='active' FROM agent_identities WHERE agent_id=?1 AND status IN ('active','deleting') AND json_extract(payload_json,'$.agent_id')=?1 AND CASE WHEN json_type(payload_json,'$.incarnation') IS NULL THEN 1 WHEN json_type(payload_json,'$.incarnation')='integer' THEN json_extract(payload_json,'$.incarnation') END=?2 AND json_extract(payload_json,'$.status')=status",
             params![scope.agent_id, scope.identity_incarnation], |row| row.get(0),
@@ -359,36 +331,13 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
         let mut proof = Self {
             tx,
             scope: scope.clone(),
+            ledger: ledger.clone(),
             base_revision,
             active,
             observed: BTreeMap::new(),
-            guards: vec![guard],
             query_source: None,
         };
-        let mut copied_bytes = scope
-            .agent_id
-            .len()
-            .checked_add(1024)
-            .context("Current scope overflow")?;
-        let mut copied_nodes = 8usize;
-        visit(&mut |family, id| {
-            copied_bytes = copied_bytes
-                .checked_add(id.len())
-                .and_then(|n| n.checked_add(1024))
-                .context("Current address overflow")?;
-            copied_nodes = copied_nodes
-                .checked_add(8)
-                .context("Current address nodes overflow")?;
-            ensure!(
-                copied_bytes <= bytes && copied_nodes <= nodes,
-                "Current original footprint changed"
-            );
-            proof.observe(family, id.to_owned())
-        })?;
-        ensure!(
-            copied_bytes == bytes && copied_nodes == nodes,
-            "Current original footprint changed"
-        );
+        visit(&mut |family, id| proof.observe(family, id.to_owned()))?;
         Ok(Some(proof))
     }
 
@@ -431,49 +380,12 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
     pub(in crate::runtime_db) fn prepare_trigger_events<'a>(
         &mut self,
         message_id: &str,
-        new_wait_ids: impl IntoIterator<Item = &'a str> + Clone,
-        material: &mut InputReadMaterial<'_>,
+        new_wait_ids: impl IntoIterator<Item = &'a str>,
     ) -> Result<()> {
-        material.validate_binding(&self.scope)?;
-        for guard in &self.guards {
-            material.validate_guard_binding(guard)?;
-        }
-        let tx = self.tx;
-        let mut bytes = 0usize;
-        let mut nodes = 0usize;
-        {
-            let mut count = |wait: Option<&str>, stale: bool| -> Result<()> {
-                bytes = bytes
-                    .checked_add(Self::trigger_address_bytes(message_id, wait, stale)?)
-                    .and_then(|n| n.checked_add(1024))
-                    .context("Current generated address overflow")?;
-                nodes = nodes
-                    .checked_add(8)
-                    .context("Current generated address nodes overflow")?;
-                Ok(())
-            };
-            count(None, false)?;
-            count(None, true)?;
-            let mut statement = tx.prepare(
-                "SELECT wait_condition_id FROM wait_conditions
-                 WHERE agent_id=?1 AND status IN ('active','triggered')
-                 ORDER BY updated_at DESC,created_at DESC,wait_condition_id DESC",
-            )?;
-            let mut rows = statement.query([&self.scope.agent_id])?;
-            while let Some(row) = rows.next()? {
-                count(Some(row.get_ref(0)?.as_str()?), false)?;
-            }
-            for id in new_wait_ids.clone() {
-                count(Some(id), false)?;
-            }
-        }
-        self.guards
-            .push(material.observe_native_footprint(bytes, nodes)?);
-        let mut remaining = (bytes, nodes);
         for stale in [false, true] {
-            self.observe_trigger_event(message_id, None, stale, &mut remaining)?;
+            self.observe_trigger_event(message_id, None, stale)?;
         }
-        let mut statement = tx.prepare(
+        let mut statement = self.tx.prepare(
             "SELECT wait_condition_id FROM wait_conditions
              WHERE agent_id=?1 AND status IN ('active','triggered')
              ORDER BY updated_at DESC,created_at DESC,wait_condition_id DESC",
@@ -481,71 +393,41 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
         let mut rows = statement.query([&self.scope.agent_id])?;
         while let Some(row) = rows.next()? {
             let id = row.get_ref(0)?.as_str()?;
-            self.observe_trigger_event(message_id, Some(id), false, &mut remaining)?;
+            self.observe_trigger_event(message_id, Some(id), false)?;
         }
         for id in new_wait_ids {
-            self.observe_trigger_event(message_id, Some(id), false, &mut remaining)?;
+            self.observe_trigger_event(message_id, Some(id), false)?;
         }
-        ensure!(remaining == (0, 0), "Current generated footprint changed");
         Ok(())
     }
 
     pub(in crate::runtime_db) fn prepare_timer_cancellation_events(
         &mut self,
         command: &super::TimerCancel,
-        material: &mut InputReadMaterial<'_>,
     ) -> Result<()> {
-        material.validate_binding(&self.scope)?;
-        for guard in &self.guards {
-            material.validate_guard_binding(guard)?;
-        }
         let tx = self.tx;
-        let visit_addresses = |visit: &mut dyn FnMut(&str, &str) -> Result<()>| -> Result<()> {
-            if command.expected.status == crate::types::TimerStatus::Active {
-                visit("audit:timer-cancelled:", &command.record.id)?;
-            }
-            super::repositories::visit_timer_cancellation_wait_ids_tx(tx, &command.record, |id| {
-                visit("audit:timer-wait-cancelled:", id)
-            })?;
-            super::repositories::visit_timer_cancellation_work_event_ids_tx(
-                tx,
-                &command.record,
-                |id| visit("", id),
-            )
-        };
-        let address_bytes = |prefix: &str, id: &str| {
-            prefix
-                .len()
-                .checked_add(id.len())
-                .and_then(|n| n.checked_add(1024))
-                .context("Current generated address overflow")
-        };
-        let mut bytes = 0usize;
-        let mut nodes = 0usize;
-        visit_addresses(&mut |prefix, id| {
-            bytes = bytes
-                .checked_add(address_bytes(prefix, id)?)
-                .context("Current generated address overflow")?;
-            nodes = nodes
-                .checked_add(8)
-                .context("Current generated address nodes overflow")?;
+        if command.expected.status == crate::types::TimerStatus::Active {
+            self.observe(
+                CurrentFamily::Event,
+                format!("audit:timer-cancelled:{}", command.record.id),
+            )?;
+        }
+        let mut ids = Vec::new();
+        super::repositories::visit_timer_cancellation_wait_ids_tx(tx, &command.record, |id| {
+            ids.push(format!("audit:timer-wait-cancelled:{id}"));
             Ok(())
         })?;
-        self.guards
-            .push(material.observe_native_footprint(bytes, nodes)?);
-        let mut remaining = (bytes, nodes);
-        visit_addresses(&mut |prefix, id| {
-            remaining.0 = remaining
-                .0
-                .checked_sub(address_bytes(prefix, id)?)
-                .context("Current generated footprint changed")?;
-            remaining.1 = remaining
-                .1
-                .checked_sub(8)
-                .context("Current generated footprint changed")?;
-            self.observe(CurrentFamily::Event, format!("{prefix}{id}"))
-        })?;
-        ensure!(remaining == (0, 0), "Current generated footprint changed");
+        super::repositories::visit_timer_cancellation_work_event_ids_tx(
+            tx,
+            &command.record,
+            |id| {
+                ids.push(id.to_owned());
+                Ok(())
+            },
+        )?;
+        for id in ids {
+            self.observe(CurrentFamily::Event, id)?;
+        }
         Ok(())
     }
 
@@ -554,76 +436,36 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
         message_id: &str,
         wait_id: Option<&str>,
         stale: bool,
-        remaining: &mut (usize, usize),
     ) -> Result<()> {
-        let bytes = Self::trigger_address_bytes(message_id, wait_id, stale)?
-            .checked_add(1024)
-            .context("Current generated address overflow")?;
-        remaining.0 = remaining
-            .0
-            .checked_sub(bytes)
-            .context("Current generated footprint changed")?;
-        remaining.1 = remaining
-            .1
-            .checked_sub(8)
-            .context("Current generated footprint changed")?;
-        // Move the admitted identifier into its original map slot.
         let id = super::transitions::wait_trigger_audit_id(message_id, wait_id, stale);
         self.observe(CurrentFamily::Event, id)
-    }
-
-    fn trigger_address_bytes(
-        message_id: &str,
-        wait_id: Option<&str>,
-        stale: bool,
-    ) -> Result<usize> {
-        let suffix = if stale {
-            Some(0)
-        } else {
-            wait_id.map_or(Some(0), |id| id.len().checked_add(1))
-        }
-        .context("Current generated suffix overflow")?;
-        let prefix = if stale {
-            super::transitions::WAIT_STALE_AUDIT_PREFIX
-        } else {
-            super::transitions::WAIT_TRIGGERED_AUDIT_PREFIX
-        };
-        message_id
-            .len()
-            .checked_add(suffix)
-            .and_then(|size| size.checked_add(prefix.len()))
-            .context("Current generated address overflow")
     }
 
     #[cfg(any(test, feature = "http-test-support"))]
     pub(in crate::runtime_db) fn finish(
         self,
-        material: &mut InputReadMaterial<'_>,
         visit: impl FnOnce(&mut dyn FnMut(CurrentFamily, &str) -> Result<()>) -> Result<()>,
     ) -> Result<CommittedCurrentWrites> {
-        self.finish_with_events(material, &[], visit)
+        self.finish_with_events(&[], visit)
     }
 
     #[cfg(any(test, feature = "http-test-support"))]
     pub(in crate::runtime_db) fn finish_with_events(
         self,
-        material: &mut InputReadMaterial<'_>,
         canonical_events: &[crate::types::AuditEvent],
         visit: impl FnOnce(&mut dyn FnMut(CurrentFamily, &str) -> Result<()>) -> Result<()>,
     ) -> Result<CommittedCurrentWrites> {
-        self.finish_with_records(material, canonical_events, &[], visit)
+        self.finish_with_records(canonical_events, &[], visit)
     }
 
     #[cfg(any(test, feature = "http-test-support"))]
     pub(in crate::runtime_db) fn finish_with_records(
         self,
-        material: &mut InputReadMaterial<'_>,
         canonical_events: &[crate::types::AuditEvent],
         canonical_queue: &[crate::types::QueueEntryRecord],
         visit: impl FnOnce(&mut dyn FnMut(CurrentFamily, &str) -> Result<()>) -> Result<()>,
     ) -> Result<CommittedCurrentWrites> {
         self.finish_canonical_records(
-            material,
             CanonicalEvents::Owned(canonical_events),
             canonical_queue,
             visit,
@@ -632,22 +474,19 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
 
     pub(in crate::runtime_db) fn finish_with_audit_acks(
         self,
-        material: &mut InputReadMaterial<'_>,
         canonical_events: &[super::transitions::AuditEventAck],
         visit: impl FnOnce(&mut dyn FnMut(CurrentFamily, &str) -> Result<()>) -> Result<()>,
     ) -> Result<CommittedCurrentWrites> {
-        self.finish_with_shared_records(material, canonical_events, &[], visit)
+        self.finish_with_shared_records(canonical_events, &[], visit)
     }
 
     pub(in crate::runtime_db) fn finish_with_shared_records(
         self,
-        material: &mut InputReadMaterial<'_>,
         canonical_events: &[super::transitions::AuditEventAck],
         canonical_queue: &[crate::types::QueueEntryRecord],
         visit: impl FnOnce(&mut dyn FnMut(CurrentFamily, &str) -> Result<()>) -> Result<()>,
     ) -> Result<CommittedCurrentWrites> {
         self.finish_canonical_records(
-            material,
             CanonicalEvents::Shared(canonical_events),
             canonical_queue,
             visit,
@@ -656,15 +495,10 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
 
     fn finish_canonical_records(
         mut self,
-        material: &mut InputReadMaterial<'_>,
         canonical_events: CanonicalEvents<'_>,
         canonical_queue: &[crate::types::QueueEntryRecord],
         visit: impl FnOnce(&mut dyn FnMut(CurrentFamily, &str) -> Result<()>) -> Result<()>,
     ) -> Result<CommittedCurrentWrites> {
-        material.validate_binding(&self.scope)?;
-        for guard in &self.guards {
-            material.validate_guard_binding(guard)?;
-        }
         let revision = self
             .base_revision
             .checked_add(1)
@@ -675,22 +509,11 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
         visit(&mut |family, id| {
             queue_touched |= family == CurrentFamily::Queue;
             event_touched |= family == CurrentFamily::Event;
-            // Prepared keys/tree slots already cover this in-place outcome.
-            // A late address still needs admission and remains Unprepared.
             if !self
                 .observed
                 .keys()
                 .any(|(f, key)| *f == family && key == id)
             {
-                self.guards.push(
-                    material.observe_native_footprint(
-                        id.len()
-                            .checked_mul(2)
-                            .and_then(|bytes| bytes.checked_add(2048))
-                            .context("Current ACK overflow")?,
-                        16,
-                    )?,
-                );
                 self.observed.insert(
                     (family, id.to_owned()),
                     CurrentAddressSlot {
@@ -745,27 +568,11 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
                     let canonical_queue = (family == CurrentFamily::Queue)
                         .then(|| canonical_queue.iter().find(|queue| queue.message_id == id))
                         .flatten();
-                    let shared_guard = if let Some((event, ack)) = canonical_event {
+                    if let Some((event, _)) = canonical_event {
                         validate_canonical_payload(event, payload)?;
-                        ack.and_then(|ack| ack.original_material())
-                            .filter(|guard| material.validate_guard_binding(guard).is_ok())
-                            .cloned()
-                    } else {
-                        None
-                    };
-                    let guard = if let Some(guard) = shared_guard {
-                        guard
-                    } else {
-                        let (bytes, nodes) = if let Some((event, _)) = canonical_event {
-                            crate::diagnostics::resource_io::cloned_value_material(event)?
-                        } else if let Some(queue) = canonical_queue {
-                            validate_canonical_payload(queue, payload)?;
-                            crate::diagnostics::resource_io::cloned_value_material(queue)?
-                        } else {
-                            crate::diagnostics::resource_io::json_payload_material(payload)?
-                        };
-                        material.observe_native_footprint(bytes, nodes)?
-                    };
+                    } else if let Some(queue) = canonical_queue {
+                        validate_canonical_payload(queue, payload)?;
+                    }
                     let record = match family {
                         CurrentFamily::Queue => {
                             let record: crate::types::QueueEntryRecord = match canonical_queue {
@@ -809,12 +616,8 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
                     body = Some(Arc::new(OwnedCurrentRecord {
                         record,
                         revision: Some(revision),
-                        _material: guard,
-                        _address_material: self
-                            .guards
-                            .first()
-                            .context("Current address material missing")?
-                            .clone(),
+                        scope: self.scope.clone(),
+                        ledger: self.ledger.clone(),
                     }));
                     CurrentAddressFact::Qualified(revision)
                 }
@@ -885,12 +688,12 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
             queue_posture,
             scheduler_events,
             addresses: self.observed,
-            _material: self.guards,
+            ledger: Some(self.ledger),
             query: None,
             query_publication: None,
         };
         if let Some(source) = query_source {
-            let publication = source.finish(self.tx, &writes, material)?;
+            let publication = source.finish(self.tx, &writes)?;
             writes.query = Some(publication.next.clone());
             writes.query_publication = Some(Arc::new(publication));
         }
@@ -959,7 +762,7 @@ impl CommittedCurrentWrites {
             queue_posture: None,
             scheduler_events: None,
             addresses: BTreeMap::new(),
-            _material: Vec::new(),
+            ledger: None,
             query: Some(query),
             query_publication: None,
         }
@@ -1046,22 +849,17 @@ impl CommittedCurrentWrites {
         )
     }
 
-    #[cfg(test)]
-    pub(in crate::runtime_db) fn weak_guard_for_fixture(&self) -> std::sync::Weak<BudgetViewGuard> {
-        Arc::downgrade(self._material.last().expect("Current ACK material"))
-    }
-
     pub(crate) fn validate_binding(
         &self,
         scope: &InputEvidenceScope,
-        ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
+        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<()> {
         ensure!(
             self.scope == *scope && self.revision >= self.base_revision,
             "Current ACK differs from original scope/revision"
         );
-        for guard in &self._material {
-            guard.validate_owned_material_binding(scope, ledger, 0)?;
+        if let Some(bound) = &self.ledger {
+            ensure!(bound.same_ledger(ledger), "Current ACK ledger differs");
         }
         if let Some(query) = &self.query {
             query.validate_binding(scope, ledger)?;
@@ -1088,9 +886,6 @@ impl CommittedCurrentWrites {
                 continue;
             };
             let (family, id) = key;
-            record
-                ._material
-                .validate_owned_material_binding(scope, ledger, 0)?;
             ensure!(
                 matches!(fact, CurrentAddressFact::Qualified(revision)
                     if *revision > 0 && Some(*revision) == record.revision

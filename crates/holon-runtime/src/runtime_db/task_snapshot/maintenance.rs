@@ -45,44 +45,6 @@ pub(crate) struct TaskMaintenanceAck {
     pub invalidation: Option<TaskScopeInvalidation>,
 }
 
-/// Owned preparation/final readback copies, before any body decode. The caller
-/// retains its shared-ledger Candidate guard through the original transaction.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TaskMaintenanceMaterial {
-    pub bytes: usize,
-    pub records: usize,
-}
-pub(crate) fn task_maintenance_material_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    keys: &BTreeSet<TaskKey>,
-) -> Result<TaskMaintenanceMaterial> {
-    let identity_bytes: usize = tx.query_row(
-        "SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM agent_identities WHERE agent_id=?1),0)",
-        [&scope.agent_id], |r| r.get(0),
-    )?;
-    let mut bytes = identity_bytes
-        .checked_add(scope.agent_id.len() + 256)
-        .context("Task maintenance material overflow")?;
-    for key in keys {
-        let n = checkpoint_material_size_on(tx, key)?.unwrap_or_default();
-        bytes = bytes
-            .checked_add(n)
-            .and_then(|n| n.checked_add(key.id.len() + 512))
-            .context("Task maintenance material overflow")?;
-        observe_material(keys.len() + 1, bytes, None)?;
-    }
-    let material = TaskMaintenanceMaterial {
-        bytes: bytes
-            .checked_mul(8)
-            .context("Task maintenance copies overflow")?,
-        records: (keys.len() + 1)
-            .checked_mul(8)
-            .context("Task maintenance records overflow")?,
-    };
-    observe_material(material.records, material.bytes, None)?;
-    Ok(material)
-}
 fn revision_tx(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<u64> {
     let row: Option<(u64,u64)> = tx.query_row(
         "SELECT revision,json_extract(coverage_json,'$.revision') FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
@@ -109,14 +71,6 @@ pub(super) fn require_existing_maintenance_scope_tx(
         !scope.agent_id.is_empty() && scope.identity_incarnation > 0,
         "invalid Task maintenance scope"
     );
-    let size: Option<usize> = tx
-        .query_row(
-            "SELECT length(CAST(payload_json AS BLOB)) FROM agent_identities WHERE agent_id=?1",
-            [&scope.agent_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    observe_material(1, size.unwrap_or_default(), None)?;
     let raw: Option<(String, String, String)> = tx
         .query_row(
             "SELECT agent_id,status,payload_json FROM agent_identities WHERE agent_id=?1",
@@ -150,10 +104,8 @@ pub(crate) fn prepare_existing_task_maintenance_tx<'tx, 'connection>(
     scope: &InputEvidenceScope,
     keys: &BTreeSet<TaskKey>,
 ) -> Result<ExistingTaskMaintenanceProof<'tx, 'connection>> {
-    task_maintenance_material_tx(tx, scope, keys)?;
     require_existing_maintenance_scope_tx(tx, scope)?;
     let seed = binding(tx, scope)?;
-    lengths(tx, keys, None)?;
     let mut before = BTreeMap::new();
     for key in keys {
         ensure!(!key.id.is_empty(), "empty Task maintenance target");
@@ -174,7 +126,7 @@ pub(crate) fn prepare_existing_task_maintenance_tx<'tx, 'connection>(
             let item = stored
                 .as_ref()
                 .context("qualified Task maintenance body missing")?;
-            qualification::validate_member(tx, scope, seed.as_deref(), key, item)?;
+            validate_member(tx, scope, seed.as_deref(), key, item)?;
         }
         before.insert(
             key.clone(),
@@ -220,7 +172,6 @@ pub(super) fn register_with_derived_tx(
         actual_keys.iter().all(|key| proof.before.contains_key(key)),
         "Task maintenance actual writes exceed original footprint"
     );
-    lengths(tx, actual_keys, None)?;
     let mut ack = TaskMaintenanceAck {
         scope: proof.scope.clone(),
         qualified_actual_keys: BTreeSet::new(),

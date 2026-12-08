@@ -11,13 +11,11 @@ use crate::runtime_db::{
 pub(super) struct PreparedTaskStatusKnown {
     original: PreparedInputMutation,
     known: KnownCommit,
-    guards: Vec<Arc<super::super::input_evidence_budget::BudgetViewGuard>>,
 }
 #[derive(Debug)]
 pub(in crate::runtime) struct TaskStatusMetadataKnown {
     proof: TaskStatusMetadataSparseRecovery,
     known: KnownCommit,
-    _guards: Vec<Arc<super::super::input_evidence_budget::BudgetViewGuard>>,
 }
 impl PreparedTaskStatusKnown {
     pub(super) fn finish(
@@ -31,7 +29,6 @@ impl PreparedTaskStatusKnown {
         Ok(TaskStatusMetadataKnown {
             proof,
             known: self.known,
-            _guards: self.guards,
         })
     }
 }
@@ -66,7 +63,6 @@ pub(super) fn prepare_known_tx(
             && !outcome.notify_scheduler,
         "Status metadata recovery has ordinary domain effects"
     );
-    let mut guards = Vec::new();
     let known = if view.mode() != TaskStatusMetadataInstallMode::Current {
         KnownCommit::Metadata(Arc::new(IdentityMutationFacts {
             identity: view.identity().cloned().map(Arc::new),
@@ -88,7 +84,7 @@ pub(super) fn prepare_known_tx(
                 runtime,
             }) => {
                 let tasks = if let Some(tasks) = tasks {
-                    let (delta, material) =
+                    let delta =
                         crate::runtime_db::task_snapshot::read_task_status_metadata_recovery_tx(
                             tx,
                             view,
@@ -98,7 +94,6 @@ pub(super) fn prepare_known_tx(
                             ledger,
                             witness.input_storage_replayed(),
                         )?;
-                    guards.extend(material);
                     Some(Arc::new(tasks.with_committed(&delta)?))
                 } else {
                     ensure!(
@@ -140,6 +135,5 @@ pub(super) fn prepare_known_tx(
     Ok(PreparedTaskStatusKnown {
         original: view.receipt().prepared.clone(),
         known,
-        guards,
     })
 }

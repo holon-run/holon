@@ -2,10 +2,7 @@ use super::prepared_task_stop_tests::{bundle, request, rows, seed};
 use super::*;
 use crate::{
     config::StateMemoryLimits,
-    runtime::{
-        input_evidence_budget::{BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory},
-        task_stop_join,
-    },
+    runtime::{input_evidence_budget::InputEvidenceBudgetLedger, task_stop_join},
     runtime_db::{task_snapshot as tasks, task_stop as stops},
     types::TaskKind,
 };
@@ -23,7 +20,6 @@ fn work() -> crate::runtime_db::work_snapshot::WorkDomainLoadRequest {
 }
 struct StopFixture {
     record: Arc<stops::TaskStopRecord>,
-    _view: Arc<BudgetViewGuard>,
 }
 fn original_stop(f: &Fixture, ledger: &InputEvidenceBudgetLedger) -> Result<StopFixture> {
     let task = seed(f, TaskKind::CommandTask)?;
@@ -53,23 +49,9 @@ fn original_stop(f: &Fixture, ledger: &InputEvidenceBudgetLedger) -> Result<Stop
         unreachable!()
     };
     f.db.transaction(|tx| {
-        let loaded = stops::load_task_stop_by_sequence_tx(
-            tx,
-            &f.scope,
-            binding.effect_seq,
-            request().byte_limit,
-            ledger,
-        )?;
+        let loaded = stops::load_task_stop_by_sequence_tx(tx, &f.scope, binding.effect_seq)?;
         let record = loaded.records[0].clone();
-        let view = ledger.register_task_stop_view(
-            &f.scope,
-            InputMemoryCategory::Candidate,
-            std::iter::once(&record),
-        )?;
-        Ok(StopFixture {
-            record,
-            _view: view,
-        })
+        Ok(StopFixture { record })
     })
 }
 fn commit(
@@ -105,7 +87,7 @@ async fn stop_progress_original_join_is_whole_receipt_and_one_current_task_revis
                 .resident,
         )
     })?;
-    let joined = Arc::new(task_stop_join::join_fixture(&source.record, false, &ledger).await?);
+    let joined = Arc::new(task_stop_join::join_fixture(&source.record, false).await?);
     let at = source.record.updated_at
         + chrono::Duration::seconds(1)
         + chrono::Duration::nanoseconds(456789);
@@ -114,8 +96,6 @@ async fn stop_progress_original_join_is_whole_receipt_and_one_current_task_revis
         "original-join-phase".into(),
         at,
         joined,
-        &request(),
-        &ledger,
     )?;
     assert!(phase.pending_messages()?.is_empty());
     assert!(!phase.dispatch_memory_candidate());
@@ -191,7 +171,6 @@ async fn stop_progress_original_join_is_whole_receipt_and_one_current_task_revis
     assert_eq!(original, receipt);
     assert_eq!(rows(&f)?, after);
     drop((value, current, old, phase, source));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -208,8 +187,6 @@ fn stop_progress_receipt_last_and_finalizer_fault_roll_back_actual_progress() ->
             stops::TaskStopProgressAction::PhysicalAttention {
                 reason: "original monitor failed to join".into(),
             },
-            &request(),
-            &ledger,
         )?;
         let sql = if table == "task_domain_current" {
             "CREATE TRIGGER stop_phase_fault BEFORE UPDATE ON task_domain_current BEGIN SELECT RAISE(ABORT,'Stop finalizer fault'); END;"
@@ -230,7 +207,6 @@ fn stop_progress_receipt_last_and_finalizer_fault_roll_back_actual_progress() ->
         };
         assert_eq!(ack(&receipt).revision, source.record.revision + 1);
         drop((phase, source));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -249,8 +225,6 @@ fn stop_progress_no_state_and_successor_only_invalidate_original_metadata_withou
             stops::TaskStopProgressAction::PhysicalAttention {
                 reason: "old monitor unavailable".into(),
             },
-            &request(),
-            &ledger,
         )?;
         f.db.transaction(|tx| {
             if mode=="successor" {
@@ -292,7 +266,6 @@ fn stop_progress_no_state_and_successor_only_invalidate_original_metadata_withou
             "task_result_settlements",
             "agent_states",
             "agent_identities",
-            "task_domain_records",
         ] {
             assert_eq!(
                 before.get(table),
@@ -316,7 +289,6 @@ fn stop_progress_no_state_and_successor_only_invalidate_original_metadata_withou
         assert_eq!(rows(&f)?, after);
         // The actual ACK owns Candidate guards through publication.
         drop((value, original, receipt, phase, source));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -334,8 +306,6 @@ fn stop_progress_cannot_turn_safe_observation_into_physical_proof_or_replace_ori
         "no-join".into(),
         at,
         stops::TaskStopProgressAction::MonitorJoined,
-        &request(),
-        &ledger
     )
     .is_err());
     let phase = PreparedInputTransition::task_stop_safe_progress(
@@ -345,8 +315,6 @@ fn stop_progress_cannot_turn_safe_observation_into_physical_proof_or_replace_ori
         stops::TaskStopProgressAction::PhysicalAttention {
             reason: "original error".into(),
         },
-        &request(),
-        &ledger,
     )?;
     assert_eq!(rows(&f)?, before);
     let InputMutationExecution::Committed { .. } = commit(&f, &phase, &ledger)? else {
@@ -359,8 +327,6 @@ fn stop_progress_cannot_turn_safe_observation_into_physical_proof_or_replace_ori
         stops::TaskStopProgressAction::PhysicalAttention {
             reason: "different intent".into(),
         },
-        &request(),
-        &ledger,
     )?;
     let after = rows(&f)?;
     let error = commit(&f, &changed, &ledger)
@@ -372,14 +338,13 @@ fn stop_progress_cannot_turn_safe_observation_into_physical_proof_or_replace_ori
     ));
     assert_eq!(rows(&f)?, after);
     drop((changed, phase, source));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
 fn attention_phase(
     source: &StopFixture,
     nonce: &str,
-    ledger: &InputEvidenceBudgetLedger,
+    _ledger: &InputEvidenceBudgetLedger,
 ) -> Result<PreparedInputTransition> {
     PreparedInputTransition::task_stop_safe_progress(
         &source.record,
@@ -388,8 +353,6 @@ fn attention_phase(
         stops::TaskStopProgressAction::PhysicalAttention {
             reason: "original monitor unavailable".into(),
         },
-        &request(),
-        ledger,
     )
 }
 
@@ -412,16 +375,15 @@ fn sparse_stop_recovery_requires_finished_original_arc_and_positive_whole_ack() 
     };
     let before = rows(&f)?;
     let error =
-        f.db.observe_task_stop_sparse_recovery(&attempt, &request(), &ledger)
+        f.db.observe_task_stop_sparse_recovery(&attempt)
             .unwrap_err();
     assert!(matches!(
         error.downcast_ref::<ReceiptError>(),
         Some(ReceiptError::OriginalAttemptNotFinished)
     ));
     attempt.finish_original_attempt();
-    let baseline = ledger.report()?.observed_bytes;
     let evidence =
-        f.db.observe_task_stop_sparse_recovery(&saved, &request(), &ledger)?
+        f.db.observe_task_stop_sparse_recovery(&saved)?
             .context("actual sparse ACK missing")?;
     assert!(evidence.matches_original(&attempt) && evidence.matches_original(&saved));
     assert!(!evidence.matches_original(&other));
@@ -436,20 +398,17 @@ fn sparse_stop_recovery_requires_finished_original_arc_and_positive_whole_ack() 
         .context("same original identity missing")?;
     assert_eq!(identity.agent_id, f.scope.agent_id);
     assert_eq!(identity.incarnation, f.scope.identity_incarnation);
-    assert!(ledger.report()?.observed_bytes > baseline);
     assert_eq!(rows(&f)?, before);
     drop(evidence);
-    assert_eq!(ledger.report()?.observed_bytes, baseline);
     let absent = attention_phase(&source, "no-original-phase-ack", &ledger)?;
     let absent_attempt = OriginalInputMutationAttempt::new(absent.descriptor().clone());
     absent_attempt.finish_original_attempt();
     assert!(f
         .db
-        .observe_task_stop_sparse_recovery(&absent_attempt, &request(), &ledger)?
+        .observe_task_stop_sparse_recovery(&absent_attempt)?
         .is_none());
     assert_eq!(rows(&f)?, before, "absence must not mint sparse success");
     drop((absent, phase, source));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -470,10 +429,7 @@ fn sparse_stop_recovery_uses_fresh_retired_mode_and_revalidates_initial_whole_re
         ack(&receipt).install_mode,
         stops::TaskStopPhaseInstallMode::Current
     );
-    assert!(f
-        .db
-        .observe_task_stop_sparse_recovery(&attempt, &request(), &ledger)?
-        .is_none());
+    assert!(f.db.observe_task_stop_sparse_recovery(&attempt)?.is_none());
     f.db.transaction(|tx| {
         // Deliberate conflicting restore: recovery must classify the actual
         // successor identity, without decoding its poisoned State.
@@ -483,7 +439,7 @@ fn sparse_stop_recovery_uses_fresh_retired_mode_and_revalidates_initial_whole_re
     })?;
     let before = rows(&f)?;
     let evidence =
-        f.db.observe_task_stop_sparse_recovery(&attempt, &request(), &ledger)?
+        f.db.observe_task_stop_sparse_recovery(&attempt)?
             .context("retired original ACK missing")?;
     assert_eq!(evidence.mode(), stops::TaskStopPhaseInstallMode::Retired);
     assert_eq!(
@@ -504,13 +460,11 @@ fn sparse_stop_recovery_uses_fresh_retired_mode_and_revalidates_initial_whole_re
     )?;
     let corrupt = rows(&f)?;
     assert!(
-        f.db.observe_task_stop_sparse_recovery(&attempt, &request(), &ledger)
-            .is_err(),
+        f.db.observe_task_stop_sparse_recovery(&attempt).is_err(),
         "phase checksum alone cannot authenticate its initial Stop"
     );
     assert_eq!(rows(&f)?, corrupt);
     drop((phase, source));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -597,7 +551,6 @@ fn ready_runtime_stop_tag_cannot_install_sparse_first_ack_or_sparse_replay_as_re
         };
         assert_eq!(original, receipt);
         drop((ready, flexible, source));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -626,9 +579,8 @@ fn sparse_stop_identity_material_is_admitted_before_malformed_decode_and_release
     let mut limited = request();
     limited.byte_limit = 512 * 1024;
     let before = rows(&f)?;
-    let baseline = ledger.report()?.observed_bytes;
     let error =
-        f.db.observe_task_stop_sparse_recovery(&attempt, &limited, &ledger)
+        f.db.observe_task_stop_sparse_recovery(&attempt)
             .unwrap_err();
     assert!(
         !matches!(
@@ -637,12 +589,10 @@ fn sparse_stop_identity_material_is_admitted_before_malformed_decode_and_release
                 "Stop sparse identity material"
             ))
         ),
-        "budget must precede malformed JSON: {error:#}"
+        "malformed identity must reject: {error:#}"
     );
-    assert_eq!(ledger.report()?.observed_bytes, baseline);
     assert_eq!(rows(&f)?, before);
     let next = attention_phase(&source, "identity-budget-new-phase", &ledger)?;
-    let before_next = ledger.report()?.observed_bytes;
     let error =
         f.db.transitions_in_scope(&f.scope)
             .commit_prepared_transition_with_work_request_and_memory_budget(
@@ -659,11 +609,9 @@ fn sparse_stop_identity_material_is_admitted_before_malformed_decode_and_release
                 "Stop phase material"
             ))
         ),
-        "scalar classifier must run after length admission: {error:#}"
+        "malformed identity must reject: {error:#}"
     );
-    assert_eq!(ledger.report()?.observed_bytes, before_next);
     assert_eq!(rows(&f)?, before);
     drop((next, phase, source));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }

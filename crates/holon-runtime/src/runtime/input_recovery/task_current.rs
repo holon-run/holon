@@ -1,12 +1,12 @@
 //! Task-only receipt recovery: writer authority, reader acquisition, writer
 //! requalification. Nothing in this module executes the original business write.
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 use anyhow::{ensure, Context, Result};
 use holon_storage::write_callback_phases::WriteCallbackPhase;
 
 use super::super::{
-    input_evidence_budget::{BudgetViewGuard, InputEvidenceBudgetLedger},
+    input_evidence_budget::InputEvidenceBudgetLedger,
     mutation_owner::MutationReservation,
     mutation_witness::MutationWitness,
     resident_input_evidence::InputEvidenceScope,
@@ -31,8 +31,6 @@ use crate::{
 pub(super) struct TaskCurrentPreparation {
     receipt: Option<InputMutationReceipt>,
     candidates: BTreeMap<String, TaskRecoveryCandidate>,
-    // Receipt bytes remain owned through the reader and the final writer.
-    _receipt_guard: Arc<BudgetViewGuard>,
 }
 
 /// Reacquire only qualification on stale reader observations. The callback is
@@ -152,30 +150,15 @@ pub(super) fn prepare(
         );
         // This is deliberately the original FIFO/Immediate writer, not an
         // advisory receipt lookup on the preparation pool.
-        let (receipt, receipt_guard) = db.recovery_transaction_once_with_phases(|tx, phases| {
+        let receipt = db.recovery_transaction_once_with_phases(|tx, phases| {
             let preflight = WriteCallbackPhase::RecoveryPreflight.start(Some(phases));
             ensure!(
                 attempt.original_attempt_finished(),
                 "Task receipt recovery original attempt is unfinished"
             );
-            let scope = attempt
-                .prepared()
-                .scopes()
-                .first()
-                .context("Task receipt scope missing")?;
-            let guard = crate::runtime_db::transitions::task_result_receipt_budget_tx(
-                tx,
-                attempt.prepared(),
-                scope,
-                request,
-                budget,
-            )?;
             drop(preflight);
             let _receipt = WriteCallbackPhase::RecoveryReceiptLookup.start(Some(phases));
-            Ok((
-                lookup_input_mutation_receipt_tx(tx, attempt.prepared())?,
-                guard,
-            ))
+            lookup_input_mutation_receipt_tx(tx, attempt.prepared())
         })?;
         let mut candidates = BTreeMap::new();
         if let Some(receipt) = &receipt {
@@ -215,9 +198,6 @@ pub(super) fn prepare(
                                 && reservation.identity_incarnation() == scope.identity_incarnation
                         })
                         .context("original Task recovery owner group is incomplete")?;
-                    let acquisition =
-                        crate::diagnostics::resource_io::ResourceReadMaterial::new(budget, scope)?;
-                    let _entry = acquisition.enter();
                     let pending =
                         crate::runtime_db::bootstrap_inputs::prepare_pending_queue_read_tx(
                             tx, scope, budget,
@@ -245,7 +225,6 @@ pub(super) fn prepare(
                         budget,
                         query,
                     )?;
-                    acquisition.finish()?;
                     ensure!(
                         candidates
                             .insert(scope.agent_id.clone(), candidate)
@@ -259,7 +238,6 @@ pub(super) fn prepare(
         Ok(TaskCurrentPreparation {
             receipt,
             candidates,
-            _receipt_guard: receipt_guard,
         })
     })();
     result.map_err(crate::runtime_db::persistence::mark_original_input_recovery_failure)

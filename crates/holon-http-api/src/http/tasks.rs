@@ -1134,11 +1134,11 @@ mod task_query_error_tests {
         assert_eq!(body.0["code"], "task_not_found");
         assert_eq!(
             runtime.runtime_db().transaction(|tx| Ok(tx.query_row(
-                "SELECT COUNT(*) FROM task_domain_records WHERE record_id=?1",
+                "SELECT task_publication_revision FROM tasks WHERE task_id=?1",
                 [&task.id],
-                |row| row.get::<_, usize>(0)
+                |row| row.get::<_, Option<i64>>(0)
             )?))?,
-            0
+            None
         );
         Ok(())
     }

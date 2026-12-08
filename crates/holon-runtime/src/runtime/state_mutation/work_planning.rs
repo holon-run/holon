@@ -8,10 +8,7 @@ use crate::runtime_db::{
 use crate::types::{AgentRegistryStatus, WaitConditionKind};
 use crate::{
     runtime::{
-        input_evidence_budget::{
-            serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-            OwnedBytesEstimate,
-        },
+        input_evidence_budget::InputEvidenceBudgetLedger,
         mutation_owner::MutationOwnerError,
         resident_input_evidence::{
             InputEvidenceFamily as Family, InputEvidenceKey as Key, InputWindowSelector,
@@ -20,10 +17,7 @@ use crate::{
         resident_work::{
             CanonicalWorkRecord, CapturedWork, WorkCaptureRequest, WorkFamily, WorkKey,
         },
-        scheduler::{
-            SchedulerAgentSnapshot, SchedulerObservations, SchedulerProjection,
-            SchedulerWorkSelection,
-        },
+        scheduler::{SchedulerAgentSnapshot, SchedulerObservations, SchedulerProjection},
         task_reads::active_task_records,
     },
     runtime_db::{
@@ -47,11 +41,6 @@ pub(crate) struct PreparedSchedulerRead {
     pub advisories: Vec<super::super::scheduler::SchedulingAdvisory>,
     pub observability_briefs:
         Vec<Arc<super::super::resident_input_evidence::QualifiedInputEvidence>>,
-    _brief_budget: Arc<BudgetViewGuard>,
-    _task_selector_budget: Arc<BudgetViewGuard>,
-    pub(crate) _owned_budget: Arc<BudgetViewGuard>,
-    pub(crate) _task_owned_budget: Arc<BudgetViewGuard>,
-    pub(crate) acquisition: crate::diagnostics::resource_io::ResourceReadMaterial,
 }
 
 pub(crate) struct ColdSchedulerFacts {
@@ -59,61 +48,35 @@ pub(crate) struct ColdSchedulerFacts {
     pub posture: crate::types::AgentPostureProjection,
     pub active_waits: Vec<WaitConditionRecord>,
     pub briefs: Vec<Arc<super::super::resident_input_evidence::QualifiedInputEvidence>>,
-    pub guards: Vec<Arc<BudgetViewGuard>>,
 }
 
 impl PreparedSchedulerRead {
     pub(in crate::runtime) fn active_state_work_queue(
         &self,
-        ledger: &InputEvidenceBudgetLedger,
-    ) -> Result<(
-        super::super::resident_work::StateWorkQueue,
-        Arc<BudgetViewGuard>,
-        usize,
-    )> {
-        self.acquisition.read(|| {
-            let mut ranked = self
-                .work
-                .active_state_work_ranks(&self.state, &self.triggers.records)?;
-            let total = ranked.len();
-            if let Some(index) = ranked.iter().position(|rank| {
-                self.state.current_work_item_id.as_deref() == Some(rank.work_item.id.as_str())
-            }) {
-                ranked[..=index].rotate_right(1);
-            }
-            ranked.truncate(super::super::resident_work::STATE_ACTIVE_WORK_ITEM_LIMIT);
-            let queue = self.work.state_work_queue_from_ranks(
-                &self.state,
-                &self.triggers.records,
-                &self.acquisition,
-                &ranked,
-            )?;
-            let (queue, budget) = retain_state_work_queue(queue, &self.work, ledger)?;
-            Ok((queue, budget, total))
-        })
+    ) -> Result<(super::super::resident_work::StateWorkQueue, usize)> {
+        let mut ranked = self
+            .work
+            .active_state_work_ranks(&self.state, &self.triggers.records)?;
+        let total = ranked.len();
+        if let Some(index) = ranked.iter().position(|rank| {
+            self.state.current_work_item_id.as_deref() == Some(rank.work_item.id.as_str())
+        }) {
+            ranked[..=index].rotate_right(1);
+        }
+        ranked.truncate(super::super::resident_work::STATE_ACTIVE_WORK_ITEM_LIMIT);
+        let queue =
+            self.work
+                .state_work_queue_from_ranks(&self.state, &self.triggers.records, &ranked)?;
+        Ok((queue, total))
     }
 
     pub(crate) fn into_cold_facts(self) -> Result<(ColdSchedulerFacts, CapturedScheduling)> {
-        let guards = self.acquisition.read(|| {
-            let mut guards = Vec::new();
-            for guard in [
-                self._brief_budget,
-                self._task_selector_budget,
-                self._owned_budget,
-                self._task_owned_budget,
-            ] {
-                crate::runtime_db::repositories::reserve_source_vec_slot(&mut guards)?;
-                guards.push(guard);
-            }
-            Ok(guards)
-        })?;
         Ok((
             ColdSchedulerFacts {
                 projection: self.projection,
                 active_waits: self.active_waits,
                 posture: self.scheduling_posture,
                 briefs: self.observability_briefs,
-                guards,
             },
             self.scheduling,
         ))
@@ -168,10 +131,6 @@ impl RuntimeMutation {
         } else {
             version.base_context_config.clone()
         };
-        let material = crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new(
-            &self.runtime.inner.input_evidence_budget,
-            &self.input_evidence_scope(),
-        )?;
         let mut request = WorkCaptureRequest::current();
         let mut recovery_source_ids = BTreeSet::new();
         for source in self.queue.shared_messages().map(Arc::as_ref).chain(message) {
@@ -230,54 +189,43 @@ impl RuntimeMutation {
                 record_limit,
                 byte_limit,
             };
-            self.prepare_owner_input_request_with_material(
+            self.prepare_owner_input_request(&binding_request, config.recent_episode_candidates)
+                .await?;
+            let inputs = self
+                .input_evidence
+                .as_ref()
+                .context("scheduler Input domain is unpublished")?;
+            let captured;
+            let current = match inputs.lookup_prepared_request_root(
                 &binding_request,
-                config.recent_episode_candidates,
-                &material,
-            )
-            .await?;
-            material.read(|| {
-                let inputs = self
-                    .input_evidence
-                    .as_ref()
-                    .context("scheduler Input domain is unpublished")?;
-                let captured;
-                let current = match inputs.lookup_prepared_request_root(
-                    &binding_request,
-                    &material,
-                    Family::Message,
-                    &binding.source_message_id,
-                )? {
-                    Some(current) => current,
-                    None => {
-                        // Inconclusive preparation proof still uses the exact
-                        // binding closure, never the whole resident history.
-                        captured = inputs
-                            .capture_for_request_with_material(&binding_request, &material)?;
-                        captured
-                            .lookup_borrowed(Family::Message, &binding.source_message_id)?
-                            .context("scheduler current source is unavailable")?
-                    }
-                };
-                let PreparedInputEvidence::Message(current) = &current.record else {
-                    anyhow::bail!("scheduler current source family differs");
-                };
-                if super::super::task_reads::scheduler_recovery_source_required(current) {
-                    crate::diagnostics::resource_io::admit_cloned_value(&current.id)?;
-                    recovery_source_ids.insert(current.id.clone());
+                Family::Message,
+                &binding.source_message_id,
+            )? {
+                Some(current) => current,
+                None => {
+                    // Inconclusive preparation proof still uses the exact
+                    // binding closure, never the whole resident history.
+                    captured = inputs.capture_for_request(&binding_request)?;
+                    captured
+                        .lookup_borrowed(Family::Message, &binding.source_message_id)?
+                        .context("scheduler current source is unavailable")?
                 }
-                if current.kind == MessageKind::TaskResult {
-                    if let MessageOrigin::Task { task_id } = &current.origin {
-                        if current.task_id.as_ref() == Some(task_id)
-                            && !request.required_task_ids.contains(task_id)
-                        {
-                            crate::diagnostics::resource_io::admit_cloned_value(task_id)?;
-                            request.required_task_ids.insert(task_id.clone());
-                        }
+            };
+            let PreparedInputEvidence::Message(current) = &current.record else {
+                anyhow::bail!("scheduler current source family differs");
+            };
+            if super::super::task_reads::scheduler_recovery_source_required(current) {
+                recovery_source_ids.insert(current.id.clone());
+            }
+            if current.kind == MessageKind::TaskResult {
+                if let MessageOrigin::Task { task_id } = &current.origin {
+                    if current.task_id.as_ref() == Some(task_id)
+                        && !request.required_task_ids.contains(task_id)
+                    {
+                        request.required_task_ids.insert(task_id.clone());
                     }
                 }
-                Ok(())
-            })?;
+            }
         }
         for key in &input_roots {
             if key.family == Family::WorkExecution {
@@ -287,15 +235,10 @@ impl RuntimeMutation {
             }
         }
         {
-            let (_, records, bytes) = self.context_input_evidence_policy()?;
-            let (tasks, _selectors) = super::super::task_reads::scheduler_task_request(
-                &self.input_evidence_scope(),
+            let tasks = super::super::task_reads::scheduler_task_request(
                 &request,
                 self.tasks.as_ref().map(|tasks| tasks.coverage()),
                 Some(&recovery_source_ids),
-                &self.runtime.inner.input_evidence_budget,
-                records,
-                bytes,
             )?;
             // Explicit acquisition for this actual message's finite Task/Wait
             // addresses. Ordinary capture below never prepares on a miss.
@@ -350,95 +293,82 @@ impl RuntimeMutation {
             byte_limit,
         };
         drop(work);
-        self.prepare_owner_input_request_with_material(
-            &input_request,
-            config.recent_episode_candidates,
-            &material,
-        )
-        .await?;
-        let mut read = material.read(|| {
+        self.prepare_owner_input_request(&input_request, config.recent_episode_candidates)
+            .await?;
+        let mut read = {
             let inputs = self
                 .input_evidence
                 .as_ref()
                 .context("scheduler Input domain is unpublished")?;
             input_request.extend_admitted_roots(|| inputs.scheduler_execution_roots())?;
-            self.capture_scheduler_read_with_material(
+            self.capture_scheduler_read_with_request(
                 &request,
                 Some(&input_request),
                 Some(&recovery_source_ids),
                 now,
                 SchedulerAdapterRoot::Revalidate,
-                &material,
-            )
-        })?;
+            )?
+        };
         if let Some(source) = message.filter(|source| {
             matches!(&source.origin, MessageOrigin::System { subsystem }
                 if subsystem == "task_result_recovery")
         }) {
-            read.recovered_replies =
-                self.runtime
-                    .with_idle_read(Some(&read.state), &read.acquisition, |idle| {
-                        let mut eligible = BTreeSet::new();
-                        idle.validate_task_observation(read.tasks.revision)?;
-                        let exact = super::super::task_reads::exact_recovery_metadata(
-                            source,
-                            &read.tasks,
-                            &read.work,
-                        )?;
-                        let candidates = if let Some(exact) = exact {
-                            let mut selected = [None;
-                                crate::runtime_db::task_result_settlement::TASK_RESULT_SETTLEMENT_ADMISSION_LIMIT];
-                            selected[0] = Some(exact);
-                            selected
-                        } else {
-                            super::super::task_reads::recovery_result_candidates(
-                                &read.tasks,
-                                source.work_item_id.as_deref(),
-                            )?
-                        };
-                        idle.prepare_result_sources(
-                            candidates
-                                .iter()
-                                .flatten()
-                                .filter(|row| row.reply_message_id.is_some())
-                                .map(|row| row.result_identity.as_str()),
-                        )?;
-                        let mut source_records = [None;
-                            crate::runtime_db::task_result_settlement::TASK_RESULT_SETTLEMENT_ADMISSION_LIMIT];
-                        for (slot, metadata) in source_records.iter_mut().zip(
-                            candidates
-                                .iter()
-                                .flatten()
-                                .filter(|row| row.reply_message_id.is_some()),
-                        ) {
-                            *slot = Some(super::super::task_reads::result_record(
-                                &read.tasks,
-                                metadata,
-                            )?);
+            read.recovered_replies = self.runtime.with_idle_read(Some(&read.state), |idle| {
+                let mut eligible = BTreeSet::new();
+                idle.validate_task_observation(read.tasks.revision)?;
+                let exact = super::super::task_reads::exact_recovery_metadata(
+                    source,
+                    &read.tasks,
+                    &read.work,
+                )?;
+                let candidates = if let Some(exact) = exact {
+                    let mut selected = [None;
+                        crate::runtime_db::task_result_settlement::TASK_RESULT_SETTLEMENT_ADMISSION_LIMIT];
+                    selected[0] = Some(exact);
+                    selected
+                } else {
+                    super::super::task_reads::recovery_result_candidates(
+                        &read.tasks,
+                        source.work_item_id.as_deref(),
+                    )?
+                };
+                idle.prepare_result_sources(
+                    candidates
+                        .iter()
+                        .flatten()
+                        .filter(|row| row.reply_message_id.is_some())
+                        .map(|row| row.result_identity.as_str()),
+                )?;
+                let mut source_records = [None;
+                    crate::runtime_db::task_result_settlement::TASK_RESULT_SETTLEMENT_ADMISSION_LIMIT];
+                for (slot, metadata) in source_records.iter_mut().zip(
+                    candidates
+                        .iter()
+                        .flatten()
+                        .filter(|row| row.reply_message_id.is_some()),
+                ) {
+                    *slot = Some(super::super::task_reads::result_record(
+                        &read.tasks,
+                        metadata,
+                    )?);
+                }
+                idle.prepare_reply_source_work_records(source_records.into_iter().flatten())?;
+                for metadata in candidates.into_iter().flatten() {
+                    if metadata.reply_message_id.is_some() {
+                        let record =
+                            super::super::task_reads::result_record(&read.tasks, metadata)?;
+                        let exact_waiter = exact
+                            .is_some_and(|exact| exact.result_identity == record.result_identity);
+                        if idle.reply_source_recoverable(record)?
+                            || (exact_waiter
+                                && idle.reply_source_available_for_exact_wait(record)?)
+                        {
+                            eligible.insert(metadata.result_identity.clone());
                         }
-                        idle.prepare_reply_source_work_records(
-                            source_records.into_iter().flatten(),
-                        )?;
-                        for metadata in candidates.into_iter().flatten() {
-                            if metadata.reply_message_id.is_some() {
-                                let record =
-                                    super::super::task_reads::result_record(&read.tasks, metadata)?;
-                                let exact_waiter = exact.is_some_and(|exact| {
-                                    exact.result_identity == record.result_identity
-                                });
-                                if idle.reply_source_recoverable(record)?
-                                    || (exact_waiter
-                                        && idle.reply_source_available_for_exact_wait(record)?)
-                                {
-                                    crate::diagnostics::resource_io::admit_cloned_value(
-                                        &metadata.result_identity,
-                                    )?;
-                                    eligible.insert(metadata.result_identity.clone());
-                                }
-                            }
-                        }
-                        Ok(eligible)
-                    })?;
+                    }
+                }
+                Ok(eligible)
+            })?;
         }
         Ok(read)
     }
@@ -470,31 +400,16 @@ impl RuntimeMutation {
         now: chrono::DateTime<Utc>,
         adapter_root: SchedulerAdapterRoot<'_>,
     ) -> Result<PreparedSchedulerRead> {
-        let scope = self.input_evidence_scope();
-        let material = crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new(
-            &self.runtime.inner.input_evidence_budget,
-            &scope,
-        )?;
-        material.read(|| {
-            self.capture_scheduler_read_with_material(
-                request,
-                None,
-                None,
-                now,
-                adapter_root,
-                &material,
-            )
-        })
+        self.capture_scheduler_read_with_request(request, None, None, now, adapter_root)
     }
 
-    fn capture_scheduler_read_with_material(
+    fn capture_scheduler_read_with_request(
         &self,
         request: &WorkCaptureRequest,
         input_request: Option<&InputEvidenceLoadRequest>,
         recovery_source_ids: Option<&BTreeSet<String>>,
         now: chrono::DateTime<Utc>,
         adapter_root: SchedulerAdapterRoot<'_>,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
     ) -> Result<PreparedSchedulerRead> {
         let root = self.capture_published_root()?;
         let ordinary_request;
@@ -517,7 +432,6 @@ impl RuntimeMutation {
             recovery_source_ids,
             now,
             adapter_root,
-            material,
         )
     }
 }
@@ -558,16 +472,12 @@ impl RuntimeHandle {
         now: chrono::DateTime<Utc>,
         adapter_root: SchedulerAdapterRoot<'_>,
     ) -> Result<PreparedSchedulerRead> {
-        let scope = root
+        let _scope = root
             .work
             .as_ref()
             .ok_or(super::super::resident_work::WorkReadError::IncompleteLive)?
             .scope();
-        let material = crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new(
-            &self.inner.input_evidence_budget,
-            scope,
-        )?;
-        let read = material.read(|| {
+        let read = (|| {
             let inputs = root
                 .input_evidence
                 .as_ref()
@@ -585,9 +495,8 @@ impl RuntimeHandle {
                 None,
                 now,
                 adapter_root,
-                &material,
             )
-        })
+        })()
         .map_err(|error| {
             // A synchronous observer cannot prepare the owner; keep the typed
             // preparation debt retryable instead of leaking it as `unknown`.
@@ -663,25 +572,17 @@ impl RuntimeHandle {
         recovery_source_ids: Option<&BTreeSet<String>>,
         now: chrono::DateTime<Utc>,
         adapter_root: SchedulerAdapterRoot<'_>,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
     ) -> Result<PreparedSchedulerRead> {
-        crate::diagnostics::resource_io::admit_cloned_value(&self.inner.mutation_owner.agent_id())?;
         let scope = super::super::resident_input_evidence::InputEvidenceScope {
             agent_id: self.inner.mutation_owner.agent_id().to_owned(),
             identity_incarnation: self.inner.identity_incarnation,
         };
         // Task/Work/Input/State all come from one final publication.
-        let (_, records, bytes) = self.scheduler_input_limits()?;
-        let (task_request, task_selector_budget) =
-            super::super::task_reads::scheduler_task_request(
-                &scope,
-                request,
-                root.tasks.as_ref().map(|tasks| tasks.coverage()),
-                recovery_source_ids,
-                &self.inner.input_evidence_budget,
-                records,
-                bytes,
-            )?;
+        let task_request = super::super::task_reads::scheduler_task_request(
+            request,
+            root.tasks.as_ref().map(|tasks| tasks.coverage()),
+            recovery_source_ids,
+        )?;
         if !task_request.recovery_source_ids.is_empty() {
             let tasks = root
                 .tasks
@@ -691,13 +592,8 @@ impl RuntimeHandle {
                 .coverage()
                 .recovery_sources_prepared_at(&task_request.recovery_source_ids, Some(now))?;
         }
-        let (state, work, inputs, mut tasks) = root.capture_scheduler_task_domains(
-            &scope,
-            request,
-            input_request,
-            &task_request,
-            material,
-        )?;
+        let (state, work, inputs, mut tasks) =
+            root.capture_scheduler_task_domains(&scope, request, input_request, &task_request)?;
         // Freeze the consumer's clock in this owned view, not the resident root.
         if !task_request.recovery_source_ids.is_empty() {
             tasks.coverage.recovery_at = Some(now);
@@ -813,14 +709,12 @@ impl RuntimeHandle {
                 inputs,
                 tasks,
                 scheduling: scheduling.scheduling,
-                task_selector_budget,
             },
             request,
             queue_len,
             now,
             (has_interrupted_replay, has_queued_input, latest_error),
             &self.inner.input_evidence_budget,
-            material,
         )
     }
 }
@@ -889,12 +783,7 @@ impl RuntimeHandle {
             self.now(),
             SchedulerAdapterRoot::PreviewPublication,
         )?;
-        Self::closure_decision_from_projection(
-            &read.state,
-            &read.projection,
-            None,
-            &read.acquisition,
-        )
+        Self::closure_decision_from_projection(&read.state, &read.projection, None)
     }
 }
 
@@ -926,52 +815,44 @@ impl RuntimeMutation {
         root: &Arc<super::super::resident_state::AgentSnapshot>,
     ) -> Result<Arc<super::super::resident_state::AgentSnapshot>> {
         let observed = root.clone();
-        let material =
-            crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new_for_identity(
-                &self.runtime.inner.input_evidence_budget,
-                &root.state.id,
-                root.token.identity_incarnation,
-            )?;
         let db = &self.runtime.inner.runtime_db;
         let (identity, queue, events) = db
             .with_read_async(move |connection| {
-                material.read(|| {
-                    let tx = connection.transaction()?;
-                    let id = &observed.state.id;
-                    let facts = ContextDurableRead::new(&tx, id).scope_facts()?;
-                    anyhow::ensure!(
-                        facts.state.as_deref() == Some(observed.state.as_ref())
-                            && facts.control_revision.is_some(),
-                        "preview scheduler durable State differs from its publication"
-                    );
-                    let identity = facts
-                        .identity
-                        .context("preview scheduler identity is missing")?;
-                    anyhow::ensure!(
-                        identity.agent_id == *id
-                            && identity.incarnation == observed.token.identity_incarnation
-                            && identity.status == AgentRegistryStatus::Active
-                            && observed
-                                .identity
-                                .as_deref()
-                                .is_none_or(|published| published == &identity),
-                        "preview scheduler durable identity differs from its publication"
-                    );
-                    let queue = match observed.queue_posture {
-                        Some(queue) => queue,
-                        None => queue_posture_tx(&tx, id)?,
-                    };
-                    let events = SchedulerEventFacts::read(&tx, id)?;
-                    tx.commit()?;
-                    Ok((
-                        observed
+                let tx = connection.transaction()?;
+                let id = &observed.state.id;
+                let facts = ContextDurableRead::new(&tx, id).scope_facts()?;
+                anyhow::ensure!(
+                    facts.state.as_deref() == Some(observed.state.as_ref())
+                        && facts.control_revision.is_some(),
+                    "preview scheduler durable State differs from its publication"
+                );
+                let identity = facts
+                    .identity
+                    .context("preview scheduler identity is missing")?;
+                anyhow::ensure!(
+                    identity.agent_id == *id
+                        && identity.incarnation == observed.token.identity_incarnation
+                        && identity.status == AgentRegistryStatus::Active
+                        && observed
                             .identity
-                            .clone()
-                            .unwrap_or_else(|| Arc::new(identity)),
-                        queue,
-                        events,
-                    ))
-                })
+                            .as_deref()
+                            .is_none_or(|published| published == &identity),
+                    "preview scheduler durable identity differs from its publication"
+                );
+                let queue = match observed.queue_posture {
+                    Some(queue) => queue,
+                    None => queue_posture_tx(&tx, id)?,
+                };
+                let events = SchedulerEventFacts::read(&tx, id)?;
+                tx.commit()?;
+                Ok((
+                    observed
+                        .identity
+                        .clone()
+                        .unwrap_or_else(|| Arc::new(identity)),
+                    queue,
+                    events,
+                ))
             })
             .await?;
         db.check_read_scope()?;
@@ -1082,42 +963,6 @@ pub(crate) struct SchedulerReadDomains {
     pub inputs: super::super::resident_input_evidence::CapturedInputEvidence,
     pub tasks: super::super::resident_task::CapturedTasks,
     pub scheduling: CapturedScheduling,
-    pub task_selector_budget: Arc<BudgetViewGuard>,
-}
-
-fn retain_state_work_queue(
-    queue: super::super::resident_work::StateWorkQueue,
-    work: &CapturedWork,
-    ledger: &InputEvidenceBudgetLedger,
-) -> Result<(
-    super::super::resident_work::StateWorkQueue,
-    Arc<BudgetViewGuard>,
-)> {
-    let bytes = serialized_bytes(&(
-        &queue.current,
-        &queue.queued_blocked,
-        &queue.items,
-        &queue.current_runnable,
-        &queue.triggered_blocked,
-        &queue.queued_runnable,
-        &queue.yielded,
-        &queue.waiting_for_operator,
-        &queue.blocked,
-        &queue.completing,
-        &queue.completed_recent,
-    ))?;
-    let budget =
-        ledger.register_owned_bytes(
-            &work.scope,
-            InputMemoryCategory::Pins,
-            OwnedBytesEstimate {
-                payload_bytes: bytes.saturating_mul(2),
-                metadata_estimate_bytes: std::mem::size_of::<
-                    super::super::resident_work::StateWorkQueue,
-                >() as u64,
-            },
-        )?;
-    Ok((queue, budget))
 }
 
 pub(crate) fn derive_scheduler_read(
@@ -1126,8 +971,7 @@ pub(crate) fn derive_scheduler_read(
     queue_len: usize,
     now: chrono::DateTime<Utc>,
     metadata: (bool, bool, Option<chrono::DateTime<Utc>>),
-    ledger: &super::super::input_evidence_budget::InputEvidenceBudgetLedger,
-    material: &crate::diagnostics::resource_io::ResourceReadMaterial,
+    _ledger: &InputEvidenceBudgetLedger,
 ) -> Result<PreparedSchedulerRead> {
     let SchedulerReadDomains {
         state,
@@ -1135,7 +979,6 @@ pub(crate) fn derive_scheduler_read(
         inputs,
         tasks,
         scheduling,
-        task_selector_budget,
     } = domains;
     let scope = work.scope.clone();
     anyhow::ensure!(
@@ -1145,35 +988,14 @@ pub(crate) fn derive_scheduler_read(
             && state.id == scope.agent_id,
         "scheduler selected domains differ"
     );
-    let limits = ledger.limits();
-    let records = usize::try_from(limits.record_limit)?;
-    let bytes = usize::try_from(
-        limits
-            .history_per_agent_bytes
-            .checked_add(limits.pending_per_agent_bytes)
-            .context("scheduler byte limit overflow")?,
-    )?;
-    let triggers = scheduling.clone_trigger_records(ledger, records, bytes)?;
+    let triggers = scheduling.clone_trigger_records()?;
     let active_timers = scheduling.active_timer_count()?;
     let (has_interrupted_replay, has_queued_input, latest_error) = metadata;
     let task_refs = active_task_records(&tasks)?;
-    // Register the exact owned Task Vec before its first body clone. This
-    // guard follows the projection, independently of the selected Arc view.
-    let task_owned_budget =
-        super::super::task_reads::projection_budget(ledger, &tasks, &task_refs, 1)?;
-    crate::diagnostics::resource_io::admit_cloned_value(&task_refs)?;
     let active_tasks = task_refs.into_iter().cloned().collect::<Vec<_>>();
     let unresolved = work.unresolved_wait_conditions()?;
     let active_wait_refs = work.context_active_wait_conditions()?;
-    crate::diagnostics::resource_io::admit_cloned_value(&active_wait_refs)?;
     let active_waits = active_wait_refs.into_iter().cloned().collect::<Vec<_>>();
-    crate::diagnostics::resource_io::admit_cloned_value(&unresolved)?;
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        u64::try_from(unresolved.len())?
-            .checked_mul(std::mem::size_of::<(&str, WaitConditionRecord)>() as u64)
-            .context("scheduler activation map slots overflow")?,
-        unresolved.len(),
-    )?;
     let mut activation_waits = unresolved
         .into_iter()
         .map(|wait| (wait.id.as_str(), wait.clone()))
@@ -1184,11 +1006,6 @@ pub(crate) fn derive_scheduler_read(
         for wait in work.waits_for_task(id)? {
             if wait.status == WaitConditionStatus::Resolved && wait.kind == WaitConditionKind::Task
             {
-                crate::diagnostics::resource_io::admit_cloned_value(wait)?;
-                crate::diagnostics::resource_io::charge_owned_metadata(
-                    std::mem::size_of::<(&str, WaitConditionRecord)>() as u64,
-                    1,
-                )?;
                 activation_waits.insert(wait.id.as_str(), wait.clone());
             }
         }
@@ -1197,11 +1014,6 @@ pub(crate) fn derive_scheduler_read(
         for wait in work.waits_triggered_by(id)? {
             if wait.status == WaitConditionStatus::Resolved && wait.kind == WaitConditionKind::Task
             {
-                crate::diagnostics::resource_io::admit_cloned_value(wait)?;
-                crate::diagnostics::resource_io::charge_owned_metadata(
-                    std::mem::size_of::<(&str, WaitConditionRecord)>() as u64,
-                    1,
-                )?;
                 activation_waits.insert(wait.id.as_str(), wait.clone());
             }
         }
@@ -1224,25 +1036,11 @@ pub(crate) fn derive_scheduler_read(
     let ranked_work = work.queue_work_ranks(&state, &triggers.records)?;
     let work_selection = work.scheduler_work_selection(&state, &ranked_work)?;
     let execution_snapshot = inputs.execution_state_if_initialized()?;
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        u64::try_from(activation_waits.len())?
-            .checked_mul(std::mem::size_of::<WaitConditionRecord>() as u64)
-            .context("scheduler activation Vec slots overflow")?,
-        activation_waits.len(),
-    )?;
     let mut activation_waits = activation_waits.into_values().collect::<Vec<_>>();
     // latest_for_agent orders the canonical activation set by ID.
     activation_waits.sort_by(|left, right| left.id.cmp(&right.id));
-    let mut owned = scheduler_owned_bytes(
-        &work_selection,
-        &active_waits,
-        &activation_waits,
-        &execution_snapshot,
-    )?;
     let scheduling_posture =
         work.scheduler_work_posture(&state, has_queued_input, &ranked_work, active_waits.iter())?;
-    SchedulerProjection::admit_canonical_slots(execution_snapshot.as_ref(), material)?;
-    crate::diagnostics::resource_io::admit_cloned_value(&(&state.id, &state.current_run_id))?;
     let projection = SchedulerProjection::from_selected_observations(
         SchedulerAgentSnapshot::from_state(&state),
         queue_len,
@@ -1264,31 +1062,11 @@ pub(crate) fn derive_scheduler_read(
         &scheduling_posture,
         &active_waits,
     );
-    // Keep the retained Active Wait Vec and derived owned DTOs visible;
-    // scheduler derivation only borrows these wait bodies.
-    owned.payload_bytes = owned.payload_bytes.saturating_add(serialized_bytes(&(
-        &active_waits,
-        &scheduling_posture,
-        &advisories,
-    ))?);
     // Reuse the original window allocation, retaining only the exact last
-    // 16 bodies needed by child observability. Its capacity remains charged.
+    // 16 bodies needed by child observability.
     let mut observability_briefs = briefs;
     let omitted = observability_briefs.len().saturating_sub(16);
     observability_briefs.drain(..omitted);
-    owned.metadata_estimate_bytes = owned
-        .metadata_estimate_bytes
-        .checked_add(
-            u64::try_from(observability_briefs.capacity())?
-                .checked_mul(u64::try_from(std::mem::size_of::<
-                    Arc<super::super::resident_input_evidence::QualifiedInputEvidence>,
-                >())?)
-                .context("scheduler Brief slots overflow")?,
-        )
-        .context("scheduler Brief metadata overflow")?;
-    let budget = ledger.register_owned_bytes(&scope, InputMemoryCategory::Pins, owned)?;
-    let brief_budget =
-        ledger.register_view(&scope, InputMemoryCategory::Pins, &observability_briefs)?;
     Ok(PreparedSchedulerRead {
         state,
         projection,
@@ -1302,30 +1080,6 @@ pub(crate) fn derive_scheduler_read(
         active_waits,
         advisories,
         observability_briefs,
-        _brief_budget: brief_budget,
-        _task_selector_budget: task_selector_budget,
-        _owned_budget: budget,
-        _task_owned_budget: task_owned_budget,
-        acquisition: material.clone(),
-    })
-}
-
-fn scheduler_owned_bytes(
-    selection: &SchedulerWorkSelection,
-    active_waits: &[WaitConditionRecord],
-    waits: &[WaitConditionRecord],
-    execution: &Option<crate::domain::execution_protocol::ExecutionProtocolState>,
-) -> Result<OwnedBytesEstimate> {
-    let queue_bytes = serialized_bytes(selection)?;
-    // The scheduler consumes the selection and retains these Work bodies once.
-    let payload_bytes =
-        queue_bytes.saturating_add(serialized_bytes(&(active_waits, waits, execution))?);
-    Ok(OwnedBytesEstimate {
-        payload_bytes,
-        metadata_estimate_bytes: (std::mem::size_of::<PreparedSchedulerRead>() as u64)
-            .saturating_add(execution.as_ref().map_or(0, |state| {
-                (state.work_items.len() as u64).saturating_mul(96)
-            })),
     })
 }
 

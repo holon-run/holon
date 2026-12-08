@@ -416,7 +416,7 @@ fn v131_rolls_back_on_sqlite_read_or_write_failures() -> Result<()> {
             let tx = db.transaction()?;
             fixed_seed(&tx, "healthy", SeedCase::Healthy)?;
             tx.commit()?;
-            db.execute("DROP TABLE task_domain_seed_recovery_current", [])?;
+            db.execute("DROP TABLE IF EXISTS task_domain_seed_recovery_current", [])?;
         } else {
             db.execute_batch(
                 "INSERT INTO task_query_birth_cursors VALUES('owner',2,7);

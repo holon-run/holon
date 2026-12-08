@@ -116,7 +116,6 @@ pub(crate) struct ScopedRuntimeDbRetentionCommit {
     pub task_deltas: Vec<(
         InputEvidenceScope,
         crate::runtime::resident_task::CommittedTaskDelta,
-        Vec<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
     )>,
 }
 
@@ -1558,7 +1557,7 @@ mod tests {
         let old = timestamp(now - Duration::days(60));
         db.transaction(|tx| {
             tx.execute_batch(
-                "DROP TABLE current_read_qualification; DROP TABLE current_read_revisions;",
+                "DROP TABLE IF EXISTS current_read_qualification; DROP TABLE IF EXISTS current_read_revisions;",
             )?;
             for sequence in 1..=515_i64 {
                 tx.execute(

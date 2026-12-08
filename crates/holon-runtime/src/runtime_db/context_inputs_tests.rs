@@ -37,109 +37,76 @@ fn at(index: i64) -> chrono::DateTime<Utc> {
 }
 
 #[test]
-fn completion_legacy_borrows_selector_and_preserves_empty_failure_latch() -> Result<()> {
-    use crate::{
-        config::StateMemoryLimits,
-        diagnostics::resource_io::{charge_owned_metadata, ResourceReadMaterial},
-        runtime::{
-            input_evidence_budget::InputEvidenceBudgetLedger,
-            resident_input_evidence::InputEvidenceScope,
-        },
-    };
+fn completion_legacy_selection_matches_original_order_and_ignores_unselected_bodies() -> Result<()>
+{
     let (_dir, db) = fixture()?;
+    for (agent, work, id, text, time) in [
+        ("agent-a", "selected", "tie-a", "lower tie", 20),
+        ("agent-a", "selected", "tie-z", "canonical winner", 20),
+        ("agent-a", "selected", "newest-empty", "", 30),
+        ("agent-b", "selected", "foreign", "foreign", 40),
+        ("agent-a", "other", "unselected", "unselected", 50),
+    ] {
+        let mut record = DeliverySummaryRecord::new(agent, work, text, None, None);
+        record.id = id.into();
+        record.created_at = at(time);
+        if work == "other" {
+            record.text = "unselected".repeat(128 * 1024);
+        }
+        db.evidence().append_delivery_summary(&record)?;
+    }
     let mut connection = db.connection()?;
     let tx = connection.transaction()?;
     let read = ContextDurableRead::new(&tx, "agent-a");
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let baseline = ledger.report()?.observed_bytes;
-    let phase = ResourceReadMaterial::with_test_limits(
-        &ledger,
-        &InputEvidenceScope {
-            agent_id: "agent-a".into(),
-            identity_incarnation: 1,
-        },
-        4096,
-        64,
-    )?;
-    let header = phase.finish()?;
-    let id = "absent".repeat(32 * 1024);
-    {
-        let _active = phase.enter();
-        assert!(read
-            .completion_delivery_summaries(std::iter::once(id.as_str()))?
-            .is_empty());
-        assert!(read
-            .completion_delivery_summaries(std::iter::empty())?
-            .is_empty());
-        assert_eq!(phase.finish()?, header, "no owned selector or row");
-        assert!(charge_owned_metadata(0, 1).is_err());
-        assert!(read
-            .completion_delivery_summaries(std::iter::empty())
-            .is_err());
+    let ids = BTreeSet::from(["selected".into(), "absent".into()]);
+    let mut original = std::collections::BTreeMap::new();
+    for summary in read.delivery_summaries(usize::MAX)?.into_iter().rev() {
+        if ids.contains(&summary.work_item_id) && !summary.text.is_empty() {
+            original
+                .entry(summary.work_item_id.clone())
+                .or_insert(summary);
+        }
     }
-    assert!(phase.finish().is_err());
-    let last = phase.clone();
-    drop(phase);
-    assert!(ledger.report()?.observed_bytes > baseline);
-    drop(last);
-    assert_eq!(ledger.report()?.observed_bytes, baseline);
+    // Selection uses the canonical indexed column, not JSON extraction over
+    // unrelated history. Even SQLite need not parse that history's body.
+    tx.execute(
+        "UPDATE delivery_summaries SET payload_json='not-json' WHERE evidence_id='unselected'",
+        [],
+    )?;
+    let old_selector_error = tx
+        .query_row(
+            "SELECT evidence_id FROM delivery_summaries
+             WHERE agent_id=?1 AND json_extract(payload_json,'$.work_item_id')=?2
+             ORDER BY created_at DESC,evidence_id DESC LIMIT 1",
+            params!["agent-a", "selected"],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap_err();
+    assert!(
+        old_selector_error.to_string().contains("malformed JSON"),
+        "{old_selector_error}"
+    );
+    let selected = read.completion_delivery_summaries(ids.iter().map(String::as_str))?;
+    assert_eq!(selected.len(), 1);
+    same(selected[0].clone(), original.remove("selected").unwrap());
+    assert_eq!(selected[0].text, "canonical winner");
     Ok(())
 }
 
 #[test]
-fn completion_legacy_rejects_borrowed_payload_before_json_decode_and_uses_remaining() -> Result<()>
-{
-    use crate::{
-        config::StateMemoryLimits,
-        diagnostics::resource_io::{charge_owned_metadata, ResourceReadMaterial},
-        runtime::{
-            input_evidence_budget::InputEvidenceBudgetLedger,
-            resident_input_evidence::InputEvidenceScope,
-        },
-    };
+fn completion_legacy_rejects_malformed_selected_field() -> Result<()> {
     let (_dir, db) = fixture()?;
     let record = DeliverySummaryRecord::new("agent-a", "selected", "body", None, None);
     db.evidence().append_delivery_summary(&record)?;
     let mut connection = db.connection()?;
     connection.execute(
-        "UPDATE delivery_summaries SET payload_json=json_set(payload_json,'$.text',?1)
-         WHERE evidence_id=?2",
-        params!["x".repeat(32 * 1024), record.id],
-    )?;
-    let tx = connection.transaction()?;
-    let read = ContextDurableRead::new(&tx, "agent-a");
-    let ids = BTreeSet::from(["selected".into()]);
-    let scope = InputEvidenceScope {
-        agent_id: "agent-a".into(),
-        identity_incarnation: 1,
-    };
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope, 2 * 1024 * 1024, 8192)?;
-    {
-        let _active = phase.enter();
-        charge_owned_metadata(160 * 1024, 0)?;
-        let error = read
-            .completion_delivery_summaries(ids.iter().map(String::as_str))
-            .unwrap_err();
-        assert!(error.to_string().contains("ResourceExhausted"), "{error:#}");
-    }
-    assert!(phase.finish().is_err());
-    // A malformed selected field would fail deserialization if the reader
-    // decoded first. Low admission must still be the first error.
-    tx.execute(
         "UPDATE delivery_summaries SET payload_json=json_set(payload_json,'$.text',json(?1))
          WHERE evidence_id=?2",
         params![format!("[\"{}\"]", "x".repeat(32 * 1024)), record.id],
     )?;
-    let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope, 64 * 1024, 8192)?;
-    {
-        let _active = phase.enter();
-        let error = read
-            .completion_delivery_summaries(ids.iter().map(String::as_str))
-            .unwrap_err();
-        assert!(error.to_string().contains("ResourceExhausted"), "{error:#}");
-    }
-    drop(phase);
+    let tx = connection.transaction()?;
+    let read = ContextDurableRead::new(&tx, "agent-a");
+    let ids = BTreeSet::from(["selected".into()]);
     assert!(read
         .completion_delivery_summaries(ids.iter().map(String::as_str))
         .unwrap_err()

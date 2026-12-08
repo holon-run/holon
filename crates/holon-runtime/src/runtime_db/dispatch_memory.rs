@@ -920,7 +920,6 @@ pub(crate) use retired::{
 
 #[path = "dispatch_memory_budget.rs"]
 mod budget;
-pub(in crate::runtime_db) use budget::DispatchAuditMaterial;
 pub(crate) use budget::{AdmittedFinalWork, DispatchMemoryTransactionBudget};
 
 pub(crate) use binding::{

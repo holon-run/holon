@@ -46,25 +46,6 @@ impl OriginalCommandTaskCreation {
         &self.scope
     }
 
-    pub(in crate::runtime_db) fn original_bytes(&self) -> Result<usize> {
-        struct Counter(usize);
-        impl std::io::Write for Counter {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0 = self
-                    .0
-                    .checked_add(bytes.len())
-                    .ok_or_else(|| std::io::Error::other("Command creation size overflow"))?;
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut counter = Counter(256);
-        serde_json::to_writer(&mut counter, &self.original)?;
-        Ok(counter.0)
-    }
-
     pub(in crate::runtime_db) fn write_tx(&self, tx: &Transaction<'_>) -> Result<()> {
         validate_original(&self.original)?;
         let exists: bool = tx.query_row(
@@ -155,7 +136,7 @@ fn digest(body: &str) -> String {
     format!("{:x}", Sha256::digest(body.as_bytes()))
 }
 
-/// Charge before decoding. The source is rechecked on every ordinary read.
+/// The source is rechecked on every ordinary read.
 pub(in crate::runtime_db) fn validate_source_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
@@ -164,7 +145,6 @@ pub(in crate::runtime_db) fn validate_source_tx(
     source: &TaskRejoinSource,
     work_item_id: Option<&str>,
     task: Option<&TaskRecord>,
-    mut charge: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<()> {
     let Some(id) = source.command_creation_id() else {
         return Ok(());
@@ -173,12 +153,11 @@ pub(in crate::runtime_db) fn validate_source_tx(
         id == task_id,
         "Command creation reference differs from Task"
     );
-    let bytes: Option<usize> = tx
+    let (raw, expected): (String, String) = tx
         .query_row(
-            "SELECT length(CAST(original_task_json AS BLOB))+length(original_digest)+256
-         FROM command_task_creation_sources
-         WHERE command_creation_id=?1 AND agent_id=?2 AND identity_incarnation=?3
-           AND task_id=?4 AND rejoin_generation=?5",
+            "SELECT original_task_json,original_digest FROM command_task_creation_sources
+             WHERE command_creation_id=?1 AND agent_id=?2 AND identity_incarnation=?3
+               AND task_id=?4 AND rejoin_generation=?5",
             params![
                 id,
                 scope.agent_id,
@@ -186,26 +165,10 @@ pub(in crate::runtime_db) fn validate_source_tx(
                 task_id,
                 generation
             ],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?;
-    charge(
-        bytes.context("Command creation source is missing or from another scope/generation")?,
-        1,
-    )?;
-    let (raw, expected): (String, String) = tx.query_row(
-        "SELECT original_task_json,original_digest FROM command_task_creation_sources
-         WHERE command_creation_id=?1 AND agent_id=?2 AND identity_incarnation=?3
-           AND task_id=?4 AND rejoin_generation=?5",
-        params![
-            id,
-            scope.agent_id,
-            scope.identity_incarnation,
-            task_id,
-            generation
-        ],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+        .optional()?
+        .context("Command creation source is missing or from another scope/generation")?;
     ensure!(
         digest(&raw) == expected,
         "Command creation source digest mismatch"

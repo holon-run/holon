@@ -330,7 +330,6 @@ impl AgentProvider for ImmediateWaitContinuationProvider {
                 .unwrap();
                 return Ok(ProviderTurnResponse {
                     normalized_token_usage: None,
-                    material: Default::default(),
                     blocks: vec![ModelBlock::Text {
                         text: "Obsolete waiting report.".into(),
                     }],
@@ -424,7 +423,6 @@ impl AgentProvider for ImmediateWaitContinuationProvider {
         };
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 10,
@@ -1668,7 +1666,6 @@ impl AgentProvider for StablePrefixDiagnosticsProvider {
     async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "done".into(),
             }],
@@ -1829,7 +1826,6 @@ impl AgentProvider for PickThenExecProvider {
         }
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![
                 ModelBlock::ToolUse {
                     id: "pick-target".into(),
@@ -2495,7 +2491,6 @@ impl AgentProvider for InboxHintDuringWaitProvider {
         };
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 10,
@@ -3268,7 +3263,6 @@ impl AgentProvider for PickThenSilentOperatorWaitProvider {
                 .expect("target work item id must be set before the turn");
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::Text {
                         text: "Focusing the WorkItem before waiting.".into(),
@@ -3306,7 +3300,6 @@ impl AgentProvider for PickThenSilentOperatorWaitProvider {
         }
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "Waiting for the operator decision.".into(),
             }],
@@ -6685,7 +6678,6 @@ fn turn_event_attempt(
 fn turn_event_response(text: &str) -> ProviderTurnResponse {
     ProviderTurnResponse {
         normalized_token_usage: None,
-        material: Default::default(),
         blocks: vec![ModelBlock::Text { text: text.into() }],
         stop_reason: Some("end_turn".into()),
         input_tokens: 1,

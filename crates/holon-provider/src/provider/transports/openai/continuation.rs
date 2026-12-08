@@ -9,7 +9,6 @@ pub struct OpenAiContinuationState {
 
 #[derive(Debug)]
 pub struct OpenAiProviderWindow {
-    pub material: crate::provider::ProviderRequestMaterial,
     pub response_id: Option<String>,
     pub request_shape: OpenAiRequestShape,
     pub items: Vec<Value>,
@@ -28,7 +27,6 @@ pub struct OpenAiRequestShape {
 
 #[derive(Debug)]
 pub struct OpenAiRequestPlan {
-    pub material: crate::provider::ProviderRequestMaterial,
     pub body: Value,
     pub fallback_replay: Option<(Value, Vec<Value>)>,
     pub scope: Option<ContinuationScopeId>,
@@ -56,39 +54,6 @@ pub(super) struct OpenAiContinuationMismatchDiagnostics {
 
 pub(super) fn continuation_scope(request: &ProviderTurnRequest) -> Option<ContinuationScopeId> {
     request.continuation_scope_id.clone()
-}
-
-pub(super) fn admit_openai_window_header(
-    material: &crate::provider::ProviderRequestMaterial,
-) -> Result<()> {
-    material.read(|| {
-        crate::resource_io::charge_owned_metadata(
-            (std::mem::size_of::<OpenAiProviderWindow>() + 2 * std::mem::size_of::<usize>()) as u64,
-            1,
-        )?;
-        Ok(())
-    })
-}
-
-pub(super) fn admit_openai_request_shape(
-    body: &Value,
-    request: &ProviderTurnRequest,
-    excluded: &[&str],
-) -> Result<()> {
-    request.material.read(|| {
-        use crate::resource_io::admit_cloned_value;
-        admit_cloned_value(&request.prompt_frame)?;
-        if let Some(object) = body.as_object() {
-            for (key, value) in object {
-                if !excluded.contains(&key.as_str()) {
-                    admit_cloned_value(&(key, value))?;
-                }
-            }
-        } else {
-            admit_cloned_value(body)?;
-        }
-        Ok(())
-    })
 }
 
 pub(super) fn request_shape_hash(request_shape: &OpenAiRequestShape) -> String {

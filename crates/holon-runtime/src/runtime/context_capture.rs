@@ -437,12 +437,6 @@ impl RuntimeHandle {
                 && state.id == scope.agent_id,
             "context Task publication differs"
         );
-        // Start the same phase before Current request keys or recovery decoding.
-        // Only synchronous constructors enter it; preparation awaits never do.
-        let resource_material = crate::diagnostics::resource_io::ResourceReadMaterial::new(
-            &self.inner.input_evidence_budget,
-            scope,
-        )?;
         // Freeze Ready resources before the remaining domain preparation. Later
         // writes block new captures, while this admitted immutable read survives.
         #[cfg(test)]
@@ -460,12 +454,8 @@ impl RuntimeHandle {
                 .await;
         }
         let resource_token = root.token;
-        let observation = self.capture_context_resources_from_root(
-            &state,
-            &root,
-            &config_version,
-            &resource_material,
-        )?;
+        let observation =
+            self.capture_context_resources_from_root(&state, &root, &config_version)?;
         drop(root);
 
         #[cfg(test)]
@@ -488,40 +478,25 @@ impl RuntimeHandle {
             &state,
             fallback_model,
             scope,
-            &resource_material,
         )?;
-        let config = resource_material.read(|| {
-            // All other ContextConfig fields are scalar stack values.
-            crate::diagnostics::resource_io::admit_cloned_value(
-                &config_version.base_context_config.callback_base_url,
-            )?;
-            let mut config = config_version.base_context_config.clone();
-            if config_version.provider_reconfig.is_some() {
-                let policy = &model.model.resolved_policy;
-                config.prompt_budget_estimated_tokens = policy.prompt_budget_estimated_tokens;
-                config.compaction_trigger_estimated_tokens =
-                    policy.compaction_trigger_estimated_tokens;
-                config.compaction_keep_recent_estimated_tokens =
-                    policy.compaction_keep_recent_estimated_tokens;
-            }
+        let mut config = config_version.base_context_config.clone();
+        if config_version.provider_reconfig.is_some() {
+            let policy = &model.model.resolved_policy;
+            config.prompt_budget_estimated_tokens = policy.prompt_budget_estimated_tokens;
+            config.compaction_trigger_estimated_tokens = policy.compaction_trigger_estimated_tokens;
+            config.compaction_keep_recent_estimated_tokens =
+                policy.compaction_keep_recent_estimated_tokens;
+        }
+        config.prompt_budget_estimated_tokens = config
+            .prompt_budget_estimated_tokens
+            .checked_sub(crate::prompt::time::RUNTIME_TIME_RESERVED_TOKENS)
+            .ok_or_else(|| anyhow!("context budget cannot reserve runtime time"))?;
+        if let Some(admission) = admission {
             config.prompt_budget_estimated_tokens = config
                 .prompt_budget_estimated_tokens
-                .checked_sub(crate::prompt::time::RUNTIME_TIME_RESERVED_TOKENS)
-                .ok_or_else(|| anyhow!("context budget cannot reserve runtime time"))?;
-            if let Some(admission) = admission {
-                config.prompt_budget_estimated_tokens = config
-                    .prompt_budget_estimated_tokens
-                    .min(admission.token_budget);
-            }
-            Ok(config)
-        })?;
-        let (task_request, _task_selector_budget) = context_task_request(
-            &metadata.tasks,
-            &state,
-            &self.inner.input_evidence_budget,
-            record_limit,
-            byte_limit,
-        )?;
+                .min(admission.token_budget);
+        }
+        let task_request = context_task_request(&metadata.tasks, &state, record_limit, byte_limit)?;
         drop(metadata);
         if let ContextPublication::Reserved(owner) = &mut publication {
             capture_mode
@@ -533,32 +508,17 @@ impl RuntimeHandle {
         }
         let planned_tasks =
             capture_context_tasks(publication.root()?.as_ref(), &task_request, scope)?.tasks;
-        let work_request = {
-            let _resource_io = resource_material.enter();
-            crate::diagnostics::resource_io::admit_cloned_value(&(
-                &state.current_work_item_id,
-                state
-                    .current_execution_binding
-                    .as_ref()
-                    .and_then(|binding| binding.work_item_id.as_ref()),
-            ))?;
-            let mut request = context_work_capture_request(&state);
-            if let Some(id) = admission.and_then(|plan| plan.work_item_id) {
-                crate::diagnostics::resource_io::admit_cloned_value(&id)?;
-                request
-                    .mandatory_roots
-                    .insert(WorkKey::new(WorkFamily::Work, id));
-            }
-            request
-        };
+        let mut work_request = context_work_capture_request(&state);
+        if let Some(id) = admission.and_then(|plan| plan.work_item_id) {
+            work_request
+                .mandatory_roots
+                .insert(WorkKey::new(WorkFamily::Work, id));
+        }
         if let ContextPublication::Reserved(owner) = &mut publication {
             capture_mode
                 .measure(
                     Stage::WorkPreparation,
-                    owner.prepare_owner_work_request_with_material(
-                        &work_request,
-                        &resource_material,
-                    ),
+                    owner.prepare_owner_work_request(&work_request),
                 )
                 .await?;
         }
@@ -571,20 +531,16 @@ impl RuntimeHandle {
             capture_mode
                 .measure(
                     Stage::SchedulingPreparation,
-                    owner.prepare_owner_scheduling_request_with_material(
+                    owner.prepare_owner_scheduling_request(
                         &super::resident_scheduling::SchedulingCaptureRequest::current(),
-                        &resource_material,
                     ),
                 )
                 .await?;
         }
         let root = publication.root()?;
-        let planned_scheduling = {
-            let _resource_io = resource_material.enter();
-            match &publication {
-                ContextPublication::Ready(_) => root.capture_context_scheduling_plan(scope)?,
-                ContextPublication::Reserved(owner) => owner.capture_context_scheduling_plan()?,
-            }
+        let planned_scheduling = match &publication {
+            ContextPublication::Ready(_) => root.capture_context_scheduling_plan(scope)?,
+            ContextPublication::Reserved(owner) => owner.capture_context_scheduling_plan()?,
         };
         let planned_work = root
             .work
@@ -599,14 +555,9 @@ impl RuntimeHandle {
             "context Scheduling publication differs"
         );
         let planned_scheduling_revision = planned_scheduling.read.scheduling.revision;
-        let owned_triggers = planned_scheduling.read.scheduling.clone_trigger_records(
-            &self.inner.input_evidence_budget,
-            record_limit,
-            byte_limit,
-        )?;
+        let owned_triggers = planned_scheduling.read.scheduling.clone_trigger_records()?;
         let triggers = &owned_triggers.records;
-        let projection =
-            planned_work.context_work_queue_with_material(state, triggers, &resource_material)?;
+        let projection = planned_work.context_work_queue(state, triggers)?;
         let bound_work = admission
             .map(|plan| plan.work_item_id)
             .unwrap_or_else(|| {
@@ -622,58 +573,43 @@ impl RuntimeHandle {
             admission.and_then(|plan| plan.work_item_id).is_none() || bound_work.is_some(),
             "planned context owner is missing from the qualified Work capture"
         );
-        let (completion_work_ids, mut input_request) = {
-            let _resource_io = resource_material.enter();
-            let ids = completion_work_item_ids(bound_work.as_ref(), &projection)?;
-            let request = context_input_evidence_request_for_plan(
-                state,
-                (require_execution || admission.is_some()).then_some(message),
-                &config,
-                history_policy,
-                mandatory_roots,
-                record_limit,
-                byte_limit,
-                admission,
-            )?;
-            (ids, request)
-        };
-        let pending_task_sources = pending_task_input_roots(
-            &planned_tasks,
+        let completion_work_ids = completion_work_item_ids(bound_work.as_ref(), &projection)?;
+        let mut input_request = context_input_evidence_request_for_plan(
             state,
-            &message.id,
-            &self.inner.input_evidence_budget,
+            (require_execution || admission.is_some()).then_some(message),
+            &config,
+            history_policy,
+            mandatory_roots,
             record_limit,
             byte_limit,
+            admission,
         )?;
+        let pending_task_sources = pending_task_input_roots(&planned_tasks, state, &message.id)?;
         input_request
             .mandatory_roots
             .extend(pending_task_sources.roots);
         // Completion is its own owning path. Ordinary mandatory roots retain
         // their strict meaning even when they name the same Brief or source.
-        {
-            let _resource_io = resource_material.enter();
-            input_request.selected_completion_brief_ids =
-                selected_completion_brief_ids(&planned_work, &completion_work_ids)?;
-        }
+        input_request.selected_completion_brief_ids =
+            selected_completion_brief_ids(&planned_work, &completion_work_ids)?;
         let completion_deliveries = if let ContextPublication::Reserved(owner) = &mut publication {
-            let deliveries = capture_mode
-                .measure(
-                    Stage::CompletionDeliveryPreparation,
-                    Box::pin(owner.prepare_owner_completion_deliveries(
-                        &planned_work,
-                        &completion_work_ids,
-                        &resource_material,
-                    )),
-                )
-                .await?;
+            let deliveries =
+                capture_mode
+                    .measure(
+                        Stage::CompletionDeliveryPreparation,
+                        Box::pin(owner.prepare_owner_completion_deliveries(
+                            &planned_work,
+                            &completion_work_ids,
+                        )),
+                    )
+                    .await?;
             // The owner adds the scheduler policy without changing the prompt selection.
             capture_mode
                 .measure(
                     Stage::InputPreparation,
-                    owner.prepare_owner_input_request_with_material(
+                    owner.prepare_owner_input_request(
                         &input_request,
                         config.recent_episode_candidates,
-                        &resource_material,
                     ),
                 )
                 .await?;
@@ -699,13 +635,11 @@ impl RuntimeHandle {
             &input_request,
             &work_request,
             &task_request,
-            &resource_material,
             planned_scheduling,
         )?;
         if root.token != resource_token {
             // Preparation can publish a different Work selection after resources
             // were pinned. Revalidate only the inputs to the physical observation.
-            let _io = resource_material.enter();
             let source =
                 self.context_resource_source_with_root(&root.state, &config_version, &root)?;
             if &source != observation.source() {
@@ -761,11 +695,10 @@ impl RuntimeHandle {
         };
         anyhow::ensure!(
             resident.scope == planned_tasks.scope,
-            "context request material scope differs"
+            "context request scope differs"
         );
 
         let execution = capture_mode.measure_sync(Stage::WorkspacePublication, || {
-            let _resource_io = resource_material.enter();
             self.inner.runtime_db.with_workspace_context(|context| {
                 workspace::execution_snapshot_from_workspace_context(
                     &state.execution_profile,
@@ -777,27 +710,23 @@ impl RuntimeHandle {
         })?;
 
         let admission_source_matches = if admission.is_some() {
-            resource_material.read(|| {
-                let Some(original) = resident.lookup_borrowed(Family::Message, &message.id)? else {
-                    return Ok(false);
-                };
+            if let Some(original) = resident.lookup_borrowed(Family::Message, &message.id)? {
                 let super::resident_input_evidence::PreparedInputEvidence::Message(original) =
                     &original.record
                 else {
                     anyhow::bail!("admission source differs from its captured Message key");
                 };
-                Ok(
-                    super::input_consumption::projection::input_projection_source_matches(
-                        original, message,
-                    ),
+                super::input_consumption::projection::input_projection_source_matches(
+                    original, message,
                 )
-            })?
+            } else {
+                false
+            }
         } else {
             false
         };
         let acquisition_timer = crate::diagnostics::attribution::CONTEXT_ACQUIRE.start();
         let acquired = capture_mode.measure_sync(Stage::ResidentCapture, || {
-            let _resource_io = resource_material.enter();
             let scheduling = captured
                 .scheduling
                 .as_ref()
@@ -828,12 +757,7 @@ impl RuntimeHandle {
             )
         })?;
 
-        let snapshot = {
-            let _resource_io = resource_material.enter();
-            let snapshot = acquired.observe_loaded(observation.clone(), resource_material.guard()?);
-            resource_material.finish()?;
-            snapshot?
-        };
+        let snapshot = acquired.observe_loaded(observation.clone())?;
         drop(acquisition_timer);
         #[cfg(test)]
         if self
@@ -871,7 +795,6 @@ impl RuntimeHandle {
             identity,
             material: crate::prompt::ResourcePromptMaterial {
                 observation,
-                allocation: Some(resource_material.guard()?),
                 model: Some(model),
             },
             tools,
@@ -1034,22 +957,9 @@ fn context_input_evidence_request_for_plan(
     if let Some(message) = message {
         anyhow::ensure!(message.agent_id == state.id, "context input agent mismatch");
     }
-    crate::diagnostics::resource_io::admit_cloned_value(&(
-        message.map(|message| &message.id),
-        &state.current_execution_binding,
-    ))?;
     let mut recovery = false;
     if let Some(message) = message {
         mandatory_roots.insert(InputEvidenceKey::new(Family::Message, &message.id));
-        if super::turn::TurnModelSelection::message_has_provider_recovery_provenance(message) {
-            if let Some(directive) = message
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("provider_recovery"))
-            {
-                crate::diagnostics::resource_io::admit_serialized_value(directive)?;
-            }
-        }
         if let Some((turn_id, message_id, _)) = provider_recovery::continuity_sources(message)? {
             recovery = true;
             mandatory_roots.insert(InputEvidenceKey::new(Family::Turn, turn_id));
@@ -1071,7 +981,7 @@ fn context_input_evidence_request_for_plan(
             mandatory_roots.insert(InputEvidenceKey::new(Family::WorkExecution, work_item_id));
         }
     }
-    let windows = [
+    let mut windows = vec![
         InputWindowRequest {
             selector: InputWindowSelector::GlobalTurns,
             limit: config.recent_messages + 1,
@@ -1093,8 +1003,6 @@ fn context_input_evidence_request_for_plan(
             limit: 1,
         },
     ];
-    crate::diagnostics::resource_io::admit_cloned_value(&windows)?;
-    let mut windows = Vec::from(windows);
     let work_item_id = if let Some(admission) = admission {
         admission.work_item_id
     } else if let Some(binding) = &state.current_execution_binding {
@@ -1105,7 +1013,6 @@ fn context_input_evidence_request_for_plan(
         state.current_work_item_id.as_deref()
     };
     if let (Some(work_item_id), Some(limit)) = (work_item_id, history.work_item_scoped_window) {
-        crate::diagnostics::resource_io::admit_cloned_value(&work_item_id)?;
         windows.push(InputWindowRequest {
             selector: InputWindowSelector::OwnerTurns {
                 owner: TurnOwner::WorkItem {
@@ -1374,10 +1281,6 @@ mod tests {
             published.state.as_ref()
         ));
         assert!(Arc::ptr_eq(
-            prepared.snapshot.resource_allocation().unwrap(),
-            prepared.material.allocation.as_ref().unwrap(),
-        ));
-        assert!(Arc::ptr_eq(
             prepared.snapshot.resident_resources().unwrap(),
             &prepared.material.observation,
         ));
@@ -1420,7 +1323,6 @@ mod tests {
             observations: BTreeMap::new(),
             records: Vec::new(),
             budget: None,
-            budget_views: Vec::new(),
         };
         assert!(validate_work_selection(&work(1), &work(2))
             .unwrap_err()
@@ -1499,183 +1401,6 @@ mod tests {
             request.mandatory_roots.is_empty(),
             "synthetic preview text is not a durable Message"
         );
-    }
-
-    #[cfg(holon_lib_test_shard = "a")]
-    #[test]
-    fn current_request_rejects_large_binding_before_key_construction() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits,
-            diagnostics::resource_io::ResourceReadMaterial,
-            runtime::{
-                input_evidence_budget::InputEvidenceBudgetLedger,
-                resident_input_evidence::InputEvidenceScope,
-            },
-        };
-        let mut state = AgentState::new("context-capture");
-        state.current_execution_binding = Some(crate::types::WorkItemExecutionBinding {
-            source_message_id: "x".repeat(4096),
-            turn_id: "turn".into(),
-            work_item_id: None,
-            activation_id: None,
-            admission_provenance: None,
-            owner: None,
-            claimed_work_revision: None,
-        });
-        let build = || {
-            context_input_evidence_request(
-                &state,
-                None,
-                &context_config(),
-                ContextHistoryPreparation::default(),
-                BTreeSet::new(),
-                65536,
-                64 * 1024 * 1024,
-            )
-        };
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let phase = ResourceReadMaterial::with_test_limits(
-            &ledger,
-            &InputEvidenceScope {
-                agent_id: state.id.clone(),
-                identity_incarnation: 1,
-            },
-            20_000,
-            65536,
-        )?;
-        {
-            let _active = phase.enter();
-            let error = build().unwrap_err();
-            assert!(error.to_string().contains("ResourceExhausted"));
-        }
-        assert!(phase.finish().is_err());
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        let request = build()?;
-        assert!(request.mandatory_roots.contains(&InputEvidenceKey::new(
-            Family::Message,
-            state
-                .current_execution_binding
-                .as_ref()
-                .unwrap()
-                .source_message_id
-                .clone(),
-        )));
-        Ok(())
-    }
-
-    #[cfg(holon_lib_test_shard = "a")]
-    #[test]
-    fn current_request_admits_recovery_value_before_clone_and_decode() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits,
-            diagnostics::resource_io::ResourceReadMaterial,
-            runtime::{
-                input_evidence_budget::InputEvidenceBudgetLedger,
-                resident_input_evidence::InputEvidenceScope,
-            },
-            types::{AdmissionContext, MessageDeliverySurface},
-        };
-        let state = AgentState::new("context-capture");
-        let mut message = MessageEnvelope::new(
-            &state.id,
-            MessageKind::InternalFollowup,
-            MessageOrigin::System {
-                subsystem: "model_lineage_recovery".into(),
-            },
-            AuthorityClass::RuntimeInstruction,
-            Priority::Normal,
-            MessageBody::Text {
-                text: String::new(),
-            },
-        );
-        message.delivery_surface = Some(MessageDeliverySurface::RuntimeSystem);
-        message.admission_context = Some(AdmissionContext::RuntimeOwned);
-        message.metadata = Some(serde_json::json!({"provider_recovery": "x".repeat(4096)}));
-        let build = || {
-            context_input_evidence_request(
-                &state,
-                Some(&message),
-                &context_config(),
-                ContextHistoryPreparation::default(),
-                BTreeSet::new(),
-                65536,
-                64 * 1024 * 1024,
-            )
-        };
-        assert!(build().unwrap_err().to_string().contains("invalid type"));
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let phase = ResourceReadMaterial::with_test_limits(
-            &ledger,
-            &InputEvidenceScope {
-                agent_id: state.id.clone(),
-                identity_incarnation: 1,
-            },
-            20_000,
-            65536,
-        )?;
-        {
-            let _active = phase.enter();
-            assert!(build()
-                .unwrap_err()
-                .to_string()
-                .contains("ResourceExhausted"));
-        }
-        assert!(phase.finish().is_err());
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
-    }
-
-    #[cfg(holon_lib_test_shard = "a")]
-    #[test]
-    fn current_request_acquisition_clone_uses_the_constructor_phase_remainder() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits,
-            diagnostics::resource_io::{admit_cloned_value, ResourceReadMaterial},
-            runtime::{
-                input_evidence_budget::InputEvidenceBudgetLedger,
-                resident_input_evidence::InputEvidenceScope,
-            },
-        };
-        let state = AgentState::new("context-capture");
-        let build = || {
-            context_input_evidence_request(
-                &state,
-                None,
-                &context_config(),
-                ContextHistoryPreparation::default(),
-                BTreeSet::new(),
-                65536,
-                64 * 1024 * 1024,
-            )
-        };
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let scope = InputEvidenceScope {
-            agent_id: state.id.clone(),
-            identity_incarnation: 1,
-        };
-        let phase = ResourceReadMaterial::new(&ledger, &scope)?;
-        {
-            let _active = phase.enter();
-            let request = build()?;
-            admit_cloned_value(&request)?;
-        }
-        let (bytes, records) = phase.finish()?;
-        drop(phase);
-        let exact = ResourceReadMaterial::with_test_limits(&ledger, &scope, bytes, records)?;
-        {
-            let _active = exact.enter();
-            let request = build()?;
-            admit_cloned_value(&request)?;
-            let acquisition = request.clone();
-            assert_eq!(acquisition.windows.len(), request.windows.len());
-            assert!(admit_cloned_value(&request).is_err());
-        }
-        assert!(exact.finish().is_err());
-        drop(exact);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
     }
 
     #[cfg(holon_lib_test_shard = "a")]
@@ -2372,48 +2097,9 @@ mod tests {
 mod resource_read_tests {
     use super::*;
     use crate::{
-        config::StateMemoryLimits,
-        diagnostics::resource_io::ResourceReadMaterial,
         host::RuntimeHost,
-        runtime::{
-            input_evidence_budget::InputEvidenceBudgetLedger,
-            resident_input_evidence::InputEvidenceScope,
-            tests::support::{context_config, StubProvider},
-        },
+        runtime::tests::support::{context_config, StubProvider},
     };
-
-    fn resource_phase(
-        identity: &AgentIdentityView,
-        bytes: u64,
-        records: u64,
-    ) -> Result<(InputEvidenceBudgetLedger, ResourceReadMaterial)> {
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits {
-            history_per_agent_bytes: bytes - 1,
-            pending_per_agent_bytes: 1,
-            record_limit: records,
-            ..Default::default()
-        })?;
-        let material = ResourceReadMaterial::with_test_limits(
-            &ledger,
-            &InputEvidenceScope {
-                agent_id: identity.agent_id.clone(),
-                identity_incarnation: identity.incarnation,
-            },
-            bytes,
-            usize::try_from(records)?,
-        )?;
-        Ok((ledger, material))
-    }
-
-    fn assert_resource_quota(error: &anyhow::Error) {
-        let descriptor = crate::runtime_error::describe_runtime_error(error);
-        assert_eq!(
-            descriptor.domain,
-            crate::runtime_error::RuntimeErrorDomain::Io
-        );
-        assert_eq!(descriptor.code, "context_resource_exhausted", "{error:#}");
-        assert!(descriptor.retryable);
-    }
 
     async fn resource_host() -> Result<(tempfile::TempDir, RuntimeHost, RuntimeHandle)> {
         let home = tempfile::tempdir()?;
@@ -3039,232 +2725,6 @@ mod resource_read_tests {
     }
 
     #[tokio::test]
-    async fn actual_runtime_shared_registry_preserves_cache_on_cold_and_changed_scan_quota(
-    ) -> Result<()> {
-        let (_home, host, runtime) = resource_host().await?;
-        let identity = runtime.agent_identity_view().await?;
-        let state = runtime.inner.agent.lock().await.state.clone();
-        let root = runtime.agent_home().join("skills");
-        let skill = root.join("sample/SKILL.md");
-        let retained = root.join("retained/SKILL.md");
-        std::fs::create_dir_all(skill.parent().unwrap())?;
-        std::fs::create_dir_all(retained.parent().unwrap())?;
-        std::fs::write(
-            &retained,
-            "---\nname: Retained\ndescription: unchanged\n---",
-        )?;
-        std::fs::File::create(&skill)?.set_len(128 * 1024)?;
-        let registry = host.skills_registry();
-        let original_catalog = registry.read().await.catalog();
-        let original_roots = registry.read().await.roots().to_vec();
-
-        // Exercise the actual host-bridge sync, not a separate registry helper.
-        for (bytes, records) in [(4096, 16_384), (512 * 1024, 64), (512 * 1024, 16_384)] {
-            let (ledger, phase) = resource_phase(&identity, bytes, records)?;
-            let error = runtime
-                .skills_runtime_view_for_state_with_material(&state, &identity, Some(&phase))
-                .await
-                .err()
-                .expect("cold fingerprint/optional file quota must fail the Runtime read");
-            assert_resource_quota(&error);
-            assert_resource_quota(&phase.finish().unwrap_err());
-            drop(phase);
-            assert_eq!(registry.read().await.catalog(), original_catalog);
-            assert_eq!(registry.read().await.roots(), original_roots);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
-        }
-
-        std::fs::write(&skill, "---\nname: Sample\ndescription: original\n---")?;
-        let (ledger, phase) = resource_phase(&identity, 64 * 1024 * 1024, 65_536)?;
-        let view = runtime
-            .skills_runtime_view_for_state_with_material(&state, &identity, Some(&phase))
-            .await?;
-        assert_eq!(view.discoverable_skills.len(), 2);
-        drop((view, phase));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        registry.write().await.record_watcher_started(&root);
-        let original_catalog = registry.read().await.catalog();
-        let original_roots = registry.read().await.roots().to_vec();
-
-        for oversized in [false, true] {
-            if oversized {
-                // The reader normally skips this error; its quota latch must win.
-                std::fs::write(&skill, vec![0xff; 128 * 1024])?;
-            }
-            let bytes = if oversized { 512 * 1024 } else { 4096 };
-            let (ledger, phase) = resource_phase(&identity, bytes, 16_384)?;
-            let error = runtime
-                .skills_runtime_view_for_state_with_material(&state, &identity, Some(&phase))
-                .await
-                .err()
-                .expect("fingerprint None or an optional omission must not install a candidate");
-            assert_resource_quota(&error);
-            assert_resource_quota(&phase.finish().unwrap_err());
-            drop(phase);
-            assert_eq!(registry.read().await.catalog(), original_catalog);
-            assert_eq!(registry.read().await.roots(), original_roots);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
-        }
-
-        // A fresh normal scope sees the changed input, rather than a poisoned cache.
-        std::fs::write(&skill, "---\nname: Sample\ndescription: recovered\n---")?;
-        let (ledger, phase) = resource_phase(&identity, 64 * 1024 * 1024, 65_536)?;
-        let view = runtime
-            .skills_runtime_view_for_state_with_material(&state, &identity, Some(&phase))
-            .await?;
-        assert_eq!(view.discoverable_skills.len(), 2);
-        assert!(view
-            .discoverable_skills
-            .iter()
-            .any(|entry| entry.name == "Sample" && entry.description == "recovered"));
-        drop((view, phase));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-
-        // Ordinary invalid UTF-8 is still skipped, without retaining stale entries.
-        std::fs::write(&skill, [0xff])?;
-        let (ledger, phase) = resource_phase(&identity, 64 * 1024 * 1024, 65_536)?;
-        let view = runtime
-            .skills_runtime_view_for_state_with_material(&state, &identity, Some(&phase))
-            .await?;
-        assert_eq!(view.discoverable_skills.len(), 1);
-        assert_eq!(view.discoverable_skills[0].name, "Retained");
-        assert!(registry.read().await.roots().iter().any(|registration| {
-            registration.root_path == root
-                && matches!(
-                    registration.scan_status,
-                    crate::types::SkillRootScanStatus::Scanned { .. }
-                )
-        }));
-        drop((view, phase));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn actual_runtime_shared_registry_two_root_sync_is_atomic_on_late_quota() -> Result<()> {
-        let (_home, host, runtime) = resource_host().await?;
-        let identity = runtime.agent_identity_view().await?;
-        let state = runtime.inner.agent.lock().await.state.clone();
-        let roots = crate::skills::base::SKILL_ROOT_SUFFIXES
-            .iter()
-            .take(2)
-            .map(|suffix| runtime.agent_home().join(suffix))
-            .collect::<Vec<_>>();
-        let write = |root: &Path, name: &str, description: &str| -> Result<()> {
-            let path = root.join("sample/SKILL.md");
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            std::fs::write(
-                path,
-                format!("---\nname: {name}\ndescription: {description}\n---"),
-            )?;
-            Ok(())
-        };
-        write(&roots[0], "First", "original")?;
-        write(&roots[1], "Second", "original")?;
-        let initial = runtime
-            .skills_runtime_view_for_state(&state, &identity)
-            .await?;
-        assert!(initial.catalog_only_roots.is_empty());
-        assert_eq!(initial.discoverable_skills.len(), 2);
-        let registry = host.skills_registry();
-        // The test-only snapshot equality includes the private fingerprint map.
-        let before = registry.read().await.clone();
-        assert_eq!(before.roots().len(), 2);
-        write(&roots[0], "First", "valid changed first root")?;
-        std::fs::File::create(roots[1].join("sample/SKILL.md"))?.set_len(2 * 1024 * 1024)?;
-
-        // Verify the first changed root fits on its own, without using this copy
-        // in the production path or charging an entire registry clone.
-        let first = before.roots()[0].clone();
-        let mut first_only = before.clone();
-        let (ledger, phase) = resource_phase(&identity, 1024 * 1024, 65_536)?;
-        {
-            let _entry = phase.enter();
-            first_only.sync_effective_roots([first])?;
-        }
-        phase.finish()?;
-        assert!(first_only.catalog().iter().any(|entry| {
-            entry.name == "First" && entry.description == "valid changed first root"
-        }));
-        drop((first_only, phase));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-
-        let (ledger, phase) = resource_phase(&identity, 1024 * 1024, 65_536)?;
-        let error = runtime
-            .skills_runtime_view_for_state_with_material(&state, &identity, Some(&phase))
-            .await
-            .err()
-            .expect("the second effective root must exhaust this material");
-        assert_resource_quota(&error);
-        assert_resource_quota(&phase.finish().unwrap_err());
-        drop(phase);
-        assert_eq!(
-            *registry.read().await,
-            before,
-            "roots, catalog and fingerprints"
-        );
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-
-        write(&roots[1], "Second", "recovered second root")?;
-        let view = runtime
-            .skills_runtime_view_for_state(&state, &identity)
-            .await?;
-        assert!(view.discoverable_skills.iter().any(|entry| {
-            entry.name == "First" && entry.description == "valid changed first root"
-        }));
-        assert!(view.discoverable_skills.iter().any(|entry| {
-            entry.name == "Second" && entry.description == "recovered second root"
-        }));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn actual_runtime_shared_registry_preserves_warm_catalog_on_clone_quota() -> Result<()> {
-        let (_home, host, runtime) = resource_host().await?;
-        let identity = runtime.agent_identity_view().await?;
-        let state = runtime.inner.agent.lock().await.state.clone();
-        let skill = runtime.agent_home().join("skills/sample/SKILL.md");
-        std::fs::create_dir_all(skill.parent().unwrap())?;
-        std::fs::write(
-            &skill,
-            format!(
-                "---\nname: Sample\ndescription: {}\n---",
-                "x".repeat(128 * 1024)
-            ),
-        )?;
-        let (ledger, phase) = resource_phase(&identity, 64 * 1024 * 1024, 65_536)?;
-        let original = runtime
-            .skills_runtime_view_for_state_with_material(&state, &identity, Some(&phase))
-            .await?
-            .discoverable_skills;
-        assert_eq!(original.len(), 1);
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        let registry = host.skills_registry();
-        let original_roots = registry.read().await.roots().to_vec();
-        let (ledger, phase) = resource_phase(&identity, 512 * 1024, 16_384)?;
-        let error = runtime
-            .skills_runtime_view_for_state_with_material(&state, &identity, Some(&phase))
-            .await
-            .err()
-            .expect("unchanged cached entries must be admitted before cloning");
-        assert_resource_quota(&error);
-        assert_resource_quota(&phase.finish().unwrap_err());
-        drop(phase);
-        assert_eq!(registry.read().await.catalog(), *original);
-        assert_eq!(registry.read().await.roots(), original_roots);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        let (ledger, phase) = resource_phase(&identity, 64 * 1024 * 1024, 65_536)?;
-        let recovered = runtime
-            .skills_runtime_view_for_state_with_material(&state, &identity, Some(&phase))
-            .await?;
-        assert_eq!(recovered.discoverable_skills, original);
-        drop((recovered, phase));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn loaded_context_trigger_copy_keeps_original_phase_through_prompt_consumption(
     ) -> Result<()> {
         let (_home, host, runtime) = resource_host().await?;
@@ -3277,50 +2737,27 @@ mod resource_read_tests {
             == capability.external_trigger_id
             && record.target_agent_id == capability.target_agent_id));
         drop(selected);
-        let ledger = runtime.inner.input_evidence_budget.clone();
         let prompt = runtime
             .preview_prompt(
                 "TRIGGER_COPY_ORIGINAL_PHASE".into(),
                 AuthorityClass::OperatorInstruction,
             )
             .await?;
-        assert!(ResourceReadMaterial::active_guard()?.is_none());
         assert!(prompt
             .rendered_context_attachment
             .contains("TRIGGER_COPY_ORIGINAL_PHASE"));
         let material = prompt._resource_read_material.as_ref().unwrap();
-        let original = Arc::downgrade(material.allocation.as_ref().unwrap());
         let observation = Arc::downgrade(&material.observation);
-        let before_clone = ledger.report()?.observed_bytes;
         let clone = prompt.clone();
-        assert!(ledger.report()?.observed_bytes > before_clone);
-        let copied = Arc::downgrade(
-            clone
-                ._resource_read_material
-                .as_ref()
-                .unwrap()
-                .allocation
-                .as_ref()
-                .unwrap(),
-        );
         host.shutdown().await?;
         drop((runtime, host));
-        let with_both = ledger.report()?.observed_bytes;
         drop(prompt);
-        assert!(original.upgrade().is_some());
-        assert!(copied.upgrade().is_some());
         assert!(observation.upgrade().is_some());
-        // Shared history still owns the original acquisition as well as the copy.
-        assert_eq!(ledger.report()?.observed_bytes, with_both);
         assert!(clone
             .rendered_context_attachment
             .contains("TRIGGER_COPY_ORIGINAL_PHASE"));
-        let with_clone = ledger.report()?.observed_bytes;
         drop(clone);
-        assert!(original.upgrade().is_none());
-        assert!(copied.upgrade().is_none());
         assert!(observation.upgrade().is_none());
-        assert!(ledger.report()?.observed_bytes < with_clone);
         Ok(())
     }
 
@@ -3329,7 +2766,6 @@ mod resource_read_tests {
     {
         let (_home, host, runtime) = resource_host().await?;
         super::tests::publish_prompt_history(&runtime, 1).await;
-        let ledger = runtime.inner.input_evidence_budget.clone();
         let prompt = runtime
             .preview_prompt(
                 "CURRENT_INPUT_LAST_HOLDER".into(),
@@ -3346,41 +2782,20 @@ mod resource_read_tests {
             .rendered_context_attachment
             .contains("scheduler-window-sentinel-0"));
         let material = prompt._resource_read_material.as_ref().unwrap();
-        let original = Arc::downgrade(material.allocation.as_ref().unwrap());
         let observation = Arc::downgrade(&material.observation);
-        let before_clone = ledger.report()?.observed_bytes;
         let clone = prompt.clone();
-        assert!(ledger.report()?.observed_bytes > before_clone);
-        let copied = Arc::downgrade(
-            clone
-                ._resource_read_material
-                .as_ref()
-                .unwrap()
-                .allocation
-                .as_ref()
-                .unwrap(),
-        );
         host.shutdown().await?;
         drop((runtime, host));
-        let with_both = ledger.report()?.observed_bytes;
         drop(prompt);
-        assert!(original.upgrade().is_some());
-        assert!(copied.upgrade().is_some());
         assert!(observation.upgrade().is_some());
-        // Shared history still owns the original acquisition as well as the copy.
-        assert_eq!(ledger.report()?.observed_bytes, with_both);
         assert!(clone
             .rendered_context_attachment
             .contains("CURRENT_INPUT_LAST_HOLDER"));
         assert!(clone
             .rendered_context_attachment
             .contains("history fixture input 0"));
-        let with_clone = ledger.report()?.observed_bytes;
         drop(clone);
-        assert!(original.upgrade().is_none());
-        assert!(copied.upgrade().is_none());
         assert!(observation.upgrade().is_none());
-        assert!(ledger.report()?.observed_bytes < with_clone);
         Ok(())
     }
 
@@ -3491,7 +2906,6 @@ mod resource_read_tests {
                 None,
             ),
         )?;
-        let ledger = runtime.inner.input_evidence_budget.clone();
         let prompt = runtime
             .preview_prompt(
                 "read completion".into(),
@@ -3505,34 +2919,17 @@ mod resource_read_tests {
             .rendered_context_attachment
             .contains("LEGACY_MUST_NOT_REPLACE_RESULT"));
         let material = prompt._resource_read_material.as_ref().unwrap();
-        let original = Arc::downgrade(material.allocation.as_ref().unwrap());
         let observation = Arc::downgrade(&material.observation);
         let clone = prompt.clone();
-        let copied = Arc::downgrade(
-            clone
-                ._resource_read_material
-                .as_ref()
-                .unwrap()
-                .allocation
-                .as_ref()
-                .unwrap(),
-        );
         host.shutdown().await?;
         drop((runtime, host));
-        let with_both = ledger.report()?.observed_bytes;
         drop(prompt);
-        assert!(original.upgrade().is_none());
-        assert!(copied.upgrade().is_some());
         assert!(observation.upgrade().is_some());
-        assert!(ledger.report()?.observed_bytes < with_both);
         assert!(clone
             .rendered_context_attachment
             .contains("ORIGINAL_COMPLETION_BODY"));
-        let with_clone = ledger.report()?.observed_bytes;
         drop(clone);
-        assert!(copied.upgrade().is_none());
         assert!(observation.upgrade().is_none());
-        assert!(ledger.report()?.observed_bytes < with_clone);
         Ok(())
     }
 
@@ -3656,45 +3053,34 @@ mod resource_read_tests {
                 .content,
             "original bounded guidance"
         );
-        let weak = Arc::downgrade(
-            prompt
+        let observation = Arc::downgrade(
+            &prompt
                 ._resource_read_material
                 .as_ref()
                 .expect("actual loaded resource material")
-                .allocation
-                .as_ref()
-                .unwrap(),
+                .observation,
         );
         let clone = prompt.clone();
-        let clone_weak = Arc::downgrade(
-            clone
-                ._resource_read_material
-                .as_ref()
-                .unwrap()
-                .allocation
-                .as_ref()
-                .unwrap(),
-        );
         drop(prompt);
-        assert!(
-            weak.upgrade().is_none(),
-            "each owned prompt copy has its own admitted material"
-        );
-        assert!(clone_weak.upgrade().is_some());
+        assert!(observation.upgrade().is_some());
         assert!(clone
             .rendered_system_prompt
             .contains("original bounded guidance"));
+        drop(runtime);
+        assert!(
+            observation.upgrade().is_some(),
+            "the cloned prompt keeps its shared observation alive after runtime drop"
+        );
         drop(clone);
         assert!(
-            clone_weak.upgrade().is_none(),
-            "the final prompt releases its original file material"
+            observation.upgrade().is_none(),
+            "the final prompt releases its original observation"
         );
         Ok(())
     }
 
     #[tokio::test]
-    async fn actual_context_capture_preserves_typed_quota_errors_in_each_read_phase() -> Result<()>
-    {
+    async fn actual_context_capture_preserves_reader_errors_and_recovers() -> Result<()> {
         let home = tempfile::tempdir()?;
         let runtime = RuntimeHandle::new(
             "resource-quota",
@@ -3708,62 +3094,7 @@ mod resource_read_tests {
         let mut config = (*runtime.inner.config_snapshot.load_full()).clone();
         config.user_home_dir = None;
         runtime.inner.config_snapshot.store(Arc::new(config));
-        let identity = runtime.agent_identity_view().await?;
-        let scope = InputEvidenceScope {
-            agent_id: identity.agent_id,
-            identity_incarnation: identity.incarnation,
-        };
-        for relative in [
-            "skills/sample/SKILL.md",
-            "notes/oversized.md",
-            "AGENTS.md",
-            "memory/self.md",
-        ] {
-            let path = home.path().join(relative);
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            // Sparse length admission must reject before allocating the body.
-            std::fs::File::create(&path)?.set_len(64 * 1024 * 1024 + 1)?;
-            let material = ResourceReadMaterial::with_test_limits(
-                &runtime.inner.input_evidence_budget,
-                &scope,
-                64 * 1024 * 1024,
-                65_536,
-            )?;
-            // Move the explicit fault phase to the real physical worker; no TLS
-            // entry may survive either await or substitute a capture helper.
-            assert!(ResourceReadMaterial::active_guard()?.is_none());
-            let error = runtime
-                .refresh_context_resources_with_material_for_test(material.clone())
-                .await
-                .err()
-                .expect("the physical refresh must reject before loading the sparse body");
-            assert_resource_quota(&error);
-            assert_resource_quota(&material.finish().unwrap_err());
-            assert!(ResourceReadMaterial::active_guard()?.is_none());
-            // Preview may explicitly re-prepare a failed observation. Keep that
-            // attempt in the same latched fault phase without an async TLS entry.
-            let fault = runtime.hold_context_resource_material_for_test(material)?;
-            let error = runtime
-                .preview_prompt("inspect".into(), AuthorityClass::OperatorInstruction)
-                .await
-                .err()
-                .expect("resource quota must reach the actual capture caller");
-            let descriptor = crate::runtime_error::describe_runtime_error(&error);
-            assert_eq!(
-                descriptor.domain,
-                crate::runtime_error::RuntimeErrorDomain::Io,
-                "{relative}: {error:#}"
-            );
-            assert_eq!(descriptor.code, "context_resource_exhausted", "{relative}");
-            assert!(descriptor.retryable, "{relative}");
-            drop(fault);
-            std::fs::remove_file(path)?;
-            runtime.refresh_context_resources().await?;
-            runtime
-                .preview_prompt("inspect".into(), AuthorityClass::OperatorInstruction)
-                .await?;
-        }
-        // A genuine non-quota reader error must not be rewritten as exhaustion.
+        // A genuine reader error must not be rewritten as exhaustion.
         std::fs::write(home.path().join("AGENTS.md"), [0xff])?;
         assert!(runtime.refresh_context_resources().await.is_err());
         let error = runtime
@@ -3776,52 +3107,6 @@ mod resource_read_tests {
             "context_resource_exhausted"
         );
         std::fs::remove_file(home.path().join("AGENTS.md"))?;
-        runtime.refresh_context_resources().await?;
-        let work = runtime
-            .create_work_item(
-                "resource plan".into(),
-                Some(crate::types::WorkItemPlanStatus::NeedsInput),
-                None,
-                Vec::new(),
-            )
-            .await?;
-        runtime.pick_work_item(work.id.clone()).await?;
-        runtime.refresh_context_resources().await?;
-        let plan = crate::work_item_plan::plan_path(runtime.inner.storage.data_dir(), &work.id);
-        std::fs::File::create(plan)?.set_len(64 * 1024 * 1024 + 1)?;
-        let material = ResourceReadMaterial::with_test_limits(
-            &runtime.inner.input_evidence_budget,
-            &scope,
-            64 * 1024 * 1024,
-            65_536,
-        )?;
-        let error = runtime
-            .refresh_context_resources_with_material_for_test(material.clone())
-            .await
-            .err()
-            .expect("explicit plan observation must preserve a quota failure");
-        assert_resource_quota(&error);
-        assert_resource_quota(&material.finish().unwrap_err());
-        assert!(ResourceReadMaterial::active_guard()?.is_none());
-        let fault = runtime.hold_context_resource_material_for_test(material)?;
-        let error = runtime
-            .preview_prompt("inspect".into(), AuthorityClass::OperatorInstruction)
-            .await
-            .err()
-            .expect("loaded plan capture must not hide the observed quota failure");
-        let descriptor = crate::runtime_error::describe_runtime_error(&error);
-        assert_eq!(
-            descriptor.domain,
-            crate::runtime_error::RuntimeErrorDomain::Io,
-            "{error:#}"
-        );
-        assert_eq!(descriptor.code, "context_resource_exhausted");
-        assert!(descriptor.retryable);
-        drop(fault);
-        std::fs::write(
-            crate::work_item_plan::plan_path(runtime.inner.storage.data_dir(), &work.id),
-            "recovered plan",
-        )?;
         runtime.refresh_context_resources().await?;
         runtime
             .preview_prompt("inspect".into(), AuthorityClass::OperatorInstruction)

@@ -1,7 +1,7 @@
 //! The accepted TaskResult route reads one parent and its produced Briefs.
 use super::*;
 use crate::runtime::{
-    input_evidence_budget::{BudgetViewGuard, InputEvidenceBudgetLedger},
+    input_evidence_budget::InputEvidenceBudgetLedger,
     resident_input_evidence::{
         InputEvidenceFamily as Family, InputEvidenceKey as Key, PreparedInputEvidence,
         QualifiedInputEvidence,
@@ -10,12 +10,11 @@ use crate::runtime::{
 };
 use crate::types::{BriefKind, MessageEnvelope};
 
-/// Selected Arcs and actual material only; no root, connection or storage backref.
+/// Selected Arcs only; no root, connection or storage backref.
 pub(crate) struct TaskResultParentRead {
     source: Arc<QualifiedInputEvidence>,
     parent: Option<Arc<QualifiedInputEvidence>>,
     briefs: Vec<Arc<QualifiedInputEvidence>>,
-    _material: Vec<Arc<BudgetViewGuard>>,
 }
 impl TaskResultParentRead {
     pub(crate) fn parent_delivered(&self) -> Result<bool> {
@@ -113,11 +112,6 @@ pub(crate) fn prepare_task_result_parent_read_tx(
     source_proof
         .context("TaskResult parent requires original accepted source proof")?
         .validate_candidate(message, candidate)?;
-    read.material.charge_ids(
-        read_preparation::encoded_metadata_bytes(&(message.id.as_str(), parent_id(candidate)))?
-            + 512,
-        4,
-    )?;
     let source = super::super::input_evidence_snapshot::read_authorized_task_input_tx(
         tx,
         &mut read,
@@ -151,7 +145,6 @@ pub(crate) fn prepare_task_result_parent_read_tx(
         source,
         parent,
         briefs,
-        _material: read.material.into_guards(),
     };
     result.parent_delivered()?;
     Ok(result)

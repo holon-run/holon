@@ -25,7 +25,6 @@ pub(crate) struct TaskStopReadonlyIdentity {
     target: TaskStopChildTarget,
     identity: Arc<AgentIdentityRecord>,
     state_present: Option<bool>,
-    _material: Arc<BudgetViewGuard>,
 }
 impl TaskStopReadonlyIdentity {
     pub(crate) fn target(&self) -> &TaskStopChildTarget {
@@ -43,23 +42,7 @@ impl TaskStopReadonlyIdentity {
 pub(crate) fn observe_task_stop_readonly_identity_tx(
     tx: &Transaction<'_>,
     child: &TaskStopChildTarget,
-    _request: &super::super::task_snapshot::TaskDomainLoadRequest,
-    ledger: &InputEvidenceBudgetLedger,
 ) -> Result<TaskStopReadonlyIdentity> {
-    let row_bytes:usize=tx.query_row("SELECT COALESCE(SUM(COALESCE(length(CAST(agent_id AS BLOB)),0)+COALESCE(length(CAST(status AS BLOB)),0)+COALESCE(length(CAST(payload_json AS BLOB)),0)),0) FROM agent_identities WHERE agent_id=?1",[&child.scope.agent_id],|r|r.get(0))?;
-    let bytes = row_bytes
-        .checked_add(usize::try_from(serialized_bytes(child)?)?)
-        .and_then(|v| v.checked_mul(8))
-        .context("readonly child material overflow")?;
-
-    let guard = ledger.register_owned_bytes(
-        &child.scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: u64::try_from(bytes)?,
-            metadata_estimate_bytes: 0,
-        },
-    )?;
     validate_task_stop_readonly_child_tx(tx, child)?;
     let raw: String = tx.query_row(
         "SELECT payload_json FROM agent_identities WHERE agent_id=?1",
@@ -88,7 +71,6 @@ pub(crate) fn observe_task_stop_readonly_identity_tx(
         target: child.clone(),
         identity: Arc::new(identity),
         state_present,
-        _material: guard,
     })
 }
 
@@ -97,7 +79,6 @@ pub(crate) fn observe_task_stop_readonly_identity_tx(
 pub(crate) struct InitialTaskStopReadonlyRecovery {
     attempt: OriginalInputMutationAttempt,
     child: TaskStopReadonlyIdentity,
-    _source_material: Arc<BudgetViewGuard>,
 }
 impl InitialTaskStopReadonlyRecovery {
     pub(crate) fn matches_original(&self, attempt: &OriginalInputMutationAttempt) -> bool {
@@ -113,8 +94,6 @@ pub(crate) fn observe_initial_task_stop_readonly_recovery_tx(
     attempt: &OriginalInputMutationAttempt,
     receipt: &InputMutationReceipt,
     expected: &TaskStopChildTarget,
-    request: &super::super::task_snapshot::TaskDomainLoadRequest,
-    ledger: &InputEvidenceBudgetLedger,
 ) -> Result<InitialTaskStopReadonlyRecovery> {
     ensure!(
         attempt.original_attempt_finished() && receipt.prepared == *attempt.prepared(),
@@ -128,13 +107,7 @@ pub(crate) fn observe_initial_task_stop_readonly_recovery_tx(
     else {
         anyhow::bail!("readonly recovery is not an initial Stop receipt");
     };
-    let source = load_task_stop_by_sequence_tx(
-        tx,
-        &binding.scope,
-        binding.effect_seq,
-        request.byte_limit,
-        ledger,
-    )?;
+    let source = load_task_stop_by_sequence_tx(tx, &binding.scope, binding.effect_seq)?;
     let record = source
         .records
         .first()
@@ -165,10 +138,9 @@ pub(crate) fn observe_initial_task_stop_readonly_recovery_tx(
             && !outcome.notify_scheduler,
         "initial readonly child has mutation effects"
     );
-    let child = observe_task_stop_readonly_identity_tx(tx, expected, request, ledger)?;
+    let child = observe_task_stop_readonly_identity_tx(tx, expected)?;
     Ok(InitialTaskStopReadonlyRecovery {
         attempt: attempt.clone(),
         child,
-        _source_material: source._budget.clone(),
     })
 }

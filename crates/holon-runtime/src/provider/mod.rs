@@ -1,9 +1,6 @@
 mod catalog;
-mod exposure;
-#[path = "material.rs"]
-mod runtime_material;
-pub(crate) use runtime_material::{encode_image, material_matches_runtime};
 mod diagnostics;
+mod exposure;
 pub mod image_generation;
 pub use holon_model_routing::{media, model_query};
 mod transports;
@@ -59,32 +56,15 @@ pub use holon_provider::provider::{
     ProviderNativeWebSearchRequest, ProviderOpenAiRemoteCompactionDiagnostics,
     ProviderOpenAiRequestControlsDiagnostics, ProviderPromptCache, ProviderPromptCapability,
     ProviderPromptFrame, ProviderQuotaIdentity, ProviderQuotaIdentityConfidence,
-    ProviderRequestDiagnostics, ProviderRequestMaterial, ProviderResponseFormatDiagnostics,
-    ProviderResponseFormatRequest, ProviderSessionId, ProviderStablePrefixComponentDiagnostics,
-    ProviderStablePrefixDiagnostics, ProviderThrottleHintSource, ProviderThrottleKind,
-    ProviderThrottleMetadata, ProviderThrottleReason, ProviderTransportDiagnostics,
-    ProviderTransportTimeline, ProviderTurnRequest, ProviderTurnResponse,
-    ReqwestTransportDiagnostics, StubProvider, ToolResultBlock, INCOMPLETE_TOOL_RESULT_SENTINEL,
+    ProviderRequestDiagnostics, ProviderResponseFormatDiagnostics, ProviderResponseFormatRequest,
+    ProviderSessionId, ProviderStablePrefixComponentDiagnostics, ProviderStablePrefixDiagnostics,
+    ProviderThrottleHintSource, ProviderThrottleKind, ProviderThrottleMetadata,
+    ProviderThrottleReason, ProviderTransportDiagnostics, ProviderTransportTimeline,
+    ProviderTurnRequest, ProviderTurnResponse, ReqwestTransportDiagnostics, StubProvider,
+    ToolResultBlock, INCOMPLETE_TOOL_RESULT_SENTINEL,
 };
 
 pub(crate) use catalog::build_candidate;
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(all(test, holon_lib_test_shard = "c"))]
-#[path = "transports/anthropic_material_tests.rs"]
-mod anthropic_material_tests;
-#[cfg(all(test, holon_lib_test_shard = "c"))]
-#[path = "transports/openai/responses/compaction_material_tests.rs"]
-mod compaction_material_tests;
-#[cfg(all(test, holon_lib_test_shard = "c"))]
-mod http_trace_material_tests;
-#[cfg(all(test, holon_lib_test_shard = "c"))]
-mod image_data_tests;
-#[cfg(all(test, holon_lib_test_shard = "c"))]
-#[path = "transports/openai/image_turn_material_tests.rs"]
-mod image_turn_material_tests;
-#[cfg(all(test, holon_lib_test_shard = "c"))]
-#[path = "transports/openai/images_material_tests.rs"]
-mod images_material_tests;

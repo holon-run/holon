@@ -25,7 +25,6 @@ impl Fixture {
             home.path().to_path_buf(),
             None,
         )?;
-        setup.runtime_db.initialize_sqlite_storage_domains()?;
         setup
             .runtime_db
             .agent_identities()

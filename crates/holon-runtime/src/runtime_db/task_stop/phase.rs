@@ -194,7 +194,6 @@ pub(crate) struct ActualTaskStopProgress<'tx, 'connection> {
     tx: &'tx Transaction<'connection>,
     record: Arc<TaskStopRecord>,
     changed: bool,
-    material: Arc<BudgetViewGuard>,
 }
 impl ActualTaskStopProgress<'_, '_> {
     pub(crate) fn record(&self) -> &TaskStopRecord {
@@ -202,9 +201,6 @@ impl ActualTaskStopProgress<'_, '_> {
     }
     pub(crate) fn changed(&self) -> bool {
         self.changed
-    }
-    pub(crate) fn budget_view(&self) -> Arc<BudgetViewGuard> {
-        self.material.clone()
     }
     pub(crate) fn validate_presence_tx(&self, tx: &Transaction<'_>) -> Result<()> {
         ensure!(
@@ -238,14 +234,12 @@ pub(crate) struct SelectedTaskStopPhase<'tx, 'connection> {
 pub(crate) fn prepare_task_stop_phase_tx<'tx, 'connection>(
     tx: &'tx Transaction<'connection>,
     address: &TaskStopPhaseAddress,
-    charge: impl FnMut(usize, usize) -> Result<Arc<BudgetViewGuard>>,
 ) -> Result<SelectedTaskStopPhase<'tx, 'connection>> {
     let selected = observe_task_stops_tx(
         tx,
         address.scope(),
         Some(address.binding.effect_seq),
         false,
-        charge,
         None,
     )?;
     ensure!(
@@ -299,7 +293,6 @@ pub(crate) fn apply_task_stop_progress_tx<'tx, 'connection>(
             tx,
             record: current.clone(),
             changed: false,
-            material: selected._budget,
         });
     }
     ensure!(
@@ -360,7 +353,6 @@ pub(crate) fn apply_task_stop_progress_tx<'tx, 'connection>(
         tx,
         record: Arc::new(next),
         changed: true,
-        material: selected._budget,
     };
     actual.validate_presence_tx(tx)?;
     Ok(actual)
@@ -383,21 +375,6 @@ pub(crate) fn validate_task_stop_phase_ack_tx(
     );
     super::continuation::validate_result_phase_insert_tx(tx, ack)?;
     Ok(())
-}
-
-/// Integer-only material observation precedes JSON scalar validation/identity decode.
-pub(in crate::runtime_db) fn task_stop_phase_identity_material_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-) -> Result<usize> {
-    let bytes: usize = tx.query_row(
-        "SELECT COALESCE((SELECT length(CAST(agent_id AS BLOB))+length(CAST(status AS BLOB))+length(CAST(payload_json AS BLOB)) FROM agent_identities WHERE agent_id=?1),0)",
-        [&scope.agent_id], |row| row.get(0),
-    )?;
-    bytes
-        .checked_add(scope.agent_id.len())
-        .and_then(|value| value.checked_add(512))
-        .context("Stop phase identity material overflow")
 }
 
 /// Exact identity and scalar readiness only; retired never queries State.
@@ -462,13 +439,11 @@ pub(in crate::runtime_db) fn observe_task_stop_phase_mode_tx(
 pub(super) fn actual_result_progress_tx<'tx, 'connection>(
     tx: &'tx Transaction<'connection>,
     record: Arc<TaskStopRecord>,
-    material: Arc<BudgetViewGuard>,
 ) -> Result<ActualTaskStopProgress<'tx, 'connection>> {
     let actual = ActualTaskStopProgress {
         tx,
         record,
         changed: true,
-        material,
     };
     actual.validate_presence_tx(tx)?;
     Ok(actual)

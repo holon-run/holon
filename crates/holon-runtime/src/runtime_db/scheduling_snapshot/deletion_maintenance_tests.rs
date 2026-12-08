@@ -32,7 +32,7 @@ fn seed(tx: &Transaction<'_>) -> Result<()> {
 }
 fn fingerprint(db: &RuntimeDb) -> Result<Vec<Vec<String>>> {
     let c = db.connection()?;
-    ["SELECT json_array(timer_id,agent_id,status,payload_json) FROM timers ORDER BY timer_id","SELECT json_array(timer_id,message_id,fire_count,status,created_at,updated_at,incorporated_at,cancelled_at) FROM timer_wakes ORDER BY timer_id,message_id","SELECT json_array(external_trigger_id,status,payload_json) FROM external_triggers ORDER BY external_trigger_id","SELECT json_array(message_id,status,payload_json) FROM queue_entries ORDER BY message_id","SELECT json_array(agent_id,identity_incarnation,revision,coverage_json) FROM scheduling_domain_current ORDER BY agent_id,identity_incarnation","SELECT json_array(agent_id,identity_incarnation,family,record_id,revision,availability,content_digest,projection_digest) FROM scheduling_domain_records ORDER BY agent_id,identity_incarnation,family,record_id","SELECT payload_json FROM agent_deletion_jobs ORDER BY deletion_id"].into_iter().map(|sql|{
+    ["SELECT json_array(timer_id,agent_id,status,payload_json) FROM timers ORDER BY timer_id","SELECT json_array(timer_id,message_id,fire_count,status,created_at,updated_at,incorporated_at,cancelled_at) FROM timer_wakes ORDER BY timer_id,message_id","SELECT json_array(external_trigger_id,status,payload_json) FROM external_triggers ORDER BY external_trigger_id","SELECT json_array(message_id,status,payload_json) FROM queue_entries ORDER BY message_id","SELECT json_array(agent_id,identity_incarnation,revision,coverage_json) FROM scheduling_domain_current ORDER BY agent_id,identity_incarnation","SELECT payload_json FROM agent_deletion_jobs ORDER BY deletion_id"].into_iter().map(|sql|{
         let mut q=c.prepare(sql)?;let values=q.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;Ok(values)
     }).collect()
 }
@@ -72,14 +72,7 @@ fn operator_deleting_no_state_preserves_original_timer_then_ingress_footprint() 
             .status,
         QueueEntryStatus::Queued
     );
-    let coverage = db
-        .transaction(|tx| {
-            let input_scope = scope();
-            let load = request();
-            let mut m = Material::new(&input_scope, &load, &budget);
-            loader::current(tx, &scope(), &mut m)
-        })?
-        .unwrap();
+    let coverage = db.transaction(|tx| loader::current(tx, &scope()))?.unwrap();
     assert!(
         !coverage.active_timers_complete
             && !coverage.pending_wakes_complete
@@ -94,7 +87,6 @@ fn operator_deleting_no_state_preserves_original_timer_then_ingress_footprint() 
     assert_eq!(ack.qualified_actual_keys.len(), 1);
     drop(ack);
     assert!(db.agent_states().latest(&scope().agent_id)?.is_none());
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -196,7 +188,7 @@ fn supervised() -> Result<(tempfile::TempDir, RuntimeDb)> {
     let mut state = AgentState::new(&child.agent_id);
     state.status = AgentStatus::Stopped;
     upsert_agent_state_tx(&tx, &state)?;
-    tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db',?1)",[repositories::timestamp(at())])?;
+    let _ = at;
     tx.commit()?;
     drop(c);
     let db = RuntimeDb::open_and_migrate(&path, home.path().join("runtime.lock"))?;
@@ -248,7 +240,6 @@ fn original_parent_cleanup_gate_and_bulk_ack_are_atomic_and_once() -> Result<()>
     )
     .contains("agent_cleanup_blocked"));
     assert_eq!(fingerprint(&db)?, before);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -271,12 +262,14 @@ fn raw_late_deletion_timer_is_cleaned_without_new_alias_and_invalidates_old_cove
     );
     assert!(ack.invalidation.is_some());
     drop(ack);
-    assert!(!db.connection()?.query_row(
-        "SELECT EXISTS(SELECT 1 FROM scheduling_domain_records WHERE record_id='raw-late')",
-        [],
-        |r| r.get::<_, bool>(0)
-    )?);
-    assert_eq!(budget.report()?.observed_bytes, 0);
+    assert_eq!(
+        db.connection()?.query_row(
+            "SELECT status FROM timers WHERE timer_id='raw-late'",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        "cancelled"
+    );
     Ok(())
 }
 #[test]
@@ -293,7 +286,6 @@ fn final_scheduling_failure_rolls_back_original_timer_alias_coverage_and_job() -
         .unwrap();
     assert!(format!("{err:#}").contains("deletion Scheduling rollback"));
     assert_eq!(fingerprint(&db)?, before);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -323,7 +315,6 @@ fn stale_job_or_successor_scope_is_rejected_without_state_decode_or_effects() ->
         .unwrap();
     assert!(format!("{err:#}").contains("incarnation changed"));
     assert_eq!(fingerprint(&db)?, before);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -351,7 +342,6 @@ fn deletion_body_budget_precedes_malformed_timer_decode_and_releases() -> Result
         "{err:#}"
     );
     assert_eq!(fingerprint(&db)?, before);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -366,10 +356,6 @@ fn fixed_unsealed_existing_deletion_cleanup_preserves_fixed_rights_without_ready
             [&scope().agent_id],
         )?,
         1
-    );
-    assert_eq!(
-        db.pending_legacy_episode_import_agent_ids()?,
-        [scope().agent_id]
     );
     let budget = ledger()?;
     assert!(matches!(
@@ -398,11 +384,6 @@ fn fixed_unsealed_existing_deletion_cleanup_preserves_fixed_rights_without_ready
         error.downcast_ref::<SchedulingSnapshotError>(),
         Some(SchedulingSnapshotError::LegacyImportPending)
     ));
-    assert_eq!(
-        db.pending_legacy_episode_import_agent_ids()?,
-        [scope().agent_id]
-    );
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -427,7 +408,6 @@ fn deleted_cleanup_repair_preserves_retired_aliases_without_reading_poisoned_sta
     let after = fingerprint(&db)?;
     assert_eq!(before[4], after[4]);
     assert_eq!(before[5], after[5]);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -460,9 +440,7 @@ fn deletion_bounded_id_batch_preserves_original_timer_chronological_iteration() 
         &budget,
     )?;
     assert_eq!(batch.ids, expected);
-    assert!(budget.report()?.observed_bytes > 0);
     drop(batch);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -505,6 +483,5 @@ fn original_per_timer_quiesce_cancels_fixed_legacy_scheduled_alias() -> Result<(
         db.timers().latest("legacy-scheduled")?.unwrap().status,
         TimerStatus::Cancelled
     );
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }

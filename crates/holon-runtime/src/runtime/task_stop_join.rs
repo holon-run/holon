@@ -4,10 +4,6 @@ use std::sync::Arc;
 use anyhow::{ensure, Result};
 
 use super::control_cancellation::ControlJoinLease;
-use super::input_evidence_budget::{
-    serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-    OwnedBytesEstimate,
-};
 use crate::runtime_db::task_stop::TaskStopRecord;
 
 pub(crate) struct TaskStopMonitorJoin {
@@ -17,7 +13,6 @@ pub(crate) struct TaskStopMonitorJoin {
     command_nonce: String,
     intent_digest: String,
     generation_digest: String,
-    _budget: Arc<BudgetViewGuard>,
 }
 
 impl TaskStopMonitorJoin {
@@ -25,7 +20,6 @@ impl TaskStopMonitorJoin {
     pub(super) async fn join_original(
         record: &TaskStopRecord,
         original: Arc<ControlJoinLease>,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<Self> {
         ensure!(
             record.intent.lease_id.as_deref() == Some(original.lease_id())
@@ -34,23 +28,6 @@ impl TaskStopMonitorJoin {
             "TaskStop join differs from the frozen original lease/generation"
         );
         original.join().await?;
-        let metadata_estimate_bytes = serialized_bytes(&(
-            &record.intent.task.scope,
-            record.effect_seq,
-            record.prepared.command_nonce(),
-            &record.intent_digest,
-            &record.generation_digest,
-        ))?
-        .checked_mul(4)
-        .ok_or_else(|| anyhow::anyhow!("TaskStop join metadata overflow"))?;
-        let budget = ledger.register_owned_bytes(
-            &record.intent.task.scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes,
-            },
-        )?;
         Ok(Self {
             original,
             scope: record.intent.task.scope.clone(),
@@ -58,7 +35,6 @@ impl TaskStopMonitorJoin {
             command_nonce: record.prepared.command_nonce().to_owned(),
             intent_digest: record.intent_digest.clone(),
             generation_digest: record.generation_digest.clone(),
-            _budget: budget,
         })
     }
 
@@ -76,7 +52,6 @@ impl TaskStopMonitorJoin {
 pub(crate) async fn join_fixture(
     record: &TaskStopRecord,
     wrong_lease: bool,
-    ledger: &InputEvidenceBudgetLedger,
 ) -> Result<TaskStopMonitorJoin> {
     let lease = ControlJoinLease::task_stop_fixture(
         &record.ack_task,
@@ -87,5 +62,5 @@ pub(crate) async fn join_fixture(
         },
     );
     lease.attach(tokio::spawn(async {}));
-    TaskStopMonitorJoin::join_original(record, lease, ledger).await
+    TaskStopMonitorJoin::join_original(record, lease).await
 }

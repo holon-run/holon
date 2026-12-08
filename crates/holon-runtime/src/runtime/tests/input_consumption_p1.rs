@@ -691,7 +691,6 @@ impl AgentProvider for ResultFallbackProvider {
         }
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: request.material,
             blocks: vec![ModelBlock::Text {
                 text: "result handled".into(),
             }],
@@ -1260,11 +1259,9 @@ impl AgentProvider for BatchProvider {
         if let Some(before_complete) = self.before_complete.lock().await.as_ref() {
             before_complete();
         }
-        let material = request.material.clone();
         self.requests.lock().await.push(request);
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material,
             blocks: vec![ModelBlock::Text {
                 text: "done".into(),
             }],
@@ -4979,9 +4976,9 @@ fn legacy_recovery_home_with_current_upgrade(
     )?;
     let tx = connection.transaction()?;
     for table in tables {
-        // The v121 source has no scheduler table. Leave the schema-89
-        // table empty so the forward migration still removes it.
-        if table == "destructive_operations" {
+        // The v121/v134 source no longer has these retired tables. Leave the
+        // schema-89 copies empty so the forward migrations still remove them.
+        if matches!(table.as_str(), "destructive_operations" | "storage_domains") {
             continue;
         }
         let table = table.replace('"', "\"\"");

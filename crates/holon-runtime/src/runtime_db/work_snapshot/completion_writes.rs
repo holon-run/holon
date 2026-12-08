@@ -15,7 +15,12 @@ pub(crate) fn prepare_work_completion_write_tx(
     request: &WorkDomainLoadRequest,
 ) -> Result<PreparedWorkCompletionWrite> {
     ensure!(
-        scope_facts(tx, scope, false)?.is_some(),
+        scope_facts(
+            tx,
+            scope,
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+        )?
+        .is_some(),
         "completion writer scope retired"
     );
     let coverage = loader::current_coverage(tx, scope)?;
@@ -56,7 +61,12 @@ pub(crate) fn finish_work_completion_write_tx(
 ) -> Result<Option<CommittedWorkDelta>> {
     let scope = &prepared.scope;
     ensure!(
-        scope_facts(tx, scope, false)?.is_some(),
+        scope_facts(
+            tx,
+            scope,
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+        )?
+        .is_some(),
         "completion writer identity changed"
     );
     ensure!(

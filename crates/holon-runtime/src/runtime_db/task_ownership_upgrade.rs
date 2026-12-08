@@ -876,6 +876,114 @@ fn recovery_proof(
     Ok((revision, (row.get(1)?, row.get(2)?)))
 }
 
+/// Historical pre-v131 upgrade capture replay only (`v103`).
+pub(in crate::runtime_db) fn capture_task_domain_upgrade_tx(tx: &Transaction<'_>) -> Result<()> {
+    use super::episode_snapshot::task_checkpoint;
+    task_checkpoint::queries::ensure_schema(tx)?;
+    super::input_evidence_snapshot::initialize_output_input_relations_tx(tx)?;
+    let mut query =
+        tx.prepare("SELECT seed_id,source_kind FROM episode_continuity_seeds ORDER BY seed_id")?;
+    let rows = query
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (seed, kind) in rows {
+        capture_historical_task_seed_tx(
+            tx,
+            &seed,
+            if kind.starts_with("upgrade_") {
+                "upgrade"
+            } else {
+                "legacy_import"
+            },
+        )?;
+        let imported: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM episode_continuity_imports WHERE seed_id=?1)",
+            [&seed],
+            |r| r.get(0),
+        )?;
+        if imported {
+            capture_historical_task_seed_tx(tx, &seed, "first_import")?;
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::runtime_db) fn capture_task_domain_seed_if_ready_tx(
+    tx: &Transaction<'_>,
+    seed: &str,
+    phase: &str,
+) -> Result<()> {
+    let canonical: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=131)",
+        [],
+        |r| r.get(0),
+    )?;
+    if canonical {
+        return Ok(());
+    }
+    let ready: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_domain_captures')",
+        [],
+        |r| r.get(0),
+    )?;
+    if ready {
+        capture_historical_task_seed_tx(tx, seed, phase)?;
+    }
+    Ok(())
+}
+
+fn capture_historical_task_seed_tx(tx: &Transaction<'_>, seed: &str, phase: &str) -> Result<()> {
+    use super::episode_snapshot::task_checkpoint;
+    use crate::runtime::resident_task::TaskFamily;
+    let checkpoint = task_checkpoint::load(tx, seed, phase)?;
+    let encoded = serde_json::to_vec(&checkpoint)?;
+    let expected = bytes_digest(&encoded);
+    let prior: Option<String> = tx
+        .query_row(
+            "SELECT metadata_digest FROM task_domain_captures WHERE seed_id=?1 AND capture_phase=?2",
+            params![seed, phase],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(prior) = prior {
+        ensure!(prior == expected, "fixed Task checkpoint changed");
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO task_domain_captures(seed_id,capture_phase,metadata_digest) VALUES(?1,?2,?3)",
+        params![seed, phase, expected],
+    )?;
+    for (key, value) in &checkpoint.record_digests {
+        let key = task_checkpoint::parse_key(key)?;
+        let (proj_prefix, family_str) = if key.family == TaskFamily::Task {
+            ("task", "task")
+        } else {
+            ("settlement", "result_settlement")
+        };
+        let projection = checkpoint
+            .projection_digests
+            .get(&format!("{proj_prefix}:{}", key.id))
+            .context("fixed Task projection missing")?;
+        tx.execute(
+            "INSERT INTO task_domain_eligibility(seed_id,capture_phase,family,record_id,availability,content_digest,projection_digest) VALUES(?1,?2,?3,?4,'present',?5,?6)",
+            params![seed, phase, family_str, key.id, value, projection],
+        )?;
+    }
+    for key in &checkpoint.unavailable_refs {
+        let key = task_checkpoint::parse_key(key)?;
+        let family_str = if key.family == TaskFamily::Task {
+            "task"
+        } else {
+            "result_settlement"
+        };
+        tx.execute(
+            "INSERT INTO task_domain_eligibility(seed_id,capture_phase,family,record_id,availability,content_digest) VALUES(?1,?2,?3,?4,'unavailable',NULL)",
+            params![seed, phase, family_str, key.id],
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(all(test, holon_lib_test_shard = "b"))]
 #[path = "task_ownership_upgrade_tests.rs"]
 mod tests;

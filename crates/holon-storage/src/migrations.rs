@@ -4777,7 +4777,157 @@ CREATE TABLE acp_model_requests (
         name: "repair_input_evidence_ownership",
         sql: "",
     },
+    Migration {
+        version: SHADOW_QUALIFICATION_RETIREMENT_VERSION,
+        name: RETIRE_SHADOW_QUALIFICATION_TABLES_NAME,
+        sql: "",
+    },
+    Migration {
+        version: STORAGE_DOMAINS_RETIREMENT_VERSION,
+        name: RETIRE_STORAGE_DOMAINS_NAME,
+        sql: "",
+    },
 ];
+
+pub const SHADOW_QUALIFICATION_RETIREMENT_VERSION: i64 = 133;
+pub const RETIRE_SHADOW_QUALIFICATION_TABLES_NAME: &str = "retire_shadow_qualification_tables";
+pub const STORAGE_DOMAINS_RETIREMENT_VERSION: i64 = 134;
+pub const RETIRE_STORAGE_DOMAINS_NAME: &str = "retire_storage_domains";
+
+pub const RETIRED_SHADOW_QUALIFICATION_VIEWS: &[&str] = &["input_evidence_seed_membership"];
+
+pub const RETIRED_SHADOW_QUALIFICATION_TABLES: &[&str] = &[
+    // InputEvidence (12)
+    "input_evidence_current",
+    "input_evidence_seed_recovery_current",
+    "input_evidence_execution_seed_source_recovery",
+    "input_evidence_execution_seed_sources",
+    "input_evidence_execution_current_sources",
+    "input_evidence_execution_seed_work",
+    "input_evidence_execution_current_work",
+    "input_evidence_seed_attempt_turns",
+    "input_evidence_eligibility",
+    "input_evidence_captures",
+    "input_query_birth_members",
+    "input_query_birth_cursors",
+    // CurrentRead (2)
+    "current_read_qualification",
+    "current_read_revisions",
+    // Work (4)
+    "work_domain_seed_recovery_current",
+    "work_domain_records",
+    "work_domain_eligibility",
+    "work_domain_captures",
+    // Scheduling (7)
+    "scheduling_seed_recovery_current",
+    "scheduling_domain_records",
+    "scheduling_domain_captures",
+    "scheduling_import_inventory",
+    "scheduling_fixed_members",
+    "scheduling_fixed_manifests",
+    "scheduling_domain_eligibility",
+    // Task (24)
+    "task_domain_seed_recovery_current",
+    "task_domain_import_inventory",
+    "task_domain_eligibility",
+    "task_domain_captures",
+    "task_domain_records",
+    "task_message_sources",
+    "task_message_order_headers",
+    "task_message_source_inventory",
+    "task_output_current_input_relations",
+    "task_output_fixed_input_prunes",
+    "task_query_task_members",
+    "task_query_task_births",
+    "task_query_birth_cursors",
+    "task_query_task_inventory",
+    "task_query_fixed_input_members",
+    "task_query_fixed_messages",
+    "task_query_fixed_results",
+    "task_query_fixed_tasks",
+    "task_query_fixed_manifests",
+    "task_status_fixed_controls",
+    "task_status_fixed_delegations",
+    "task_status_source_inventory",
+    "task_status_control_sources",
+    "task_status_delegation_sources",
+];
+
+fn drop_retired_shadow_qualification_tables(transaction: &Transaction<'_>) -> Result<()> {
+    for view in RETIRED_SHADOW_QUALIFICATION_VIEWS {
+        transaction.execute(&format!("DROP VIEW IF EXISTS {view}"), [])?;
+    }
+    for table in RETIRED_SHADOW_QUALIFICATION_TABLES {
+        transaction.execute(&format!("DROP TABLE IF EXISTS {table}"), [])?;
+    }
+    Ok(())
+}
+
+fn retire_storage_domains(transaction: &Transaction<'_>) -> Result<()> {
+    if !table_exists_tx(transaction, "storage_domains")? {
+        bail!(
+            "cannot retire storage_domains at migration v{STORAGE_DOMAINS_RETIREMENT_VERSION}: \
+             storage_domains table is missing prior to retirement"
+        );
+    }
+    let incomplete: Vec<String> = {
+        let mut statement = transaction.prepare(
+            "SELECT domain, import_status, canonical_source
+             FROM storage_domains
+             WHERE import_status != 'complete' OR canonical_source != 'db'
+             ORDER BY domain
+             LIMIT 18",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let domain: String = row.get(0)?;
+            let status: String = row.get(1)?;
+            let source: String = row.get(2)?;
+            Ok(format!("{domain}(status={status},source={source})"))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if !incomplete.is_empty() {
+        bail!(
+            "cannot retire storage_domains at migration v{STORAGE_DOMAINS_RETIREMENT_VERSION}: \
+             incomplete or non-db cutover rows remain: {}; start the runtime on a pre-v{STORAGE_DOMAINS_RETIREMENT_VERSION} \
+             release to finish legacy storage cutover before upgrading",
+            incomplete.join(", ")
+        );
+    }
+    if table_exists_tx(transaction, "episode_continuity_seeds")? {
+        let unsealed_seeds: i64 = if table_exists_tx(transaction, "episode_continuity_imports")? {
+            transaction.query_row(
+                "SELECT COUNT(*)
+                 FROM episode_continuity_seeds s
+                 WHERE s.import_required = 1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM episode_continuity_imports i WHERE i.seed_id = s.seed_id
+                   )",
+                [],
+                |row| row.get(0),
+            )?
+        } else {
+            transaction.query_row(
+                "SELECT COUNT(*) FROM episode_continuity_seeds WHERE import_required = 1",
+                [],
+                |row| row.get(0),
+            )?
+        };
+        if unsealed_seeds > 0 {
+            bail!(
+                "cannot retire storage_domains at migration v{STORAGE_DOMAINS_RETIREMENT_VERSION}: \
+                 unsealed legacy episode continuity import seeds remain (count={unsealed_seeds}); \
+                 start the runtime on a pre-v{STORAGE_DOMAINS_RETIREMENT_VERSION} release to seal legacy \
+                 episode continuity imports before upgrading"
+            );
+        }
+    }
+    transaction.execute_batch(
+        "DROP INDEX IF EXISTS idx_storage_domains_import_status;
+         DROP TABLE storage_domains;",
+    )?;
+    Ok(())
+}
 
 const CANONICAL_TASK_OWNERSHIP_SCHEMA: &str = r#"
 ALTER TABLE input_evidence_prune_tombstones ADD COLUMN related_turn_id TEXT
@@ -5134,6 +5284,7 @@ pub enum RuntimeBackfill {
     CanonicalInputEvidenceOwnership,
     CanonicalTaskOwnership,
     RepairInputEvidenceOwnership,
+    RetireShadowQualificationTables,
     DispatchMemory,
 }
 
@@ -5329,11 +5480,20 @@ fn apply_migration_transaction(
         }
         "canonical_task_ownership" => Some(RuntimeBackfill::CanonicalTaskOwnership),
         "repair_input_evidence_ownership" => Some(RuntimeBackfill::RepairInputEvidenceOwnership),
+        RETIRE_SHADOW_QUALIFICATION_TABLES_NAME => {
+            Some(RuntimeBackfill::RetireShadowQualificationTables)
+        }
         "actual_dispatch_memory_responsibility" => Some(RuntimeBackfill::DispatchMemory),
         _ => None,
     };
     if let Some(backfill) = backfill {
         runtime_backfill(transaction, backfill)?;
+    }
+    if migration.name == RETIRE_SHADOW_QUALIFICATION_TABLES_NAME {
+        drop_retired_shadow_qualification_tables(transaction)?;
+    }
+    if migration.name == RETIRE_STORAGE_DOMAINS_NAME {
+        retire_storage_domains(transaction)?;
     }
     if migration.name == "execution_protocol_authority" {
         backfill_execution_protocol_authority(transaction)?;
@@ -9764,7 +9924,24 @@ pub fn migrate(connection: &mut Connection, runtime_backfill: ApplyRuntimeBackfi
             apply_migration(connection, migration, runtime_backfill)?;
         }
     }
+    if current_schema_version(connection)? >= STORAGE_DOMAINS_RETIREMENT_VERSION
+        && table_exists_tx_on_connection(connection, "storage_domains")?
+    {
+        bail!(
+            "runtime db schema drift: schema_migrations reports >= v{STORAGE_DOMAINS_RETIREMENT_VERSION}, \
+             but retired storage_domains table is still present"
+        );
+    }
     Ok(())
+}
+
+fn table_exists_tx_on_connection(connection: &Connection, table: &str) -> Result<bool> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )?;
+    Ok(exists)
 }
 
 #[cfg(test)]

@@ -174,7 +174,6 @@ async fn independent_audit_known_install_uses_original_body_without_canonical_re
         .record(&(CurrentFamily::Event, event.id))
         .context("original body")?
         .clone();
-    let material = selected.weak_material();
     assert!(facts.external_effects().current_read_writes.is_none());
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch("ALTER TABLE audit_events RENAME TO audit_readback_forbidden;")?;
@@ -201,9 +200,7 @@ async fn independent_audit_known_install_uses_original_body_without_canonical_re
         .append_audit_event("independent_audit_next", serde_json::json!({}))
         .await?;
     assert!(old_root.upgrade().is_none());
-    assert!(material.upgrade().is_some());
     drop(selected);
-    assert!(material.upgrade().is_none());
     Ok(())
 }
 

@@ -30,35 +30,23 @@ fn attempt(
     mut action: impl FnMut(&rusqlite::Transaction<'_>) -> Result<()>,
 ) -> Result<CommittedCurrentWrites> {
     f.db.transaction(|tx| {
-        let mut native = NativeInputWriteProof::prepare_tx(
-            tx,
-            &f.scope,
-            ledger,
-            (4 * 1024 * 1024, 4096),
-            None,
-            |_| Ok(()),
-        )?
-        .context("original Native source")?;
-        let current = native
-            .with_input_phase(tx, ledger, None, |material| {
-                OriginalCurrentWrites::prepare(tx, &f.scope, material, |visit| {
-                    for (family, id) in observed {
-                        visit(*family, id)?;
-                    }
-                    Ok(())
-                })
-            })?
-            .context("Current schema")?;
+        let native = NativeInputWriteProof::prepare_tx(tx, &f.scope, |_| Ok(()))?
+            .context("original Native source")?;
+        let current = OriginalCurrentWrites::prepare(tx, &f.scope, ledger, |visit| {
+            for (family, id) in observed {
+                visit(*family, id)?;
+            }
+            Ok(())
+        })?
+        .context("Current schema")?;
         action(tx)?;
-        let ack = native.with_input_phase(tx, ledger, None, |material| {
-            current.finish(material, |visit| {
-                for (family, id) in actual {
-                    visit(*family, id)?;
-                }
-                Ok(())
-            })
+        let ack = current.finish(|visit| {
+            for (family, id) in actual {
+                visit(*family, id)?;
+            }
+            Ok(())
         })?;
-        native.finish_delta_tx(tx, &mut Default::default(), ledger, None)?;
+        native.finish_delta_tx(tx, &mut Default::default())?;
         Ok(ack)
     })
 }
@@ -143,39 +131,6 @@ fn cached_current_statements_rebind_addresses_and_observe_commits_not_old_result
 }
 
 #[test]
-fn current_prepared_empty_query_retains_scope_material_until_last_holder() -> Result<()> {
-    let f = Fixture::new()?;
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    let scope_bytes = f.db.transaction(|_| {
-        let material =
-            crate::runtime_db::input_evidence_snapshot::read_material::InputReadMaterial::new(
-                &f.scope,
-                &ledger,
-                (1024 * 1024, 1024),
-                None,
-            )?;
-        let bytes = ledger.report()?.observed_bytes;
-        drop(material);
-        Ok(bytes)
-    })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    let query = f.db.transaction(|tx| {
-        crate::runtime_db::current_query::prepare(tx, &f.scope, None, &ledger, (1024 * 1024, 1024))
-    })?;
-    let retained = ledger.report()?.observed_bytes;
-    assert!(
-        retained > scope_bytes,
-        "scope and query metadata must both remain owned"
-    );
-    let last = query.clone();
-    drop(query);
-    assert_eq!(ledger.report()?.observed_bytes, retained);
-    drop(last);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    Ok(())
-}
-
-#[test]
 fn current_query_identity_uses_exact_integer_incarnation() -> Result<()> {
     use crate::runtime_db::current_query::{prepare, CurrentSelection};
     for invalid in [
@@ -195,7 +150,6 @@ fn current_query_identity_uses_exact_integer_incarnation() -> Result<()> {
             assert!(prepare(tx, &f.scope, None, &ledger, (1024 * 1024, 1024)).is_err());
             Ok(())
         })?;
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -211,32 +165,19 @@ fn current_canonical_event_ack_is_checked_before_its_single_owning_clone() -> Re
             serde_json::json!({"nested": [null, {"text": "路\\\"{}[]:,"}]}),
         );
         let result = f.db.transaction(|tx| {
-            let mut native = NativeInputWriteProof::prepare_tx(
-                tx,
-                &f.scope,
-                &ledger,
-                (1024 * 1024, 1024),
-                None,
-                |_| Ok(()),
-            )?
-            .context("original Native source")?;
-            let current = native
-                .with_input_phase(tx, &ledger, None, |material| {
-                    OriginalCurrentWrites::prepare(tx, &f.scope, material, |visit| {
-                        visit(CurrentFamily::Event, &event.id)
-                    })
-                })?
-                .context("Current schema")?;
+            let native = NativeInputWriteProof::prepare_tx(tx, &f.scope, |_| Ok(()))?
+                .context("original Native source")?;
+            let current = OriginalCurrentWrites::prepare(tx, &f.scope, &ledger, |visit| {
+                visit(CurrentFamily::Event, &event.id)
+            })?
+            .context("Current schema")?;
             let (mut canonical, _) = append_audit_event_tx(tx, Some(&f.scope.agent_id), &event)?;
             if tamper {
                 canonical.data = serde_json::json!({"different": true});
             }
-            let ack = native.with_input_phase(tx, &ledger, None, |material| {
-                current.finish_with_events(material, &[canonical], |visit| {
-                    visit(CurrentFamily::Event, &event.id)
-                })
-            })?;
-            native.finish_delta_tx(tx, &mut Default::default(), &ledger, None)?;
+            let ack = current
+                .finish_with_events(&[canonical], |visit| visit(CurrentFamily::Event, &event.id))?;
+            native.finish_delta_tx(tx, &mut Default::default())?;
             Ok(ack)
         });
         if tamper {
@@ -259,63 +200,9 @@ fn current_canonical_event_ack_is_checked_before_its_single_owning_clone() -> Re
             };
             assert_eq!(actual.data, event.data);
             assert!(actual.event_seq > 0);
-            let guard = body.weak_material();
-            drop(ack);
-            assert!(guard.upgrade().is_some());
-            drop(body);
-            assert!(guard.upgrade().is_none());
+            drop((ack, body));
         }
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
-    Ok(())
-}
-
-#[test]
-fn current_original_address_batch_reserves_one_owner_and_rejects_growing_second_pass() -> Result<()>
-{
-    let f = Fixture::new()?;
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    f.db.transaction(|tx| {
-        let mut native = NativeInputWriteProof::prepare_tx(
-            tx,
-            &f.scope,
-            &ledger,
-            (1024 * 1024, 1024),
-            None,
-            |_| Ok(()),
-        )?
-        .context("Native source")?;
-        native.with_input_phase(tx, &ledger, None, |material| {
-            let before = material.remaining_limits();
-            let current = OriginalCurrentWrites::prepare(tx, &f.scope, material, |visit| {
-                for id in ["first-路", "second-路", "third-路"] {
-                    visit(CurrentFamily::Event, id)?;
-                }
-                Ok(())
-            })?
-            .context("Current source")?;
-            assert_eq!(before.1 - material.remaining_limits().1, 8 + 3 * 8 + 1);
-            drop(current);
-            let mut pass = 0;
-            let error = OriginalCurrentWrites::prepare(tx, &f.scope, material, |visit| {
-                pass += 1;
-                visit(
-                    CurrentFamily::Event,
-                    if pass == 1 {
-                        "short"
-                    } else {
-                        "longer-second-pass"
-                    },
-                )
-            })
-            .err()
-            .context("changed original footprint accepted")?;
-            assert!(format!("{error:#}").contains("Current original footprint changed"));
-            assert_eq!(pass, 2);
-            Ok(())
-        })
-    })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -325,38 +212,21 @@ fn current_original_address_slot_moves_to_ack_without_another_map_allocation() -
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     let key = (CurrentFamily::Event, "absent-original-路".to_owned());
     let ack = f.db.transaction(|tx| {
-        let mut native = NativeInputWriteProof::prepare_tx(
-            tx,
-            &f.scope,
-            &ledger,
-            (1024 * 1024, 1024),
-            None,
-            |_| Ok(()),
-        )?
-        .context("original Native source")?;
-        let (current, identity) = native.with_input_phase(tx, &ledger, None, |material| {
-            let current = OriginalCurrentWrites::prepare(tx, &f.scope, material, |visit| {
-                visit(key.0, &key.1)
-            })?
-            .context("Current schema")?;
-            let identity = current.slot_identity_for_fixture(&key);
-            Ok((current, identity))
-        })?;
-        let ack = native.with_input_phase(tx, &ledger, None, |material| {
-            let remaining = material.remaining_limits();
-            let ack = current.finish(material, |visit| visit(key.0, &key.1))?;
-            assert_eq!(material.remaining_limits(), remaining);
-            assert_eq!(ack.slot_identity_for_fixture(&key), identity);
-            Ok(ack)
-        })?;
-        native.finish_delta_tx(tx, &mut Default::default(), &ledger, None)?;
+        let native = NativeInputWriteProof::prepare_tx(tx, &f.scope, |_| Ok(()))?
+            .context("original Native source")?;
+        let current =
+            OriginalCurrentWrites::prepare(tx, &f.scope, &ledger, |visit| visit(key.0, &key.1))?
+                .context("Current schema")?;
+        let identity = current.slot_identity_for_fixture(&key);
+        let ack = current.finish(|visit| visit(key.0, &key.1))?;
+        assert_eq!(ack.slot_identity_for_fixture(&key), identity);
+        native.finish_delta_tx(tx, &mut Default::default())?;
         Ok(ack)
     })?;
     assert!(!ack.is_empty());
     assert_eq!(ack.facts().get(&key), Some(&CurrentAddressFact::Unborn));
     ack.validate_binding(&f.scope, &ledger)?;
     drop(ack);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -379,32 +249,20 @@ fn current_canonical_queue_ack_matches_sql_before_clone_and_rolls_back_tampering
         };
         let key = (CurrentFamily::Queue, queue.message_id.clone());
         let result = f.db.transaction(|tx| {
-            let mut native = NativeInputWriteProof::prepare_tx(
-                tx,
-                &f.scope,
-                &ledger,
-                (1024 * 1024, 1024),
-                None,
-                |_| Ok(()),
-            )?
-            .context("original Native source")?;
-            let current = native
-                .with_input_phase(tx, &ledger, None, |material| {
-                    OriginalCurrentWrites::prepare(tx, &f.scope, material, |visit| {
-                        visit(key.0, &key.1)
-                    })
-                })?
-                .context("Current schema")?;
+            let native = NativeInputWriteProof::prepare_tx(tx, &f.scope, |_| Ok(()))?
+                .context("original Native source")?;
+            let current = OriginalCurrentWrites::prepare(tx, &f.scope, &ledger, |visit| {
+                visit(key.0, &key.1)
+            })?
+            .context("Current schema")?;
             upsert_queue_entry_tx(tx, &queue)?;
             let mut canonical = queue.clone();
             if tamper {
                 canonical.status = QueueEntryStatus::Aborted;
             }
-            let ack = native.with_input_phase(tx, &ledger, None, |material| {
-                current
-                    .finish_with_records(material, &[], &[canonical], |visit| visit(key.0, &key.1))
-            })?;
-            native.finish_delta_tx(tx, &mut Default::default(), &ledger, None)?;
+            let ack =
+                current.finish_with_records(&[], &[canonical], |visit| visit(key.0, &key.1))?;
+            native.finish_delta_tx(tx, &mut Default::default())?;
             Ok(ack)
         });
         if tamper {
@@ -420,19 +278,14 @@ fn current_canonical_queue_ack_matches_sql_before_clone_and_rolls_back_tampering
             ack.validate_binding(&f.scope, &ledger)?;
             let body = ack.record(&key).unwrap().clone();
             assert!(matches!(body.record(), CurrentRecord::Queue(actual) if actual == &queue));
-            let guard = body.weak_material();
-            drop(ack);
-            assert!(guard.upgrade().is_some());
-            drop(body);
-            assert!(guard.upgrade().is_none());
+            drop((ack, body));
         }
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
 
 #[test]
-fn current_body_capture_releases_ack_and_siblings_but_keeps_original_material() -> Result<()> {
+fn current_body_capture_releases_ack_and_siblings() -> Result<()> {
     use crate::runtime_db::current_read_writes::CurrentRecord;
     let f = Fixture::new()?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
@@ -452,7 +305,6 @@ fn current_body_capture_releases_ack_and_siblings_but_keeps_original_material() 
         .record(&(CurrentFamily::Event, a.id.clone()))
         .unwrap()
         .clone();
-    let material = selected.weak_material();
     let sibling = Arc::downgrade(ack.record(&(CurrentFamily::Event, b.id.clone())).unwrap());
     drop(ack);
     assert!(sibling.upgrade().is_none());
@@ -464,14 +316,7 @@ fn current_body_capture_releases_ack_and_siblings_but_keeps_original_material() 
     assert_eq!(actual.id, a.id);
     assert_eq!(actual.data, a.data);
     assert!(actual.event_seq > 0);
-    assert!(material.upgrade().is_some());
-    assert!(ledger.report()?.observed_bytes > 0);
-    let last = selected.clone();
     drop(selected);
-    assert!(material.upgrade().is_some());
-    drop(last);
-    assert!(material.upgrade().is_none());
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -521,9 +366,7 @@ fn current_body_above_legacy_hint_commits_original_write_and_ownership() -> Resu
         |row| row.get(0),
     )?;
     assert_eq!(count, 1);
-    assert!(ledger.report()?.observed_bytes > 0);
     drop(ack);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -584,21 +427,11 @@ fn current_generated_addresses_cover_original_and_command_waits_not_late_or_raw(
         let mut raw = AuditEvent::legacy("raw", serde_json::json!({}));
         raw.id = ids[1].clone();
         insert_unowned_event(tx, &f.scope.agent_id, &raw, 100)?;
-        let mut native = NativeInputWriteProof::prepare_tx(
-            tx,
-            &f.scope,
-            &ledger,
-            (4 * 1024 * 1024, 4096),
-            None,
-            |_| Ok(()),
-        )?
-        .context("Native source")?;
-        let current = native.with_input_phase(tx, &ledger, None, |material| {
-            let mut current = OriginalCurrentWrites::prepare(tx, &f.scope, material, |_| Ok(()))?
-                .context("Current source")?;
-            current.prepare_trigger_events(message, ["command-路"], material)?;
-            Ok(current)
-        })?;
+        let _native = NativeInputWriteProof::prepare_tx(tx, &f.scope, |_| Ok(()))?
+            .context("Native source")?;
+        let mut current = OriginalCurrentWrites::prepare(tx, &f.scope, &ledger, |_| Ok(()))?
+            .context("Current source")?;
+        current.prepare_trigger_events(message, ["command-路"])?;
         crate::runtime_db::repositories::upsert_wait_condition_tx(tx, &wait("late-路", "active")?)?;
         for id in &ids {
             if id == &ids[1] {
@@ -608,13 +441,11 @@ fn current_generated_addresses_cover_original_and_command_waits_not_late_or_raw(
             event.id = id.clone();
             append_audit_event_tx(tx, Some(&f.scope.agent_id), &event)?;
         }
-        native.with_input_phase(tx, &ledger, None, |material| {
-            current.finish(material, |visit| {
-                for id in &ids {
-                    visit(CurrentFamily::Event, id)?;
-                }
-                Ok(())
-            })
+        current.finish(|visit| {
+            for id in &ids {
+                visit(CurrentFamily::Event, id)?;
+            }
+            Ok(())
         })
     })?;
     for (index, id) in ids.iter().enumerate() {
@@ -628,31 +459,21 @@ fn current_generated_addresses_cover_original_and_command_waits_not_late_or_raw(
             );
         }
     }
-    let guard = ack.weak_guard_for_fixture();
     drop(ack);
-    assert!(guard.upgrade().is_none());
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
 #[test]
-fn current_generated_addresses_ignore_legacy_hint_without_publishing_during_preparation(
-) -> Result<()> {
+fn current_generated_addresses_do_not_publish_during_preparation() -> Result<()> {
     let f = Fixture::new()?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     let qualified_before = qualified_count(&f)?;
     f.db.transaction(|tx| {
-        let mut native =
-            NativeInputWriteProof::prepare_tx(tx, &f.scope, &ledger, (1, 1), None, |_| Ok(()))?
-                .context("Native source")?;
-        let mut current = native
-            .with_input_phase(tx, &ledger, None, |material| {
-                OriginalCurrentWrites::prepare(tx, &f.scope, material, |_| Ok(()))
-            })?
+        let _native = NativeInputWriteProof::prepare_tx(tx, &f.scope, |_| Ok(()))?
+            .context("Native source")?;
+        let mut current = OriginalCurrentWrites::prepare(tx, &f.scope, &ledger, |_| Ok(()))?
             .context("Current source")?;
-        native.with_input_phase(tx, &ledger, None, |material| {
-            current.prepare_trigger_events("result-路", std::iter::empty(), material)
-        })?;
+        current.prepare_trigger_events("result-路", std::iter::empty())?;
         Ok(())
     })?;
     // Preparing generated addresses must not publish a revision or store facts.
@@ -661,54 +482,6 @@ fn current_generated_addresses_ignore_legacy_hint_without_publishing_during_prep
         .transaction(|tx| crate::runtime_db::current_read_writes::current_revision(tx, &f.scope))?;
     assert_eq!(revision, 0);
     assert_eq!(qualified_count(&f)?, qualified_before);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn current_finish_rejects_a_different_material_ledger_before_commit() -> Result<()> {
-    let f = Fixture::new()?;
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    let foreign = InputEvidenceBudgetLedger::new(Default::default())?;
-    let event = AuditEvent::legacy("foreign-finish", serde_json::json!({}));
-    let error =
-        f.db.transaction(|tx| {
-            let mut native = NativeInputWriteProof::prepare_tx(
-                tx,
-                &f.scope,
-                &ledger,
-                (4 * 1024 * 1024, 4096),
-                None,
-                |_| Ok(()),
-            )?
-            .context("original Native source")?;
-            let current = native
-                .with_input_phase(tx, &ledger, None, |material| {
-                    OriginalCurrentWrites::prepare(tx, &f.scope, material, |visit| {
-                        visit(CurrentFamily::Event, &event.id)
-                    })
-                })?
-                .context("Current schema")?;
-            append_audit_event_tx(tx, Some(&f.scope.agent_id), &event)?;
-            let mut material =
-                crate::runtime_db::input_evidence_snapshot::read_material::InputReadMaterial::new(
-                    &f.scope,
-                    &foreign,
-                    (4 * 1024 * 1024, 4096),
-                    None,
-                )?;
-            current.finish(&mut material, |visit| {
-                visit(CurrentFamily::Event, &event.id)
-            })?;
-            Ok(())
-        })
-        .unwrap_err();
-    assert!(format!("{error:#}").contains("owned material ledger differs"));
-    let counts: (usize, usize) = f.db.connection()?.query_row(
-        "SELECT (SELECT COUNT(*) FROM audit_events),(SELECT COUNT(*) FROM current_read_prune_tombstones)",
-        [], |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    assert_eq!(counts, (0, 0));
     Ok(())
 }
 
@@ -729,18 +502,9 @@ fn current_installed_missing_schema_is_not_legacy_absence() -> Result<()> {
         1
     );
     f.db.transaction(|tx| {
-        let mut native = NativeInputWriteProof::prepare_tx(
-            tx,
-            &f.scope,
-            &ledger,
-            (4 * 1024 * 1024, 4096),
-            None,
-            |_| Ok(()),
-        )?
-        .context("original Native source")?;
-        let current = native.with_input_phase(tx, &ledger, None, |material| {
-            OriginalCurrentWrites::prepare(tx, &f.scope, material, |_| Ok(()))
-        })?;
+        let _native = NativeInputWriteProof::prepare_tx(tx, &f.scope, |_| Ok(()))?
+            .context("original Native source")?;
+        let current = OriginalCurrentWrites::prepare(tx, &f.scope, &ledger, |_| Ok(()))?;
         assert!(current.is_none());
         Ok(())
     })?;
@@ -1058,12 +822,7 @@ fn current_original_birth_update_binding_and_final_holder() -> Result<()> {
     assert_eq!(next.revision, 2);
     assert_ne!(first, next.facts());
     assert_eq!(ack.facts(), first);
-    let weak = next.weak_guard_for_fixture();
-    let last = next.clone();
-    drop(next);
-    assert!(weak.upgrade().is_some());
-    drop(last);
-    assert!(weak.upgrade().is_none());
+    drop((ack, next));
     Ok(())
 }
 
@@ -1142,7 +901,7 @@ fn current_finalizer_failure_rolls_back_original_business_and_revision() -> Resu
 }
 
 #[test]
-fn current_empty_ack_keeps_revision_and_native_phase_remains_cumulative() -> Result<()> {
+fn current_empty_ack_keeps_revision() -> Result<()> {
     let f = Fixture::new()?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     let ack = attempt(&f, &ledger, &[], &[], |_| Ok(()))?;
@@ -1150,27 +909,5 @@ fn current_empty_ack_keeps_revision_and_native_phase_remains_cumulative() -> Res
     assert_eq!(ack.revision, 0);
     assert!(ack.is_empty());
     assert!(ack.is_complete());
-    f.db.transaction(|tx| {
-        let mut native = NativeInputWriteProof::prepare_tx(
-            tx,
-            &f.scope,
-            &ledger,
-            (4 * 1024 * 1024, 4096),
-            None,
-            |_| Ok(()),
-        )?
-        .unwrap();
-        native.with_input_phase(tx, &ledger, None, |material| {
-            let before = material.remaining_limits();
-            let current =
-                OriginalCurrentWrites::prepare(tx, &f.scope, material, |_| Ok(()))?.unwrap();
-            let after = material.remaining_limits();
-            assert!(after.0 < before.0 && after.1 < before.1);
-            material.observe_native_footprint(after.0, after.1)?;
-            assert_eq!(material.remaining_limits(), (0, 0));
-            drop(current);
-            Ok(())
-        })?;
-        Ok(())
-    })
+    Ok(())
 }

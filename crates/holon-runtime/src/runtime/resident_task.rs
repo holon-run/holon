@@ -1,10 +1,6 @@
 //! Qualified Task/result facts. Completeness is explicit; capture owns selected Arcs.
 use super::{
-    input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-        OwnedBytesEstimate,
-    },
-    resident_input_evidence::InputEvidenceScope,
+    input_evidence_budget::InputEvidenceBudgetLedger, resident_input_evidence::InputEvidenceScope,
     task_reads::TaskRecoverySourceObservation,
 };
 use crate::{
@@ -183,11 +179,6 @@ impl QualifiedTaskFact {
                 && valid_digest(&self.locator.projection_digest),
             "Task fact locator invalid"
         );
-        ensure!(
-            self.resident_bytes
-                >= usize::try_from(super::input_evidence_budget::serialized_bytes(&self.fact)?)?,
-            "Task fact body estimate incomplete"
-        );
         Ok(())
     }
 }
@@ -278,10 +269,6 @@ impl TaskCoverage {
         self.result_dependencies
             .get(id)
             .map(|dependency| dependency.result.revision)
-    }
-
-    pub(crate) fn owned_metadata_record_count(&self) -> Result<usize> {
-        coverage_record_count(self)
     }
 
     pub(crate) fn recovery_sources_prepared_at(
@@ -504,16 +491,13 @@ pub(crate) enum TaskReadError {
 }
 #[derive(Debug)]
 pub(crate) struct ResidentTaskDomain {
-    scope: InputEvidenceScope,
-    coverage: TaskCoverage,
-    records: BTreeMap<TaskKey, Arc<QualifiedTaskFact>>,
+    domain: super::versioned_domain::VersionedDomain<TaskKey, QualifiedTaskFact, TaskCoverage>,
     stop_records: BTreeMap<u64, Arc<TaskStopRecord>>,
     record_limit: usize,
     byte_limit: usize,
     budget: Option<InputEvidenceBudgetLedger>,
-    budget_views: Vec<Arc<BudgetViewGuard>>,
 }
-/// No root/domain/map reference. Metadata is an independently observed allocation.
+/// No root/domain/map reference.
 #[derive(Debug)]
 pub(crate) struct CapturedTasks {
     pub scope: InputEvidenceScope,
@@ -521,7 +505,6 @@ pub(crate) struct CapturedTasks {
     pub coverage: TaskCoverage,
     pub records: Vec<Arc<QualifiedTaskFact>>,
     pub stop_records: Vec<Arc<TaskStopRecord>>,
-    _budget_views: Vec<Arc<BudgetViewGuard>>,
 }
 impl ResidentTaskDomain {
     #[cfg(test)]
@@ -550,25 +533,25 @@ impl ResidentTaskDomain {
         byte_limit: usize,
     ) -> Result<Self> {
         let _stage = crate::diagnostics::attribution::TASK_DOMAIN_REBUILD.start();
-        ensure!(
-            !scope.agent_id.is_empty() && scope.identity_incarnation > 0 && coverage.revision > 0,
-            "invalid Task domain bootstrap"
-        );
+        ensure!(coverage.revision > 0, "invalid Task domain bootstrap");
         let mut domain = Self {
-            scope,
-            coverage,
-            records: BTreeMap::new(),
+            domain: super::versioned_domain::VersionedDomain::new(
+                "Task",
+                scope,
+                coverage,
+                BTreeMap::new(),
+            )?,
             stop_records: BTreeMap::new(),
             record_limit,
             byte_limit,
             budget: None,
-            budget_views: Vec::new(),
         };
         for record in records {
-            record.validate(&domain.scope)?;
+            record.validate(domain.scope())?;
             ensure!(
                 domain
-                    .records
+                    .domain
+                    .records_mut()
                     .insert(record.locator.key.clone(), record)
                     .is_none(),
                 "duplicate Task body"
@@ -587,55 +570,28 @@ impl ResidentTaskDomain {
         Ok(domain)
     }
     pub(crate) fn scope(&self) -> &InputEvidenceScope {
-        &self.scope
+        self.domain.scope()
     }
     pub(crate) fn coverage(&self) -> &TaskCoverage {
-        &self.coverage
+        self.domain.coverage()
     }
     /// Final publication needs every prepared body, independent of prompt selection.
     pub(crate) fn selected_install_records(&self) -> Vec<Arc<QualifiedTaskFact>> {
-        self.records.values().cloned().collect()
+        self.domain.records().values().cloned().collect()
     }
     pub(crate) fn selected_install_stop_records(&self) -> Vec<Arc<TaskStopRecord>> {
         self.stop_records.values().cloned().collect()
     }
-    pub(crate) fn candidate_stop_budget_view(&self) -> Result<Option<Arc<BudgetViewGuard>>> {
-        self.budget
-            .as_ref()
-            .map(|budget| {
-                budget.register_task_stop_view(
-                    &self.scope,
-                    InputMemoryCategory::Candidate,
-                    self.stop_records.values(),
-                )
-            })
-            .transpose()
-            .map_err(Into::into)
-    }
-    pub(crate) fn candidate_budget_view(&self) -> Result<Option<Arc<BudgetViewGuard>>> {
-        self.budget
-            .as_ref()
-            .map(|budget| {
-                budget.register_task_view(
-                    &self.scope,
-                    InputMemoryCategory::Candidate,
-                    self.records.values(),
-                )
-            })
-            .transpose()
-            .map_err(Into::into)
-    }
     pub(crate) fn with_budget(mut self, budget: InputEvidenceBudgetLedger) -> Result<Self> {
         self.budget = Some(budget);
-        self.refresh_views()?;
         Ok(self)
     }
     pub(crate) fn with_committed(&self, delta: &CommittedTaskDelta) -> Result<Self> {
         if let Some(base) = &delta.prepared_base {
             ensure!(
-                base.scope == self.scope
-                    && base.coverage.revision == delta.base_revision
-                    && base.coverage.revision >= self.coverage.revision,
+                base.scope() == self.scope()
+                    && base.coverage().revision == delta.base_revision
+                    && base.coverage().revision >= self.coverage().revision,
                 "Task ACK prepared baseline scope/revision mismatch"
             );
             return base.apply_committed(delta);
@@ -644,34 +600,35 @@ impl ResidentTaskDomain {
     }
 
     fn apply_committed(&self, delta: &CommittedTaskDelta) -> Result<Self> {
-        ensure!(
-            delta.scope == self.scope
-                && delta.coverage.revision == delta.revision
-                && delta.revision >= delta.base_revision,
-            "Task delta scope/revision mismatch"
-        );
-        if delta.base_revision != self.coverage.revision {
-            return Err(TaskReadError::RevisionMismatch.into());
-        }
+        self.domain.validate_delta_header(
+            "Task",
+            &delta.scope,
+            self.coverage().revision,
+            delta.base_revision,
+            delta.revision,
+            delta.coverage.revision,
+            |_, _| TaskReadError::RevisionMismatch.into(),
+        )?;
         if delta.revision == delta.base_revision {
             ensure!(
                 delta.records.is_empty()
                     && delta.stop_records.is_empty()
                     && delta.removals.is_empty()
-                    && delta.coverage == self.coverage,
+                    && delta.coverage == *self.coverage(),
                 "Task no-op delta changed facts"
             );
         }
-        let _candidate = self.observe_candidate(delta)?;
         let mut next = Self {
-            scope: self.scope.clone(),
-            coverage: delta.coverage.clone(),
-            records: self.records.clone(),
+            domain: super::versioned_domain::VersionedDomain::new(
+                "Task",
+                self.scope().clone(),
+                delta.coverage.clone(),
+                self.domain.records().clone(),
+            )?,
             stop_records: self.stop_records.clone(),
             record_limit: self.record_limit,
             byte_limit: self.byte_limit,
             budget: self.budget.clone(),
-            budget_views: Vec::new(),
         };
         for (key, availability) in &delta.removals {
             ensure!(
@@ -679,16 +636,17 @@ impl ResidentTaskDomain {
                     && delta.coverage.observations.get(key) == Some(availability),
                 "Task removal lacks exact observation"
             );
-            next.records.remove(key);
+            next.domain.records_mut().remove(key);
         }
         for record in &delta.records {
-            record.validate(&next.scope)?;
+            record.validate(next.scope())?;
             ensure!(
                 delta.coverage.observations.get(&record.locator.key)
                     == Some(&TaskAvailability::Present),
                 "Task addition lacks Present proof"
             );
-            next.records
+            next.domain
+                .records_mut()
                 .insert(record.locator.key.clone(), record.clone());
         }
         for record in &delta.stop_records {
@@ -705,50 +663,22 @@ impl ResidentTaskDomain {
             next.stop_records.insert(record.effect_seq, record.clone());
         }
         next.trim_and_validate()?;
-        next.refresh_views()?;
         Ok(next)
-    }
-    fn observe_candidate(&self, delta: &CommittedTaskDelta) -> Result<Vec<Arc<BudgetViewGuard>>> {
-        let Some(b) = &self.budget else {
-            return Ok(Vec::new());
-        };
-        Ok(vec![
-            b.register_task_stop_view(
-                &self.scope,
-                InputMemoryCategory::Candidate,
-                self.stop_records.values().chain(delta.stop_records.iter()),
-            )?,
-            b.register_task_view(
-                &self.scope,
-                InputMemoryCategory::Candidate,
-                self.records.values().chain(delta.records.iter()),
-            )?,
-            b.register_owned_bytes(
-                &self.scope,
-                InputMemoryCategory::Candidate,
-                OwnedBytesEstimate {
-                    payload_bytes: 0,
-                    metadata_estimate_bytes: metadata_bytes(
-                        &delta.coverage,
-                        self.records.len() + delta.records.len(),
-                    )?,
-                },
-            )?,
-        ])
     }
     fn closure(&self, mut keys: BTreeSet<TaskKey>) -> Result<BTreeSet<TaskKey>> {
         let mut pending: Vec<_> = keys.iter().cloned().collect();
         while let Some(key) = pending.pop() {
-            match self.coverage.observations.get(&key) {
+            match self.coverage().observations.get(&key) {
                 Some(TaskAvailability::Absent | TaskAvailability::Pruned) => continue,
                 Some(TaskAvailability::Present) => {}
                 None => return Err(TaskReadError::NeedsPreparation(key).into()),
             }
             let fact = self
-                .records
+                .domain
+                .records()
                 .get(&key)
                 .ok_or_else(|| TaskReadError::NeedsPreparation(key.clone()))?;
-            for related in self.coverage.references(fact)? {
+            for related in self.coverage().references(fact)? {
                 if keys.insert(related.clone()) {
                     pending.push(related);
                 }
@@ -758,106 +688,25 @@ impl ResidentTaskDomain {
     }
     fn trim_and_validate(&mut self) -> Result<()> {
         ensure!(
-            self.coverage.terminal.limit <= TASK_TERMINAL_WINDOW
-                && self.coverage.terminal.keys.len() <= self.coverage.terminal.limit,
+            self.coverage().terminal.limit <= TASK_TERMINAL_WINDOW
+                && self.coverage().terminal.keys.len() <= self.coverage().terminal.limit,
             "Task terminal coverage invalid"
         );
 
-        let roots = self.closure(self.coverage.resident_roots())?;
-        self.records.retain(|key, _| roots.contains(key));
+        let roots = self.closure(self.coverage().resident_roots())?;
+        self.domain
+            .records_mut()
+            .retain(|key, _| roots.contains(key));
+        let stop_keys = &self.domain.coverage().stop.records;
         self.stop_records
-            .retain(|seq, _| self.coverage.stop.records.contains_key(seq));
-        self.coverage
-            .stop
-            .validate(&self.scope, &self.records, &self.stop_records)?;
-        self.coverage.output.validate(&self.scope, &self.records)?;
-        self.coverage.status.validate(&self.scope, &self.records)?;
-        validate_coverage(&self.coverage, &self.records)?;
-        let _stop_bytes = self.stop_records.values().try_fold(0usize, |n, r| {
-            n.checked_add(usize::try_from(r.resident_bytes()?)?)
-                .context("Stop body bytes overflow")
-        })?;
-        let _body = self.records.values().try_fold(0usize, |n, r| {
-            n.checked_add(r.resident_bytes)
-                .context("Task body bytes overflow")
-        })?;
-        let _metadata = usize::try_from(metadata_bytes(&self.coverage, self.records.len())?)?;
-
-        Ok(())
-    }
-    fn refresh_views(&mut self) -> Result<()> {
-        let Some(b) = &self.budget else { return Ok(()) };
-        let current = self.closure(
-            self.coverage
-                .required_keys
-                .iter()
-                .cloned()
-                .chain(
-                    self.coverage
-                        .active_task_ids
-                        .iter()
-                        .map(|id| TaskKey::new(TaskFamily::Task, id)),
-                )
-                .chain(
-                    self.coverage
-                        .unsettled_result_ids
-                        .iter()
-                        .map(|id| TaskKey::new(TaskFamily::ResultSettlement, id)),
-                )
-                .chain(
-                    self.coverage
-                        .query
-                        .all_selected_task_ids()
-                        .map(|id| TaskKey::new(TaskFamily::Task, id)),
-                )
-                .collect(),
-        )?;
-        let current_stops = self
-            .coverage
-            .stop
-            .selected_sequences(&current, self.coverage.stop.pending_complete)?;
-        self.budget_views = vec![
-            b.register_task_stop_view(
-                &self.scope,
-                InputMemoryCategory::Current,
-                self.stop_records
-                    .iter()
-                    .filter(|(seq, _)| current_stops.contains(seq))
-                    .map(|(_, r)| r),
-            )?,
-            b.register_task_stop_view(
-                &self.scope,
-                InputMemoryCategory::History,
-                self.stop_records
-                    .iter()
-                    .filter(|(seq, _)| !current_stops.contains(seq))
-                    .map(|(_, r)| r),
-            )?,
-            b.register_task_view(
-                &self.scope,
-                InputMemoryCategory::Current,
-                self.records
-                    .iter()
-                    .filter(|(k, _)| current.contains(*k))
-                    .map(|(_, r)| r),
-            )?,
-            b.register_task_view(
-                &self.scope,
-                InputMemoryCategory::History,
-                self.records
-                    .iter()
-                    .filter(|(k, _)| !current.contains(*k))
-                    .map(|(_, r)| r),
-            )?,
-            b.register_owned_bytes(
-                &self.scope,
-                InputMemoryCategory::Current,
-                OwnedBytesEstimate {
-                    payload_bytes: 0,
-                    metadata_estimate_bytes: metadata_bytes(&self.coverage, self.records.len())?,
-                },
-            )?,
-        ];
+            .retain(|seq, _| stop_keys.contains_key(seq));
+        let scope = self.domain.scope();
+        let coverage = self.domain.coverage();
+        let records = self.domain.records();
+        coverage.stop.validate(scope, records, &self.stop_records)?;
+        coverage.output.validate(scope, records)?;
+        coverage.status.validate(scope, records)?;
+        validate_coverage(coverage, records)?;
         Ok(())
     }
     /// An original source actor only borrows already selected Status facts.
@@ -867,18 +716,19 @@ impl ResidentTaskDomain {
         locator: &TaskFactLocator,
     ) -> Result<Option<&Arc<QualifiedTaskFact>>> {
         anyhow::ensure!(
-            locator.scope == self.scope && locator.key.family == TaskFamily::Task,
+            locator.scope == *self.scope() && locator.key.family == TaskFamily::Task,
             "original Status observation scope differs"
         );
-        if !self.coverage.status.heads.contains_key(&locator.key.id) {
+        if !self.coverage().status.heads.contains_key(&locator.key.id) {
             return Ok(None);
         }
         anyhow::ensure!(
-            self.coverage.observations.get(&locator.key) == Some(&TaskAvailability::Present),
+            self.coverage().observations.get(&locator.key) == Some(&TaskAvailability::Present),
             "original Status head lacks its present Task observation"
         );
         let record = self
-            .records
+            .domain
+            .records()
             .get(&locator.key)
             .context("original Status selected Task body missing")?;
         anyhow::ensure!(
@@ -908,31 +758,15 @@ impl ResidentTaskDomain {
         request: &TaskCaptureRequest,
         pending: bool,
     ) -> Result<CapturedTasks> {
-        // Observe the independently owned coverage before allocating its maps.
-        let metadata_guard = self
-            .budget
-            .as_ref()
-            .map(|b| {
-                b.register_owned_bytes(
-                    &self.scope,
-                    InputMemoryCategory::Pins,
-                    OwnedBytesEstimate {
-                        payload_bytes: 0,
-                        metadata_estimate_bytes: metadata_bytes(
-                            &self.coverage,
-                            self.records.len(),
-                        )?,
-                    },
-                )
-                .map_err(anyhow::Error::from)
-            })
-            .transpose()?;
-        let selected = self.closure(self.coverage.roots(request)?)?;
+        let current_coverage = self.coverage();
+        let selected = self.closure(current_coverage.roots(request)?)?;
         let records: Vec<_> = selected
             .iter()
-            .filter_map(|key| self.records.get(key).cloned())
+            .filter_map(|key| self.domain.records().get(key).cloned())
             .collect();
-        let selected_stops = self.coverage.stop.selected_sequences(&selected, pending)?;
+        let selected_stops = current_coverage
+            .stop
+            .selected_sequences(&selected, pending)?;
         let stop_records: Vec<_> = selected_stops
             .iter()
             .map(|seq| {
@@ -942,30 +776,27 @@ impl ResidentTaskDomain {
                     .ok_or_else(|| anyhow::Error::from(TaskReadError::IncompleteStops))
             })
             .collect::<Result<_>>()?;
-        let mut coverage = self.coverage.clone_without_stops();
+        let mut coverage = current_coverage.clone_without_stops();
         coverage
             .recovery_sources
             .retain(|id, _| request.recovery_source_ids.contains(id));
         coverage.stop = TaskStopCoverage {
-            pending_complete: pending && self.coverage.stop.pending_complete,
-            pending_effect_seqs: self
-                .coverage
+            pending_complete: pending && current_coverage.stop.pending_complete,
+            pending_effect_seqs: current_coverage
                 .stop
                 .pending_effect_seqs
                 .iter()
                 .filter(|seq| selected_stops.contains(seq))
                 .copied()
                 .collect(),
-            heads: self
-                .coverage
+            heads: current_coverage
                 .stop
                 .heads
                 .iter()
                 .filter(|(id, _)| selected.contains(&TaskKey::new(TaskFamily::Task, *id)))
                 .map(|(id, head)| (id.clone(), head.clone()))
                 .collect(),
-            records: self
-                .coverage
+            records: current_coverage
                 .stop
                 .records
                 .iter()
@@ -991,54 +822,18 @@ impl ResidentTaskDomain {
         coverage.terminal.keys.truncate(request.terminal_limit);
         // A narrower capture never turns a truncated namespace into exhaustive.
         coverage.terminal.is_exhaustive &=
-            self.coverage.terminal.keys.len() <= request.terminal_limit;
+            current_coverage.terminal.keys.len() <= request.terminal_limit;
         coverage.terminal.limit = request.terminal_limit;
-        let budget_views = match &self.budget {
-            None => Vec::new(),
-            Some(b) => vec![
-                b.register_task_view(&self.scope, InputMemoryCategory::Pins, records.iter())?,
-                b.register_task_stop_view(
-                    &self.scope,
-                    InputMemoryCategory::Pins,
-                    stop_records.iter(),
-                )?,
-                metadata_guard.expect("budget metadata guard observed"),
-            ],
-        };
         Ok(CapturedTasks {
-            scope: self.scope.clone(),
-            revision: self.coverage.revision,
+            scope: self.scope().clone(),
+            revision: current_coverage.revision,
             coverage,
             records,
             stop_records,
-            _budget_views: budget_views,
         })
     }
 }
 impl CapturedTasks {
-    /// The selected physical bodies and independently copied coverage stay
-    /// alive together with any caller-owned projection.
-    pub(crate) fn selected_material_estimate(&self) -> Result<(u64, usize)> {
-        let mut bytes = metadata_bytes(&self.coverage, self.records.len())?;
-        for record in &self.records {
-            bytes = bytes
-                .checked_add(u64::try_from(record.resident_bytes)?)
-                .context("selected Task body material overflow")?;
-        }
-        for record in &self.stop_records {
-            bytes = bytes
-                .checked_add(record.resident_bytes()?)
-                .context("selected TaskStop material overflow")?;
-        }
-        let count = self
-            .coverage
-            .owned_metadata_record_count()?
-            .checked_add(self.records.len())
-            .and_then(|count| count.checked_add(self.stop_records.len()))
-            .context("selected Task material count overflow")?;
-        Ok((bytes, count))
-    }
-
     pub(crate) fn output_source(&self, task_id: &str) -> Result<Option<&TaskOutputSourceHead>> {
         let key = TaskKey::new(TaskFamily::Task, task_id);
         let record = self
@@ -1162,55 +957,6 @@ impl TaskResultMetadata {
             && self.created_at == x.created_at
             && self.next_recheck_at == x.next_recheck_at
     }
-}
-fn coverage_record_count(c: &TaskCoverage) -> Result<usize> {
-    [
-        c.recovery_sources
-            .values()
-            .try_fold(0usize, |count, source| {
-                count
-                    .checked_add(1)
-                    .and_then(|count| count.checked_add(source.paused_replays.len()))
-                    .context("Recovery source observation count overflow")
-            })?,
-        c.running
-            .sources
-            .len()
-            .checked_mul(8)
-            .context("Running association node count overflow")?,
-        c.status.owned_metadata_record_count()?,
-        c.query.owned_metadata_record_count()?,
-        c.output.heads.len(),
-        c.output
-            .window
-            .as_ref()
-            .map_or(0, |window| window.message_ids.len()),
-        c.task_metadata.len(),
-        c.result_metadata.len(),
-        c.result_dependencies.len(),
-        c.observations.len(),
-        c.task_result_ids.values().map(BTreeSet::len).sum(),
-        c.activation_result_ids.values().map(BTreeSet::len).sum(),
-        c.reply_result_ids.values().map(BTreeSet::len).sum(),
-        c.stop.records.len(),
-        c.stop.heads.len(),
-        c.stop.pending_effect_seqs.len(),
-    ]
-    .into_iter()
-    .try_fold(0usize, |n, x| {
-        n.checked_add(x).context("Task metadata count overflow")
-    })
-}
-fn metadata_bytes(coverage: &TaskCoverage, count: usize) -> Result<u64> {
-    serialized_bytes(coverage)?
-        .checked_add(u64::try_from(
-            count
-                .checked_add(coverage.stop.records.len())
-                .context("Stop map count overflow")?
-                .checked_mul(std::mem::size_of::<(TaskKey, Arc<QualifiedTaskFact>)>())
-                .context("Task map estimate overflow")?,
-        )?)
-        .context("Task metadata estimate overflow")
 }
 fn validate_coverage(
     coverage: &TaskCoverage,

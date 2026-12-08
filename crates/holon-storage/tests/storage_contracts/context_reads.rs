@@ -45,18 +45,13 @@ fn completion_delivery_selects_latest_nonempty_body_in_scope() -> Result<()> {
         "UPDATE delivery_summaries SET payload_json='not-json' WHERE evidence_id='unselected'",
         [],
     )?;
-    let mut admitted_ids = Vec::new();
     let selected = context_completion_delivery_summaries_tx(
         &tx,
         "agent-a",
         ["absent", "selected"].into_iter(),
-        |payload| {
-            admitted_ids.push(serde_json::from_str::<DeliverySummaryRecord>(payload)?.id);
-            Ok(())
-        },
     )?;
-    assert_eq!(admitted_ids, ["newest-empty", "tie-z"]);
     assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].id, "tie-z");
     assert_eq!(selected[0].text, "canonical winner");
     Ok(())
 }

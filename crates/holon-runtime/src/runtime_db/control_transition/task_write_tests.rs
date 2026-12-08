@@ -257,12 +257,7 @@ fn control_task_result_joins_one_final_task_revision_and_original_receipt() -> R
         query_source,
         query_request,
     ));
-    assert!(
-        ledger.report()?.observed_bytes > 0,
-        "the last Input capture must keep its material charged",
-    );
     drop(input_capture);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -357,19 +352,19 @@ fn control_raw_cleanup_preserves_business_without_adopting_task_or_new_result() 
     assert!(facts.coverage.active_task_ids.is_empty());
     assert!(facts.coverage.unsettled_result_ids.is_empty());
     assert_eq!(delta.transition.effects.task_write_keys.len(), 2);
-    let aliases: usize = f.db.transaction(|tx| {
+    let published: usize = f.db.transaction(|tx| {
         Ok(tx.query_row(
-            "SELECT COUNT(*) FROM task_domain_records WHERE agent_id=?1 AND availability='present'",
+            "SELECT (SELECT COUNT(*) FROM tasks WHERE owner_agent_id=?1 AND identity_incarnation IS NOT NULL)
+                  + (SELECT COUNT(*) FROM task_result_settlements WHERE agent_id=?1 AND identity_incarnation IS NOT NULL)",
             [&f.key.agent_id],
             |r| r.get(0),
         )?)
     })?;
     assert_eq!(
-        aliases, 0,
+        published, 0,
         "old raw Task/derived raw Result must not gain qualification"
     );
     drop((before, delta));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -407,8 +402,6 @@ fn control_task_alias_fault_rolls_back_task_result_queue_state_and_receipt() -> 
             "task_result_settlements",
             "control_command_receipts",
             "control_cancellation_obligations",
-            "input_query_birth_members",
-            "input_query_birth_cursors",
         ] {
             assert_eq!(
                 tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
@@ -437,7 +430,6 @@ fn control_task_alias_fault_rolls_back_task_result_queue_state_and_receipt() -> 
         old.coverage().revision + 1
     );
     drop((delta, old));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -475,7 +467,6 @@ fn control_task_rejects_corrupt_snapshot_without_quota_and_rolls_back() -> Resul
         0
     );
     drop(old);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -577,7 +568,6 @@ fn control_interrupt_reobserves_activation_metadata_without_task_or_result_write
     assert!(!after.coverage().result_metadata[&result_id].activation_open);
     assert!(before.coverage().result_metadata[&result_id].activation_open);
     drop((before, after, delta));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -638,7 +628,7 @@ fn control_ack_keeps_fresh_stop_arcs_observed_until_root_or_drop() -> Result<()>
         )?;
         let keys = BTreeSet::from([key]);
         let proof = tasks::prepare_task_write_tx(tx, &scope, &keys)?;
-        let stop_proof = prepare_task_stop_tx(tx, &prepared, &intent, &proof, &request, &ledger)?;
+        let stop_proof = prepare_task_stop_tx(tx, &prepared, &intent, &proof)?;
         let mut cancelling = before.clone();
         cancelling.status = TaskStatus::Cancelling;
         cancelling.detail.as_mut().unwrap()["cancel_requested"] = json!(true);
@@ -652,7 +642,6 @@ fn control_ack_keeps_fresh_stop_arcs_observed_until_root_or_drop() -> Result<()>
             &f.db_state(tx)?,
             &request,
             &ledger,
-            None,
             &inserted,
         )?;
         insert_input_mutation_receipt_tx(
@@ -678,7 +667,6 @@ fn control_ack_keeps_fresh_stop_arcs_observed_until_root_or_drop() -> Result<()>
         )?;
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     let (_, delta) = applied(&f, &f.command(ControlAction::Stop), &ledger)?;
     let task_delta = delta
         .transition
@@ -688,22 +676,11 @@ fn control_ack_keeps_fresh_stop_arcs_observed_until_root_or_drop() -> Result<()>
         .context("Control Task delta missing")?;
     assert_eq!(task_delta.stop_records.len(), 1);
     let weak = Arc::downgrade(&task_delta.stop_records[0]);
-    assert!(
-        ledger.report()?.physical_records.bytes >= task_delta.stop_records[0].resident_bytes()?
-    );
-    assert_eq!(
-        ledger.report()?.retained_unclassified.allocations,
-        0,
-        "fresh Stop ARC must retain its Candidate view through the Control ACK"
-    );
-    let views = delta.transition.effects.task_material_budget_views.clone();
     drop(delta);
     assert!(
         weak.upgrade().is_none(),
-        "budget guard must not retain sidecar body"
+        "dropping delta must release sidecar stop record"
     );
-    drop(views);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -740,8 +717,6 @@ fn control_task_result_source_failure_rolls_back_original_ack_and_single_finaliz
             "task_result_settlements",
             "control_command_receipts",
             "control_cancellation_obligations",
-            "input_query_birth_members",
-            "input_query_birth_cursors",
         ] {
             assert_eq!(
                 tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row
@@ -774,7 +749,6 @@ fn control_task_result_source_failure_rolls_back_original_ack_and_single_finaliz
         |row| row.get::<_, bool>(0),
     )?);
     drop((delta, old));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -851,7 +825,6 @@ fn control_explicit_partial_generations_validate_the_original_terminal_once() ->
         ControlCommit::Replayed {receipt: original} if original == receipt)
     );
     drop((delta, old));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -903,6 +876,5 @@ fn legacy_control_whole_receipt_replay_never_redecorates_or_reads_a_current_task
         "old null outcome cannot be rebound to a current partial producer"
     );
     drop((delta, old));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }

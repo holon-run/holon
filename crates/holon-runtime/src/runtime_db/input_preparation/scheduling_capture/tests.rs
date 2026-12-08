@@ -1,14 +1,12 @@
 use super::*;
-use crate::diagnostics::resource_io::{assert_retryable_resource_error, ResourceReadMaterial};
+use crate::runtime::resident_scheduling::SchedulingKey;
 use crate::runtime_db::scheduling_snapshot::SchedulingSnapshotError;
 use crate::{
     config::StateMemoryLimits,
     runtime_db::{
         evidence::{upsert_agent_identity_tx, upsert_agent_state_tx},
         migrations::{apply_migration, ensure_migration_table, MIGRATIONS},
-        scheduling_snapshot::{
-            load_scheduling_domain_snapshot_tx, prepare_scheduling_domain_snapshot_tx,
-        },
+        scheduling_snapshot::prepare_scheduling_domain_snapshot_tx,
         RuntimeDb,
     },
     types::{
@@ -16,19 +14,9 @@ use crate::{
         AgentVisibility,
     },
 };
+use anyhow::Context;
 use rusqlite::Connection;
 use std::collections::BTreeSet;
-
-fn charge_single_key_selector_clone(keys: &BTreeSet<SchedulingKey>) -> Result<()> {
-    assert_eq!(keys.len(), 1);
-    // One key has nine structural slots; the array adds two. Its four value
-    // cells are the array, key object, family and ID, without field names.
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        serde_json::to_vec(keys)?.len() as u64 * 4 + 11 * 128 + 512,
-        4,
-    )?;
-    Ok(())
-}
 
 fn fixture() -> Result<(
     tempfile::TempDir,
@@ -61,7 +49,6 @@ fn fixture() -> Result<(
     );
     upsert_agent_identity_tx(&tx, &identity)?;
     upsert_agent_state_tx(&tx, &state)?;
-    tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db','2026-10-01T00:00:00.000Z')", [])?;
     tx.commit()?;
     drop(connection);
     let db = RuntimeDb::open_and_migrate(&path, home.path().join("runtime.lock"))?;
@@ -74,9 +61,9 @@ fn fixture() -> Result<(
     drop(
         db.transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger))?,
     );
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok((home, db, scope, state, ledger))
 }
+
 fn input_request(
     records: usize,
     bytes: usize,
@@ -91,10 +78,11 @@ fn input_request(
         byte_limit: bytes,
     }
 }
+
 #[test]
 fn input_scheduling_selector_rejects_corrupt_saved_coverage_without_quota() -> Result<()> {
     let (_home, db, scope, state, ledger) = fixture()?;
-    // Deliberate saved metadata corruption: loader validation must not run first.
+    // Deliberate saved metadata corruption: loader validation must reject it.
     db.connection()?.execute(
         "UPDATE scheduling_domain_current SET revision=revision+1 WHERE agent_id=?1",
         [&scope.agent_id],
@@ -141,463 +129,6 @@ fn input_scheduling_selector_rejects_corrupt_saved_coverage_without_quota() -> R
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         assert_eq!(before, after);
-        let aliases: usize = db.connection()?.query_row(
-            "SELECT COUNT(*) FROM scheduling_domain_records WHERE agent_id=?1",
-            [&scope.agent_id],
-            |r| r.get(0),
-        )?;
-        assert_eq!(aliases, 0);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
-    Ok(())
-}
-
-#[test]
-fn input_owned_selector_and_nested_loader_ignore_legacy_record_hint() -> Result<()> {
-    let (_home, db, scope, _state, ledger) = fixture()?;
-    let capture = SchedulingCaptureRequest {
-        include_live: false,
-        history_limit: 0,
-        required_keys: BTreeSet::from([SchedulingKey::new(
-            crate::runtime::resident_scheduling::SchedulingFamily::Timer,
-            "absent-selected",
-        )]),
-    };
-    let mut request = SchedulingDomainLoadRequest {
-        capture: capture.clone(),
-        record_limit: 4096,
-        byte_limit: 16 * 1024 * 1024,
-    };
-    drop(
-        db.transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger))?,
-    );
-    request.record_limit = 1;
-    drop(db.transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger))?);
-    let owned = PreparedSchedulingRequest::new(
-        &scope,
-        Some(&capture),
-        request.record_limit,
-        request.byte_limit,
-        &ledger,
-    )?;
-    assert!(
-        ledger.report()?.observed_bytes > 0,
-        "owned selector has a real Candidate guard"
-    );
-    drop(db.transaction(|tx| {
-        load_scheduling_domain_snapshot_tx(tx, &scope, &owned.request, &ledger)
-    })?);
-    assert!(ledger.report()?.observed_bytes > 0);
-    drop(owned);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn input_scheduling_selector_uses_context_remainder_before_saved_coverage_decode() -> Result<()> {
-    let (_home, db, scope, state, ledger) = fixture()?;
-    let capture = SchedulingCaptureRequest {
-        include_live: false,
-        history_limit: 0,
-        required_keys: BTreeSet::from([SchedulingKey::new(
-            crate::runtime::resident_scheduling::SchedulingFamily::Timer,
-            "context-selected",
-        )]),
-    };
-    let request = input_request(4096, 16 * 1024 * 1024);
-    // Same selector and limits pass with the original phase's unspent remainder.
-    let ample = ResourceReadMaterial::with_test_limits(&ledger, &scope, 16 * 1024 * 1024, 4096)?;
-    {
-        let _entry = ample.enter();
-        drop(db.transaction(|tx| {
-            crate::runtime_db::input_preparation::prepare_input_with_scheduling_tx(
-                tx, &scope, &state, &request, 12, &ledger, &capture,
-            )
-        })?);
-    }
-    ample.finish()?;
-    drop(ample);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    db.connection()?.execute(
-        "UPDATE scheduling_domain_current SET revision=revision+1 WHERE agent_id=?1",
-        [&scope.agent_id],
-    )?;
-    let saved = || -> Result<(u64, String, usize)> {
-        Ok(db.connection()?.query_row(
-            "SELECT revision,coverage_json,(SELECT COUNT(*) FROM scheduling_domain_records WHERE agent_id=?1) FROM scheduling_domain_current WHERE agent_id=?1",
-            [&scope.agent_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?)
-    };
-    let before = saved()?;
-    let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope, 16 * 1024 * 1024, 4096)?;
-    {
-        let _entry = phase.enter();
-        let remaining = 4096 - phase.finish()?.1;
-        crate::diagnostics::resource_io::charge_owned_metadata(0, (remaining - 8) / 8)?;
-        let error = db
-            .transaction(|tx| {
-                crate::runtime_db::input_preparation::prepare_input_with_scheduling_tx(
-                    tx, &scope, &state, &request, 12, &ledger, &capture,
-                )
-            })
-            .err()
-            .context("selector ignored the enclosing Context remainder")?;
-        assert!(
-            error
-                .to_string()
-                .contains("ResourceExhausted: context resource read material"),
-            "{error:#}"
-        );
-        assert!(phase.finish().is_err());
-    }
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    assert_eq!(before, saved()?);
-    drop(phase);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn input_scheduling_selector_accumulates_context_credit_and_keeps_last_phase_guard() -> Result<()> {
-    let (_home, _db, scope, _state, ledger) = fixture()?;
-    let capture = SchedulingCaptureRequest {
-        include_live: false,
-        history_limit: 0,
-        required_keys: BTreeSet::from([SchedulingKey::new(
-            crate::runtime::resident_scheduling::SchedulingFamily::Timer,
-            "context-holder",
-        )]),
-    };
-    let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope, 16 * 1024 * 1024, 4096)?;
-    let header = phase.finish()?;
-    let cost = {
-        let _entry = phase.enter();
-        let owned = PreparedSchedulingRequest::new(
-            &scope,
-            Some(&capture),
-            4096,
-            16 * 1024 * 1024,
-            &ledger,
-        )?;
-        assert!(Arc::ptr_eq(
-            owned._context_material.as_ref().unwrap(),
-            &phase.guard()?
-        ));
-        let usage = phase.finish()?;
-        (usage.0 - header.0, usage.1 - header.1)
-    };
-    assert!(cost.0 > 0 && cost.1 > 0);
-    drop(phase);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    // Exactly one copy fits; a second copy cannot reset the phase allowance.
-    let exact = ResourceReadMaterial::with_test_limits(
-        &ledger,
-        &scope,
-        16 * 1024 * 1024,
-        header.1 + cost.1,
-    )?;
-    let owned = {
-        let _entry = exact.enter();
-        let owned = PreparedSchedulingRequest::new(
-            &scope,
-            Some(&capture),
-            4096,
-            16 * 1024 * 1024,
-            &ledger,
-        )?;
-        assert_eq!(exact.finish()?, (header.0 + cost.0, header.1 + cost.1));
-        assert!(PreparedSchedulingRequest::new(
-            &scope,
-            Some(&capture),
-            4096,
-            16 * 1024 * 1024,
-            &ledger,
-        )
-        .is_err());
-        assert!(exact.finish().is_err());
-        owned
-    };
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    let last = owned._context_material.as_ref().unwrap().clone();
-    drop(exact);
-    assert!(ledger.report()?.observed_bytes > 0);
-    assert_eq!(owned.request.capture.required_keys, capture.required_keys);
-    drop(owned);
-    assert!(ledger.report()?.observed_bytes > 0);
-    drop(last);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    // No active Context keeps the independent selector gate and lifetime.
-    let independent =
-        PreparedSchedulingRequest::new(&scope, Some(&capture), 4096, 16 * 1024 * 1024, &ledger)?;
-    assert!(independent._context_material.is_none());
-    drop(independent);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn scheduling_loader_copies_share_context_remainder_and_rollback() -> Result<()> {
-    use crate::diagnostics::resource_io::charge_owned_metadata;
-    use crate::runtime::resident_scheduling::SchedulingFamily;
-    use crate::runtime_db::scheduling_snapshot::material_cost_fixture::ExpectedSqlMaterial;
-    let (_home, db, scope, _state, ledger) = fixture()?;
-    let mut request = SchedulingDomainLoadRequest {
-        capture: SchedulingCaptureRequest {
-            include_live: false,
-            history_limit: 0,
-            required_keys: BTreeSet::from([SchedulingKey::new(
-                SchedulingFamily::Timer,
-                "loader-prior",
-            )]),
-        },
-        record_limit: 4096,
-        byte_limit: 16 * 1024 * 1024,
-    };
-    let prior = db
-        .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger))?
-        .require_current()?;
-    request.capture.required_keys =
-        BTreeSet::from([SchedulingKey::new(SchedulingFamily::Timer, "loader-next")]);
-    // Records depend on structure, not key text. The new absent selector has
-    // the same coverage shape as the prior one, but would write a new alias.
-    let sql = ExpectedSqlMaterial::new(&db, &scope);
-    let measure = ResourceReadMaterial::with_test_limits(&ledger, &scope, 16 * 1024 * 1024, 4096)?;
-    let (one_copy, two_copies, full) = {
-        let _entry = measure.enter();
-        sql.before_selection(&request, prior.resident.coverage())?;
-        charge_single_key_selector_clone(&request.capture.required_keys)?;
-        let one = measure.finish()?.1;
-        charge_single_key_selector_clone(&request.capture.required_keys)?;
-        let two = measure.finish()?.1;
-        // The published window supplies empty history; only the three live
-        // statements are admitted. No rows are selected. This test constrains
-        // records, not SQL bytes.
-        charge_owned_metadata(0, 3)?;
-        charge_single_key_selector_clone(&request.capture.required_keys)?;
-        charge_single_key_selector_clone(&request.capture.required_keys)?;
-        // The final coverage moves into the resident; it is not cloned.
-        // This fixture changes only an equal-length absent key, not its shape.
-        sql.charge(serde_json::to_vec(prior.resident.coverage())?.len(), 1)?;
-        // Ordered observation validation and budget classification borrow their root indexes.
-        // The resident metadata view owns one scope registration as well.
-        charge_owned_metadata((scope.agent_id.len() + 256) as u64, 8)?;
-        (one, two, measure.finish()?.1)
-    };
-    assert!(full > two_copies && two_copies > one_copy);
-    drop(measure);
-    drop(prior);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    let saved = || -> Result<(u64, String, usize)> {
-        Ok(db.connection()?.query_row(
-            "SELECT revision,coverage_json,(SELECT COUNT(*) FROM timers WHERE agent_id=?1 AND identity_incarnation IS NOT NULL) FROM scheduling_domain_current WHERE agent_id=?1",
-            [&scope.agent_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?)
-    };
-    let before = saved()?;
-    // One selector fits but the second cannot; two fit but core cannot.
-    for records in [one_copy, two_copies] {
-        let phase =
-            ResourceReadMaterial::with_test_limits(&ledger, &scope, 16 * 1024 * 1024, records)?;
-        {
-            let _entry = phase.enter();
-            let error = db
-                .transaction(|tx| {
-                    prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)
-                })
-                .err()
-                .context("loader reset the original phase allowance")?;
-            assert!(
-                error
-                    .to_string()
-                    .to_lowercase()
-                    .contains("resourceexhausted: context resource read material"),
-                "{error:#}"
-            );
-        }
-        assert!(phase.finish().is_err());
-        assert!(ResourceReadMaterial::active_guard()?.is_none());
-        assert_eq!(saved()?, before);
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-    }
-    let exact = ResourceReadMaterial::with_test_limits(&ledger, &scope, 16 * 1024 * 1024, full)?;
-    {
-        let _entry = exact.enter();
-        let prepared = db
-            .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger))
-            .context("independently accounted loader allowance must fit")?
-            .require_current()?;
-        assert_eq!(
-            prepared.resident.coverage().required_keys,
-            request.capture.required_keys
-        );
-        assert_eq!(exact.finish()?.1, full);
-    }
-    drop(exact);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn scheduling_loader_worklist_gates_precede_publication_writes() -> Result<()> {
-    use crate::runtime::resident_scheduling::SchedulingFamily;
-    let (_home, db, scope, _state, ledger) = fixture()?;
-    let request = SchedulingDomainLoadRequest {
-        capture: SchedulingCaptureRequest {
-            include_live: false,
-            history_limit: 0,
-            required_keys: BTreeSet::from([SchedulingKey::new(
-                SchedulingFamily::Timer,
-                format!("worklist-{}", "x".repeat(8192)),
-            )]),
-        },
-        record_limit: 4096,
-        byte_limit: 16 * 1024 * 1024,
-    };
-    let before: (u64, String) = db.connection()?.query_row(
-        "SELECT revision,coverage_json FROM scheduling_domain_current WHERE agent_id=?1",
-        [&scope.agent_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    // #4708: the loader's only SQL write is the current publication. The
-    // sentinel run measures the exact pre-write admission total; the matrix
-    // then proves every worklist admission precedes that write and that any
-    // bound below the total fails retryably without touching the database.
-    db.connection()?.execute_batch(
-        "CREATE TRIGGER worklist_publication_insert BEFORE INSERT ON scheduling_domain_current
-         BEGIN SELECT RAISE(ABORT, 'worklist publication sentinel reached'); END;
-         CREATE TRIGGER worklist_publication_update BEFORE UPDATE ON scheduling_domain_current
-         BEGIN SELECT RAISE(ABORT, 'worklist publication sentinel reached'); END;",
-    )?;
-    let total = {
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope, 1 << 52, 1 << 32)?;
-        let _entry = phase.enter();
-        let error = db
-            .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger))
-            .err()
-            .context("publication sentinel did not stop the loader")?;
-        assert!(
-            format!("{error:#}").contains("worklist publication sentinel reached"),
-            "{error:#}"
-        );
-        phase.finish()?
-    };
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    for (bytes, records) in [
-        (total.0, 1 << 32),
-        (total.0 - 8, 1 << 32),
-        (1 << 52, total.1),
-        (1 << 52, total.1 - 8),
-    ] {
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope, bytes, records)?;
-        {
-            let _entry = phase.enter();
-            let error = db
-                .transaction(|tx| {
-                    prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)
-                })
-                .err()
-                .context("sentinel or budget must stop the loader")?;
-            let text = format!("{error:#}");
-            let reached = text.contains("worklist publication sentinel reached");
-            let exhausted = bytes < total.0 || records < total.1;
-            if exhausted {
-                assert!(!reached, "{text}");
-                assert_retryable_resource_error(&error);
-                assert_retryable_resource_error(&phase.finish().unwrap_err());
-            } else {
-                assert!(reached, "{text}");
-                assert_eq!(phase.finish()?, total);
-            }
-        }
-        assert!(ResourceReadMaterial::active_guard()?.is_none());
-        let after: (u64, String) = db.connection()?.query_row(
-            "SELECT revision,coverage_json FROM scheduling_domain_current WHERE agent_id=?1",
-            [&scope.agent_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        assert_eq!(after, before);
-        let aliases: usize = db.connection()?.query_row(
-            "SELECT COUNT(*) FROM scheduling_domain_records WHERE agent_id=?1",
-            [&scope.agent_id],
-            |row| row.get(0),
-        )?;
-        assert_eq!(aliases, 0);
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-    }
-    db.connection()?.execute_batch(
-        "DROP TRIGGER worklist_publication_insert;
-         DROP TRIGGER worklist_publication_update;",
-    )?;
-    Ok(())
-}
-
-#[test]
-fn scheduling_loader_context_guard_survives_input_install_replacement_and_last_capture(
-) -> Result<()> {
-    use crate::runtime::resident_scheduling::{CommittedSchedulingDelta, SchedulingFamily};
-    let (_home, db, scope, state, ledger) = fixture()?;
-    let capture = SchedulingCaptureRequest {
-        include_live: false,
-        history_limit: 0,
-        required_keys: BTreeSet::from([SchedulingKey::new(
-            SchedulingFamily::Timer,
-            "loader-holder",
-        )]),
-    };
-    let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope, 16 * 1024 * 1024, 4096)?;
-    let weak = Arc::downgrade(&phase.guard()?);
-    // Input preparation drops its temporary Scheduling snapshot and moves the
-    // resident Arc through the same handoff used by the owner installation.
-    let installed = {
-        let _entry = phase.enter();
-        db.transaction(|tx| {
-            crate::runtime_db::input_preparation::prepare_input_with_scheduling_tx(
-                tx,
-                &scope,
-                &state,
-                &input_request(4096, 16 * 1024 * 1024),
-                12,
-                &ledger,
-                &capture,
-            )
-        })?
-        .scheduling
-    };
-    phase.finish()?;
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    drop(phase);
-    assert!(weak.upgrade().is_some());
-    let delta = CommittedSchedulingDelta {
-        scope: scope.clone(),
-        base_revision: installed.coverage().revision,
-        revision: installed.coverage().revision,
-        coverage: installed.coverage().clone(),
-        records: Arc::new(
-            installed
-                .records_for_test()
-                .map(|record| (record.locator.key.clone(), record.clone()))
-                .collect(),
-        ),
-    };
-    let replacement = installed.with_committed(&delta)?;
-    drop(installed);
-    assert!(weak.upgrade().is_some());
-    let first = replacement.capture(&capture)?;
-    let second = Arc::new(replacement.capture(&capture)?);
-    assert_eq!(second.coverage.required_keys, capture.required_keys);
-    let last = second.clone();
-    drop(replacement);
-    drop(delta);
-    drop(first);
-    drop(second);
-    assert!(weak.upgrade().is_some());
-    assert!(ledger.report()?.observed_bytes > 0);
-    drop(last);
-    assert!(weak.upgrade().is_none());
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }

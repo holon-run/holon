@@ -3,7 +3,6 @@ use super::*;
 mod complete_api;
 use crate::{
     provider::StubProvider,
-    runtime::resident_input_evidence::InputEvidenceScope,
     types::{AgentOwnership, AgentProfilePreset},
 };
 
@@ -81,7 +80,6 @@ async fn full_fleet_summary_refuses_unproved_no_state_without_partial_return_or_
         .any(|summary| summary.agent.id == identity.agent_id));
     drop(summaries);
     assert!(host.inner.runtimes.read().await.agents.is_empty());
-    assert_eq!(host.inner.input_evidence_budget.report()?.observed_bytes, 0);
     // A normal new identity has explicit fresh-empty continuity. Remove only
     // that proof to model an unprepared legacy namespace, not a fresh Agent.
     assert_eq!(
@@ -105,7 +103,6 @@ async fn full_fleet_summary_refuses_unproved_no_state_without_partial_return_or_
         .agent_states()
         .latest(&identity.agent_id)?
         .is_none());
-    assert_eq!(host.inner.input_evidence_budget.report()?.observed_bytes, 0);
     host.shutdown().await?;
     Ok(())
 }
@@ -190,7 +187,6 @@ async fn fleet_list_observes_committing_members_without_database_admission() -> 
         ["a-healthy", "z-pending"]
     );
     drop(entries);
-    assert_eq!(host.inner.input_evidence_budget.report()?.observed_bytes, 0);
     host.shutdown().await?;
     Ok(())
 }
@@ -355,7 +351,6 @@ async fn fleet_list_refuses_missing_unlisted_and_changed_publications() -> Resul
         .list_agent_entries_for_parent(Some("other-parent"))
         .await?
         .is_empty());
-    assert_eq!(host.inner.input_evidence_budget.report()?.observed_bytes, 0);
     host.shutdown().await?;
     Ok(())
 }
@@ -447,96 +442,6 @@ async fn full_fleet_summaries_filter_before_copy_and_keep_cold_agents_unloaded()
     }
     assert!(host.inner.runtimes.read().await.agents.is_empty());
     drop(summaries);
-    assert_eq!(host.inner.input_evidence_budget.report()?.observed_bytes, 0);
-    host.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn full_fleet_inventory_survives_summary_wire_cache_and_last_slice() -> Result<()> {
-    let (_home, host) = host()?;
-    let identities = host
-        .inner
-        .registry
-        .agent_identity_reads(&host.inner.input_evidence_budget, |record| {
-            record.status == AgentRegistryStatus::Active
-        })?;
-    let (identity, inventory) = identities.into_iter().next().context("default identity")?;
-    let guard = Arc::downgrade(&inventory.guard()?);
-    let summary = host
-        .local_agent_summary(&identity.agent_id)
-        .await
-        .map_err(anyhow::Error::from)?
-        .with_fleet_inventory(&inventory)?;
-    let expected = serde_json::to_value(&summary)?;
-    drop(inventory);
-    assert!(guard.upgrade().is_some());
-    let bytes = summary.into_json_bytes()?;
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&bytes)?,
-        expected
-    );
-    let cache = bytes.clone();
-    let slice = bytes.slice(1..bytes.len() - 1);
-    drop(bytes);
-    assert!(guard.upgrade().is_some());
-    drop(cache);
-    assert!(guard.upgrade().is_some());
-    drop(slice);
-    assert!(guard.upgrade().is_none());
-    assert!(host.inner.runtimes.read().await.agents.is_empty());
-    assert_eq!(host.inner.input_evidence_budget.report()?.observed_bytes, 0);
-    host.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn full_fleet_inventory_checks_scope_and_admits_holder_before_growth() -> Result<()> {
-    let (_home, host) = host()?;
-    let identity = host.ensure_default_agent_identity()?;
-    let ledger = &host.inner.input_evidence_budget;
-    let scope = InputEvidenceScope {
-        agent_id: identity.agent_id.clone(),
-        identity_incarnation: identity.incarnation,
-    };
-    let summary = || async {
-        host.local_agent_summary(&identity.agent_id)
-            .await
-            .map_err(anyhow::Error::from)
-    };
-    let measure = ResourceReadMaterial::with_test_limits(ledger, &scope, 4 * 1024 * 1024, 8192)?;
-    let first = summary().await?.with_fleet_inventory(&measure)?;
-    let usage = measure.finish()?;
-    drop((first, measure));
-    let exact = ResourceReadMaterial::with_test_limits(ledger, &scope, usage.0, usage.1)?;
-    drop(summary().await?.with_fleet_inventory(&exact)?);
-    assert_eq!(exact.finish()?, usage);
-    drop(exact);
-    for (bytes, records) in [(usage.0 - 1, usage.1), (usage.0, usage.1 - 1)] {
-        let phase = ResourceReadMaterial::with_test_limits(ledger, &scope, bytes, records)?;
-        let error = summary().await?.with_fleet_inventory(&phase).unwrap_err();
-        assert!(format!("{error:#}").contains("ResourceExhausted"));
-        assert!(phase.finish().is_err());
-        assert!(phase.read(|| Ok(())).is_err());
-    }
-    for foreign in [
-        InputEvidenceScope {
-            agent_id: "other-summary-agent".into(),
-            ..scope.clone()
-        },
-        InputEvidenceScope {
-            identity_incarnation: scope.identity_incarnation + 1,
-            ..scope.clone()
-        },
-    ] {
-        let phase =
-            ResourceReadMaterial::with_test_limits(ledger, &foreign, 4 * 1024 * 1024, 8192)?;
-        let before = phase.finish()?;
-        let error = summary().await?.with_fleet_inventory(&phase).unwrap_err();
-        assert!(format!("{error:#}").contains("inventory scope differs"));
-        assert_eq!(phase.finish()?, before);
-    }
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     host.shutdown().await?;
     Ok(())
 }
@@ -550,7 +455,6 @@ async fn fleet_public_filter_does_not_copy_excluded_inventory_or_activate_cold_a
         .list_agent_entries_for_parent(Some("lineage-parent"))
         .await?;
     assert_eq!(first.len(), 1);
-    let usage = first[0].material.finish()?;
     let expected = serde_json::to_value(&first)?;
     drop(first);
     for (id, parent, private, deleting) in [
@@ -573,92 +477,8 @@ async fn fleet_public_filter_does_not_copy_excluded_inventory_or_activate_cold_a
         .list_agent_entries_for_parent(Some("lineage-parent"))
         .await?;
     assert_eq!(serde_json::to_value(&next)?, expected);
-    assert_eq!(next[0].material.finish()?, usage);
     assert!(host.inner.runtimes.read().await.agents.is_empty());
     drop(next);
-    assert_eq!(host.inner.input_evidence_budget.report()?.observed_bytes, 0);
-    host.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn fleet_wire_keeps_every_original_acquisition_until_cache_and_slice_release() -> Result<()> {
-    let (_home, host) = host()?;
-    register(&host, "second-wire-agent", "wire-parent")?;
-    let entries = host.list_agent_entries().await?;
-    let expected = serde_json::to_value(&entries)?;
-    let guards = entries
-        .iter()
-        .map(|entry| Ok(Arc::downgrade(&entry.material.guard()?)))
-        .collect::<Result<Vec<_>>>()?;
-    assert_eq!(guards.len(), 2);
-    let bytes = entries.into_json_bytes()?;
-    let cache = bytes.clone();
-    let slice = bytes.slice(1..bytes.len() - 1);
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&bytes)?,
-        expected
-    );
-    drop(bytes);
-    assert!(guards.iter().all(|guard| guard.upgrade().is_some()));
-    drop(cache);
-    assert!(guards.iter().all(|guard| guard.upgrade().is_some()));
-    drop(slice);
-    assert!(guards.iter().all(|guard| guard.upgrade().is_none()));
-    assert_eq!(host.inner.input_evidence_budget.report()?.observed_bytes, 0);
-    let empty = host
-        .list_agent_entries_for_parent(Some("no-such-parent"))
-        .await?;
-    assert_eq!(empty.into_json_bytes()?.as_ref(), b"[]");
-    assert_eq!(host.inner.input_evidence_budget.report()?.observed_bytes, 0);
-    host.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn fleet_wire_exact_cumulative_allowance_and_one_short_latch() -> Result<()> {
-    let (_home, host) = host()?;
-    let original = host.list_agent_entries().await?;
-    let scope = InputEvidenceScope {
-        agent_id: original[0].identity.agent_id.clone(),
-        identity_incarnation: original[0].identity.incarnation,
-    };
-    let ledger = &host.inner.input_evidence_budget;
-    let product = |phase: &ResourceReadMaterial| -> Result<_> {
-        phase
-            .read(|| {
-                resource_io::admit_cloned_value(&original[0].entry)?;
-                let mut entries = Vec::new();
-                crate::runtime_db::repositories::reserve_source_vec_slot(&mut entries)?;
-                entries.push(OwnedAgentListEntry {
-                    entry: original[0].entry.clone(),
-                    material: phase.clone(),
-                });
-                Ok(OwnedAgentListRead { entries })
-            })?
-            .into_json_bytes()
-    };
-    let measure = ResourceReadMaterial::with_test_limits(ledger, &scope, 4 * 1024 * 1024, 8192)?;
-    let bytes = product(&measure)?;
-    let usage = measure.finish()?;
-    drop((bytes, measure));
-    let exact = ResourceReadMaterial::with_test_limits(ledger, &scope, usage.0, usage.1)?;
-    let bytes = product(&exact)?;
-    assert_eq!(exact.finish()?, usage);
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&bytes)?,
-        serde_json::to_value(&original)?
-    );
-    drop((bytes, exact));
-    for (bytes, records) in [(usage.0 - 1, usage.1), (usage.0, usage.1 - 1)] {
-        let phase = ResourceReadMaterial::with_test_limits(ledger, &scope, bytes, records)?;
-        let error = product(&phase).unwrap_err();
-        assert!(format!("{error:#}").contains("ResourceExhausted"));
-        assert!(phase.finish().is_err());
-        assert!(phase.read(|| Ok(())).is_err());
-    }
-    drop(original);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     host.shutdown().await?;
     Ok(())
 }

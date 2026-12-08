@@ -208,7 +208,6 @@ pub fn provider_turn_request_with_prompt_frame() -> ProviderTurnRequest {
     ProviderTurnRequest {
         dispatch_guard: None,
         provider_session_id: None,
-        material: Default::default(),
         continuation_scope_id: ContinuationScopeId::new("default"),
         prompt_frame: ProviderPromptFrame::structured(
             "rendered system",

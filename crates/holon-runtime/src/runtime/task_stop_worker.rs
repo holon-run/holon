@@ -1,9 +1,6 @@
 //! Stop owns its frozen local plan before SQL and acknowledges before continuation.
 use super::*;
 use super::{
-    input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputMemoryCategory, OwnedBytesEstimate,
-    },
     resident_task::{
         CanonicalTaskFact, QualifiedTaskFact, TaskCaptureRequest, TaskFamily, TaskKey,
     },
@@ -19,18 +16,15 @@ use rusqlite::OptionalExtension;
 
 struct StopChildObservation {
     target: Option<TaskStopChildTarget>,
-    _material: Option<Arc<BudgetViewGuard>>,
 }
 struct AcceptedTaskStop {
     original: Arc<TaskStopRecord>,
     local: Arc<PreparedTaskStopEffects>,
     worker: task_stop_effects::OriginalTaskStopWorker,
     published: Option<task_stop_effects::PublishedTaskStopEffects>,
-    _record_material: Arc<BudgetViewGuard>,
 }
 pub(super) struct OwnedTaskStopReply {
     pub(super) task: TaskRecord,
-    _material: Arc<BudgetViewGuard>,
 }
 
 impl RuntimeHandle {
@@ -51,29 +45,10 @@ impl RuntimeHandle {
         initial_fault: Option<TransitionFaultPoint>,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<OwnedTaskStopReply>>> {
         let nonce = crate::ids::audit_event_id();
-        let bytes = serialized_bytes(&(task_id, &nonce, self.inner.mutation_owner.agent_id()))?
-            .checked_mul(8)
-            .and_then(|n| n.checked_add(1024))
-            .context("owned TaskStop selector overflow")?;
-        let _limits = self.inner.input_evidence_budget.limits();
-
-        let scope = resident_input_evidence::InputEvidenceScope {
-            agent_id: self.inner.mutation_owner.agent_id().to_owned(),
-            identity_incarnation: self.inner.identity_incarnation,
-        };
-        let selectors = self.inner.input_evidence_budget.register_owned_bytes(
-            &scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: bytes,
-            },
-        )?;
         let task_id = task_id.to_owned();
         let runtime = self.clone();
         let (reply, received) = tokio::sync::oneshot::channel();
         self.spawn_owned_mutation(async move {
-            let _selectors = selectors;
             let accepted = match runtime
                 .prepare_task_stop_commit_with_fault(&task_id, nonce, initial_fault)
                 .await
@@ -94,17 +69,6 @@ impl RuntimeHandle {
                             && accepted.original.intent.lease_id.is_none(),
                         "initial completed Stop unexpectedly owns a physical signal"
                     );
-                    let bytes = serialized_bytes(&accepted.original.ack_task)?
-                        .checked_mul(4)
-                        .context("owned completed Stop reply overflow")?;
-                    let material = runtime.inner.input_evidence_budget.register_owned_bytes(
-                        &accepted.original.intent.task.scope,
-                        InputMemoryCategory::Pins,
-                        OwnedBytesEstimate {
-                            payload_bytes: bytes,
-                            metadata_estimate_bytes: 0,
-                        },
-                    )?;
                     accepted
                         .local
                         .finished
@@ -115,7 +79,6 @@ impl RuntimeHandle {
                         .release_finished(&accepted.local)?;
                     Ok(OwnedTaskStopReply {
                         task: accepted.original.ack_task.clone(),
-                        _material: material,
                     })
                 })();
                 let _ = reply.send(answer);
@@ -132,25 +95,10 @@ impl RuntimeHandle {
             };
             // This capability has exact ACK/epoch/lease binding; no map lookup.
             published.signal_original();
-            let answer = (|| -> Result<OwnedTaskStopReply> {
-                let bytes = serialized_bytes(&accepted.original.ack_task)?
-                    .checked_mul(4)
-                    .context("owned Stop reply material overflow")?;
-                let guard = runtime.inner.input_evidence_budget.register_owned_bytes(
-                    &accepted.original.intent.task.scope,
-                    InputMemoryCategory::Pins,
-                    OwnedBytesEstimate {
-                        payload_bytes: bytes,
-                        metadata_estimate_bytes: 0,
-                    },
-                )?;
-                Ok(OwnedTaskStopReply {
-                    task: accepted.original.ack_task.clone(),
-                    _material: guard,
-                })
-            })();
             // An abandoned caller releases only its reply, never this worker.
-            let _ = reply.send(answer);
+            let _ = reply.send(Ok(OwnedTaskStopReply {
+                task: accepted.original.ack_task.clone(),
+            }));
             if let Err(error) = runtime
                 .continue_published_task_stop_owned(
                     accepted.original.clone(),
@@ -178,13 +126,8 @@ impl RuntimeHandle {
             mutation.input_evidence_scope() == original.intent.task.scope,
             "TaskStop Result runtime differs from original owner"
         );
-        let (request, _request_material) = mutation.owner_task_load_request()?;
-        let prepared = PreparedInputTransition::task_stop_result(
-            original,
-            &request,
-            &self.inner.input_evidence_budget,
-        )?
-        .with_task_stop_result_fault(self.take_transition_fault())?;
+        let prepared = PreparedInputTransition::task_stop_result(original)?
+            .with_task_stop_result_fault(self.take_transition_fault())?;
         let result = mutation.commit_current_task_stop_phase(prepared).await?;
         anyhow::ensure!(
             result.ack.original_nonce == original.prepared.command_nonce()
@@ -227,24 +170,9 @@ impl RuntimeHandle {
             .and_then(Value::as_str)
             .filter(|_| task.is_child_agent_task());
         let Some(child) = child else {
-            return Ok(StopChildObservation {
-                target: None,
-                _material: None,
-            });
+            return Ok(StopChildObservation { target: None });
         };
-        let ledger = &self.inner.input_evidence_budget;
         self.inner.runtime_db.transaction(|tx| {
-            let raw: u64 = tx.query_row(
-                "SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST(kind AS BLOB))+length(CAST(visibility AS BLOB))+length(CAST(ownership AS BLOB))+length(CAST(status AS BLOB))+COALESCE(length(CAST(parent_agent_id AS BLOB)),0)+COALESCE(length(CAST(delegated_from_task_id AS BLOB)),0) FROM agent_identities WHERE agent_id=?1),0)",
-                [child], |r| r.get(0),
-            )?;
-            let bytes = raw.checked_add(serialized_bytes(&(child, &task.id, &task.agent_id))?)
-                .and_then(|n| n.checked_add(512)).and_then(|n| n.checked_mul(8))
-                .context("TaskStop child discovery bytes overflow")?;
-            let _limits = ledger.limits();
-
-            let material = ledger.register_owned_bytes(&qualified.locator.scope, InputMemoryCategory::Candidate,
-                OwnedBytesEstimate { payload_bytes: bytes, metadata_estimate_bytes: 0 })?;
             // No child State or body is returned. Missing/mismatched association grants no child target.
             let incarnation: Option<Option<u64>> = tx.query_row(
                 "SELECT CASE WHEN json_valid(payload_json) THEN CASE WHEN kind='child' AND visibility='private' AND ownership='parent_supervised' AND status IN ('active','deleting','deleted') AND parent_agent_id=?2 AND delegated_from_task_id=?3 AND json_extract(payload_json,'$.agent_id')=agent_id AND json_extract(payload_json,'$.kind')=kind AND json_extract(payload_json,'$.visibility')=visibility AND json_extract(payload_json,'$.ownership')=ownership AND json_extract(payload_json,'$.status')=status AND json_extract(payload_json,'$.parent_agent_id')=parent_agent_id AND json_extract(payload_json,'$.delegated_from_task_id')=delegated_from_task_id THEN CASE WHEN json_type(payload_json,'$.incarnation') IS NULL THEN 1 WHEN json_type(payload_json,'$.incarnation')='integer' AND json_extract(payload_json,'$.incarnation')>0 THEN json_extract(payload_json,'$.incarnation') END END END FROM agent_identities WHERE agent_id=?1",
@@ -254,7 +182,7 @@ impl RuntimeHandle {
                 scope: resident_input_evidence::InputEvidenceScope { agent_id: child.to_owned(), identity_incarnation: incarnation },
                 parent_agent_id: task.agent_id.clone(), creation_task_id: task.id.clone(),
             });
-            Ok(StopChildObservation { target, _material: Some(material) })
+            Ok(StopChildObservation { target })
         })
     }
 
@@ -278,25 +206,6 @@ impl RuntimeHandle {
         nonce: String,
         initial_fault: Option<TransitionFaultPoint>,
     ) -> Result<AcceptedTaskStop> {
-        let ledger = &self.inner.input_evidence_budget;
-        let bytes = serialized_bytes(&(task_id, &nonce, self.inner.mutation_owner.agent_id()))?
-            .checked_mul(8)
-            .and_then(|n| n.checked_add(1024))
-            .context("TaskStop original selector bytes overflow")?;
-        let _limits = ledger.limits();
-
-        let scope = resident_input_evidence::InputEvidenceScope {
-            agent_id: self.inner.mutation_owner.agent_id().to_owned(),
-            identity_incarnation: self.inner.identity_incarnation,
-        };
-        let _selectors = ledger.register_owned_bytes(
-            &scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: bytes,
-            },
-        )?;
         let request = TaskCaptureRequest {
             include_active: false,
             include_unsettled: false,
@@ -438,7 +347,6 @@ impl RuntimeHandle {
             self.inner.mutation_owner.owner_epoch(),
             child.target.as_ref(),
             self.now(),
-            ledger,
         )?;
         let command = TaskTransitionCommand {
             agent_id: task.agent_id.clone(),
@@ -468,13 +376,8 @@ impl RuntimeHandle {
             PreparedTaskTransition::new(command, Default::default(), false, None, None)?
                 .with_stop_intent(frozen.intent.clone())?,
         )?;
-        let local = PreparedTaskStopEffects::freeze(
-            prepared.descriptor(),
-            &frozen.intent,
-            task,
-            handle,
-            ledger,
-        )?;
+        let local =
+            PreparedTaskStopEffects::freeze(prepared.descriptor(), &frozen.intent, task, handle)?;
         let worker = local
             .claim_worker()
             .context("new initial TaskStop worker already claimed")?;
@@ -506,21 +409,16 @@ impl RuntimeHandle {
             original.receipt_binding() == ack.binding,
             "TaskStop installed head differs from original ACK"
         );
-        let material = ledger.register_task_stop_view(
-            &original.intent.task.scope,
-            InputMemoryCategory::Pins,
-            std::iter::once(original),
-        )?;
         let original = original.clone();
         // Mint while the same owner still holds the complete initial ACK.
         // A later owner replacement cannot turn an acknowledged Stop into an
         // error merely by removing it from the current pending inventory.
         let published = if original.progress.is_pending() {
-            Some(self.inner.task_stop_effects.confirm_published(
-                &self.inner.mutation_owner,
-                &original,
-                ledger,
-            )?)
+            Some(
+                self.inner
+                    .task_stop_effects
+                    .confirm_published(&self.inner.mutation_owner, &original)?,
+            )
         } else {
             None
         };
@@ -529,7 +427,6 @@ impl RuntimeHandle {
             local,
             worker,
             published,
-            _record_material: material,
         })
     }
 }
@@ -859,10 +756,6 @@ mod initial_tests {
             (physical, result),
             ("missing_proof".into(), "not_required".into())
         );
-        assert_eq!(
-            runtime.inner.input_evidence_budget.report()?.pending.count,
-            0
-        );
         Ok(())
     }
 
@@ -919,10 +812,6 @@ mod initial_tests {
                 "SELECT (SELECT COUNT(*) FROM task_stop_effects),(SELECT COUNT(*) FROM messages WHERE kind='task_result')",
                 [],|r|Ok((r.get(0)?,r.get(1)?)))?;
             assert_eq!((stops, messages), if closed { (0, 0) } else { (1, 1) });
-            assert_eq!(
-                runtime.inner.input_evidence_budget.report()?.pending.count,
-                if closed { 0 } else { 1 }
-            );
             if !closed {
                 lease.join().await?;
             } else {
@@ -1005,17 +894,9 @@ mod initial_tests {
             if fault == Some(TransitionFaultPoint::BeforeCommit) {
                 assert!(first.is_err());
                 assert_eq!(count()?, 0);
-                assert_eq!(
-                    runtime.inner.input_evidence_budget.report()?.pending.count,
-                    0
-                );
             } else if fault == Some(TransitionFaultPoint::BeforeCacheUpdate) {
                 assert!(first.is_err());
                 assert_eq!(count()?, 1);
-                assert_eq!(
-                    runtime.inner.input_evidence_budget.report()?.pending.count,
-                    1
-                );
                 runtime.reconcile_posture_observation().await?;
             } else {
                 first?;
@@ -1028,9 +909,6 @@ mod initial_tests {
                 .commit_original_task_stop_result(&accepted.original)
                 .await?;
             assert_eq!(count()?, 1);
-            let report = runtime.inner.input_evidence_budget.report()?;
-            assert_eq!(report.pending.count, 1);
-            assert_eq!(report.pending.unresolved_count, 0);
             let progress: (String, String) = runtime.runtime_db().connection()?.query_row(
                 "SELECT physical_state,result_state FROM task_stop_effects WHERE effect_seq=?1",
                 [accepted.original.effect_seq],
@@ -1148,11 +1026,10 @@ mod initial_tests {
                 .pending_stops()?
                 .find(|r| r.prepared.command_nonce() == "owned-stop-original")
                 .context("original Stop responsibility not published")?;
-            let permitted = runtime.inner.task_stop_effects.confirm_published(
-                &runtime.inner.mutation_owner,
-                record,
-                &runtime.inner.input_evidence_budget,
-            )?;
+            let permitted = runtime
+                .inner
+                .task_stop_effects
+                .confirm_published(&runtime.inner.mutation_owner, record)?;
             permitted.signal_original();
             assert!(cancel_rx.try_recv().is_ok());
             permitted.signal_original();

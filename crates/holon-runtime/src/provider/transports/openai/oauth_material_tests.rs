@@ -82,15 +82,7 @@ fn test_openai_codex_config(credential: Option<String>) -> ProviderRuntimeConfig
 
 #[tokio::test]
 async fn oauth_refresh_rejection_is_classified_and_safely_explained() {
-    use crate::{
-        config::StateMemoryLimits,
-        diagnostics::resource_io::ResourceReadMaterial,
-        provider::{AgentProvider, ProviderRequestMaterial},
-        runtime::{
-            input_evidence_budget::InputEvidenceBudgetLedger,
-            resident_input_evidence::InputEvidenceScope,
-        },
-    };
+    use crate::provider::AgentProvider;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let _env_lock = CODEX_REFRESH_ENV_LOCK.lock().unwrap();
@@ -272,16 +264,8 @@ async fn oauth_refresh_rejection_is_classified_and_safely_explained() {
                     true,
                 )
                 .unwrap();
-                let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default()).unwrap();
-                let scope = InputEvidenceScope {
-                    agent_id: "refresh-image-test".into(),
-                    identity_incarnation: 1,
-                };
                 let image_error = image_provider
                     .generate_image(ProviderGenerateImageRequest {
-                        material: ProviderRequestMaterial::scoped(
-                            ResourceReadMaterial::new(&ledger, &scope).unwrap(),
-                        ),
                         prompt: "image".into(),
                         size: None,
                         aspect_ratio: None,

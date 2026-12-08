@@ -1,8 +1,8 @@
 //! Sealed positive sparse ACK evidence from the original finished attempt's fresh view.
 use super::*;
 use crate::runtime_db::input_mutation_receipts::{
-    with_fresh_input_mutation_preparation_and_preflight, InputMutationReceipt,
-    InputMutationResolution, OriginalInputMutationAttempt,
+    with_fresh_input_mutation_preparation, InputMutationReceipt, InputMutationResolution,
+    OriginalInputMutationAttempt,
 };
 use crate::types::AgentIdentityRecord;
 
@@ -22,7 +22,6 @@ pub(crate) struct TaskStopSparseRecoveryEvidence {
     identity: Option<AgentIdentityRecord>,
     mode: TaskStopPhaseInstallMode,
     state_presence: TaskStopSparseStatePresence,
-    _budget_views: Vec<Arc<BudgetViewGuard>>,
 }
 impl TaskStopSparseRecoveryEvidence {
     pub(crate) fn matches_original(&self, attempt: &OriginalInputMutationAttempt) -> bool {
@@ -78,11 +77,9 @@ impl crate::runtime_db::RuntimeDb {
     pub(crate) fn observe_task_stop_sparse_recovery(
         &self,
         attempt: &OriginalInputMutationAttempt,
-        request: &super::super::task_snapshot::TaskDomainLoadRequest,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<Option<TaskStopSparseRecoveryEvidence>> {
         Ok(self
-            .with_task_stop_sparse_recovery(attempt, request, ledger, |_, _| Ok(()))?
+            .with_task_stop_sparse_recovery(attempt, |_, _| Ok(()))?
             .map(|(evidence, ())| evidence))
     }
 
@@ -91,8 +88,6 @@ impl crate::runtime_db::RuntimeDb {
     pub(crate) fn with_task_stop_sparse_recovery<T>(
         &self,
         attempt: &OriginalInputMutationAttempt,
-        request: &super::super::task_snapshot::TaskDomainLoadRequest,
-        ledger: &InputEvidenceBudgetLedger,
         read_current: impl FnOnce(&Transaction<'_>, &TaskStopSparseReadView<'_, '_>) -> Result<T>,
     ) -> Result<Option<(TaskStopSparseRecoveryEvidence, T)>> {
         ensure!(
@@ -101,115 +96,75 @@ impl crate::runtime_db::RuntimeDb {
             "Stop sparse recovery requires its original parent group"
         );
         let scope = &attempt.prepared().scopes()[0];
-        let receipt_view = std::cell::RefCell::new(None);
-        with_fresh_input_mutation_preparation_and_preflight(
-            self,
-            attempt,
-            |tx| {
-                let guard = super::super::transitions::task_result_receipt_budget_tx(
-                    tx,
-                    attempt.prepared(),
-                    scope,
-                    request,
-                    ledger,
-                )?;
-                receipt_view.replace(Some(guard.clone()));
-                Ok(guard)
-            },
-            |tx, resolution| {
-                let InputMutationResolution::Present(receipt) = resolution else {
-                    return Ok(None);
-                };
-                let InputMutationResult::TaskStopPhase { ack } = &receipt.outcome.result else {
-                    return Ok(None);
-                };
-                ensure!(
-                    &ack.binding.scope == scope,
-                    "Stop sparse recovery scope differs"
-                );
-                let source = load_task_stop_by_sequence_tx(
-                    tx,
-                    scope,
-                    ack.binding.effect_seq,
-                    request.byte_limit,
-                    ledger,
-                )?;
-                let original = source
-                    .records
-                    .first()
-                    .context("Stop sparse original row missing")?;
-                ensure!(
-                    original.receipt_binding() == ack.binding
-                        && original.prepared.command_nonce() == ack.original_nonce,
-                    "Stop sparse recovery initial whole receipt differs"
-                );
-                let mut guards = vec![
-                    receipt_view
-                        .borrow_mut()
-                        .take()
-                        .context("Stop sparse receipt guard missing")?,
-                    source._budget.clone(),
-                ];
-                let bytes = task_stop_phase_identity_material_tx(tx, scope)?
-                    .checked_mul(8)
-                    .context("Stop sparse identity material overflow")?;
-
-                guards.push(ledger.register_owned_bytes(
-                    scope,
-                    InputMemoryCategory::Candidate,
-                    OwnedBytesEstimate {
-                        payload_bytes: u64::try_from(bytes)?,
-                        metadata_estimate_bytes: 0,
-                    },
-                )?);
-                let mode = observe_task_stop_phase_mode_tx(tx, scope)?;
-                if mode == TaskStopPhaseInstallMode::Current {
-                    return Ok(None);
+        with_fresh_input_mutation_preparation(self, attempt, |tx, resolution| {
+            let InputMutationResolution::Present(receipt) = resolution else {
+                return Ok(None);
+            };
+            let InputMutationResult::TaskStopPhase { ack } = &receipt.outcome.result else {
+                return Ok(None);
+            };
+            ensure!(
+                &ack.binding.scope == scope,
+                "Stop sparse recovery scope differs"
+            );
+            let source = load_task_stop_by_sequence_tx(tx, scope, ack.binding.effect_seq)?;
+            let original = source
+                .records
+                .first()
+                .context("Stop sparse original row missing")?;
+            ensure!(
+                original.receipt_binding() == ack.binding
+                    && original.prepared.command_nonce() == ack.original_nonce,
+                "Stop sparse recovery initial whole receipt differs"
+            );
+            let mode = observe_task_stop_phase_mode_tx(tx, scope)?;
+            if mode == TaskStopPhaseInstallMode::Current {
+                return Ok(None);
+            }
+            let row: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT agent_id,status,payload_json FROM agent_identities WHERE agent_id=?1",
+                    [&scope.agent_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let identity = row
+                .map(|(agent, status, raw)| -> Result<_> {
+                    let identity = super::super::repositories::decode_agent_identity_payload(&raw)?;
+                    ensure!(
+                        agent == scope.agent_id
+                            && identity.agent_id == agent
+                            && identity.incarnation > 0
+                            && serde_json::to_value(&identity.status)?.as_str()
+                                == Some(status.as_str()),
+                        "Stop sparse identity projection corrupt"
+                    );
+                    Ok(identity)
+                })
+                .transpose()?;
+            let state_presence = match mode {
+                TaskStopPhaseInstallMode::NoState => TaskStopSparseStatePresence::Absent,
+                TaskStopPhaseInstallMode::Incomplete => {
+                    TaskStopSparseStatePresence::PresentUnprepared
                 }
-                let row:Option<(String,String,String)>=tx.query_row("SELECT agent_id,status,payload_json FROM agent_identities WHERE agent_id=?1",
-                    [&scope.agent_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-                let identity = row
-                    .map(|(agent, status, raw)| -> Result<_> {
-                        let identity =
-                            super::super::repositories::decode_agent_identity_payload(&raw)?;
-                        ensure!(
-                            agent == scope.agent_id
-                                && identity.agent_id == agent
-                                && identity.incarnation > 0
-                                && serde_json::to_value(&identity.status)?.as_str()
-                                    == Some(status.as_str()),
-                            "Stop sparse identity projection corrupt"
-                        );
-                        Ok(identity)
-                    })
-                    .transpose()?;
-                let state_presence = match mode {
-                    TaskStopPhaseInstallMode::NoState => TaskStopSparseStatePresence::Absent,
-                    TaskStopPhaseInstallMode::Incomplete => {
-                        TaskStopSparseStatePresence::PresentUnprepared
-                    }
-                    TaskStopPhaseInstallMode::Retired => {
-                        TaskStopSparseStatePresence::NotReadRetired
-                    }
-                    TaskStopPhaseInstallMode::Current => unreachable!(),
-                };
-                let evidence = TaskStopSparseRecoveryEvidence {
-                    attempt: attempt.clone(),
-                    receipt,
-                    identity,
-                    mode,
-                    state_presence,
-                    _budget_views: guards,
-                };
-                let current = read_current(
+                TaskStopPhaseInstallMode::Retired => TaskStopSparseStatePresence::NotReadRetired,
+                TaskStopPhaseInstallMode::Current => unreachable!(),
+            };
+            let evidence = TaskStopSparseRecoveryEvidence {
+                attempt: attempt.clone(),
+                receipt,
+                identity,
+                mode,
+                state_presence,
+            };
+            let current = read_current(
+                tx,
+                &TaskStopSparseReadView {
                     tx,
-                    &TaskStopSparseReadView {
-                        tx,
-                        evidence: &evidence,
-                    },
-                )?;
-                Ok(Some((evidence, current)))
-            },
-        )
+                    evidence: &evidence,
+                },
+            )?;
+            Ok(Some((evidence, current)))
+        })
     }
 }

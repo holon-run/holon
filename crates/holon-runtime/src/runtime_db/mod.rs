@@ -5,7 +5,6 @@
 //! - [`write_queue`]: background writer task and write queue.
 //! - [`connection`]: SQLite connection setup, retry, and file locking.
 //! - [`migrations`]: schema migrations.
-//! - [`storage_domain`]: storage domain checkpoint helpers.
 //! - [`evidence`]: evidence insertion and query types.
 //! - [`repositories`]: domain repository implementations.
 //! - [`index_outbox`]: runtime index outbox repository.
@@ -64,7 +63,6 @@ pub mod retention;
 pub mod retired_scheduler_cleanup;
 pub(crate) mod startup_ended_memory;
 mod storage_diagnostics;
-pub mod storage_domain;
 pub(crate) mod subagents;
 pub(crate) mod task_result_queue;
 pub(crate) mod task_result_settlement;
@@ -139,7 +137,6 @@ pub use crate::runtime_db::retired_scheduler_cleanup::{
     RetiredSchedulerCleanupInventory, RetiredSchedulerFallbackAction,
     RetiredSchedulerFallbackActionKind, RetiredSchedulerFallbackResult,
 };
-pub use crate::runtime_db::storage_domain::{ExpectedStorageDomain, StorageDomainSnapshot};
 pub(crate) use crate::runtime_db::task_result_settlement::{
     TaskResultSettlementDisposition, TaskResultSettlementRecord,
 };
@@ -198,15 +195,7 @@ use crate::runtime_db::migrations::{
     CONVERSATION_INPUT_ASSIGNMENT_REPAIR_NAME, CONVERSATION_INPUT_ASSIGNMENT_REPAIR_VERSION,
     MIGRATIONS, RETIRED_SCHEDULER_SCHEMA_PREDECESSOR,
 };
-use crate::runtime_db::storage_domain::{read_storage_domain_connection, upsert_storage_domain};
 use crate::runtime_db::write_queue::{RuntimeDbWriteContext, RuntimeDbWriter};
-
-pub(crate) const AGENT_REGISTRY_MATERIAL: holon_storage::agent_registry::AgentRegistryMaterial =
-    holon_storage::agent_registry::AgentRegistryMaterial {
-        admit_json_payload: crate::diagnostics::resource_io::admit_json_payload,
-        charge_owned_metadata: crate::diagnostics::resource_io::charge_owned_metadata,
-        admit_serialized: holon_system::resource_material::admit_serialized_material_with,
-    };
 
 /// Label for the automatic verified backup taken before a cross-version
 /// schema upgrade of an existing database (#4708).
@@ -215,7 +204,6 @@ const SCHEMA_UPGRADE_BACKUP_LABEL: &str = "schema-upgrade";
 /// older ones, so repeated upgrades cannot fill the disk.
 const SCHEMA_UPGRADE_BACKUP_RETENTION: usize = 3;
 
-pub(crate) const CONTEXT_EPISODE_ANCHORS_DOMAIN: &str = "context_episode_anchors";
 pub(crate) use holon_storage::RUNTIME_DB_BUSY_TIMEOUT;
 pub use holon_storage::{
     RuntimeDbProtectionError, RuntimeDbProtectionState, RuntimeDbProtectionStatus,
@@ -1303,205 +1291,6 @@ impl RuntimeDb {
 
     pub fn runtime_index_outbox(&self) -> RuntimeIndexOutboxRepository<'_> {
         RuntimeIndexOutboxRepository { db: self }
-    }
-
-    pub const fn expected_storage_domains() -> &'static [ExpectedStorageDomain] {
-        &[
-            ExpectedStorageDomain {
-                domain: "agent_states",
-                canonical_source: "db",
-            },
-            ExpectedStorageDomain {
-                domain: "workspace_entries",
-                canonical_source: "db",
-            },
-            ExpectedStorageDomain {
-                domain: "workspace_occupancies",
-                canonical_source: "db",
-            },
-            ExpectedStorageDomain {
-                domain: "agent_identities",
-                canonical_source: "db",
-            },
-            ExpectedStorageDomain {
-                domain: "work_items",
-                canonical_source: "db",
-            },
-            ExpectedStorageDomain {
-                domain: "work_item_delegations",
-                canonical_source: "db",
-            },
-            ExpectedStorageDomain {
-                domain: "work_item_continuations",
-                canonical_source: "db",
-            },
-            ExpectedStorageDomain {
-                domain: CONTEXT_EPISODE_ANCHORS_DOMAIN,
-                canonical_source: "db",
-            },
-            ExpectedStorageDomain {
-                domain: "tasks",
-                canonical_source: "db",
-            },
-            ExpectedStorageDomain {
-                domain: "external_triggers",
-                canonical_source: "db",
-            },
-            ExpectedStorageDomain {
-                domain: "wait_conditions",
-                canonical_source: "db",
-            },
-            ExpectedStorageDomain {
-                domain: "queue_entries",
-                canonical_source: "db",
-            },
-            ExpectedStorageDomain {
-                domain: "timers",
-                canonical_source: "db",
-            },
-            ExpectedStorageDomain {
-                domain: "turn_records",
-                canonical_source: "db",
-            },
-            ExpectedStorageDomain {
-                domain: "messages",
-                canonical_source: "db",
-            },
-            ExpectedStorageDomain {
-                domain: "transcript_entries",
-                canonical_source: "db",
-            },
-            ExpectedStorageDomain {
-                domain: "evidence",
-                canonical_source: "db",
-            },
-            ExpectedStorageDomain {
-                domain: "audit_events",
-                canonical_source: "db",
-            },
-        ]
-    }
-
-    pub fn storage_domain(&self, domain: &str) -> Result<Option<StorageDomainSnapshot>> {
-        self.with_read(|connection| read_storage_domain_connection(connection, domain))
-    }
-
-    pub fn storage_domains(&self) -> Result<Vec<StorageDomainSnapshot>> {
-        self.with_read(|connection| holon_storage::storage_domain::list_storage_domains(connection))
-    }
-
-    pub fn diagnose_cutover(&self, expected: &[ExpectedStorageDomain]) -> Result<Vec<String>> {
-        let connection = self.connection()?;
-        let mut diagnostics = Vec::new();
-        let current_version = current_schema_version(&connection)?;
-        let max_known_version = max_known_migration_version();
-        if current_version < max_known_version {
-            diagnostics.push(format!(
-                "missing runtime db migration: schema_migrations is at {current_version}, expected {max_known_version}"
-            ));
-        }
-        for expected_domain in expected {
-            match read_storage_domain_connection(&connection, expected_domain.domain)? {
-                None => diagnostics.push(format!(
-                    "storage domain {} is missing; expected canonical_source={}",
-                    expected_domain.domain, expected_domain.canonical_source
-                )),
-                Some(snapshot) => {
-                    if snapshot.import_status == "failed" {
-                        diagnostics.push(format!(
-                            "storage domain {} import failed: {}",
-                            snapshot.domain,
-                            snapshot
-                                .source_checkpoint_json
-                                .as_deref()
-                                .unwrap_or("no failure checkpoint recorded")
-                        ));
-                    } else if snapshot.import_status != "complete" {
-                        diagnostics.push(format!(
-                            "storage domain {} import is {}; expected complete",
-                            snapshot.domain, snapshot.import_status
-                        ));
-                    }
-                    if snapshot.canonical_source != expected_domain.canonical_source {
-                        diagnostics.push(format!(
-                            "storage domain {} has canonical_source={}; expected {}",
-                            snapshot.domain,
-                            snapshot.canonical_source,
-                            expected_domain.canonical_source
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(diagnostics)
-    }
-
-    pub fn validate_expected_storage_domains(
-        &self,
-        expected: &[ExpectedStorageDomain],
-    ) -> Result<()> {
-        let diagnostics = self.diagnose_cutover(expected)?;
-        if diagnostics.is_empty() {
-            return Ok(());
-        }
-        bail!(
-            "runtime db cutover diagnostics failed:\n{}",
-            diagnostics.join("\n")
-        )
-    }
-
-    pub(crate) fn storage_domain_is_complete(
-        &self,
-        domain: &str,
-        canonical_source: &str,
-    ) -> Result<bool> {
-        self.with_read(|connection| {
-            let Some(snapshot) = read_storage_domain_connection(connection, domain)? else {
-                return Ok(false);
-            };
-            Ok(snapshot.import_status == "complete"
-                && snapshot.canonical_source == canonical_source)
-        })
-    }
-
-    pub(crate) fn has_sqlite_agent_scope(&self, agent_id: &str) -> Result<bool> {
-        let connection = self.connection()?;
-        Ok(connection.query_row(
-            "SELECT EXISTS (SELECT 1 FROM agent_identities WHERE agent_id = ?1)
-                 OR EXISTS (SELECT 1 FROM agent_states WHERE agent_id = ?1)",
-            [agent_id],
-            |row| row.get(0),
-        )?)
-    }
-
-    /// Called only after startup has checked the fixed host/agent file scopes.
-    pub(crate) fn initialize_sqlite_storage_domains(&self) -> Result<()> {
-        anyhow::ensure!(
-            self.pending_legacy_episode_import_agent_ids()?.is_empty(),
-            "legacy JSON/JSONL import is unfinished; automatic legacy import is no longer supported"
-        );
-        self.transaction(|tx| {
-            for expected in Self::expected_storage_domains() {
-                if let Some(existing) = read_storage_domain_connection(tx, expected.domain)? {
-                    anyhow::ensure!(
-                        existing.import_status == "complete"
-                            && existing.canonical_source == expected.canonical_source,
-                        "legacy JSON/JSONL import for {} is unfinished or noncanonical; \
-                         automatic legacy import is no longer supported",
-                        expected.domain
-                    );
-                } else {
-                    upsert_storage_domain(
-                        tx,
-                        expected.domain,
-                        "complete",
-                        expected.canonical_source,
-                        None,
-                    )?;
-                }
-            }
-            Ok(())
-        })
     }
 
     pub fn migrate(&self) -> Result<()> {

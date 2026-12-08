@@ -369,19 +369,9 @@ fn captured_task_result_message_read_requires_complete_original_facts() -> Resul
         .iter()
         .position(|row| row.locator.key == TaskKey::new(TaskFamily::Task, &expected.task_id))
         .context("selected original Task")?;
-    let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
-    let selector = ledger.register_owned_bytes(
-        &captured.scope,
-        InputMemoryCategory::Pins,
-        OwnedBytesEstimate {
-            payload_bytes: 0,
-            metadata_estimate_bytes: 128,
-        },
-    )?;
     let mut read = CurrentTaskRecordRead {
         tasks: captured,
         index: Some(index),
-        _selector: selector,
     };
     assert_eq!(read.result_for_message(&messages[0].id)?, Some(&expected));
     assert!(read.result_for_message(&messages[1].id)?.is_none());
@@ -464,14 +454,9 @@ fn context_task_selector_is_charged_before_clone_and_outlives_source_capture() -
         work_item_id: None,
         claimed_work_revision: None,
     });
-    let ledger = crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger::new(
-        crate::config::StateMemoryLimits::default(),
-    )?;
-    assert!(context_task_request(&full, &state, &ledger, 15, 128 * 1024).is_ok());
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    assert!(context_task_request(&full, &state, &ledger, 4096, 128).is_ok());
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    let (request, guard) = context_task_request(&full, &state, &ledger, 4096, 128 * 1024)?;
+    assert!(context_task_request(&full, &state, 15, 128 * 1024).is_ok());
+    assert!(context_task_request(&full, &state, 4096, 128).is_ok());
+    let request = context_task_request(&full, &state, 4096, 128 * 1024)?;
     assert_eq!(request.required_keys.len(), 4);
     assert_eq!(
         request.required_keys,
@@ -480,17 +465,8 @@ fn context_task_selector_is_charged_before_clone_and_outlives_source_capture() -
             .map(|id| TaskKey::new(TaskFamily::ResultSettlement, id))
             .collect()
     );
-    let charged = ledger.report()?.observed_bytes;
-    assert!(charged > 0);
     drop(full);
-    assert_eq!(
-        ledger.report()?.observed_bytes,
-        charged,
-        "request metadata owns its guard independently of the captured root"
-    );
     drop(request);
-    drop(guard);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -639,11 +615,8 @@ async fn current_task_monitor_reads_are_pure_and_missing_keys_do_not_fallback() 
     runtime
         .persist_task_transition(&value, "current_monitor_fixture")
         .await?;
-    let ledger = &runtime.inner.input_evidence_budget;
-    let before = ledger.report()?.observed_bytes;
     let read = runtime.capture_current_task_record(&value.id)?;
     assert_eq!(read.record(), Some(&value));
-    assert!(ledger.report()?.observed_bytes > before);
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch("DROP TABLE tasks")?;
         Ok(())
@@ -659,7 +632,6 @@ async fn current_task_monitor_reads_are_pure_and_missing_keys_do_not_fallback() 
     );
     drop(fresh);
     drop(read);
-    assert_eq!(ledger.report()?.observed_bytes, before);
     Ok(())
 }
 
@@ -722,18 +694,11 @@ async fn canonical_active_record_carrier_preserves_sql_order_limit_and_wire_life
             .collect::<Vec<_>>(),
         vec!["active-record-a", "active-record-b"]
     );
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     let read = runtime.active_task_records_read(2).await?;
     assert_eq!(read.records, expected);
-    assert!(runtime.inner.input_evidence_budget.report()?.observed_bytes > baseline);
     let wire = axum::Json(&read.records).into_response();
     assert_eq!(wire.status(), axum::http::StatusCode::OK);
-    assert!(runtime.inner.input_evidence_budget.report()?.observed_bytes > baseline);
     drop(read);
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch(
             "ALTER TABLE tasks RENAME TO active_list_tasks_forbidden;
@@ -757,10 +722,6 @@ async fn canonical_active_record_carrier_preserves_sql_order_limit_and_wire_life
     )
     .await?;
     assert_eq!(tool.envelope.result.as_ref().unwrap()["returned"], 2);
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     drop((wire, tool));
     Ok(())
 }

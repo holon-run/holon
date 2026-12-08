@@ -2188,7 +2188,6 @@ impl AgentProvider for CanonicalCompletionProvider {
         };
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 10,
@@ -2251,7 +2250,6 @@ impl AgentProvider for SourceBoundRecoveryProvider {
         }
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "Recovered the source task.".into(),
             }],
@@ -4922,7 +4920,6 @@ impl AgentProvider for GatedSuccessProvider {
         self.release.notified().await;
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "terminal settlement result".into(),
             }],
@@ -4950,7 +4947,6 @@ impl AgentProvider for OperatorInterjectionProbeProvider {
             self.release_first_tool_round.notified().await;
             Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "sleep".into(),
                     name: self.tool_name.into(),
@@ -4973,7 +4969,6 @@ impl AgentProvider for OperatorInterjectionProbeProvider {
         } else {
             Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "interjection handled".into(),
                 }],
@@ -5006,7 +5001,6 @@ impl AgentProvider for TerminalWaitInterjectionProvider {
         match call {
             1 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "terminal-wait".into(),
                     name: "WaitFor".into(),
@@ -5028,7 +5022,6 @@ impl AgentProvider for TerminalWaitInterjectionProvider {
             }),
             2 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "queued operator input handled".into(),
                 }],
@@ -10004,7 +9997,6 @@ fn spawn_started_blocker_fixture_processing(
             dispatch_plan,
             scheduler_decision,
             run_completion,
-            _reply_owner_budget,
         } = scheduled;
         let original_run = running_state
             .current_run_id
@@ -10389,7 +10381,6 @@ async fn task_result_wait_preserves_business_blocker_inner(
             dispatch_plan,
             scheduler_decision,
             run_completion,
-            _reply_owner_budget,
         } = scheduled;
         let original_run = running_state
             .current_run_id
@@ -25884,11 +25875,6 @@ async fn d5_sealed_legacy_assignment_is_not_started_attempt_evidence() {
             .latest_all()
             .unwrap()
             .is_empty());
-        assert!(runtime
-            .inner
-            .runtime_db
-            .storage_domain_is_complete("turn_records", "db")
-            .unwrap());
     }
 }
 

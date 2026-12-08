@@ -730,9 +730,6 @@ async fn full_summary_ready_cut_avoids_body_sql_agent_lock_and_root_retention() 
         .unwrap()
         .observation_weak();
     drop(first);
-    let phase = next.material.acquisition.as_ref().unwrap().guard()?;
-    let weak = Arc::downgrade(&phase);
-    drop(phase);
     let expected = serde_json::to_value(&*next)?;
     let bytes = next.into_json_bytes()?;
     runtime.inner.resources.registry.close()?;
@@ -743,12 +740,9 @@ async fn full_summary_ready_cut_avoids_body_sql_agent_lock_and_root_retention() 
         expected
     );
     drop(bytes);
-    assert!(weak.upgrade().is_some());
     assert!(observation.upgrade().is_some());
     drop(cache);
-    assert!(weak.upgrade().is_some());
     drop(slice);
-    assert!(weak.upgrade().is_none());
     assert!(observation.upgrade().is_none());
     Ok(())
 }
@@ -798,38 +792,5 @@ async fn full_summary_counts_raw_event_metadata_without_decoding_or_qualifying_b
         .err()
         .context("foreign Summary root must fail before projection")?;
     assert!(error.to_string().contains("Summary root scope differs"));
-    Ok(())
-}
-
-#[tokio::test]
-async fn full_summary_wire_one_byte_short_latches_without_changing_prior_bytes() -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
-    let harness = LifecycleHarness::new();
-    let runtime = harness.runtime();
-    runtime.await_initial_resources().await;
-    let _refresh = runtime.hold_resource_refresh_for_test().await?;
-    let scope = super::super::resident_input_evidence::InputEvidenceScope {
-        agent_id: runtime.instance_agent_id().to_owned(),
-        identity_incarnation: runtime.inner.identity_incarnation,
-    };
-    let ledger = &runtime.inner.input_evidence_budget;
-    let mut summary = runtime.agent_summary().await?;
-    let value = serde_json::to_value(&*summary)?;
-    let size = super::super::input_evidence_budget::serialized_bytes(&*summary)?;
-    let holder = u64::try_from(std::mem::size_of::<SummaryWire>() + 128)?;
-    let phase = ResourceReadMaterial::with_test_limits(ledger, &scope, 1024 * 1024, 8192)?;
-    let header = phase.finish()?.0;
-    drop(phase);
-    let required = header + (holder + size) * 8;
-    summary.material.acquisition = Some(ResourceReadMaterial::with_test_limits(
-        ledger, &scope, required, 8192,
-    )?);
-    let bytes = summary.into_json_bytes()?;
-    let mut rejected = runtime.agent_summary().await?;
-    let phase = ResourceReadMaterial::with_test_limits(ledger, &scope, required - 1, 8192)?;
-    rejected.material.acquisition = Some(phase.clone());
-    assert!(rejected.into_json_bytes().is_err());
-    assert!(phase.finish().is_err());
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes)?, value);
     Ok(())
 }

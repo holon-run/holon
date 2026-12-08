@@ -11,9 +11,6 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-#[path = "work_reads_tests/query_material_tests.rs"]
-mod query_material_tests;
-
 #[path = "work_reads_tests/reader_sort_tests.rs"]
 mod reader_sort_tests;
 

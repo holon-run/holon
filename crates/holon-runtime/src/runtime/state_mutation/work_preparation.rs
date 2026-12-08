@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::{
     runtime::{
-        input_evidence_budget::{serialized_bytes, InputMemoryCategory, OwnedBytesEstimate},
         resident_state::AgentSnapshot,
         resident_work::{
             CapturedWork, ResidentWorkDomain, WorkCaptureRequest, WorkCompletionDeliveries,
@@ -74,7 +73,7 @@ impl RuntimeMutation {
         &'a mut self,
         request: &'a WorkCaptureRequest,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(self.prepare_owner_work_request_inner(request, None, true))
+        Box::pin(self.prepare_owner_work_request_inner(request, true))
     }
 
     #[inline(never)]
@@ -82,22 +81,12 @@ impl RuntimeMutation {
         &'a mut self,
         request: &'a WorkCaptureRequest,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(self.prepare_owner_work_request_inner(request, None, false))
-    }
-
-    #[inline(never)]
-    pub(in crate::runtime) fn prepare_owner_work_request_with_material<'a>(
-        &'a mut self,
-        request: &'a WorkCaptureRequest,
-        material: &'a crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(self.prepare_owner_work_request_inner(request, Some(material), true))
+        Box::pin(self.prepare_owner_work_request_inner(request, false))
     }
 
     async fn prepare_owner_work_request_inner(
         &mut self,
         request: &WorkCaptureRequest,
-        material: Option<&crate::diagnostics::resource_io::ResourceReadMaterial>,
         reuse_published: bool,
     ) -> Result<()> {
         let root = self.capture_published_root()?;
@@ -113,14 +102,10 @@ impl RuntimeMutation {
             }
         }
         let (_, record_limit, byte_limit) = self.context_input_evidence_policy()?;
-        let load_request = {
-            let _resource_io = material.map(|material| material.enter());
-            crate::diagnostics::resource_io::admit_cloned_value(request)?;
-            WorkDomainLoadRequest {
-                capture: request.clone(),
-                record_limit,
-                byte_limit,
-            }
+        let load_request = WorkDomainLoadRequest {
+            capture: request.clone(),
+            record_limit,
+            byte_limit,
         };
         let work = self.runtime.inner.runtime_db.transaction(|tx| {
             let facts = ContextDurableRead::new(tx, &scope.agent_id).scope_facts()?;
@@ -156,8 +141,6 @@ impl RuntimeMutation {
                     && prepared.facts.control_revision == facts.control_revision,
                 "Work preparation domains differ from the same read view"
             );
-            // Budget rejection rolls sidecars back together. Keeping an old
-            // Ready root must not leave a new unpublishable Work revision.
             prepared
                 .resident
                 .with_budget(self.runtime.inner.input_evidence_budget.clone())
@@ -169,7 +152,6 @@ impl RuntimeMutation {
         &mut self,
         planned_work: &CapturedWork,
         work_item_ids: &BTreeSet<String>,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
     ) -> Result<Option<Arc<WorkCompletionDeliveries>>> {
         let needed = work_item_ids.iter().filter_map(|id| {
             matches!(planned_work.latest_results.get(id), Some(None)).then_some(id.as_str())
@@ -197,62 +179,43 @@ impl RuntimeMutation {
                 return Ok(Some(view.clone()));
             }
         }
-        let (next, deliveries) = material.read(|| {
-            let mut summaries = BTreeMap::new();
-            let retained = prior
-                .into_iter()
-                .flat_map(|view| view.summaries.keys().map(String::as_str))
-                .filter(|id| matches!(work.coverage().latest_results.get(*id), Some(None)));
-            for id in needed.chain(retained) {
-                if !summaries.contains_key(id) {
-                    crate::diagnostics::resource_io::admit_cloned_value(&id)?;
-                    summaries.insert(id.to_owned(), None);
-                }
+        let mut summaries = BTreeMap::new();
+        let retained = prior
+            .into_iter()
+            .flat_map(|view| view.summaries.keys().map(String::as_str))
+            .filter(|id| matches!(work.coverage().latest_results.get(*id), Some(None)));
+        for id in needed.chain(retained) {
+            if !summaries.contains_key(id) {
+                summaries.insert(id.to_owned(), None);
             }
-            let selected = db.read_for_preparation(|tx| {
-                let read = ContextDurableRead::new(tx, &planned_work.scope.agent_id);
-                let identity = read
-                    .identity_fact()?
-                    .context("completion delivery identity missing")?;
-                anyhow::ensure!(
-                    Some(&identity) == root.identity.as_deref()
-                        && identity.incarnation == planned_work.scope.identity_incarnation
-                        && identity.status == crate::types::AgentRegistryStatus::Active,
-                    "completion delivery identity differs from the published Work scope"
-                );
-                read.completion_delivery_summaries(summaries.keys().map(String::as_str))
-            })?;
-            for summary in selected {
-                let preview = crate::tool::helpers::truncate_text(
-                    &summary.text,
-                    crate::context::COMPLETION_SUMMARY_CHAR_LIMIT,
-                );
-                *summaries
-                    .get_mut(&summary.work_item_id)
-                    .context("unselected completion delivery")? = Some(preview);
-            }
-            let budget = self
-                .runtime
-                .inner
-                .input_evidence_budget
-                .register_owned_bytes(
-                    &planned_work.scope,
-                    InputMemoryCategory::Current,
-                    OwnedBytesEstimate {
-                        payload_bytes: 0,
-                        metadata_estimate_bytes: serialized_bytes(&summaries)?,
-                    },
-                )?;
-            let deliveries = Arc::new(WorkCompletionDeliveries {
-                generation,
-                summaries,
-                _budget: budget,
-            });
-            Ok((
-                work.with_completion_deliveries(deliveries.clone())?,
-                deliveries,
-            ))
+        }
+        let selected = db.read_for_preparation(|tx| {
+            let read = ContextDurableRead::new(tx, &planned_work.scope.agent_id);
+            let identity = read
+                .identity_fact()?
+                .context("completion delivery identity missing")?;
+            anyhow::ensure!(
+                Some(&identity) == root.identity.as_deref()
+                    && identity.incarnation == planned_work.scope.identity_incarnation
+                    && identity.status == crate::types::AgentRegistryStatus::Active,
+                "completion delivery identity differs from the published Work scope"
+            );
+            read.completion_delivery_summaries(summaries.keys().map(String::as_str))
         })?;
+        for summary in selected {
+            let preview = crate::tool::helpers::truncate_text(
+                &summary.text,
+                crate::context::COMPLETION_SUMMARY_CHAR_LIMIT,
+            );
+            *summaries
+                .get_mut(&summary.work_item_id)
+                .context("unselected completion delivery")? = Some(preview);
+        }
+        let deliveries = Arc::new(WorkCompletionDeliveries {
+            generation,
+            summaries,
+        });
+        let next = work.with_completion_deliveries(deliveries.clone())?;
         self.publish_prepared_work(&root, next).await?;
         Ok(Some(deliveries))
     }
@@ -352,50 +315,6 @@ mod tests {
         reservation.publish(root.state.clone()).unwrap();
         drop(reservation);
         (home, runtime)
-    }
-
-    #[tokio::test]
-    async fn preparation_request_work_clone_uses_original_phase_before_sql() -> Result<()> {
-        use crate::diagnostics::resource_io::{admit_cloned_value, ResourceReadMaterial};
-        let (_home, runtime) = fixture().await;
-        let mut mutation = runtime.begin_mutation().await?;
-        let root = mutation.capture_published_root()?;
-        let scope = mutation.input_evidence_scope();
-        let request = WorkCaptureRequest::current();
-        let ledger = &runtime.inner.input_evidence_budget;
-        let measure = ResourceReadMaterial::new(ledger, &scope)?;
-        {
-            let _active = measure.enter();
-            admit_cloned_value(&request)?;
-        }
-        let (bytes, records) = measure.finish()?;
-        drop(measure);
-        let pressure = ResourceReadMaterial::with_test_limits(ledger, &scope, bytes, records)?;
-        {
-            let _active = pressure.enter();
-            admit_cloned_value(&"prior allocation")?;
-        }
-        let error = mutation
-            .prepare_owner_work_request_with_material(&request, &pressure)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("ResourceExhausted"), "{error:#}");
-        assert!(pressure.finish().is_err());
-        assert_eq!(mutation.capture_published_root()?.token, root.token);
-        assert!(mutation.capture_published_root()?.work.is_none());
-        drop(pressure);
-        let exact = ResourceReadMaterial::with_test_limits(ledger, &scope, bytes, records)?;
-        mutation
-            .prepare_owner_work_request_with_material(&request, &exact)
-            .await?;
-        assert_eq!(exact.finish()?, (bytes, records));
-        assert!(mutation.capture_work(&request).is_ok());
-        // An already-prepared domain allocates no second load-request copy.
-        mutation
-            .prepare_owner_work_request_with_material(&request, &exact)
-            .await?;
-        assert_eq!(exact.finish()?, (bytes, records));
-        Ok(())
     }
 
     #[tokio::test]

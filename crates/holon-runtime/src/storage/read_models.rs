@@ -23,80 +23,6 @@ use crate::{
     },
 };
 
-#[cfg(holon_lib_test_shard = "d")]
-#[cfg(test)]
-#[path = "read_models/posture_material_tests.rs"]
-mod posture_material_tests;
-
-#[cfg(holon_lib_test_shard = "d")]
-#[cfg(test)]
-#[path = "read_models/snapshot_view_tests.rs"]
-mod snapshot_view_tests;
-
-#[cfg(holon_lib_test_shard = "d")]
-#[cfg(test)]
-#[path = "read_models/work_queue_ownership_tests.rs"]
-mod work_queue_ownership_tests;
-
-#[cfg(holon_lib_test_shard = "d")]
-#[cfg(test)]
-#[path = "read_models/queue_trigger_material_tests.rs"]
-mod queue_trigger_material_tests;
-
-#[cfg(holon_lib_test_shard = "d")]
-#[cfg(test)]
-#[path = "read_models/queue_todo_material_tests.rs"]
-mod queue_todo_material_tests;
-
-#[cfg(holon_lib_test_shard = "d")]
-#[cfg(test)]
-#[path = "read_models/queue_diagnostics_material_tests.rs"]
-mod queue_diagnostics_material_tests;
-
-#[cfg(test)]
-#[path = "read_models/queue_wait_summary_material_tests.rs"]
-mod queue_wait_summary_material_tests;
-
-#[cfg(holon_lib_test_shard = "d")]
-#[cfg(test)]
-#[path = "read_models/wait_scope_material_tests.rs"]
-mod wait_scope_material_tests;
-
-#[cfg(holon_lib_test_shard = "d")]
-#[cfg(test)]
-#[path = "read_models/queue_display_material_tests.rs"]
-mod queue_display_material_tests;
-
-#[cfg(holon_lib_test_shard = "d")]
-#[cfg(test)]
-#[path = "read_models/queue_items_material_tests.rs"]
-mod queue_items_material_tests;
-
-#[cfg(holon_lib_test_shard = "d")]
-#[cfg(test)]
-#[path = "read_models/queue_latest_key_material_tests.rs"]
-mod queue_latest_key_material_tests;
-
-#[cfg(holon_lib_test_shard = "d")]
-#[cfg(test)]
-#[path = "read_models/queue_continuation_material_tests.rs"]
-mod queue_continuation_material_tests;
-
-#[cfg(holon_lib_test_shard = "d")]
-#[cfg(test)]
-#[path = "read_models/queue_current_id_tests.rs"]
-mod queue_current_id_tests;
-
-#[cfg(holon_lib_test_shard = "d")]
-#[cfg(test)]
-#[path = "read_models/queue_sort_tests.rs"]
-mod queue_sort_tests;
-
-#[cfg(holon_lib_test_shard = "d")]
-#[cfg(test)]
-#[path = "read_models/queue_wait_index_tests.rs"]
-mod queue_wait_index_tests;
-
 use super::{
     recovery::RecoverySnapshot,
     work_queue::{
@@ -676,22 +602,18 @@ impl RuntimeReadModelView<'_> {
         &self,
         state: &AgentState,
         triggers: I,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
     ) -> Result<crate::runtime::resident_work::StateWorkQueue>
     where
         I: IntoIterator<Item = &'a crate::types::ExternalTriggerRecord>,
         I::IntoIter: Clone,
     {
-        self.state_work_queue_with_observed_scheduling_and_history(
-            state, triggers, material, 0, true,
-        )
+        self.state_work_queue_with_observed_scheduling_and_history(state, triggers, 0, true)
     }
 
     fn state_work_queue_with_observed_scheduling_and_history<'a, I>(
         &self,
         state: &AgentState,
         triggers: I,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
         non_open_limit: usize,
         active_only: bool,
     ) -> Result<crate::runtime::resident_work::StateWorkQueue>
@@ -705,96 +627,83 @@ impl RuntimeReadModelView<'_> {
                 && triggers.clone().all(|row| row.target_agent_id == state.id),
             "WorkQueue Scheduling observation scope differs"
         );
-        material.read(|| {
-            let _timer = attribution::WORK_QUEUE.start();
-            let mut latest = queue_latest::StateQueueWorkBuilder::default();
-            let mut timer = attribution::WORK_ITEMS.start();
-            let live = if active_only {
-                self.runtime_db
-                    .work_items()
-                    .nonterminal_for_agent(&state.id)?
-            } else {
-                self.runtime_db.work_items().open_for_agent(&state.id)?
-            };
-            for record in live {
-                latest.push(record)?;
-            }
-            for record in self
-                .runtime_db
+        let _timer = attribution::WORK_QUEUE.start();
+        let mut latest = queue_latest::StateQueueWorkBuilder::default();
+        let mut timer = attribution::WORK_ITEMS.start();
+        let live = if active_only {
+            self.runtime_db
                 .work_items()
-                .latest_non_open_for_agent(&state.id, non_open_limit)?
-            {
-                latest.push(record)?;
-            }
-            let latest = latest.finish();
-            timer.rows(latest.len());
-            drop(timer);
-            if non_open_limit == 0 && latest.is_empty() {
-                return Ok(crate::runtime::resident_work::StateWorkQueue::default());
-            }
-            let deliveries = queue_observed_trigger_deliveries(triggers)?;
-            let waits = if non_open_limit == 0 {
-                let mut waits = self
-                    .runtime_db
-                    .wait_conditions()
-                    .active_for_agent(&state.id)?;
-                waits.retain(|wait| {
-                    wait.work_item_id.as_deref().is_none_or(|id| {
-                        latest
-                            .get(id)
-                            .is_some_and(|work| work.state == WorkItemState::Open)
-                    })
-                });
-                waits
-            } else {
-                self.active_wait_conditions_for_scope()?
-            };
-            let waits = group_queue_waits(waits);
-            let suspended_ids = queue_continuation_suspended_ids(
-                self.runtime_db
-                    .work_item_continuations()
-                    .active_for_agent(&state.id)?,
-            )?;
-            let mut items = Vec::new();
-            if !latest.is_empty() {
-                let bytes = latest
-                    .len()
-                    .checked_mul(std::mem::size_of::<
-                        WorkItemSchedulingProjection<
-                            crate::runtime::resident_work::StateWorkRecord,
-                        >,
-                    >())
-                    .and_then(|bytes| u64::try_from(bytes).ok())
-                    .ok_or_else(|| std::io::Error::other("ResourceExhausted: queue items slots"))?;
-                crate::diagnostics::resource_io::charge_owned_metadata(bytes, latest.len())
-                    .context("queue items slots admission")?;
-                items.try_reserve_exact(latest.len()).map_err(|_| {
-                    std::io::Error::other("ResourceExhausted: queue items allocation")
-                })?;
-            }
-            let share = crate::runtime::resident_work::StateWorkRecord::cold_mapper(material)?;
-            for record in latest.into_values() {
-                let current = state.current_work_item_id.as_deref() == Some(record.id.as_str())
-                    && record.state == WorkItemState::Open;
-                let yielded = record.state == WorkItemState::Open
-                    && suspended_ids.binary_search(&record.id).is_ok();
-                let record_waits = queue_waits_for_item(&waits, &record.id);
-                items.push(
-                    crate::work_item_scheduling::derive_borrowed_queue_work_item_scheduling(
-                        share(record)?,
-                        current,
-                        yielded,
-                        record_waits.iter(),
-                        &|id| queue_trigger_delivery(&deliveries, id),
-                    )?,
-                );
-            }
-            items.sort_unstable_by(compare_scheduling_projection_order);
-            crate::runtime::resident_work::StateWorkQueue::from_items(items, |id| {
-                suspended_ids
-                    .binary_search_by(|value| value.as_str().cmp(id))
-                    .is_ok()
-            })
+                .nonterminal_for_agent(&state.id)?
+        } else {
+            self.runtime_db.work_items().open_for_agent(&state.id)?
+        };
+        for record in live {
+            latest.push(record)?;
+        }
+        for record in self
+            .runtime_db
+            .work_items()
+            .latest_non_open_for_agent(&state.id, non_open_limit)?
+        {
+            latest.push(record)?;
+        }
+        let latest = latest.finish();
+        timer.rows(latest.len());
+        drop(timer);
+        if non_open_limit == 0 && latest.is_empty() {
+            return Ok(crate::runtime::resident_work::StateWorkQueue::default());
+        }
+        let deliveries = queue_observed_trigger_deliveries(triggers)?;
+        let waits = if non_open_limit == 0 {
+            let mut waits = self
+                .runtime_db
+                .wait_conditions()
+                .active_for_agent(&state.id)?;
+            waits.retain(|wait| {
+                wait.work_item_id.as_deref().is_none_or(|id| {
+                    latest
+                        .get(id)
+                        .is_some_and(|work| work.state == WorkItemState::Open)
+                })
+            });
+            waits
+        } else {
+            self.active_wait_conditions_for_scope()?
+        };
+        let waits = group_queue_waits(waits);
+        let suspended_ids = queue_continuation_suspended_ids(
+            self.runtime_db
+                .work_item_continuations()
+                .active_for_agent(&state.id)?,
+        )?;
+        let mut items = Vec::new();
+        if !latest.is_empty() {
+            items
+                .try_reserve_exact(latest.len())
+                .map_err(|_| std::io::Error::other("ResourceExhausted: queue items allocation"))?;
+        }
+        let share = crate::runtime::resident_work::StateWorkRecord::cold_mapper()?;
+        for record in latest.into_values() {
+            let current = state.current_work_item_id.as_deref() == Some(record.id.as_str())
+                && record.state == WorkItemState::Open;
+            let yielded = record.state == WorkItemState::Open
+                && suspended_ids.binary_search(&record.id).is_ok();
+            let record_waits = queue_waits_for_item(&waits, &record.id);
+            items.push(
+                crate::work_item_scheduling::derive_borrowed_queue_work_item_scheduling(
+                    share(record)?,
+                    current,
+                    yielded,
+                    record_waits.iter(),
+                    &|id| queue_trigger_delivery(&deliveries, id),
+                )?,
+            );
+        }
+        items.sort_unstable_by(compare_scheduling_projection_order);
+        crate::runtime::resident_work::StateWorkQueue::from_items(items, |id| {
+            suspended_ids
+                .binary_search_by(|value| value.as_str().cmp(id))
+                .is_ok()
         })
     }
 
@@ -853,41 +762,21 @@ impl RuntimeReadModelView<'_> {
     }
 
     pub fn agent_posture(&self, agent: &AgentState) -> Result<AgentPostureProjection> {
-        self.agent_posture_with_material(agent, false)
+        if let Some(posture) = self.agent_posture_before_work_queue(agent)? {
+            return Ok(posture);
+        }
+        let work_queue = self.work_queue_with_trigger_observation(
+            agent.current_work_item_id.as_deref(),
+            None::<std::slice::Iter<'_, crate::types::ExternalTriggerRecord>>,
+        )?;
+        self.agent_posture_from_work_queue(&work_queue)
     }
 
     pub(crate) fn agent_posture_for_snapshot(
         &self,
         agent: &AgentState,
     ) -> Result<AgentPostureProjection> {
-        self.agent_posture_with_material(agent, true)
-    }
-
-    fn agent_posture_with_material(
-        &self,
-        agent: &AgentState,
-        admit_material: bool,
-    ) -> Result<AgentPostureProjection> {
-        if let Some(posture) = self.agent_posture_before_work_queue(agent, admit_material)? {
-            return Ok(posture);
-        }
-        if let Some(material) = crate::diagnostics::resource_io::ResourceReadMaterial::current()? {
-            let triggers = self
-                .runtime_db
-                .external_triggers()
-                .active_for_agent(&agent.id)?;
-            let queue = self.state_work_queue_with_observed_scheduling_and_history(
-                agent, &triggers, &material, 0, false,
-            )?;
-            return self.agent_posture_from_work_queue(&queue, admit_material);
-        }
-        // The caller already selected State. Do not replace its focus with
-        // another read (or decode the same body twice under its allowance).
-        let work_queue = self.work_queue_with_trigger_observation(
-            agent.current_work_item_id.as_deref(),
-            None::<std::slice::Iter<'_, crate::types::ExternalTriggerRecord>>,
-        )?;
-        self.agent_posture_from_work_queue(&work_queue, admit_material)
+        self.agent_posture(agent)
     }
 
     pub fn agent_posture_with_work_queue<W: std::borrow::Borrow<WorkItemRecord>>(
@@ -895,34 +784,31 @@ impl RuntimeReadModelView<'_> {
         agent: &AgentState,
         work_queue: &WorkQueueReadModel<W>,
     ) -> Result<AgentPostureProjection> {
-        if let Some(posture) = self.agent_posture_before_work_queue(agent, false)? {
+        if let Some(posture) = self.agent_posture_before_work_queue(agent)? {
             return Ok(posture);
         }
-        self.agent_posture_from_work_queue(work_queue, false)
+        self.agent_posture_from_work_queue(work_queue)
     }
 
     fn agent_posture_before_work_queue(
         &self,
         agent: &AgentState,
-        admit_material: bool,
     ) -> Result<Option<AgentPostureProjection>> {
         if let Some(posture) = derive_agent_posture_before_work_queue(agent, false) {
-            return posture.materialize(admit_material).map(Some);
+            return Ok(Some(posture.into_owned()));
         }
-        derive_agent_posture_before_work_queue(
+        Ok(derive_agent_posture_before_work_queue(
             agent,
             self.runtime_db
                 .queue_entries()
                 .has_queued_for_agent(&agent.id)?,
         )
-        .map(|posture| posture.materialize(admit_material))
-        .transpose()
+        .map(AgentPostureFields::into_owned))
     }
 
     fn agent_posture_from_work_queue<W: std::borrow::Borrow<WorkItemRecord>>(
         &self,
         work_queue: &WorkQueueReadModel<W>,
-        admit_material: bool,
     ) -> Result<AgentPostureProjection> {
         let needs_task_wait = work_queue.current_runnable.is_none()
             && work_queue.queued_runnable.is_empty()
@@ -934,7 +820,7 @@ impl RuntimeReadModelView<'_> {
         } else {
             Vec::new()
         };
-        derive_agent_posture_from_work_queue(work_queue, &active_waits).materialize(admit_material)
+        Ok(derive_agent_posture_from_work_queue(work_queue, &active_waits).into_owned())
     }
 
     pub fn waiting_contract_anchor(&self) -> Result<Option<WorkItemRecord>> {
@@ -1047,7 +933,6 @@ impl RuntimeReadModelView<'_> {
             .filter(|record| record.work_item_id.is_some())
             .count();
         let mut referenced_ids = Vec::<&str>::new();
-        admit_wait_scope_slots::<&str>(count)?;
         referenced_ids.try_reserve_exact(count)?;
         referenced_ids.extend(
             records
@@ -1067,7 +952,6 @@ impl RuntimeReadModelView<'_> {
         };
         drop(referenced_ids);
         let mut states = Vec::<(String, usize, bool)>::new();
-        admit_wait_scope_slots::<(String, usize, bool)>(items.len())?;
         states.try_reserve_exact(items.len())?;
         states.extend(
             items
@@ -1136,32 +1020,11 @@ impl RuntimeReadModelView<'_> {
     }
 }
 
-fn admit_wait_scope_slots<T>(count: usize) -> Result<()> {
-    if count > 0 {
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            u64::try_from(
-                count
-                    .checked_mul(std::mem::size_of::<T>())
-                    .ok_or_else(|| anyhow::anyhow!("wait scope capacity overflow"))?,
-            )?,
-            count,
-        )?;
-    }
-    Ok(())
-}
-
 fn queue_continuation_suspended_ids(
     frames: Vec<crate::types::WorkItemContinuationFrame>,
 ) -> Result<Vec<String>> {
     let mut ids = Vec::new();
     if !frames.is_empty() {
-        let bytes = frames
-            .len()
-            .checked_mul(std::mem::size_of::<String>())
-            .and_then(|bytes| u64::try_from(bytes).ok())
-            .ok_or_else(|| std::io::Error::other("ResourceExhausted: queue continuation slots"))?;
-        crate::diagnostics::resource_io::charge_owned_metadata(bytes, frames.len())
-            .context("queue continuation slots admission")?;
         ids.try_reserve_exact(frames.len()).map_err(|_| {
             std::io::Error::other("ResourceExhausted: queue continuation allocation")
         })?;
@@ -1242,12 +1105,6 @@ fn queue_trigger_index<K: AsRef<str>>(
 ) -> Result<Vec<QueueTriggerDelivery<K>>> {
     let mut deliveries = Vec::new();
     if count != 0 {
-        let bytes = count
-            .checked_mul(std::mem::size_of::<QueueTriggerDelivery<K>>())
-            .and_then(|bytes| u64::try_from(bytes).ok())
-            .ok_or_else(|| std::io::Error::other("ResourceExhausted: queue trigger slots"))?;
-        crate::diagnostics::resource_io::charge_owned_metadata(bytes, count)
-            .context("queue trigger slots admission")?;
         deliveries
             .try_reserve_exact(count)
             .map_err(|_| std::io::Error::other("ResourceExhausted: queue trigger allocation"))?;
@@ -1275,13 +1132,6 @@ fn queue_trigger_delivery<K: AsRef<str>>(
 }
 
 pub(crate) fn clone_queue_work_item_key(id: &str) -> Result<String> {
-    let bytes = id
-        .len()
-        .checked_add(std::mem::size_of::<String>())
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .ok_or_else(|| std::io::Error::other("ResourceExhausted: queue latest key size"))?;
-    crate::diagnostics::resource_io::charge_owned_metadata(bytes, 1)
-        .context("queue latest key admission")?;
     Ok(id.to_owned())
 }
 
@@ -1354,13 +1204,6 @@ fn derive_work_queue_with_trigger_index<K: AsRef<str>>(
 
     let mut items = Vec::new();
     if !latest.is_empty() {
-        let bytes = latest
-            .len()
-            .checked_mul(std::mem::size_of::<WorkItemSchedulingProjection>())
-            .and_then(|bytes| u64::try_from(bytes).ok())
-            .ok_or_else(|| std::io::Error::other("ResourceExhausted: queue items slots"))?;
-        crate::diagnostics::resource_io::charge_owned_metadata(bytes, latest.len())
-            .context("queue items slots admission")?;
         items
             .try_reserve_exact(latest.len())
             .map_err(|_| std::io::Error::other("ResourceExhausted: queue items allocation"))?;
@@ -1449,24 +1292,17 @@ fn derive_work_queue_with_trigger_index<K: AsRef<str>>(
     })
 }
 
-fn clone_queue_display_value<T: Clone + serde::Serialize>(value: &T) -> Result<T> {
-    crate::diagnostics::resource_io::admit_typed_cloned_value(value)
-        .context("queue display clone admission")?;
+fn clone_queue_display_value<T: Clone>(value: &T) -> Result<T> {
     Ok(value.clone())
 }
 
-fn clone_queue_display_rows<'a, T: Clone + serde::Serialize + 'a>(
+fn clone_queue_display_rows<'a, T: Clone + 'a>(
     rows: impl Iterator<Item = &'a T> + Clone,
 ) -> Result<Vec<T>> {
     let len = rows.clone().count();
     if len == 0 {
         return Ok(Vec::new());
     }
-    let bytes = len
-        .checked_mul(std::mem::size_of::<T>())
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .ok_or_else(|| std::io::Error::other("ResourceExhausted: queue display slots"))?;
-    crate::diagnostics::resource_io::charge_owned_metadata(bytes, len)?;
     let mut values = Vec::new();
     values
         .try_reserve_exact(len)
@@ -1503,18 +1339,21 @@ pub(crate) fn derive_agent_posture(
     work_queue: &WorkQueueReadModel,
     active_waits: &[WaitConditionRecord],
 ) -> Result<AgentPostureProjection> {
-    derive_agent_posture_before_work_queue(agent, has_queued_input)
-        .unwrap_or_else(|| derive_agent_posture_from_work_queue(work_queue, active_waits))
-        .materialize(true)
+    Ok(
+        derive_agent_posture_before_work_queue(agent, has_queued_input)
+            .unwrap_or_else(|| derive_agent_posture_from_work_queue(work_queue, active_waits))
+            .into_owned(),
+    )
 }
 
 pub(crate) fn derive_agent_posture_from_state(
     agent: &AgentState,
     has_queued_input: bool,
 ) -> Result<Option<AgentPostureProjection>> {
-    derive_agent_posture_before_work_queue(agent, has_queued_input)
-        .map(|posture| posture.materialize(true))
-        .transpose()
+    Ok(
+        derive_agent_posture_before_work_queue(agent, has_queued_input)
+            .map(AgentPostureFields::into_owned),
+    )
 }
 
 enum PostureReason<'a> {
@@ -1591,7 +1430,7 @@ pub(crate) fn derive_agent_posture_from_selected_work<'a>(
                 },
             }
         });
-    fields.materialize(true)
+    Ok(fields.into_owned())
 }
 
 struct AgentPostureFields<'a> {
@@ -1611,41 +1450,6 @@ impl AgentPostureFields<'_> {
             task_id: self.task_id.map(str::to_owned),
             run_id: self.run_id.map(str::to_owned),
         }
-    }
-
-    fn materialize(self, admit_material: bool) -> Result<AgentPostureProjection> {
-        if !admit_material {
-            return Ok(self.into_owned());
-        }
-        use std::fmt::Write;
-        struct TextLength(usize);
-        impl Write for TextLength {
-            fn write_str(&mut self, text: &str) -> std::fmt::Result {
-                self.0 = self.0.checked_add(text.len()).ok_or(std::fmt::Error)?;
-                Ok(())
-            }
-        }
-        // Count the same formatter on the stack, before allocating any field.
-        let mut reason_len = TextLength(0);
-        write!(&mut reason_len, "{}", self.reason)?;
-        let ids = [self.work_item_id, self.task_id, self.run_id];
-        let records = 1 + ids.iter().flatten().count();
-        let bytes = ids.iter().flatten().fold(
-            reason_len
-                .0
-                .saturating_add(records.saturating_mul(std::mem::size_of::<String>())),
-            |bytes, id| bytes.saturating_add(id.len()),
-        );
-        crate::diagnostics::resource_io::charge_owned_metadata(bytes as u64, records)?;
-        let mut reason = String::with_capacity(reason_len.0);
-        write!(&mut reason, "{}", self.reason)?;
-        Ok(AgentPostureProjection {
-            posture: self.posture,
-            reason,
-            work_item_id: self.work_item_id.map(str::to_owned),
-            task_id: self.task_id.map(str::to_owned),
-            run_id: self.run_id.map(str::to_owned),
-        })
     }
 }
 

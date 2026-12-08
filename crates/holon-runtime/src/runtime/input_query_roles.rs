@@ -1,9 +1,6 @@
 //! Live Input selectors retain allocations, never their runtime or published root.
 use super::{
-    input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-        OwnedBytesEstimate,
-    },
+    input_evidence_budget::InputEvidenceBudgetLedger,
     resident_input_evidence::{InputEvidenceScope, InputQuerySelection},
 };
 use anyhow::{ensure, Context, Result};
@@ -22,7 +19,6 @@ struct RegistryInner {
 }
 struct Slot {
     lease: Weak<LeaseInner>,
-    _budget: Arc<BudgetViewGuard>,
 }
 #[derive(Clone, Default)]
 pub(super) struct InputQueryRegistry(Arc<RegistryInner>);
@@ -33,7 +29,7 @@ struct LeaseInner {
     owner_epoch: u64,
     selection: InputQuerySelection,
     registry: Weak<RegistryInner>,
-    _budget: Arc<BudgetViewGuard>,
+    ledger: InputEvidenceBudgetLedger,
 }
 impl Drop for LeaseInner {
     fn drop(&mut self) {
@@ -58,7 +54,6 @@ pub(crate) struct InputQueryRoles {
     scope: InputEvidenceScope,
     owner_epoch: u64,
     _leases: Vec<Arc<LeaseInner>>,
-    _budget: Arc<BudgetViewGuard>,
     ledger: InputEvidenceBudgetLedger,
 }
 impl std::fmt::Debug for InputQueryRoles {
@@ -80,35 +75,19 @@ impl InputQueryRoles {
             "Input query roles scope/ledger differs"
         );
         for lease in &self._leases {
-            lease
-                ._budget
-                .validate_owned_material_binding(scope, ledger, 0)?;
+            ensure!(
+                lease.scope == *scope && lease.ledger.same_ledger(ledger),
+                "Input query lease scope/ledger differs"
+            );
         }
         Ok(())
     }
 }
 
-fn account(
+fn validate_selection_scope(
     scope: &InputEvidenceScope,
-    ledger: &InputEvidenceBudgetLedger,
-    bytes: u64,
-    count: usize,
-    _limits: (usize, usize),
-) -> Result<Arc<BudgetViewGuard>> {
-    let bytes = bytes.checked_mul(8).context("Input roles bytes overflow")?;
-    let _count = count.checked_mul(8).context("Input roles count overflow")?;
-
-    Ok(ledger.register_owned_bytes(
-        scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: 0,
-            metadata_estimate_bytes: bytes,
-        },
-    )?)
-}
-
-fn footprint(scope: &InputEvidenceScope, selection: &InputQuerySelection) -> Result<(u64, usize)> {
+    selection: &InputQuerySelection,
+) -> Result<()> {
     ensure!(
         scope.identity_incarnation > 0,
         "Input query requires an exact incarnation"
@@ -117,19 +96,7 @@ fn footprint(scope: &InputEvidenceScope, selection: &InputQuerySelection) -> Res
         selection.required_keys.iter().all(|key| !key.id.is_empty()),
         "Input query selector ID is empty"
     );
-    let count = selection
-        .required_keys
-        .len()
-        .checked_add(4)
-        .context("Input role nodes overflow")?;
-    let bytes = serialized_bytes(&(scope, selection))?
-        .checked_add(
-            u64::try_from(count)?
-                .checked_mul(256)
-                .context("Input role nodes overflow")?,
-        )
-        .context("Input role bytes overflow")?;
-    Ok((bytes, count))
+    Ok(())
 }
 
 impl InputQueryRegistry {
@@ -139,20 +106,18 @@ impl InputQueryRegistry {
         owner_epoch: u64,
         selection: &InputQuerySelection,
         ledger: &InputEvidenceBudgetLedger,
-        limits: (usize, usize),
     ) -> Result<InputQueryLease> {
         ensure!(
             owner_epoch > 0,
             "Input query requires an exact published owner"
         );
-        let (bytes, count) = footprint(scope, selection)?;
+        validate_selection_scope(scope, selection)?;
         let mut slots = self
             .0
             .slots
             .lock()
             .map_err(|_| anyhow::anyhow!("Input query registry poisoned"))?;
         slots.retain(|_, slot| slot.lease.strong_count() > 0);
-        let budget = account(scope, ledger, bytes, count, limits)?;
         let mut id = self.0.next.load(Ordering::Relaxed);
         loop {
             let next = id
@@ -173,13 +138,12 @@ impl InputQueryRegistry {
             owner_epoch,
             selection: selection.clone(),
             registry: Arc::downgrade(&self.0),
-            _budget: budget,
+            ledger: ledger.clone(),
         });
         slots.insert(
             id,
             Slot {
                 lease: Arc::downgrade(&lease),
-                _budget: lease._budget.clone(),
             },
         );
         Ok(InputQueryLease(lease))
@@ -205,38 +169,18 @@ impl InputQueryRegistry {
         scope: &InputEvidenceScope,
         owner_epoch: u64,
         ledger: &InputEvidenceBudgetLedger,
-        limits: (usize, usize),
     ) -> Result<InputQueryRoles> {
         ensure!(
             owner_epoch > 0,
             "Input query requires an exact published owner"
         );
+        validate_selection_scope(scope, &InputQuerySelection::default())?;
         let mut slots = self
             .0
             .slots
             .lock()
             .map_err(|_| anyhow::anyhow!("Input query registry poisoned"))?;
         slots.retain(|_, slot| slot.lease.strong_count() > 0);
-        let (mut bytes, mut count) = footprint(scope, &InputQuerySelection::default())?;
-        for slot in slots.values() {
-            let Some(lease) = slot.lease.upgrade() else {
-                continue;
-            };
-            if lease.scope == *scope && lease.owner_epoch == owner_epoch {
-                lease
-                    ._budget
-                    .validate_owned_material_binding(scope, ledger, 0)?;
-                let (extra_bytes, extra_count) = footprint(scope, &lease.selection)?;
-                bytes = bytes
-                    .checked_add(extra_bytes)
-                    .context("Input role union bytes overflow")?;
-                count = count
-                    .checked_add(extra_count)
-                    .context("Input role union count overflow")?;
-            }
-        }
-        slots.retain(|_, slot| slot.lease.strong_count() > 0);
-        let budget = account(scope, ledger, bytes, count, limits)?;
         let mut selection = InputQuerySelection::default();
         let mut leases = Vec::new();
         for slot in slots.values() {
@@ -246,6 +190,11 @@ impl InputQueryRegistry {
             if lease.scope != *scope || lease.owner_epoch != owner_epoch {
                 continue;
             }
+            ensure!(
+                lease.ledger.same_ledger(ledger),
+                "Input query lease belongs to another ledger"
+            );
+            validate_selection_scope(scope, &lease.selection)?;
             selection
                 .required_keys
                 .extend(lease.selection.required_keys.iter().cloned());
@@ -261,7 +210,6 @@ impl InputQueryRegistry {
             scope: scope.clone(),
             owner_epoch,
             _leases: leases,
-            _budget: budget,
             ledger: ledger.clone(),
         })
     }

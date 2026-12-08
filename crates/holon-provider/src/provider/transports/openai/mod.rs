@@ -100,7 +100,7 @@ pub use chat::{
 };
 use chat::{
     build_chat_completion_parts, plan_chat_completion_request,
-    send_chat_completion_request_with_material,
+    send_chat_completion_request_with_provider,
 };
 #[cfg(test)]
 use continuation::{incremental_diagnostics, OpenAiProviderWindow};
@@ -124,8 +124,8 @@ use responses::{
     parse_native_web_search_output, plan_openai_responses_request,
     retry_openai_responses_with_lossless_replay, send_native_web_search_request,
     send_native_web_search_streaming_request, send_openai_responses_request,
-    send_openai_responses_request_with_material, send_openai_responses_streaming_request,
-    send_openai_responses_streaming_request_with_material, update_openai_continuation,
+    send_openai_responses_streaming_request, send_openai_responses_streaming_request_ref,
+    update_openai_continuation,
 };
 
 use http::{
@@ -324,11 +324,10 @@ async fn send_openai_responses_for_contract(
     provider: &str,
     model_ref: &str,
     dispatch_guard: Option<&dyn ProviderDispatchGuard>,
-    material: &crate::provider::ProviderRequestMaterial,
 ) -> Result<ParsedOpenAiResponse> {
     let parsed = match contract {
         OpenAiResponsesTransportContract::StandardJson => {
-            send_openai_responses_request_with_material(
+            send_openai_responses_request(
                 client,
                 url,
                 body,
@@ -338,13 +337,12 @@ async fn send_openai_responses_for_contract(
                 provider,
                 model_ref,
                 dispatch_guard,
-                material,
             )
             .await
         }
         OpenAiResponsesTransportContract::CodexStreaming
         | OpenAiResponsesTransportContract::DeepSeekStreaming => {
-            send_openai_responses_streaming_request_with_material(
+            send_openai_responses_streaming_request_ref(
                 client,
                 url,
                 &body,
@@ -354,7 +352,6 @@ async fn send_openai_responses_for_contract(
                 provider,
                 model_ref,
                 dispatch_guard,
-                material,
             )
             .await
         }
@@ -611,222 +608,137 @@ impl AgentProvider for OpenAiProvider {
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         self.request_headers
             .require_session(request.provider_session_id.as_ref())?;
-        let material = request.material.clone();
-        material.validate_images(&request.conversation)?;
-        material
-            .complete_turn(async {
-                let mut body = build_openai_responses_request(
-                    &self.model,
-                    self.max_output_tokens,
-                    &request,
-                    self.endpoint_contract.transport,
-                    ToolSchemaContract::Relaxed,
-                    self.reasoning_effort.as_deref(),
-                    None,
-                )?;
-                apply_service_tier(&mut body, self.service_tier, false);
-                let effective_output = effective_output_tokens(
-                    self.context_window_tokens,
-                    self.max_output_tokens,
-                    &body,
-                    &["max_output_tokens"],
-                );
-                if body.get("max_output_tokens").is_some() {
-                    body["max_output_tokens"] = Value::from(effective_output);
-                }
-                let mut plan = plan_openai_responses_request(
-                    body,
-                    &request,
+        async {
+            let mut body = build_openai_responses_request(
+                &self.model,
+                self.max_output_tokens,
+                &request,
+                self.endpoint_contract.transport,
+                ToolSchemaContract::Relaxed,
+                self.reasoning_effort.as_deref(),
+                None,
+            )?;
+            apply_service_tier(&mut body, self.service_tier, false);
+            let effective_output = effective_output_tokens(
+                self.context_window_tokens,
+                self.max_output_tokens,
+                &body,
+                &["max_output_tokens"],
+            );
+            if body.get("max_output_tokens").is_some() {
+                body["max_output_tokens"] = Value::from(effective_output);
+            }
+            let mut plan = plan_openai_responses_request(
+                body,
+                &request,
+                &self.continuation,
+                self.endpoint_contract.continuation
+                    != OpenAiResponsesContinuationContract::FullHistoryOnly,
+                self.endpoint_contract.continuation,
+            )?;
+            let mut sent_diagnostics = plan.diagnostics.clone();
+            let model_ref = format!(
+                "{}@{}/{}",
+                self.route_provider, self.route_endpoint, self.model
+            );
+            sent_diagnostics.provider_id = Some(self.route_provider.clone());
+            sent_diagnostics.provider_model_ref = Some(model_ref.clone());
+            sent_diagnostics.provider_transport = Some("openai_responses".into());
+            sent_diagnostics.endpoint_dialect = Some(self.route_endpoint.clone());
+            sent_diagnostics.streaming = Some(
+                self.endpoint_contract.transport != OpenAiResponsesTransportContract::StandardJson,
+            );
+            sent_diagnostics.reasoning_effort = self.reasoning_effort.clone();
+            let plan_scope = plan.scope.clone();
+            let plan_request_shape = plan.request_shape.clone();
+            let mut headers = self
+                .resolve_auth_headers(request.provider_session_id.as_ref())
+                .await?;
+            let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
+            if self.endpoint_contract.remote_compaction
+                == OpenAiResponsesRemoteCompactionContract::Supported
+            {
+                if let Some(remote_compaction) = maybe_compact_openai_request_plan(
                     &self.continuation,
-                    self.endpoint_contract.continuation
-                        != OpenAiResponsesContinuationContract::FullHistoryOnly,
-                    self.endpoint_contract.continuation,
-                )?;
-                let mut sent_diagnostics = plan.diagnostics.clone();
-                let model_ref = format!(
-                    "{}@{}/{}",
-                    self.route_provider, self.route_endpoint, self.model
-                );
-                sent_diagnostics.provider_id = Some(self.route_provider.clone());
-                sent_diagnostics.provider_model_ref = Some(model_ref.clone());
-                sent_diagnostics.provider_transport = Some("openai_responses".into());
-                sent_diagnostics.endpoint_dialect = Some(self.route_endpoint.clone());
-                sent_diagnostics.streaming = Some(
-                    self.endpoint_contract.transport
-                        != OpenAiResponsesTransportContract::StandardJson,
-                );
-                sent_diagnostics.reasoning_effort = self.reasoning_effort.clone();
-                let plan_scope = plan.scope.clone();
-                let plan_request_shape = material.cloned(&plan.request_shape)?;
-                let mut headers = self
-                    .resolve_auth_headers(request.provider_session_id.as_ref())
-                    .await?;
-                let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
-                if self.endpoint_contract.remote_compaction
-                    == OpenAiResponsesRemoteCompactionContract::Supported
-                {
-                    if let Some(remote_compaction) = maybe_compact_openai_request_plan(
-                        &self.continuation,
-                        &mut plan,
-                        self.compaction_policy,
-                        &self.client,
-                        openai_responses_compact_url(&self.base_url),
-                        headers.clone(),
-                        trace.as_ref(),
-                        request_agent_id(&request),
-                        &self.route_provider,
-                        &model_ref,
-                        request.dispatch_guard.as_deref(),
-                    )
-                    .await?
-                    {
-                        sent_diagnostics.openai_remote_compaction = Some(remote_compaction);
-                        sent_diagnostics.request_lowering_mode =
-                            plan.diagnostics.request_lowering_mode.clone();
-                    }
-                }
-                sent_diagnostics.stable_prefix = Some(openai_stable_prefix_diagnostics(
-                    &plan.body,
-                    &plan.request_shape.wire_shape,
-                    &plan.provider_input,
-                    &sent_diagnostics,
-                ));
-                let mut final_provider_input = material.cloned(&plan.provider_input)?;
-                let mut final_replay_loss_reason = plan.replay_loss_reason.clone();
-                // A continuation-form dispatch with a prepared lossless replay is not
-                // candidate-fatal on contract rejection: the adapter corrects the
-                // form and resends the same inference in this turn. Tell the guard
-                // before the send so the rejection cannot cool down or consume the
-                // candidate ahead of that replay.
-                if self.endpoint_contract.transport
-                    == OpenAiResponsesTransportContract::StandardJson
-                    && plan.body.get("previous_response_id").is_some()
-                    && plan.fallback_replay.is_some()
-                {
-                    if let Some(guard) = request.dispatch_guard.as_deref() {
-                        guard.declare_adapter_correctable_dispatch();
-                    }
-                }
-                // An authenticated dispatch backed by a refreshable credential
-                // profile is not candidate-fatal on auth rejection: the adapter
-                // forces a token refresh and resends the same inference in this
-                // turn. Tell the guard before the send so the rejection cannot cool
-                // down or consume the candidate ahead of that resend.
-                if self.auth.can_refresh_auth_headers() {
-                    if let Some(guard) = request.dispatch_guard.as_deref() {
-                        guard.declare_auth_refreshable_dispatch();
-                    }
-                }
-                let parsed = match send_openai_responses_for_contract(
-                    self.endpoint_contract.transport,
+                    &mut plan,
+                    self.compaction_policy,
                     &self.client,
-                    openai_responses_url(&self.base_url),
-                    material.cloned(&plan.body)?,
+                    openai_responses_compact_url(&self.base_url),
                     headers.clone(),
                     trace.as_ref(),
                     request_agent_id(&request),
                     &self.route_provider,
                     &model_ref,
                     request.dispatch_guard.as_deref(),
-                    &material,
                 )
-                .await
+                .await?
                 {
-                    Ok(parsed) => parsed,
-                    Err(error) => {
-                        let retried = if let Some(refreshed_headers) = self
-                            .refresh_auth_headers_after_failure(
-                                &error,
-                                request.provider_session_id.as_ref(),
-                            )
-                            .await?
-                        {
-                            headers = refreshed_headers;
-                            send_openai_responses_for_contract(
-                                self.endpoint_contract.transport,
-                                &self.client,
-                                openai_responses_url(&self.base_url),
-                                material.cloned(&plan.body)?,
-                                headers.clone(),
-                                trace.as_ref(),
-                                request_agent_id(&request),
-                                &self.route_provider,
-                                &model_ref,
-                                request.dispatch_guard.as_deref(),
-                                &material,
-                            )
-                            .await
-                        } else {
-                            Err(error)
-                        };
-                        match retried {
-                            Ok(parsed) => parsed,
-                            Err(error)
-                                if self.endpoint_contract.transport
-                                    == OpenAiResponsesTransportContract::StandardJson =>
-                            {
-                                match retry_openai_responses_with_lossless_replay(
-                                    &self.client,
-                                    openai_responses_url(&self.base_url),
-                                    &plan,
-                                    headers.clone(),
-                                    trace.as_ref(),
-                                    request_agent_id(&request),
-                                    error,
-                                    &mut sent_diagnostics,
-                                    &mut final_provider_input,
-                                    &mut final_replay_loss_reason,
-                                    &self.route_provider,
-                                    &model_ref,
-                                    request.dispatch_guard.as_deref(),
-                                )
-                                .await
-                                {
-                                    Ok(parsed) => parsed,
-                                    Err(error) => {
-                                        invalidate_openai_continuation_after_failure(
-                                            &self.continuation,
-                                            plan.scope.as_ref(),
-                                            &error,
-                                        );
-                                        return Err(error);
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                invalidate_openai_continuation_after_failure(
-                                    &self.continuation,
-                                    plan.scope.as_ref(),
-                                    &error,
-                                );
-                                return Err(error);
-                            }
-                        }
-                    }
-                };
-                update_openai_continuation(
-                    &self.continuation,
-                    plan_scope.clone(),
-                    material.cloned(&plan_request_shape)?,
-                    plan.append_match_input,
-                    final_provider_input,
-                    final_replay_loss_reason,
-                    &parsed,
-                    &material,
-                )?;
-                if self.endpoint_contract.remote_compaction
-                    == OpenAiResponsesRemoteCompactionContract::Supported
-                    && sent_diagnostics.openai_remote_compaction.is_none()
-                {
-                    sent_diagnostics.openai_remote_compaction =
-                        maybe_compact_openai_provider_window(
-                            &self.continuation,
-                            plan_scope.as_ref(),
-                            &plan_request_shape,
-                            self.compaction_policy,
+                    sent_diagnostics.openai_remote_compaction = Some(remote_compaction);
+                    sent_diagnostics.request_lowering_mode =
+                        plan.diagnostics.request_lowering_mode.clone();
+                }
+            }
+            sent_diagnostics.stable_prefix = Some(openai_stable_prefix_diagnostics(
+                &plan.body,
+                &plan.request_shape.wire_shape,
+                &plan.provider_input,
+                &sent_diagnostics,
+            ));
+            let mut final_provider_input = plan.provider_input.clone();
+            let mut final_replay_loss_reason = plan.replay_loss_reason.clone();
+            // A continuation-form dispatch with a prepared lossless replay is not
+            // candidate-fatal on contract rejection: the adapter corrects the
+            // form and resends the same inference in this turn. Tell the guard
+            // before the send so the rejection cannot cool down or consume the
+            // candidate ahead of that replay.
+            if self.endpoint_contract.transport == OpenAiResponsesTransportContract::StandardJson
+                && plan.body.get("previous_response_id").is_some()
+                && plan.fallback_replay.is_some()
+            {
+                if let Some(guard) = request.dispatch_guard.as_deref() {
+                    guard.declare_adapter_correctable_dispatch();
+                }
+            }
+            // An authenticated dispatch backed by a refreshable credential
+            // profile is not candidate-fatal on auth rejection: the adapter
+            // forces a token refresh and resends the same inference in this
+            // turn. Tell the guard before the send so the rejection cannot cool
+            // down or consume the candidate ahead of that resend.
+            if self.auth.can_refresh_auth_headers() {
+                if let Some(guard) = request.dispatch_guard.as_deref() {
+                    guard.declare_auth_refreshable_dispatch();
+                }
+            }
+            let parsed = match send_openai_responses_for_contract(
+                self.endpoint_contract.transport,
+                &self.client,
+                openai_responses_url(&self.base_url),
+                plan.body.clone(),
+                headers.clone(),
+                trace.as_ref(),
+                request_agent_id(&request),
+                &self.route_provider,
+                &model_ref,
+                request.dispatch_guard.as_deref(),
+            )
+            .await
+            {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    let retried = if let Some(refreshed_headers) = self
+                        .refresh_auth_headers_after_failure(
+                            &error,
+                            request.provider_session_id.as_ref(),
+                        )
+                        .await?
+                    {
+                        headers = refreshed_headers;
+                        send_openai_responses_for_contract(
+                            self.endpoint_contract.transport,
                             &self.client,
-                            openai_responses_compact_url(&self.base_url),
-                            headers,
+                            openai_responses_url(&self.base_url),
+                            plan.body.clone(),
+                            headers.clone(),
                             trace.as_ref(),
                             request_agent_id(&request),
                             &self.route_provider,
@@ -834,28 +746,104 @@ impl AgentProvider for OpenAiProvider {
                             request.dispatch_guard.as_deref(),
                         )
                         .await
-                        .or_else(|error| {
-                            // Optional IO must not discard an already usable response.
-                            if error.is::<super::http::DispatchGuardRejected>() {
-                                Ok(None)
-                            } else {
-                                Err(error)
+                    } else {
+                        Err(error)
+                    };
+                    match retried {
+                        Ok(parsed) => parsed,
+                        Err(error)
+                            if self.endpoint_contract.transport
+                                == OpenAiResponsesTransportContract::StandardJson =>
+                        {
+                            match retry_openai_responses_with_lossless_replay(
+                                &self.client,
+                                openai_responses_url(&self.base_url),
+                                &plan,
+                                headers.clone(),
+                                trace.as_ref(),
+                                request_agent_id(&request),
+                                error,
+                                &mut sent_diagnostics,
+                                &mut final_provider_input,
+                                &mut final_replay_loss_reason,
+                                &self.route_provider,
+                                &model_ref,
+                                request.dispatch_guard.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(parsed) => parsed,
+                                Err(error) => {
+                                    invalidate_openai_continuation_after_failure(
+                                        &self.continuation,
+                                        plan.scope.as_ref(),
+                                        &error,
+                                    );
+                                    return Err(error);
+                                }
                             }
-                        })?;
+                        }
+                        Err(error) => {
+                            invalidate_openai_continuation_after_failure(
+                                &self.continuation,
+                                plan.scope.as_ref(),
+                                &error,
+                            );
+                            return Err(error);
+                        }
+                    }
                 }
-                if self.service_tier.is_some() || parsed.served_service_tier.is_some() {
-                    let controls = sent_diagnostics
-                        .openai_request_controls
-                        .get_or_insert_with(Default::default);
-                    controls.service_tier = self
-                        .service_tier
-                        .map(|tier| service_tier_wire_value(tier).to_string());
-                    controls.served_service_tier = parsed.served_service_tier.clone();
-                }
-                sent_diagnostics.transport_timeline = parsed.transport_timeline.clone();
-                Ok(parsed.response.with_request_diagnostics(sent_diagnostics))
-            })
-            .await
+            };
+            update_openai_continuation(
+                &self.continuation,
+                plan_scope.clone(),
+                plan_request_shape.clone(),
+                plan.append_match_input,
+                final_provider_input,
+                final_replay_loss_reason,
+                &parsed,
+            )?;
+            if self.endpoint_contract.remote_compaction
+                == OpenAiResponsesRemoteCompactionContract::Supported
+                && sent_diagnostics.openai_remote_compaction.is_none()
+            {
+                sent_diagnostics.openai_remote_compaction = maybe_compact_openai_provider_window(
+                    &self.continuation,
+                    plan_scope.as_ref(),
+                    &plan_request_shape,
+                    self.compaction_policy,
+                    &self.client,
+                    openai_responses_compact_url(&self.base_url),
+                    headers,
+                    trace.as_ref(),
+                    request_agent_id(&request),
+                    &self.route_provider,
+                    &model_ref,
+                    request.dispatch_guard.as_deref(),
+                )
+                .await
+                .or_else(|error| {
+                    // Optional IO must not discard an already usable response.
+                    if error.is::<super::http::DispatchGuardRejected>() {
+                        Ok(None)
+                    } else {
+                        Err(error)
+                    }
+                })?;
+            }
+            if self.service_tier.is_some() || parsed.served_service_tier.is_some() {
+                let controls = sent_diagnostics
+                    .openai_request_controls
+                    .get_or_insert_with(Default::default);
+                controls.service_tier = self
+                    .service_tier
+                    .map(|tier| service_tier_wire_value(tier).to_string());
+                controls.served_service_tier = parsed.served_service_tier.clone();
+            }
+            sent_diagnostics.transport_timeline = parsed.transport_timeline.clone();
+            Ok(parsed.response.with_request_diagnostics(sent_diagnostics))
+        }
+        .await
     }
 
     async fn generate_image(
@@ -863,57 +851,47 @@ impl AgentProvider for OpenAiProvider {
         request: ProviderGenerateImageRequest,
     ) -> Result<ProviderGenerateImageResponse> {
         self.request_headers.require_session(None)?;
-        let material = request.material.clone();
-        material
-            .complete_image(async {
-                let dialect = openai_images_dialect(&self.route_provider, &self.base_url);
-                let body = build_images_request(dialect, &self.model, &request)?;
-                let mut headers = self.resolve_auth_headers(None).await?;
-                let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
-                let images = match send_openai_images_request(
+        let dialect = openai_images_dialect(&self.route_provider, &self.base_url);
+        let body = build_images_request(dialect, &self.model, &request)?;
+        let mut headers = self.resolve_auth_headers(None).await?;
+        let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
+        let images = match send_openai_images_request(
+            &self.client,
+            openai_images_generations_url(&self.base_url),
+            &body,
+            headers.clone(),
+            &self.provider_id,
+            trace.as_ref(),
+            None,
+        )
+        .await
+        {
+            Ok(images) => images,
+            Err(error) => {
+                let Some(refreshed_headers) = self
+                    .refresh_auth_headers_after_failure(&error, None)
+                    .await?
+                else {
+                    return Err(error);
+                };
+                headers = refreshed_headers;
+                send_openai_images_request(
                     &self.client,
                     openai_images_generations_url(&self.base_url),
                     &body,
-                    headers.clone(),
+                    headers,
                     &self.provider_id,
                     trace.as_ref(),
                     None,
-                    &request.material,
                 )
-                .await
-                {
-                    Ok(images) => images,
-                    Err(error) => {
-                        let Some(refreshed_headers) = self
-                            .refresh_auth_headers_after_failure(&error, None)
-                            .await?
-                        else {
-                            return Err(error);
-                        };
-                        headers = refreshed_headers;
-                        send_openai_images_request(
-                            &self.client,
-                            openai_images_generations_url(&self.base_url),
-                            &body,
-                            headers,
-                            &self.provider_id,
-                            trace.as_ref(),
-                            None,
-                            &request.material,
-                        )
-                        .await?
-                    }
-                };
-                request
-                    .material
-                    .admit_value(&(&self.provider_id, &self.model))?;
-                Ok(ProviderGenerateImageResponse {
-                    provider: self.provider_id.clone(),
-                    model: self.model.clone(),
-                    images,
-                })
-            })
-            .await
+                .await?
+            }
+        };
+        Ok(ProviderGenerateImageResponse {
+            provider: self.provider_id.clone(),
+            model: self.model.clone(),
+            images,
+        })
     }
 
     #[cfg(any(test, feature = "runtime-tests"))]
@@ -1121,9 +1099,6 @@ impl AgentProvider for OpenAiCodexProvider {
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         self.request_headers
             .require_session(request.provider_session_id.as_ref())?;
-        let material = request.material.clone();
-        material.validate_images(&request.conversation)?;
-        material.complete_turn(async {
         let model_ref = format!("{}/{}", self.provider_id, self.model);
         let credential = self
             .resolve_fresh_credential()
@@ -1178,18 +1153,21 @@ impl AgentProvider for OpenAiCodexProvider {
         )?;
         let mut sent_diagnostics = plan.diagnostics.clone();
         let plan_scope = plan.scope.clone();
-        let plan_request_shape = material.cloned(&plan.request_shape)?;
+        let plan_request_shape = plan.request_shape.clone();
         let mut credential = credential;
         let mut quota_identity =
             ProviderQuotaIdentity::exact("codex-account", &credential.account_id)
                 .unwrap_or_else(|| self.quota_identity.clone());
-        let mut headers = self.request_headers.compose(openai_codex_conversation_headers(
-            &credential,
-            &self.originator,
-            self.request_headers.holon_version,
-            request_agent_id(&request),
-            plan_scope.as_ref(),
-        ), request.provider_session_id.as_ref())?;
+        let mut headers = self.request_headers.compose(
+            openai_codex_conversation_headers(
+                &credential,
+                &self.originator,
+                self.request_headers.holon_version,
+                request_agent_id(&request),
+                plan_scope.as_ref(),
+            ),
+            request.provider_session_id.as_ref(),
+        )?;
         headers.extend(openai_codex_routing_hint(&self.model, self.service_tier));
         let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
         if let Some(remote_compaction) = maybe_compact_openai_request_plan(
@@ -1216,7 +1194,7 @@ impl AgentProvider for OpenAiCodexProvider {
             &plan.provider_input,
             &sent_diagnostics,
         ));
-        let parsed = match send_openai_responses_streaming_request_with_material(
+        let parsed = match send_openai_responses_streaming_request_ref(
             &self.client,
             openai_codex_responses_url(&self.base_url),
             &plan.body,
@@ -1226,7 +1204,6 @@ impl AgentProvider for OpenAiCodexProvider {
             "openai-codex",
             &model_ref,
             request.dispatch_guard.as_deref(),
-            &material,
         )
         .await
         {
@@ -1253,7 +1230,7 @@ impl AgentProvider for OpenAiCodexProvider {
                             plan_scope.as_ref(),
                         ), request.provider_session_id.as_ref())?;
                         headers.extend(openai_codex_routing_hint(&self.model, self.service_tier));
-                        match send_openai_responses_streaming_request_with_material(
+                        match send_openai_responses_streaming_request_ref(
                             &self.client,
                             openai_codex_responses_url(&self.base_url),
                             &plan.body,
@@ -1263,7 +1240,6 @@ impl AgentProvider for OpenAiCodexProvider {
                             "openai-codex",
                             &model_ref,
                             request.dispatch_guard.as_deref(),
-                            &material,
                         )
                         .await
                         {
@@ -1298,7 +1274,6 @@ impl AgentProvider for OpenAiCodexProvider {
             plan.provider_input,
             plan.replay_loss_reason,
             &parsed,
-            &material,
         )?;
         if sent_diagnostics.openai_remote_compaction.is_none() {
             sent_diagnostics.openai_remote_compaction = maybe_compact_openai_provider_window(
@@ -1335,7 +1310,6 @@ impl AgentProvider for OpenAiCodexProvider {
         }
         sent_diagnostics.transport_timeline = parsed.transport_timeline.clone();
         Ok(parsed.response.with_request_diagnostics(sent_diagnostics))
-        }).await
     }
 
     async fn generate_image(
@@ -1343,8 +1317,6 @@ impl AgentProvider for OpenAiCodexProvider {
         request: ProviderGenerateImageRequest,
     ) -> Result<ProviderGenerateImageResponse> {
         self.request_headers.require_session(None)?;
-        let material = request.material.clone();
-        material.complete_image(async {
         let model_ref = format!("{}/{}", self.provider_id, self.model);
         let credential = self
             .resolve_fresh_credential()
@@ -1368,16 +1340,17 @@ impl AgentProvider for OpenAiCodexProvider {
             }
         }
 
-        request.material.admit_value(&(&self.model, &request))?;
-        request.material.read(|| {
-            Ok(crate::resource_io::charge_owned_metadata(
-                512, 32,
-            )?)
-        })?;
         let body = build_openai_codex_image_generation_request(&self.model, &request);
         let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
         let mut credential = credential;
-        let mut headers = self.request_headers.compose(openai_codex_headers(&credential, &self.originator, self.request_headers.holon_version), None)?;
+        let mut headers = self.request_headers.compose(
+            openai_codex_headers(
+                &credential,
+                &self.originator,
+                self.request_headers.holon_version,
+            ),
+            None,
+        )?;
         let images = match send_openai_codex_image_generation_request(
             &self.client,
             openai_codex_responses_url(&self.base_url),
@@ -1385,7 +1358,6 @@ impl AgentProvider for OpenAiCodexProvider {
             headers.clone(),
             trace.as_ref(),
             None,
-            &request.material,
         )
         .await
         {
@@ -1405,7 +1377,6 @@ impl AgentProvider for OpenAiCodexProvider {
                             headers,
                             trace.as_ref(),
                             None,
-                            &request.material,
                         )
                         .await?
                     } else {
@@ -1417,15 +1388,11 @@ impl AgentProvider for OpenAiCodexProvider {
             }
         };
 
-        request
-            .material
-            .admit_value(&(&self.provider_id, &self.model))?;
         Ok(ProviderGenerateImageResponse {
             provider: self.provider_id.clone(),
             model: self.model.clone(),
             images,
         })
-        }).await
     }
 
     #[cfg(any(test, feature = "runtime-tests"))]
@@ -1572,110 +1539,99 @@ impl AgentProvider for OpenAiChatCompletionsProvider {
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         self.request_headers
             .require_session(request.provider_session_id.as_ref())?;
-        let material = request.material.clone();
-        material.validate_images(&request.conversation)?;
-        material
-            .complete_turn(async {
-                let (messages, tools) =
-                    build_chat_completion_parts(&request, ToolSchemaContract::Relaxed)?;
-                let full_body = self.transport.request_body(
-                    messages,
-                    tools,
-                    request
-                        .prompt_frame
-                        .cache
-                        .as_ref()
-                        .map(|cache| cache.prompt_cache_key.as_str()),
-                );
-                let (mut body, plan) =
-                    plan_chat_completion_request(full_body, &request, &self.continuation)?;
-                self.transport.apply_output_budget(&mut body);
-                let mut sent_diagnostics = plan.diagnostics.clone();
-                sent_diagnostics.reasoning_effort =
-                    self.transport.reasoning_effort().map(str::to_owned);
-                let mut headers = self
-                    .resolve_auth_headers(request.provider_session_id.as_ref())
-                    .await?;
-                let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
+        let (messages, tools) = build_chat_completion_parts(&request, ToolSchemaContract::Relaxed)?;
+        let full_body = self.transport.request_body(
+            messages,
+            tools,
+            request
+                .prompt_frame
+                .cache
+                .as_ref()
+                .map(|cache| cache.prompt_cache_key.as_str()),
+        );
+        let (mut body, plan) =
+            plan_chat_completion_request(full_body, &request, &self.continuation)?;
+        self.transport.apply_output_budget(&mut body);
+        let mut sent_diagnostics = plan.diagnostics.clone();
+        sent_diagnostics.reasoning_effort = self.transport.reasoning_effort().map(str::to_owned);
+        let mut headers = self
+            .resolve_auth_headers(request.provider_session_id.as_ref())
+            .await?;
+        let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
 
-                // Send to /v1/chat/completions endpoint
-                let result = match send_chat_completion_request_with_material(
-                    &self.transport,
-                    body.clone(),
-                    headers.clone(),
-                    trace.as_ref(),
-                    request_agent_id(&request),
-                    request.dispatch_guard.as_deref(),
-                    &material,
-                )
-                .await
-                {
-                    Ok(parsed) => Ok(parsed),
-                    Err(error) => {
-                        // A rejected OAuth credential is recoverable in-turn:
-                        // force one refresh and replay the request once.
-                        if let Some(refreshed) = self
-                            .refresh_auth_headers_after_failure(
-                                &error,
-                                request.provider_session_id.as_ref(),
-                            )
-                            .await?
-                        {
-                            headers = refreshed;
-                            send_chat_completion_request_with_material(
-                                &self.transport,
-                                body.clone(),
-                                headers.clone(),
-                                trace.as_ref(),
-                                request_agent_id(&request),
-                                request.dispatch_guard.as_deref(),
-                                &material,
-                            )
-                            .await
-                        } else {
-                            Err(error)
-                        }
-                    }
-                };
-                let parsed = result.map_err(|mut error| {
-                    use crate::provider::retry::{
-                        allow_chat_output_truncation_retry, classify_provider_error,
-                    };
-                    invalidate_openai_continuation_after_failure(
-                        &self.continuation,
-                        plan.scope.as_ref(),
+        // Send to /v1/chat/completions endpoint
+        let result = match send_chat_completion_request_with_provider(
+            &self.transport,
+            body.clone(),
+            headers.clone(),
+            trace.as_ref(),
+            request_agent_id(&request),
+            request.dispatch_guard.as_deref(),
+        )
+        .await
+        {
+            Ok(parsed) => Ok(parsed),
+            Err(error) => {
+                // A rejected OAuth credential is recoverable in-turn:
+                // force one refresh and replay the request once.
+                if let Some(refreshed) = self
+                    .refresh_auth_headers_after_failure(
                         &error,
-                    );
-                    if classify_provider_error(&error).kind == ProviderFailureKind::OutputTruncated
-                        && self.transport.output_truncation_retry_fits(&mut body)
-                    {
-                        allow_chat_output_truncation_retry(&mut error);
-                    }
-                    error
-                })?;
-
-                update_openai_continuation(
-                    &self.continuation,
-                    plan.scope,
-                    plan.request_shape,
-                    plan.append_match_input,
-                    plan.provider_input,
-                    plan.replay_loss_reason,
-                    &parsed,
-                    &material,
-                )?;
-
-                if self.transport.service_tier().is_some() || parsed.served_service_tier.is_some() {
-                    let controls = sent_diagnostics
-                        .openai_request_controls
-                        .get_or_insert_with(Default::default);
-                    controls.service_tier = self.transport.service_tier().map(str::to_owned);
-                    controls.served_service_tier = parsed.served_service_tier.clone();
+                        request.provider_session_id.as_ref(),
+                    )
+                    .await?
+                {
+                    headers = refreshed;
+                    send_chat_completion_request_with_provider(
+                        &self.transport,
+                        body.clone(),
+                        headers.clone(),
+                        trace.as_ref(),
+                        request_agent_id(&request),
+                        request.dispatch_guard.as_deref(),
+                    )
+                    .await
+                } else {
+                    Err(error)
                 }
-                sent_diagnostics.transport_timeline = parsed.transport_timeline.clone();
-                Ok(parsed.response.with_request_diagnostics(sent_diagnostics))
-            })
-            .await
+            }
+        };
+        let parsed = result.map_err(|mut error| {
+            use crate::provider::retry::{
+                allow_chat_output_truncation_retry, classify_provider_error,
+            };
+            invalidate_openai_continuation_after_failure(
+                &self.continuation,
+                plan.scope.as_ref(),
+                &error,
+            );
+            if classify_provider_error(&error).kind == ProviderFailureKind::OutputTruncated
+                && self.transport.output_truncation_retry_fits(&mut body)
+            {
+                allow_chat_output_truncation_retry(&mut error);
+            }
+            error
+        })?;
+
+        update_openai_continuation(
+            &self.continuation,
+            plan.scope,
+            plan.request_shape,
+            plan.append_match_input,
+            plan.provider_input,
+            plan.replay_loss_reason,
+            &parsed,
+        )?;
+
+        if self.transport.service_tier().is_some() || parsed.served_service_tier.is_some() {
+            let controls = sent_diagnostics
+                .openai_request_controls
+                .get_or_insert_with(Default::default);
+            controls.service_tier = self.transport.service_tier().map(str::to_owned);
+            controls.served_service_tier = parsed.served_service_tier.clone();
+        }
+        sent_diagnostics.transport_timeline = parsed.transport_timeline.clone();
+        Ok(parsed.response.with_request_diagnostics(sent_diagnostics))
     }
 
     async fn generate_image(
@@ -1683,37 +1639,27 @@ impl AgentProvider for OpenAiChatCompletionsProvider {
         request: ProviderGenerateImageRequest,
     ) -> Result<ProviderGenerateImageResponse> {
         self.request_headers.require_session(None)?;
-        let material = request.material.clone();
-        material
-            .complete_image(async {
-                let dialect =
-                    openai_images_dialect(&self.route_provider, self.transport.base_url());
-                let body = build_images_request(dialect, self.transport.model(), &request)?;
-                let headers = self
-                    .request_headers
-                    .compose(self.transport.authorization_headers(), None)?;
-                let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
-                let images = send_openai_images_request(
-                    self.transport.client(),
-                    openai_images_generations_url(self.transport.base_url()),
-                    &body,
-                    headers,
-                    &self.provider_id,
-                    trace.as_ref(),
-                    None,
-                    &request.material,
-                )
-                .await?;
-                request
-                    .material
-                    .admit_value(&(&self.provider_id, self.transport.model()))?;
-                Ok(ProviderGenerateImageResponse {
-                    provider: self.provider_id.clone(),
-                    model: self.transport.model().to_owned(),
-                    images,
-                })
-            })
-            .await
+        let dialect = openai_images_dialect(&self.route_provider, self.transport.base_url());
+        let body = build_images_request(dialect, self.transport.model(), &request)?;
+        let headers = self
+            .request_headers
+            .compose(self.transport.authorization_headers(), None)?;
+        let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
+        let images = send_openai_images_request(
+            self.transport.client(),
+            openai_images_generations_url(self.transport.base_url()),
+            &body,
+            headers,
+            &self.provider_id,
+            trace.as_ref(),
+            None,
+        )
+        .await?;
+        Ok(ProviderGenerateImageResponse {
+            provider: self.provider_id.clone(),
+            model: self.transport.model().to_owned(),
+            images,
+        })
     }
 
     #[cfg(any(test, feature = "runtime-tests"))]

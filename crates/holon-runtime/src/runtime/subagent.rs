@@ -268,31 +268,6 @@ impl RuntimeHandle {
         authority_class: &AuthorityClass,
     ) -> Result<()> {
         let mut mutation = self.begin_mutation().await?;
-        let scope = mutation.input_evidence_scope();
-        let limits = self.inner.input_evidence_budget.limits();
-        let request = crate::runtime_db::task_snapshot::TaskDomainLoadRequest {
-            recovery_at: None,
-            query: Default::default(),
-            capture: super::resident_task::TaskCaptureRequest::current(),
-            record_limit: usize::try_from(limits.record_limit)?,
-            byte_limit: usize::try_from(
-                limits
-                    .history_per_agent_bytes
-                    .checked_add(limits.pending_per_agent_bytes)
-                    .context("child Running limits overflow")?,
-            )?,
-        };
-        let _selector = crate::runtime_db::command_task_terminal::charge_material(
-            &scope,
-            task_id
-                .len()
-                .checked_add(256)
-                .and_then(|n| n.checked_mul(8))
-                .context("child Running selector overflow")?,
-            8,
-            &request,
-            &self.inner.input_evidence_budget,
-        )?;
         let mut capture = super::resident_task::TaskCaptureRequest::current();
         capture
             .required_keys
@@ -311,19 +286,6 @@ impl RuntimeHandle {
         let super::resident_task::CanonicalTaskFact::Task(task) = &fact.fact else {
             anyhow::bail!("child Running producer selected another family")
         };
-        let _message_material = crate::runtime_db::command_task_terminal::charge_material(
-            &scope,
-            usize::try_from(super::input_evidence_budget::serialized_bytes(task)?)?
-                .checked_add(1024)
-                .and_then(|n| n.checked_mul(8))
-                .context("child Running Message material overflow")?,
-            super::child_task_terminal::completion_value_nodes(task.detail.as_ref())?
-                .checked_add(8)
-                .and_then(|n| n.checked_mul(8))
-                .context("child Running Message nodes overflow")?,
-            &request,
-            &self.inner.input_evidence_budget,
-        )?;
         let task_summary = task.summary.clone().unwrap_or_default();
         let running_message = MessageEnvelope {
             work_item_id: task.work_item_id.clone(),

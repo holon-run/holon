@@ -1,7 +1,7 @@
 //! Qualified original association and execution facts for the held FS interval.
 use super::*;
 use crate::{
-    runtime_db::task_snapshot::{self, TaskDomainLoadRequest},
+    runtime_db::task_snapshot,
     system::{EffectiveExecution, ExecutionScopeKind},
     types::TaskTargetKind,
 };
@@ -22,24 +22,13 @@ pub(crate) struct OriginalTaskStopWorktreeRead {
     pub(crate) repo_root: PathBuf,
     pub(crate) metadata: serde_json::Value,
     pub(crate) disposition: OriginalTaskStopWorktreeDisposition,
-    pub(crate) guards: Vec<Arc<BudgetViewGuard>>,
     _child: PreparedTaskStopChildIdentity,
 }
 pub(crate) fn prepare_original_task_stop_worktree_tx(
     tx: &Transaction<'_>,
     original: &TaskStopRecord,
-    request: &TaskDomainLoadRequest,
-    ledger: &InputEvidenceBudgetLedger,
 ) -> Result<Option<OriginalTaskStopWorktreeRead>> {
     let scope = &original.intent.task.scope;
-    let identity_bytes = phase::task_stop_phase_identity_material_tx(tx, scope)?;
-    let mut guards = vec![worktree_material(
-        ledger,
-        scope,
-        request,
-        identity_bytes,
-        1,
-    )?];
     // No successor State or Task body is read on retired/missing-State paths.
     if phase::observe_original_task_stop_state_tx(tx, scope)?.is_some() {
         return Ok(None);
@@ -55,19 +44,12 @@ pub(crate) fn prepare_original_task_stop_worktree_tx(
     let Some(child_target) = original.intent.child.as_ref() else {
         return Ok(None);
     };
-    let child_bytes = phase::task_stop_phase_identity_material_tx(tx, &child_target.scope)?;
-    guards.push(worktree_material(ledger, scope, request, child_bytes, 1)?);
     let same_child:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_identities WHERE agent_id=?1 AND status='deleted' AND json_extract(payload_json,'$.agent_id')=?1 AND json_extract(payload_json,'$.status')=status AND COALESCE(json_extract(payload_json,'$.incarnation'),1)=?2 AND parent_agent_id=?3 AND delegated_from_task_id=?4)",params![child_target.scope.agent_id,child_target.scope.identity_incarnation,child_target.parent_agent_id,child_target.creation_task_id],|r|r.get(0))?;
     if !same_child {
         return Ok(None);
     }
-    let task = task_snapshot::prepare_task_sql_readback_tx(
-        tx,
-        scope,
-        &original.intent.task.key.id,
-        request,
-        ledger,
-    )?;
+    let task =
+        task_snapshot::prepare_task_sql_readback_tx(tx, scope, &original.intent.task.key.id)?;
     if original.intent.validate_original(&task.task).is_err() {
         return Ok(None);
     }
@@ -93,12 +75,6 @@ pub(crate) fn prepare_original_task_stop_worktree_tx(
     {
         return Ok(None);
     }
-    let state_bytes: usize = tx.query_row(
-        "SELECT length(CAST(payload_json AS BLOB)) FROM agent_states WHERE agent_id=?1",
-        [&scope.agent_id],
-        |r| r.get(0),
-    )?;
-    guards.push(worktree_material(ledger, scope, request, state_bytes, 1)?);
     let raw: String = tx.query_row(
         "SELECT payload_json FROM agent_states WHERE agent_id=?1",
         [&scope.agent_id],
@@ -122,24 +98,13 @@ pub(crate) fn prepare_original_task_stop_worktree_tx(
         scope: ExecutionScopeKind::AgentTurn,
         attached_workspaces: Vec::new(),
     };
-    let child =
-        prepare_task_stop_child_identity_tx(tx, original, true, request.byte_limit, ledger)?;
-    let disposition = worktree_disposition_tx(
-        tx,
-        original,
-        &task.task,
-        &child,
-        request,
-        ledger,
-        &mut guards,
-    )?;
-    guards.push(task.budget);
+    let child = prepare_task_stop_child_identity_tx(tx, original, true)?;
+    let disposition = worktree_disposition_tx(tx, original, &task.task, &child)?;
     Ok(Some(OriginalTaskStopWorktreeRead {
         execution,
         repo_root,
         metadata: metadata.clone(),
         disposition,
-        guards,
         _child: child,
     }))
 }
@@ -149,9 +114,6 @@ fn worktree_disposition_tx(
     original: &TaskStopRecord,
     task: &TaskRecord,
     child: &PreparedTaskStopChildIdentity,
-    request: &TaskDomainLoadRequest,
-    ledger: &InputEvidenceBudgetLedger,
-    guards: &mut Vec<Arc<BudgetViewGuard>>,
 ) -> Result<OriginalTaskStopWorktreeDisposition> {
     use OriginalTaskStopWorktreeDisposition::*;
     if [task, &original.ack_task].iter().any(|task| {
@@ -166,13 +128,6 @@ fn worktree_disposition_tx(
     let Some(target) = task.target() else {
         return Ok(RetainUnprovenTarget);
     };
-    let scope = &original.intent.task.scope;
-    let target_scope = InputEvidenceScope {
-        agent_id: target.agent_id.clone(),
-        identity_incarnation: target.incarnation.unwrap_or(1),
-    };
-    let bytes = phase::task_stop_phase_identity_material_tx(tx, &target_scope)?;
-    guards.push(worktree_material(ledger, scope, request, bytes, 1)?);
     let identity: Option<(u64, String)> = tx.query_row(
         "SELECT COALESCE(json_extract(payload_json,'$.incarnation'),1),status FROM agent_identities WHERE agent_id=?1 AND json_extract(payload_json,'$.agent_id')=agent_id AND json_extract(payload_json,'$.status')=status AND (json_type(payload_json,'$.incarnation') IS NULL OR json_type(payload_json,'$.incarnation')='integer') AND COALESCE(json_extract(payload_json,'$.incarnation'),1)>0 AND status IN ('active','deleting','deleted')",
         [&target.agent_id],
@@ -205,25 +160,4 @@ fn worktree_disposition_tx(
         return Ok(RetainDeletedTarget);
     }
     Ok(RetainUnprovenTarget)
-}
-
-fn worktree_material(
-    ledger: &InputEvidenceBudgetLedger,
-    scope: &InputEvidenceScope,
-    _request: &TaskDomainLoadRequest,
-    bytes: usize,
-    _records: usize,
-) -> Result<Arc<BudgetViewGuard>> {
-    let bytes = bytes
-        .checked_mul(16)
-        .context("worktree association material overflow")?;
-
-    Ok(ledger.register_owned_bytes(
-        scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: u64::try_from(bytes)?,
-            metadata_estimate_bytes: 0,
-        },
-    )?)
 }

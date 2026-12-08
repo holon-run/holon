@@ -94,7 +94,6 @@ struct Fixture {
     exit: Arc<TaskStopWorktreeProducerExit>,
     repo: PathBuf,
     path: PathBuf,
-    _source: Arc<BudgetViewGuard>,
     child_runtime: RuntimeHandle,
 }
 impl Fixture {
@@ -316,21 +315,10 @@ impl Fixture {
             else {
                 unreachable!()
             };
-            let (original, source) = host.runtime_db().transaction(|tx| {
-                let loaded = task_stop::load_task_stop_by_sequence_tx(
-                    tx,
-                    &scope,
-                    binding.effect_seq,
-                    request().byte_limit,
-                    ledger,
-                )?;
-                let record = loaded.records[0].clone();
-                let view = ledger.register_task_stop_view(
-                    &scope,
-                    InputMemoryCategory::Candidate,
-                    std::iter::once(&record),
-                )?;
-                Ok((record, view))
+            let original = host.runtime_db().transaction(|tx| {
+                let loaded =
+                    task_stop::load_task_stop_by_sequence_tx(tx, &scope, binding.effect_seq)?;
+                Ok(loaded.records[0].clone())
             })?;
             if matches!(target, TargetFixture::AlreadyDeletedChild) {
                 // This tombstone precedes Stop's actual retirement transaction.
@@ -381,31 +369,18 @@ impl Fixture {
                 exit,
                 repo: root,
                 path,
-                _source: source,
                 child_runtime: runtime,
             })
         })
     }
-    fn current(&self) -> Result<(Arc<TaskStopRecord>, Arc<BudgetViewGuard>)> {
+    fn current(&self) -> Result<(Arc<TaskStopRecord>, ())> {
         self.host.runtime_db().transaction(|tx| {
             let selected = task_stop::load_task_stop_by_sequence_tx(
                 tx,
                 &self.scope,
                 self.original.effect_seq,
-                request().byte_limit,
-                &self.host.inner.input_evidence_budget,
             )?;
-            let record = selected.records[0].clone();
-            let view = self
-                .host
-                .inner
-                .input_evidence_budget
-                .register_task_stop_view(
-                    &self.scope,
-                    InputMemoryCategory::Candidate,
-                    std::iter::once(&record),
-                )?;
-            Ok((record, view))
+            Ok((selected.records[0].clone(), ()))
         })
     }
     fn receipts(&self) -> Result<i64> {
@@ -440,14 +415,11 @@ impl Fixture {
     }
     fn disposition(&self) -> Result<task_stop::OriginalTaskStopWorktreeDisposition> {
         self.host.runtime_db().transaction(|tx| {
-            Ok(task_stop::prepare_original_task_stop_worktree_tx(
-                tx,
-                &self.original,
-                &request(),
-                &self.host.inner.input_evidence_budget,
-            )?
-            .context("fixture qualified worktree facts")?
-            .disposition)
+            Ok(
+                task_stop::prepare_original_task_stop_worktree_tx(tx, &self.original)?
+                    .context("fixture qualified worktree facts")?
+                    .disposition,
+            )
         })
     }
 }
@@ -627,11 +599,7 @@ async fn original_worktree_fs_rollback_retries_as_already_removed_same_request()
     let f = Fixture::new().await?;
     let before_receipts = f.receipts()?;
     let before_audits = f.audits()?;
-    let probe = PreparedInputTransition::task_stop_worktree_cleanup_request(
-        &f.original,
-        &request(),
-        &f.host.inner.input_evidence_budget,
-    )?;
+    let probe = PreparedInputTransition::task_stop_worktree_cleanup_request(&f.original)?;
     f.host.runtime_db().transaction(|tx|{tx.execute_batch("CREATE TRIGGER reject_fs_phase BEFORE INSERT ON input_mutation_receipts WHEN NEW.command_nonce LIKE 'stop-worktree-%' BEGIN SELECT RAISE(ABORT,'fixture FS receipt failure'); END;")?;Ok(())})?;
     let error = f
         .host
@@ -661,11 +629,7 @@ async fn original_worktree_fs_rollback_retries_as_already_removed_same_request()
         TaskStopWorktreeState::AlreadyRemoved
     );
     let current = f.current()?;
-    let fresh = PreparedInputTransition::task_stop_worktree_cleanup_request(
-        &current.0,
-        &request(),
-        &f.host.inner.input_evidence_budget,
-    )?;
+    let fresh = PreparedInputTransition::task_stop_worktree_cleanup_request(&current.0)?;
     assert_eq!(probe.descriptor(), fresh.descriptor());
     assert_eq!(f.receipts()?, before_receipts + 1);
     f.host.shutdown().await?;
@@ -717,11 +681,7 @@ async fn original_worktree_changed_child_incarnation_is_retained_without_success
 async fn unfinished_original_phase_attempt_blocks_git_until_receipt_absence_is_resolved(
 ) -> Result<()> {
     let f = Fixture::new().await?;
-    let probe = PreparedInputTransition::task_stop_worktree_cleanup_request(
-        &f.original,
-        &request(),
-        &f.host.inner.input_evidence_budget,
-    )?;
+    let probe = PreparedInputTransition::task_stop_worktree_cleanup_request(&f.original)?;
     let mut held = f
         .host
         .reserve_mutation_scopes(&[(f.scope.agent_id.clone(), f.scope.identity_incarnation)])
@@ -731,7 +691,6 @@ async fn unfinished_original_phase_attempt_blocks_git_until_receipt_absence_is_r
         crate::runtime_db::input_mutation_receipts::OriginalInputMutationAttempt::new(
             probe.descriptor().clone(),
         ),
-        Vec::new(),
     )?
     .with_task_stop_parent_observation(&held[0], &probe)?;
     MutationReservation::begin_all_with_witness(

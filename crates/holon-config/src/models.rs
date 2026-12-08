@@ -467,16 +467,6 @@ impl<'a> ModelListCatalog<'a> {
 
     #[doc(hidden)]
     pub fn try_route_service_tier(self, route: &ModelRouteRef) -> Result<Option<ServiceTier>> {
-        use holon_system::resource_material::charge_owned_metadata;
-        charge_owned_metadata(
-            route
-                .provider
-                .as_str()
-                .len()
-                .saturating_add(route.model.len())
-                .saturating_add(std::mem::size_of::<ModelRef>()) as u64,
-            2,
-        )?;
         let model_ref = route.model_ref();
         let canonical = self.built_in_catalog.canonical_model_ref(&model_ref);
         // Canonicalization changes only the model name in the route lookup.
@@ -487,10 +477,6 @@ impl<'a> ModelListCatalog<'a> {
             .saturating_add(route.endpoint.as_str().len())
             .saturating_add(canonical.model.len())
             .saturating_add(2);
-        charge_owned_metadata(
-            key_len.saturating_add(std::mem::size_of::<String>()) as u64,
-            1,
-        )?;
         let mut key = String::new();
         key.try_reserve_exact(key_len)?;
         key.push_str(route.provider.as_str());
@@ -1023,22 +1009,9 @@ impl RuntimeModelCatalog {
         base_context_config: &ContextConfig,
         model_override: Option<&ModelRouteRef>,
     ) -> Result<ResolvedRuntimeModelPolicy> {
-        use holon_system::resource_material::charge_owned_metadata;
         let route = model_override.unwrap_or(&self.default_model);
-        charge_owned_metadata(
-            (std::mem::size_of::<ModelRef>() + route.provider.as_str().len() + route.model.len())
-                as u64,
-            2,
-        )?;
         let model_ref = route.model_ref();
         let canonical = self.built_in_catalog.canonical_model_ref(&model_ref);
-        charge_owned_metadata(
-            (std::mem::size_of::<ModelRouteRef>()
-                + route.provider.as_str().len()
-                + route.endpoint.as_str().len()
-                + canonical.model.len()) as u64,
-            3,
-        )?;
         let canonical_route = ModelRouteRef::new(
             route.provider.clone(),
             route.endpoint.clone(),
@@ -1068,15 +1041,6 @@ impl RuntimeModelCatalog {
                     transport.image_output,
                 ),
             ] {
-                if model_supports && !transport_supports {
-                    // Vec relocation copies slots, not the existing String bodies.
-                    charge_owned_metadata(
-                        (2 * (policy.evidence.constraints.len() + 1)
-                            * std::mem::size_of::<ModelMetadataConstraint>()
-                            + 9) as u64,
-                        3,
-                    )?;
-                }
                 constrain_transport_capability(
                     &mut policy,
                     field,

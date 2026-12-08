@@ -10,7 +10,6 @@ use crate::openai_chat::complete_chat_request;
 use crate::openai_chat::{
     classify_error, ChatCompletionTarget, ChatCompletionsTransport, ChatFailureKind,
 };
-use crate::provider::ProviderRequestMaterial;
 use chrono::DateTime;
 use reqwest::{Body, RequestBuilder};
 
@@ -23,31 +22,27 @@ pub async fn send_chat_completion_request(
     trace: Option<&ProviderHttpTrace>,
     agent_id: Option<&str>,
     dispatch_guard: Option<&dyn ProviderDispatchGuard>,
-    material: &ProviderRequestMaterial,
 ) -> Result<ParsedOpenAiResponse> {
     let transport = RuntimeChatTransport {
         trace,
         agent_id,
         dispatch_guard,
-        material,
     };
     transport.settle(complete_chat_request(client, &url, body, headers, &transport).await)
 }
 
-pub async fn send_chat_completion_request_with_material(
+pub async fn send_chat_completion_request_with_provider(
     provider: &ChatProvider,
     body: Value,
     headers: Vec<(&str, String)>,
     trace: Option<&ProviderHttpTrace>,
     agent_id: Option<&str>,
     dispatch_guard: Option<&dyn ProviderDispatchGuard>,
-    material: &ProviderRequestMaterial,
 ) -> Result<ParsedOpenAiResponse> {
     let transport = RuntimeChatTransport {
         trace,
         agent_id,
         dispatch_guard,
-        material,
     };
     transport.settle(provider.complete(body, headers, &transport).await)
 }
@@ -56,7 +51,6 @@ struct RuntimeChatTransport<'a> {
     trace: Option<&'a ProviderHttpTrace>,
     agent_id: Option<&'a str>,
     dispatch_guard: Option<&'a dyn ProviderDispatchGuard>,
-    material: &'a ProviderRequestMaterial,
 }
 
 impl RuntimeChatTransport<'_> {
@@ -79,26 +73,21 @@ impl ChatCompletionsTransport for RuntimeChatTransport<'_> {
         headers: &[(&str, String)],
         body: &Value,
     ) -> Result<Self::Trace> {
-        Ok(self
-            .trace
-            .map(|trace| {
-                trace.begin_request_with_material(
-                    self.agent_id,
-                    "openai",
-                    Some(target.model_ref),
-                    target.url,
-                    "chat_completions",
-                    headers,
-                    body,
-                    self.material,
-                )
-            })
-            .transpose()?
-            .flatten())
+        Ok(self.trace.and_then(|trace| {
+            trace.begin_request(
+                self.agent_id,
+                "openai",
+                Some(target.model_ref),
+                target.url,
+                "chat_completions",
+                headers,
+                body,
+            )
+        }))
     }
 
     fn request_body(&self, body: &Value) -> Result<Body> {
-        Ok(self.material.json_bytes(body)?.into())
+        Ok(serde_json::to_vec(body)?.into())
     }
 
     async fn send(
@@ -108,7 +97,6 @@ impl ChatCompletionsTransport for RuntimeChatTransport<'_> {
         trace: &Self::Trace,
         request_started_at: DateTime<Utc>,
     ) -> Result<Self::Output> {
-        let material = self.material;
         let request_trace = trace.as_ref();
         let response = send_openai_request(
             request,
@@ -129,7 +117,7 @@ impl ChatCompletionsTransport for RuntimeChatTransport<'_> {
         if !response.status().is_success() {
             let status = response.status();
             let retry_after = parse_retry_after(response.headers());
-            let body = read_error_response_body(response, request_trace, material).await?;
+            let body = read_error_response_body(response, request_trace).await?;
             return Err(classify_chat_completion_status_error(
                 "OpenAI Chat Completions request failed",
                 status,
@@ -142,41 +130,33 @@ impl ChatCompletionsTransport for RuntimeChatTransport<'_> {
             ));
         }
 
-        let body =
-            match tokio::time::timeout(response_body_timeout(), material.response_text(response))
-                .await
-            {
-                Ok(Ok(text)) => text,
-                Ok(Err(error)) => {
-                    let error = match error.downcast::<reqwest::Error>() {
-                        Ok(error) => error,
-                        Err(error) => return Err(material.hold_error(error)),
-                    };
-                    return Err(classify_reqwest_transport_error_with_trace(
-                        "OpenAI Chat Completions response body failed",
-                        "response_body",
-                        "openai",
-                        Some(target.model_ref),
-                        Some(target.url),
-                        error,
-                        request_trace,
-                    ));
-                }
-                Err(_elapsed) => {
-                    return Err(timeout_transport_error_with_trace(
-                        "OpenAI Chat Completions response body read timed out",
-                        "response_body",
-                        "openai",
-                        Some(target.model_ref),
-                        Some(target.url),
-                        format!("timed out after {:?}", response_body_timeout()),
-                        request_trace,
-                    ));
-                }
-            };
+        let body = match tokio::time::timeout(response_body_timeout(), response.text()).await {
+            Ok(Ok(text)) => text,
+            Ok(Err(error)) => {
+                return Err(classify_reqwest_transport_error_with_trace(
+                    "OpenAI Chat Completions response body failed",
+                    "response_body",
+                    "openai",
+                    Some(target.model_ref),
+                    Some(target.url),
+                    error,
+                    request_trace,
+                ));
+            }
+            Err(_elapsed) => {
+                return Err(timeout_transport_error_with_trace(
+                    "OpenAI Chat Completions response body read timed out",
+                    "response_body",
+                    "openai",
+                    Some(target.model_ref),
+                    Some(target.url),
+                    format!("timed out after {:?}", response_body_timeout()),
+                    request_trace,
+                ));
+            }
+        };
         let response_body_completed_at = chrono::Utc::now();
 
-        material.read(|| crate::resource_io::admit_json_payload(&body))?;
         let parsed: Value = serde_json::from_str(&body).map_err(|error| {
             trace_response_body(request_trace, &body);
             invalid_response_error("invalid OpenAI Chat Completions JSON", error)

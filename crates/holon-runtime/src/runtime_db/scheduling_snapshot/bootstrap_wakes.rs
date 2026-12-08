@@ -8,30 +8,11 @@ pub(crate) struct BootstrapWakeMaterial<'tx, 'conn> {
     scope: InputEvidenceScope,
     request: SchedulingDomainLoadRequest,
     ledger: InputEvidenceBudgetLedger,
-    bytes: usize,
-    records: usize,
-    guards: Vec<Arc<BudgetViewGuard>>,
 }
 pub(crate) struct BootstrapWakeCleanup<'tx, 'conn> {
     existing: ExistingSchedulingMaintenanceProof<'tx, 'conn>,
     new_wakes: BTreeMap<SchedulingKey, (SchedulingWakeFact, MessageEnvelope)>,
     request: SchedulingDomainLoadRequest,
-}
-/// JSON maps require string keys. Count the exact borrowed entries as a
-/// sequence, without allocating a temporary Vec or copying their Message bodies.
-struct NewWakeEntries<'a>(&'a BTreeMap<SchedulingKey, (SchedulingWakeFact, MessageEnvelope)>);
-impl serde::Serialize for NewWakeEntries<'_> {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
-        for entry in self.0 {
-            sequence.serialize_element(&entry)?;
-        }
-        sequence.end()
-    }
 }
 fn load_request(ledger: &InputEvidenceBudgetLedger) -> Result<SchedulingDomainLoadRequest> {
     let limits = ledger.limits();
@@ -53,97 +34,27 @@ pub(crate) fn prepare_bootstrap_wake_normalization_tx<'tx, 'conn>(
     ledger: &InputEvidenceBudgetLedger,
 ) -> Result<BootstrapWakeMaterial<'tx, 'conn>> {
     let request = load_request(ledger)?;
-    let mut material = Material::new(scope, &request, ledger);
-    material.charge(usize::try_from(serialized_bytes(scope)?)?, 1)?;
-    loader::scope_identity(tx, scope, &mut material, false)?
-        .context(SchedulingSnapshotError::RetiredScope)?;
-    let binding:usize=tx.query_row("SELECT COALESCE(SUM(length(CAST(b.mode AS BLOB))+COALESCE(length(CAST(b.seed_id AS BLOB)),0)+COALESCE(length(CAST(s.agent_id AS BLOB)),0)+COALESCE(length(CAST(s.boundary_id AS BLOB)),0)+COALESCE(length(CAST(s.source_kind AS BLOB)),0)),0) FROM agent_episode_continuity b LEFT JOIN episode_continuity_seeds s ON s.seed_id=b.seed_id WHERE b.agent_id=?1 AND b.identity_incarnation=?2 AND b.policy_version=1",params![scope.agent_id,scope.identity_incarnation],|r|r.get(0))?;
-    material.charge(binding, 1)?;
-    let state:usize=tx.query_row("SELECT COALESCE(SUM(length(CAST(payload_json AS BLOB))),0) FROM agent_states WHERE agent_id=?1",[&scope.agent_id],|r|r.get(0))?;
-    material.charge(state, 1)?;
-    // pending_metadata_tx below already decodes State/WorkingMemory. Admit all
-    // native collection nodes before that first typed State read.
-    let state_nodes: usize = tx.query_row(
-        "SELECT COUNT(*) FROM agent_states s,json_tree(s.payload_json) WHERE s.agent_id=?1",
-        [&scope.agent_id],
-        |r| r.get(0),
-    )?;
-    material.charge(
-        state_nodes
-            .checked_mul(std::mem::size_of::<serde_json::Value>())
-            .context("bootstrap State node bytes overflow")?,
-        state_nodes,
-    )?;
-    // Admit raw bytes before native origin selection or the original typed read.
-    let (count,bytes):(usize,usize)=tx.query_row("SELECT COUNT(*),COALESCE(SUM(length(CAST(q.payload_json AS BLOB))+COALESCE(length(CAST(m.payload_json AS BLOB)),0)+length(CAST(q.message_id AS BLOB))+length(CAST(q.agent_id AS BLOB))+length(CAST(q.status AS BLOB))+length(CAST(q.priority AS BLOB))+length(CAST(q.created_at AS BLOB))+length(CAST(q.updated_at AS BLOB))+COALESCE(length(CAST(m.agent_id AS BLOB)),0)+512),0) FROM queue_entries q LEFT JOIN messages m ON m.message_id=q.message_id WHERE q.agent_id=?1 AND q.status IN ('queued','interrupted')",[&scope.agent_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    material.charge(bytes, count)?;
+    loader::scope_identity(
+        tx,
+        scope,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+    )?
+    .context(SchedulingSnapshotError::RetiredScope)?;
     // Preserve the original logical pending gate before native JSON parsing.
     crate::runtime_db::bootstrap_inputs::pending_metadata_tx(tx, scope, ledger)?;
-    let nodes:usize=tx.query_row("SELECT COUNT(*) FROM queue_entries q JOIN messages m ON m.message_id=q.message_id,json_tree(m.payload_json) WHERE q.agent_id=?1 AND q.status IN ('queued','interrupted')",[&scope.agent_id],|r|r.get(0))?;
-    // Native node count follows raw-byte and original pending admission. Charge
-    // typed JSON allocations as bytes, not additional logical canonical rows.
-    material.charge(
-        nodes
-            .checked_mul(std::mem::size_of::<serde_json::Value>())
-            .context("bootstrap Message node bytes overflow")?,
-        0,
-    )?;
-    prepare_pending_terminal_sources_tx(tx, scope, &mut material)?;
-    let projection = stored::projection(SchedulingFamily::Timer);
-    let sql=format!("SELECT COUNT(*),COALESCE(SUM(length(CAST(c.payload_json AS BLOB))+length(CAST({projection} AS BLOB))+512),0) FROM timers c WHERE c.agent_id=?1 AND (EXISTS(SELECT 1 FROM timer_wakes w WHERE w.timer_id=c.timer_id AND w.status='pending') OR EXISTS(SELECT 1 FROM queue_entries q JOIN messages m ON m.message_id=q.message_id WHERE q.agent_id=?1 AND q.status IN ('queued','interrupted') AND json_extract(m.payload_json,'$.origin.kind')='timer' AND json_extract(m.payload_json,'$.origin.timer_id')=c.timer_id))");
-    let (count, bytes): (usize, usize) =
-        tx.query_row(&sql, [&scope.agent_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    material.charge(bytes, count)?;
-    let projection = stored::projection(SchedulingFamily::TimerWake);
-    let sql=format!("SELECT COUNT(*),COALESCE(SUM(length(CAST({projection} AS BLOB))+512),0) FROM timer_wakes c JOIN timers t ON t.timer_id=c.timer_id WHERE t.agent_id=?1 AND (c.status='pending' OR EXISTS(SELECT 1 FROM queue_entries q WHERE q.agent_id=?1 AND q.message_id=c.message_id AND q.status IN ('queued','interrupted')))");
-    let (count, bytes): (usize, usize) =
-        tx.query_row(&sql, [&scope.agent_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    material.charge(bytes, count)?;
+    prepare_pending_terminal_sources_tx(tx, scope)?;
     Ok(BootstrapWakeMaterial {
         tx,
         scope: scope.clone(),
-        request: request.clone(),
+        request,
         ledger: ledger.clone(),
-        bytes: material.bytes,
-        records: material.records,
-        guards: material.guards,
     })
 }
 fn prepare_pending_terminal_sources_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    material: &mut Material<'_, '_>,
 ) -> Result<()> {
     let sources = repositories::PENDING_TERMINAL_TIMER_WAKE_SOURCES;
-    // These are history sources, not Accepted pending inputs. Admit their exact
-    // raw footprint before reading IDs, decoding Queue, or validating Message.
-    let sql = format!(
-        "SELECT COUNT(*), COALESCE(SUM(
-           length(CAST(q.payload_json AS BLOB)) + length(CAST(m.payload_json AS BLOB))
-           + length(CAST(q.message_id AS BLOB)) + length(CAST(q.agent_id AS BLOB))
-           + length(CAST(q.status AS BLOB)) + length(CAST(m.evidence_id AS BLOB))
-           + length(CAST(m.agent_id AS BLOB)) + 512), 0)
-         FROM {sources} AND t.agent_id = ?1"
-    );
-    let (count, bytes): (usize, usize) =
-        tx.query_row(&sql, [&scope.agent_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    if count == 0 {
-        return Ok(());
-    }
-    material.charge(bytes, count)?;
-    let sql = format!(
-        "SELECT COALESCE(SUM(
-           (SELECT COUNT(*) FROM json_tree(q.payload_json))
-           + (SELECT COUNT(*) FROM json_tree(m.payload_json))), 0)
-         FROM {sources} AND t.agent_id = ?1"
-    );
-    let nodes: usize = tx.query_row(&sql, [&scope.agent_id], |r| r.get(0))?;
-    material.charge(
-        nodes
-            .checked_mul(std::mem::size_of::<serde_json::Value>())
-            .context("bootstrap terminal source node bytes overflow")?,
-        0,
-    )?;
     let sql = format!(
         "SELECT q.message_id, m.evidence_id
          FROM {sources} AND t.agent_id = ?1
@@ -157,7 +68,6 @@ fn prepare_pending_terminal_sources_tx(
             row.get_ref(1)?.as_str()? == message_id,
             "bootstrap terminal Message evidence ID differs"
         );
-        message_source_material(tx, scope, message_id, 0, material)?;
         validate_existing_input_evidence_tx(
             tx,
             scope,
@@ -165,58 +75,6 @@ fn prepare_pending_terminal_sources_tx(
         )?;
     }
     Ok(())
-}
-fn remaining(
-    request: &SchedulingDomainLoadRequest,
-    _bytes: usize,
-    _records: usize,
-) -> Result<SchedulingDomainLoadRequest> {
-    let next = SchedulingDomainLoadRequest {
-        capture: request.capture.clone(),
-        byte_limit: request.byte_limit,
-        record_limit: request.record_limit,
-    };
-    observe_material(0, 0, &next)?;
-    Ok(next)
-}
-fn message_material(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    message: &MessageEnvelope,
-    material: &mut Material<'_, '_>,
-) -> Result<()> {
-    message_source_material(
-        tx,
-        scope,
-        &message.id,
-        usize::try_from(serialized_bytes(message)?)?,
-        material,
-    )
-}
-fn message_source_material(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    message_id: &str,
-    decoded_bytes: usize,
-    material: &mut Material<'_, '_>,
-) -> Result<()> {
-    let (bytes, count): (usize, usize) = tx.query_row(
-        "SELECT COALESCE((SELECT SUM(length(CAST(payload_json AS BLOB))
-                    +length(CAST(agent_id AS BLOB))+COALESCE(length(CAST(content_hash AS BLOB)),0)
-                    +length(CAST(created_at AS BLOB))+24)
-                  FROM messages WHERE evidence_id=?1 OR message_id=?1),0)
-               +COALESCE((SELECT length(CAST(turn_id AS BLOB)) FROM conversation_input_assignments
-                  WHERE agent_id=?2 AND message_id=?1),0),
-                1+(SELECT COUNT(*) FROM messages WHERE evidence_id=?1 OR message_id=?1)
-                 +(SELECT COUNT(*) FROM conversation_input_assignments WHERE agent_id=?2 AND message_id=?1)",
-        params![message_id, scope.agent_id], |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    material.charge(
-        bytes
-            .checked_add(decoded_bytes)
-            .context("bootstrap source bytes overflow")?,
-        count,
-    )
 }
 fn validate_source(
     tx: &Transaction<'_>,
@@ -255,9 +113,6 @@ impl<'tx, 'conn> BootstrapWakeMaterial<'tx, 'conn> {
             std::ptr::eq(tx, self.tx),
             "bootstrap Wake selection crossed transaction"
         );
-        let mut material = Material::new(&self.scope, &self.request, &self.ledger);
-        material.bytes = self.bytes;
-        material.records = self.records;
         let mut existing_keys = BTreeSet::new();
         let mut possible_new = BTreeMap::new();
 
@@ -280,9 +135,7 @@ impl<'tx, 'conn> BootstrapWakeMaterial<'tx, 'conn> {
                 "bootstrap Wake queue/source scope differs"
             );
             let key = SchedulingKey::new(SchedulingFamily::Timer, timer_id);
-            let Some(timer) =
-                stored::read_stored(tx, &key, &self.scope.agent_id, Some(&mut material))?
-            else {
+            let Some(timer) = stored::read_stored(tx, &key, &self.scope.agent_id)? else {
                 continue;
             };
             existing_keys.insert(key);
@@ -300,7 +153,6 @@ impl<'tx, 'conn> BootstrapWakeMaterial<'tx, 'conn> {
             ) {
                 continue;
             }
-            message_material(tx, &self.scope, message, &mut material)?;
             validate_source(tx, &self.scope, message)?;
             let (owner,id,status,raw):(String,String,String,String)=tx.query_row("SELECT agent_id,message_id,status,payload_json FROM queue_entries WHERE message_id=?1",[&message.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
             ensure!(
@@ -334,9 +186,8 @@ impl<'tx, 'conn> BootstrapWakeMaterial<'tx, 'conn> {
             possible_new.insert(wake_key, (expected, message.clone()));
         }
         if !possible_new.is_empty() {
-            qualification::ensure_sealed_tx(tx, &self.scope, &mut material)?;
-            let revision =
-                loader::current(tx, &self.scope, &mut material)?.map_or(1, |c| c.revision);
+            ensure_sealed_tx(tx, &self.scope)?;
+            let revision = loader::current(tx, &self.scope)?.map_or(1, |c| c.revision);
             for key in possible_new.keys() {
                 let (timer, _) = key.wake_pair()?;
                 let timer_key = SchedulingKey::new(SchedulingFamily::Timer, timer);
@@ -351,19 +202,11 @@ impl<'tx, 'conn> BootstrapWakeMaterial<'tx, 'conn> {
                 );
             }
         }
-        material.charge(
-            usize::try_from(serialized_bytes(&(
-                &existing_keys,
-                NewWakeEntries(&possible_new),
-            ))?)?,
-            existing_keys.len() + possible_new.len(),
-        )?;
-        let load = remaining(&self.request, material.bytes, material.records)?;
-        let mut existing = prepare_existing_scheduling_maintenance_tx(
+        let existing = prepare_existing_scheduling_maintenance_tx(
             tx,
             &self.scope,
             &existing_keys,
-            &load,
+            &self.request,
             &self.ledger,
         )?;
         for key in possible_new.keys() {
@@ -380,23 +223,6 @@ impl<'tx, 'conn> BootstrapWakeMaterial<'tx, 'conn> {
                 ))
             );
         }
-        existing.inner.material_bytes = existing
-            .inner
-            .material_bytes
-            .checked_add(material.bytes)
-            .context("bootstrap proof bytes overflow")?;
-        existing.inner.material_records = existing
-            .inner
-            .material_records
-            .checked_add(material.records)
-            .context("bootstrap proof count overflow")?;
-        existing.inner.guards.extend(self.guards);
-        existing.inner.guards.extend(material.guards);
-        observe_material(
-            existing.inner.material_records,
-            existing.inner.material_bytes,
-            &self.request,
-        )?;
         Ok(BootstrapWakeCleanup {
             existing,
             new_wakes: possible_new,
@@ -440,21 +266,9 @@ impl BootstrapWakeCleanup<'_, '_> {
             &self.request,
             false,
         )?;
-        let mut material = Material::new(
-            &self.existing.inner.scope,
-            &self.request,
-            &self.existing.inner.ledger,
-        );
-        material.bytes = self.existing.inner.material_bytes;
-        material.records = self.existing.inner.material_records;
         let mut first_wakes = BTreeSet::new();
         for (key, (expected, source)) in &self.new_wakes {
-            let value = stored::read_stored(
-                tx,
-                key,
-                &self.existing.inner.scope.agent_id,
-                Some(&mut material),
-            )?;
+            let value = stored::read_stored(tx, key, &self.existing.inner.scope.agent_id)?;
             ensure!(
                 value.is_none() || actual.contains(key),
                 "bootstrap inserted an undeclared new Wake"
@@ -466,7 +280,6 @@ impl BootstrapWakeCleanup<'_, '_> {
                 matches!(&value.fact,CanonicalSchedulingFact::TimerWake(actual) if actual==expected),
                 "bootstrap new Wake differs from its frozen Timer/Message source"
             );
-            message_material(tx, &self.existing.inner.scope, source, &mut material)?;
             validate_source(tx, &self.existing.inner.scope, source)?;
             first_wakes.insert(key.clone());
             selected.insert(key.clone());
@@ -484,12 +297,12 @@ impl BootstrapWakeCleanup<'_, '_> {
         let invalidation = if changed {
             invalidate_coverage_tx(
                 tx,
+                &self.existing.inner.scope,
                 current,
                 revision,
                 reactivated,
                 first_wakes,
                 &BTreeSet::new(),
-                &mut material,
             )?;
             Some(SchedulingScopeInvalidation {
                 base_revision: self.existing.inner.base_revision,
@@ -498,13 +311,10 @@ impl BootstrapWakeCleanup<'_, '_> {
         } else {
             None
         };
-        let mut guards = self.existing.inner.guards.clone();
-        guards.extend(material.guards);
         Ok(SchedulingMaintenanceAck {
             _scope: self.existing.inner.scope.clone(),
             qualified_actual_keys: selected,
             invalidation,
-            guards,
         })
     }
 }

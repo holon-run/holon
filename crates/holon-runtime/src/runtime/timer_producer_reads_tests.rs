@@ -1,6 +1,5 @@
 use super::*;
 use crate::runtime::{
-    input_evidence_budget::serialized_bytes,
     resident_scheduling::{SchedulingCaptureRequest, SchedulingReadError},
     tests::support::{context_config, tempdir, StubProvider},
     timer_producer_reads::OwnedTimerProducerRead,
@@ -78,9 +77,7 @@ async fn restart_timer_recovery_registers_from_qualified_capture_without_timer_b
         runtime.inner.mutation_owner.capture()?.unwrap().token,
         root.token
     );
-    let held = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     cancel_original_loops(&runtime, &timer.id).await?;
-    assert!(runtime.inner.input_evidence_budget.report()?.observed_bytes < held);
     let original: (String, u64) = runtime.runtime_db().connection()?.query_row(
         "SELECT status,json_extract(payload_json,'$.fire_count') FROM producer_timers_forbidden WHERE timer_id=?1",
         [&timer.id], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -105,27 +102,9 @@ async fn original_timer_copy_ignores_size_hints_and_guard_lives_with_producer() 
     let owner = runtime.begin_mutation().await?;
     let captured = owner.capture_scheduling_read(&SchedulingCaptureRequest::current())?;
     let selected = &captured.scheduling;
-    let (retained, retained_records) = selected.selected_material_estimate()?;
-    let selector = (serialized_bytes(&timer.id.as_str())? + 512) * 8;
-    let copies = (serialized_bytes(&timer)? * 2 + 512) * 8;
-    let full = retained + selector + copies;
-    let ledger = &runtime.inner.input_evidence_budget;
-    let baseline = ledger.report()?.observed_bytes;
-    let read = OwnedTimerProducerRead::from_selected(
-        selected,
-        &timer.id,
-        Some(&timer),
-        ledger,
-        retained_records + 31,
-        usize::try_from(full - 1)?,
-    )?;
-    let actual = Arc::downgrade(&read.material);
+    let read = OwnedTimerProducerRead::from_selected(selected, &timer.id, Some(&timer))?;
     assert_eq!(read.timer, timer);
-    assert!(actual.upgrade().is_some());
-    assert!(ledger.report()?.observed_bytes > baseline);
     drop(read);
-    assert!(actual.upgrade().is_none());
-    assert_eq!(ledger.report()?.observed_bytes, baseline);
     assert!(runtime
         .inner
         .control_cancellations
@@ -144,7 +123,6 @@ async fn registration_rejects_raw_late_timer_and_changed_original_generation_wit
     let timer = runtime.schedule_timer(3_600_000, None, None).await?;
     cancel_original_loops(&runtime, &timer.id).await?;
     let root = runtime.inner.mutation_owner.capture()?.unwrap();
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     let mut late = timer.clone();
     late.id = "raw-late-producer-timer".into();
     runtime.runtime_db().transaction(|tx| {
@@ -179,10 +157,6 @@ async fn registration_rejects_raw_late_timer_and_changed_original_generation_wit
         runtime.inner.mutation_owner.capture()?.unwrap().token,
         root.token
     );
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     assert!(runtime
         .inner
         .control_cancellations
@@ -194,7 +168,7 @@ async fn registration_rejects_raw_late_timer_and_changed_original_generation_wit
         .timer_for(&timer.id)
         .is_empty());
     let aliases: usize = runtime.runtime_db().connection()?.query_row(
-        "SELECT COUNT(*) FROM scheduling_domain_records WHERE record_id=?1",
+        "SELECT COUNT(*) FROM timers WHERE timer_id=?1 AND scheduling_publication_revision IS NOT NULL",
         [&late.id],
         |row| row.get(0),
     )?;

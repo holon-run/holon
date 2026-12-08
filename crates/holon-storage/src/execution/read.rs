@@ -1,6 +1,6 @@
 //! Execution protocol state reads on the caller's connection.
 
-use std::{collections::BTreeMap, io};
+use std::collections::BTreeMap;
 
 use anyhow::{anyhow, Context, Result};
 use holon_domain::execution_protocol::{
@@ -11,13 +11,6 @@ use serde::de::DeserializeOwned;
 
 use super::{decode_outcome_record_with_migration, project_legacy_in_flight_work_item};
 use crate::codec::borrowed_sql_text;
-
-/// Caller's read scope charges map metadata and admits JSON before decoding.
-#[derive(Clone, Copy)]
-pub struct ExecutionReadMaterial {
-    pub charge_owned_metadata: fn(u64, usize) -> io::Result<()>,
-    pub admit_typed_json_payload: fn(&str) -> Result<()>,
-}
 
 pub fn partition_exists_on(connection: &Connection, agent_id: &str) -> Result<bool> {
     connection
@@ -59,7 +52,6 @@ pub fn load_committed_attempt_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
     attempt_id: &str,
-    material: ExecutionReadMaterial,
 ) -> Result<ExecutionAttempt> {
     let mut statement = tx.prepare(
         "SELECT payload_json FROM execution_protocol_attempts WHERE agent_id=?1 AND attempt_id=?2",
@@ -69,7 +61,6 @@ pub fn load_committed_attempt_tx(
         .next()?
         .context("committed touched attempt disappeared")?;
     let payload = borrowed_sql_text(row, 0)?;
-    (material.admit_typed_json_payload)(payload)?;
     Ok(serde_json::from_str(payload)?)
 }
 
@@ -99,7 +90,6 @@ pub fn load_committed_outcome_tx(
 pub fn load_retired_scheduler_state_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
-    material: ExecutionReadMaterial,
 ) -> Result<ExecutionProtocolState> {
     load_state_unchecked_with_work_items_on(
         tx,
@@ -113,7 +103,6 @@ pub fn load_retired_scheduler_state_tx(
                 CASE WHEN lifecycle_state = 'in_flight'
                      THEN 'runnable' ELSE lifecycle_state END
          FROM execution_protocol_work_items WHERE agent_id = ?1",
-        material,
     )
 }
 
@@ -123,14 +112,12 @@ pub fn load_retired_scheduler_state_tx(
 pub fn load_state_unchecked_on(
     connection: &Connection,
     agent_id: &str,
-    material: ExecutionReadMaterial,
 ) -> Result<ExecutionProtocolState> {
     load_state_unchecked_with_work_items_on(
         connection,
         agent_id,
         "SELECT work_item_id, payload_json, source_revision||':'||generation||':'||lifecycle_state
          FROM execution_protocol_work_items WHERE agent_id = ?1",
-        material,
     )
 }
 
@@ -138,7 +125,6 @@ fn load_state_unchecked_with_work_items_on(
     connection: &Connection,
     agent_id: &str,
     work_items_sql: &str,
-    material: ExecutionReadMaterial,
 ) -> Result<ExecutionProtocolState> {
     Ok(ExecutionProtocolState {
         agent_id: agent_id.to_owned(),
@@ -147,7 +133,6 @@ fn load_state_unchecked_with_work_items_on(
             "SELECT attempt_id, payload_json
              FROM execution_protocol_attempts WHERE agent_id = ?1",
             agent_id,
-            material,
         )?,
         work_items: load_work_items_with_migration(connection, agent_id, work_items_sql)?,
         outcomes: load_outcomes_with_migration(connection, agent_id)?,
@@ -227,12 +212,11 @@ fn load_outcomes_with_migration(
 pub fn load_state_on(
     connection: &Connection,
     agent_id: &str,
-    material: ExecutionReadMaterial,
 ) -> Result<Option<ExecutionProtocolState>> {
     if !partition_exists_on(connection, agent_id)? {
         return Ok(None);
     }
-    let state = load_state_unchecked_on(connection, agent_id, material)?;
+    let state = load_state_unchecked_on(connection, agent_id)?;
     execution_protocol::assert_invariants(&state)
         .map_err(|error| anyhow!("stored execution protocol state is invalid: {error}"))?;
     Ok(Some(state))
@@ -242,7 +226,6 @@ pub(super) fn load_payload_map<T: DeserializeOwned>(
     tx: &Connection,
     sql: &str,
     agent_id: &str,
-    material: ExecutionReadMaterial,
 ) -> Result<BTreeMap<String, T>> {
     let mut statement = tx.prepare(sql)?;
     let mut rows = statement.query([agent_id])?;
@@ -250,13 +233,6 @@ pub(super) fn load_payload_map<T: DeserializeOwned>(
     while let Some(row) = rows.next()? {
         let id = borrowed_sql_text(row, 0)?;
         let payload = borrowed_sql_text(row, 1)?;
-        let metadata = id
-            .len()
-            .checked_add(std::mem::size_of::<(String, T)>())
-            .and_then(|bytes| bytes.checked_add(64))
-            .context("execution source map metadata overflow")?;
-        (material.charge_owned_metadata)(u64::try_from(metadata)?, 1)?;
-        (material.admit_typed_json_payload)(payload)?;
         let value = serde_json::from_str(payload)
             .with_context(|| format!("decoding execution protocol record {id}"))?;
         records.insert(id.to_owned(), value);

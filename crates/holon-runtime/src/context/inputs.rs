@@ -561,8 +561,6 @@ pub(crate) struct ResidentContextInputs<'a> {
     work: &'a CapturedWork,
     completion_deliveries: Option<&'a WorkCompletionDeliveries>,
     tasks: Option<&'a crate::runtime::resident_task::CapturedTasks>,
-    task_projection_guards: tasks::TaskProjectionGuards,
-    history_material: std::cell::RefCell<std::sync::Weak<turns::HistoryTurnMaterial>>,
     state: &'a AgentState,
     triggers: &'a [ExternalTriggerRecord],
 }
@@ -587,8 +585,6 @@ impl<'a> ResidentContextInputs<'a> {
             work,
             completion_deliveries: None,
             tasks: None,
-            task_projection_guards: Default::default(),
-            history_material: Default::default(),
             state,
             triggers,
         })
@@ -648,20 +644,9 @@ impl<'a> ResidentContextInputs<'a> {
     ) -> Result<Option<T>> {
         self.record_by_id(family, id)?
             .map(|record| {
-                crate::diagnostics::resource_io::admit_cloned_value(record)?;
                 project(record).ok_or_else(|| anyhow::anyhow!("resident evidence family mismatch"))
             })
             .transpose()
-    }
-    fn history_material(&self) -> Result<std::sync::Arc<turns::HistoryTurnMaterial>> {
-        crate::diagnostics::resource_io::check_active_budget()?;
-        let mut cached = self.history_material.borrow_mut();
-        if let Some(material) = cached.upgrade() {
-            return Ok(material);
-        }
-        let material = turns::HistoryTurnMaterial::capture(self.captured)?;
-        *cached = std::sync::Arc::downgrade(&material);
-        Ok(material)
     }
     fn records<T>(
         &self,
@@ -675,7 +660,6 @@ impl<'a> ResidentContextInputs<'a> {
                     evidence.locator.scope == self.captured.scope,
                     "resident evidence scope mismatch"
                 );
-                crate::diagnostics::resource_io::admit_cloned_value(&evidence.record)?;
                 project(&evidence.record)
                     .ok_or_else(|| anyhow::anyhow!("resident evidence family mismatch"))
             })
@@ -685,9 +669,7 @@ impl<'a> ResidentContextInputs<'a> {
         &self,
         records: Vec<std::sync::Arc<QualifiedInputEvidence>>,
     ) -> Result<Vec<ContextHistoryTranscript>> {
-        crate::diagnostics::resource_io::check_active()?;
         let mut entries = Vec::new();
-        let mut material = None;
         for evidence in records {
             ensure!(
                 evidence.locator.scope == self.captured.scope,
@@ -701,15 +683,7 @@ impl<'a> ResidentContextInputs<'a> {
                 crate::types::TranscriptEntryKind::AssistantRound
                     | crate::types::TranscriptEntryKind::ToolResults
             ) {
-                let material = match &material {
-                    Some(material) => std::sync::Arc::clone(material),
-                    None => {
-                        let captured = self.history_material()?;
-                        material = Some(captured.clone());
-                        captured
-                    }
-                };
-                entries.push(ContextHistoryTranscript::qualified(evidence, material)?);
+                entries.push(ContextHistoryTranscript::qualified(evidence)?);
             }
         }
         Ok(entries)
@@ -758,13 +732,13 @@ impl ContextInputs for ResidentContextInputs<'_> {
             evidence.locator.scope == self.captured.scope,
             "resident history Message scope mismatch"
         );
-        ContextHistoryMessage::qualified(evidence.clone(), self.history_material()?).map(Some)
+        ContextHistoryMessage::qualified(evidence.clone()).map(Some)
     }
     fn history_turn_by_id(&self, id: &str) -> Result<Option<ContextHistoryTurn>> {
         let Some(evidence) = self.qualified_by_id(Family::Turn, id)? else {
             return Ok(None);
         };
-        ContextHistoryTurn::qualified(evidence.clone(), self.history_material()?).map(Some)
+        ContextHistoryTurn::qualified(evidence.clone()).map(Some)
     }
     fn execution_attempt_by_id(
         &self,
@@ -797,7 +771,6 @@ impl ContextInputs for ResidentContextInputs<'_> {
             if attempt.state == crate::domain::execution_protocol::ExecutionAttemptState::Open
                 && attempt.source_message_id.as_deref() == Some(message_id)
             {
-                crate::diagnostics::resource_io::admit_cloned_value(&attempt.input_projection)?;
                 return Ok(attempt.input_projection.clone());
             }
         }
@@ -807,7 +780,6 @@ impl ContextInputs for ResidentContextInputs<'_> {
         let Some(assignment) = assignments::borrowed(self, id)? else {
             return Ok(None);
         };
-        crate::diagnostics::resource_io::admit_cloned_value(&Some(assignment))?;
         Ok(assignment.clone())
     }
     fn inspect_assigned_turn<T>(
@@ -850,10 +822,6 @@ impl ContextInputs for ResidentContextInputs<'_> {
         let records = self
             .captured
             .window(&InputWindowSelector::RecentBriefs, limit)?;
-        if records.is_empty() {
-            return Ok(Vec::new());
-        }
-        let material = self.history_material()?;
         records
             .into_iter()
             .map(|evidence| {
@@ -861,7 +829,7 @@ impl ContextInputs for ResidentContextInputs<'_> {
                     evidence.locator.scope == self.captured.scope,
                     "resident history Brief scope mismatch"
                 );
-                ContextHistoryBrief::qualified(evidence, material.clone())
+                ContextHistoryBrief::qualified(evidence)
             })
             .collect()
     }
@@ -873,7 +841,7 @@ impl ContextInputs for ResidentContextInputs<'_> {
             evidence.locator.scope == self.captured.scope,
             "resident history Brief scope mismatch"
         );
-        ContextHistoryBrief::qualified(evidence.clone(), self.history_material()?).map(Some)
+        ContextHistoryBrief::qualified(evidence.clone()).map(Some)
     }
     fn latest_completion_brief_for_work_item(
         &self,
@@ -914,10 +882,6 @@ impl ContextInputs for ResidentContextInputs<'_> {
         let records = self
             .captured
             .window(&InputWindowSelector::RecentTools, limit)?;
-        if records.is_empty() {
-            return Ok(Vec::new());
-        }
-        let material = self.history_material()?;
         records
             .into_iter()
             .map(|evidence| {
@@ -925,7 +889,7 @@ impl ContextInputs for ResidentContextInputs<'_> {
                     evidence.locator.scope == self.captured.scope,
                     "resident history ToolExecution scope mismatch"
                 );
-                ContextHistoryTool::qualified(evidence, material.clone())
+                ContextHistoryTool::qualified(evidence)
             })
             .collect()
     }
@@ -933,7 +897,7 @@ impl ContextInputs for ResidentContextInputs<'_> {
         let Some(evidence) = self.qualified_by_id(Family::ToolExecution, id)? else {
             return Ok(None);
         };
-        ContextHistoryTool::qualified(evidence.clone(), self.history_material()?).map(Some)
+        ContextHistoryTool::qualified(evidence.clone()).map(Some)
     }
     fn turns(&self, limit: usize) -> Result<Vec<TurnRecord>> {
         self.records(
@@ -949,7 +913,6 @@ impl ContextInputs for ResidentContextInputs<'_> {
         if let TurnOwner::AgentLifecycle { agent_id } = owner {
             self.check_scope(agent_id)?
         }
-        crate::diagnostics::resource_io::admit_cloned_value(owner)?;
         self.records(
             self.captured.window(
                 &InputWindowSelector::OwnerTurns {
@@ -974,18 +937,13 @@ impl ContextInputs for ResidentContextInputs<'_> {
         &self,
         id: &str,
     ) -> Result<Option<crate::types::IdleInputBatchRecord>> {
-        crate::diagnostics::resource_io::check_active_budget()?;
         let Some(record) = self.record_by_id(Family::Turn, id)? else {
             return Ok(None);
         };
         let PreparedInputEvidence::Turn(turn) = record else {
             anyhow::bail!("resident evidence family mismatch")
         };
-        let Some(batch) = &turn.idle_input_batch else {
-            return Ok(None);
-        };
-        crate::diagnostics::resource_io::admit_cloned_value(batch)?;
-        Ok(Some(batch.clone()))
+        Ok(turn.idle_input_batch.clone())
     }
     fn history_turns(
         &self,
@@ -998,7 +956,6 @@ impl ContextInputs for ResidentContextInputs<'_> {
                 if let TurnOwner::AgentLifecycle { agent_id } = owner {
                     self.check_scope(agent_id)?;
                 }
-                crate::diagnostics::resource_io::admit_cloned_value(owner)?;
                 InputWindowSelector::OwnerTurns {
                     owner: owner.clone(),
                 }
@@ -1006,8 +963,6 @@ impl ContextInputs for ResidentContextInputs<'_> {
             None => InputWindowSelector::GlobalTurns,
         };
         let mut records = self.captured.window(&selector, limit.saturating_add(1))?;
-        // Current input has its own section. Filter the frozen window before
-        // any owning projection; an excluded live batch can be very large.
         for evidence in &records {
             ensure!(
                 evidence.locator.scope == self.captured.scope
@@ -1022,13 +977,9 @@ impl ContextInputs for ResidentContextInputs<'_> {
             _ => unreachable!(),
         });
         records.drain(..records.len().saturating_sub(limit));
-        if records.is_empty() {
-            return Ok(Vec::new());
-        }
-        let material = self.history_material()?;
         records
             .into_iter()
-            .map(|evidence| ContextHistoryTurn::qualified(evidence, material.clone()))
+            .map(ContextHistoryTurn::qualified)
             .collect()
     }
     fn transcript(&self, limit: usize) -> Result<Vec<TranscriptEntry>> {
@@ -1077,7 +1028,7 @@ impl ContextInputs for ResidentContextInputs<'_> {
                 matches!(&evidence.record, PreparedInputEvidence::Brief(record) if record == brief),
                 "resident history Brief source changed"
             );
-            ContextHistoryBriefText::qualified(evidence.clone(), self.history_material()?)
+            ContextHistoryBriefText::qualified(evidence.clone())
         };
         if let crate::types::BriefContentSource::TranscriptEntry { entry_id, .. } =
             &brief.content_source
@@ -1102,10 +1053,7 @@ impl ContextInputs for ResidentContextInputs<'_> {
                 }
                 let source = message.unwrap_or(evidence);
                 if brief_text::borrowed_text(&source.record).is_some() {
-                    return ContextHistoryBriefText::qualified(
-                        source.clone(),
-                        self.history_material()?,
-                    );
+                    return ContextHistoryBriefText::qualified(source.clone());
                 }
                 let uses_fallback = match &source.record {
                     PreparedInputEvidence::Message(message) => matches!(
@@ -1154,17 +1102,6 @@ impl ContextInputs for ResidentContextInputs<'_> {
     }
     fn execution_protocol_state(&self, agent_id: &str) -> Result<Option<ExecutionProtocolState>> {
         self.check_scope(agent_id)?;
-        crate::diagnostics::resource_io::admit_cloned_value(&agent_id)?;
-        for evidence in &self.captured.records {
-            if matches!(
-                &evidence.record,
-                PreparedInputEvidence::Attempt(_)
-                    | PreparedInputEvidence::Outcome(_)
-                    | PreparedInputEvidence::WorkExecution { .. }
-            ) {
-                crate::diagnostics::resource_io::admit_cloned_value(&evidence.record)?;
-            }
-        }
         Ok(Some(self.captured.protocol_state()?))
     }
     fn active_waits(&self, agent_id: &str) -> Result<Vec<WaitConditionRecord>> {
@@ -1186,7 +1123,6 @@ impl ContextInputs for ResidentContextInputs<'_> {
         work_item_ids: impl Iterator<Item = &'a str>,
     ) -> Result<Vec<(String, String)>> {
         self.check_scope(agent_id)?;
-        crate::diagnostics::resource_io::check_active_budget()?;
         let mut selected = Vec::new();
         for id in work_item_ids {
             let text = self
@@ -1194,7 +1130,6 @@ impl ContextInputs for ResidentContextInputs<'_> {
                 .and_then(|deliveries| deliveries.summaries.get(id))
                 .ok_or_else(|| anyhow::anyhow!("completion delivery was not prepared"))?;
             if let Some(text) = text {
-                crate::diagnostics::resource_io::admit_cloned_value(&(id, text))?;
                 selected.push((id.to_owned(), text.clone()));
             }
         }
@@ -1285,13 +1220,11 @@ mod resident_tests {
     fn captured(records: Vec<Arc<QualifiedInputEvidence>>) -> CapturedInputEvidence {
         CapturedInputEvidence {
             query: None,
-            query_acquisition: None,
             selected_completion_brief_ids: Default::default(),
             completion_source_observations: Default::default(),
             recovery_source_absences: Default::default(),
             execution: Default::default(),
             budget: None,
-            budget_views: Vec::new(),
             scope: scope(),
             windows: Vec::new(),
             records,
@@ -1307,184 +1240,6 @@ mod resident_tests {
             limit,
             is_exhaustive: true,
         }
-    }
-
-    #[test]
-    fn resident_history_filters_after_selection_and_preserves_rendered_sequences() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let ignored = serde_json::json!(vec![serde_json::json!({"unused":"body"}); 4096]);
-        let mut tool = project_tool_record(&tool())?;
-        tool.turn_id = Some("turn-a".into());
-        let mut full = Vec::new();
-        for kind in [
-            TranscriptEntryKind::IncomingMessage,
-            TranscriptEntryKind::AssistantRound,
-            TranscriptEntryKind::ToolResults,
-            TranscriptEntryKind::RuntimeFailure,
-            TranscriptEntryKind::ContinuationPrompt,
-            TranscriptEntryKind::SubagentPrompt,
-            TranscriptEntryKind::SubagentAssistantRound,
-        ] {
-            let data = match kind {
-                TranscriptEntryKind::AssistantRound => serde_json::json!({
-                    "turn_id":"turn-a", "work_item_id":"work-a",
-                    "blocks":[{"type":"text","text":" first "},{"Text":{"text":"second"}}]
-                }),
-                TranscriptEntryKind::ToolResults => serde_json::json!({
-                    "turn_id":"turn-a", "refs":[{"tool_execution_id":tool.id}]
-                }),
-                _ => serde_json::json!({"turn_id":"turn-a","ignored":ignored}),
-            };
-            full.push(TranscriptEntry::new("default", kind, None, None, data));
-        }
-        let mut resident = captured(
-            full.iter()
-                .enumerate()
-                .map(|(index, entry)| {
-                    let mut record = evidence(PreparedInputEvidence::Transcript(entry.clone()));
-                    Arc::make_mut(&mut record).order_sequence = Some(index as u64);
-                    record
-                })
-                .collect(),
-        );
-        let keys = full
-            .iter()
-            .map(|entry| Key::new(Family::Transcript, &entry.id))
-            .collect::<Vec<_>>();
-        resident.windows.push(window(
-            InputWindowSelector::RecentTranscript,
-            keys.iter().rev().cloned().collect(),
-            keys.len(),
-        ));
-        resident
-            .turn_transcript_keys
-            .insert("turn-a".into(), keys.into_iter().collect());
-        let work = empty_work();
-        let state = AgentState::new("default");
-        let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 4_000_000, 8192)?;
-        let selected = {
-            let _active = phase.enter();
-            // The newest ignored entry occupies the original window slot.
-            assert!(inputs.history_transcript(1)?.is_empty());
-            let selected = inputs.history_transcript(full.len())?;
-            assert_eq!(selected, full[1..3]);
-            assert_eq!(
-                inputs.history_transcript_for_turns(&["turn-a".into()])?,
-                selected
-            );
-            selected
-        };
-        phase.finish()?;
-        drop(phase);
-        assert!(ledger.report()?.observed_bytes > 0);
-
-        let turn = TurnRecord::new("default", "turn-a", 1);
-        let render = |entries: &[TranscriptEntry]| {
-            holon_context::history::render_turn_execution_sequence(
-                &turn,
-                &[] as &[BriefRecord],
-                std::slice::from_ref(&tool),
-                entries,
-                holon_context::history::RecentTurnProjectionMode::Continuity,
-            )
-        };
-        let selected_render = holon_context::history::render_turn_execution_sequence(
-            &turn,
-            &[] as &[BriefRecord],
-            std::slice::from_ref(&tool),
-            &selected,
-            holon_context::history::RecentTurnProjectionMode::Continuity,
-        );
-        assert_eq!(render(&full), selected_render);
-        assert_eq!(selected_render.0.len(), 2);
-        let mut work = WorkItemRecord::new(
-            "default",
-            "history projection",
-            crate::types::WorkItemState::Open,
-        );
-        work.id = "work-a".into();
-        assert_eq!(
-            super::super::render_current_work_item_process_trace(
-                &work,
-                CapturedRecords::empty(),
-                CapturedRecords::empty(),
-                CapturedRecords::new(&full)
-            ),
-            super::super::render_current_work_item_process_trace(
-                &work,
-                CapturedRecords::empty(),
-                CapturedRecords::empty(),
-                CapturedRecords::new(&selected)
-            )
-        );
-        // The full owning API still rejects the same ignored source material.
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 4_000_000, 8192)?;
-        {
-            let _active = phase.enter();
-            assert!(inputs.transcript(1).is_err());
-        }
-        assert!(phase.finish().is_err());
-        drop(phase);
-        drop(selected);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn resident_full_transcript_keeps_consumed_payload_admission_and_failure_latch() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        for kind in [
-            TranscriptEntryKind::AssistantRound,
-            TranscriptEntryKind::ToolResults,
-        ] {
-            let entry = TranscriptEntry::new(
-                "default",
-                kind,
-                None,
-                None,
-                serde_json::json!(vec![serde_json::json!({"body":"retained"}); 4096]),
-            );
-            let key = Key::new(Family::Transcript, &entry.id);
-            let mut resident = captured(vec![evidence(PreparedInputEvidence::Transcript(entry))]);
-            resident.windows.push(window(
-                InputWindowSelector::RecentTranscript,
-                vec![key.clone()],
-                1,
-            ));
-            resident
-                .turn_transcript_keys
-                .insert("turn-a".into(), BTreeSet::from([key]));
-            let work = empty_work();
-            let state = AgentState::new("default");
-            let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-            let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-            for by_turn in [false, true] {
-                let phase =
-                    ResourceReadMaterial::with_test_limits(&ledger, &scope(), 64_000, 2048)?;
-                {
-                    let _active = phase.enter();
-                    let result = if by_turn {
-                        inputs.transcript_for_turns(&["turn-a".into()])
-                    } else {
-                        inputs.transcript(1)
-                    };
-                    assert!(result.is_err());
-                    assert!(crate::diagnostics::resource_io::admit_cloned_value(&"later").is_err());
-                }
-                assert!(phase.finish().is_err());
-                drop(phase);
-                assert_eq!(ledger.report()?.observed_bytes, 0);
-            }
-        }
-        Ok(())
     }
 
     #[test]
@@ -1584,48 +1339,6 @@ mod resident_tests {
     }
 
     #[test]
-    fn resident_message_existence_borrows_body_but_owned_reads_still_admit_it() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let source = message(&"large message body".repeat(16_384));
-        let resident = captured(vec![evidence(PreparedInputEvidence::Message(
-            source.clone(),
-        ))]);
-        let work = empty_work();
-        let state = AgentState::new("default");
-        let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 64_000, 2048)?;
-        {
-            let _active = phase.enter();
-            assert!(inputs.message_exists(&source.id)?);
-        }
-        phase.finish()?;
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 64_000, 2048)?;
-        {
-            let _active = phase.enter();
-            assert!(inputs
-                .message_by_id(&source.id)
-                .unwrap_err()
-                .to_string()
-                .contains("ResourceExhausted"));
-            assert!(
-                inputs.message_exists(&source.id).is_err(),
-                "failure stays latched"
-            );
-        }
-        assert!(phase.finish().is_err());
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
-    }
-
-    #[test]
     fn resident_message_existence_preserves_absence_preparation_scope_and_family() -> Result<()> {
         let work = empty_work();
         let state = AgentState::new("default");
@@ -1672,649 +1385,6 @@ mod resident_tests {
     }
 
     #[test]
-    fn resident_history_excludes_live_turn_before_owned_projection() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let source = message("current");
-        let mut current = TurnRecord::new("default", "live", 2);
-        current.input_message_ids = vec![source.id.clone()];
-        current.tool_execution_ids = vec!["unused".repeat(32_768)];
-        let prior = TurnRecord::new("default", "prior", 1);
-        let owner = TurnOwner::WorkItem {
-            work_item_id: "work".into(),
-        };
-        let mut resident = captured(vec![
-            evidence(PreparedInputEvidence::Turn(prior.clone())),
-            evidence(PreparedInputEvidence::Turn(current.clone())),
-        ]);
-        for selector in [
-            InputWindowSelector::GlobalTurns,
-            InputWindowSelector::OwnerTurns {
-                owner: owner.clone(),
-            },
-        ] {
-            resident.windows.push(window(
-                selector,
-                vec![
-                    Key::new(Family::Turn, &prior.turn_id),
-                    Key::new(Family::Turn, &current.turn_id),
-                ],
-                2,
-            ));
-        }
-        let work = empty_work();
-        let state = AgentState::new("default");
-        let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        for selected_owner in [None, Some(&owner)] {
-            let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 64_000, 2048)?;
-            {
-                let _active = phase.enter();
-                assert_eq!(
-                    inputs.history_turns(selected_owner, &source.id, 1)?,
-                    vec![prior.clone()]
-                );
-            }
-            phase.finish()?;
-            drop(phase);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
-        }
-        // The same window still refuses an owning read of the excluded body.
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 64_000, 2048)?;
-        {
-            let _active = phase.enter();
-            assert!(inputs
-                .turns(2)
-                .unwrap_err()
-                .to_string()
-                .contains("ResourceExhausted"));
-        }
-        assert!(phase.finish().is_err());
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn resident_history_families_share_one_material_owner_until_final_view() -> Result<()> {
-        use crate::{
-            diagnostics::resource_io::{self, ResourceReadMaterial},
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let source = message("shared history source");
-        let turn = TurnRecord::new("default", "shared-history", 1);
-        let brief = BriefRecord::new("default", BriefKind::Result, "shared brief", None, None);
-        let entry = TranscriptEntry::new(
-            "default",
-            TranscriptEntryKind::AssistantRound,
-            None,
-            None,
-            serde_json::json!({"text": "shared transcript", "turn_id": turn.turn_id}),
-        );
-        let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-        let origin = ResourceReadMaterial::new(&ledger, &scope())?;
-        origin.read(|| {
-            resource_io::admit_cloned_value(&(&source, &turn, &brief, &entry))?;
-            Ok(())
-        })?;
-        let mut resident = captured(vec![
-            evidence(PreparedInputEvidence::Message(source.clone())),
-            evidence(PreparedInputEvidence::Turn(turn.clone())),
-            evidence(PreparedInputEvidence::Brief(brief.clone())),
-            evidence(PreparedInputEvidence::Transcript(entry.clone())),
-        ]);
-        resident.budget_views.push(origin.guard()?);
-        resident.query_acquisition = Some(origin.clone());
-        resident.windows = vec![
-            window(
-                InputWindowSelector::GlobalTurns,
-                vec![Key::new(Family::Turn, &turn.turn_id)],
-                2,
-            ),
-            window(
-                InputWindowSelector::RecentBriefs,
-                vec![Key::new(Family::Brief, &brief.id)],
-                1,
-            ),
-            window(
-                InputWindowSelector::RecentTranscript,
-                vec![Key::new(Family::Transcript, &entry.id)],
-                1,
-            ),
-        ];
-        let work = empty_work();
-        let state = AgentState::new("default");
-        let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 64 * 1024, 1024)?;
-        let active = phase.enter();
-        let selected_message = inputs.history_message_by_id(&source.id)?.unwrap();
-        let material = inputs.history_material.borrow().clone();
-        let before = phase.finish()?;
-        let selected_turns = inputs.history_turns(None, "other-input", 1)?;
-        let selected_briefs = inputs.history_briefs(1)?;
-        let selected_brief = inputs.history_brief_by_id(&brief.id)?.unwrap();
-        let selected_transcript = inputs.history_transcript(1)?.remove(0);
-        let after = phase.finish()?;
-        assert_eq!(
-            after.0 - before.0,
-            8 * (std::mem::size_of::<ContextHistoryTurn>()
-                + 2 * std::mem::size_of::<ContextHistoryBrief>()
-                + std::mem::size_of::<ContextHistoryTranscript>()) as u64
-        );
-        assert_eq!(after.1 - before.1, 4 * 8);
-        let PreparedInputEvidence::Message(original) = &resident.records[0].record else {
-            unreachable!()
-        };
-        assert!(std::ptr::eq::<MessageEnvelope>(
-            &*selected_message,
-            original
-        ));
-        assert!(resource_io::charge_owned_metadata(u64::MAX, 0).is_err());
-        assert!(inputs.history_message_by_id(&source.id).is_err());
-        assert!(inputs.history_turns(None, "other-input", 1).is_err());
-        assert!(inputs.history_briefs(1).is_err());
-        assert!(inputs.history_transcript(1).is_err());
-        drop(active);
-        drop(inputs);
-        drop((resident, origin, phase));
-        drop((
-            selected_message,
-            selected_turns,
-            selected_briefs,
-            selected_brief,
-        ));
-        assert!(material.upgrade().is_some());
-        assert!(ledger.report()?.observed_bytes > 0);
-        assert_eq!(selected_transcript.data["text"], "shared transcript");
-        drop(selected_transcript);
-        assert!(material.upgrade().is_none());
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn resident_history_briefs_share_both_paths_at_exact_limits_until_last_holder() -> Result<()> {
-        use crate::{
-            diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let brief = BriefRecord::new(
-            "default",
-            BriefKind::Result,
-            "history-brief".repeat(8192),
-            None,
-            None,
-        );
-        let record = evidence(PreparedInputEvidence::Brief(brief.clone()));
-        let mut resident = captured(vec![record.clone()]);
-        resident.windows.push(window(
-            InputWindowSelector::RecentBriefs,
-            vec![Key::new(Family::Brief, &brief.id)],
-            1,
-        ));
-        resident
-            .unavailable
-            .insert(Key::new(Family::Brief, "absent"));
-        let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-        let origin = ResourceReadMaterial::new(&ledger, &scope())?;
-        origin.read(|| {
-            crate::diagnostics::resource_io::admit_cloned_value(&brief)?;
-            Ok(())
-        })?;
-        resident.budget_views.push(origin.guard()?);
-        resident.query_acquisition = Some(origin.clone());
-        let work = empty_work();
-        let state = AgentState::new("default");
-        for wrong_scope in [false, true] {
-            let mut invalid = record.as_ref().clone();
-            if wrong_scope {
-                invalid.locator.scope.identity_incarnation += 1;
-            } else {
-                invalid.record = PreparedInputEvidence::Message(message("wrong family"));
-            }
-            let mut invalid = captured(vec![Arc::new(invalid)]);
-            invalid.windows = resident.windows.clone();
-            let inputs = ResidentContextInputs::new(&invalid, &work, &state, &[])?;
-            assert!(inputs.history_briefs(1).is_err());
-            assert!(inputs.history_brief_by_id(&brief.id).is_err());
-        }
-        let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-        assert!(inputs.history_brief_by_id("absent")?.is_none());
-        assert!(inputs.history_brief_by_id("unprepared").is_err());
-        let header = (scope().agent_id.len() as u64 + 256) * 8;
-        let bytes = header
-            + 8 * (std::mem::size_of::<turns::HistoryTurnMaterial>()
-                + 2 * std::mem::size_of::<usize>()
-                + std::mem::size_of_val(resident.budget_views.as_slice())
-                + std::mem::size_of::<ContextHistoryBrief>()) as u64;
-        let records = 64 + 8 * (resident.budget_views.len() + 2);
-        let mut selected = Vec::new();
-        for by_id in [false, true] {
-            // The second path shares the still-live first path's material.
-            let (bytes, records) = if by_id {
-                (
-                    header + 8 * std::mem::size_of::<ContextHistoryBrief>() as u64,
-                    64 + 8,
-                )
-            } else {
-                (bytes, records)
-            };
-            let read = || -> Result<ContextHistoryBrief> {
-                if by_id {
-                    Ok(inputs.history_brief_by_id(&brief.id)?.unwrap())
-                } else {
-                    Ok(inputs.history_briefs(1)?.remove(0))
-                }
-            };
-            for (byte_limit, record_limit) in [(bytes - 1, records), (bytes, records - 1)] {
-                let phase = ResourceReadMaterial::with_test_limits(
-                    &ledger,
-                    &scope(),
-                    byte_limit,
-                    record_limit,
-                )?;
-                {
-                    let _active = phase.enter();
-                    assert!(read().is_err());
-                    assert!(read().is_err());
-                }
-                assert!(phase.finish().is_err());
-            }
-            let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), bytes, records)?;
-            selected.push(phase.read(read)?);
-            assert_eq!(phase.finish()?, (bytes, records));
-        }
-        let PreparedInputEvidence::Brief(original) = &record.record else {
-            unreachable!()
-        };
-        for item in &selected {
-            assert!(std::ptr::eq::<BriefRecord>(&**item, original));
-            assert_eq!(serde_json::to_value(item)?, serde_json::to_value(&brief)?);
-        }
-        for by_id in [false, true] {
-            let owning = ResourceReadMaterial::with_test_limits(&ledger, &scope(), bytes, records)?;
-            {
-                let _active = owning.enter();
-                if by_id {
-                    assert!(inputs.brief_by_id(&brief.id).is_err());
-                } else {
-                    assert!(inputs.briefs(1).is_err());
-                }
-                assert!(inputs.history_brief_by_id(&brief.id).is_err());
-            }
-            assert!(owning.finish().is_err());
-        }
-        drop(inputs);
-        drop((resident, record, origin));
-        assert!(ledger.report()?.observed_bytes > 0);
-        assert_eq!(selected[1].text, brief.text);
-        selected.remove(0);
-        assert!(ledger.report()?.observed_bytes > 0);
-        drop(selected);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn resident_history_tools_share_both_paths_at_exact_limits_until_last_holder() -> Result<()> {
-        use crate::{
-            diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let mut tool = project_tool_record(&tool())?;
-        tool.summary = "history-tool".repeat(8192);
-        tool.work_item_id = Some("work-tool-history".into());
-        let record = evidence(PreparedInputEvidence::ToolExecution(tool.clone()));
-        let mut same_id_message = message("same ID, different family");
-        same_id_message.id = tool.id.clone();
-        let mut resident = captured(vec![
-            record.clone(),
-            evidence(PreparedInputEvidence::Message(same_id_message)),
-        ]);
-        resident.windows.push(window(
-            InputWindowSelector::RecentTools,
-            vec![Key::new(Family::ToolExecution, &tool.id)],
-            1,
-        ));
-        resident
-            .unavailable
-            .insert(Key::new(Family::ToolExecution, "absent"));
-        let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-        let origin = ResourceReadMaterial::new(&ledger, &scope())?;
-        origin.read(|| {
-            crate::diagnostics::resource_io::admit_cloned_value(&tool)?;
-            Ok(())
-        })?;
-        resident.budget_views.push(origin.guard()?);
-        resident.query_acquisition = Some(origin.clone());
-        let work = empty_work();
-        let state = AgentState::new("default");
-        for wrong_scope in [false, true] {
-            let mut invalid = record.as_ref().clone();
-            if wrong_scope {
-                invalid.locator.scope.identity_incarnation += 1;
-            } else {
-                invalid.record = PreparedInputEvidence::Message(message("wrong family"));
-            }
-            let mut invalid = captured(vec![Arc::new(invalid)]);
-            invalid.windows = resident.windows.clone();
-            let inputs = ResidentContextInputs::new(&invalid, &work, &state, &[])?;
-            assert!(inputs.history_tools(1).is_err());
-            assert!(inputs.history_tool_by_id(&tool.id).is_err());
-        }
-        let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-        assert!(inputs.history_tool_by_id("absent")?.is_none());
-        assert!(inputs.history_tool_by_id("unprepared").is_err());
-        let header = (scope().agent_id.len() as u64 + 256) * 8;
-        let bytes = header
-            + 8 * (std::mem::size_of::<turns::HistoryTurnMaterial>()
-                + 2 * std::mem::size_of::<usize>()
-                + std::mem::size_of_val(resident.budget_views.as_slice())
-                + std::mem::size_of::<ContextHistoryTool>()) as u64;
-        let records = 64 + 8 * (resident.budget_views.len() + 2);
-        let mut selected = Vec::new();
-        for by_id in [false, true] {
-            let (bytes, records) = if by_id {
-                (
-                    header + 8 * std::mem::size_of::<ContextHistoryTool>() as u64,
-                    64 + 8,
-                )
-            } else {
-                (bytes, records)
-            };
-            let read = || -> Result<ContextHistoryTool> {
-                if by_id {
-                    Ok(inputs.history_tool_by_id(&tool.id)?.unwrap())
-                } else {
-                    Ok(inputs.history_tools(1)?.remove(0))
-                }
-            };
-            for (byte_limit, record_limit) in [(bytes - 1, records), (bytes, records - 1)] {
-                let phase = ResourceReadMaterial::with_test_limits(
-                    &ledger,
-                    &scope(),
-                    byte_limit,
-                    record_limit,
-                )?;
-                {
-                    let _active = phase.enter();
-                    assert!(read().is_err());
-                    assert!(read().is_err());
-                }
-                assert!(phase.finish().is_err());
-            }
-            let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), bytes, records)?;
-            selected.push(phase.read(read)?);
-            assert_eq!(phase.finish()?, (bytes, records));
-        }
-        let PreparedInputEvidence::ToolExecution(original) = &record.record else {
-            unreachable!()
-        };
-        for item in &selected {
-            assert!(std::ptr::eq::<ToolContextProjection>(&**item, original));
-            assert_eq!(serde_json::to_value(item)?, serde_json::to_value(&tool)?);
-        }
-        let mut current_work =
-            WorkItemRecord::new("default", "tool history", crate::types::WorkItemState::Open);
-        current_work.id = "work-tool-history".into();
-        let expected_trace = super::super::render_current_work_item_process_trace(
-            &current_work,
-            CapturedRecords::empty(),
-            CapturedRecords::from_slice(&std::slice::from_ref(&tool)),
-            CapturedRecords::empty(),
-        );
-        assert!(expected_trace.is_some());
-        for item in &selected {
-            assert_eq!(
-                super::super::render_current_work_item_process_trace(
-                    &current_work,
-                    CapturedRecords::empty(),
-                    CapturedRecords::from_slice(&std::slice::from_ref(item)),
-                    CapturedRecords::empty(),
-                ),
-                expected_trace,
-            );
-        }
-        for by_id in [false, true] {
-            let owning = ResourceReadMaterial::with_test_limits(&ledger, &scope(), bytes, records)?;
-            {
-                let _active = owning.enter();
-                if by_id {
-                    assert!(inputs.tool_by_id(&tool.id).is_err());
-                } else {
-                    assert!(inputs.tools(1).is_err());
-                }
-                assert!(inputs.history_tool_by_id(&tool.id).is_err());
-                assert!(inputs.history_tools(1).is_err());
-            }
-            assert!(owning.finish().is_err());
-        }
-        drop(inputs);
-        drop((resident, record, origin));
-        assert!(ledger.report()?.observed_bytes > 0);
-        assert_eq!(selected[1].summary, tool.summary);
-        selected.remove(0);
-        assert!(ledger.report()?.observed_bytes > 0);
-        drop(selected);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn resident_history_shares_large_transcript_at_exact_limits_and_retains_material() -> Result<()>
-    {
-        use crate::{
-            diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let entry = TranscriptEntry::new(
-            "default",
-            TranscriptEntryKind::AssistantRound,
-            None,
-            None,
-            serde_json::json!({"text": "transcript-body".repeat(8192), "turn_id": "turn-a"}),
-        );
-        let record = evidence(PreparedInputEvidence::Transcript(entry.clone()));
-        let mut resident = captured(vec![record.clone()]);
-        resident.windows.push(window(
-            InputWindowSelector::RecentTranscript,
-            vec![Key::new(Family::Transcript, &entry.id)],
-            1,
-        ));
-        let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-        let origin = ResourceReadMaterial::new(&ledger, &scope())?;
-        origin.read(|| {
-            crate::diagnostics::resource_io::admit_cloned_value(&entry)?;
-            Ok(())
-        })?;
-        resident.budget_views.push(origin.guard()?);
-        resident.query_acquisition = Some(origin.clone());
-        let work = empty_work();
-        let state = AgentState::new("default");
-        let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-        let header = (scope().agent_id.len() as u64 + 256) * 8;
-        let bytes = header
-            + 8 * (std::mem::size_of::<turns::HistoryTurnMaterial>()
-                + 2 * std::mem::size_of::<usize>()
-                + std::mem::size_of_val(resident.budget_views.as_slice())
-                + std::mem::size_of::<ContextHistoryTranscript>()) as u64;
-        let records = 64 + 8 * (resident.budget_views.len() + 2);
-        for (byte_limit, record_limit) in [(bytes - 1, records), (bytes, records - 1)] {
-            let phase = ResourceReadMaterial::with_test_limits(
-                &ledger,
-                &scope(),
-                byte_limit,
-                record_limit,
-            )?;
-            {
-                let _active = phase.enter();
-                assert!(inputs.history_transcript(1).is_err());
-                assert!(inputs.history_transcript(1).is_err());
-            }
-            assert!(phase.finish().is_err());
-        }
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), bytes, records)?;
-        let selected = {
-            let _active = phase.enter();
-            inputs.history_transcript(1)?
-        };
-        assert_eq!(phase.finish()?, (bytes, records));
-        assert_eq!(selected, vec![entry.clone()]);
-        assert_eq!(serde_json::to_value(&selected)?, serde_json::json!([entry]));
-        let PreparedInputEvidence::Transcript(original) = &record.record else {
-            unreachable!()
-        };
-        assert!(std::ptr::eq::<TranscriptEntry>(&*selected[0], original));
-        let retained = selected.clone();
-        drop((selected, inputs));
-        drop((resident, record, origin, phase));
-        assert!(ledger.report()?.observed_bytes > 0);
-        assert_eq!(retained[0].data["text"].as_str().unwrap().len(), 15 * 8192);
-        drop(retained);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn resident_history_shares_large_turn_at_exact_limits_and_retains_material() -> Result<()> {
-        use crate::{
-            diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let mut turn = TurnRecord::new("default", "large-history", 1);
-        turn.tool_execution_ids = vec!["history-body".repeat(32_768)];
-        let record = evidence(PreparedInputEvidence::Turn(turn.clone()));
-        let mut resident = captured(vec![record.clone()]);
-        resident.windows.push(window(
-            InputWindowSelector::GlobalTurns,
-            vec![Key::new(Family::Turn, &turn.turn_id)],
-            2,
-        ));
-        let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-        let origin = ResourceReadMaterial::new(&ledger, &scope())?;
-        origin.read(|| {
-            crate::diagnostics::resource_io::admit_cloned_value(&turn)?;
-            Ok(())
-        })?;
-        resident.budget_views.push(origin.guard()?);
-        resident.query_acquisition = Some(origin.clone());
-        let work = empty_work();
-        let state = AgentState::new("default");
-        let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-        let header = (scope().agent_id.len() as u64 + 256) * 8;
-        let bytes = header
-            + 8 * (std::mem::size_of::<turns::HistoryTurnMaterial>()
-                + 2 * std::mem::size_of::<usize>()
-                + std::mem::size_of_val(resident.budget_views.as_slice())
-                + std::mem::size_of::<ContextHistoryTurn>()) as u64;
-        let records = 64 + 8 * (resident.budget_views.len() + 2);
-        for (byte_limit, record_limit) in [(bytes - 1, records), (bytes, records - 1)] {
-            let phase = ResourceReadMaterial::with_test_limits(
-                &ledger,
-                &scope(),
-                byte_limit,
-                record_limit,
-            )?;
-            {
-                let _active = phase.enter();
-                assert!(inputs.history_turns(None, "other-input", 1).is_err());
-            }
-            assert!(phase.finish().is_err());
-        }
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), bytes, records)?;
-        let selected = {
-            let _active = phase.enter();
-            inputs.history_turns(None, "other-input", 1)?
-        };
-        assert_eq!(phase.finish()?, (bytes, records));
-        assert_eq!(selected, vec![turn]);
-        let PreparedInputEvidence::Turn(original) = &record.record else {
-            unreachable!()
-        };
-        assert!(std::ptr::eq::<TurnRecord>(&*selected[0], original));
-        let retained = selected.clone();
-        drop((selected, inputs));
-        drop((resident, record, origin, phase));
-        assert!(ledger.report()?.observed_bytes > 0);
-        assert_eq!(retained[0].tool_execution_ids[0].len(), 12 * 32_768);
-        drop(retained);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn resident_history_message_shares_body_at_exact_limits_until_last_holder() -> Result<()> {
-        use crate::{
-            diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let source = message(&format!("{}\n\"汉🦀\\\\", "history-message".repeat(32_768)));
-        let id = source.id.clone();
-        let record = evidence(PreparedInputEvidence::Message(source));
-        let mut resident = captured(vec![record.clone()]);
-        let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-        let origin = ResourceReadMaterial::new(&ledger, &scope())?;
-        origin.read(|| {
-            crate::diagnostics::resource_io::admit_cloned_value(&record.record)?;
-            Ok(())
-        })?;
-        resident.budget_views.push(origin.guard()?);
-        resident.query_acquisition = Some(origin.clone());
-        let work = empty_work();
-        let state = AgentState::new("default");
-        let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-        let header = (scope().agent_id.len() as u64 + 256) * 8;
-        let bytes = header
-            + 8 * (std::mem::size_of::<turns::HistoryTurnMaterial>()
-                + 2 * std::mem::size_of::<usize>()
-                + std::mem::size_of_val(resident.budget_views.as_slice())
-                + std::mem::size_of::<ContextHistoryMessage>()) as u64;
-        let records = 64 + 8 * (resident.budget_views.len() + 2);
-        for (byte_limit, record_limit) in [(bytes - 1, records), (bytes, records - 1)] {
-            let phase = ResourceReadMaterial::with_test_limits(
-                &ledger,
-                &scope(),
-                byte_limit,
-                record_limit,
-            )?;
-            {
-                let _active = phase.enter();
-                assert!(inputs.history_message_by_id(&id).is_err());
-            }
-            assert!(phase.finish().is_err());
-        }
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), bytes, records)?;
-        let selected = {
-            let _active = phase.enter();
-            inputs
-                .history_message_by_id(&id)?
-                .expect("prepared message")
-        };
-        assert_eq!(phase.finish()?, (bytes, records));
-        let PreparedInputEvidence::Message(original) = &record.record else {
-            unreachable!()
-        };
-        assert!(std::ptr::eq::<MessageEnvelope>(&*selected, original));
-        let owning = ResourceReadMaterial::with_test_limits(&ledger, &scope(), bytes, records)?;
-        {
-            let _active = owning.enter();
-            assert!(inputs.message_by_id(&id).is_err());
-        }
-        assert!(owning.finish().is_err());
-        drop(owning);
-        let retained = selected.clone();
-        drop((selected, inputs));
-        drop((resident, record, origin, phase));
-        assert!(ledger.report()?.observed_bytes > 0);
-        assert_eq!(retained.id, id);
-        drop(retained);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
-    }
-
-    #[test]
     fn resident_history_message_keeps_absence_scope_and_family_fences() -> Result<()> {
         let source = message("history");
         let id = source.id.clone();
@@ -2340,540 +1410,6 @@ mod resident_tests {
         Ok(())
     }
 
-    #[test]
-    fn history_trigger_existence_preserves_canonical_assignment_without_body_copy() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let mut source = message(&"unneeded trigger body".repeat(16_384));
-        source.turn_id = Some("incorrect-message-hint".into());
-        let mut turn = TurnRecord::new("default", "canonical-turn", 1);
-        turn.input_message_ids = vec![source.id.clone()];
-        turn.trigger = Some(crate::types::TurnTriggerSummary::from_message(&source));
-        let work = empty_work();
-        let state = AgentState::new("default");
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        for (present, assignment, valid) in [
-            (true, Some("canonical-turn"), true),
-            (true, Some("another-turn"), false),
-            (true, None, false),
-            (false, Some("another-turn"), true),
-        ] {
-            let mut resident = captured(if present {
-                vec![evidence(PreparedInputEvidence::Message(source.clone()))]
-            } else {
-                Vec::new()
-            });
-            if !present {
-                resident
-                    .unavailable
-                    .insert(Key::new(Family::Message, &source.id));
-            }
-            Arc::make_mut(&mut resident.message_turn_keys)
-                .insert(source.id.clone(), assignment.map(str::to_owned));
-            let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-            let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 64_000, 2048)?;
-            {
-                let _active = phase.enter();
-                let observations = crate::context::snapshot::HistoryObservations::capture_inputs(
-                    &inputs,
-                    std::slice::from_ref(&turn),
-                    &[] as &[BriefRecord],
-                    std::slice::from_ref(&source),
-                )?;
-                assert_eq!(observations.trigger_summary_valid(&turn), valid);
-                assert_eq!(
-                    observations.assigned_turn_for_message(&source.id),
-                    if present { assignment } else { None },
-                );
-            }
-            phase.finish()?;
-            drop(phase);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn resident_execution_attempt_lookup_admits_only_the_selected_activation() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits,
-            diagnostics::resource_io::{cloned_value_material, ResourceReadMaterial},
-            domain::execution_protocol::*,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let current = ExecutionAttempt {
-            attempt_id: "current-activation".into(),
-            agent_id: "default".into(),
-            source_message_id: Some("current-message".into()),
-            input_projection: None,
-            source: ExecutionSource {
-                identity: ExecutionSourceIdentity::QueueMessage {
-                    message_id: "current-message".into(),
-                },
-                generation: 1,
-            },
-            binding: ExecutionBinding::AgentLifecycle {
-                agent_id: "default".into(),
-            },
-            provenance: ExecutionProvenance {
-                origin: ExecutionOrigin::Operator,
-                trust: ExecutionTrust::OperatorInstruction,
-                priority: ExecutionPriority::Normal,
-                correlation_id: None,
-                causation_id: None,
-            },
-            admitted_fences: AdmittedFences {
-                source_revision: 1,
-                work_item_source_revision: None,
-                work_item_generation: None,
-                rejoin: None,
-                agent_control_revision: 1,
-                host_registry_revision: 1,
-            },
-            state: ExecutionAttemptState::Open,
-            run_id: Some("current-run".into()),
-            turn_id: Some("current-turn".into()),
-            recovery_of_attempt_id: None,
-            terminal_outcome_id: None,
-            admitted_at: "2026-10-28T00:00:00Z".into(),
-            terminal_at: None,
-        };
-        let mut old = current.clone();
-        old.attempt_id = "retained-activation".into();
-        old.source_message_id = Some("retained-message".into());
-        old.source.identity = ExecutionSourceIdentity::QueueMessage {
-            message_id: "retained-message".into(),
-        };
-        old.input_projection = Some(crate::types::IdleInputBatchItem {
-            message_id: "retained-message".into(),
-            source_ref: "message:retained-message".into(),
-            rendered: "retained recovery material".repeat(16_384),
-        });
-        old.state = ExecutionAttemptState::Interrupted;
-        old.terminal_outcome_id = Some("retained-outcome".into());
-        old.terminal_at = Some(old.admitted_at.clone());
-        let selected = PreparedInputEvidence::Attempt(current.clone());
-        let mut resident = captured(vec![
-            evidence(selected.clone()),
-            evidence(PreparedInputEvidence::Attempt(old.clone())),
-            evidence(PreparedInputEvidence::Outcome(ExecutionOutcomeRecord {
-                outcome_id: "retained-outcome".into(),
-                attempt_id: old.attempt_id.clone(),
-                outcome: ExecutionOutcome::Conversation(ConversationOutcome::Interrupted {
-                    reason: "retained recovery lineage".into(),
-                }),
-                created_at: old.admitted_at,
-            })),
-        ]);
-        resident
-            .unavailable
-            .insert(Key::new(Family::Attempt, "pruned"));
-        // The retained partition is valid; only its unnecessary owning copy fails.
-        assert_invariants(&resident.protocol_state()?).map_err(anyhow::Error::msg)?;
-        let work = empty_work();
-        let state = AgentState::new("default");
-        let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let phase = ResourceReadMaterial::new(&ledger, &scope())?;
-        let base = phase.finish()?;
-        drop(phase);
-        let (bytes, records) = cloned_value_material(&selected)?;
-        let exact = (base.0 + 8 * bytes as u64, base.1 + 8 * records);
-        for limits in [exact, (exact.0 - 1, exact.1), (exact.0, exact.1 - 1)] {
-            let phase =
-                ResourceReadMaterial::with_test_limits(&ledger, &scope(), limits.0, limits.1)?;
-            {
-                let _active = phase.enter();
-                let result = inputs.execution_attempt_by_id("default", &current.attempt_id);
-                if limits == exact {
-                    assert_eq!(result?, Some(current.clone()));
-                    assert_eq!(phase.finish()?, exact);
-                } else {
-                    assert!(result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("ResourceExhausted"));
-                    assert!(inputs
-                        .execution_attempt_by_id("default", &current.attempt_id)
-                        .is_err());
-                    assert!(phase.finish().is_err());
-                }
-            }
-            drop(phase);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
-        }
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), exact.0, exact.1)?;
-        {
-            let _active = phase.enter();
-            assert!(inputs
-                .execution_protocol_state("default")
-                .unwrap_err()
-                .to_string()
-                .contains("ResourceExhausted"));
-        }
-        assert!(phase.finish().is_err());
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        assert!(inputs
-            .execution_attempt_by_id("default", "pruned")?
-            .is_none());
-        assert!(inputs
-            .execution_attempt_by_id("default", "unprepared")
-            .unwrap_err()
-            .downcast_ref::<InputEvidenceReadError>()
-            .is_some());
-        assert!(inputs
-            .execution_attempt_by_id("other-agent", &current.attempt_id)
-            .is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn resident_non_recovery_source_preserves_exact_material_and_scope() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let resident = captured(Vec::new());
-        let work = empty_work();
-        let state = AgentState::new("default");
-        let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let phase = ResourceReadMaterial::new(&ledger, &scope())?;
-        let exact = phase.finish()?;
-        drop(phase);
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), exact.0, exact.1)?;
-        {
-            let _active = phase.enter();
-            assert!(inputs
-                .recovery_source(&message("ordinary input"))?
-                .is_none());
-            let mut other = message("out-of-scope input");
-            other.agent_id = "other-agent".into();
-            assert!(inputs.recovery_source(&other).is_err());
-            assert_eq!(phase.finish()?, exact);
-        }
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn ordinary_input_projection_uses_original_phase_remainder_before_copy() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits,
-            diagnostics::resource_io::{charge_owned_metadata, ResourceReadMaterial},
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let original = message(&"body".repeat(2048));
-        let captured = captured(vec![evidence(PreparedInputEvidence::Message(
-            original.clone(),
-        ))]);
-        let state = AgentState::new("default");
-        let work = empty_work();
-        let inputs = ResidentContextInputs::new(&captured, &work, &state, &[])?;
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-
-        for window in [false, true] {
-            // Both paths fit with the same limits and an unconsumed allowance.
-            let phase =
-                ResourceReadMaterial::with_test_limits(&ledger, &scope(), 1_000_000, 65_536)?;
-            {
-                let _active = phase.enter();
-                assert_eq!(inputs.message_by_id(&original.id)?, Some(original.clone()));
-                assert_eq!(
-                    inputs
-                        .records(captured.records.clone(), |record| Some(record.clone()))?
-                        .len(),
-                    1
-                );
-            }
-            phase.finish()?;
-            drop(phase);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
-
-            let phase =
-                ResourceReadMaterial::with_test_limits(&ledger, &scope(), 1_000_000, 65_536)?;
-            let copied = std::cell::Cell::new(false);
-            {
-                let _active = phase.enter();
-                charge_owned_metadata(100_000, 0)?;
-                let project = |record: &PreparedInputEvidence| {
-                    copied.set(true);
-                    Some(record.clone())
-                };
-                let result = if window {
-                    inputs
-                        .records(captured.records.clone(), project)
-                        .map(|_| ())
-                } else {
-                    inputs
-                        .by_id(Family::Message, &original.id, project)
-                        .map(|_| ())
-                };
-                assert!(result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("ResourceExhausted"));
-            }
-            assert!(
-                !copied.get(),
-                "projection must not allocate before admission"
-            );
-            assert!(phase.finish().is_err());
-            drop(phase);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
-        }
-        // Normal and missing-key behavior remains available without a phase.
-        assert_eq!(inputs.message_by_id(&original.id)?, Some(original));
-        assert!(inputs.message_by_id("missing").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn history_assignment_batch_uses_one_exact_owning_envelope_and_keeps_absence_proof(
-    ) -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits,
-            diagnostics::resource_io::{cloned_value_material, ResourceReadMaterial},
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let work = empty_work();
-        let state = AgentState::new("default");
-        let mut resident = captured(Vec::new());
-        let mut expected = std::collections::BTreeMap::new();
-        for index in 0..16 {
-            let mut source = message("assignment body is never copied");
-            source.id = format!("assignment-{index}");
-            source.turn_id = Some("untrusted-hint".into());
-            resident
-                .records
-                .push(evidence(PreparedInputEvidence::Message(source.clone())));
-            let assignment = (index % 2 == 0).then(|| format!("canonical-turn-{index}"));
-            Arc::make_mut(&mut resident.message_turn_keys)
-                .insert(source.id.clone(), assignment.clone());
-            expected.insert(source.id, assignment);
-        }
-        resident
-            .unavailable
-            .insert(Key::new(Family::Message, "pruned"));
-        expected.insert("pruned".into(), None);
-        let ids = expected.keys().cloned().collect::<BTreeSet<_>>();
-        let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 1_000_000, 65_536)?;
-        let base = phase.finish()?;
-        drop(phase);
-        let (bytes, records) = cloned_value_material(&expected)?;
-        let phase = ResourceReadMaterial::with_test_limits(
-            &ledger,
-            &scope(),
-            base.0 + 8 * bytes as u64,
-            base.1 + 8 * records,
-        )?;
-        {
-            let _active = phase.enter();
-            assert_eq!(inputs.history_message_assignments(ids.clone())?, expected);
-            assert_eq!(
-                phase.finish()?,
-                (base.0 + 8 * bytes as u64, base.1 + 8 * records)
-            );
-            assert!(inputs.history_message_assignments(ids.clone()).is_err());
-        }
-        assert!(phase.finish().is_err());
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-
-        drop(inputs);
-        let mut incomplete = resident;
-        Arc::make_mut(&mut incomplete.message_turn_keys).remove("assignment-0");
-        let inputs = ResidentContextInputs::new(&incomplete, &work, &state, &[])?;
-        let error = inputs.history_message_assignments(ids).unwrap_err();
-        assert!(matches!(
-            error.downcast_ref(),
-            Some(
-                crate::runtime::resident_input_evidence::InputEvidenceReadError::NeedsPreparation(
-                    _
-                )
-            )
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn history_assignment_views_share_canonical_metadata_and_final_material() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let source = message("selected assignment");
-        let hidden = message("unselected assignment");
-        let mut resident = captured(vec![
-            evidence(PreparedInputEvidence::Message(source.clone())),
-            evidence(PreparedInputEvidence::Message(hidden.clone())),
-        ]);
-        Arc::make_mut(&mut resident.message_turn_keys)
-            .insert(source.id.clone(), Some("canonical-turn".repeat(4096)));
-        Arc::make_mut(&mut resident.message_turn_keys).insert(hidden.id.clone(), None);
-        resident
-            .unavailable
-            .insert(Key::new(Family::Message, "pruned"));
-        Arc::make_mut(&mut resident.message_turn_keys)
-            .insert("pruned".into(), Some("stale-pruned-assignment".into()));
-        let work = empty_work();
-        let state = AgentState::new("default");
-        let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-        let ids = [source.id.as_str(), "pruned", source.id.as_str()];
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 1_000_000, 8192)?;
-        let limits = {
-            let _active = phase.enter();
-            let first = inputs.history_assignment_view(ids.into_iter())?;
-            let second = inputs.history_assignment_view(ids.into_iter())?;
-            assert!(std::ptr::eq(
-                first.get(&source.id).unwrap(),
-                second.get(&source.id).unwrap()
-            ));
-            phase.finish()?
-        };
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), limits.0, limits.1)?;
-        let active = phase.enter();
-        let first = inputs.history_assignment_view(ids.into_iter())?;
-        let second = inputs.history_assignment_view(ids.into_iter())?;
-        assert!(std::ptr::eq(
-            first.get(&source.id).unwrap(),
-            resident.message_turn_keys.get(&source.id).unwrap()
-        ));
-        assert_eq!(first.get("pruned"), Some(&None));
-        assert!(first.get(&hidden.id).is_none());
-        assert_eq!(
-            serde_json::to_value(&first)?,
-            serde_json::json!({
-                source.id.clone(): resident.message_turn_keys[&source.id],
-                "pruned": null
-            })
-        );
-        assert_eq!(phase.finish()?, limits);
-        assert!(inputs.history_assignment_view(ids.into_iter()).is_err());
-        assert!(inputs.history_assignment_view(ids.into_iter()).is_err());
-        drop(active);
-        drop(phase);
-        drop(first);
-        assert!(ledger.report()?.observed_bytes > 0);
-        assert!(second.get(&source.id).unwrap().is_some());
-        drop(second);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-
-        // A second phase must retain its own selectors, even when the source
-        // material owner was created by the first history window.
-        let first_phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 100_000, 8192)?;
-        let first = first_phase.read(|| inputs.history_assignment_view(ids.into_iter()))?;
-        let second_phase =
-            ResourceReadMaterial::with_test_limits(&ledger, &scope(), 100_000, 8192)?;
-        let second = second_phase.read(|| inputs.history_assignment_view(ids.into_iter()))?;
-        let retained = ledger.report()?.observed_bytes;
-        drop(second_phase);
-        assert_eq!(ledger.report()?.observed_bytes, retained);
-        drop(first_phase);
-        drop(inputs);
-        drop(resident);
-        drop(first);
-        let last = second.clone();
-        drop(second);
-        assert_eq!(ledger.report()?.observed_bytes, retained);
-        assert!(last.get(&source.id).unwrap().is_some());
-        drop(last);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-
-        let mut incomplete = captured(vec![evidence(PreparedInputEvidence::Message(
-            source.clone(),
-        ))]);
-        let inputs = ResidentContextInputs::new(&incomplete, &work, &state, &[])?;
-        let error = inputs
-            .history_assignment_view([source.id.as_str()].into_iter())
-            .unwrap_err();
-        assert!(error
-            .downcast_ref::<crate::runtime::resident_input_evidence::InputEvidenceReadError>()
-            .is_some());
-        drop(inputs);
-        Arc::make_mut(&mut incomplete.message_turn_keys).insert(source.id.clone(), None);
-        Arc::make_mut(&mut incomplete.records[0])
-            .locator
-            .scope
-            .identity_incarnation += 1;
-        let inputs = ResidentContextInputs::new(&incomplete, &work, &state, &[])?;
-        assert!(inputs
-            .history_assignment_view([source.id.as_str()].into_iter())
-            .is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn ordinary_input_lookup_and_assignment_admit_borrowed_ids() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let original = message("assignment");
-        let mut captured = captured(vec![evidence(PreparedInputEvidence::Message(
-            original.clone(),
-        ))]);
-        Arc::make_mut(&mut captured.message_turn_keys)
-            .insert(original.id.clone(), Some("turn".repeat(16_384)));
-        captured
-            .unavailable
-            .insert(Key::new(Family::Message, "absent"));
-        let state = AgentState::new("default");
-        let work = empty_work();
-        let inputs = ResidentContextInputs::new(&captured, &work, &state, &[])?;
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 4096, 64)?;
-        let baseline = phase.finish()?;
-        {
-            let _active = phase.enter();
-            inputs.inspect_assigned_turn(&original.id, |assignment| {
-                let expected = captured.message_turn_keys[&original.id].as_deref().unwrap();
-                assert!(std::ptr::eq(assignment.unwrap(), expected));
-            })?;
-            assert!(inputs.inspect_assigned_turn("absent", |value| value.is_none())?);
-        }
-        assert_eq!(phase.finish()?, baseline);
-        drop(phase);
-        assert!(inputs.inspect_assigned_turn("unprepared", |_| ()).is_err());
-        let huge_id = "missing".repeat(16_384);
-        for assignment in [false, true] {
-            let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 100_000, 65_536)?;
-            {
-                let _active = phase.enter();
-                let result = if assignment {
-                    inputs.assigned_turn_for_message(&original.id)
-                } else {
-                    inputs.message_by_id(&huge_id).map(|_| None)
-                };
-                assert!(result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("ResourceExhausted"));
-            }
-            assert!(phase.finish().is_err());
-            {
-                let _active = phase.enter();
-                assert!(inputs.inspect_assigned_turn(&original.id, |_| ()).is_err());
-            }
-            drop(phase);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
-        }
-        assert_eq!(
-            inputs.assigned_turn_for_message(&original.id)?,
-            captured.message_turn_keys[&original.id]
-        );
-        Ok(())
-    }
-
     fn tool() -> ToolExecutionRecord {
         ToolExecutionRecord {
             id: "tool-large-output".into(),
@@ -2893,125 +1429,6 @@ mod resident_tests {
             call_binding: None,
             invocation_surface: None,
         }
-    }
-
-    #[test]
-    fn idle_batch_projection_borrows_absence_and_admits_only_the_selected_batch() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits,
-            diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-            types::{IdleInputBatchItem, IdleInputBatchRecord},
-        };
-        let mut absent = TurnRecord::new("default", "absent-batch", 1);
-        absent.input_message_ids = vec!["unrelated".repeat(64 * 1024)];
-        let mut present = absent.clone();
-        present.turn_id = "present-batch".into();
-        present.idle_input_batch = Some(IdleInputBatchRecord {
-            anchor_message_id: "anchor".into(),
-            activation_id: None,
-            sender_agent_id: "sender".into(),
-            cutoff: chrono::Utc::now(),
-            max_items: 1,
-            max_bytes: 1024,
-            rendered_bytes: 5,
-            items: vec![IdleInputBatchItem {
-                message_id: "message".into(),
-                source_ref: "source".into(),
-                rendered: "hello".into(),
-            }],
-        });
-        let mut large = present.clone();
-        large.turn_id = "large-batch".into();
-        large.idle_input_batch.as_mut().unwrap().items[0].rendered = "x".repeat(64 * 1024);
-        let mut resident = captured(vec![
-            evidence(PreparedInputEvidence::Turn(absent)),
-            evidence(PreparedInputEvidence::Turn(present.clone())),
-            evidence(PreparedInputEvidence::Turn(large)),
-        ]);
-        resident
-            .unavailable
-            .insert(Key::new(Family::Turn, "pruned"));
-        let work = empty_work();
-        let state = AgentState::new("default");
-        let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let header_only = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 4096, 64)?;
-        let baseline = header_only.finish()?;
-        {
-            let _active = header_only.enter();
-            assert_eq!(inputs.idle_input_batch_for_turn("absent-batch")?, None);
-            assert_eq!(inputs.idle_input_batch_for_turn("pruned")?, None);
-        }
-        assert_eq!(header_only.finish()?, baseline);
-        drop(header_only);
-        let (bytes, records) = crate::diagnostics::resource_io::cloned_value_material(
-            present.idle_input_batch.as_ref().unwrap(),
-        )?;
-        let exact = (
-            baseline.0 + 8 * u64::try_from(bytes)?,
-            baseline.1 + 8 * records,
-        );
-        for (byte_limit, record_limit) in [(exact.0 - 1, exact.1), (exact.0, exact.1 - 1)] {
-            let phase = ResourceReadMaterial::with_test_limits(
-                &ledger,
-                &scope(),
-                byte_limit,
-                record_limit,
-            )?;
-            {
-                let _active = phase.enter();
-                assert!(inputs.idle_input_batch_for_turn("present-batch").is_err());
-                assert!(inputs.idle_input_batch_for_turn("absent-batch").is_err());
-            }
-            assert!(phase.finish().is_err());
-        }
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), exact.0, exact.1)?;
-        {
-            let _active = phase.enter();
-            assert_eq!(
-                inputs.idle_input_batch_for_turn("present-batch")?,
-                present.idle_input_batch
-            );
-            assert_eq!(phase.finish()?, exact);
-            let error = inputs.idle_input_batch_for_turn("unprepared").unwrap_err();
-            assert!(error.to_string().contains("ResourceExhausted"));
-            assert!(inputs.turn_by_id("present-batch").is_err());
-            assert!(inputs.idle_input_batch_for_turn("absent-batch").is_err());
-        }
-        assert!(phase.finish().is_err());
-        drop(phase);
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), exact.0, exact.1)?;
-        {
-            let _active = phase.enter();
-            let error = inputs.idle_input_batch_for_turn("unprepared").unwrap_err();
-            assert!(matches!(
-                error.downcast_ref::<
-                    crate::runtime::resident_input_evidence::InputEvidenceReadError,
-                >(),
-                Some(crate::runtime::resident_input_evidence::InputEvidenceReadError::NeedsPreparation(key))
-                    if key == &Key::new(Family::Turn, "unprepared")
-            ));
-        }
-        phase.finish()?;
-        drop(phase);
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), exact.0, exact.1)?;
-        {
-            let _active = phase.enter();
-            assert!(inputs.idle_input_batch_for_turn("large-batch").is_err());
-            assert!(inputs.idle_input_batch_for_turn("pruned").is_err());
-        }
-        assert!(phase.finish().is_err());
-        drop(phase);
-        drop(inputs);
-        Arc::make_mut(&mut resident.records[0])
-            .locator
-            .scope
-            .identity_incarnation += 1;
-        let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-        assert!(inputs.idle_input_batch_for_turn("absent-batch").is_err());
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
     }
 
     #[test]
@@ -3323,194 +1740,6 @@ mod resident_tests {
     }
 
     #[test]
-    fn resident_brief_text_borrows_sources_before_projecting() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let mut source = message("exact incoming body");
-        source.origin = MessageOrigin::Operator {
-            actor_id: None,
-            actor_display_name: Some("unused metadata".repeat(16_384)),
-        };
-        let transcript = TranscriptEntry::new(
-            "default",
-            TranscriptEntryKind::IncomingMessage,
-            None,
-            Some(source.id.clone()),
-            serde_json::json!({"body":{"text":"stale".repeat(16_384)}}),
-        );
-        let mut brief = BriefRecord::new(
-            "default",
-            BriefKind::Result,
-            "unused fallback".repeat(16_384),
-            None,
-            None,
-        );
-        brief.content_source = BriefContentSource::TranscriptEntry {
-            entry_id: transcript.id.clone(),
-            relation: BriefContentSourceRelation::Finalizes,
-        };
-        let resident = captured(vec![
-            evidence(PreparedInputEvidence::Transcript(transcript)),
-            evidence(PreparedInputEvidence::Message(source)),
-        ]);
-        let work = empty_work();
-        let state = AgentState::new("default");
-        let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 64_000, 2048)?;
-        {
-            let _active = phase.enter();
-            assert_eq!(
-                super::super::resolved_brief_text_from_inputs(&inputs, &brief)?,
-                "exact incoming body"
-            );
-            assert_eq!(
-                inputs.history_brief_text(&brief)?.as_str(),
-                "exact incoming body"
-            );
-        }
-        phase.finish()?;
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn resident_history_brief_text_retains_single_source_and_material() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        for source_kind in ["transcript", "message", "inline", "missing", "blank"] {
-            let incoming = matches!(source_kind, "message" | "blank");
-            let uses_fallback = matches!(source_kind, "inline" | "missing" | "blank");
-            let body = " selected é\n".repeat(16_384);
-            let source = message(if source_kind == "blank" {
-                " \n "
-            } else {
-                &body
-            });
-            let transcript = TranscriptEntry::new(
-                "default",
-                if incoming {
-                    TranscriptEntryKind::IncomingMessage
-                } else {
-                    TranscriptEntryKind::AssistantRound
-                },
-                None,
-                incoming.then(|| source.id.clone()),
-                serde_json::json!({"blocks":[
-                    {"type":"tool_call","text":"ignored"},
-                    {"type":"text","Text":{"text":body},"text":"not selected"}]}),
-            );
-            let mut brief = BriefRecord::new("default", BriefKind::Result, "fallback", None, None);
-            if source_kind != "inline" {
-                brief.content_source = BriefContentSource::TranscriptEntry {
-                    entry_id: transcript.id.clone(),
-                    relation: BriefContentSourceRelation::Finalizes,
-                };
-            }
-            let mut records = Vec::new();
-            if uses_fallback {
-                brief.text = body.clone();
-                records.push(evidence(PreparedInputEvidence::Brief(brief.clone())));
-            }
-            if source_kind != "inline" {
-                if incoming {
-                    records.push(evidence(PreparedInputEvidence::Message(source)));
-                }
-                if source_kind != "missing" {
-                    records.push(evidence(PreparedInputEvidence::Transcript(
-                        transcript.clone(),
-                    )));
-                }
-            }
-            let mut resident = captured(records);
-            if source_kind == "missing" {
-                resident
-                    .unavailable
-                    .insert(Key::new(Family::Transcript, &transcript.id));
-            }
-            let weak = Arc::downgrade(&resident.records[0]);
-            let original = brief_text::borrowed_text(&resident.records[0].record)
-                .expect("single selected text")
-                .as_ptr();
-            let work = empty_work();
-            let state = AgentState::new("default");
-            let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-            if uses_fallback {
-                let mut changed = brief.clone();
-                changed.text.push_str(" changed");
-                assert!(inputs.history_brief_text(&changed).is_err());
-                changed = brief.clone();
-                changed.content_source = BriefContentSource::TranscriptEntry {
-                    entry_id: "unprepared".into(),
-                    relation: BriefContentSourceRelation::Finalizes,
-                };
-                assert!(inputs.history_brief_text(&changed).is_err());
-            }
-            for index in 0..resident.records.len() {
-                for wrong_scope in [false, true] {
-                    let mut invalid = (*resident.records[index]).clone();
-                    if wrong_scope {
-                        invalid.locator.scope.identity_incarnation += 1;
-                    } else {
-                        invalid.record =
-                            if matches!(invalid.record, PreparedInputEvidence::Brief(_)) {
-                                PreparedInputEvidence::Message(message("wrong family"))
-                            } else {
-                                PreparedInputEvidence::Brief(brief.clone())
-                            };
-                    }
-                    let mut records = resident.records.clone();
-                    records[index] = Arc::new(invalid);
-                    let invalid = captured(records);
-                    let inputs = ResidentContextInputs::new(&invalid, &work, &state, &[])?;
-                    assert!(inputs.history_brief_text(&brief).is_err());
-                }
-            }
-            let unprepared = captured(Vec::new());
-            assert!(ResidentContextInputs::new(&unprepared, &work, &state, &[])?
-                .history_brief_text(&brief)
-                .is_err());
-            let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-            let bytes = (scope().agent_id.len() as u64 + 256) * 8
-                + 8 * (std::mem::size_of::<turns::HistoryTurnMaterial>()
-                    + 2 * std::mem::size_of::<usize>()
-                    + std::mem::size_of::<ContextHistoryBriefText>()) as u64;
-            let records = 64 + 8 * 2;
-            for (bytes, records) in [(bytes - 1, records), (bytes, records - 1)] {
-                let phase =
-                    ResourceReadMaterial::with_test_limits(&ledger, &scope(), bytes, records)?;
-                {
-                    let _active = phase.enter();
-                    assert!(inputs.history_brief_text(&brief).is_err());
-                    assert!(inputs.history_brief_text(&brief).is_err());
-                }
-                assert!(phase.finish().is_err());
-            }
-            let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), bytes, records)?;
-            let text = phase.read(|| inputs.history_brief_text(&brief))?;
-            assert_eq!(phase.finish()?, (bytes, records));
-            assert_eq!(text.as_str().as_ptr(), original);
-            assert_eq!(text.as_str(), body);
-            assert_eq!(serde_json::to_value(&text)?, serde_json::json!(body));
-            drop(inputs);
-            drop(resident);
-            drop(phase);
-            assert!(weak.upgrade().is_some());
-            assert!(ledger.report()?.observed_bytes > 0);
-            assert_eq!(text.as_str(), body);
-            drop(text);
-            assert!(weak.upgrade().is_none());
-            assert_eq!(ledger.report()?.observed_bytes, 0);
-        }
-        Ok(())
-    }
-
-    #[test]
     fn resident_history_brief_text_preserves_message_precedence() -> Result<()> {
         for (body, expected) in [
             (
@@ -3551,102 +1780,6 @@ mod resident_tests {
             assert_eq!(inputs.history_brief_text(&brief)?.as_str(), expected);
             assert_eq!(inputs.resolved_brief_text(&brief)?, expected);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn resident_history_brief_text_keeps_join_and_json_admission() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        for incoming in [false, true] {
-            let mut source = message("unused");
-            source.body = MessageBody::Json {
-                value: serde_json::json!({"selected": "large".repeat(16_384)}),
-            };
-            let mut blocks = vec![serde_json::json!({"type":"text","text":""}); 8192];
-            blocks.push(serde_json::json!({"type":"text","text":"selected"}));
-            let transcript = TranscriptEntry::new(
-                "default",
-                if incoming {
-                    TranscriptEntryKind::IncomingMessage
-                } else {
-                    TranscriptEntryKind::AssistantRound
-                },
-                None,
-                incoming.then(|| source.id.clone()),
-                serde_json::json!({"blocks":blocks}),
-            );
-            let mut brief = BriefRecord::new("default", BriefKind::Result, "fallback", None, None);
-            brief.content_source = BriefContentSource::TranscriptEntry {
-                entry_id: transcript.id.clone(),
-                relation: BriefContentSourceRelation::Finalizes,
-            };
-            let mut records = vec![evidence(PreparedInputEvidence::Transcript(transcript))];
-            if incoming {
-                records.push(evidence(PreparedInputEvidence::Message(source)));
-            }
-            let resident = captured(records);
-            let work = empty_work();
-            let state = AgentState::new("default");
-            let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-            let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-            let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 64_000, 2048)?;
-            {
-                let _active = phase.enter();
-                assert!(inputs
-                    .history_brief_text(&brief)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("ResourceExhausted"));
-                assert!(inputs.history_brief_text(&brief).is_err());
-            }
-            assert!(phase.finish().is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn resident_brief_text_rejects_body_before_copy_without_fallback() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let source = message(&"selected body".repeat(16_384));
-        let transcript = TranscriptEntry::new(
-            "default",
-            TranscriptEntryKind::IncomingMessage,
-            None,
-            Some(source.id.clone()),
-            serde_json::json!({"body":{"text":"stale"}}),
-        );
-        let mut brief = BriefRecord::new("default", BriefKind::Result, "fallback", None, None);
-        brief.content_source = BriefContentSource::TranscriptEntry {
-            entry_id: transcript.id.clone(),
-            relation: BriefContentSourceRelation::Finalizes,
-        };
-        let resident = captured(vec![
-            evidence(PreparedInputEvidence::Transcript(transcript)),
-            evidence(PreparedInputEvidence::Message(source)),
-        ]);
-        let work = empty_work();
-        let state = AgentState::new("default");
-        let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 64_000, 2048)?;
-        {
-            let _active = phase.enter();
-            let error = inputs.resolved_brief_text(&brief).unwrap_err();
-            assert!(error.to_string().contains("ResourceExhausted"));
-            assert!(
-                inputs.resolved_brief_text(&brief).is_err(),
-                "failure must stay latched"
-            );
-        }
-        assert!(phase.finish().is_err());
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
 
@@ -3720,112 +1853,6 @@ mod resident_tests {
             .unwrap_err()
             .to_string()
             .contains("scope mismatch"));
-        Ok(())
-    }
-
-    #[test]
-    fn resident_brief_transcript_projection_ignores_non_text_structure() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let ignored = serde_json::json!(vec![serde_json::json!({"detail":"unused"}); 4096]);
-        for (kind, data, expected) in [
-            (
-                TranscriptEntryKind::AssistantRound,
-                serde_json::json!({"ignored":ignored,"blocks":[
-                    {"type":"text","text":""},
-                    {"type":"tool_call","output":ignored},
-                    {"type":"text","Text":{"text":"é\nfirst"},"text":"not selected"},
-                    {"type":"text","text":""},
-                    {"type":"text","text":"second"},
-                    {"type":"text","text":""}]}),
-                " é\nfirst  second ",
-            ),
-            (
-                TranscriptEntryKind::RuntimeFailure,
-                serde_json::json!({"body":{"Brief":{"text":" exact body \n"}},
-                    "blocks":ignored}),
-                " exact body \n",
-            ),
-            (
-                TranscriptEntryKind::IncomingMessage,
-                serde_json::json!({"body":{"Text":{"text":" \n "}},
-                    "ignored":ignored,"blocks":[{"type":"text","text":"block fallback"}]}),
-                "block fallback",
-            ),
-        ] {
-            let transcript = TranscriptEntry::new("default", kind, None, None, data);
-            let mut brief = BriefRecord::new("default", BriefKind::Result, "fallback", None, None);
-            brief.content_source = BriefContentSource::TranscriptEntry {
-                entry_id: transcript.id.clone(),
-                relation: BriefContentSourceRelation::Finalizes,
-            };
-            let resident = captured(vec![evidence(PreparedInputEvidence::Transcript(
-                transcript,
-            ))]);
-            let work = empty_work();
-            let state = AgentState::new("default");
-            let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-            let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-            let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 64_000, 2048)?;
-            {
-                let _active = phase.enter();
-                assert_eq!(inputs.resolved_brief_text(&brief)?, expected);
-                assert_eq!(inputs.history_brief_text(&brief)?.as_str(), expected);
-            }
-            phase.finish()?;
-            drop(phase);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn resident_brief_transcript_projection_rejects_selected_text_and_slots() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let mut blocks = vec![serde_json::json!({"type":"text","text":""}); 8192];
-        blocks.push(serde_json::json!({"type":"text","text":"selected"}));
-        for (kind, data) in [
-            (
-                TranscriptEntryKind::RuntimeFailure,
-                serde_json::json!({"body":{"text":"selected body".repeat(16_384)}}),
-            ),
-            (
-                TranscriptEntryKind::AssistantRound,
-                serde_json::json!({"blocks":blocks}),
-            ),
-        ] {
-            let transcript = TranscriptEntry::new("default", kind, None, None, data);
-            let mut brief = BriefRecord::new("default", BriefKind::Result, "fallback", None, None);
-            brief.content_source = BriefContentSource::TranscriptEntry {
-                entry_id: transcript.id.clone(),
-                relation: BriefContentSourceRelation::Finalizes,
-            };
-            let resident = captured(vec![evidence(PreparedInputEvidence::Transcript(
-                transcript,
-            ))]);
-            let work = empty_work();
-            let state = AgentState::new("default");
-            let inputs = ResidentContextInputs::new(&resident, &work, &state, &[])?;
-            let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-            let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 64_000, 2048)?;
-            {
-                let _active = phase.enter();
-                assert!(inputs
-                    .resolved_brief_text(&brief)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("ResourceExhausted"));
-                assert!(inputs.resolved_brief_text(&brief).is_err());
-            }
-            assert!(phase.finish().is_err());
-            drop(phase);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
-        }
         Ok(())
     }
 
@@ -3904,114 +1931,6 @@ mod resident_tests {
         )
         .unwrap_err();
         assert!(error.downcast_ref::<InputEvidenceReadError>().is_some());
-    }
-
-    #[test]
-    fn completion_head_prepares_exact_source_outside_recent_history() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = AppStorage::new_for_test(directory.path()).unwrap();
-        let source = message("exact incoming body for the cold completion report");
-        storage.append_message(&source).unwrap();
-        let transcript = TranscriptEntry::new(
-            "default",
-            TranscriptEntryKind::IncomingMessage,
-            None,
-            Some(source.id.clone()),
-            serde_json::json!({"text":"stale transcript preview"}),
-        );
-        storage.append_transcript_entry(&transcript).unwrap();
-        let mut brief = BriefRecord::new(
-            "default",
-            BriefKind::Result,
-            "stale Brief fallback".repeat(32 * 1024),
-            None,
-            None,
-        );
-        brief.work_item_id = Some("cold-work".into());
-        brief.content_source = BriefContentSource::TranscriptEntry {
-            entry_id: transcript.id.clone(),
-            relation: BriefContentSourceRelation::Finalizes,
-        };
-        storage.append_brief(&brief).unwrap();
-        let resident = captured(vec![
-            evidence(PreparedInputEvidence::Brief(brief.clone())),
-            evidence(PreparedInputEvidence::Transcript(transcript.clone())),
-            evidence(PreparedInputEvidence::Message(source.clone())),
-        ]);
-        let mut record = crate::types::WorkItemRecord::new(
-            "default",
-            "cold result",
-            crate::types::WorkItemState::Completed,
-        );
-        record.id = "cold-work".into();
-        let work = work::tests::capture(
-            vec![crate::runtime::resident_work::CanonicalWorkRecord::Work(
-                record,
-            )],
-            Vec::new(),
-            Vec::new(),
-            BTreeMap::from([(
-                "cold-work".into(),
-                Some(crate::runtime::resident_work::WorkCompletionRef {
-                    brief_id: brief.id.clone(),
-                    transcript_entry_id: Some(transcript.id.clone()),
-                    source_message_id: Some(source.id.clone()),
-                }),
-            )]),
-        );
-        let state = AgentState::new("default");
-        let inputs = ResidentContextInputs::new(&resident, &work, &state, &[]).unwrap();
-        assert!(
-            inputs.briefs(1).is_err(),
-            "a focused completion head does not grant a history window"
-        );
-        let ledger = crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger::new(
-            Default::default(),
-        )
-        .unwrap();
-        let phase = crate::diagnostics::resource_io::ResourceReadMaterial::with_test_limits(
-            &ledger,
-            &resident.scope,
-            64 * 1024,
-            2048,
-        )
-        .unwrap();
-        let held = std::sync::Arc::downgrade(&phase.guard().unwrap());
-        let reports = phase
-            .read(|| {
-                crate::context::latest_completion_report_by_work_item(
-                    &inputs,
-                    "default",
-                    &BTreeSet::from(["cold-work".into()]),
-                )
-            })
-            .unwrap();
-        phase.finish().unwrap();
-        let report = reports.get("cold-work").unwrap();
-        let original = resident
-            .lookup_borrowed(Family::Brief, &brief.id)
-            .unwrap()
-            .unwrap();
-        let PreparedInputEvidence::Brief(original_brief) = &original.record else {
-            unreachable!()
-        };
-        assert!(std::ptr::eq(
-            &**report.source_brief.as_ref().unwrap(),
-            original_brief
-        ));
-        assert_eq!(
-            report.text,
-            "exact incoming body for the cold completion report"
-        );
-        assert_eq!(report.brief_id.as_deref(), Some(brief.id.as_str()));
-        assert_eq!(
-            report.source_brief.as_ref().unwrap().content_source,
-            brief.content_source
-        );
-        drop(phase);
-        assert!(held.upgrade().is_some());
-        drop(reports);
-        assert!(held.upgrade().is_none());
     }
 
     #[test]
@@ -4124,96 +2043,6 @@ mod resident_tests {
     }
 
     #[test]
-    fn resident_task_context_preserves_open_reply_selection_without_sql_tables() {
-        use crate::{
-            config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-            runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        };
-        let (tasks, mut messages) = crate::runtime::task_reads::tests::admitted_fixture().unwrap();
-        messages.last_mut().unwrap().body = MessageBody::Text {
-            text: "r".repeat(256 * 1024),
-        };
-        let work = empty_work();
-        let state = AgentState::new("default");
-        let selected = captured(
-            messages
-                .iter()
-                .cloned()
-                .map(|message| evidence(PreparedInputEvidence::Message(message)))
-                .collect(),
-        );
-        let inputs = ResidentContextInputs::new(&selected, &work, &state, &[])
-            .unwrap()
-            .with_tasks(&tasks)
-            .unwrap();
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default()).unwrap();
-        let phase =
-            ResourceReadMaterial::with_test_limits(&ledger, &scope(), 64 * 1024, 8192).unwrap();
-        let rows = phase
-            .read(|| {
-                inputs.admitted_settlement_inputs(
-                    "default",
-                    "original-open-activation",
-                    "result-current-task",
-                    1,
-                )
-            })
-            .unwrap();
-        phase.finish().unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].record.message_id, "result-first-task");
-        assert_eq!(
-            rows[0].reply.as_ref().unwrap().body,
-            messages.last().unwrap().body
-        );
-        assert_eq!(rows[1].record.message_id, "result-duplicate-task");
-        assert!(rows[1].reply.is_none());
-        for message in rows
-            .iter()
-            .flat_map(|row| row.message.iter().chain(row.reply.iter()))
-        {
-            let source = selected
-                .lookup_borrowed(Family::Message, &message.id)
-                .unwrap()
-                .unwrap();
-            let PreparedInputEvidence::Message(source) = &source.record else {
-                panic!("selected source must remain a Message");
-            };
-            assert!(std::ptr::eq::<MessageEnvelope>(&**message, source));
-        }
-        assert!(inputs.active_tasks("default").unwrap().is_empty());
-        assert!(inputs.active_tasks("foreign").is_err());
-        let last_material = Arc::downgrade(&phase.guard().unwrap());
-        drop(inputs);
-        drop(selected);
-        drop(phase);
-        assert!(last_material.upgrade().is_some());
-        drop(rows);
-        assert!(last_material.upgrade().is_none());
-        let missing_reply = captured(
-            messages
-                .into_iter()
-                .filter(|row| row.id != "reply-outside-window")
-                .map(|message| evidence(PreparedInputEvidence::Message(message)))
-                .collect(),
-        );
-        let inputs = ResidentContextInputs::new(&missing_reply, &work, &state, &[])
-            .unwrap()
-            .with_tasks(&tasks)
-            .unwrap();
-        assert!(inputs
-            .admitted_settlement_inputs(
-                "default",
-                "original-open-activation",
-                "result-current-task",
-                1
-            )
-            .unwrap_err()
-            .downcast_ref::<InputEvidenceReadError>()
-            .is_some());
-    }
-
-    #[test]
     fn resident_task_context_reads_only_selected_roots_after_current_reply_exclusion() {
         let (tasks, messages) = crate::runtime::task_reads::tests::admitted_fixture().unwrap();
         let work = empty_work();
@@ -4227,10 +2056,6 @@ mod resident_tests {
             work_item_id: None,
             claimed_work_revision: None,
         });
-        let ledger = crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger::new(
-            crate::config::StateMemoryLimits::default(),
-        )
-        .unwrap();
         for (current, expected_roots, expected_results) in [
             (
                 "result-current-task",
@@ -4247,8 +2072,7 @@ mod resident_tests {
                 vec!["result-current-task", "result-skip-task"],
             ),
         ] {
-            let roots =
-                pending_task_input_roots(&tasks, &state, current, &ledger, 64, 64 * 1024).unwrap();
+            let roots = pending_task_input_roots(&tasks, &state, current).unwrap();
             assert_eq!(
                 roots.roots,
                 expected_roots

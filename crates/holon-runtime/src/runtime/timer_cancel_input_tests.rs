@@ -582,12 +582,6 @@ async fn timer_cancel_input_observed_legacy_work_execution_remains_qualified() -
         upsert_agent_identity_tx(&tx, identity.identity.as_ref().unwrap())?;
         upsert_agent_state_tx(&tx, &AgentState::new("default"))?;
         tx.execute(
-            "INSERT INTO storage_domains
-             (domain,schema_version,import_status,canonical_source,updated_at)
-             VALUES('context_episode_anchors',1,'complete','db',?1)",
-            [work.updated_at.to_rfc3339()],
-        )?;
-        tx.execute(
             "INSERT INTO work_items
              (work_item_id,agent_id,state,objective,revision,created_at,updated_at,payload_json)
              VALUES(?1,?2,'open',?3,?4,?5,?6,?7)",

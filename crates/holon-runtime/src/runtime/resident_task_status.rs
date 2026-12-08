@@ -51,21 +51,6 @@ pub(crate) struct TaskStatusProjectionObservation {
 }
 
 impl TaskStatusProjectionObservation {
-    /// Count borrowed JSON before any owned status projection is constructed.
-    pub(crate) fn projection_material_nodes(&self, record: &QualifiedTaskFact) -> Result<usize> {
-        let CanonicalTaskFact::Task(task) = &record.fact else {
-            anyhow::bail!("TaskStatus material has another family");
-        };
-        self.json_node_count()?
-            .checked_add(
-                task.detail
-                    .as_ref()
-                    .map_or(Ok(0), |value| value_node_count(value, 0))?,
-            )
-            .and_then(|nodes| nodes.checked_add(32))
-            .context("TaskStatus projection material count overflow")
-    }
-
     fn validate(&self, record: &QualifiedTaskFact) -> Result<()> {
         record.validate(&self.task.scope)?;
         ensure!(
@@ -160,49 +145,6 @@ impl TaskStatusProjectionObservation {
         }
         Ok(Some(child))
     }
-
-    fn json_node_count(&self) -> Result<usize> {
-        let worktree = match &self.worktree {
-            TaskWorktreeObservation::Unavailable => 2,
-            TaskWorktreeObservation::Observed { fields } => {
-                fields.values().try_fold(3usize, |count, value| {
-                    count
-                        .checked_add(value_node_count(value, 0)?)
-                        .context("TaskStatus metadata count overflow")
-                })?
-            }
-        };
-        let delegation = match &self.delegation {
-            TaskDelegationObservation::Unavailable => 2,
-            TaskDelegationObservation::Observed { latest: None } => 3,
-            TaskDelegationObservation::Observed { latest: Some(_) } => 7,
-        };
-        // Object + exact Task locator's ten JSON nodes, then both observations.
-        11usize
-            .checked_add(worktree)
-            .and_then(|n| n.checked_add(delegation))
-            .context("TaskStatus metadata count overflow")
-    }
-}
-
-fn value_node_count(value: &Value, depth: usize) -> Result<usize> {
-    ensure!(
-        depth <= 128,
-        TaskReadError::ResourceExhausted("TaskStatus metadata nesting")
-    );
-    match value {
-        Value::Array(values) => values.iter().try_fold(1usize, |count, value| {
-            count
-                .checked_add(value_node_count(value, depth + 1)?)
-                .context("TaskStatus metadata count overflow")
-        }),
-        Value::Object(values) => values.values().try_fold(1usize, |count, value| {
-            count
-                .checked_add(value_node_count(value, depth + 1)?)
-                .context("TaskStatus metadata count overflow")
-        }),
-        _ => Ok(1),
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,16 +170,6 @@ impl TaskStatusProjectionCoverage {
             head.validate(record)?;
         }
         Ok(())
-    }
-    pub(crate) fn owned_metadata_record_count(&self) -> Result<usize> {
-        if self.heads.is_empty() {
-            return Ok(0);
-        }
-        self.heads.values().try_fold(2usize, |count, head| {
-            count
-                .checked_add(head.json_node_count()?)
-                .context("TaskStatus metadata count overflow")
-        })
     }
 }
 
@@ -384,42 +316,6 @@ mod tests {
                 .downcast_ref::<TaskReadError>(),
             Some(TaskReadError::IncompleteStatusProjection)
         ));
-        Ok(())
-    }
-    #[test]
-    fn scalar_json_nodes_match_sql_before_owned_metadata_decode() -> Result<()> {
-        let connection = rusqlite::Connection::open_in_memory()?;
-        let record = fact();
-        for worktree in [
-            TaskWorktreeObservation::Unavailable,
-            TaskWorktreeObservation::Observed {
-                fields: BTreeMap::new(),
-            },
-            projection(&record).worktree,
-        ] {
-            for delegation in [
-                TaskDelegationObservation::Unavailable,
-                TaskDelegationObservation::Observed { latest: None },
-                projection(&record).delegation,
-            ] {
-                let coverage = TaskStatusProjectionCoverage {
-                    heads: BTreeMap::from([(
-                        record.locator.key.id.clone(),
-                        TaskStatusProjectionObservation {
-                            task: record.locator.clone(),
-                            worktree: worktree.clone(),
-                            delegation,
-                        },
-                    )]),
-                };
-                let raw = serde_json::to_string(&coverage)?;
-                let sql: usize =
-                    connection.query_row("SELECT COUNT(*) FROM json_tree(?1)", [raw], |row| {
-                        row.get(0)
-                    })?;
-                assert_eq!(coverage.owned_metadata_record_count()?, sql);
-            }
-        }
         Ok(())
     }
 }

@@ -1,6 +1,4 @@
-//! Count borrowed SQL fragments before allocating an owning selector.
-use super::*;
-use std::fmt::{self, Write};
+use std::fmt;
 
 pub(super) fn borrowed_fragment(
     format: impl Fn(&mut fmt::Formatter<'_>) -> fmt::Result,
@@ -12,32 +10,6 @@ pub(super) fn borrowed_fragment(
         }
     }
     Fragment(format)
-}
-
-pub(super) fn format_selector(
-    material: &mut Material<'_, '_>,
-    arguments: fmt::Arguments<'_>,
-) -> Result<String> {
-    #[derive(Default)]
-    struct Length(usize);
-    impl Write for Length {
-        fn write_str(&mut self, text: &str) -> fmt::Result {
-            self.0 = self.0.checked_add(text.len()).ok_or(fmt::Error)?;
-            Ok(())
-        }
-    }
-    let mut length = Length::default();
-    fmt::write(&mut length, arguments).context("Scheduling selector length overflow")?;
-    material.charge(
-        length
-            .0
-            .checked_add(std::mem::size_of::<String>())
-            .context("Scheduling selector capacity overflow")?,
-        1,
-    )?;
-    let mut sql = String::with_capacity(length.0);
-    fmt::write(&mut sql, arguments).context("Scheduling selector formatting failed")?;
-    Ok(sql)
 }
 
 pub(super) struct Limit(pub Option<usize>);

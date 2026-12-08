@@ -237,58 +237,7 @@ async fn finite_terminal_read_treats_deleted_turn_as_absent_member() -> Result<(
 }
 
 #[tokio::test]
-async fn retired_destructive_fence_rewrite_reads_canonical_turn_and_v123_repairs_proofs(
-) -> Result<()> {
-    fn payload_digest(payload: &str) -> String {
-        use sha2::{Digest, Sha256};
-        format!("{:x}", Sha256::digest(payload.as_bytes()))
-    }
-
-    fn no_runtime_backfill(
-        _: &rusqlite::Transaction<'_>,
-        _: holon_storage::migrations::RuntimeBackfill,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    // Re-freeze every Turn-family fingerprint for this turn against the
-    // current payload, the way the pre-v121 runtime did.
-    fn refreeze_turn_evidence(tx: &rusqlite::Transaction<'_>, turn_id: &str) -> Result<()> {
-        let payload: String = tx.query_row(
-            "SELECT payload_json FROM turn_records WHERE turn_id = ?1",
-            [turn_id],
-            |row| row.get(0),
-        )?;
-        let bytes = i64::try_from(payload.len()).context("payload exceeds i64")?;
-        let digest = payload_digest(&payload);
-        for (sql, bindings) in [
-            (
-                "UPDATE input_evidence_current
-                 SET content_digest = ?1,
-                     fingerprint_json = json_set(fingerprint_json, '$.payload_bytes', ?2)
-                 WHERE family = 'turn' AND record_id = ?3",
-                rusqlite::params![digest, bytes, turn_id],
-            ),
-            (
-                "UPDATE input_evidence_eligibility
-                 SET fingerprint_json = json_set(
-                   fingerprint_json, '$.payload_bytes', ?1, '$.frozen_payload_digest', ?2)
-                 WHERE family = 'turn' AND record_id = ?3",
-                rusqlite::params![bytes, digest, turn_id],
-            ),
-            (
-                "UPDATE input_evidence_seed_recovery_current
-                 SET fingerprint_json = json_set(
-                   fingerprint_json, '$.payload_bytes', ?1, '$.frozen_payload_digest', ?2)
-                 WHERE family = 'turn' AND record_id = ?3",
-                rusqlite::params![bytes, digest, turn_id],
-            ),
-        ] {
-            tx.execute(sql, bindings)?;
-        }
-        Ok(())
-    }
-
+async fn retired_destructive_fence_rewrite_reads_canonical_turn() -> Result<()> {
     let (runtime, _home, terminal) = started().await?;
     let turn_id = terminal.turn_id.clone();
 
@@ -307,8 +256,7 @@ async fn retired_destructive_fence_rewrite_reads_canonical_turn_and_v123_repairs
     // Sanity: the completed Turn reads cleanly before any drift.
     runtime.prepare_turn_record_read(&turn_id).await?;
 
-    // v117-era state: the payload still carries the retired fence key and
-    // the frozen evidence matches it.
+    // v117-era state: the payload still carries the retired fence key.
     runtime.runtime_db().transaction(|tx| {
         tx.execute(
             "UPDATE turn_records
@@ -317,7 +265,6 @@ async fn retired_destructive_fence_rewrite_reads_canonical_turn_and_v123_repairs
              WHERE turn_id = ?1",
             [&turn_id],
         )?;
-        refreeze_turn_evidence(tx, &turn_id)?;
         Ok(())
     })?;
     runtime.prepare_turn_record_read(&turn_id).await?;
@@ -337,28 +284,10 @@ async fn retired_destructive_fence_rewrite_reads_canonical_turn_and_v123_repairs
         Ok(())
     })?;
 
-    // Under #4707, turn input preparation trusts canonical turn_records even
-    // before v123 refreshes the SQL shadow fingerprints.
+    // Turn input preparation trusts canonical turn_records directly with no
+    // shadow fingerprint table required.
     let pre_repair = runtime.prepare_turn_record_read(&turn_id).await?;
     assert!(pre_repair.members.turns.contains(&turn_id));
 
-    // Re-run the real v123 repair migration against the drifted rows.
-    let migration = holon_storage::migrations::MIGRATIONS
-        .iter()
-        .find(|migration| {
-            migration.name == "repair_retired_destructive_operation_turn_fingerprints"
-        })
-        .unwrap();
-    let mut connection = runtime.runtime_db().connection()?;
-    connection.execute("DELETE FROM schema_migrations WHERE version = 123", [])?;
-    holon_storage::migrations::apply_migration(&mut connection, migration, no_runtime_backfill)?;
-    drop(connection);
-
-    // Repaired evidence passes the real read path again.
-    runtime.prepare_turn_record_read(&turn_id).await?;
-
-    // With the read path restored, queued inputs face no projection gate:
-    // turn input preparation is the exact failure surface that quarantined
-    // agents and pinned queued recovery turns in production.
     Ok(())
 }

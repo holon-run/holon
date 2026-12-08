@@ -215,7 +215,6 @@ fn claude_code_prompt_cache_keeps_turn_scoped_context_out_of_system_prefix() {
     let request = ProviderTurnRequest {
         dispatch_guard: None,
         provider_session_id: None,
-        material: Default::default(),
         continuation_scope_id: None,
         prompt_frame: ProviderPromptFrame {
             system_prompt: "unused plain system".to_string(),
@@ -319,7 +318,6 @@ fn turn_scoped_tail_request() -> ProviderTurnRequest {
     ProviderTurnRequest {
         dispatch_guard: None,
         provider_session_id: None,
-        material: Default::default(),
         continuation_scope_id: None,
         prompt_frame: ProviderPromptFrame::structured(
             "stable system".to_string(),
@@ -1194,7 +1192,6 @@ fn anthropic_request_payload_for_fingerprints_is_wire_object() {
     let request = ProviderTurnRequest {
         dispatch_guard: None,
         provider_session_id: None,
-        material: Default::default(),
         continuation_scope_id: None,
         prompt_frame: ProviderPromptFrame {
             system_prompt: "unused plain system".to_string(),
@@ -1234,7 +1231,6 @@ fn test_collect_anthropic_cache_diagnostics_initial_request() {
     let request = ProviderTurnRequest {
         dispatch_guard: None,
         provider_session_id: None,
-        material: Default::default(),
         continuation_scope_id: None,
         prompt_frame: ProviderPromptFrame {
             system_prompt: "You are a helpful assistant.".to_string(),
@@ -1332,7 +1328,6 @@ fn test_collect_anthropic_cache_diagnostics_continuation_with_breakpoints() {
     let request = ProviderTurnRequest {
         dispatch_guard: None,
         provider_session_id: None,
-        material: Default::default(),
         continuation_scope_id: None,
         prompt_frame: ProviderPromptFrame {
             system_prompt: "You are a helpful assistant.".to_string(),
@@ -1854,7 +1849,6 @@ fn test_estimate_token_distribution() {
     let request = ProviderTurnRequest {
         dispatch_guard: None,
         provider_session_id: None,
-        material: Default::default(),
         continuation_scope_id: None,
         prompt_frame: ProviderPromptFrame {
             system_prompt: "System prompt".to_string(),
@@ -1915,7 +1909,6 @@ fn test_cache_breakpoints_bounded() {
     let request = ProviderTurnRequest {
         dispatch_guard: None,
         provider_session_id: None,
-        material: Default::default(),
         continuation_scope_id: None,
         prompt_frame: ProviderPromptFrame {
             system_prompt: "System prompt".to_string(),

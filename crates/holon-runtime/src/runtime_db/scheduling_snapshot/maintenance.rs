@@ -26,12 +26,6 @@ pub(crate) struct SchedulingMaintenanceAck {
     pub _scope: InputEvidenceScope,
     pub qualified_actual_keys: BTreeSet<SchedulingKey>,
     pub invalidation: Option<SchedulingScopeInvalidation>,
-    guards: Vec<Arc<BudgetViewGuard>>,
-}
-impl SchedulingMaintenanceAck {
-    pub(crate) fn take_budget_views(&mut self) -> Vec<Arc<BudgetViewGuard>> {
-        std::mem::take(&mut self.guards)
-    }
 }
 impl ExistingSchedulingMaintenanceProof<'_, '_> {
     pub(crate) fn qualified_keys(&self) -> impl Iterator<Item = &SchedulingKey> {
@@ -45,17 +39,12 @@ pub(crate) fn prepare_existing_scheduling_maintenance_tx<'tx, 'conn>(
     tx: &'tx Transaction<'conn>,
     scope: &InputEvidenceScope,
     keys: &BTreeSet<SchedulingKey>,
-    request: &SchedulingDomainLoadRequest,
+    _request: &SchedulingDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
 ) -> Result<ExistingSchedulingMaintenanceProof<'tx, 'conn>> {
-    let mut material = Material::new(scope, request, ledger);
-    material.charge(
-        usize::try_from(serialized_bytes(&(scope, keys))?)?,
-        keys.len() + 1,
-    )?;
-    loader::scope_identity(tx, scope, &mut material, true)?
+    loader::scope_identity(tx, scope, ScopeLiveness::ActiveOrDeletingRecovery)?
         .context(SchedulingSnapshotError::RetiredScope)?;
-    let current = loader::current(tx, scope, &mut material)?;
+    let current = loader::current(tx, scope)?;
     let mut targets = BTreeMap::new();
     let mut before = BTreeMap::new();
     for key in keys {
@@ -76,7 +65,7 @@ pub(crate) fn prepare_existing_scheduling_maintenance_tx<'tx, 'conn>(
         );
         // The canonical row alone is the original before-state (#4708): an
         // absent ID or a foreign canonical body cannot be adopted here.
-        let value = stored::read_stored(tx, key, &scope.agent_id, Some(&mut material))?
+        let value = stored::read_stored(tx, key, &scope.agent_id)?
             .context("existing Scheduling maintenance target missing")?;
         targets.insert(
             key.clone(),
@@ -97,14 +86,10 @@ pub(crate) fn prepare_existing_scheduling_maintenance_tx<'tx, 'conn>(
             scope: scope.clone(),
             state_before: None,
             base_revision: current.as_ref().map_or(1, |c| c.revision),
-            original_recovery: true,
+            liveness: ScopeLiveness::ActiveOrDeletingRecovery,
             had_coverage: current.is_some(),
             before,
-            material_bytes: material.bytes,
-            material_records: material.records,
-            guards: material.guards,
             ledger: ledger.clone(),
-            preparation_phase: None,
         },
         targets,
     })
@@ -122,7 +107,7 @@ fn validate_actual(
     tx: &Transaction<'_>,
     proof: &mut ExistingSchedulingMaintenanceProof<'_, '_>,
     actual: &BTreeSet<SchedulingKey>,
-    request: &SchedulingDomainLoadRequest,
+    _request: &SchedulingDomainLoadRequest,
     allow_prune: bool,
 ) -> Result<ValidatedMaintenance> {
     ensure!(
@@ -133,12 +118,13 @@ fn validate_actual(
         actual.iter().all(|key| proof.targets.contains_key(key)),
         "Scheduling maintenance actual footprint exceeds original targets"
     );
-    let mut material = Material::new(&proof.inner.scope, request, &proof.inner.ledger);
-    material.bytes = proof.inner.material_bytes;
-    material.records = proof.inner.material_records;
-    loader::scope_identity(tx, &proof.inner.scope, &mut material, true)?
-        .context(SchedulingSnapshotError::RetiredScope)?;
-    let current = loader::current(tx, &proof.inner.scope, &mut material)?;
+    loader::scope_identity(
+        tx,
+        &proof.inner.scope,
+        ScopeLiveness::ActiveOrDeletingRecovery,
+    )?
+    .context(SchedulingSnapshotError::RetiredScope)?;
+    let current = loader::current(tx, &proof.inner.scope)?;
     ensure!(
         current.as_ref().map_or(1, |c| c.revision) == proof.inner.base_revision
             && current.is_some() == proof.inner.had_coverage,
@@ -156,9 +142,7 @@ fn validate_actual(
         let before = proof.inner.before[key]
             .as_ref()
             .context("Scheduling maintenance original row missing")?;
-        let Some(after) =
-            stored::read_stored(tx, key, &proof.inner.scope.agent_id, Some(&mut material))?
-        else {
+        let Some(after) = stored::read_stored(tx, key, &proof.inner.scope.agent_id)? else {
             ensure!(
                 allow_prune,
                 "Scheduling cleanup cannot remove a canonical target"
@@ -186,9 +170,6 @@ fn validate_actual(
             }
         }
     }
-    proof.inner.material_bytes = material.bytes;
-    proof.inner.material_records = material.records;
-    proof.inner.guards.extend(material.guards);
     Ok(ValidatedMaintenance {
         selected,
         changed: changed_any,
@@ -215,7 +196,6 @@ pub(crate) fn register_existing_scheduling_cleanup_tx(
         &validated.selected,
         final_state,
         request,
-        None,
         Some(&qualified),
     )
 }
@@ -234,9 +214,6 @@ pub(crate) fn register_existing_scheduling_maintenance_tx(
         pruned,
         republish,
     } = validate_actual(tx, &mut proof, actual, request, true)?;
-    let mut material = Material::new(&proof.inner.scope, request, &proof.inner.ledger);
-    material.bytes = proof.inner.material_bytes;
-    material.records = proof.inner.material_records;
     let revision = proof
         .inner
         .base_revision
@@ -251,12 +228,12 @@ pub(crate) fn register_existing_scheduling_maintenance_tx(
     let invalidation = if changed {
         invalidate_coverage_tx(
             tx,
+            &proof.inner.scope,
             current,
             revision,
             reactivated,
             BTreeSet::new(),
             &pruned,
-            &mut material,
         )?;
         Some(SchedulingScopeInvalidation {
             base_revision: proof.inner.base_revision,
@@ -265,13 +242,10 @@ pub(crate) fn register_existing_scheduling_maintenance_tx(
     } else {
         None
     };
-    let mut guards = proof.inner.guards.clone();
-    guards.extend(material.guards);
     Ok(SchedulingMaintenanceAck {
         _scope: proof.inner.scope.clone(),
         qualified_actual_keys: selected,
         invalidation,
-        guards,
     })
 }
 
@@ -280,12 +254,12 @@ pub(crate) fn register_existing_scheduling_maintenance_tx(
 /// extend the live frontier.
 fn invalidate_coverage_tx(
     tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
     current: Option<SchedulingCoverage>,
     revision: u64,
     reactivated: BTreeSet<SchedulingKey>,
     first_wakes: BTreeSet<SchedulingKey>,
     pruned: &BTreeSet<SchedulingKey>,
-    material: &mut Material<'_, '_>,
 ) -> Result<()> {
     let mut coverage = current.unwrap_or_else(|| SchedulingCoverage::empty(revision));
     coverage.revision = revision;
@@ -305,14 +279,13 @@ fn invalidate_coverage_tx(
             observation.availability = SchedulingAvailability::Pruned;
         }
     }
-    material.charge(usize::try_from(serialized_bytes(&coverage)?)?, 1)?;
     tx.execute(
         "INSERT INTO scheduling_domain_current(agent_id,identity_incarnation,revision,coverage_json)
          VALUES(?1,?2,?3,?4) ON CONFLICT(agent_id,identity_incarnation)
          DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",
         params![
-            material.scope.agent_id,
-            material.scope.identity_incarnation,
+            scope.agent_id,
+            scope.identity_incarnation,
             revision,
             serde_json::to_string(&coverage)?
         ],

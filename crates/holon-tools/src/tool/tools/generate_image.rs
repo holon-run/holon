@@ -119,22 +119,7 @@ pub fn render_for_model(result: &crate::spec::ToolOutcome<impl Default>) -> Resu
         .result
         .as_ref()
         .ok_or_else(|| anyhow!("GenerateImage success result missing payload"))?;
-    holon_system::resource_material::admit_serialized_value(value)?;
     let result = crate::types::GenerateImageResult::deserialize(value)?;
-    holon_system::resource_material::admit_serialized_value(&result)?;
-    let count = result
-        .images
-        .len()
-        .checked_add(1)
-        .ok_or_else(|| anyhow!("image reference count overflow"))?;
-    holon_system::resource_material::charge_owned_metadata(
-        u64::try_from(count)?
-            .checked_mul(512)
-            .ok_or_else(|| anyhow!("image reference size overflow"))?,
-        count
-            .checked_mul(8)
-            .ok_or_else(|| anyhow!("image reference count overflow"))?,
-    )?;
     let mut lines = vec![
         "GenerateImage result".to_string(),
         format!("Provider/model: {}/{}", result.provider, result.model),
@@ -172,6 +157,5 @@ pub fn render_for_model(result: &crate::spec::ToolOutcome<impl Default>) -> Resu
             "Size compatibility mapping (not exact pixels): {mapping}"
         ));
     }
-    holon_system::resource_material::admit_serialized_value(&lines)?;
     Ok(lines.join("\n"))
 }

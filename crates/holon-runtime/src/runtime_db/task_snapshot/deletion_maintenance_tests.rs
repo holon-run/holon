@@ -54,7 +54,6 @@ fn deletion_task_no_state_cancels_qualified_and_raw_without_ready_or_new_qualifi
             db.cancel_task_for_deletion(&scope(), &job, id, at() + Duration::seconds(1), &ledger)?;
         assert!(ack.changed);
         assert_eq!(identity.status, AgentRegistryStatus::Deleting);
-        assert!(ledger.report()?.observed_bytes > 0);
         drop(ack);
         assert_eq!(status(&db, id)?, TaskStatus::Cancelled);
         assert_eq!(generation(&db, id)?, generation_after);
@@ -94,7 +93,6 @@ fn deletion_task_no_state_cancels_qualified_and_raw_without_ready_or_new_qualifi
         .deletion_task_batch(&scope(), &job, &ledger)?
         .ids
         .is_empty());
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -144,7 +142,6 @@ fn deletion_task_publication_fault_rolls_back_original_cancellation_and_scope_me
         (Some(scope().identity_incarnation), Some(version))
     );
     assert_eq!(db.transaction(|tx| current_coverage(tx, &scope()))?, before);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     db.connection()?
         .execute_batch("DROP TRIGGER fail_delete_task_publication")?;
     assert!(
@@ -253,7 +250,6 @@ fn deletion_task_job_incarnation_and_pruned_fences_precede_raw_business() -> Res
         );
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -310,7 +306,6 @@ fn deleted_cleanup_repair_keeps_original_raw_cancellation_without_republishing()
     );
     assert_eq!(status(&db, &fenced.id)?, TaskStatus::Running);
     assert_eq!(generation(&db, &fenced.id)?, (None, None));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -326,7 +321,6 @@ fn deletion_task_predecode_material_rejects_large_damaged_body_and_id_batch_is_b
     let job = job(&db)?;
     let batch = db.deletion_task_batch(&scope(), &job, &ledger)?;
     assert_eq!(batch.ids.len(), 128);
-    assert!(ledger.report()?.observed_bytes > 0);
     drop(batch);
     db.connection()?.execute(
         "UPDATE tasks SET payload_json=?1 WHERE task_id='delete-batch-000'",
@@ -357,6 +351,5 @@ fn deletion_task_predecode_material_rejects_large_damaged_body_and_id_batch_is_b
         )?,
         "running"
     );
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }

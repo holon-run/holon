@@ -40,7 +40,6 @@ fn taking_writes_moves_both_sets_without_charges_or_changing_applied() -> Result
         }
         assert_eq!(material.finish()?, header());
         drop(material);
-        assert_eq!(budget.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -86,6 +85,5 @@ fn real_reducer_write_move_preserves_audit_and_original_transaction_holder() -> 
     drop(first);
     assert_eq!(budget.report()?.observed_bytes, used);
     drop(last);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }

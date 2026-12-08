@@ -10,13 +10,13 @@ use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use holon_domain::{
     episode_memory::EpisodeMemoryReceipt, AgentIdentityRecord, AgentRegistryStatus,
-    ContextEpisodeRecord, EpisodeMemoryKey, ObservationMaterial,
+    ContextEpisodeRecord, EpisodeMemoryKey,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::agent_registry::{decode_agent_identity_payload, AgentRegistryMaterial};
+use crate::agent_registry::decode_agent_identity_payload;
 
 pub const EPISODE_MEMORY_PHASE: &str = "post_dispatch_memory/v1";
 pub const EPISODE_CONTINUITY_POLICY: i64 = 1;
@@ -74,19 +74,6 @@ impl fmt::Display for EpisodeSnapshotError {
     }
 }
 impl std::error::Error for EpisodeSnapshotError {}
-
-pub fn pending_legacy_episode_import_agent_ids(connection: &Connection) -> Result<Vec<String>> {
-    let mut statement = connection.prepare(
-        "SELECT s.agent_id FROM episode_continuity_seeds s
-     WHERE s.import_required = 1
-       AND NOT EXISTS (SELECT 1 FROM episode_continuity_imports i WHERE i.seed_id = s.seed_id)
-       AND NOT EXISTS (SELECT 1 FROM agent_episode_continuity b WHERE b.agent_id = s.agent_id AND b.mode = 'fresh_empty')
-     ORDER BY s.agent_id",
-    )?;
-    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
-}
 
 pub fn recent_episode_window(
     connection: &Connection,
@@ -433,21 +420,15 @@ impl Serialize for CandidatePayloadDigest {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContinuitySeed {
     pub id: String,
     pub agent_id: String,
     pub incarnation: Option<u64>,
     pub import_required: bool,
-    // Drop owned text before releasing its original caller phase.
-    pub _material: Option<ObservationMaterial>,
 }
 
-/// Runtime accounting is retained by the returned seed for its whole lifetime.
-pub struct EpisodeContinuityStorage {
-    pub material: AgentRegistryMaterial,
-    pub active_material: fn() -> Result<Option<ObservationMaterial>>,
-}
+pub struct EpisodeContinuityStorage;
 
 pub fn read_upgrade_boundary(connection: &Connection) -> Result<Option<String>> {
     connection
@@ -564,14 +545,6 @@ pub fn validate_immutable_episode_upsert_tx(
         return Ok(true);
     }
     Ok(false)
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub fn episode_import_complete(connection: &Connection) -> Result<bool> {
-    Ok(connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM storage_domains WHERE domain = 'context_episode_anchors' AND import_status = 'complete' AND canonical_source = 'db')",
-        [], |row| row.get(0),
-    )?)
 }
 
 pub fn has_any_binding(connection: &Connection, agent_id: &str) -> Result<bool> {
@@ -720,17 +693,11 @@ impl EpisodeContinuityStorage {
         let id = row.get_ref(0)?.as_str()?;
         let incarnation = row.get::<_, Option<i64>>(1)?;
         let import_required = row.get::<_, bool>(2)?;
-        let material = (self.active_material)()?;
-        (self.material.charge_owned_metadata)(
-            u64::try_from(id.len().saturating_add(agent_id.len()))?,
-            2,
-        )?;
         Ok(Some(ContinuitySeed {
             id: id.to_owned(),
             agent_id: agent_id.to_owned(),
             incarnation: incarnation.map(u64::try_from).transpose()?,
             import_required,
-            _material: material,
         }))
     }
 
@@ -757,11 +724,6 @@ impl EpisodeContinuityStorage {
             &mut seed_hasher,
             &(boundary, agent_id, EPISODE_CONTINUITY_POLICY),
         )?;
-        let material = (self.active_material)()?;
-        (self.material.charge_owned_metadata)(
-            u64::try_from("episode_seed_".len() + 64 + agent_id.len())?,
-            2,
-        )?;
         let seed_id = format!("episode_seed_{:x}", seed_hasher.finalize());
         let incarnation = identity.map(|identity| identity.incarnation);
         let candidates = self.seed_candidate_payloads(records)?;
@@ -780,12 +742,10 @@ impl EpisodeContinuityStorage {
             agent_id: agent_id.to_owned(),
             incarnation,
             import_required,
-            _material: material,
         })
     }
 
     pub fn continuity_roots_json(&self, roots: &impl Serialize) -> Result<String> {
-        self.material.admit_serialized_value(roots)?;
         Ok(serde_json::to_string(roots)?)
     }
 
@@ -793,7 +753,6 @@ impl EpisodeContinuityStorage {
         &self,
         candidates: &BTreeMap<&str, CandidatePayloadDigest>,
     ) -> Result<String> {
-        self.material.admit_serialized_value(candidates)?;
         Ok(serde_json::to_string(candidates)?)
     }
 
@@ -804,16 +763,7 @@ impl EpisodeContinuityStorage {
         let mut candidates = BTreeMap::new();
         for row in records.iter().filter(|row| !row.receipted) {
             let digest = CandidatePayloadDigest(Sha256::digest(row.payload.as_bytes()));
-            match candidates.entry(row.record.id.as_str()) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    // The phase's eightfold envelope covers the tree node, not borrowed ID text.
-                    (self.material.charge_owned_metadata)(256, 1)?;
-                    entry.insert(digest);
-                }
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    entry.insert(digest);
-                }
-            }
+            candidates.insert(row.record.id.as_str(), digest);
         }
         Ok(candidates)
     }
@@ -826,10 +776,6 @@ impl EpisodeContinuityStorage {
         if source_refs.is_empty() {
             return Ok(false);
         }
-        (self.material.charge_owned_metadata)(
-            ("episode:".len() as u64).saturating_add(id.len() as u64),
-            1,
-        )?;
         Ok(source_refs.contains(&format!("episode:{id}")))
     }
 
@@ -856,7 +802,6 @@ impl EpisodeContinuityStorage {
         while let Some(row) = rows.next()? {
             let id = row.get_ref(0)?.as_str()?;
             let payload = row.get_ref(1)?.as_str()?;
-            (self.material.admit_json_payload)(payload)?;
             let episode = decode_context_episode_payload(payload)?;
             ensure!(
                 episode.id == id && episode.agent_id == agent_id,

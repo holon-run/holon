@@ -6,19 +6,14 @@ use anyhow::{ensure, Result};
 use rusqlite::{Connection, Transaction};
 
 use super::{
-    input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-        OwnedBytesEstimate,
-    },
+    input_evidence_budget::InputEvidenceBudgetLedger,
     lightweight_agent_list_waiting_reason,
-    resident_input_evidence::InputEvidenceScope,
     resident_scheduling::ResidentSchedulingDomain,
     resident_work::{derive_ranked_work_posture, ResidentWorkDomain, WorkCaptureRequest},
     try_agent_model_list_summary_for_fields, AgentModelSummaryFields,
 };
 use crate::{
     config::{ModelListCatalog, ModelRouteRef, ServiceTier},
-    diagnostics::resource_io::{self, ResourceReadMaterial},
     host_registry::RuntimeRegistry,
     queue::QueuePostureFacts,
     runtime_db::{context_inputs::ContextDurableRead, current_query::queue_posture_tx, RuntimeDb},
@@ -88,7 +83,6 @@ pub(crate) struct AgentListProjection {
     loaded_posture: AgentPostureProjection,
     // When both modes agree, share the loaded value.
     cold_posture: Option<AgentPostureProjection>,
-    _budget: Arc<BudgetViewGuard>,
 }
 
 impl AgentListProjection {
@@ -98,29 +92,9 @@ impl AgentListProjection {
         attached_workspaces: Vec<AgentListWorkspaceEntry>,
         loaded_posture: AgentPostureProjection,
         cold_posture: AgentPostureProjection,
-        ledger: &InputEvidenceBudgetLedger,
-    ) -> Result<Self> {
+    ) -> Self {
         let cold_posture = (cold_posture != loaded_posture).then_some(cold_posture);
-        let budget = ledger.register_owned_bytes(
-            &InputEvidenceScope {
-                agent_id: identity.agent_id.clone(),
-                identity_incarnation: identity.incarnation,
-            },
-            InputMemoryCategory::Current,
-            OwnedBytesEstimate {
-                payload_bytes: serialized_bytes(&(
-                    &state.status,
-                    &state.current_run_id,
-                    &state.active_workspace_entry,
-                    &attached_workspaces,
-                    AgentModelSummaryFields::from(state),
-                    &loaded_posture,
-                    &cold_posture,
-                ))?,
-                metadata_estimate_bytes: std::mem::size_of::<Self>() as u64,
-            },
-        )?;
-        Ok(Self {
+        Self {
             identity_revision: identity.revision,
             status: state.status.clone(),
             pending: state.pending,
@@ -138,8 +112,7 @@ impl AgentListProjection {
             last_active_model: state.last_active_model.clone(),
             loaded_posture,
             cold_posture,
-            _budget: budget,
-        })
+        }
     }
 
     pub(crate) fn to_entry<'a>(
@@ -154,14 +127,6 @@ impl AgentListProjection {
         } else {
             self.cold_posture.as_ref().unwrap_or(&self.loaded_posture)
         };
-        resource_io::admit_cloned_value(&(
-            identity,
-            &self.status,
-            &self.current_run_id,
-            &self.workspace,
-            &self.attached_workspaces,
-            posture,
-        ))?;
         let model = try_agent_model_list_summary_for_fields(
             catalog.into(),
             AgentModelSummaryFields {
@@ -175,10 +140,10 @@ impl AgentListProjection {
         Ok(AgentListEntry {
             observation: None,
             identity: AgentIdentityView::from_record(identity, default_agent_id),
-            lifecycle: crate::runtime::agent_observation::read_lifecycle_hint(
+            lifecycle: holon_domain::AgentLifecycleHint::from_status(
                 &identity.agent_id,
                 self.status.clone(),
-            )?,
+            ),
             status: self.status.clone(),
             scheduling_posture: posture.clone(),
             pending: self.pending,
@@ -194,7 +159,7 @@ impl AgentListProjection {
 pub(crate) struct AgentListProjectionSource {
     pub(super) db: RuntimeDb,
     registry: RuntimeRegistry,
-    ledger: InputEvidenceBudgetLedger,
+    _ledger: InputEvidenceBudgetLedger,
 }
 
 impl fmt::Debug for AgentListProjectionSource {
@@ -214,7 +179,7 @@ impl AgentListProjectionSource {
         Self {
             db,
             registry,
-            ledger,
+            _ledger: ledger,
         }
     }
 
@@ -232,47 +197,39 @@ impl AgentListProjectionSource {
         identity: &AgentIdentityRecord,
         expected_state: Option<&AgentState>,
     ) -> Result<AgentListProjection> {
-        ResourceReadMaterial::without_current(|| {
-            let material = ResourceReadMaterial::current_or_new_for_identity(
-                &self.ledger,
-                &identity.agent_id,
-                identity.incarnation,
-            )?;
-            let (state, loaded, cold) = material.read(|| {
-                let facts = ContextDurableRead::new(tx, &identity.agent_id).scope_facts()?;
-                ensure!(
-                    facts.identity.as_ref() == Some(identity),
-                    "list identity changed"
-                );
-                ensure!(
-                    expected_state.is_none_or(|expected| facts.state.as_deref() == Some(expected)),
-                    "list State differs from the committed ACK"
-                );
-                let state = facts.state.unwrap_or_else(|| {
-                    let mut absent = AgentState::new(identity.agent_id.clone());
-                    absent.status = AgentStatus::Stopped;
-                    Arc::new(absent)
-                });
-                if let Some(posture) = derive_agent_posture_from_state(&state, false)? {
-                    return Ok((state, posture.clone(), posture));
-                }
-                let queue = queue_posture_tx(tx, &identity.agent_id)?;
-                if let Some(posture) = derive_agent_posture_from_state(&state, queue.has_queued)? {
-                    return Ok((state, posture.clone(), posture));
-                }
-                let (loaded, cold) = read_work_postures(tx, &state, queue)?;
-                Ok((state, loaded, cold))
-            })?;
-            let attached_workspaces = self.db.agent_secondary_workspace_list_entries(&state);
-            AgentListProjection::new(
-                identity,
-                &state,
-                attached_workspaces,
-                loaded,
-                cold,
-                &self.ledger,
-            )
-        })
+        let facts = ContextDurableRead::new(tx, &identity.agent_id).scope_facts()?;
+        ensure!(
+            facts.identity.as_ref() == Some(identity),
+            "list identity changed"
+        );
+        ensure!(
+            expected_state.is_none_or(|expected| facts.state.as_deref() == Some(expected)),
+            "list State differs from the committed ACK"
+        );
+        let state = facts.state.unwrap_or_else(|| {
+            let mut absent = AgentState::new(identity.agent_id.clone());
+            absent.status = AgentStatus::Stopped;
+            Arc::new(absent)
+        });
+        let (loaded, cold) = if let Some(posture) = derive_agent_posture_from_state(&state, false)?
+        {
+            (posture.clone(), posture)
+        } else {
+            let queue = queue_posture_tx(tx, &identity.agent_id)?;
+            if let Some(posture) = derive_agent_posture_from_state(&state, queue.has_queued)? {
+                (posture.clone(), posture)
+            } else {
+                read_work_postures(tx, &state, queue)?
+            }
+        };
+        let attached_workspaces = self.db.agent_secondary_workspace_list_entries(&state);
+        Ok(AgentListProjection::new(
+            identity,
+            &state,
+            attached_workspaces,
+            loaded,
+            cold,
+        ))
     }
 
     pub(super) fn from_state(
@@ -283,79 +240,66 @@ impl AgentListProjectionSource {
         work: Option<&ResidentWorkDomain>,
         scheduling: Option<&ResidentSchedulingDomain>,
     ) -> Result<Option<AgentListProjection>> {
-        ResourceReadMaterial::without_current(|| {
-            ensure!(state.id == identity.agent_id, "list State scope differs");
-            let attached_workspaces = self.db.agent_secondary_workspace_list_entries(state);
-            let posture = derive_agent_posture_from_state(
-                state,
-                queue.is_some_and(|queue| queue.has_queued),
-            )?;
-            if let Some(posture) = posture {
-                return AgentListProjection::new(
-                    identity,
-                    state,
-                    attached_workspaces,
-                    posture.clone(),
-                    posture,
-                    &self.ledger,
-                )
-                .map(Some);
-            }
-            let (Some(queue), Some(work), Some(scheduling)) = (queue, work, scheduling) else {
-                return Ok(None);
-            };
-            if !work.coverage().live_complete
-                || work.coverage().nonopen.limit < super::resident_work::WORK_NONOPEN_WINDOW
-                || !scheduling.coverage().active_triggers_complete
-            {
-                return Ok(None);
-            }
-            ensure!(
-                work.scope().agent_id == state.id
-                    && work.scope().identity_incarnation == identity.incarnation
-                    && scheduling.scope() == work.scope(),
-                "list Work and Scheduling scope differs"
-            );
-            let material = ResourceReadMaterial::current_or_new(&self.ledger, work.scope())?;
-            let (loaded, cold) = material.read(|| {
-                let work = work.capture(&WorkCaptureRequest::current())?;
-                let triggers = scheduling
-                    .active_default_trigger()?
-                    .map_or(&[][..], std::slice::from_ref);
-                let ranked = work.queue_work_ranks(state, triggers)?;
-                let mut waits = work.context_active_wait_conditions()?;
-                let loaded =
-                    derive_ranked_work_posture(state, false, &ranked, waits.iter().copied())?;
-                let cold = match derive_agent_posture_from_state(state, queue.has_interrupted)? {
-                    Some(posture) => posture,
-                    None => {
-                        waits.sort_unstable_by(|left, right| {
-                            (
-                                Reverse(left.updated_at.timestamp_millis()),
-                                Reverse(left.created_at.timestamp_millis()),
-                                &left.id,
-                            )
-                                .cmp(&(
-                                    Reverse(right.updated_at.timestamp_millis()),
-                                    Reverse(right.created_at.timestamp_millis()),
-                                    &right.id,
-                                ))
-                        });
-                        derive_ranked_work_posture(state, false, &ranked, waits.into_iter())?
-                    }
-                };
-                Ok((loaded, cold))
-            })?;
-            AgentListProjection::new(
+        ensure!(state.id == identity.agent_id, "list State scope differs");
+        let attached_workspaces = self.db.agent_secondary_workspace_list_entries(state);
+        let posture =
+            derive_agent_posture_from_state(state, queue.is_some_and(|queue| queue.has_queued))?;
+        if let Some(posture) = posture {
+            return Ok(Some(AgentListProjection::new(
                 identity,
                 state,
                 attached_workspaces,
-                loaded,
-                cold,
-                &self.ledger,
-            )
-            .map(Some)
-        })
+                posture.clone(),
+                posture,
+            )));
+        }
+        let (Some(queue), Some(work), Some(scheduling)) = (queue, work, scheduling) else {
+            return Ok(None);
+        };
+        if !work.coverage().live_complete
+            || work.coverage().nonopen.limit < super::resident_work::WORK_NONOPEN_WINDOW
+            || !scheduling.coverage().active_triggers_complete
+        {
+            return Ok(None);
+        }
+        ensure!(
+            work.scope().agent_id == state.id
+                && work.scope().identity_incarnation == identity.incarnation
+                && scheduling.scope() == work.scope(),
+            "list Work and Scheduling scope differs"
+        );
+        let work = work.capture(&WorkCaptureRequest::current())?;
+        let triggers = scheduling
+            .active_default_trigger()?
+            .map_or(&[][..], std::slice::from_ref);
+        let ranked = work.queue_work_ranks(state, triggers)?;
+        let mut waits = work.context_active_wait_conditions()?;
+        let loaded = derive_ranked_work_posture(state, false, &ranked, waits.iter().copied())?;
+        let cold = match derive_agent_posture_from_state(state, queue.has_interrupted)? {
+            Some(posture) => posture,
+            None => {
+                waits.sort_unstable_by(|left, right| {
+                    (
+                        Reverse(left.updated_at.timestamp_millis()),
+                        Reverse(left.created_at.timestamp_millis()),
+                        &left.id,
+                    )
+                        .cmp(&(
+                            Reverse(right.updated_at.timestamp_millis()),
+                            Reverse(right.created_at.timestamp_millis()),
+                            &right.id,
+                        ))
+                });
+                derive_ranked_work_posture(state, false, &ranked, waits.into_iter())?
+            }
+        };
+        Ok(Some(AgentListProjection::new(
+            identity,
+            state,
+            attached_workspaces,
+            loaded,
+            cold,
+        )))
     }
 }
 
@@ -383,20 +327,14 @@ fn read_work_postures(
         "SELECT payload_json FROM external_triggers WHERE target_agent_id=?1 AND status='active'
          ORDER BY created_at DESC, external_trigger_id ASC",
         &state.id,
-        |payload| {
-            resource_io::admit_typed_json_payload(payload)?;
-            decode_external_trigger_payload(payload)
-        },
+        decode_external_trigger_payload,
     )?;
     let suspended = read_records(
         tx,
         "SELECT DISTINCT suspended_work_item_id FROM work_item_continuations
          WHERE agent_id=?1 AND state='active' ORDER BY suspended_work_item_id",
         &state.id,
-        |id| {
-            resource_io::charge_owned_metadata(id.len() as u64, 1)?;
-            Ok(id.to_owned())
-        },
+        |id| Ok(id.to_owned()),
     )?;
     ensure!(
         works.iter().all(|work| work.agent_id == state.id)

@@ -63,10 +63,6 @@ pub(crate) fn render_agent_home_notes_catalog_checked(
     if entries.is_empty() {
         return Ok(None);
     }
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        (MAX_NOTES_CATALOG_CHARS * 8 + 4096) as u64,
-        entries.len() * 16 + 16,
-    )?;
     Ok(Some(render_notes_catalog(&entries)))
 }
 
@@ -80,7 +76,6 @@ pub fn scan_agent_home_notes(agent_home: &Path) -> Option<Vec<NoteCatalogEntry>>
 fn scan_agent_home_notes_checked(
     agent_home: &Path,
 ) -> std::io::Result<Option<Vec<NoteCatalogEntry>>> {
-    crate::diagnostics::resource_io::charge_owned_metadata(4096, 32)?;
     let dir = agent_home.join(NOTES_DIRECTORY);
     let read_dir = match crate::diagnostics::io_probe::read_dir(&dir) {
         Ok(read_dir) => read_dir,
@@ -103,13 +98,8 @@ fn scan_agent_home_notes_checked(
         if !extension_matches {
             continue;
         }
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            path.as_os_str().len() as u64 * 8 + 4096,
-            64,
-        )?;
         let relative = path_relative_to_agent_home(agent_home, &path);
         let content = crate::diagnostics::io_probe::read_to_string(&path)?;
-        crate::diagnostics::resource_io::charge_structured_text(&content)?;
         entries.push(parse_note_entry(&relative, &content));
     }
 
@@ -188,9 +178,6 @@ fn split_frontmatter(content: &str) -> (Option<Frontmatter>, &str) {
         // A non-blank character right after `---` (without newline)
         // means the fence was a substring; treat the file as no
         // frontmatter to be conservative.
-        return (None, content);
-    }
-    if crate::diagnostics::resource_io::charge_structured_text(block).is_err() {
         return (None, content);
     }
     let parsed = parse_frontmatter_block(block);

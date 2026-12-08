@@ -19,13 +19,9 @@ fn scope() -> InputEvidenceScope {
         identity_incarnation: 1,
     }
 }
-fn ledger() -> Result<InputEvidenceBudgetLedger> {
-    Ok(InputEvidenceBudgetLedger::new(Default::default())?)
-}
 #[test]
 fn recovery_roles_are_exact_live_instance_observations_and_own_no_registry() -> Result<()> {
     let registry = TaskQueryRegistry::default();
-    let budget = ledger()?;
     let required = [TaskKey::new(
         TaskFamily::ResultSettlement,
         "original-result",
@@ -40,18 +36,15 @@ fn recovery_roles_are_exact_live_instance_observations_and_own_no_registry() -> 
             parent_turn_ids: &[],
             birth_after: Some(19),
         },
-        &budget,
-        4096,
-        1024 * 1024,
     )?;
     assert!(registry
-        .recovery_snapshot("live-query-recovery", 2, 7, &budget, 4096, 1024 * 1024)?
+        .recovery_snapshot("live-query-recovery", 2, 7)?
         .is_none());
     assert!(registry
-        .recovery_snapshot("live-query-recovery", 1, 8, &budget, 4096, 1024 * 1024)?
+        .recovery_snapshot("live-query-recovery", 1, 8)?
         .is_none());
     let frozen = registry
-        .recovery_snapshot("live-query-recovery", 1, 7, &budget, 4096, 1024 * 1024)?
+        .recovery_snapshot("live-query-recovery", 1, 7)?
         .unwrap();
     assert_eq!(frozen.selection_for(&scope(), 7), Some(role.selection()));
     assert!(frozen.selection_for_owner("foreign", 1, 7).is_none());
@@ -62,16 +55,13 @@ fn recovery_roles_are_exact_live_instance_observations_and_own_no_registry() -> 
     let weak = Arc::downgrade(&registry.0);
     drop(registry);
     assert!(weak.upgrade().is_none());
-    assert!(budget.report()?.observed_bytes > 0);
     drop(frozen);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
 #[test]
 fn recovery_roles_do_not_resurrect_dead_slots_or_allocate_for_cold_instances() -> Result<()> {
     let registry = TaskQueryRegistry::default();
-    let budget = ledger()?;
     let role = registry.register(
         &scope(),
         3,
@@ -79,21 +69,16 @@ fn recovery_roles_do_not_resurrect_dead_slots_or_allocate_for_cold_instances() -
             birth_after: Some(0),
             ..Default::default()
         },
-        &budget,
-        4096,
-        1024 * 1024,
     )?;
     let lock = registry.0.slots.lock().unwrap();
     drop(role);
-    assert!(budget.report()?.observed_bytes > 0);
     drop(lock);
     assert!(registry
-        .recovery_snapshot("live-query-recovery", 1, 3, &budget, 0, 0)?
+        .recovery_snapshot("live-query-recovery", 1, 3)?
         .is_none());
-    assert_eq!(budget.report()?.observed_bytes, 0);
     let cold = TaskQueryRegistry::default();
     assert!(cold
-        .recovery_snapshot("live-query-recovery", 1, 3, &budget, 0, 0)?
+        .recovery_snapshot("live-query-recovery", 1, 3)?
         .is_none());
     assert!(cold.0.slots.lock().unwrap().is_empty());
     Ok(())
@@ -140,7 +125,6 @@ async fn original_input_receipt_recovery_preserves_only_actual_live_queries() ->
     let witness = MutationWitness::input_mutation(
         "query-original-receipt".into(),
         OriginalInputMutationAttempt::new(command.descriptor().clone()),
-        Vec::new(),
     )?;
     let mut reservation = runtime.inner.mutation_owner.try_reserve()?;
     MutationReservation::begin_all_with_witness(
@@ -192,7 +176,6 @@ async fn original_input_receipt_recovery_preserves_only_actual_live_queries() ->
     let witness = MutationWitness::input_mutation(
         "query-after-release".into(),
         OriginalInputMutationAttempt::new(command.descriptor().clone()),
-        Vec::new(),
     )?;
     let mut reservation = runtime.inner.mutation_owner.try_reserve()?;
     MutationReservation::begin_all_with_witness(

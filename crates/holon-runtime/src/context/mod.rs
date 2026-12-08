@@ -595,7 +595,6 @@ fn latest_completion_report_by_work_item(
     agent_id: &str,
     work_item_ids: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, CompletionReportProjection>> {
-    crate::diagnostics::resource_io::check_active_budget()?;
     let mut summaries = BTreeMap::new();
     for work_item_id in work_item_ids {
         if let Some(input) = inputs.latest_completion_brief_for_work_item(work_item_id)? {
@@ -604,7 +603,6 @@ fn latest_completion_report_by_work_item(
                     && input.brief.work_item_id.as_deref() == Some(work_item_id),
                 "completion report scope mismatch"
             );
-            crate::diagnostics::resource_io::admit_cloned_value(&(work_item_id, &input.brief.id))?;
             let text = resolved_brief_text_from_values(
                 &input.brief,
                 input.content_source.as_deref(),
@@ -685,14 +683,10 @@ fn resolved_brief_text_from_values(
                         if text.trim().is_empty() {
                             None
                         } else {
-                            crate::diagnostics::resource_io::admit_cloned_value(text)?;
                             Some(text.clone())
                         }
                     }
-                    MessageBody::Json { value } => {
-                        crate::diagnostics::resource_io::admit_cloned_value(value)?;
-                        serde_json::to_string(value).ok()
-                    }
+                    MessageBody::Json { value } => serde_json::to_string(value).ok(),
                 };
                 return match text {
                     Some(text) => Ok(text),
@@ -700,22 +694,13 @@ fn resolved_brief_text_from_values(
                 };
             }
         }
-        match crate::object_resolver::transcript_text_projection(entry) {
-            Some(projection) => {
-                crate::diagnostics::resource_io::admit_cloned_value(&projection)?;
-                Some(projection.into_text())
-            }
-            None => None,
-        }
+        crate::object_resolver::transcript_text_projection(entry).map(|p| p.into_text())
     } else {
         None
     };
     match resolved {
         Some(text) => Ok(text),
-        None => {
-            crate::diagnostics::resource_io::admit_cloned_value(&brief.text)?;
-            Ok(brief.text.clone())
-        }
+        None => Ok(brief.text.clone()),
     }
 }
 

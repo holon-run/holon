@@ -541,24 +541,6 @@ impl RuntimeHandle {
                         agent_id: key.agent_id.clone(),
                         identity_incarnation: key.identity_incarnation,
                     };
-                    let initial = super::input_evidence_budget::serialized_bytes(&(
-                        key,
-                        &frozen.target,
-                        original,
-                        terminal,
-                    ))?
-                    .checked_add(1024)
-                    .and_then(|n| n.checked_mul(8))
-                    .context("Control completion reservation overflow")?;
-                    let completion =
-                        Arc::new(self.inner.input_evidence_budget.reserve_owned_completion(
-                            &scope,
-                            super::input_evidence_budget::InputMemoryCategory::Candidate,
-                            super::input_evidence_budget::OwnedBytesEstimate {
-                                payload_bytes: initial,
-                                metadata_estimate_bytes: 0,
-                            },
-                        )?);
                     let producer = facts.targets.iter().find(|candidate| {
                         candidate.target.target_kind == ControlCancellationKind::Task
                             && candidate.target.target_identity == frozen.target.target_identity
@@ -583,10 +565,7 @@ impl RuntimeHandle {
                     let _artifact_reservations = self.reserve_control_obligation_scope(key).await?;
                     let owner = self.inner.runtime_db.transaction(|tx| {
                         crate::runtime_db::command_task_terminal::observe_original_owner_tx(
-                            tx,
-                            &scope,
-                            &request,
-                            &self.inner.input_evidence_budget,
+                            tx, &scope,
                         )
                     })?;
                     if !owner.identity.as_ref().is_some_and(|identity| {
@@ -600,18 +579,11 @@ impl RuntimeHandle {
                         )?;
                         continue;
                     }
-                    let keys = BTreeSet::from([super::resident_task::TaskKey::new(
-                        super::resident_task::TaskFamily::Task,
-                        &original.id,
-                    )]);
-                    let (current,_task_material)=self.inner.runtime_db.transaction(|tx|{
-                        let estimate=crate::runtime_db::task_snapshot::task_maintenance_material_tx(tx,&scope,&keys)?;
-                        let guard=crate::runtime_db::command_task_terminal::charge_material(&scope,estimate.bytes,estimate.records,&request,&self.inner.input_evidence_budget)?;
+                    let current = self.inner.runtime_db.transaction(|tx| {
                         use rusqlite::OptionalExtension;
                         let own:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE task_id=?1 AND owner_agent_id=?2 AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.agent_id')=owner_agent_id AND json_extract(payload_json,'$.id')=task_id ELSE 0 END)",rusqlite::params![original.id,scope.agent_id],|r|r.get(0))?;
                         let raw:Option<String>=if own {tx.query_row("SELECT payload_json FROM tasks WHERE task_id=?1",[&original.id],|r|r.get(0)).optional()?}else{None};
-                        let current=raw.as_deref().map(crate::runtime_db::repositories::decode_task_payload).transpose()?;
-                        Ok((current,guard))
+                        raw.as_deref().map(crate::runtime_db::repositories::decode_task_payload).transpose()
                     })?;
                     let mut audits = Vec::new();
                     let mut physical_failed = false;
@@ -630,8 +602,6 @@ impl RuntimeHandle {
                                 &original.id,
                                 &mut detail,
                                 "agent_lifecycle_stop",
-                                completion.clone(),
-                                &request,
                             )
                             .await?;
                         let outcome = outcome.map(|observed| {
@@ -641,16 +611,6 @@ impl RuntimeHandle {
                         physical_failed = outcome.as_ref().is_some_and(|outcome| {
                             outcome.status == worktree::TaskOwnedWorktreeCleanupStatus::Failed
                         });
-                        let output_bytes = super::input_evidence_budget::serialized_bytes(&detail)
-                            .unwrap_or(u64::MAX)
-                            .saturating_add(outcome.as_ref().map_or(0, |outcome| {
-                                outcome.changed_files.iter().fold(0u64, |n, path| {
-                                    n.saturating_add(path.len() as u64).saturating_add(128)
-                                })
-                            }))
-                            .saturating_add(1024)
-                            .saturating_mul(8);
-                        completion.observe_material(output_bytes, 0);
                         serde_json::json!({"cleanup": outcome.map(|outcome| format!("{outcome:?}")), "detail": detail})
                     };
                     *metadata = Some(
@@ -662,10 +622,8 @@ impl RuntimeHandle {
                             audits,
                             physical_failed,
                             self.now(),
-                            completion,
                         ),
                     );
-                    drop(_task_material);
                     drop(_artifact_reservations);
                     let committed = self
                         .commit_control_worktree_metadata(

@@ -1027,7 +1027,6 @@ impl AgentProvider for OneToolThenTextProvider {
         };
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 10,
@@ -1177,7 +1176,6 @@ impl AgentProvider for ReportCompactionProvider {
             *self.checkpoint_calls.lock().await += 1;
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: request.material,
                 blocks: match self.checkpoint_output {
                     ReportCheckpointOutput::Text => vec![ModelBlock::Text {
                         text:
@@ -1275,7 +1273,6 @@ impl AgentProvider for TruncatingProvider {
         if *calls == 1 {
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::Text {
                         text: "Partial report heading:".into(),
@@ -1309,7 +1306,6 @@ impl AgentProvider for TruncatingProvider {
 
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![
                 ModelBlock::Text {
                     text: "\n\n- final grounded recommendation".into(),
@@ -1343,7 +1339,6 @@ impl AgentProvider for EmptyTruncatingProvider {
     async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: Vec::new(),
             stop_reason: Some("max_tokens".into()),
             input_tokens: 100,
@@ -1361,7 +1356,6 @@ impl AgentProvider for TimelineProvider {
     async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "done with fallback history".into(),
             }],
@@ -1458,7 +1452,6 @@ impl AgentProvider for ToolCaptureProvider {
         );
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "captured tool set".into(),
             }],
@@ -1482,7 +1475,6 @@ impl AgentProvider for TurnLocalCompactionProbeProvider {
         let response = match *calls {
             1 => ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::Text {
                         text: format!("Round 1 planning {}", "very detailed preamble ".repeat(150)),
@@ -1508,7 +1500,6 @@ impl AgentProvider for TurnLocalCompactionProbeProvider {
             },
             2 => ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::Text {
                         text: "Round 2 planning keep recent exact.".into(),
@@ -1534,7 +1525,6 @@ impl AgentProvider for TurnLocalCompactionProbeProvider {
             },
             3 => ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::Text {
                         text: "Round 3 planning keep recent exact too.".into(),
@@ -1560,7 +1550,6 @@ impl AgentProvider for TurnLocalCompactionProbeProvider {
             },
             5 => ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: Vec::new(),
                 stop_reason: Some("end_turn".into()),
                 input_tokens: 0,
@@ -1572,7 +1561,6 @@ impl AgentProvider for TurnLocalCompactionProbeProvider {
             },
             _ => ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "Finished after compacted continuation.".into(),
                 }],
@@ -1597,7 +1585,6 @@ impl AgentProvider for BaselineOverBudgetProbeProvider {
         match *calls {
             1 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "exec-baseline-over-budget".into(),
                     name: "ExecCommand".into(),
@@ -1628,7 +1615,6 @@ impl AgentProvider for LargeBudgetContinuationProbeProvider {
         match *calls {
             1 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "exec-large-budget-continuation".into(),
                     name: "ExecCommand".into(),
@@ -1648,7 +1634,6 @@ impl AgentProvider for LargeBudgetContinuationProbeProvider {
             }),
             2 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "Finished within the resolved model prompt budget.".into(),
                 }],
@@ -1680,7 +1665,6 @@ impl AgentProvider for SleepOnlyToolProvider {
 
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::ToolUse {
                 id: "sleep-1".into(),
                 name: "Sleep".into(),
@@ -1717,7 +1701,6 @@ impl AgentProvider for WaitForOnlyToolProvider {
 
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::ToolUse {
                 id: "wait-for-1".into(),
                 name: "WaitFor".into(),
@@ -2032,7 +2015,6 @@ impl AgentProvider for WaitForFinalReportProvider {
         };
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 10,
@@ -2068,7 +2050,6 @@ impl AgentProvider for AbandonWaitForFinalReportProvider {
         };
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 10,
@@ -2089,7 +2070,6 @@ impl AgentProvider for DisallowedToolThenTextProvider {
         match *calls {
             1 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "legacy-task".into(),
                     name: "CreateTask".into(),
@@ -2125,7 +2105,6 @@ impl AgentProvider for DisallowedToolThenTextProvider {
                 );
                 Ok(ProviderTurnResponse {
                     normalized_token_usage: None,
-                    material: Default::default(),
                     blocks: vec![ModelBlock::Text {
                         text: "Recovered after unavailable tool.".into(),
                     }],
@@ -2151,7 +2130,6 @@ impl AgentProvider for MaxOutputMutationToolProvider {
         match *calls {
             1 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "truncated-patch".into(),
                     name: "ApplyPatch".into(),
@@ -2187,7 +2165,6 @@ impl AgentProvider for MaxOutputMutationToolProvider {
                 );
                 Ok(ProviderTurnResponse {
                     normalized_token_usage: None,
-                    material: Default::default(),
                     blocks: vec![ModelBlock::Text {
                         text: "Recovered after rejected truncated mutation.".into(),
                     }],
@@ -2288,7 +2265,6 @@ impl AgentProvider for RecentTurnsRecoveryProbeProvider {
         match *calls {
             1 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "exec-recent-turns-recovery".into(),
                     name: "ExecCommand".into(),
@@ -2308,7 +2284,6 @@ impl AgentProvider for RecentTurnsRecoveryProbeProvider {
             }),
             2 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "Recovered by shrinking recent turns.".into(),
                 }],
@@ -2439,7 +2414,6 @@ impl AgentProvider for RecoveringContextLengthProvider {
         }
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "Recovered after reducing recent turns.".into(),
             }],
@@ -2561,7 +2535,6 @@ impl AgentProvider for TextThenFailingFallbackProvider {
         if *calls == 1 {
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "Partial report heading".into(),
                 }],
@@ -2674,7 +2647,6 @@ impl AgentProvider for StagnatingAfterVerificationProvider {
         if request.tools.is_empty() {
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "What changed: app.txt\nWhy: to address the requested task.\nVerification: successful verification command completed.".into()
                 }],
@@ -2734,7 +2706,6 @@ impl AgentProvider for StagnatingAfterVerificationProvider {
 
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 25,
@@ -2771,7 +2742,6 @@ impl AgentProvider for SkillReadProvider {
 
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 20,
@@ -2805,7 +2775,6 @@ impl AgentProvider for SkillActivationCommandProvider {
 
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 20,
@@ -2825,7 +2794,6 @@ impl AgentProvider for CountingProvider {
         *calls += 1;
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: self.reply.into(),
             }],
@@ -2846,16 +2814,9 @@ pub(crate) fn task_query_lease_for_fixture(
     scope: &crate::runtime::resident_input_evidence::InputEvidenceScope,
     owner_epoch: u64,
     spec: crate::runtime::task_queries::TaskQuerySpec<'_>,
-    ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    records: usize,
-    bytes: usize,
+    _ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
+    _records: usize,
+    _bytes: usize,
 ) -> anyhow::Result<crate::runtime::task_queries::TaskQueryLease> {
-    crate::runtime::task_queries::TaskQueryRegistry::default().register(
-        scope,
-        owner_epoch,
-        spec,
-        ledger,
-        records,
-        bytes,
-    )
+    crate::runtime::task_queries::TaskQueryRegistry::default().register(scope, owner_epoch, spec)
 }

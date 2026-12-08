@@ -45,7 +45,6 @@ async fn freeze(
         runtime.inner.mutation_owner.owner_epoch(),
         child,
         runtime.now(),
-        &runtime.inner.input_evidence_budget,
     )
 }
 #[tokio::test]

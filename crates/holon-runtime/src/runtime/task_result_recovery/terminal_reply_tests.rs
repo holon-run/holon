@@ -14,10 +14,8 @@ struct UnboundLiveReplyProvider {
 #[async_trait::async_trait]
 impl AgentProvider for UnboundLiveReplyProvider {
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
-        let material = request.material.clone();
         let first = self.recorded.requests.lock().await.is_empty();
         let mut response = self.recorded.complete_turn(request).await?;
-        response.material = material;
         if first {
             let runtime = self.runtime.lock().await.clone().unwrap();
             let owner = self.owner.lock().await.clone().unwrap();

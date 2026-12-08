@@ -2,9 +2,8 @@
 //! loader's fresh receipt/absence and coherent-domain proof.
 
 use super::*;
-use crate::runtime::{
-    input_evidence_budget::{InputEvidenceBudgetLedger, PendingAdmission},
-    resident_input_evidence::{InputEvidenceCoverage, InputEvidenceScope, ResidentInputEvidence},
+use crate::runtime::resident_input_evidence::{
+    InputEvidenceCoverage, InputEvidenceScope, ResidentInputEvidence,
 };
 use crate::runtime_db::input_mutation_receipts::{
     InputMutationFamily, OriginalInputMutationAttempt, PreparedInputMutation,
@@ -29,7 +28,6 @@ fn input_witness(operation: &str, scopes: Vec<InputEvidenceScope>) -> MutationWi
     MutationWitness::input_mutation(
         operation.into(),
         OriginalInputMutationAttempt::new(prepared),
-        Vec::new(),
     )
     .unwrap()
 }
@@ -409,18 +407,6 @@ async fn pending_release_failure_keeps_the_validated_input_group_fenced() {
     let registry = MutationOwnerRegistry::default();
     let a = registry.claim("agent-a", 3).unwrap();
     let b = registry.claim("agent-b", 8).unwrap();
-    let ledger =
-        InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default()).unwrap();
-    let mut tickets = Vec::new();
-    for (agent, inc) in [("agent-a", 3), ("agent-b", 8)] {
-        let PendingAdmission::Reserved(ticket) = ledger
-            .reserve_pending(&scope(agent, inc), "pending", 10)
-            .unwrap()
-        else {
-            panic!("fresh fixture ticket must be reserved");
-        };
-        tickets.push((ledger.clone(), ticket));
-    }
     let prepared = PreparedInputMutation::new(
         InputMutationFamily::Queue,
         "original-group".into(),
@@ -432,7 +418,6 @@ async fn pending_release_failure_keeps_the_validated_input_group_fenced() {
     let witness = MutationWitness::input_mutation(
         "original-group".into(),
         OriginalInputMutationAttempt::new(prepared),
-        tickets,
     )
     .unwrap();
     let keys = {
@@ -445,66 +430,6 @@ async fn pending_release_failure_keeps_the_validated_input_group_fenced() {
             witness.clone(),
         )
         .unwrap();
-        witness.mark_pending_started().unwrap();
-        witness.mark_pending_unknown().unwrap();
-        witness.finish_original_attempt();
-        keys
-    };
-    let permits = MutationOwner::reserve_all(vec![a.clone()]).await.unwrap();
-    MutationReservation::validate_input_unknown(&permits, &keys[0], &witness).unwrap();
-    // A conflicting logical resolution is a fallible ledger operation. It must
-    // happen before the owner's final clear, and batch validation releases none.
-    witness.mark_pending_accepted().unwrap();
-    assert!(witness.release_pending_not_committed(true).is_err());
-    assert_eq!(ledger.report().unwrap().pending.count, 2);
-    assert_group_unknown(&permits);
-    assert_needs_reconcile(&a, &keys[0]);
-    assert_needs_reconcile(&b, &keys[1]);
-}
-
-#[tokio::test]
-async fn validated_whole_group_absence_releases_original_pending_tickets_before_clear() {
-    let registry = MutationOwnerRegistry::default();
-    let a = registry.claim("agent-a", 3).unwrap();
-    let b = registry.claim("agent-b", 8).unwrap();
-    let ledger =
-        InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default()).unwrap();
-    let mut tickets = Vec::new();
-    for (agent, inc) in [("agent-a", 3), ("agent-b", 8)] {
-        let PendingAdmission::Reserved(ticket) = ledger
-            .reserve_pending(&scope(agent, inc), "pending", 10)
-            .unwrap()
-        else {
-            panic!("fresh fixture ticket must be reserved");
-        };
-        tickets.push((ledger.clone(), ticket));
-    }
-    let prepared = PreparedInputMutation::new(
-        InputMutationFamily::Queue,
-        "original-group".into(),
-        vec![scope("agent-a", 3), scope("agent-b", 8)],
-        "a".repeat(64),
-        chrono::DateTime::from_timestamp(1, 0).unwrap(),
-    )
-    .unwrap();
-    let witness = MutationWitness::input_mutation(
-        "original-group".into(),
-        OriginalInputMutationAttempt::new(prepared),
-        tickets,
-    )
-    .unwrap();
-    let keys = {
-        let mut permits = MutationOwner::reserve_all(vec![a.clone(), b.clone()])
-            .await
-            .unwrap();
-        let keys = MutationReservation::begin_all_with_witness(
-            &mut permits,
-            "original-group".into(),
-            witness.clone(),
-        )
-        .unwrap();
-        witness.mark_pending_started().unwrap();
-        witness.mark_pending_unknown().unwrap();
         witness.finish_original_attempt();
         keys
     };
@@ -512,13 +437,7 @@ async fn validated_whole_group_absence_releases_original_pending_tickets_before_
     assert!(
         MutationReservation::validate_input_unknown(&permits[..1], &keys[0], &witness).is_err()
     );
-    assert_eq!(ledger.report().unwrap().pending.count, 2);
-    assert_eq!(ledger.report().unwrap().pending.unresolved_count, 2);
     MutationReservation::validate_input_unknown(&permits, &keys[0], &witness).unwrap();
-    // The real caller has separately obtained fresh same-TX receipt absence.
-    // There is no await or owner release in this validate/release/clear span.
-    witness.release_pending_not_committed(true).unwrap();
-    assert_eq!(ledger.report().unwrap().pending.count, 0);
     assert_needs_reconcile(&a, &keys[0]);
     assert_needs_reconcile(&b, &keys[1]);
     assert_eq!(

@@ -117,13 +117,8 @@ fn legacy_empty_invalidation_requires_same_scope_acknowledged_version() -> Resul
         let tx = connection.transaction()?;
         upsert_agent_identity_tx(&tx, &identity())?;
         upsert_agent_state_tx(&tx, &AgentState::new(&scope.agent_id))?;
-        tx.execute(
-            "INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at)
-             VALUES('context_episode_anchors',1,'complete','db',?1)",
-            [repositories::timestamp(at())],
-        )?;
         repositories::upsert_timer_tx(&tx, &timer("old-ack", TimerStatus::Active))?;
-        let row = stored::read_stored(&tx, &key, &scope.agent_id, None)?.unwrap();
+        let row = stored::read_stored(&tx, &key, &scope.agent_id)?.unwrap();
         let mut coverage = SchedulingCoverage::empty(2);
         coverage.active_timers_complete = false;
         coverage.pending_wakes_complete = false;
@@ -211,7 +206,7 @@ fn extra_message(tx: &Transaction<'_>, timer: &str, id: &str, count: u64) -> Res
 }
 fn fingerprint(db: &crate::runtime_db::RuntimeDb) -> Result<Vec<Vec<String>>> {
     let c = db.connection()?;
-    ["SELECT payload_json FROM timers ORDER BY timer_id","SELECT json_array(timer_id,message_id,fire_count,status,created_at,updated_at,incorporated_at,cancelled_at) FROM timer_wakes ORDER BY timer_id,message_id","SELECT payload_json FROM queue_entries ORDER BY message_id","SELECT payload_json FROM messages ORDER BY message_id","SELECT payload_json FROM agent_states ORDER BY agent_id","SELECT json_array(agent_id,identity_incarnation,revision,coverage_json) FROM scheduling_domain_current ORDER BY agent_id,identity_incarnation","SELECT json_array(agent_id,identity_incarnation,family,record_id,revision,availability,content_digest,projection_digest) FROM scheduling_domain_records ORDER BY agent_id,identity_incarnation,family,record_id"].into_iter().map(|sql|{let mut q=c.prepare(sql)?;let rows=q.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;Ok(rows)}).collect()
+    ["SELECT payload_json FROM timers ORDER BY timer_id","SELECT json_array(timer_id,message_id,fire_count,status,created_at,updated_at,incorporated_at,cancelled_at) FROM timer_wakes ORDER BY timer_id,message_id","SELECT payload_json FROM queue_entries ORDER BY message_id","SELECT payload_json FROM messages ORDER BY message_id","SELECT payload_json FROM agent_states ORDER BY agent_id","SELECT json_array(agent_id,identity_incarnation,revision,coverage_json) FROM scheduling_domain_current ORDER BY agent_id,identity_incarnation"].into_iter().map(|sql|{let mut q=c.prepare(sql)?;let rows=q.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;Ok(rows)}).collect()
 }
 #[test]
 fn bootstrap_first_wake_uses_real_fixed_timer_and_queued_message_and_one_sparse_ack() -> Result<()>
@@ -236,13 +231,6 @@ fn bootstrap_first_wake_uses_real_fixed_timer_and_queued_message_and_one_sparse_
     assert_eq!(db.timers().pending_wake("original")?.unwrap().fire_count, 2);
     assert_eq!(db.timers().latest("original")?.unwrap().fire_count, 5);
     assert_eq!(
-        db.connection()?
-            .query_row("SELECT COUNT(*) FROM input_evidence_current", [], |r| r
-                .get::<_, u64>(0))?,
-        0,
-        "read-only first Wake proof cannot adopt a Message"
-    );
-    assert_eq!(
         db.connection()?.query_row(
             "SELECT COUNT(*) FROM dispatch_memory_checkpoints",
             [],
@@ -250,9 +238,7 @@ fn bootstrap_first_wake_uses_real_fixed_timer_and_queued_message_and_one_sparse_
         )?,
         0
     );
-    assert!(budget.report()?.observed_bytes > 0);
     drop(ack);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -276,7 +262,6 @@ fn bootstrap_reactivation_preserves_original_fire_count_source_and_actual_exit()
     assert_eq!(db.timers().pending_wake("repeat")?.unwrap().fire_count, 2);
     assert_eq!(db.connection()?.query_row("SELECT incorporated_at IS NULL AND cancelled_at IS NULL FROM timer_wakes WHERE timer_id='repeat'",[],|r|r.get::<_,bool>(0))?,true);
     drop(ack);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -322,15 +307,13 @@ fn bootstrap_pending_merge_keeps_independent_old_wake_and_drops_duplicate_withou
         0
     );
     assert_eq!(
-        db.connection()?.query_row(
-            "SELECT COUNT(*) FROM scheduling_domain_records WHERE family='timer_wake'",
-            [],
-            |r| r.get::<_, u64>(0)
-        )?,
+        db.connection()?
+            .query_row("SELECT COUNT(*) FROM scheduling_domain_current", [], |r| {
+                r.get::<_, u64>(0)
+            })?,
         0
     );
     drop(ack);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -382,7 +365,6 @@ fn bootstrap_orphan_pending_cancellation_keeps_actual_qualified_write_without_me
     );
     assert!(db.timers().pending_wake("orphan")?.is_none());
     drop(ack);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -405,7 +387,6 @@ fn bootstrap_pruned_wake_restore_and_qualifier_fault_roll_back_all_original_busi
         .normalize_wakes_for_recovery_in_scope(&scope(), &budget, at())
         .is_err());
     assert_eq!(fingerprint(&db)?, before);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     db.connection()?.execute_batch(
         "DROP TRIGGER fail_bootstrap_wake_alias_insert; DROP TRIGGER fail_bootstrap_wake_alias_update;",
     )?;
@@ -439,7 +420,6 @@ fn bootstrap_pruned_wake_restore_and_qualifier_fault_roll_back_all_original_busi
         0
     );
     assert_eq!(fingerprint(&db)?, before);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -473,7 +453,6 @@ fn bootstrap_corrupt_message_is_budgeted_before_native_origin_decode() -> Result
         "{error:#}"
     );
     assert_eq!(fingerprint(&db)?, before);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -499,7 +478,6 @@ fn bootstrap_fixed_queued_source_cannot_adopt_a_late_raw_timer_as_new_wake_autho
         "{error:#}"
     );
     assert_eq!(fingerprint(&db)?, before);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -547,7 +525,6 @@ fn bootstrap_explicit_absence_can_receive_first_actual_wake_but_never_pruned_mem
     );
     assert!(ack.scheduling_ack.invalidation.is_some());
     drop(ack);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -584,6 +561,5 @@ fn bootstrap_state_native_nodes_precede_pending_metadata_typed_state_read() -> R
         "{error:#}"
     );
     assert_eq!(fingerprint(&db)?, before);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }

@@ -3,7 +3,7 @@
 //! recorded dependency view and commits. Reader observations never become
 //! write authority on their own.
 
-use super::candidate::{task_preparation_initialization_required_tx, TaskPreparationCandidate};
+use super::preparation::{task_preparation_initialization_required_tx, TaskPreparationCandidate};
 use super::tests::{at, fresh, request, scope, task};
 use super::*;
 use crate::{
@@ -259,7 +259,7 @@ fn result_candidate_commits_with_canonical_ownership_and_without_aliases() -> Re
         )?)
     };
     let original_ownership = db.transaction(|tx| {
-        tx.execute("DROP TABLE task_domain_records", [])?;
+        tx.execute("DROP TABLE IF EXISTS task_domain_records", [])?;
         read_ownership(tx)
     })?;
     assert_eq!(original_ownership.0, scope().identity_incarnation);
@@ -675,7 +675,7 @@ fn negative_observations_preserve_absence_without_creating_a_tombstone() -> Resu
     let budget = ledger()?;
     let absent = TaskKey::new(TaskFamily::Task, "absent-negative");
     db.transaction(|tx| {
-        tx.execute("DROP TABLE task_domain_records", [])?;
+        tx.execute("DROP TABLE IF EXISTS task_domain_records", [])?;
         Ok(())
     })?;
     let candidate = candidate_for(&db, &budget, &[absent.clone()])?;
@@ -703,7 +703,7 @@ fn unrelated_agent_writes_do_not_invalidate_a_candidate() -> Result<()> {
     let (_dir, db) = fresh()?;
     seed_owner_task(&db, "candidate-owner")?;
     db.transaction(|tx| {
-        tx.execute("DROP TABLE task_domain_records", [])?;
+        tx.execute("DROP TABLE IF EXISTS task_domain_records", [])?;
         Ok(())
     })?;
     let budget = ledger()?;
@@ -765,7 +765,7 @@ fn cold_initialization_gate_requires_coverage_not_retired_source_inventory() -> 
     let (_dir, db) = fresh()?;
     db.transaction(|tx| {
         assert!(!task_preparation_initialization_required_tx(tx, &scope())?);
-        tx.execute("DROP TABLE task_message_source_inventory", [])?;
+        tx.execute("DROP TABLE IF EXISTS task_message_source_inventory", [])?;
         assert!(!task_preparation_initialization_required_tx(tx, &scope())?);
         tx.execute(
             "DELETE FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",

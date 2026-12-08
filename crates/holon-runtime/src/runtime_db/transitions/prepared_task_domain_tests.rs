@@ -100,8 +100,12 @@ fn execute(
         )
 }
 fn aliases(f: &Fixture, id: &str) -> Result<usize> {
-    Ok(f.db.connection()?.query_row("SELECT COUNT(*) FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND record_id=?3",
-        params![f.scope.agent_id,f.scope.identity_incarnation,id],|r|r.get(0))?)
+    Ok(f.db.connection()?.query_row(
+        "SELECT (SELECT COUNT(*) FROM tasks WHERE owner_agent_id=?1 AND identity_incarnation=?2 AND task_id=?3)
+              + (SELECT COUNT(*) FROM task_result_settlements WHERE agent_id=?1 AND identity_incarnation=?2 AND result_identity=?3)",
+        params![f.scope.agent_id, f.scope.identity_incarnation, id],
+        |r| r.get(0),
+    )?)
 }
 
 fn original_command_creation(f: &Fixture, id: &str) -> Result<PreparedInputTransition> {
@@ -238,7 +242,6 @@ fn assert_deferred_task_roots_preserve_replay(
     f: &Fixture,
     prepared: &PreparedInputTransition,
 ) -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
     use std::sync::Arc;
 
     let ledger = ledger()?;
@@ -256,19 +259,8 @@ fn assert_deferred_task_roots_preserve_replay(
         .require_current()?
         .resident)
     })?);
-    let header = ResourceReadMaterial::new(&ledger, &f.scope)?.finish()?;
-    let eager = ResourceReadMaterial::with_test_limits(&ledger, &f.scope, header.0, header.1)?;
-    {
-        let _entry = eager.enter();
-        assert!(PreparedTaskBaselines::new(vec![Arc::clone(&root)], &ledger).is_err());
-    }
-    let deferred = ResourceReadMaterial::with_test_limits(&ledger, &f.scope, header.0, header.1)?;
     let mut bases = PreparedTaskBaselines::default();
-    {
-        let _entry = deferred.enter();
-        bases.defer_roots(vec![Arc::clone(&root)]);
-    }
-    assert_eq!(deferred.finish()?, header);
+    bases.defer_roots(vec![Arc::clone(&root)]);
     assert!(bases.task_base(&f.scope).is_none());
     let replay = |bases: &PreparedTaskBaselines| {
         f.db.transitions_in_scope(&f.scope)
@@ -286,26 +278,15 @@ fn assert_deferred_task_roots_preserve_replay(
                 bases,
             )
     };
-    // Measure the actual writer's exact replay without any baseline. Borrowing
-    // roots must also fit that exact allowance, not merely a generous phase.
-    let measured = ResourceReadMaterial::new(&ledger, &f.scope)?;
-    {
-        let _entry = measured.enter();
-        assert!(matches!(
-            replay(&PreparedTaskBaselines::default())?,
-            InputMutationExecution::Replayed { .. }
-        ));
-    }
-    let allowance = measured.finish()?;
-    let tight =
-        ResourceReadMaterial::with_test_limits(&ledger, &f.scope, allowance.0, allowance.1)?;
-    let replay = {
-        let _entry = tight.enter();
-        bases.defer_roots(vec![root]);
-        replay(&bases)?
-    };
-    assert!(matches!(replay, InputMutationExecution::Replayed { .. }));
-    assert_eq!(tight.finish()?, allowance);
+    assert!(matches!(
+        replay(&PreparedTaskBaselines::default())?,
+        InputMutationExecution::Replayed { .. }
+    ));
+    bases.defer_roots(vec![root]);
+    assert!(matches!(
+        replay(&bases)?,
+        InputMutationExecution::Replayed { .. }
+    ));
     assert!(bases.task_base(&f.scope).is_none());
     Ok(())
 }
@@ -333,7 +314,7 @@ fn task_sidecar_replacement_cannot_shadow_the_reloaded_root() -> Result<()> {
     let first = read_root()?;
     let mut bases = PreparedTaskBaselines::default();
     bases.defer_roots(vec![Arc::clone(&first)]);
-    let stale = tasks::TaskWriteBaselineStale::new(&f.scope, &load_request(), &ledger)?;
+    let stale = tasks::TaskWriteBaselineStale::new(&f.scope, &load_request());
     bases.reprepare(&f.db, &stale, &ledger)?;
     bases.defer_roots(vec![Arc::clone(&first)]);
     assert!(Arc::ptr_eq(
@@ -356,7 +337,7 @@ fn task_sidecar_replacement_cannot_shadow_the_reloaded_root() -> Result<()> {
 fn task_sidecar_preparation_rejects_successor_before_decoding_state() -> Result<()> {
     let f = initialized_task_fixture()?;
     let ledger = ledger()?;
-    let stale = tasks::TaskWriteBaselineStale::new(&f.scope, &load_request(), &ledger)?;
+    let stale = tasks::TaskWriteBaselineStale::new(&f.scope, &load_request());
     let mut identity = f.db.agent_identities().latest(&f.scope.agent_id)?.unwrap();
     identity.incarnation += 1;
     identity.updated_at += chrono::Duration::seconds(1);
@@ -422,7 +403,6 @@ fn original_creator_proof_reuses_holder_across_preparation_retries() -> Result<(
         }
         drop(prepared);
         assert_eq!(std::sync::Arc::strong_count(&creation), 1);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -463,7 +443,6 @@ fn original_creator_transaction_persists_source_and_replays_without_reconstructi
         .get("parent_turn_id")
         .is_none());
     drop(value);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     let InputMutationExecution::Replayed {
         receipt: replayed, ..
     } = execute(&f, &prepared, &load_request(), &ledger)?
@@ -471,7 +450,6 @@ fn original_creator_transaction_persists_source_and_replays_without_reconstructi
         panic!("exact creator replay must return its original receipt")
     };
     assert_eq!(replayed, receipt);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -501,7 +479,6 @@ fn creator_finalizer_failure_rolls_back_origin_task_and_receipt() -> Result<()> 
     )?;
     assert_eq!(count, 0);
     assert_eq!(f.receipt_count()?, before);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     f.db.connection()?
         .execute_batch("DROP TRIGGER fail_creator_task_publication")?;
     assert!(matches!(
@@ -537,9 +514,7 @@ fn original_task_whole_ack_installs_exact_fact_and_noop_replays_without_latest()
             .fact,
         CanonicalTaskFact::Task(command.task.clone())
     );
-    assert!(ledger.report()?.observed_bytes > 0);
     drop(value);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     let noop = freeze(&f, "task:whole-qualified:noop", command.clone())?;
     let InputMutationExecution::Committed {
         value: noop_value, ..
@@ -571,7 +546,6 @@ fn original_task_whole_ack_installs_exact_fact_and_noop_replays_without_latest()
     };
     assert_eq!(replayed, receipt);
     assert_eq!(f.db.tasks().latest("task:whole-qualified")?, before);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -605,7 +579,6 @@ fn task_finalizer_fault_rolls_back_business_qualification_and_whole_receipt() ->
     assert!(f.db.tasks().latest(id)?.is_none());
     assert_eq!(qualification()?, before_qualification);
     assert_eq!(f.receipt_count()?, before);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     f.db.connection()?
         .execute_batch("DROP TRIGGER fail_task_publication")?;
     assert!(matches!(
@@ -690,7 +663,7 @@ fn original_task_raw_cleanup_and_new_incarnation_collision_never_adopt() -> Resu
     assert_eq!(namespace_rows(&f)?, namespace_before);
     assert_eq!(
         f.db.connection()?.query_row(
-            "SELECT COUNT(*) FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=2",
+            "SELECT COUNT(*) FROM tasks WHERE owner_agent_id=?1 AND identity_incarnation=2",
             [&f.scope.agent_id],
             |row| row.get::<_, usize>(0)
         )?,
@@ -737,7 +710,7 @@ fn original_task_raw_cleanup_and_new_incarnation_collision_never_adopt() -> Resu
         .coverage
         .task_metadata
         .is_empty());
-    assert_eq!(f.db.connection()?.query_row("SELECT COUNT(*) FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=2 AND record_id='task:old-inc'",[&f.scope.agent_id],|r|r.get::<_,usize>(0))?,0);
+    assert_eq!(f.db.connection()?.query_row("SELECT COUNT(*) FROM tasks WHERE owner_agent_id=?1 AND identity_incarnation=2 AND task_id='task:old-inc'",[&f.scope.agent_id],|r|r.get::<_,usize>(0))?,0);
     Ok(())
 }
 
@@ -766,7 +739,6 @@ fn task_proof_budget_precedes_decode_and_original_business_sql() -> Result<()> {
         "{error:#}"
     );
     assert_eq!(f.receipt_count()?, before);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     let payload: String = f.db.connection()?.query_row(
         "SELECT payload_json FROM tasks WHERE task_id='task:oversize-before'",
         [],
@@ -869,7 +841,6 @@ fn original_queue_result_settlement_qualifies_actual_ids_once_and_preserves_repl
     };
     assert_eq!(again, receipt);
     drop(value);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -1032,7 +1003,6 @@ fn original_protocol_only_change_reobserves_result_activation_without_task_row_w
             &load_request(),
             &ledger,
             None,
-            None,
         )?
         .context("activation omitted Task finalizer")?;
         let final_protocol = interrupt_execution(&admitted, &interrupted)
@@ -1040,7 +1010,7 @@ fn original_protocol_only_change_reobserves_result_activation_without_task_row_w
             .state;
         persist_state_tx(tx, &final_protocol)?;
         let mut value = TransitionCommit::default();
-        prepared.finish(tx, &mut value, &ledger, None)?;
+        prepared.finish(tx, &mut value, &ledger)?;
         let delta = value.effects.task_delta.as_ref().unwrap();
         assert_eq!(delta.revision, delta.base_revision + 1);
         assert!(!delta.coverage.result_metadata[&result.result_identity].activation_open);
@@ -1056,10 +1026,8 @@ fn original_protocol_only_change_reobserves_result_activation_without_task_row_w
         );
         Ok(value)
     })?;
-    assert!(ledger.report()?.observed_bytes > 0);
     drop(value);
     drop(p);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -1122,6 +1090,3 @@ mod cleanup_cap_tests;
 
 #[path = "prepared_task_input_cleanup_tests.rs"]
 mod input_cleanup_tests;
-
-#[path = "prepared_task_message_budget_tests.rs"]
-mod message_budget_tests;

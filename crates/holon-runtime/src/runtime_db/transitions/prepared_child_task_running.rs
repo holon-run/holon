@@ -1,9 +1,6 @@
 //! The original monitor's Running Task and Input are one independently qualified ACK.
 use super::*;
-use crate::runtime::{
-    input_evidence_budget::{serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger},
-    FrozenChildTaskRunning, OriginalChildTaskProducer,
-};
+use crate::runtime::{FrozenChildTaskRunning, OriginalChildTaskProducer};
 use crate::runtime_db::{command_task_terminal as owner, task_snapshot as tasks};
 use crate::types::TaskStatus;
 use std::sync::{Arc, Weak};
@@ -14,16 +11,6 @@ pub(crate) struct OriginalChildRunningIntent {
     before: owner::OriginalCommandTaskBefore,
     task_digest: String,
     message_digest: String,
-    #[serde(skip)]
-    material: tasks::TaskMaintenanceMaterial,
-}
-impl OriginalChildRunningIntent {
-    pub(crate) fn material_estimate(&self) -> tasks::TaskMaintenanceMaterial {
-        tasks::TaskMaintenanceMaterial {
-            bytes: self.material.bytes,
-            records: self.material.records,
-        }
-    }
 }
 #[derive(serde::Serialize)]
 pub(super) struct PreparedOriginalChildRunning {
@@ -32,8 +19,6 @@ pub(super) struct PreparedOriginalChildRunning {
     source: Weak<OriginalChildTaskProducer>,
     #[serde(skip)]
     frozen: Arc<FrozenChildTaskRunning>,
-    #[serde(skip)]
-    pub(super) _guards: Vec<Arc<BudgetViewGuard>>,
 }
 impl std::fmt::Debug for PreparedOriginalChildRunning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -54,24 +39,18 @@ impl PreparedInputTransition {
     pub(crate) fn prepare_original_child_running_tx(
         tx: &Transaction<'_>,
         source: &Arc<OriginalChildTaskProducer>,
-        request: &tasks::TaskDomainLoadRequest,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<Self> {
-        source.validate_material_ledger(ledger)?;
         source.validate_original_running_source()?;
         let frozen = source
             .frozen_running()?
             .context("original Running body absent")?;
         source.validate_frozen_running(&frozen)?;
         let scope = &source.address().scope;
-        let mut phase = crate::runtime_db::task_status_metadata::PhaseMaterial::new(request);
-        phase.include(frozen.material_bytes, frozen.material_records)?;
-        let observation = phase.owner_tx(tx, scope, ledger)?;
+        let observation = owner::observe_original_owner_tx(tx, scope)?;
         anyhow::ensure!(
             observation.mode == owner::CommandTaskTerminalInstallMode::Current,
             "Running owner has no current State"
         );
-        let mut guards = observation.into_material();
         let target = source.original_monitor_binding_target()?;
         let fresh = crate::runtime_db::child_task_terminal::bind_original_child_target_tx(
             tx,
@@ -79,69 +58,29 @@ impl PreparedInputTransition {
             target.target_id(),
             target.binding_delivery_id(),
             target.binding_turn_baseline(),
-            &phase.remaining()?,
-            ledger,
         )?;
         anyhow::ensure!(
             target.same_target(&fresh),
             "Running target incarnation/association changed"
         );
-        let usage = fresh.binding_material_estimate();
-        phase.include(usage.bytes, usage.records)?;
-        guards.extend(fresh.binding_material_guards());
         let key = &source.address().admitted.key;
         let keys = BTreeSet::from([key.clone()]);
-        let raw = tasks::task_maintenance_material_tx(tx, scope, &keys)?;
-        let nodes: usize = tx.query_row(
-            "SELECT COUNT(*) FROM tasks t,json_tree(t.payload_json) WHERE t.task_id=?1",
-            [&key.id],
-            |row| row.get(0),
-        )?;
-        let records = raw
-            .records
-            .checked_add(nodes)
-            .and_then(|n| n.checked_add(128))
-            .and_then(|n| n.checked_mul(8))
-            .context("Running Task nodes overflow")?;
-        let bytes = raw
-            .bytes
-            .checked_mul(8)
-            .and_then(|n| records.checked_mul(256).and_then(|b| n.checked_add(b)))
-            .context("Running Task material overflow")?;
-        guards.push(owner::charge_material(
-            scope,
-            bytes,
-            records,
-            &phase.remaining()?,
-            ledger,
-        )?);
-        phase.include(bytes, records)?;
         let proof = tasks::prepare_existing_task_maintenance_tx(tx, scope, &keys)?;
         let current = proof.qualified_task_before(&key.id)?;
         anyhow::ensure!(
             current == &frozen.before,
             "Running exact Task baseline changed"
         );
-        let actual =
-            tasks::prepare_task_sql_readback_tx(tx, scope, &key.id, &phase.remaining()?, ledger)?;
-        phase.include(
-            tasks::checkpoint_material_size_on(tx, key)?
-                .context("Running Task disappeared")?
-                .checked_add(key.id.len() + 256)
-                .and_then(|n| n.checked_mul(8))
-                .context("Running readback material overflow")?,
-            8,
-        )?;
+        let actual = tasks::prepare_task_sql_readback_tx(tx, scope, &key.id)?;
         anyhow::ensure!(&actual.task == current, "Running Task readback changed");
         let before = owner::OriginalCommandTaskBefore {
             content_digest: actual.content_digest,
             projection_digest: actual.projection_digest,
         };
-        guards.push(actual.budget);
         let changed = repositories::task_transition(current, &frozen.task)?
             == repositories::StateTransitionOutcome::Applied;
         let (command, requested) =
-            super::task_terminal_business::project_original_child_business_using_phase_tx(
+            super::task_terminal_business::project_original_terminal_business_tx(
                 tx,
                 scope,
                 frozen.task.clone(),
@@ -152,10 +91,6 @@ impl PreparedInputTransition {
                 false,
                 changed,
                 "task_status_updated",
-                request,
-                ledger,
-                &mut guards,
-                &mut phase,
             )?;
         #[cfg(test)]
         let command = TaskTransitionCommand {
@@ -170,30 +105,17 @@ impl PreparedInputTransition {
                     == Some(&canonical_command_digest(&frozen.message)?),
             "Running projection changed frozen Message or created a terminal settlement"
         );
-        let bytes = usize::try_from(serialized_bytes(&command)?)?
-            .checked_mul(8)
-            .context("Running prepared copies overflow")?;
-        guards.push(owner::charge_material(
-            scope,
-            bytes,
-            64,
-            &phase.remaining()?,
-            ledger,
-        )?);
-        phase.include(bytes, 64)?;
         let intent = OriginalChildRunningIntent {
             original: source.address().clone(),
             before,
             task_digest: canonical_command_digest(&command.task)?,
             message_digest: canonical_command_digest(&frozen.message)?,
-            material: phase.material_estimate(),
         };
         let mut task = PreparedTaskTransition::new(command, Default::default(), false, None, None)?;
         task.original_child_running = Some(PreparedOriginalChildRunning {
             intent,
             source: Arc::downgrade(source),
             frozen: frozen.clone(),
-            _guards: guards,
         });
         Self::task(scope.clone(), frozen.nonce.clone(), frozen.at, task)
     }
@@ -405,28 +327,19 @@ pub(super) fn existing_input_projection_tx(
 pub(super) fn preflight_current_entry_tx(
     tx: &Transaction<'_>,
     prepared: &PreparedInputTransition,
-    request: &tasks::TaskDomainLoadRequest,
-    ledger: &InputEvidenceBudgetLedger,
-) -> Result<super::child_terminal::ChildCurrentEntryMaterial> {
+) -> Result<()> {
     let running = running(prepared)?;
     let source = running
         .source
         .upgrade()
         .context("Running source unavailable")?;
-    source.validate_material_ledger(ledger)?;
     source.validate_original_running_source()?;
     let scope = &running.intent.original.scope;
-    let mut phase = crate::runtime_db::task_status_metadata::PhaseMaterial::new(request);
-    phase.include(
-        running.intent.material.bytes,
-        running.intent.material.records,
-    )?;
-    let owner = phase.owner_tx(tx, scope, ledger)?;
+    let owner = owner::observe_original_owner_tx(tx, scope)?;
     anyhow::ensure!(
         owner.mode == owner::CommandTaskTerminalInstallMode::Current,
         "Running Current owner/State unavailable"
     );
-    let mut guards = owner.into_material();
     let target = source.original_monitor_binding_target()?;
     let fresh = crate::runtime_db::child_task_terminal::bind_original_child_target_tx(
         tx,
@@ -434,76 +347,20 @@ pub(super) fn preflight_current_entry_tx(
         target.target_id(),
         target.binding_delivery_id(),
         target.binding_turn_baseline(),
-        &phase.remaining()?,
-        ledger,
     )?;
     anyhow::ensure!(target.same_target(&fresh), "Running Current target changed");
-    let usage = fresh.binding_material_estimate();
-    phase.include(usage.bytes, usage.records)?;
-    guards.extend(fresh.binding_material_guards());
-    // Admit the subsequent Current ScopeFacts and exact Task decodes before
-    // either body is materialized, just as the metadata-only Binding path does.
-    let (raw, nodes): (usize, usize) = tx.query_row(
-        "SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB)) FROM agent_states WHERE agent_id=?1),0)+COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM tasks WHERE task_id=?2),0),(SELECT COUNT(*) FROM agent_states s,json_tree(s.payload_json) WHERE s.agent_id=?1)+(SELECT COUNT(*) FROM tasks t,json_tree(t.payload_json) WHERE t.task_id=?2)",
-        params![scope.agent_id,running.intent.original.admitted.key.id], |row| Ok((row.get(0)?,row.get(1)?)),
-    )?;
-    let records = nodes
-        .checked_mul(2)
-        .and_then(|n| n.checked_add(8))
-        .context("Running entry nodes overflow")?;
-    let bytes = raw
-        .checked_add(512)
-        .and_then(|n| n.checked_mul(2))
-        .and_then(|n| records.checked_mul(256).and_then(|b| n.checked_add(b)))
-        .context("Running entry body bytes overflow")?;
-    guards.push(owner::charge_material(
-        scope,
-        bytes,
-        records,
-        &phase.remaining()?,
-        ledger,
-    )?);
-    phase.include(bytes, records)?;
-    let observed = phase.material_estimate();
-    Ok(super::child_terminal::ChildCurrentEntryMaterial {
-        usage: tasks::TaskMaintenanceMaterial {
-            bytes: observed
-                .bytes
-                .checked_sub(running.intent.material.bytes)
-                .context("Running entry bytes underflow")?,
-            records: observed
-                .records
-                .checked_sub(running.intent.material.records)
-                .context("Running entry count underflow")?,
-        },
-        guards,
-    })
+    Ok(())
 }
 pub(super) fn replay_tx(
     tx: &Transaction<'_>,
     prepared: &PreparedInputTransition,
-    request: &tasks::TaskDomainLoadRequest,
-    ledger: &InputEvidenceBudgetLedger,
 ) -> Result<Option<InputMutationExecution<TransitionCommit>>> {
     let running = running(prepared)?;
     let source = running
         .source
         .upgrade()
         .context("Running replay source unavailable")?;
-    source.validate_material_ledger(ledger)?;
     prepared.validate_original_child_running(&source)?;
-    let mut phase = crate::runtime_db::task_status_metadata::PhaseMaterial::new(request);
-    phase.include(
-        running.intent.material.bytes,
-        running.intent.material.records,
-    )?;
-    let (guards, _, _) = crate::runtime_db::child_task_terminal::child_receipt_material_tx(
-        tx,
-        prepared.descriptor(),
-        &running.intent.original.scope,
-        &phase.remaining()?,
-        ledger,
-    )?;
     let Some(receipt) = lookup_input_mutation_receipt_tx(tx, prepared.descriptor())? else {
         return Ok(None);
     };
@@ -512,8 +369,5 @@ pub(super) fn replay_tx(
             if task_id == &running.intent.original.admitted.key.id),
         "Running replay returned another whole outcome"
     );
-    Ok(Some(InputMutationExecution::Replayed {
-        receipt,
-        _material_budget_views: guards,
-    }))
+    Ok(Some(InputMutationExecution::Replayed { receipt }))
 }

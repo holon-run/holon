@@ -610,6 +610,14 @@ pub(crate) fn with_fresh_input_mutation_resolution_and_preflight<T, G>(
 /// Positive original receipts may authorize named qualification writes. Reserve
 /// the writer before reading that fresh view; a Deferred snapshot cannot safely
 /// upgrade after another connection commits. This never reruns the command.
+pub(crate) fn with_fresh_input_mutation_preparation<T>(
+    db: &super::RuntimeDb,
+    attempt: &OriginalInputMutationAttempt,
+    prepare_current: impl FnOnce(&Transaction<'_>, InputMutationResolution) -> Result<T>,
+) -> Result<T> {
+    with_fresh_input_mutation_preparation_and_preflight(db, attempt, |_| Ok(()), prepare_current)
+}
+
 pub(crate) fn with_fresh_input_mutation_preparation_and_preflight<T, G>(
     db: &super::RuntimeDb,
     attempt: &OriginalInputMutationAttempt,

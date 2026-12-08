@@ -53,8 +53,14 @@ fn work_loader_consumes_original_scope_state_without_redecoding() -> Result<()> 
         let scope = scope();
         let read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
         let original = read.facts().state.as_deref().unwrap().id.as_ptr();
-        let snapshot = loader::publish_with_scope_read(tx, &scope, &request(), false, read)?
-            .require_current()?;
+        let snapshot = loader::publish_with_scope_read(
+            tx,
+            &scope,
+            &request(),
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+            read,
+        )?
+        .require_current()?;
         assert_eq!(
             snapshot.facts.state.as_deref().unwrap().id.as_ptr(),
             original
@@ -116,8 +122,14 @@ fn work_loader_scope_transfer_rejects_drift_before_sidecar_writes() -> Result<()
         )?;
         assert_eq!(
             loader::publish_with_scope_read(
-                tx, &scope, &request(), false, read,
-            ).unwrap_err().to_string(),
+                tx,
+                &scope,
+                &request(),
+                crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+                read,
+            )
+            .unwrap_err()
+            .to_string(),
             "context scope changed after its validated read"
         );
         assert_eq!(
@@ -198,7 +210,7 @@ fn legacy_at_v89(
         upsert_agent_identity_tx(&tx, &identity())?;
         upsert_agent_state_tx(&tx, &AgentState::new("agent-a"))?;
         if imported {
-            tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db',?1)",[time().to_rfc3339()])?;
+            let _ = time;
         }
         prepare(&tx)?;
         tx.commit()?;
@@ -226,10 +238,10 @@ pub(crate) fn strip_retired_work_tables(db: &RuntimeDb) -> Result<()> {
     // Test only: production migrations retain these tables for privacy cleanup.
     db.transaction(|tx| {
         tx.execute_batch(
-            "DROP TABLE work_domain_seed_recovery_current;
-             DROP TABLE work_domain_eligibility;
-             DROP TABLE work_domain_captures;
-             DROP TABLE work_domain_records;",
+            "DROP TABLE IF EXISTS work_domain_seed_recovery_current;
+             DROP TABLE IF EXISTS work_domain_eligibility;
+             DROP TABLE IF EXISTS work_domain_captures;
+             DROP TABLE IF EXISTS work_domain_records;",
         )?;
         Ok(())
     })

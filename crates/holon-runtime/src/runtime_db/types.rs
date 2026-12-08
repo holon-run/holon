@@ -205,6 +205,4 @@ pub struct OperatorDeliveryRepository<'a> {
 #[derive(Debug)]
 pub(crate) struct PendingTimerWakeObservation {
     pub record: Option<TimerWakeRecord>,
-    pub(in crate::runtime_db) _material:
-        std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>,
 }

@@ -39,9 +39,6 @@ pub(crate) use state_mutation::{
 pub(crate) mod completion_sources;
 mod context_capture;
 mod control;
-#[cfg(holon_lib_test_shard = "a")]
-#[cfg(test)]
-mod model_material_tests;
 mod task_status_metadata;
 pub(crate) use task_status_metadata::{
     execute_original_control_metadata, select_original_control_status_head,
@@ -54,7 +51,6 @@ mod control_task_generation_tests;
 pub(crate) use control_cancellation::RetiredProducerExit;
 pub(crate) use holon_domain::task_generation;
 pub(crate) mod agent_list_projection;
-pub mod agent_observation;
 mod agent_summary_read;
 mod control_entry;
 pub(crate) mod control_reconcile;
@@ -101,6 +97,7 @@ mod resource_refresh;
 #[cfg(test)]
 mod resource_runtime_tests;
 mod scheduling_output;
+pub(crate) mod versioned_domain;
 pub use scheduling_output::{
     ExternalTriggerRecordLoan, OwnedExternalTriggersRead, OwnedTimerRead, OwnedTimersRead,
     TimerRecordLoan,
@@ -343,7 +340,6 @@ pub(crate) struct PreparedWorkItemCompletion {
     pub(crate) index_changes: Vec<crate::runtime_db::RuntimeIndexChange>,
     pub(crate) tool_execution: Option<crate::types::ToolExecutionRecord>,
     pub(crate) transcript_entries: Vec<crate::types::TranscriptEntry>,
-    _work_read_budget: Option<Arc<input_evidence_budget::BudgetViewGuard>>,
     pub(crate) plan_preparation: Option<Arc<resource_refresh::WorkPlanPreparation>>,
 }
 
@@ -544,7 +540,6 @@ pub(crate) fn try_agent_model_state_for_turn_catalog(
         model_catalog.model_override_unresolved(base_context_config, state.model_override.as_ref());
     let selection = AgentModelSummarySelection::for_turn(catalog, state, fallback_model)
         .with_unresolved_override_downgraded(override_unresolved);
-    selection.admit_owned_fields()?;
     let effective_service_tier = match selection.service_tier_lookup_route() {
         Some(route) => catalog.try_route_service_tier(route)?,
         None => state.model_override_service_tier,
@@ -597,7 +592,6 @@ fn model_state_from_summary(
 #[derive(Debug)]
 pub(crate) struct PreparedAgentModelState {
     pub(crate) model: AgentModelState,
-    _material: Arc<input_evidence_budget::BudgetViewGuard>,
 }
 
 pub(crate) fn prepare_agent_model_state_for_turn(
@@ -606,29 +600,13 @@ pub(crate) fn prepare_agent_model_state_for_turn(
     state: &AgentState,
     fallback: Option<&ModelRouteRef>,
     scope: &resident_input_evidence::InputEvidenceScope,
-    material: &crate::diagnostics::resource_io::ResourceReadMaterial,
 ) -> Result<Arc<PreparedAgentModelState>> {
-    material.finish()?;
     anyhow::ensure!(
-        state.id == scope.agent_id && material.matches_scope(scope),
-        "turn model material belongs to another scope"
+        state.id == scope.agent_id,
+        "turn model belongs to another scope"
     );
-    // Shared model ownership must not retain the independently copied Prompt.
-    // A child view keeps the original cumulative allowance, not its guard.
-    let material = material.transaction()?;
-    let guard = material.guard()?;
-    material.read(|| {
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            (std::mem::size_of::<PreparedAgentModelState>() + 2 * std::mem::size_of::<usize>())
-                as u64,
-            1,
-        )?;
-        let model = try_agent_model_state_for_turn_catalog(catalog, context, state, fallback)?;
-        Ok(Arc::new(PreparedAgentModelState {
-            model,
-            _material: guard,
-        }))
-    })
+    let model = try_agent_model_state_for_turn_catalog(catalog, context, state, fallback)?;
+    Ok(Arc::new(PreparedAgentModelState { model }))
 }
 
 pub fn agent_model_list_summary_for_catalog(
@@ -650,7 +628,6 @@ fn try_agent_model_list_summary_for_fields(
     fields: AgentModelSummaryFields<'_>,
 ) -> Result<AgentListModelSummary> {
     let selection = AgentModelSummarySelection::new(catalog, fields);
-    selection.admit_owned_fields()?;
     let effective_service_tier = match selection.service_tier_lookup_route() {
         Some(route) => catalog.try_route_service_tier(route)?,
         None => fields.model_override_service_tier,
@@ -735,44 +712,6 @@ impl<'a> AgentModelSummarySelection<'a> {
             self.active_model = default_model;
         }
         self
-    }
-
-    fn admit_owned_fields(&self) -> Result<()> {
-        use crate::diagnostics::resource_io::charge_owned_metadata;
-        // No owning field or Vec is constructed until the entire selection fits.
-        // Each route includes its three String headers, also the fallback slots.
-        for route in [
-            self.catalog.default_model,
-            self.effective_model,
-            self.effective_model,
-            self.active_model,
-        ]
-        .into_iter()
-        .chain(
-            self.catalog
-                .provider_chain_for_turn_refs(self.fields.model_override, self.turn_fallback)
-                .skip(1),
-        )
-        .chain(self.fields.model_override)
-        {
-            let bytes = route
-                .provider
-                .as_str()
-                .len()
-                .saturating_add(route.endpoint.as_str().len())
-                .saturating_add(route.model.len())
-                .saturating_add(std::mem::size_of::<ModelRouteRef>());
-            charge_owned_metadata(bytes as u64, 3)?;
-        }
-        if let Some(reasoning) = &self.fields.model_override_reasoning_effort {
-            charge_owned_metadata(
-                reasoning
-                    .len()
-                    .saturating_add(std::mem::size_of::<String>()) as u64,
-                1,
-            )?;
-        }
-        Ok(())
     }
 
     fn into_summary(self) -> AgentListModelSummary {
@@ -3194,7 +3133,6 @@ struct RuntimeAgent {
     mutation_owner: mutation_owner::MutationOwner,
     state: AgentState,
     queue: RuntimeQueue,
-    _queue_budget_view: Option<Arc<input_evidence_budget::BudgetViewGuard>>,
     current_run_abort: Option<CurrentRunAbortHandle>,
 }
 
@@ -4478,20 +4416,10 @@ impl RuntimeHandle {
             .await
     }
 
-    async fn skills_runtime_view_for_state(
+    pub(crate) async fn skills_runtime_view_for_state(
         &self,
         state: &AgentState,
         identity: &AgentIdentityView,
-    ) -> Result<SkillsRuntimeView> {
-        self.skills_runtime_view_for_state_with_material(state, identity, None)
-            .await
-    }
-
-    async fn skills_runtime_view_for_state_with_material(
-        &self,
-        state: &AgentState,
-        identity: &AgentIdentityView,
-        material: Option<&crate::diagnostics::resource_io::ResourceReadMaterial>,
     ) -> Result<SkillsRuntimeView> {
         let skill_roots = effective_skill_root_registrations(
             self.skill_visibility(identity),
@@ -4506,7 +4434,6 @@ impl RuntimeHandle {
         let mut view = if let Some(bridge) = self.inner.host_bridge.as_ref() {
             let registry = bridge.skills_registry()?;
             let mut registry = registry.write().await;
-            let _resource_io = material.map(|material| material.enter());
             registry.sync_effective_roots(skill_roots.clone())?;
             skills_runtime_view_from_catalog(
                 registry.effective_catalog_for_roots(&skill_roots),
@@ -4514,7 +4441,6 @@ impl RuntimeHandle {
                 &state.active_skills,
             )?
         } else {
-            let _resource_io = material.map(|material| material.enter());
             let mut registry = crate::skills::SkillsRegistry::new();
             registry.replace_roots(skill_roots.clone())?;
             skills_runtime_view_from_catalog(
@@ -4523,14 +4449,10 @@ impl RuntimeHandle {
                 &state.active_skills,
             )?
         };
-        let _resource_io = material.map(|material| material.enter());
         view.agent_templates_catalog = discover_agent_templates_catalog(
             self.user_home().as_deref(),
             self.agent_home().as_path(),
         );
-        if let Some(material) = material {
-            material.finish()?;
-        }
         Ok(view)
     }
 

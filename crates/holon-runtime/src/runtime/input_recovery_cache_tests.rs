@@ -149,7 +149,6 @@ async fn positive_input_receipt_installs_current_touched_work_domain_without_rep
     let witness = MutationWitness::input_mutation(
         "input-cache-original".into(),
         OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
-        Vec::new(),
     )?;
     {
         let mut permits =

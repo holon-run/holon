@@ -1,7 +1,6 @@
 //! Persist recovered input evidence through the original owner receipt.
 use super::*;
 use crate::{
-    diagnostics::resource_io::ResourceReadMaterial,
     domain::execution_protocol::ExecutionAttempt,
     runtime::input_consumption::read::QualifiedTurnRead,
     runtime_db::transitions::{
@@ -14,18 +13,15 @@ impl RuntimeMutation {
         &mut self,
         prior: QualifiedTurnRead,
         turn: TurnRecord,
-        material: &ResourceReadMaterial,
     ) -> Result<()> {
-        let prepared = material.read(|| {
+        let prepared =
             crate::runtime_db::prepared_input_evidence::PreparedInputEvidence::turn_idle_batch(
                 self.input_evidence_scope(),
                 crate::ids::audit_event_id(),
                 self.runtime.now(),
                 &prior,
                 turn,
-                &self.runtime.inner.input_evidence_budget,
-            )
-        })?;
+            )?;
         self.commit_prepared_evidence(prepared, None).await?;
         Ok(())
     }

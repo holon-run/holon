@@ -6,8 +6,6 @@ use crate::{
     storage::EventLogPageOrder,
 };
 
-#[path = "event_page_budget.rs"]
-mod budget;
 #[path = "event_page_selection.rs"]
 mod selection;
 
@@ -91,7 +89,6 @@ fn finite_event_page_cost_evidence() -> Result<()> {
                 page.costs
             );
             drop(page);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
         }
     }
     Ok(())
@@ -128,9 +125,7 @@ fn canonical_history_page_preserves_sparse_order_filter_lookahead_and_one_cut_me
         assert_eq!(page.cursor_seq, Some(5));
         assert_eq!(page.recovery.event_head_seq, 5);
         assert_eq!(page.recovery.event_log_epoch, f.db.event_log_epoch()?);
-        assert!(ledger.report()?.observed_bytes > 0);
         drop(page);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -191,7 +186,6 @@ fn finite_event_history_reads_committed_changes_but_rejects_foreign_incarnation_
         999
     );
     drop(page);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -256,7 +250,6 @@ fn finite_event_history_reads_canonical_startup_observations_without_additional_
         assert_eq!(after.1, None);
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -303,69 +296,6 @@ fn finite_event_history_still_rejects_corrupt_body_address_and_sequence() -> Res
             .err()
             .context("corrupt history must fail")?;
         assert!(!format!("{error:#}").contains("original writer preparation"));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-    }
-    Ok(())
-}
-
-#[test]
-fn event_direct_decode_ignores_legacy_hints_and_keeps_exact_last_holder() -> Result<()> {
-    let f = Fixture::new()?;
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    for index in 0..3 {
-        let event = AuditEvent::legacy(
-            "direct-event",
-            serde_json::json!({"index": index, "text": "路\\\"{}[]:,", "padding": "x".repeat(64 * 1024)}),
-        );
-        let keys = [(CurrentFamily::Event, event.id.as_str())];
-        drop(attempt(&f, &ledger, &keys, &keys, |tx| {
-            append_audit_event_tx(tx, Some(&f.scope.agent_id), &event)?;
-            Ok(())
-        })?);
-    }
-    let read = |ledger: &InputEvidenceBudgetLedger| {
-        f.db.transaction(|tx| {
-            prepare_event_page(
-                tx,
-                &f.scope,
-                ledger,
-                None,
-                Some(0),
-                3,
-                EventLogPageOrder::Asc,
-                |_| true,
-            )
-        })
-    };
-    let page = read(&ledger)?;
-    assert_eq!(page.events().len(), 3);
-    let bytes = ledger.report()?.observed_bytes;
-    drop(page);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    let nodes: u64 = f.db.connection()?.query_row(
-        "SELECT COUNT(*) FROM audit_events e,json_tree(e.data_json) WHERE e.agent_id=?1",
-        [&f.scope.agent_id],
-        |row| row.get(0),
-    )?;
-    // Scope (2), then raw (2), nodes (+1 guard), and vector slot (2) per Event.
-    let records = 2 + nodes + 3 * 5;
-    for (short_bytes, short_records) in [(0, 0), (1, 0), (0, 1)] {
-        let allowed = bytes - short_bytes;
-        let limits = crate::config::StateMemoryLimits {
-            history_per_agent_bytes: allowed / 2,
-            pending_per_agent_bytes: allowed - allowed / 2,
-            record_limit: records - short_records,
-            ..Default::default()
-        };
-        let bounded = InputEvidenceBudgetLedger::new(limits)?;
-        let result = read(&bounded);
-        let page = Arc::new(result?);
-        let last = page.clone();
-        drop(page);
-        assert_eq!(bounded.report()?.observed_bytes, bytes);
-        assert_eq!(last.events().len(), 3);
-        drop(last);
-        assert_eq!(bounded.report()?.observed_bytes, 0);
     }
     Ok(())
 }

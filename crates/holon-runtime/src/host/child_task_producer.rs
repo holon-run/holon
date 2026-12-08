@@ -17,14 +17,12 @@ impl RuntimeHostBridge {
         source: &Arc<OriginalChildTaskProducer>,
         pending: &mut Option<Arc<PreparedInputTransition>>,
     ) -> Result<()> {
-        use crate::runtime::input_evidence_budget::{serialized_bytes, PendingAdmission};
         use crate::runtime::mutation_witness::MutationWitness;
         use crate::runtime_db::input_mutation_receipts::OriginalInputMutationAttempt;
         use crate::runtime_db::transitions::InputMutationExecution;
         let host = self.host()?;
         let scope = &source.address().scope;
         let ledger = &host.inner.input_evidence_budget;
-        source.validate_material_ledger(ledger)?;
         let limits = ledger.limits();
         let (record_limit, byte_limit) = TaskDomainLoadRequest::bounded_material_limits(
             usize::try_from(limits.record_limit)?,
@@ -77,9 +75,7 @@ impl RuntimeHostBridge {
         }
         if pending.is_none() {
             let prepared = host.runtime_db().transaction_once(|tx| {
-                PreparedInputTransition::prepare_original_child_running_tx(
-                    tx, source, &request, ledger,
-                )
+                PreparedInputTransition::prepare_original_child_running_tx(tx, source)
             })?;
             let prepared = crate::runtime::attach_original_child_memory_to_owner(
                 host.runtime_db(),
@@ -100,50 +96,17 @@ impl RuntimeHostBridge {
                 &reservations,
                 ledger,
             )?;
-        let mut tickets = Vec::new();
-        for message in prepared.pending_messages()? {
-            match ledger.reserve_pending(scope, &message.id, serialized_bytes(&message.body)?) {
-                Ok(PendingAdmission::Reserved(ticket)) => tickets.push((ledger.clone(), ticket)),
-                Ok(PendingAdmission::ExistingAccepted) => {}
-                Err(error) => {
-                    for (ledger, ticket) in &tickets {
-                        ledger.definitely_not_committed(ticket)?;
-                    }
-                    return Err(error.into());
-                }
-            }
-        }
-        let cleanup = tickets.clone();
-        let witness = match MutationWitness::input_mutation(
+        let witness = MutationWitness::input_mutation(
             prepared.descriptor().command_nonce().into(),
             OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
-            tickets,
-        )
-        .and_then(|witness| witness.with_input_runtime(facts))
-        .and_then(|witness| witness.with_original_child_running(source, prepared, &reservations[0]))
-        {
-            Ok(witness) => witness,
-            Err(error) => {
-                for (ledger, ticket) in &cleanup {
-                    ledger.definitely_not_committed(ticket)?;
-                }
-                return Err(error);
-            }
-        };
-        if let Err(error) = MutationReservation::begin_all_with_witness(
+        )?
+        .with_input_runtime(facts)?
+        .with_original_child_running(source, prepared, &reservations[0])?;
+        MutationReservation::begin_all_with_witness(
             &mut reservations,
             prepared.descriptor().command_nonce().into(),
             witness.clone(),
-        ) {
-            witness.release_pending_not_committed(false)?;
-            return Err(error.into());
-        }
-        if let Err(error) = witness.mark_pending_started() {
-            witness.finish_original_attempt();
-            witness.release_pending_not_committed(false)?;
-            MutationReservation::definitely_not_committed_all(&mut reservations)?;
-            return Err(error);
-        }
+        )?;
         let work = crate::runtime_db::work_snapshot::WorkDomainLoadRequest {
             capture: crate::runtime::resident_work::WorkCaptureRequest::current(),
             record_limit,
@@ -169,34 +132,28 @@ impl RuntimeHostBridge {
                 if crate::runtime_db::persistence_certainty(&error)
                     == Some(crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted)
                 {
-                    witness.release_pending_not_committed(false)?;
                     MutationReservation::definitely_not_committed_all(&mut reservations)?;
-                } else {
-                    witness.mark_pending_unknown()?;
                 }
                 return Err(error);
             }
         };
-        let (receipt, _guards) = match execution {
-            InputMutationExecution::Committed { value, receipt } => {
+        let receipt = match execution {
+            InputMutationExecution::Committed {
+                value: _value,
+                receipt,
+            } => {
                 #[cfg(test)]
-                if value.effects.fault
+                if _value.effects.fault
                     == Some(crate::runtime_db::transitions::TransitionFaultPoint::BeforeCacheUpdate)
                 {
-                    // Lose the physical ACK before installing any of its domains.
-                    // The original witness/capsule must resolve this as Unknown.
-                    witness.mark_pending_unknown()?;
                     anyhow::bail!("original Running committed before ACK test fault");
                 }
                 witness.mark_original_input_receipt_pending(&receipt, false)?;
-                (receipt, value.effects.task_material_budget_views)
+                receipt
             }
-            InputMutationExecution::Replayed {
-                receipt,
-                _material_budget_views,
-            } => {
+            InputMutationExecution::Replayed { receipt } => {
                 witness.mark_original_input_receipt_pending(&receipt, true)?;
-                (receipt, _material_budget_views)
+                receipt
             }
         };
         anyhow::ensure!(
@@ -227,7 +184,6 @@ impl RuntimeHostBridge {
         let host = self.host()?;
         let scope = &source.address().scope;
         let ledger = &host.inner.input_evidence_budget;
-        source.validate_material_ledger(ledger)?;
         let mut held_inventory = None;
         let mut held_group = None;
         let targets = if let Some(prepared) = pending.as_ref() {
@@ -250,8 +206,8 @@ impl RuntimeHostBridge {
                 .await?;
             let inventory = host
                 .runtime_db()
-                .transaction(|tx| discover_original_child_observers_tx(tx, source, base, ledger))?;
-            let group = terminal_observer_scopes(source, frozen, &inventory, base, ledger)?;
+                .transaction(|tx| discover_original_child_observers_tx(tx, source))?;
+            let group = terminal_observer_scopes(source, frozen, &inventory)?;
             let targets = group
                 .scopes
                 .iter()
@@ -265,7 +221,7 @@ impl RuntimeHostBridge {
         let mut reservations = host.reserve_mutation_scopes(&targets).await?;
         let actor_modes = host.runtime_db().transaction(|tx| {
             crate::runtime_db::child_task_terminal::observe_original_child_actor_modes_tx(
-                tx, source, &targets, base, ledger,
+                tx, &targets,
             )
         })?;
         let mut facts = Vec::new();
@@ -330,22 +286,6 @@ impl RuntimeHostBridge {
                         .filter(|row| row.task.scope == selected_scope)
                         .count();
                     if count > 0 {
-                        let _slots = crate::runtime_db::command_task_terminal::charge_material(
-                            scope,
-                            count
-                                .checked_mul(
-                                    std::mem::size_of::<
-                                        &Arc<crate::runtime::resident_task::QualifiedTaskFact>,
-                                    >() + 128,
-                                )
-                                .and_then(|n| n.checked_mul(8))
-                                .context("child Status borrowed slots overflow")?,
-                            count
-                                .checked_mul(8)
-                                .context("child Status slots count overflow")?,
-                            &request,
-                            ledger,
-                        )?;
                         let mut records = Vec::with_capacity(count);
                         for row in inventory
                             .rows()
@@ -362,8 +302,6 @@ impl RuntimeHostBridge {
                                 tasks.coverage().revision,
                                 &records,
                                 inventory,
-                                &request,
-                                ledger,
                             )?);
                         }
                     }
@@ -382,8 +320,6 @@ impl RuntimeHostBridge {
                     inventory,
                     selections,
                     Some(actor_modes),
-                    &request,
-                    ledger,
                 )
             })?;
             let primary = reservations
@@ -975,7 +911,6 @@ mod tests {
         );
         let parent_loop = parent.pause_run_loop_for_monitor_test().await;
         let resource_refresh = parent.hold_resource_refresh_for_test().await?;
-        let before = host.inner.input_evidence_budget.report()?.observed_bytes;
         let retry = continue_child_monitor_for_test(&parent, run.source.clone())
             .await
             .expect_err("same original damaged closure remains rejected");
@@ -983,11 +918,6 @@ mod tests {
             format!("{retry:#}")
                 .contains("original child deletion delivery normalized projection differs"),
             "{retry:#}"
-        );
-        assert_eq!(
-            before,
-            host.inner.input_evidence_budget.report()?.observed_bytes,
-            "failed temporary material guards release while original responsibility remains"
         );
         assert!(!run.source.is_durable_finished());
         assert_eq!(
@@ -1657,47 +1587,19 @@ impl RuntimeHostBridge {
     pub(crate) fn handoff_original_child_monitor_recovery<'a>(
         &'a self,
         source: &'a Arc<OriginalChildTaskProducer>,
-        request: &'a TaskDomainLoadRequest,
+        _request: &'a TaskDomainLoadRequest,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + 'a>> {
         Box::pin(async move {
             let host = self.host()?;
-            let ledger = &host.inner.input_evidence_budget;
-            source.validate_material_ledger(ledger)?;
             let scope = &source.address().scope;
-            let (record_limit, byte_limit) = TaskDomainLoadRequest::bounded_material_limits(
-                request.record_limit,
-                request.byte_limit,
-            );
-            let bounded = TaskDomainLoadRequest {
-                recovery_at: None,
-                query: Default::default(),
-                capture: crate::runtime::resident_task::TaskCaptureRequest::current(),
-                record_limit,
-                byte_limit,
-            };
-            let request = &bounded;
-            let bytes = usize::try_from(crate::runtime::input_evidence_budget::serialized_bytes(
-                source.address(),
-            )?)?
-            .checked_add(512)
-            .and_then(|n| n.checked_mul(8))
-            .context("monitor recovery owner slots overflow")?;
-            let _slots = crate::runtime_db::command_task_terminal::charge_material(
-                scope, bytes, 8, request, ledger,
-            )?;
-            let remaining = TaskDomainLoadRequest {
-                recovery_at: None,
-                query: Default::default(),
-                capture: crate::runtime::resident_task::TaskCaptureRequest::current(),
-                record_limit: request.record_limit,
-                byte_limit: request.byte_limit,
-            };
             let held = host
                 .reserve_mutation_scopes(&[(scope.agent_id.clone(), scope.identity_incarnation)])
                 .await?;
-            let proof=host.runtime_db().transaction(|tx|
+            let proof = host.runtime_db().transaction(|tx| {
                 crate::runtime_db::child_task_terminal::observe_original_child_monitor_recovery_handoff_tx(
-                    tx,source,&remaining,ledger))?;
+                    tx, source,
+                )
+            })?;
             let Some(proof) = proof else { return Ok(false) };
             // Keep the actual current original-scope owner held through transfer;
             // an old Runtime receives no business-install token or new handle.

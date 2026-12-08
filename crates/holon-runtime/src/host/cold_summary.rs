@@ -1,6 +1,5 @@
 //! Same-owner finite cold Summary facts; no Runtime or publication is created.
 use super::*;
-use crate::diagnostics::resource_io::{self, ResourceReadMaterial};
 use crate::runtime::{ColdSchedulerFacts, SchedulerAgentSnapshot, SchedulerObservations};
 
 pub(super) struct ColdObserverCut {
@@ -86,7 +85,6 @@ pub(super) struct HeldColdSummary {
     pub read: Option<ColdSchedulerFacts>,
     pub empty_projection: Option<crate::runtime::SchedulerProjection>,
     pub scheduling: crate::runtime::SchedulingReadMaterial,
-    pub acquisition: ResourceReadMaterial,
     pub metadata: crate::runtime_db::current_query::CurrentSchedulerMetadata,
     pub notifications: Vec<crate::types::OperatorNotificationRecord>,
     pub triggers: Vec<crate::types::ExternalTriggerSummary>,
@@ -95,41 +93,25 @@ pub(super) struct HeldColdSummary {
 impl HeldColdSummary {
     pub fn observability(&self) -> Result<crate::types::ChildAgentObservabilitySnapshot> {
         let projection = self.projection();
-        let closure = RuntimeHandle::closure_decision_from_projection(
+        let closure =
+            RuntimeHandle::closure_decision_from_projection(&self.state, projection, None)?;
+        let tasks = projection.active_tasks.iter().collect::<Vec<_>>();
+        let briefs = self
+            .read
+            .iter()
+            .flat_map(|read| read.briefs.iter())
+            .filter_map(|record| match &record.record {
+                crate::runtime::resident_input_evidence::PreparedInputEvidence::Brief(brief) => {
+                    Some(brief)
+                }
+                _ => None,
+            });
+        crate::runtime::build_child_agent_observability_with_active_tasks(
             &self.state,
-            projection,
-            None,
-            &self.acquisition,
-        )?;
-        self.acquisition.read(|| {
-            resource_io::charge_owned_metadata(
-                u64::try_from(
-                    projection
-                        .active_tasks
-                        .len()
-                        .checked_mul(std::mem::size_of::<&TaskRecord>())
-                        .context("cold child Task reference slots overflow")?,
-                )?,
-                projection.active_tasks.len(),
-            )?;
-            let tasks = projection.active_tasks.iter().collect::<Vec<_>>();
-            let briefs = self
-                .read
-                .iter()
-                .flat_map(|read| read.briefs.iter())
-                .filter_map(|record| match &record.record {
-                    crate::runtime::resident_input_evidence::PreparedInputEvidence::Brief(
-                        brief,
-                    ) => Some(brief),
-                    _ => None,
-                });
-            crate::runtime::build_child_agent_observability_with_active_tasks(
-                &self.state,
-                closure.waiting_reason,
-                &tasks,
-                briefs,
-            )
-        })
+            closure.waiting_reason,
+            &tasks,
+            briefs,
+        )
     }
 
     pub fn projection(&self) -> &crate::runtime::SchedulerProjection {
@@ -148,15 +130,11 @@ impl RuntimeHost {
         agent_id: &str,
         storage: &AppStorage,
         state: &AgentState,
-        material: &ResourceReadMaterial,
     ) -> Result<crate::types::ChildAgentObservabilitySnapshot> {
         if let Some(runtime) = self.try_get_loaded_runtime(agent_id).await {
-            let mut snapshot = runtime.child_agent_observability().await?;
-            snapshot._source_material =
-                Some(holon_domain::ObservationMaterial::new(material.guard()?));
-            return Ok(snapshot);
+            return runtime.child_agent_observability().await;
         }
-        RuntimeHandle::child_agent_observability_from_storage(storage, state, material)
+        RuntimeHandle::child_agent_observability_from_storage(storage, state)
     }
 
     pub(super) async fn acquire_cold_summary(
@@ -178,14 +156,11 @@ impl RuntimeHost {
             agent_id: identity.agent_id.clone(),
             identity_incarnation: identity.incarnation,
         };
-        let acquisition = ResourceReadMaterial::current_or_new(ledger, &scope)?;
-        let read = acquisition.read(|| {
-            db.with_read(|connection| {
-                let tx = connection.transaction()?;
-                let selected = crate::runtime_db::cold_summary::load_tx(&tx, &scope, ledger)?;
-                tx.commit()?;
-                Ok(selected)
-            })
+        let read = db.with_read(|connection| {
+            let tx = connection.transaction()?;
+            let selected = crate::runtime_db::cold_summary::load_tx(&tx, &scope, ledger)?;
+            tx.commit()?;
+            Ok(selected)
         });
         let (selected, reservations, observation) = match read {
             Ok(selected) => {
@@ -204,28 +179,15 @@ impl RuntimeHost {
                         db,
                     )
                     .await?;
-                let selected = acquisition.read(|| {
-                    db.transaction(|tx| {
-                        crate::runtime_db::cold_summary::prepare_tx(tx, &scope, ledger)
-                    })
+                let selected = db.transaction(|tx| {
+                    crate::runtime_db::cold_summary::prepare_tx(tx, &scope, ledger)
                 })?;
                 (selected, reservations, None)
             }
             Err(error) => return Err(error),
         };
-        let result = acquisition.read(|| {
-            let limits = ledger.limits();
-            let bytes = usize::try_from(
-                limits
-                    .history_per_agent_bytes
-                    .checked_add(limits.pending_per_agent_bytes)
-                    .context("cold Summary limit overflow")?,
-            )?;
-            let records = usize::try_from(limits.record_limit)?;
-            let (state, read, empty_projection, scheduling, triggers) = if let Some(domains) =
-                selected.domains
-            {
-                resource_io::admit_cloned_value(&domains.state.as_ref())?;
+        let (state, read, empty_projection, scheduling, triggers) =
+            if let Some(domains) = selected.domains {
                 let state = domains.state.as_ref().clone();
                 let read = crate::runtime::derive_scheduler_read(
                     domains,
@@ -238,27 +200,15 @@ impl RuntimeHost {
                         selected.metadata.latest_runtime_error,
                     ),
                     ledger,
-                    &acquisition,
                 )?;
-                // Capture the same selected Scheduling domain for the public
-                // active Trigger projection; no second SQL body read.
                 let (read, scheduling) = read.into_cold_facts()?;
-                let (_, triggers, material) = crate::runtime::project_cold_scheduling_records(
-                    scheduling,
-                    0,
-                    ledger,
-                    bytes,
-                    records,
-                    selected.scheduling_usage,
-                    selected.scheduling_guards,
-                )?;
+                let (_, triggers, material) =
+                    crate::runtime::project_cold_scheduling_records(scheduling, 0)?;
                 let triggers =
                     crate::runtime::active_trigger_summaries(triggers.iter().map(|row| &**row))?;
                 (state, Some(read), None, material, triggers)
             } else {
                 let mut state = try_stopped_unloaded_agent(&scope.agent_id)?;
-                // Preserve the original child display fallback independently
-                // of the general unloaded Summary's Stopped display.
                 if identity.kind == AgentKind::Child {
                     state.status = AgentStatus::Booting;
                 }
@@ -278,28 +228,19 @@ impl RuntimeHost {
                     },
                     Utc::now(),
                 );
-                let material = crate::runtime::SchedulingReadMaterial::proven_empty_cold(
-                    &scope,
-                    ledger,
-                    bytes,
-                    records,
-                    selected.scheduling_usage,
-                    selected.scheduling_guards,
-                )?;
+                let material = crate::runtime::SchedulingReadMaterial::proven_empty_cold();
                 (state, None, Some(projection), material, Vec::new())
             };
-            Ok(HeldColdSummary {
-                identity: selected.identity,
-                state,
-                read,
-                empty_projection,
-                scheduling: scheduling.with_acquisition_material(acquisition.guard()?)?,
-                acquisition: acquisition.clone(),
-                metadata: selected.metadata,
-                notifications: selected.notifications,
-                triggers,
-            })
-        })?;
+        let result = HeldColdSummary {
+            identity: selected.identity,
+            state,
+            read,
+            empty_projection,
+            scheduling,
+            metadata: selected.metadata,
+            notifications: selected.notifications,
+            triggers,
+        };
         if let Some(observation) = observation {
             observation.check()?;
         }

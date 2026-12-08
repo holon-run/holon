@@ -76,7 +76,7 @@ pub(super) fn load_wait_relations_tx(
         );
     }
     let seed = binding(tx, scope)?;
-    let fixed = qualification::manifests(tx, seed.as_deref())?;
+    let fixed = manifests(tx, seed.as_deref())?;
     let mut relation_count = 0usize;
     let mut relation_bytes = 0usize;
     let mut collect = |kind: &str,

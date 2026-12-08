@@ -1,8 +1,6 @@
 use super::*;
-use crate::diagnostics::resource_io::{admit_json_payload, charge_owned_metadata};
 use serde::{de::value::BorrowedStrDeserializer, Deserialize};
 
-// The caller's existing snapshot holder covers these records through consumption.
 pub(super) fn active_wait_records(
     statement: &mut rusqlite::Statement<'_>,
     params: impl rusqlite::Params,
@@ -15,14 +13,6 @@ pub(super) fn active_wait_records(
     {
         if records.len() == records.capacity() {
             let additional = records.capacity().max(4);
-            charge_owned_metadata(
-                u64::try_from(
-                    additional
-                        .checked_mul(std::mem::size_of::<WaitConditionRecord>())
-                        .context("active wait capacity overflow")?,
-                )?,
-                additional,
-            )?;
             records.try_reserve_exact(additional)?;
         }
         let record = decode_active_wait_row(row)?;
@@ -58,18 +48,6 @@ fn optional_sql_text<'row>(
     }
 }
 
-fn owned_text(text: &str) -> Result<String> {
-    charge_owned_metadata(
-        u64::try_from(
-            text.len()
-                .checked_add(std::mem::size_of::<String>())
-                .context("active wait text size overflow")?,
-        )?,
-        1,
-    )?;
-    Ok(text.to_owned())
-}
-
 // Keep legacy SQL/parse diagnostics without flattening new admission errors.
 fn legacy_decode_error(error: impl Into<anyhow::Error>) -> anyhow::Error {
     anyhow::anyhow!(
@@ -99,14 +77,14 @@ fn decode_active_wait_row(row: &rusqlite::Row<'_>) -> Result<WaitConditionRecord
     let wake_sources_json = sql_text(row, 16).map_err(legacy_decode_error)?;
     let continuation_json = optional_sql_text(row, 17).map_err(legacy_decode_error)?;
 
-    let id = owned_text(id)?;
-    let agent_id = owned_text(agent_id)?;
-    let work_item_id = work_item_id.map(owned_text).transpose()?;
-    let source = source.map(owned_text).transpose()?;
-    let subject_ref = subject_ref.map(owned_text).transpose()?;
-    let waiting_for = owned_text(waiting_for)?;
-    let turn_id = turn_id.map(owned_text).transpose()?;
-    let trigger_message_id = trigger_message_id.map(owned_text).transpose()?;
+    let id = id.to_owned();
+    let agent_id = agent_id.to_owned();
+    let work_item_id = work_item_id.map(str::to_owned);
+    let source = source.map(str::to_owned);
+    let subject_ref = subject_ref.map(str::to_owned);
+    let waiting_for = waiting_for.to_owned();
+    let turn_id = turn_id.map(str::to_owned);
+    let trigger_message_id = trigger_message_id.map(str::to_owned);
     let status = WaitConditionStatus::deserialize(
         BorrowedStrDeserializer::<serde_json::Error>::new(status_str),
     )
@@ -116,13 +94,11 @@ fn decode_active_wait_row(row: &rusqlite::Row<'_>) -> Result<WaitConditionRecord
         WaitConditionKind::deserialize(BorrowedStrDeserializer::<serde_json::Error>::new(kind_str))
             .context("parsing wait condition kind")
             .map_err(legacy_decode_error)?;
-    admit_json_payload(wake_sources_json)?;
     let wake_sources = serde_json::from_str(wake_sources_json)
         .context("parsing wake_sources_json")
         .map_err(legacy_decode_error)?;
     let continuation = continuation_json
         .map(|payload| {
-            admit_json_payload(payload)?;
             serde_json::from_str(payload)
                 .context("parsing continuation_json")
                 .map_err(legacy_decode_error)

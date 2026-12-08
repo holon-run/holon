@@ -26,8 +26,8 @@ pub(crate) async fn execute(
         .iter()
         .find(|item| item.work_item.id == work_item_id)
         .cloned();
-    let (record, projection, _historical_budget) = match projection {
-        Some(projection) => (projection.work_item.clone(), projection, None),
+    let (record, projection) = match projection {
+        Some(projection) => (projection.work_item.clone(), projection),
         None => {
             // Get names an explicit historical reference. Preserve the existing
             // by-ID query (including foreign records), without adopting it or
@@ -42,8 +42,7 @@ pub(crate) async fn execute(
                     )
                 })?;
             let projection = projection_outside_query_window(&context, &record);
-            let budget = runtime.account_historical_work_query_record(&snapshot, &record)?;
-            (record, projection, Some(budget))
+            (record, projection)
         }
     };
     let work_item = view_for_record(

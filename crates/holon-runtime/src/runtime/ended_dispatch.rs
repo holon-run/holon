@@ -100,17 +100,7 @@ impl EndedDispatchAuthorization {
     }
     pub(crate) fn proof_material_tx(&self, tx: &Transaction<'_>) -> Result<(usize, usize)> {
         match self {
-            Self::PhysicalStopped { authorization } => {
-                control_transition::stopped_run_proof_material_tx(
-                    tx,
-                    &crate::runtime::resident_input_evidence::InputEvidenceScope {
-                        agent_id: authorization.control_key.agent_id.clone(),
-                        identity_incarnation: authorization.control_key.identity_incarnation,
-                    },
-                    authorization.original.run_id(),
-                    authorization.original.activation_id(),
-                )
-            }
+            Self::PhysicalStopped { .. } => Ok((0, 0)),
             Self::Startup { authorization } => authorization.proof_material_tx(tx),
         }
     }
@@ -162,53 +152,6 @@ impl EndedDispatchAuthorization {
 }
 
 impl RuntimeHandle {
-    fn observe_original_stopped_material_tx(
-        &self,
-        tx: &Transaction<'_>,
-        scope: &super::resident_input_evidence::InputEvidenceScope,
-        original: &ControlRunLease,
-    ) -> Result<Arc<super::input_evidence_budget::BudgetViewGuard>> {
-        let (mut bytes, mut records) = control_transition::stopped_run_proof_material_tx(
-            tx,
-            scope,
-            original.run_id(),
-            original.activation_id(),
-        )?;
-        // The small immutable Start header and its original descriptor coexist
-        // with the selected canonical proof. No baseline/member body is loaded.
-        let (header_bytes, header_count):(usize,usize)=tx.query_row(
-            "SELECT COALESCE(SUM(length(CAST(json_object('key',json_extract(c.payload_json,'$.start.key'),'invocation',json_extract(c.payload_json,'$.start.invocation'),'source_sequence',json_extract(c.payload_json,'$.start.source_sequence'),'source_kind',json_extract(c.payload_json,'$.start.source_kind'),'digest',json_extract(c.payload_json,'$.start.digest'),'original_start',json_extract(c.payload_json,'$.original_start')) AS BLOB))+COALESCE(length(CAST(r.prepared_json AS BLOB)),0)),0),COUNT(*) FROM dispatch_memory_checkpoints c LEFT JOIN input_mutation_receipts r ON r.command_nonce=json_extract(c.payload_json,'$.original_start.command_nonce') WHERE c.agent_id=?1 AND c.identity_incarnation=?2 AND c.source_message_id=?3",
-            rusqlite::params![scope.agent_id,scope.identity_incarnation,original.source_message_id()],
-            |row|Ok((row.get(0)?,row.get(1)?)))?;
-        bytes = bytes
-            .checked_add(header_bytes)
-            .context("ended proof byte overflow")?;
-        records = records
-            .checked_add(header_count.saturating_mul(2))
-            .context("ended proof count overflow")?;
-        let payload = bytes.checked_mul(12).context("ended proof byte overflow")?;
-        let copies = records
-            .checked_mul(12)
-            .context("ended proof count overflow")?;
-        let metadata = copies
-            .checked_mul(256)
-            .context("ended proof metadata overflow")?;
-        let limits = self.inner.input_evidence_budget.limits();
-        let _byte_limit = limits
-            .history_per_agent_bytes
-            .checked_add(limits.pending_per_agent_bytes)
-            .context("ended proof budget overflow")?;
-
-        Ok(self.inner.input_evidence_budget.register_owned_bytes(
-            scope,
-            super::input_evidence_budget::InputMemoryCategory::Candidate,
-            super::input_evidence_budget::OwnedBytesEstimate {
-                payload_bytes: payload as u64,
-                metadata_estimate_bytes: metadata as u64,
-            },
-        )?)
-    }
-
     async fn finish_retired_stopped_dispatch(
         &self,
         original: &Arc<ControlRunLease>,
@@ -262,7 +205,6 @@ impl RuntimeHandle {
             )? {
                 return Ok(true);
             }
-            let _budget = self.observe_original_stopped_material_tx(tx, &scope, original)?;
             let source = ContextDurableRead::new(tx, &scope.agent_id)
                 .message_by_id(original.source_message_id())?
                 .context("retired original source missing before handoff")?;
@@ -351,8 +293,6 @@ impl RuntimeHandle {
                     "SELECT EXISTS (SELECT 1 FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND identity_incarnation=?2 AND source_message_id=?3 AND state!='done')",
                     rusqlite::params![scope.agent_id,scope.identity_incarnation,original.source_message_id()],|row|row.get(0))?;
                 if !unfinished { return Ok(None); }
-                let _source_budget =
-                    self.observe_original_stopped_material_tx(tx, &scope, &original)?;
                 let source = ContextDurableRead::new(tx, &scope.agent_id)
                     .message_by_id(original.source_message_id())?
                     .context("original physical dispatch source missing")?;
@@ -393,9 +333,9 @@ impl RuntimeHandle {
                     },
                 };
                 authorization.validate_tx(tx, &binding)?;
-                Ok(Some((binding, turn, authorization, _source_budget)))
+                Ok(Some((binding, turn, authorization)))
             })?;
-            let Some((binding, turn, authorization, _source_budget)) = selected else {
+            let Some((binding, turn, authorization)) = selected else {
                 return Ok(());
             };
             let mut request = super::resident_work::WorkCaptureRequest::current();

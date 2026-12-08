@@ -26,12 +26,6 @@ pub(crate) use live_input_attachment::with_live_input_oracle;
 pub(crate) use prepared_input::with_full_task_oracle;
 #[path = "transitions/prepared_task_result.rs"]
 mod prepared_task_result;
-#[cfg(holon_lib_test_shard = "e")]
-#[cfg(test)]
-mod wait_body_budget_tests;
-#[cfg(holon_lib_test_shard = "e")]
-#[cfg(test)]
-mod wait_pool_budget_tests;
 pub(crate) use crate::runtime_db::provider_admission::StoppedProviderPauseAck;
 pub(super) use prepared_input::predicted_trigger_wait_tx;
 pub(crate) use prepared_input::worktree_receipt_exists_tx as task_stop_worktree_receipt_exists_tx;
@@ -56,11 +50,7 @@ pub(crate) use prepared_input::{
     PreparedQueueTransition, PreparedSupervisedInvocationAdmission, PreparedTaskBaselines,
     PreparedTaskTransition, PreparedTimerTransition, TimerMutationOutcome,
 };
-pub(in crate::runtime_db) use prepared_task_result::receipt_budget_with_material_tx as task_status_receipt_budget_with_material_tx;
-pub(crate) use prepared_task_result::{
-    receipt_budget_tx as task_result_receipt_budget_tx, PreparedTaskResultTransition,
-    TaskResultOperation,
-};
+pub(crate) use prepared_task_result::{PreparedTaskResultTransition, TaskResultOperation};
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
@@ -220,10 +210,6 @@ pub struct PostCommitEffects {
         Option<Box<crate::runtime::resident_scheduling::CommittedSchedulingDelta>>,
     pub(crate) scheduling_delta_requires_prepared_domain: bool,
     pub(crate) scheduling_write_keys: BTreeSet<crate::runtime::resident_scheduling::SchedulingKey>,
-    pub(crate) scheduling_material_budget_views:
-        Vec<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
-    pub(crate) task_material_budget_views:
-        Vec<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
     pub(crate) task_delta: Option<crate::runtime::resident_task::CommittedTaskDelta>,
     /// Original cross-agent business writes, published under their reserved owners.
     pub(crate) related_task_deltas: Vec<crate::runtime::resident_task::CommittedTaskDelta>,
@@ -605,7 +591,6 @@ pub(crate) struct StartupRuntimeRecoveryReport {
 #[derive(Debug, Clone)]
 pub(crate) enum StartupInputRecoveryScope {
     Current(InputEvidenceScope),
-    Unbound(super::input_evidence_snapshot::legacy_recovery::LegacySeedRecoveryScope),
     Retired {
         agent_id: String,
         identity_incarnation: u64,
@@ -616,7 +601,6 @@ impl StartupInputRecoveryScope {
     pub(crate) fn agent_id(&self) -> &str {
         match self {
             Self::Current(scope) => &scope.agent_id,
-            Self::Unbound(scope) => &scope.agent_id,
             Self::Retired { agent_id, .. } => agent_id,
         }
     }
@@ -700,11 +684,9 @@ impl RuntimeDb {
                     });
                 }
             } else {
-                scopes.push(StartupInputRecoveryScope::Unbound(
-                    super::input_evidence_snapshot::legacy_recovery::legacy_seed_recovery_scope_tx(
-                        &tx, agent,
-                    )?,
-                ));
+                anyhow::bail!(
+                    "startup recovery scope requires a canonical agent identity for {agent}"
+                );
             }
         }
         tx.commit()?;
@@ -820,12 +802,6 @@ impl RuntimeDb {
                             }
                             current_members.insert(agent.into(),members);
                         }
-                        StartupInputRecoveryScope::Unbound(scope)=>{
-                            // Task and Scheduling may retain their own fixed seed authority.
-                            // The business sweep does not qualify any unbound InputEvidence.
-                            let actual=super::input_evidence_snapshot::legacy_recovery::legacy_seed_recovery_scope_tx(tx,agent)?;
-                            anyhow::ensure!(&actual==scope,"startup recovery seed changed or became bound");
-                        }
                         StartupInputRecoveryScope::Retired{identity_incarnation,status,..}=>{
                             anyhow::ensure!(*identity_incarnation>0 && *status!=crate::types::AgentRegistryStatus::Active,"invalid retired startup scope");
                             let payload:String=tx.query_row("SELECT payload_json FROM agent_identities WHERE agent_id=?1",[agent],|r|r.get(0))?;
@@ -853,21 +829,10 @@ impl RuntimeDb {
             // The post-write readback alone must never qualify a raw body.
             let mut current_preparations = Vec::new();
             if let Some(ledger) = current_ledger {
-                let limits = ledger.limits();
-                let bytes = usize::try_from(
-                    limits.history_per_agent_bytes
-                        .checked_add(limits.pending_per_agent_bytes)
-                        .context("startup Current byte limit overflow")?
-                        .min(64 * 1024 * 1024),
-                )?;
-                let records = usize::try_from(limits.record_limit.min(65_536))?;
                 for authority in input_scopes.context("startup Current scopes missing")? {
                     let StartupInputRecoveryScope::Current(scope) = authority else { continue };
-                    let mut material = super::input_evidence_snapshot::read_material::InputReadMaterial::new(
-                        scope, ledger, (bytes, records), None,
-                    )?;
                     let original = super::current_read_writes::OriginalCurrentWrites::prepare(
-                        tx, scope, &mut material, |visit| {
+                        tx, scope, ledger, |visit| {
                             let mut statement = tx.prepare(
                                 "SELECT message_id FROM queue_entries WHERE agent_id=?1 AND status IN ('queued','dequeued','interrupted') ORDER BY message_id",
                             )?;
@@ -878,7 +843,7 @@ impl RuntimeDb {
                             Ok(())
                         },
                     )?;
-                    current_preparations.push((scope, material, original));
+                    current_preparations.push((scope, original));
                 }
             }
             let recovered_at = recovered_at.unwrap_or_else(Utc::now);
@@ -1334,7 +1299,7 @@ impl RuntimeDb {
                     // Attempt. Only the final canonical readback is a fact.
                     let facts = facts.into_iter().map(|fact| (fact.key(), fact))
                         .collect::<BTreeMap<_, _>>().into_values().collect::<Vec<_>>();
-                    let authority=scopes.iter().find(|scope|scope.agent_id()==agent).ok_or_else(||super::input_evidence_snapshot::legacy_recovery::NeedsLegacyRecoveryPreparation(agent.clone()))?;
+                    let authority=scopes.iter().find(|scope|scope.agent_id()==agent).with_context(||format!("startup recovery has no reserved canonical scope for {agent}"))?;
                     match authority {
                         StartupInputRecoveryScope::Current(scope)=>{
                             let members=current_members.get(&agent).context("missing startup current qualification footprint")?;
@@ -1353,7 +1318,6 @@ impl RuntimeDb {
                             let delta=super::input_evidence_snapshot::register_committed_input_evidence_tx(tx,scope,&facts)?;
                             input_deltas.push((scope.clone(),delta));
                         }
-                        StartupInputRecoveryScope::Unbound(_)=>{}
                         // This is the original exclusive historical cleanup
                         // authority, not evidence qualification for a successor.
                         StartupInputRecoveryScope::Retired{identity_incarnation,status:crate::types::AgentRegistryStatus::Deleting,..}=>{
@@ -1383,10 +1347,10 @@ impl RuntimeDb {
             }
             let current_queue_writes = current_queue_writes.into_values().collect::<Vec<_>>();
             let mut current_writes = Vec::new();
-            for (scope, mut material, original) in current_preparations {
+            for (scope, original) in current_preparations {
                 if let Some(original) = original {
                     current_writes.push(original.finish_with_shared_records(
-                        &mut material, &[], &current_queue_writes, |visit| {
+                        &[], &current_queue_writes, |visit| {
                             for record in &current_queue_writes {
                                 if record.agent_id == scope.agent_id {
                                     visit(super::current_read_writes::CurrentFamily::Queue, &record.message_id)?;
@@ -4870,7 +4834,7 @@ impl RuntimeTransitionRepository<'_> {
         }
         if let Some(write) = message_wait_write {
             let write_keys = write.task_write_keys().clone();
-            let (delta, guards) = write.finish(
+            let delta = write.finish(
                 tx,
                 message_wait_budget
                     .as_mut()
@@ -4887,7 +4851,6 @@ impl RuntimeTransitionRepository<'_> {
             } else {
                 commit.effects.related_task_deltas.push(delta);
             }
-            commit.effects.task_material_budget_views.extend(guards);
         }
         Ok(TransitionCommit {
             delivery_receipt: delivery.as_ref().map(|decision| decision.receipt()),
@@ -5420,11 +5383,6 @@ fn trigger_wait_conditions_tx(
     let mut conditions = Vec::new();
     while let Some(row) = rows.next()? {
         let payload = row.get_ref(0)?.as_str()?;
-        crate::diagnostics::resource_io::admit_json_payload(payload)?;
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            std::mem::size_of::<WaitConditionRecord>() as u64,
-            1,
-        )?;
         conditions.push(
             serde_json::from_str(payload)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
@@ -5462,12 +5420,10 @@ fn trigger_wait_and_enqueue_with_audit_time_tx(
     let outcome = match selection {
         crate::wake_contract::WaitTriggerSelection::Match { condition, wake } => {
             if !wait_generation_matches_tx(tx, message, condition)? {
-                crate::diagnostics::resource_io::admit_cloned_value(&condition.id)?;
                 TriggerWaitAndEnqueueOutcome::Stale {
                     wait_id: condition.id.clone(),
                 }
             } else if condition.status == WaitConditionStatus::Triggered {
-                crate::diagnostics::resource_io::admit_cloned_value(&condition.id)?;
                 TriggerWaitAndEnqueueOutcome::Duplicate {
                     wait_id: condition.id.clone(),
                 }
@@ -5588,18 +5544,11 @@ fn stage_triggered_wait<'a>(
     trigger_id: &str,
     triggered_at: chrono::DateTime<Utc>,
 ) -> Result<String> {
-    crate::diagnostics::resource_io::admit_cloned_value(condition)?;
     let mut triggered = condition.clone();
-    crate::diagnostics::resource_io::admit_cloned_value(&trigger_id)?;
     triggered.mark_triggered(trigger_id, triggered_at);
     // The pool and this transition share one transaction, with no intervening writes.
     wait_condition_transition(condition, &triggered)?;
-    crate::diagnostics::resource_io::admit_cloned_value(&triggered.id)?;
     let wait_id = triggered.id.clone();
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        std::mem::size_of::<(WaitConditionRecord, crate::wake_contract::WakeMatch<'_>)>() as u64,
-        1,
-    )?;
     staged.push((triggered, wake));
     Ok(wait_id)
 }
@@ -5820,15 +5769,6 @@ fn finish_transition_with_cleanup_tx(
         return Ok(TransitionCommit::default());
     }
 
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        u64::try_from(
-            audit_events
-                .len()
-                .checked_mul(std::mem::size_of::<AuditEventAck>())
-                .context("Audit ACK slots overflow")?,
-        )?,
-        audit_events.len(),
-    )?;
     let mut committed_events = Vec::with_capacity(audit_events.len());
     for event in audit_events {
         let (event, inserted) =

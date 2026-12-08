@@ -11,10 +11,6 @@ impl RuntimeHandle {
         if scheduler::recent_scheduler_decision_is_duplicate(&recent, &events[1]) {
             return Ok(false);
         }
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            u64::try_from(std::mem::size_of_val(&events))?,
-            events.len(),
-        )?;
         let mut mutation = self.begin_mutation().await?;
         mutation
             .append_original_audit_events(Vec::from(events))

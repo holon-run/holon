@@ -37,7 +37,6 @@ impl AgentProvider for RoundAdmissionProvider {
         let blocks = self.rounds.lock().await.pop_front().unwrap_or_default();
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 0,

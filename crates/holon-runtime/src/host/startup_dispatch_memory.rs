@@ -1,25 +1,17 @@
 //! Synchronous preactivation phases keep each original SQL responsibility.
 use super::*;
 use holon_storage::dispatch_memory as checkpoint_storage;
-use std::{collections::BTreeSet, ops::Deref};
+use std::ops::Deref;
 
 use crate::{
     memory::episode_transition::FrozenEpisodeMemoryValues,
     runtime::{
-        ended_dispatch::EndedDispatchAuthorization,
-        input_evidence_budget::{
-            BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory, OwnedBytesEstimate,
-        },
-        mutation_witness::MutationWitness,
-        resident_input_evidence::InputEvidenceScope,
-        resident_work::WorkCaptureRequest,
+        ended_dispatch::EndedDispatchAuthorization, mutation_witness::MutationWitness,
+        resident_input_evidence::InputEvidenceScope, resident_work::WorkCaptureRequest,
     },
     runtime_db::{
         context_inputs::ContextDurableRead,
-        control_transition::{
-            find_committed_control_stop_for_run_tx, stopped_run_proof_material_tx,
-            ControlStoppedRun,
-        },
+        control_transition::{find_committed_control_stop_for_run_tx, ControlStoppedRun},
         dispatch_memory::{
             load_dispatch_memory_binding_by_turn_tx, DispatchMemoryBinding, DispatchMemoryIntent,
         },
@@ -40,25 +32,16 @@ use crate::{
 };
 use rusqlite::{params, OptionalExtension};
 
-#[cfg(test)]
-const MAX_RECORDS: usize = 65_536;
-const HEADER_ALLOWANCE: usize = 128 * 1024;
-
 /// Only metadata survives a later-phase error. It cannot retain a resident root,
-/// physical lease, startup capability or body. Each owned clone gets its own view.
+/// physical lease, startup capability or body.
 #[derive(Default)]
 pub(super) struct RetainedStartupRecoveryReport {
     report: StartupRuntimeRecoveryReport,
-    guards: Vec<Arc<BudgetViewGuard>>,
     phases: BTreeMap<String, StartupPhaseAttempt>,
 }
 struct StartupPhaseAttempt {
-    metadata_bytes: usize,
     witness: MutationWitness,
-    _guard: Arc<BudgetViewGuard>,
     notifications: Option<StartupPhaseNotifications>,
-    notification_bytes: usize,
-    notification_guard: Option<Arc<BudgetViewGuard>>,
 }
 #[derive(serde::Serialize, PartialEq)]
 struct StartupPhaseNotifications {
@@ -87,7 +70,6 @@ impl StartupPhaseNotifications {
 }
 pub(super) struct ObservedStartupRecoveryReport {
     report: StartupRuntimeRecoveryReport,
-    _guards: Vec<Arc<BudgetViewGuard>>,
 }
 impl Deref for ObservedStartupRecoveryReport {
     type Target = StartupRuntimeRecoveryReport;
@@ -96,12 +78,7 @@ impl Deref for ObservedStartupRecoveryReport {
     }
 }
 impl RetainedStartupRecoveryReport {
-    fn merge(
-        &mut self,
-        incoming: StartupRuntimeRecoveryReport,
-        scopes: &[InputEvidenceScope],
-        ledger: &InputEvidenceBudgetLedger,
-    ) -> Result<()> {
+    fn merge(&mut self, incoming: StartupRuntimeRecoveryReport) -> Result<()> {
         // The caller invokes this in the ACK span before any later phase. Keep
         // targets even if reporting/observation fails after canonical commit.
         self.report
@@ -130,82 +107,13 @@ impl RetainedStartupRecoveryReport {
         add!(daemon_restart_turns);
         add!(interrupted_execution_attempts);
         add!(work_item_source_revisions_reconciled);
-        self.guards = report_guards(&self.report, scopes, ledger, InputMemoryCategory::Current)?;
         Ok(())
     }
-    fn snapshot(
-        &self,
-        scopes: &[InputEvidenceScope],
-        ledger: &InputEvidenceBudgetLedger,
-    ) -> Result<ObservedStartupRecoveryReport> {
-        let guards = report_guards(&self.report, scopes, ledger, InputMemoryCategory::Pins)?;
-        Ok(ObservedStartupRecoveryReport {
+    fn snapshot(&self) -> ObservedStartupRecoveryReport {
+        ObservedStartupRecoveryReport {
             report: self.report.clone(),
-            _guards: guards,
-        })
+        }
     }
-}
-fn report_guards(
-    report: &StartupRuntimeRecoveryReport,
-    scopes: &[InputEvidenceScope],
-    ledger: &InputEvidenceBudgetLedger,
-    category: InputMemoryCategory,
-) -> Result<Vec<Arc<BudgetViewGuard>>> {
-    let ids = report
-        .recovered_queue_agent_ids
-        .iter()
-        .chain(&report.recovered_execution_agent_ids)
-        .collect::<BTreeSet<_>>();
-    let _bytes = ids.iter().try_fold(
-        std::mem::size_of::<StartupRuntimeRecoveryReport>(),
-        |n, id| {
-            n.checked_add(
-                id.len()
-                    .checked_mul(2)
-                    .context("startup report length overflow")?
-                    + 128,
-            )
-            .context("startup report length overflow")
-        },
-    )?;
-
-    let mut guards = ids
-        .into_iter()
-        .map(|id| {
-            let scope = scopes
-                .iter()
-                .find(|scope| scope.agent_id == *id)
-                .context("startup report target was not reserved")?;
-            observe(
-                ledger,
-                scope,
-                id.len()
-                    .checked_mul(2)
-                    .context("startup report length overflow")?
-                    + 256,
-                category,
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
-    if guards.is_empty()
-        && (report.queue_entries_changed != 0
-            || report.interrupted_turns != 0
-            || report.superseded_turns != 0
-            || report.orphaned_claim_turns != 0
-            || report.daemon_restart_turns != 0
-            || report.interrupted_execution_attempts != 0)
-    {
-        let scope = scopes
-            .first()
-            .context("startup report has no original owner")?;
-        guards.push(observe(
-            ledger,
-            scope,
-            std::mem::size_of::<StartupRuntimeRecoveryReport>() + 128,
-            category,
-        )?);
-    }
-    Ok(guards)
 }
 
 #[derive(Debug)]
@@ -217,7 +125,6 @@ struct CheckpointAddress {
 }
 struct StartupIdentityFacts {
     facts: Vec<IdentityMutationFacts>,
-    _guards: Vec<Arc<BudgetViewGuard>>,
 }
 struct SelectedCheckpoint {
     binding: DispatchMemoryBinding,
@@ -225,7 +132,6 @@ struct SelectedCheckpoint {
     state: AgentState,
     turn: TurnRecord,
     authorization: StartupEndedDispatchAuthorization,
-    _guard: Arc<BudgetViewGuard>,
 }
 
 impl RuntimeHost {
@@ -319,33 +225,9 @@ impl RuntimeHost {
                 descriptor.scopes() == [reservation_scope(&reservations[index])],
                 "startup phase descriptor requires another owner group"
             );
-            let metadata_bytes = serde_json::to_vec(descriptor)?
-                .len()
-                .checked_mul(6)
-                .context("startup phase metadata overflow")?;
-            let _phase_guard = observe(
-                &self.inner.input_evidence_budget,
-                &reservation_scope(&reservations[index]),
-                metadata_bytes,
-                InputMemoryCategory::Candidate,
-            )?;
             let single = &mut reservations[index..index + 1];
             if recovery.known.is_none() {
                 MutationReservation::validate_input_unknown(single, &recovery.key, &witness)?;
-                let sizes:(usize,usize)=self.runtime_db().read_for_preparation(|connection| Ok(connection.query_row("SELECT COALESCE((SELECT length(CAST(prepared_json AS BLOB))+length(CAST(scopes_json AS BLOB))+length(CAST(outcome_json AS BLOB))+512 FROM input_mutation_receipts WHERE command_nonce=?1),0),COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM agent_identities WHERE agent_id=?2),0)",params![descriptor.command_nonce(),single[0].agent_id()],|r|Ok((r.get(0)?,r.get(1)?)))?))?;
-                let material = sizes
-                    .0
-                    .checked_add(sizes.1)
-                    .context("startup phase resolution material overflow")?;
-
-                let _resolution_guard = observe(
-                    &self.inner.input_evidence_budget,
-                    &reservation_scope(&single[0]),
-                    material
-                        .checked_mul(6)
-                        .context("startup phase resolution material overflow")?,
-                    InputMemoryCategory::Candidate,
-                )?;
                 let current = with_fresh_input_mutation_resolution(
                     self.runtime_db(),
                     attempt,
@@ -371,7 +253,6 @@ impl RuntimeHost {
                                     == Some(status.as_str()),
                             "startup phase identity changed"
                         );
-                        witness.mark_pending_result(receipt.outcome.applied, true)?;
                         if !witness.input_storage_replayed() {
                             anyhow::ensure!(
                                 receipt.outcome.scopes.len() == 1,
@@ -427,20 +308,10 @@ impl RuntimeHost {
             .input_attempt()
             .context("startup phase lacks original input attempt")?
             .prepared();
-        let bytes = serde_json::to_vec(descriptor)?
-            .len()
-            .checked_mul(6)
-            .context("startup phase descriptor length overflow")?;
         anyhow::ensure!(
             descriptor.scopes() == std::slice::from_ref(scope),
             "startup phase metadata differs from its original scope"
         );
-        let guard = observe(
-            &self.inner.input_evidence_budget,
-            scope,
-            bytes,
-            InputMemoryCategory::Current,
-        )?;
         let mut retained = self
             .inner
             .startup_recovery_report
@@ -450,21 +321,11 @@ impl RuntimeHost {
             !retained.phases.contains_key(descriptor.command_nonce()),
             "startup phase nonce already registered"
         );
-        let _total = retained.phases.values().try_fold(bytes, |n, phase| {
-            n.checked_add(phase.metadata_bytes)
-                .and_then(|n| n.checked_add(phase.notification_bytes))
-                .context("startup phase registry overflow")
-        })?;
-
         retained.phases.insert(
             descriptor.command_nonce().into(),
             StartupPhaseAttempt {
-                metadata_bytes: bytes,
                 witness: witness.clone(),
-                _guard: guard,
                 notifications: None,
-                notification_bytes: 0,
-                notification_guard: None,
             },
         );
         Ok(())
@@ -483,14 +344,6 @@ impl RuntimeHost {
                 && descriptor.scopes() == std::slice::from_ref(&notifications.scope),
             "startup notifications differ from original scope or observed replay"
         );
-        let bytes = serde_json::to_vec(&notifications)?.len();
-
-        let guard = observe(
-            &self.inner.input_evidence_budget,
-            &notifications.scope,
-            bytes,
-            InputMemoryCategory::Current,
-        )?;
         let mut retained = self
             .inner
             .startup_recovery_report
@@ -498,7 +351,7 @@ impl RuntimeHost {
             .expect("startup recovery report poisoned");
         let phase = retained
             .phases
-            .get(descriptor.command_nonce())
+            .get_mut(descriptor.command_nonce())
             .context("startup notification phase missing")?;
         anyhow::ensure!(
             phase.witness.same_attempt(witness),
@@ -511,19 +364,7 @@ impl RuntimeHost {
             );
             return Ok(());
         }
-        let _total = retained.phases.values().try_fold(bytes, |n, phase| {
-            n.checked_add(phase.metadata_bytes)
-                .and_then(|n| n.checked_add(phase.notification_bytes))
-                .context("startup notification registry overflow")
-        })?;
-
-        let phase = retained
-            .phases
-            .get_mut(descriptor.command_nonce())
-            .expect("phase validated");
         phase.notifications = Some(notifications);
-        phase.notification_bytes = bytes;
-        phase.notification_guard = Some(guard);
         Ok(())
     }
     fn publish_startup_phase_notifications(&self, witness: &MutationWitness) -> Result<()> {
@@ -531,7 +372,7 @@ impl RuntimeHost {
             .input_attempt()
             .context("startup phase lacks attempt")?
             .prepared();
-        let (notifications, _guard) = {
+        let notifications = {
             let mut retained = self
                 .inner
                 .startup_recovery_report
@@ -549,8 +390,7 @@ impl RuntimeHost {
                 !witness.input_storage_replayed() || phase.notifications.is_none(),
                 "observed replay cannot own original startup notifications"
             );
-            phase.notification_bytes = 0;
-            (phase.notifications.take(), phase.notification_guard.take())
+            phase.notifications.take()
         };
         let Some(notifications) = notifications else {
             return Ok(());
@@ -693,7 +533,6 @@ impl RuntimeHost {
             .iter()
             .map(reservation_scope)
             .collect::<Vec<_>>();
-        let _scope_guard = inventory_guard(&scopes, &self.inner.input_evidence_budget)?;
         let input_scopes = self.runtime_db().startup_input_recovery_scopes(
             &scopes
                 .iter()
@@ -706,7 +545,6 @@ impl RuntimeHost {
             span.finish(&Ok::<(), anyhow::Error>(()));
         }
         let recovery_span = scope.map(|s| s.child("startup_recovery_tx"));
-        let final_guards;
         {
             // No suspension is allowed inside the borrowed physical capability.
             let mut lease = self
@@ -727,7 +565,6 @@ impl RuntimeHost {
             )?;
             let session = StartupEndedMemorySession::new(self.runtime_db(), &capability)?;
             let cold_facts = self.startup_identity_facts(&reservations, false)?;
-            let _cold_guards = cold_facts._guards;
             MutationReservation::begin_all(&mut reservations, ids::audit_event_id())?;
             #[cfg(test)]
             let global = if let Some(at) = recovered_at {
@@ -777,7 +614,7 @@ impl RuntimeHost {
                 .startup_recovery_report
                 .lock()
                 .expect("startup recovery report poisoned")
-                .merge(global.report, &scopes, &self.inner.input_evidence_budget);
+                .merge(global.report);
             MutationReservation::committed_all(
                 &mut reservations,
                 metadata_commits(cold_facts.facts),
@@ -796,7 +633,7 @@ impl RuntimeHost {
             let settlement_span = scope.map(|s| s.child("startup_checkpoint_settlement"));
             let mut checkpoint_batches = 0u64;
             let mut checkpoint_skipped = 0u64;
-            let (addresses, _address_guard) = self.startup_memory_addresses(&scopes)?;
+            let addresses = self.startup_memory_addresses(&scopes)?;
             for address in addresses {
                 let index = reservations
                     .iter()
@@ -823,7 +660,6 @@ impl RuntimeHost {
             MutationReservation::begin_all(&mut reservations, ids::audit_event_id())?;
             match self.startup_identity_facts(&reservations, true) {
                 Ok(facts) => {
-                    final_guards = facts._guards;
                     MutationReservation::committed_all(
                         &mut reservations,
                         metadata_commits(facts.facts),
@@ -844,12 +680,12 @@ impl RuntimeHost {
         // Session/maintenance borrow end before registry installation can await.
         drop(handoff);
         self.reconcile_external_mutations(&mut reservations).await?;
-        drop(final_guards);
-        self.inner
+        Ok(self
+            .inner
             .startup_recovery_report
             .lock()
             .expect("startup recovery report poisoned")
-            .snapshot(&scopes, &self.inner.input_evidence_budget)
+            .snapshot())
     }
 
     fn publish_startup_cold_phase(&self, reservations: &mut [MutationReservation]) -> Result<()> {
@@ -875,7 +711,6 @@ impl RuntimeHost {
             .expect("startup recovery report poisoned");
         debug_assert!(retained.phases.is_empty());
         retained.report = Default::default();
-        retained.guards.clear();
     }
 
     fn startup_identity_facts(
@@ -886,24 +721,8 @@ impl RuntimeHost {
         let mut connection = self.runtime_db().connection()?;
         let tx = connection.transaction()?;
         let mut facts = Vec::with_capacity(reservations.len());
-        let mut guards = Vec::new();
-        let mut total_bytes = 0usize;
         for reservation in reservations {
             let scope = reservation_scope(reservation);
-            let bytes:usize=tx.query_row("SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM agent_identities WHERE agent_id=?1),0)+COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM agent_states WHERE agent_id=?1),0)",[&scope.agent_id],|r|r.get(0))?;
-
-            total_bytes = total_bytes
-                .checked_add(bytes)
-                .context("startup identity metadata overflow")?;
-
-            guards.push(observe(
-                &self.inner.input_evidence_budget,
-                &scope,
-                bytes
-                    .checked_mul(3)
-                    .context("startup identity size overflow")?,
-                InputMemoryCategory::Candidate,
-            )?);
             let read = if include_state {
                 ContextDurableRead::new(&tx, &scope.agent_id).scope_facts()?
             } else {
@@ -959,21 +778,16 @@ impl RuntimeHost {
                 state,
             });
         }
-        Ok(StartupIdentityFacts {
-            facts,
-            _guards: guards,
-        })
+        Ok(StartupIdentityFacts { facts })
     }
 
     fn startup_memory_addresses(
         &self,
         scopes: &[InputEvidenceScope],
-    ) -> Result<(Vec<CheckpointAddress>, Vec<Arc<BudgetViewGuard>>)> {
+    ) -> Result<Vec<CheckpointAddress>> {
         let mut connection = self.runtime_db().connection()?;
         let tx = connection.transaction()?;
         let mut current_scopes = Vec::new();
-        let mut count = 0usize;
-        let mut bytes = 0usize;
         for scope in scopes {
             if !checkpoint_storage::has_unfinished_checkpoint_on(&tx, scope)? {
                 continue;
@@ -993,21 +807,13 @@ impl RuntimeHost {
             );
             // A retired disposition has its own bounded address validator. It
             // is never unfinished work or an activation request for this actor.
-            let mut handoffs = tx.prepare("SELECT length(CAST(run_id AS BLOB))+length(CAST(runtime_lease_id AS BLOB))+length(CAST(source_message_id AS BLOB)),run_id,runtime_lease_id,source_message_id,json_extract(payload_json,'$.physical_stop.owner_epoch') FROM dispatch_memory_retired_handoffs WHERE agent_id=?1 AND identity_incarnation=?2 ORDER BY turn_id")?;
+            let mut handoffs = tx.prepare("SELECT run_id,runtime_lease_id,source_message_id,json_extract(payload_json,'$.physical_stop.owner_epoch') FROM dispatch_memory_retired_handoffs WHERE agent_id=?1 AND identity_incarnation=?2 ORDER BY turn_id")?;
             let mut rows = handoffs.query(params![scope.agent_id, scope.identity_incarnation])?;
             while let Some(row) = rows.next()? {
-                let _size: usize = row.get(0)?;
-
-                let run: String = row.get(1)?;
-                let lease: String = row.get(2)?;
-                let source: String = row.get(3)?;
-                let epoch: u64 = row.get(4)?;
-                let _guard = observe(
-                    &self.inner.input_evidence_budget,
-                    scope,
-                    HEADER_ALLOWANCE * 12,
-                    InputMemoryCategory::Candidate,
-                )?;
+                let run: String = row.get(0)?;
+                let lease: String = row.get(1)?;
+                let source: String = row.get(2)?;
+                let epoch: u64 = row.get(3)?;
                 anyhow::ensure!(
                     crate::runtime_db::dispatch_memory::retired_physical_handoff_exists_tx(
                         &tx, scope, &run, &lease, epoch, &source
@@ -1022,19 +828,9 @@ impl RuntimeHost {
                 matches!(status.as_str(), "active" | "deleting"),
                 "startup memory has an unsupported identity status"
             );
-            let (scope_count, scope_bytes) =
-                checkpoint_storage::startup_checkpoint_address_material_on(&tx, scope)?;
-            count = count
-                .checked_add(scope_count)
-                .context("unfinished startup count overflow")?;
-            bytes = bytes
-                .checked_add(scope_bytes)
-                .context("unfinished startup metadata overflow")?;
-
             current_scopes.push(scope);
         }
-        let mut addresses = Vec::with_capacity(count);
-        let mut guards = Vec::new();
+        let mut addresses = Vec::new();
         for scope in current_scopes {
             checkpoint_storage::visit_startup_checkpoint_addresses_on(
                 &tx,
@@ -1052,21 +848,12 @@ impl RuntimeHost {
                             && !address.source_message_id.is_empty(),
                         "invalid unfinished memory address"
                     );
-                    guards.push(observe(
-                        &self.inner.input_evidence_budget,
-                        &address.scope,
-                        address.scope.agent_id.len()
-                            + address.turn_id.len()
-                            + address.source_message_id.len()
-                            + 256,
-                        InputMemoryCategory::Candidate,
-                    )?);
                     addresses.push(address);
                     Ok(())
                 },
             )?;
         }
-        Ok((addresses, guards))
+        Ok(addresses)
     }
 
     fn select_startup_checkpoint(
@@ -1076,20 +863,6 @@ impl RuntimeHost {
     ) -> Result<Option<SelectedCheckpoint>> {
         let mut connection = self.runtime_db().connection()?;
         let tx = connection.transaction()?;
-        // Header/descriptor are each <=64KiB. All ordinary owned material is
-        // counted before ContextDurableRead or the canonical proof decodes it.
-        let bytes:usize=tx.query_row("SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM agent_identities WHERE agent_id=?1),0)+COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM agent_states WHERE agent_id=?1),0)+COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM messages WHERE evidence_id=?2),0)+COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM turn_records WHERE turn_id=?3),0)",params![address.scope.agent_id,address.source_message_id,address.turn_id],|r|r.get(0))?;
-
-        let mut charged = bytes
-            .checked_add(HEADER_ALLOWANCE)
-            .and_then(|n| n.checked_mul(12))
-            .context("startup dispatch material overflow")?;
-        let source_guard = observe(
-            &self.inner.input_evidence_budget,
-            &address.scope,
-            charged,
-            InputMemoryCategory::Candidate,
-        )?;
         let binding =
             load_dispatch_memory_binding_by_turn_tx(&tx, &address.scope, &address.turn_id)?;
         let Some(binding) = binding else {
@@ -1153,48 +926,9 @@ impl RuntimeHost {
                     && terminal.reason.as_deref() == Some("operator_aborted")),
             "startup memory original Turn has no canonical end"
         );
-        let (authorization, guard) = if terminal.kind == TurnTerminalKind::Aborted {
-            let (proof_bytes, _proof_records) = session.aborted_proof_material_tx(&tx, &binding)?;
-            charged = charged
-                .checked_add(
-                    proof_bytes
-                        .checked_mul(12)
-                        .context("startup abort size overflow")?,
-                )
-                .context("startup abort size overflow")?;
-            let guard = observe(
-                &self.inner.input_evidence_budget,
-                &address.scope,
-                charged,
-                InputMemoryCategory::Candidate,
-            )?;
-            (session.authorize_aborted_tx(&tx, &binding)?, guard)
+        let authorization = if terminal.kind == TurnTerminalKind::Aborted {
+            session.authorize_aborted_tx(&tx, &binding)?
         } else if terminal.reason.as_deref() == Some("agent_stopped") {
-            let (mut proof_bytes, mut proof_records) =
-                stopped_run_proof_material_tx(&tx, &address.scope, run, None)?;
-            let (lineage_bytes, lineage_records) =
-                session.source_assignment_material_tx(&tx, &binding)?;
-            proof_bytes = proof_bytes
-                .checked_add(lineage_bytes)
-                .context("startup Stop size overflow")?;
-            proof_records = proof_records
-                .checked_add(lineage_records)
-                .context("startup Stop count overflow")?;
-            tracing::trace!(proof_records, "startup Stop proof observation");
-
-            charged = charged
-                .checked_add(
-                    proof_bytes
-                        .checked_mul(12)
-                        .context("startup Stop size overflow")?,
-                )
-                .context("startup Stop size overflow")?;
-            let guard = observe(
-                &self.inner.input_evidence_budget,
-                &address.scope,
-                charged,
-                InputMemoryCategory::Candidate,
-            )?;
             let source = read
                 .message_by_id(&address.source_message_id)?
                 .context("startup Stop source missing")?;
@@ -1231,37 +965,16 @@ impl RuntimeHost {
                     break;
                 }
             }
-            (
-                selected.context("startup original Stop proof missing")?,
-                guard,
-            )
+            selected.context("startup original Stop proof missing")?
         } else {
-            let (proof_bytes, _proof_records) =
-                session.interrupted_proof_material_tx(&tx, &binding)?;
-
-            charged = charged
-                .checked_add(
-                    proof_bytes
-                        .checked_mul(12)
-                        .context("startup proof size overflow")?,
-                )
-                .context("startup proof size overflow")?;
-            let guard = observe(
-                &self.inner.input_evidence_budget,
-                &address.scope,
-                charged,
-                InputMemoryCategory::Candidate,
-            )?;
-            (session.authorize_interrupted_tx(&tx, &binding)?, guard)
+            session.authorize_interrupted_tx(&tx, &binding)?
         };
-        drop(source_guard);
         Ok(Some(SelectedCheckpoint {
             binding,
             identity,
             state,
             turn,
             authorization,
-            _guard: guard,
         }))
     }
 
@@ -1358,19 +1071,10 @@ impl RuntimeHost {
         request: &WorkDomainLoadRequest,
     ) -> Result<Option<AgentState>> {
         let scope = reservation_scope(&reservations[0]);
-        let _command_guard = observe(
-            &self.inner.input_evidence_budget,
-            &scope,
-            usize::try_from(prepared.owned_payload_bytes()?)?
-                .checked_mul(3)
-                .context("startup prepared size overflow")?,
-            InputMemoryCategory::Candidate,
-        )?;
         let operation = prepared.descriptor().command_nonce().to_owned();
         let witness = MutationWitness::input_mutation(
             operation.clone(),
             OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
-            vec![],
         )?;
         self.register_startup_phase(&scope, &witness)?;
         if let Err(error) =
@@ -1406,7 +1110,6 @@ impl RuntimeHost {
             Ok(execution) => {
                 let actual = match execution {
                     InputMutationExecution::Committed { mut value, .. } => {
-                        witness.mark_pending_result(value.applied, false)?;
                         self.record_startup_notifications(
                             &witness,
                             StartupPhaseNotifications::from_effects(
@@ -1485,42 +1188,6 @@ fn frozen_memory() -> FrozenEpisodeMemoryValues {
         next_builder_id: ids::episode_id(),
         audit_event_id: ids::audit_event_id(),
     }
-}
-fn observe(
-    ledger: &InputEvidenceBudgetLedger,
-    scope: &InputEvidenceScope,
-    bytes: usize,
-    category: InputMemoryCategory,
-) -> Result<Arc<BudgetViewGuard>> {
-    Ok(ledger.register_owned_bytes(
-        scope,
-        category,
-        OwnedBytesEstimate {
-            payload_bytes: u64::try_from(bytes)?,
-            metadata_estimate_bytes: 128,
-        },
-    )?)
-}
-fn inventory_guard(
-    scopes: &[InputEvidenceScope],
-    ledger: &InputEvidenceBudgetLedger,
-) -> Result<Vec<Arc<BudgetViewGuard>>> {
-    let _bytes = scopes.iter().try_fold(0usize, |n, s| {
-        n.checked_add(s.agent_id.len() + 64)
-            .context("startup scope inventory overflow")
-    })?;
-
-    scopes
-        .iter()
-        .map(|scope| {
-            observe(
-                ledger,
-                scope,
-                scope.agent_id.len() + 128,
-                InputMemoryCategory::Candidate,
-            )
-        })
-        .collect()
 }
 
 #[cfg(holon_lib_test_shard = "d")]
@@ -1602,7 +1269,6 @@ mod tests {
         MutationWitness::input_mutation(
             prepared.descriptor().command_nonce().into(),
             OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
-            vec![],
         )
     }
     async fn state_only_root(
@@ -1860,10 +1526,10 @@ mod tests {
             [],
             |r| r.get(0),
         )?;
-        assert!(total > MAX_RECORDS);
-        // Historical addresses outside the original owner group cannot consume
-        // this preparation budget, become activation targets, or be hydrated.
-        let (addresses, _guards) = host.startup_memory_addresses(&[original.scope()])?;
+        assert!(total > 1);
+        // Historical addresses outside the original owner group cannot become
+        // activation targets or be hydrated.
+        let addresses = host.startup_memory_addresses(&[original.scope()])?;
         assert_eq!(addresses.len(), 1);
         assert_eq!(addresses[0].turn_id, original.key().actual_dispatch_turn_id);
         assert_eq!(addresses[0].scope, original.scope());
@@ -1878,7 +1544,7 @@ mod tests {
         host.runtime_db().connection()?.execute(
             "UPDATE agent_identities SET payload_json=json_remove(payload_json,'$.incarnation') WHERE agent_id=?1", [&scope.agent_id],
         )?;
-        let (addresses, _guards) = host.startup_memory_addresses(std::slice::from_ref(&scope))?;
+        let addresses = host.startup_memory_addresses(std::slice::from_ref(&scope))?;
         assert_eq!(addresses.len(), 1);
         assert_eq!(addresses[0].scope, scope);
         for value in ["null", "\"1\"", "0", "2"] {
@@ -2174,11 +1840,11 @@ mod tests {
                     &capability,
                 )?;
             MutationReservation::committed_all(&mut reservations, metadata_commits(cold.facts))?;
-            host.inner.startup_recovery_report.lock().unwrap().merge(
-                committed.report,
-                std::slice::from_ref(&scope),
-                &host.inner.input_evidence_budget,
-            )?;
+            host.inner
+                .startup_recovery_report
+                .lock()
+                .unwrap()
+                .merge(committed.report)?;
             host.publish_startup_cold_phase(&mut reservations)?;
             let selected = host
                 .select_startup_checkpoint(
@@ -2267,9 +1933,6 @@ mod tests {
                         byte_limit: request.byte_limit,
                     },
                 )?;
-            assert!(
-                crate::diagnostics::resource_io::ResourceReadMaterial::active_guard()?.is_none()
-            );
             let InputMutationExecution::Committed { value, .. } = &execution else {
                 panic!("original startup Finish must commit");
             };

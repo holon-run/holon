@@ -28,7 +28,6 @@ pub(crate) mod context_resources;
 mod input_evidence;
 #[path = "host/child_task_spawn.rs"]
 mod original_child_spawn;
-mod pending_budget;
 mod quarantine;
 pub use quarantine::AgentQuarantined;
 pub(crate) mod resource_writes;
@@ -152,45 +151,12 @@ pub struct PublicAgentActivitySnapshot {
 
 /// Host-level roster snapshot data assembled from one committed read view.
 /// The HTTP layer maps this onto the wire `AgentRosterSnapshot` contract.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AgentRosterSnapshotData {
     pub runtime_id: String,
     pub event_log_epoch: String,
     pub visibility_policy_generation: u64,
     pub agents: Vec<AgentRosterEntryData>,
-    pub _material: Option<Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
-    pub acquisition: crate::diagnostics::resource_io::ResourceReadMaterial,
-    pub agent_materials: Vec<crate::diagnostics::resource_io::ResourceReadMaterial>,
-}
-
-impl Clone for AgentRosterSnapshotData {
-    fn clone(&self) -> Self {
-        let acquisition = self.acquisition.fork_owned();
-        let material = Some(acquisition.guard().expect("roster clone acquisition"));
-        let agent_materials = self
-            .agent_materials
-            .iter()
-            .map(|material| material.fork_owned())
-            .collect();
-        Self {
-            runtime_id: self.runtime_id.clone(),
-            event_log_epoch: self.event_log_epoch.clone(),
-            visibility_policy_generation: self.visibility_policy_generation,
-            agents: self.agents.clone(),
-            _material: material,
-            acquisition,
-            agent_materials,
-        }
-    }
-}
-
-impl PartialEq for AgentRosterSnapshotData {
-    fn eq(&self, other: &Self) -> bool {
-        self.runtime_id == other.runtime_id
-            && self.event_log_epoch == other.event_log_epoch
-            && self.visibility_policy_generation == other.visibility_policy_generation
-            && self.agents == other.agents
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -212,7 +178,7 @@ pub struct AgentRosterLatestBriefData {
 /// Host-level per-Agent projection snapshot data assembled from one
 /// committed read view. The HTTP layer maps this onto the wire
 /// `AgentProjectionSnapshot` contract.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AgentProjectionSnapshotData {
     pub runtime_id: String,
     pub event_log_epoch: String,
@@ -234,50 +200,6 @@ pub struct AgentProjectionSnapshotData {
     /// durable per-record deletion ledger exists for these families yet,
     /// and absence is represented by the null anchors above.
     pub hydration_references: Vec<AgentHydrationReferenceData>,
-    pub _material: Option<Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
-    pub acquisition: crate::diagnostics::resource_io::ResourceReadMaterial,
-}
-
-impl Clone for AgentProjectionSnapshotData {
-    fn clone(&self) -> Self {
-        let acquisition = self.acquisition.fork_owned();
-        let material = Some(acquisition.guard().expect("projection clone acquisition"));
-        Self {
-            runtime_id: self.runtime_id.clone(),
-            event_log_epoch: self.event_log_epoch.clone(),
-            visibility_policy_generation: self.visibility_policy_generation,
-            agent_id: self.agent_id.clone(),
-            snapshot_through_seq: self.snapshot_through_seq,
-            event_head_seq: self.event_head_seq,
-            oldest_retained_seq: self.oldest_retained_seq,
-            agent: self.agent.clone(),
-            canonical_relations: self.canonical_relations.clone(),
-            current_work_item: self.current_work_item.clone(),
-            conversation: self.conversation.clone(),
-            latest_brief: self.latest_brief.clone(),
-            hydration_references: self.hydration_references.clone(),
-            _material: material,
-            acquisition,
-        }
-    }
-}
-
-impl PartialEq for AgentProjectionSnapshotData {
-    fn eq(&self, other: &Self) -> bool {
-        self.runtime_id == other.runtime_id
-            && self.event_log_epoch == other.event_log_epoch
-            && self.visibility_policy_generation == other.visibility_policy_generation
-            && self.agent_id == other.agent_id
-            && self.snapshot_through_seq == other.snapshot_through_seq
-            && self.event_head_seq == other.event_head_seq
-            && self.oldest_retained_seq == other.oldest_retained_seq
-            && self.agent == other.agent
-            && self.canonical_relations == other.canonical_relations
-            && self.current_work_item == other.current_work_item
-            && self.conversation == other.conversation
-            && self.latest_brief == other.latest_brief
-            && self.hydration_references == other.hydration_references
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -326,19 +248,9 @@ pub fn projection_hydration_references(
     if count == 0 {
         return Ok(references);
     }
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        (count * std::mem::size_of::<AgentHydrationReferenceData>()) as u64,
-        count,
-    )?;
     references.try_reserve_exact(count)?;
     for (record_kind, record_id) in anchors {
         if let Some(record_id) = record_id {
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                record_id
-                    .len()
-                    .saturating_add(std::mem::size_of::<String>()) as u64,
-                1,
-            )?;
             references.push(AgentHydrationReferenceData {
                 record_kind,
                 record_id: record_id.to_owned(),
@@ -771,10 +683,6 @@ fn stopped_unloaded_agent(agent_id: &str) -> AgentState {
 }
 
 fn try_stopped_unloaded_agent(agent_id: &str) -> Result<AgentState> {
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        (agent_id.len() + std::mem::size_of::<String>()) as u64,
-        1,
-    )?;
     Ok(stopped_unloaded_agent(agent_id))
 }
 
@@ -3365,15 +3273,6 @@ impl RuntimeHost {
                 continue;
             };
             if let KnownCommit::Metadata(metadata) = saved {
-                if metadata.identity.as_ref().is_some_and(|identity| {
-                    identity.agent_id == reservation.agent_id()
-                        && identity.incarnation == reservation.identity_incarnation()
-                        && identity.status == AgentRegistryStatus::Deleted
-                }) {
-                    // The original metadata ACK is retained until this exact
-                    // retired scope's durable pending responsibility is checked.
-                    self.reconcile_deleted_pending_budget(reservation)?;
-                }
                 self.bridge()
                     .install_mutation_metadata(
                         reservation.agent_id(),
@@ -5120,7 +5019,7 @@ impl RuntimeHost {
             .read_agent()
             .map_err(PublicAgentError::Runtime)?
             .unwrap_or_else(|| AgentState::new(agent_id));
-        self.operator_agent_skills_view_for_state(&identity_view, &state, None)
+        self.operator_agent_skills_view_for_state(&identity_view, &state)
             .await
             .map_err(PublicAgentError::Runtime)
     }
@@ -5129,15 +5028,11 @@ impl RuntimeHost {
         &self,
         identity: &AgentIdentityView,
         state: &AgentState,
-        material: Option<&crate::diagnostics::resource_io::ResourceReadMaterial>,
     ) -> Result<crate::types::SkillsRuntimeView> {
         anyhow::ensure!(
             state.id == identity.agent_id,
             "skills State differs from captured identity"
         );
-        if let Some(material) = material {
-            material.finish()?;
-        }
         let agent_id = state.id.as_str();
         let agent_home = self.agent_data_dir(agent_id);
         let workspace_skill_root = state
@@ -5153,22 +5048,15 @@ impl RuntimeHost {
             workspace_skill_root,
         );
         let mut registry = self.inner.skills_registry.write().await;
-        let mut read = || {
-            crate::diagnostics::resource_io::admit_cloned_value(&skill_roots)?;
-            registry.sync_effective_roots(skill_roots.clone())?;
-            let mut skills = skills_runtime_view_from_catalog(
-                registry.effective_catalog_for_roots(&skill_roots),
-                &skill_roots,
-                &state.active_skills,
-            )?;
-            skills.agent_templates_catalog =
-                discover_agent_templates_catalog(config.user_home_dir.as_deref(), &agent_home);
-            Ok(skills)
-        };
-        match material {
-            Some(material) => material.read(read),
-            None => read(),
-        }
+        registry.sync_effective_roots(skill_roots.clone())?;
+        let mut skills = skills_runtime_view_from_catalog(
+            registry.effective_catalog_for_roots(&skill_roots),
+            &skill_roots,
+            &state.active_skills,
+        )?;
+        skills.agent_templates_catalog =
+            discover_agent_templates_catalog(config.user_home_dir.as_deref(), &agent_home);
+        Ok(skills)
     }
 
     pub async fn search_memory_read_only(
@@ -5319,7 +5207,6 @@ impl RuntimeHost {
             read,
             empty_projection,
             scheduling: scheduling_material,
-            acquisition,
             metadata,
             notifications,
             triggers,
@@ -5327,146 +5214,94 @@ impl RuntimeHost {
         if read.is_none() {
             state.status = AgentStatus::Stopped;
         }
-        let (
-            agent_state,
-            identity_view,
-            scheduling_material,
-            scheduling_posture,
-            closure,
-            model,
-            token_usage,
-            execution,
-            active_wait_conditions,
-            active_external_triggers,
-            active_task_count,
-            recent_operator_notifications,
-            recent_brief_count,
-            recent_event_count,
-        ) = acquisition
-            .read(|| {
-                let agent_state = state;
-                let closure_projection = read
-                    .as_ref()
-                    .map(|read| &read.projection)
-                    .or(empty_projection.as_ref())
-                    .context("cold Summary projection absent")?;
-                let scheduling_posture = if let Some(read) = &read {
-                    // The derived posture is built below from the qualified
-                    // Work/Wait facts, not a second raw storage observation.
-                    crate::diagnostics::resource_io::admit_cloned_value(&read.posture)?;
-                    read.posture.clone()
-                } else {
-                    crate::storage::derive_agent_posture(
-                        &agent_state,
-                        false,
-                        &crate::work_item_scheduling::WorkQueueReadModel::default(),
-                        &[],
-                    )?
-                };
-                let closure = RuntimeHandle::closure_decision_from_projection(
-                    &agent_state,
-                    &closure_projection,
-                    None,
-                    &acquisition,
-                )?;
-                let identity_view =
-                    AgentIdentityView::from_owned_record(identity, &self.config().default_agent_id);
-                let model = crate::runtime::try_agent_model_state_for_catalog(
-                    &self.inner.registry.model_catalog(),
-                    &self.runtime_context_config(),
-                    &agent_state,
-                )?;
-                crate::diagnostics::resource_io::admit_cloned_value(
-                    &agent_state.last_turn_token_usage,
-                )?;
-                let token_usage = AgentTokenUsageSummary {
-                    total: TokenUsage::new(
-                        agent_state.total_input_tokens,
-                        agent_state.total_output_tokens,
-                    ),
-                    total_model_rounds: agent_state.total_model_rounds,
-                    last_turn: agent_state.last_turn_token_usage.clone(),
-                };
-                let execution = if let Some(entry) = agent_state.active_workspace_entry.as_ref() {
-                    crate::diagnostics::resource_io::admit_cloned_value(&(
-                        &entry.workspace_id,
-                        &entry.workspace_anchor,
-                        &entry.execution_root,
-                        &entry.cwd,
-                        &entry.execution_root_id,
-                    ))?;
-                    ExecutionSnapshot {
-                        profile: ExecutionProfile::default(),
-                        policy: ExecutionProfile::default().policy_snapshot(),
-                        attached_workspaces: Vec::new(),
-                        workspace_id: Some(entry.workspace_id.clone()),
-                        workspace_anchor: entry.workspace_anchor.clone(),
-                        execution_root: entry.execution_root.clone(),
-                        cwd: entry.cwd.clone(),
-                        execution_root_id: Some(entry.execution_root_id.clone()),
-                        projection_kind: Some(entry.projection_kind),
-                        access_mode: Some(entry.access_mode),
-                        worktree_root: None,
-                        execution_roots: Vec::new(),
-                    }
-                } else {
-                    ExecutionSnapshot {
-                        profile: ExecutionProfile::default(),
-                        policy: ExecutionProfile::default().policy_snapshot(),
-                        attached_workspaces: Vec::new(),
-                        workspace_id: None,
-                        workspace_anchor: PathBuf::new(),
-                        execution_root: PathBuf::new(),
-                        cwd: PathBuf::new(),
-                        execution_root_id: None,
-                        projection_kind: None,
-                        access_mode: None,
-                        worktree_root: None,
-                        execution_roots: Vec::new(),
-                    }
-                };
-                let waits = read
-                    .as_ref()
-                    .map(|read| read.active_waits.as_slice())
-                    .unwrap_or(&[]);
-                let mut active_wait_conditions = Vec::new();
-                for wait in waits {
-                    crate::runtime_db::repositories::reserve_source_vec_slot(
-                        &mut active_wait_conditions,
-                    )?;
-                    crate::diagnostics::resource_io::admit_cloned_value(wait)?;
-                    active_wait_conditions.push(WaitConditionSummary::from(wait.clone()));
-                }
-                let active_external_triggers = triggers;
-                let active_task_count = closure_projection.active_tasks.len();
-                let recent_operator_notifications = notifications;
-                let recent_brief_count = metadata.recent_brief_count;
-                let recent_event_count = metadata.recent_event_count;
-                Ok((
-                    agent_state,
-                    identity_view,
-                    scheduling_material,
-                    scheduling_posture,
-                    closure,
-                    model,
-                    token_usage,
-                    execution,
-                    active_wait_conditions,
-                    active_external_triggers,
-                    active_task_count,
-                    recent_operator_notifications,
-                    recent_brief_count,
-                    recent_event_count,
-                ))
-            })
+        let agent_state = state;
+        let closure_projection = read
+            .as_ref()
+            .map(|read| &read.projection)
+            .or(empty_projection.as_ref())
+            .context("cold Summary projection absent")
             .map_err(PublicAgentError::Runtime)?;
+        let scheduling_posture = if let Some(read) = &read {
+            read.posture.clone()
+        } else {
+            crate::storage::derive_agent_posture(
+                &agent_state,
+                false,
+                &crate::work_item_scheduling::WorkQueueReadModel::default(),
+                &[],
+            )
+            .map_err(PublicAgentError::Runtime)?
+        };
+        let closure =
+            RuntimeHandle::closure_decision_from_projection(&agent_state, closure_projection, None)
+                .map_err(PublicAgentError::Runtime)?;
+        let identity_view =
+            AgentIdentityView::from_owned_record(identity, &self.config().default_agent_id);
+        let model = crate::runtime::try_agent_model_state_for_catalog(
+            &self.inner.registry.model_catalog(),
+            &self.runtime_context_config(),
+            &agent_state,
+        )
+        .map_err(PublicAgentError::Runtime)?;
+        let token_usage = AgentTokenUsageSummary {
+            total: TokenUsage::new(
+                agent_state.total_input_tokens,
+                agent_state.total_output_tokens,
+            ),
+            total_model_rounds: agent_state.total_model_rounds,
+            last_turn: agent_state.last_turn_token_usage.clone(),
+        };
+        let execution = if let Some(entry) = agent_state.active_workspace_entry.as_ref() {
+            ExecutionSnapshot {
+                profile: ExecutionProfile::default(),
+                policy: ExecutionProfile::default().policy_snapshot(),
+                attached_workspaces: Vec::new(),
+                workspace_id: Some(entry.workspace_id.clone()),
+                workspace_anchor: entry.workspace_anchor.clone(),
+                execution_root: entry.execution_root.clone(),
+                cwd: entry.cwd.clone(),
+                execution_root_id: Some(entry.execution_root_id.clone()),
+                projection_kind: Some(entry.projection_kind),
+                access_mode: Some(entry.access_mode),
+                worktree_root: None,
+                execution_roots: Vec::new(),
+            }
+        } else {
+            ExecutionSnapshot {
+                profile: ExecutionProfile::default(),
+                policy: ExecutionProfile::default().policy_snapshot(),
+                attached_workspaces: Vec::new(),
+                workspace_id: None,
+                workspace_anchor: PathBuf::new(),
+                execution_root: PathBuf::new(),
+                cwd: PathBuf::new(),
+                execution_root_id: None,
+                projection_kind: None,
+                access_mode: None,
+                worktree_root: None,
+                execution_roots: Vec::new(),
+            }
+        };
+        let active_wait_conditions = read
+            .as_ref()
+            .map(|read| read.active_waits.as_slice())
+            .unwrap_or(&[])
+            .iter()
+            .cloned()
+            .map(WaitConditionSummary::from)
+            .collect::<Vec<_>>();
+        let active_external_triggers = triggers;
+        let active_task_count = closure_projection.active_tasks.len();
+        let recent_operator_notifications = notifications;
+        let recent_brief_count = metadata.recent_brief_count;
+        let recent_event_count = metadata.recent_event_count;
         // Primary facts are frozen before waiting on another agent.
         let active_children = self
             .child_agent_summaries(agent_id)
             .await
             .map_err(PublicAgentError::Runtime)?;
         let skills = self
-            .operator_agent_skills_view_for_state(&identity_view, &agent_state, Some(&acquisition))
+            .operator_agent_skills_view_for_state(&identity_view, &agent_state)
             .await
             .map_err(PublicAgentError::Runtime)?;
         let loaded_agents_md = LoadedAgentsMdView::default();
@@ -5499,13 +5334,10 @@ impl RuntimeHost {
             // A cold summary has no active turn-local cooldown wait.
             provider_cooldown_wait: None,
         };
-        crate::runtime::OwnedAgentSummaryRead::new(
+        Ok(crate::runtime::OwnedAgentSummaryRead::new(
             summary,
             scheduling_material,
-            read.map(|read| read.guards).unwrap_or_default(),
-        )
-        .with_acquisition(acquisition)
-        .map_err(PublicAgentError::Runtime)
+        ))
     }
 
     pub async fn local_agent_lightweight_projection(
@@ -5528,7 +5360,6 @@ impl RuntimeHost {
             state,
             triggers,
             material: scheduling_material,
-            acquisition,
             reservations,
             observation,
             ..
@@ -5550,47 +5381,33 @@ impl RuntimeHost {
                 None,
             );
         }
-        let (work_queue, scheduling_material) = self
-            .cold_state_work_queue_with_observed_scheduling(
-                &identity,
-                &storage,
-                &agent,
-                &triggers,
-                scheduling_material,
-            )
+        let work_queue = self
+            .cold_state_work_queue_with_observed_scheduling(&storage, &agent, &triggers)
             .map_err(PublicAgentError::Runtime)?;
         drop(triggers);
         let scheduling_posture = storage
             .agent_posture_projection_with_work_queue(&agent, &work_queue)
             .map_err(PublicAgentError::Runtime)?;
-        let (closure_projection, scheduling_material) = self
+        let closure_projection = self
             .cold_scheduler_with_shared_scheduling(
-                &identity,
                 &storage,
                 &agent,
                 &work_queue,
-                scheduling_material,
+                &scheduling_material,
             )
             .map_err(PublicAgentError::Runtime)?;
-        let closure = RuntimeHandle::closure_decision_from_projection(
-            &agent,
-            &closure_projection,
-            None,
-            &acquisition,
-        )
-        .map_err(PublicAgentError::Runtime)?;
+        let closure =
+            RuntimeHandle::closure_decision_from_projection(&agent, &closure_projection, None)
+                .map_err(PublicAgentError::Runtime)?;
         let active_task_count = storage
             .active_task_count_for_agent(agent_id)
             .map_err(PublicAgentError::Runtime)?;
-        let model = acquisition
-            .read(|| {
-                crate::runtime::try_agent_model_state_for_catalog(
-                    &self.inner.registry.model_catalog(),
-                    &self.runtime_context_config(),
-                    &agent,
-                )
-            })
-            .map_err(PublicAgentError::Runtime)?;
+        let model = crate::runtime::try_agent_model_state_for_catalog(
+            &self.inner.registry.model_catalog(),
+            &self.runtime_context_config(),
+            &agent,
+        )
+        .map_err(PublicAgentError::Runtime)?;
 
         if let Some(observation) = observation {
             observation.check().map_err(PublicAgentError::Runtime)?;
@@ -5608,7 +5425,6 @@ impl RuntimeHost {
             model,
             closure,
             work_queue,
-            _scheduling_material: Some(scheduling_material),
         })
     }
 
@@ -6543,7 +6359,6 @@ impl RuntimeHost {
             timers,
             triggers: external_triggers,
             material: scheduling_material,
-            acquisition,
             reservations,
             observation,
         } = self
@@ -6552,52 +6367,43 @@ impl RuntimeHost {
             .map_err(PublicAgentError::Runtime)?;
         let agent_started = std::time::Instant::now();
         let agent_state = state.unwrap_or_else(|| stopped_unloaded_agent(agent_id));
-        let (work_queue, scheduling_material) = acquisition
-            .read(|| {
-                self.cold_state_work_queue_with_observed_scheduling(
-                    &identity,
-                    &storage,
-                    &agent_state,
-                    &external_triggers,
-                    scheduling_material,
-                )
-            })
+        let work_queue = self
+            .cold_state_work_queue_with_observed_scheduling(
+                &storage,
+                &agent_state,
+                &external_triggers,
+            )
             .map_err(PublicAgentError::Runtime)?;
-        let scheduling_posture = acquisition
-            .read(|| storage.agent_posture_projection_with_work_queue(&agent_state, &work_queue))
+        let scheduling_posture = storage
+            .agent_posture_projection_with_work_queue(&agent_state, &work_queue)
             .map_err(PublicAgentError::Runtime)?;
-        let (closure_projection, scheduling_material) = acquisition
-            .read(|| {
-                self.cold_scheduler_with_shared_scheduling(
-                    &identity,
-                    &storage,
-                    &agent_state,
-                    &work_queue,
-                    scheduling_material,
-                )
-            })
+        let closure_projection = self
+            .cold_scheduler_with_shared_scheduling(
+                &storage,
+                &agent_state,
+                &work_queue,
+                &scheduling_material,
+            )
             .map_err(PublicAgentError::Runtime)?;
         let closure = RuntimeHandle::closure_decision_from_projection(
             &agent_state,
             &closure_projection,
             None,
-            &acquisition,
         )
         .map_err(PublicAgentError::Runtime)?;
         let tasks_started = std::time::Instant::now();
-        let (waits, active_task_count, tasks) = acquisition
-            .read(|| {
-                let waits = storage
-                    .raw_unresolved_wait_conditions_for_agent(agent_id)?
-                    .into_iter()
-                    .take(50)
-                    .collect();
-                let mut tasks = storage.latest_active_task_records(usize::MAX)?;
-                let active_task_count = tasks.len();
-                tasks.truncate(task_limit);
-                Ok((waits, active_task_count, tasks))
-            })
-            .map_err(PublicAgentError::Runtime)?;
+        let (waits, active_task_count, tasks) = (|| -> Result<_> {
+            let waits = storage
+                .raw_unresolved_wait_conditions_for_agent(agent_id)?
+                .into_iter()
+                .take(50)
+                .collect();
+            let mut tasks = storage.latest_active_task_records(usize::MAX)?;
+            let active_task_count = tasks.len();
+            tasks.truncate(task_limit);
+            Ok((waits, active_task_count, tasks))
+        })()
+        .map_err(PublicAgentError::Runtime)?;
         crate::diagnostics::record_projection_state_tasks(tasks_started.elapsed());
         if let Some(observation) = observation {
             observation.check().map_err(PublicAgentError::Runtime)?;
@@ -6619,19 +6425,13 @@ impl RuntimeHost {
             scheduling_posture,
             closure,
             work_queue,
-            _scheduling_material: None,
         };
         let active_work_item_count = agent.work_queue.items.len();
         let active_timer_count = scheduling_material
             .active_timer_count()
             .map_err(PublicAgentError::Runtime)?;
         crate::diagnostics::record_projection_state_agent(agent_started.elapsed());
-        let material = crate::runtime::StateProjectionMaterial {
-            acquisition,
-            _work: None,
-            _tasks: None,
-            _scheduling: Some(scheduling_material),
-        };
+        let material = crate::runtime::StateProjectionMaterial::default();
         Ok(AgentStateReadProjection {
             observation: None,
             waits,
@@ -8786,27 +8586,19 @@ impl RuntimeHost {
 
     pub async fn list_agents(&self) -> Result<Vec<crate::runtime::OwnedAgentSummaryRead>> {
         let mut summaries = Vec::new();
-        let identities = self.inner.registry.agent_identity_reads(
-            &self.inner.input_evidence_budget,
-            |record| {
-                record.status == AgentRegistryStatus::Active
-                    && record.visibility == AgentVisibility::Public
-            },
-        )?;
-        for (identity, inventory) in identities {
+        let identities = self.inner.registry.agent_identity_reads(|record| {
+            record.status == AgentRegistryStatus::Active
+                && record.visibility == AgentVisibility::Public
+        })?;
+        for identity in identities {
             let summary = self
                 .local_agent_summary(&identity.agent_id)
                 .await
                 .map_err(|error| match error {
                     PublicAgentError::Runtime(error) => error,
                     error => error.into(),
-                })?
-                .with_fleet_inventory(&inventory)?;
-            inventory.read(|| {
-                crate::runtime_db::repositories::reserve_source_vec_slot(&mut summaries)?;
-                summaries.push(summary);
-                Ok(())
-            })?;
+                })?;
+            summaries.push(summary);
         }
         // Identity selection is already sorted by the canonical Agent ID.
         Ok(summaries)
@@ -8820,17 +8612,14 @@ impl RuntimeHost {
         db: &RuntimeDb,
     ) -> Result<OwnedAgentListRead> {
         db.check_read_scope()?;
-        let acquisition = self.observer_inventory_material()?;
-        acquisition.read(|| {
-            let identities = self.agent_list_identities(parent_agent_id)?;
-            let agent_ids = identities
-                .iter()
-                .map(|record| record.agent_id.clone())
-                .collect::<Vec<_>>();
-            let rows = db.agent_list_posture_rows(&agent_ids)?;
-            let entries = self.agent_list_entries_from_rows(identities, rows, db)?;
-            OwnedAgentListRead::from_observer_entries(entries, acquisition.clone())
-        })
+        let identities = self.agent_list_identities(parent_agent_id)?;
+        let agent_ids = identities
+            .iter()
+            .map(|record| record.agent_id.clone())
+            .collect::<Vec<_>>();
+        let rows = db.agent_list_posture_rows(&agent_ids)?;
+        let entries = self.agent_list_entries_from_rows(identities, rows, db)?;
+        OwnedAgentListRead::from_observer_entries(entries)
     }
 
     #[cfg(test)]
@@ -8996,14 +8785,13 @@ impl RuntimeHost {
             .inner
             .runtime_db
             .agent_secondary_workspace_list_entries(&agent);
-        crate::diagnostics::resource_io::admit_cloned_value(&(identity, &attached_workspaces))?;
         Ok(AgentListEntry {
             observation: None,
             identity: AgentIdentityView::from_record(identity, &self.config().default_agent_id),
-            lifecycle: crate::runtime::agent_observation::read_lifecycle_hint(
+            lifecycle: holon_domain::AgentLifecycleHint::from_status(
                 &agent.id,
                 agent.status.clone(),
-            )?,
+            ),
             status: agent.status,
             scheduling_posture,
             pending: agent.pending,
@@ -9024,39 +8812,22 @@ impl RuntimeHost {
     /// canonical state instead of in-memory runtime watchers.
     #[cfg(any(test, feature = "http-test-support"))]
     pub fn agent_roster_snapshot(&self) -> Result<AgentRosterSnapshotData> {
-        let per_agent = crate::diagnostics::resource_io::ResourceReadMaterial::current()?.is_none();
-        let acquisition = self.observer_inventory_material()?;
-        acquisition.read(|| {
-            self.agent_roster_snapshot_in_scoped(&acquisition, self.runtime_db(), per_agent)
-        })
+        self.agent_roster_snapshot_in_scoped(self.runtime_db())
     }
 
     pub fn agent_roster_snapshot_scoped(&self, db: &RuntimeDb) -> Result<AgentRosterSnapshotData> {
         db.check_read_scope()?;
-        let per_agent = crate::diagnostics::resource_io::ResourceReadMaterial::current()?.is_none();
-        let acquisition = self.observer_inventory_material()?;
-        acquisition.read(|| self.agent_roster_snapshot_in_scoped(&acquisition, db, per_agent))
+        self.agent_roster_snapshot_in_scoped(db)
     }
 
-    fn agent_roster_snapshot_in_scoped(
-        &self,
-        acquisition: &crate::diagnostics::resource_io::ResourceReadMaterial,
-        db: &RuntimeDb,
-        per_agent: bool,
-    ) -> Result<AgentRosterSnapshotData> {
+    fn agent_roster_snapshot_in_scoped(&self, db: &RuntimeDb) -> Result<AgentRosterSnapshotData> {
         let rows = db.agent_roster_snapshot_rows()?;
         let config = self.config();
         let catalog = crate::config::ModelListCatalog::from_config(&config);
         let mut agents = Vec::new();
-        let mut agent_materials = Vec::new();
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            (rows.rows.len() * std::mem::size_of::<AgentRosterEntryData>()) as u64,
-            rows.rows.len(),
-        )?;
         agents.try_reserve_exact(rows.rows.len())?;
         for row in rows.rows {
             db.check_read_cancellation()?;
-            crate::diagnostics::resource_io::admit_typed_json_payload(&row.identity_json)?;
             let identity: AgentIdentityRecord =
                 serde_json::from_str(&row.identity_json).map_err(|error| {
                     anyhow!(
@@ -9064,87 +8835,54 @@ impl RuntimeHost {
                         row.agent_id
                     )
                 })?;
-            // Each Agent owns its transient State/posture reads; the inventory
-            // phase owns only fleet rows and wire framing. An explicit enclosing
-            // allowance still applies to the complete read when supplied.
-            let agent_material = if per_agent {
-                Some(crate::diagnostics::resource_io::ResourceReadMaterial::new(
-                    &self.inner.input_evidence_budget,
-                    &crate::runtime::resident_input_evidence::InputEvidenceScope {
-                        agent_id: identity.agent_id.clone(),
-                        identity_incarnation: identity.incarnation,
-                    },
-                )?)
-            } else {
-                None
-            };
-            let build = || -> Result<AgentRosterEntryData> {
-                let mut agent_state = row
-                    .agent_state_json
-                    .as_deref()
-                    .map(|payload| {
-                        crate::diagnostics::resource_io::admit_typed_json_payload(payload)?;
-                        serde_json::from_str::<AgentState>(payload).map_err(|error| {
-                            anyhow!(
-                                "unreadable roster agent state payload for {}: {error}",
-                                row.agent_id
-                            )
-                        })
+            let mut agent_state = row
+                .agent_state_json
+                .as_deref()
+                .map(|payload| {
+                    serde_json::from_str::<AgentState>(payload).map_err(|error| {
+                        anyhow!(
+                            "unreadable roster agent state payload for {}: {error}",
+                            row.agent_id
+                        )
                     })
-                    .transpose()?;
-                if let Some(state) = &mut agent_state {
-                    state.pending = row.pending_input_count;
-                }
-                let latest_brief = row
-                    .latest_brief
-                    .map(|brief| -> Result<AgentRosterLatestBriefData> {
-                        Ok(AgentRosterLatestBriefData {
-                            brief_id: brief.brief_id,
-                            created_event_seq: brief
-                                .created_event_seq
-                                .map(|seq| {
-                                    u64::try_from(seq).map_err(|_| {
-                                        anyhow!(
-                                            "negative latest brief linkage for {}",
-                                            row.agent_id
-                                        )
-                                    })
-                                })
-                                .transpose()?,
-                            created_at: chrono::DateTime::parse_from_rfc3339(&brief.created_at)
-                                .map(|parsed| parsed.with_timezone(&Utc))
-                                .map_err(|error| {
-                                    anyhow!(
-                                        "unreadable latest brief timestamp for {}: {error}",
-                                        row.agent_id
-                                    )
-                                })?,
-                            preview: brief_preview(brief.preview),
-                        })
-                    })
-                    .transpose()?;
-                let agent = self.agent_list_entry_from_committed_state_in(
-                    identity,
-                    agent_state,
-                    catalog,
-                    db,
-                )?;
-                Ok(AgentRosterEntryData {
-                    agent,
-                    event_head_seq: row.event_head_seq,
-                    oldest_retained_seq: row.oldest_retained_seq,
-                    latest_brief,
                 })
-            };
-            let entry = match &agent_material {
-                Some(material) => material.read(build)?,
-                None => build()?,
-            };
-            if let Some(material) = agent_material {
-                crate::runtime_db::repositories::reserve_source_vec_slot(&mut agent_materials)?;
-                agent_materials.push(material);
+                .transpose()?;
+            if let Some(state) = &mut agent_state {
+                state.pending = row.pending_input_count;
             }
-            agents.push(entry);
+            let latest_brief = row
+                .latest_brief
+                .map(|brief| -> Result<AgentRosterLatestBriefData> {
+                    Ok(AgentRosterLatestBriefData {
+                        brief_id: brief.brief_id,
+                        created_event_seq: brief
+                            .created_event_seq
+                            .map(|seq| {
+                                u64::try_from(seq).map_err(|_| {
+                                    anyhow!("negative latest brief linkage for {}", row.agent_id)
+                                })
+                            })
+                            .transpose()?,
+                        created_at: chrono::DateTime::parse_from_rfc3339(&brief.created_at)
+                            .map(|parsed| parsed.with_timezone(&Utc))
+                            .map_err(|error| {
+                                anyhow!(
+                                    "unreadable latest brief timestamp for {}: {error}",
+                                    row.agent_id
+                                )
+                            })?,
+                        preview: brief_preview(brief.preview),
+                    })
+                })
+                .transpose()?;
+            let agent =
+                self.agent_list_entry_from_committed_state_in(identity, agent_state, catalog, db)?;
+            agents.push(AgentRosterEntryData {
+                agent,
+                event_head_seq: row.event_head_seq,
+                oldest_retained_seq: row.oldest_retained_seq,
+                latest_brief,
+            });
         }
         db.check_read_scope()?;
         Ok(AgentRosterSnapshotData {
@@ -9152,12 +8890,6 @@ impl RuntimeHost {
             event_log_epoch: rows.event_log_epoch,
             visibility_policy_generation: rows.visibility_policy_generation,
             agents,
-            _material: rows
-                ._material
-                .as_ref()
-                .map(crate::runtime::agent_observation::retain_observation_guard),
-            acquisition: acquisition.clone(),
-            agent_materials,
         })
     }
 
@@ -9171,8 +8903,7 @@ impl RuntimeHost {
         &self,
         agent_id: &str,
     ) -> Result<Option<AgentProjectionSnapshotData>> {
-        let acquisition = self.observer_inventory_material()?;
-        acquisition.read(|| self.agent_projection_snapshot_in(agent_id, &acquisition))
+        self.agent_projection_snapshot_in_scoped(agent_id, self.runtime_db())
     }
 
     pub fn agent_projection_snapshot_scoped(
@@ -9181,23 +8912,12 @@ impl RuntimeHost {
         db: &RuntimeDb,
     ) -> Result<Option<AgentProjectionSnapshotData>> {
         db.check_read_scope()?;
-        let acquisition = self.observer_inventory_material()?;
-        acquisition.read(|| self.agent_projection_snapshot_in_scoped(agent_id, &acquisition, db))
-    }
-
-    #[cfg(any(test, feature = "http-test-support"))]
-    fn agent_projection_snapshot_in(
-        &self,
-        agent_id: &str,
-        acquisition: &crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> Result<Option<AgentProjectionSnapshotData>> {
-        self.agent_projection_snapshot_in_scoped(agent_id, acquisition, self.runtime_db())
+        self.agent_projection_snapshot_in_scoped(agent_id, db)
     }
 
     fn agent_projection_snapshot_in_scoped(
         &self,
         agent_id: &str,
-        acquisition: &crate::diagnostics::resource_io::ResourceReadMaterial,
         db: &RuntimeDb,
     ) -> Result<Option<AgentProjectionSnapshotData>> {
         let rows = db.agent_projection_snapshot_rows(agent_id)?;
@@ -9206,7 +8926,6 @@ impl RuntimeHost {
             Some(row) => row,
             None => return Ok(None),
         };
-        crate::diagnostics::resource_io::admit_typed_json_payload(&row.identity_json)?;
         let identity: AgentIdentityRecord =
             serde_json::from_str(&row.identity_json).map_err(|error| {
                 anyhow!(
@@ -9218,7 +8937,6 @@ impl RuntimeHost {
             .agent_state_json
             .as_deref()
             .map(|payload| {
-                crate::diagnostics::resource_io::admit_typed_json_payload(payload)?;
                 serde_json::from_str::<AgentState>(payload).map_err(|error| {
                     anyhow!(
                         "unreadable projection agent state payload for {}: {error}",
@@ -9313,11 +9031,6 @@ impl RuntimeHost {
             },
             latest_brief,
             hydration_references,
-            _material: rows
-                ._material
-                .as_ref()
-                .map(crate::runtime::agent_observation::retain_observation_guard),
-            acquisition: acquisition.clone(),
         }))
     }
 
@@ -9365,10 +9078,10 @@ impl RuntimeHost {
                 identity,
                 &self.config().default_agent_id,
             ),
-            lifecycle: crate::runtime::agent_observation::read_lifecycle_hint(
+            lifecycle: holon_domain::AgentLifecycleHint::from_status(
                 &agent.id,
                 agent.status.clone(),
-            )?,
+            ),
             status: agent.status,
             scheduling_posture,
             pending: agent.pending,
@@ -9644,55 +9357,36 @@ impl RuntimeHost {
         parent_agent_id: &str,
     ) -> Result<Vec<ChildAgentSummary>> {
         let mut children = Vec::new();
-        for (identity, material) in self
-            .inner
-            .registry
-            .child_identity_reads(parent_agent_id, &self.inner.input_evidence_budget)?
-        {
+        for identity in self.inner.registry.child_identity_reads(parent_agent_id)? {
             if let Some(runtime) = self.try_get_loaded_runtime(&identity.agent_id).await {
-                let mut read = runtime.child_agent_summary_observation().await?;
-                read.observability._source_material =
-                    Some(holon_domain::ObservationMaterial::new(material.guard()?));
-                read.acquisition.read(|| {
-                    crate::diagnostics::resource_io::admit_cloned_value(
-                        &read.state.current_run_id,
-                    )?;
-                    crate::runtime_db::repositories::reserve_source_vec_slot(&mut children)?;
-                    children.push(ChildAgentSummary {
-                        identity: AgentIdentityView::from_owned_record(
-                            identity,
-                            &self.config().default_agent_id,
-                        ),
-                        status: read.state.status.clone(),
-                        current_run_id: read.state.current_run_id.clone(),
-                        pending: read.state.pending,
-                        active_task_count: read.active_task_count,
-                        observability: read.observability,
-                    });
-                    Ok(())
-                })?;
+                let read = runtime.child_agent_summary_observation().await?;
+                children.push(ChildAgentSummary {
+                    identity: AgentIdentityView::from_owned_record(
+                        identity,
+                        &self.config().default_agent_id,
+                    ),
+                    status: read.state.status.clone(),
+                    current_run_id: read.state.current_run_id.clone(),
+                    pending: read.state.pending,
+                    active_task_count: read.active_task_count,
+                    observability: read.observability,
+                });
                 continue;
             }
             let cold = self.acquire_cold_summary(&identity).await?;
             let active_task_count = cold.projection().active_tasks.len();
-            let mut observability = cold.observability()?;
-            observability._source_material =
-                Some(holon_domain::ObservationMaterial::new(material.guard()?));
-            cold.acquisition.read(|| {
-                crate::runtime_db::repositories::reserve_source_vec_slot(&mut children)?;
-                children.push(ChildAgentSummary {
-                    identity: AgentIdentityView::from_owned_record(
-                        cold.identity,
-                        &self.config().default_agent_id,
-                    ),
-                    status: cold.state.status,
-                    current_run_id: cold.state.current_run_id,
-                    pending: cold.state.pending,
-                    active_task_count,
-                    observability,
-                });
-                Ok(())
-            })?;
+            let observability = cold.observability()?;
+            children.push(ChildAgentSummary {
+                identity: AgentIdentityView::from_owned_record(
+                    cold.identity,
+                    &self.config().default_agent_id,
+                ),
+                status: cold.state.status,
+                current_run_id: cold.state.current_run_id,
+                pending: cold.state.pending,
+                active_task_count,
+                observability,
+            });
         }
         children.sort_by(|left, right| left.identity.agent_id.cmp(&right.identity.agent_id));
         Ok(children)
@@ -9981,23 +9675,6 @@ impl RuntimeHost {
     )> {
         let bootstrap_lock = self.agent_bootstrap_lock(agent_id);
         let bootstrap_guard = bootstrap_lock.lock().await;
-        let child_limit = if original.is_some() {
-            usize::try_from(
-                self.inner
-                    .input_evidence_budget
-                    .limits()
-                    .history_per_agent_bytes
-                    .checked_add(
-                        self.inner
-                            .input_evidence_budget
-                            .limits()
-                            .pending_per_agent_bytes,
-                    )
-                    .context("TaskStop child owner budget overflow")?,
-            )?
-        } else {
-            0
-        };
         let mut reservations = if let Some(record) = original {
             let child = record
                 .intent
@@ -10027,11 +9704,7 @@ impl RuntimeHost {
             .map(|record| {
                 self.runtime_db().transaction(|tx| {
                     crate::runtime_db::task_stop::prepare_task_stop_child_identity_tx(
-                        tx,
-                        record,
-                        false,
-                        child_limit,
-                        &self.inner.input_evidence_budget,
+                        tx, record, false,
                     )
                 })
             })
@@ -10063,12 +9736,7 @@ impl RuntimeHost {
                 .commit_external_metadata(child_reservations, ids::audit_event_id(), || {
                     let identity = if let Some(record) = original {
                         let evidence = self.runtime_db().transaction(|tx| {
-                            crate::runtime_db::task_stop::tombstone_task_stop_child_tx(
-                                tx,
-                                record,
-                                child_limit,
-                                &self.inner.input_evidence_budget,
-                            )
+                            crate::runtime_db::task_stop::tombstone_task_stop_child_tx(tx, record)
                         })?;
                         let identity = evidence.identity.clone();
                         original_tombstone_evidence = Some(evidence);
@@ -10125,7 +9793,7 @@ impl RuntimeHost {
             self.reserve_mutation_scopes(&[(agent_id.to_owned(), incarnation)])
                 .await?
         };
-        let cleanup_reservation = cleanup_reservations
+        let _cleanup_reservation = cleanup_reservations
             .iter()
             .find(|reservation| {
                 reservation.agent_id() == agent_id
@@ -10137,33 +9805,11 @@ impl RuntimeHost {
             .map(|record| {
                 self.runtime_db().transaction(|tx| {
                     crate::runtime_db::task_stop::prepare_task_stop_child_identity_tx(
-                        tx,
-                        record,
-                        true,
-                        child_limit,
-                        &self.inner.input_evidence_budget,
+                        tx, record, true,
                     )
                 })
             })
             .transpose()?;
-        let archive_material = original
-            .map(|record| {
-                self.runtime_db().transaction(|tx| {
-                    crate::runtime_db::task_stop::prepare_task_stop_archive_material_tx(
-                        tx,
-                        &record
-                            .intent
-                            .child
-                            .as_ref()
-                            .context("TaskStop child unavailable")?
-                            .scope,
-                        child_limit,
-                        &self.inner.input_evidence_budget,
-                    )
-                })
-            })
-            .transpose()?;
-        self.reconcile_deleted_pending_budget(cleanup_reservation)?;
         // Cancel any active wait conditions before removing the data directory.
         // This produces audit events and avoids orphaned active waits.
         let now = chrono::Utc::now();
@@ -10213,14 +9859,10 @@ impl RuntimeHost {
             }
         }
 
-        // Queue cleanup can fail or only partially apply. A fresh empty view,
-        // rather than the best-effort return value, releases Accepted charges.
-        self.reconcile_deleted_pending_budget(cleanup_reservation)?;
         let data_dir = self.agent_data_dir(agent_id);
         if data_dir.exists() {
             fs::remove_dir_all(&data_dir)?;
         }
-        drop(archive_material);
         // Preserve this Stop's sealed transition only if the post-drain
         // readback still names that exact identity revision.
         let cleanup_original = match (original, original_tombstone_evidence, cleanup_original) {
@@ -12818,8 +12460,6 @@ impl RuntimeHost {
                 .find(|brief| brief.kind == crate::types::BriefKind::Ack)
                 .map(|brief| brief.text.clone()),
             last_result_brief: Some(evidence.text.clone()),
-            _read_material: crate::runtime::agent_observation::active_observation_material()?,
-            _source_material: None,
         };
         let mut metadata = json!({
             "target_agent_id": identity.agent_id,
@@ -13181,25 +12821,11 @@ impl RuntimeHostBridge {
         agent_id: &str,
         incarnation: u64,
     ) -> Result<()> {
-        use crate::runtime::input_evidence_budget::{InputMemoryCategory, OwnedBytesEstimate};
         anyhow::ensure!(
             incarnation > 0,
             "retirement scope has no original incarnation"
         );
         let host = self.host()?;
-        let bytes = agent_id
-            .len()
-            .checked_mul(8)
-            .and_then(|n| n.checked_add(1024))
-            .context("retirement owner selector overflow")?;
-
-        let _selectors = host.inner.input_evidence_budget.register_host_owned_bytes(
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: u64::try_from(bytes)?,
-            },
-        )?;
         // reserve_mutation_scopes resolves the original complete witness group
         // before returning. No activation or installation through the old token.
         let reservations = host
@@ -13810,20 +13436,11 @@ mod tests {
     #[path = "child_summary_ownership_tests.rs"]
     mod child_summary_ownership_tests;
     #[cfg(holon_lib_test_shard = "d")]
-    #[path = "cold_capture_phase_tests.rs"]
-    mod cold_capture_phase_tests;
-    #[cfg(holon_lib_test_shard = "d")]
-    #[path = "cold_queue_borrow_tests.rs"]
-    mod cold_queue_borrow_tests;
-    #[cfg(holon_lib_test_shard = "d")]
     #[path = "cold_scheduling_tests.rs"]
     mod cold_scheduling_tests;
     #[cfg(holon_lib_test_shard = "d")]
     #[path = "cold_summary_projection_tests.rs"]
     mod cold_summary_projection_tests;
-    #[cfg(holon_lib_test_shard = "d")]
-    #[path = "cold_work_queue_phase_tests.rs"]
-    mod cold_work_queue_phase_tests;
     #[cfg(all(holon_lib_test_shard = "d", unix))]
     #[path = "command_source_tests.rs"]
     mod command_source_tests;
@@ -13833,44 +13450,6 @@ mod tests {
     #[cfg(holon_lib_test_shard = "d")]
     #[path = "listen_first_tests.rs"]
     mod listen_first_tests;
-    #[cfg(holon_lib_test_shard = "d")]
-    #[path = "projection_brief_preview_tests.rs"]
-    mod projection_brief_preview_tests;
-    #[cfg(holon_lib_test_shard = "d")]
-    #[path = "projection_hydration_tests.rs"]
-    mod projection_hydration_tests;
-    #[cfg(holon_lib_test_shard = "d")]
-    #[path = "projection_identity_move_tests.rs"]
-    mod projection_identity_move_tests;
-    #[cfg(holon_lib_test_shard = "d")]
-    #[path = "projection_lifecycle_material_tests.rs"]
-    mod projection_lifecycle_material_tests;
-    #[cfg(holon_lib_test_shard = "d")]
-    #[path = "projection_model_catalog_view_tests.rs"]
-    mod projection_model_catalog_view_tests;
-    #[cfg(holon_lib_test_shard = "d")]
-    #[path = "projection_model_material_tests.rs"]
-    mod projection_model_material_tests;
-    #[cfg(holon_lib_test_shard = "d")]
-    #[path = "projection_model_move_tests.rs"]
-    mod projection_model_move_tests;
-    #[cfg(holon_lib_test_shard = "d")]
-    #[path = "projection_model_summary_tests.rs"]
-    mod projection_model_summary_tests;
-    #[cfg(holon_lib_test_shard = "d")]
-    #[path = "projection_model_tier_material_tests.rs"]
-    mod projection_model_tier_material_tests;
-    #[cfg(holon_lib_test_shard = "d")]
-    #[path = "projection_posture_material_tests.rs"]
-    mod projection_posture_material_tests;
-    #[cfg(holon_lib_test_shard = "d")]
-    #[path = "projection_stopped_state_material_tests.rs"]
-    mod projection_stopped_state_material_tests;
-    #[cfg(holon_lib_test_shard = "d")]
-    #[path = "projection_storage_view_tests.rs"]
-    mod projection_storage_view_tests;
-    #[path = "projection_work_queue_material_tests.rs"]
-    mod projection_work_queue_material_tests;
     #[cfg(holon_lib_test_shard = "d")]
     mod quarantine_tests;
     #[cfg(holon_lib_test_shard = "d")]
@@ -27580,7 +27159,7 @@ mod tests {
                 .connection()
                 .unwrap()
                 .execute_batch(
-                    "DROP TABLE current_read_qualification; DROP TABLE current_read_revisions;",
+                    "DROP TABLE IF EXISTS current_read_qualification; DROP TABLE IF EXISTS current_read_revisions;",
                 )
                 .unwrap();
         }

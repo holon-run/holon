@@ -3,26 +3,11 @@ use super::*;
 #[path = "cold_query_tests.rs"]
 mod cold_query_tests;
 #[cfg(holon_lib_test_shard = "b")]
-#[path = "collection_budget_tests.rs"]
-mod collection_budget_tests;
-#[cfg(holon_lib_test_shard = "b")]
 #[path = "foreign_owner_tests.rs"]
 mod foreign_owner_tests;
 #[cfg(holon_lib_test_shard = "b")]
-#[path = "material_phase_tests.rs"]
-mod material_phase_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[path = "resident_map_budget_tests.rs"]
-mod resident_map_budget_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[path = "saved_coverage_budget_tests.rs"]
-mod saved_coverage_budget_tests;
-#[cfg(holon_lib_test_shard = "b")]
 #[path = "scope_state_native_tests.rs"]
 mod scope_state_native_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[path = "source_material_tests.rs"]
-mod source_material_tests;
 #[cfg(holon_lib_test_shard = "b")]
 #[path = "token_discovery_tests.rs"]
 mod token_discovery_tests;
@@ -125,12 +110,12 @@ fn canonical_scheduling_survives_without_shadow_tables() -> Result<()> {
     db.transaction(|tx| {
         tx.execute_batch(
             "DROP TABLE IF EXISTS scheduling_domain_eligibility;
-             DROP TABLE scheduling_seed_recovery_current;
-             DROP TABLE scheduling_import_inventory;
-             DROP TABLE scheduling_domain_records;
-             DROP TABLE scheduling_domain_captures;
-             DROP TABLE scheduling_fixed_members;
-             DROP TABLE scheduling_fixed_manifests;",
+             DROP TABLE IF EXISTS scheduling_seed_recovery_current;
+             DROP TABLE IF EXISTS scheduling_import_inventory;
+             DROP TABLE IF EXISTS scheduling_domain_records;
+             DROP TABLE IF EXISTS scheduling_domain_captures;
+             DROP TABLE IF EXISTS scheduling_fixed_members;
+             DROP TABLE IF EXISTS scheduling_fixed_manifests;",
         )?;
         assert_eq!(
             ownership::ownership(tx, &scope, &history)?,
@@ -151,15 +136,7 @@ fn canonical_scheduling_survives_without_shadow_tables() -> Result<()> {
                 anyhow::bail!("expected published cold Scheduling history");
             };
             let captured = cold.resident.capture(&request.capture)?;
-            let (timers, _, _material) = crate::runtime::project_cold_scheduling_records(
-                captured,
-                1,
-                &budget,
-                request.byte_limit,
-                request.record_limit,
-                cold.material_usage,
-                cold._read_material,
-            )?;
+            let (timers, _, _) = crate::runtime::project_cold_scheduling_records(captured, 1)?;
             assert_eq!(timers.len(), 1);
             assert_eq!(timers[0].id, history.id);
         }
@@ -213,7 +190,7 @@ pub(super) fn legacy(
         upsert_agent_identity_tx(&tx, &identity())?;
         upsert_agent_state_tx(&tx, &AgentState::new(&scope().agent_id))?;
         if sealed {
-            tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db',?1)",[repositories::timestamp(at())])?;
+            let _ = at;
         }
         seed(&tx)?;
         tx.commit()?;
@@ -237,7 +214,7 @@ fn v125_upgrade_skips_corrupt_scheduling_manifest_and_preserves_independent_evid
         let tx = conn.transaction()?;
         upsert_agent_identity_tx(&tx, &identity())?;
         upsert_agent_state_tx(&tx, &AgentState::new(&scope().agent_id))?;
-        tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db',?1)", [repositories::timestamp(at())])?;
+        let _ = at;
         repositories::upsert_timer_tx(&tx, &timer("corrupt-member", TimerStatus::Completed))?;
         tx.commit()?;
     }
@@ -354,7 +331,7 @@ fn cancelled_timer_preserves_independent_update_time_and_strict_payload_validati
     let key = SchedulingKey::new(SchedulingFamily::Timer, &record.id);
     // A repository kernel write intentionally does not publish domain aliases.
     let stored = db
-        .transaction(|tx| super::stored::read_stored(tx, &key, &scope().agent_id, None))?
+        .transaction(|tx| super::stored::read_stored(tx, &key, &scope().agent_id))?
         .context("cancelled Timer canonical row")?;
     assert!(matches!(
         &stored.fact,
@@ -374,7 +351,7 @@ fn cancelled_timer_preserves_independent_update_time_and_strict_payload_validati
         Ok(())
     })?;
     assert!(db
-        .transaction(|tx| super::stored::read_stored(tx, &key, &scope().agent_id, None))
+        .transaction(|tx| super::stored::read_stored(tx, &key, &scope().agent_id))
         .is_err());
     Ok(())
 }
@@ -485,11 +462,10 @@ fn raw_late_live_cannot_enter_complete_coverage_or_partially_mint_aliases() -> R
     );
     let rows: u64 =
         db.connection()?
-            .query_row("SELECT COUNT(*) FROM scheduling_domain_records", [], |r| {
+            .query_row("SELECT COUNT(*) FROM scheduling_domain_current", [], |r| {
                 r.get(0)
             })?;
     assert_eq!(rows, 0);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[cfg(holon_lib_test_shard = "b")]
@@ -567,10 +543,9 @@ fn malformed_oversized_normalized_material_fails_budget_before_decode_and_releas
         ),
         "{error:#}"
     );
-    assert_eq!(budget.report()?.observed_bytes, 0);
     assert_eq!(
         db.connection()?
-            .query_row("SELECT COUNT(*) FROM scheduling_domain_records", [], |r| {
+            .query_row("SELECT COUNT(*) FROM scheduling_domain_current", [], |r| {
                 r.get::<_, u64>(0)
             })?,
         0
@@ -592,12 +567,10 @@ fn selected_capture_owns_only_selected_arcs_and_shared_weak_ledger_releases() ->
         facts,
         resident,
         input_roots,
-        _read_material,
         ..
     } = snapshot;
     drop(facts);
     drop(input_roots);
-    drop(_read_material);
     let selected_weak = Arc::downgrade(
         resident
             .records_for_test()
@@ -619,10 +592,8 @@ fn selected_capture_owns_only_selected_arcs_and_shared_weak_ledger_releases() ->
     drop(resident);
     assert!(other_weak.upgrade().is_none());
     assert!(selected_weak.upgrade().is_some());
-    assert_eq!(budget.report()?.physical_records.allocations, 1);
     drop(capture);
     assert!(selected_weak.upgrade().is_none());
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[cfg(holon_lib_test_shard = "b")]
@@ -711,7 +682,6 @@ fn explicit_live_key_rejects_foreign_canonical_owner_without_reading_body() -> R
         ),
         "{error:#}"
     );
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -738,7 +708,7 @@ fn no_state_and_preexisting_deleted_never_construct_ready_or_new_qualification()
     ));
     assert_eq!(
         db.connection()?
-            .query_row("SELECT COUNT(*) FROM scheduling_domain_records", [], |r| {
+            .query_row("SELECT COUNT(*) FROM scheduling_domain_current", [], |r| {
                 r.get::<_, u64>(0)
             })?,
         0
@@ -757,14 +727,6 @@ fn no_state_and_preexisting_deleted_never_construct_ready_or_new_qualification()
         );
         Ok(())
     })?;
-    assert_eq!(
-        deleted.connection()?.query_row(
-            "SELECT COUNT(*) FROM scheduling_domain_captures",
-            [],
-            |r| r.get::<_, u64>(0)
-        )?,
-        0
-    );
     assert!(matches!(
         deleted.transaction(|tx| prepare_original_scheduling_recovery_snapshot_tx(
             tx,
@@ -774,7 +736,6 @@ fn no_state_and_preexisting_deleted_never_construct_ready_or_new_qualification()
         ))?,
         SchedulingBootstrapSnapshot::Retired { .. }
     ));
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -894,7 +855,7 @@ fn first_original_writer_initializes_final_revision_and_noop_keeps_full_install_
     let mut changed = timer("original", TimerStatus::Active);
     changed.fire_count = 6;
     let keys = BTreeSet::from([SchedulingKey::new(SchedulingFamily::Timer, "original")]);
-    let mut facts = db.transaction(|tx| {
+    let facts = db.transaction(|tx| {
         let proof = prepare_scheduling_write_tx(tx, &scope(), &keys, &request(), &budget)?;
         repositories::upsert_timer_tx(tx, &changed)?;
         let state = ContextDurableRead::new(tx, &scope().agent_id)
@@ -910,11 +871,10 @@ fn first_original_writer_initializes_final_revision_and_noop_keeps_full_install_
         .records
         .values()
         .all(|r| r.locator.revision <= facts.delta.revision));
-    let held = facts.take_budget_views();
     let current = db.transaction(|tx| {
         prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
     })?;
-    let mut noop = db.transaction(|tx| {
+    let noop = db.transaction(|tx| {
         let proof = prepare_scheduling_write_tx(tx, &scope(), &keys, &request(), &budget)?;
         repositories::upsert_timer_tx(tx, &changed)?;
         let state = ContextDurableRead::new(tx, &scope().agent_id)
@@ -925,7 +885,6 @@ fn first_original_writer_initializes_final_revision_and_noop_keeps_full_install_
     })?;
     assert_eq!((noop.delta.base_revision, noop.delta.revision), (2, 2));
     assert!(!noop.delta.records.is_empty());
-    let views = noop.take_budget_views();
     let installed = current.resident.with_committed(&noop.delta)?;
     assert_eq!(
         installed
@@ -933,8 +892,6 @@ fn first_original_writer_initializes_final_revision_and_noop_keeps_full_install_
             .active_timer_count()?,
         1
     );
-    drop(views);
-    drop(held);
     Ok(())
 }
 #[cfg(holon_lib_test_shard = "b")]
@@ -948,7 +905,6 @@ fn finalizer_fault_rolls_back_business_aliases_and_scope_and_original_cleanup_is
     let before = db.transaction(|tx| {
         prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
     })?;
-    let observed = budget.report()?.observed_bytes;
     db.transaction(|tx|{tx.execute_batch("CREATE TRIGGER reject_scheduling_finalizer BEFORE UPDATE ON scheduling_domain_current WHEN NEW.revision>OLD.revision BEGIN SELECT RAISE(ABORT,'fixture Scheduling epilogue'); END;")?;Ok(())})?;
     let keys = BTreeSet::from([SchedulingKey::new(SchedulingFamily::Timer, "new")]);
     let error = db
@@ -964,7 +920,6 @@ fn finalizer_fault_rolls_back_business_aliases_and_scope_and_original_cleanup_is
         .unwrap_err();
     assert!(format!("{error:#}").contains("fixture Scheduling epilogue"));
     assert!(db.timers().latest("new")?.is_none());
-    assert_eq!(budget.report()?.observed_bytes, observed);
     assert_eq!(
         before
             .resident
@@ -1065,7 +1020,6 @@ fn tombstone_without_a_prior_window_refuses_exact_key_without_fabricating_histor
         Some(SchedulingReadError::Pruned(_))
     ));
     drop(current);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -1133,6 +1087,5 @@ fn pruned_same_millisecond_head_keeps_observed_nanosecond_order_and_never_rolls_
         Some(SchedulingReadError::Pruned(_))
     ));
     drop((captured, current, original));
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }

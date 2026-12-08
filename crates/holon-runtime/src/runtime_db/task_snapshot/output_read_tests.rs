@@ -221,11 +221,8 @@ fn append_newer_messages(tx: &Transaction<'_>) -> Result<()> {
     }
     Ok(())
 }
-type TaskAliasObservation = (u64, String, Option<String>, Option<String>);
-fn task_alias(tx: &Transaction<'_>) -> Result<Option<TaskAliasObservation>> {
-    tx.query_row("SELECT revision,availability,content_digest,projection_digest FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family='task' AND record_id=?3",
-        params![scope().agent_id,scope().identity_incarnation,TASK],
-        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(Into::into)
+fn task_publication(tx: &Transaction<'_>) -> Result<Option<TaskPublication>> {
+    publication(tx, &scope(), &TaskKey::new(TaskFamily::Task, TASK))
 }
 fn recall(
     tx: &Transaction<'_>,
@@ -243,7 +240,7 @@ fn recall(
         .unwrap();
     let source = capture.output_source(TASK)?.unwrap();
     assert_eq!(source.place, TaskOutputSourcePlace::HistoricalResult);
-    let original_alias = task_alias(tx)?;
+    let original_publication = task_publication(tx)?;
     let recall = prepare_task_output_input_recall_tx(
         tx,
         current.facts.state.as_ref().unwrap(),
@@ -254,9 +251,9 @@ fn recall(
         ledger,
     )?;
     assert_eq!(
-        task_alias(tx)?,
-        original_alias,
-        "read-only Input acquisition preserves the actual named Task alias exactly"
+        task_publication(tx)?,
+        original_publication,
+        "read-only Input acquisition preserves the actual named Task publication exactly"
     );
     Ok((current.resident, recall))
 }
@@ -455,7 +452,6 @@ fn output_recall_keeps_v113_work_execution_proofs_and_rejects_changed_bytes() ->
             );
             Ok(())
         })?;
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -482,24 +478,6 @@ fn original_fixed_full_output_uses_strict_selected_read_only_owning_closure_and_
             &[CanonicalInputEvidence::Transcript(late)],
         )?;
         let (tasks, recall) = recall(tx, &ledger)?;
-        let generic: u64 = tx.query_row(
-            "SELECT COUNT(*) FROM input_evidence_seed_membership WHERE record_id IN (?1,?2,?3)",
-            params![SOURCE, TURN, TRANSCRIPT],
-            |row| row.get(0),
-        )?;
-        assert_eq!(
-            generic, 0,
-            "all selected historical owning members are beyond D3's original fixed windows"
-        );
-        let aliases: u64 = tx.query_row(
-            "SELECT COUNT(*) FROM input_evidence_current WHERE agent_id='task-agent'",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(
-            aliases, 0,
-            "read-only historical recall must not mint mutation/body aliases"
-        );
         let owned: u64 = tx.query_row(
             "SELECT
                 (SELECT COUNT(*) FROM turn_records WHERE turn_id=?1 AND identity_incarnation IS NOT NULL)
@@ -511,15 +489,6 @@ fn original_fixed_full_output_uses_strict_selected_read_only_owning_closure_and_
         let domain = ResidentInputEvidence::with_task_output_recall(None, recall, ledger.clone())?;
         Ok((tasks, domain))
     })?;
-    let report = ledger.report()?;
-    assert!(
-        report
-            .categories
-            .get(&crate::runtime::input_evidence_budget::InputMemoryCategory::History)
-            .is_some_and(|usage| usage.bytes > 0),
-        "readonly selected bodies retain real History observation after material guards drop"
-    );
-    assert_eq!(report.retained_unclassified.bytes, 0);
     let capture = tasks.capture_query(&request(&ledger)?.query)?;
     let locator = &capture
         .lookup(&TaskKey::new(TaskFamily::Task, TASK))?
@@ -581,7 +550,6 @@ fn original_fixed_full_output_uses_strict_selected_read_only_owning_closure_and_
     );
     drop((selected, repeated));
     assert!(weak.upgrade().is_none());
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -670,10 +638,8 @@ fn output_read_cap_rejects_foreign_or_late_actual_turn_and_changed_task_source_r
             } else {
                 assert!(recalled.is_err(), "{mode}");
             }
-            assert_eq!(tx.query_row("SELECT COUNT(*) FROM input_evidence_current WHERE agent_id='task-agent'",[],|row|row.get::<_,u64>(0))?,0);
             Ok(())
         })?;
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -709,8 +675,6 @@ fn selected_output_raw_material_is_budgeted_before_decode_and_failure_releases_a
             &request.load,
             &ledger,
         )?);
-        let before = ledger.report()?.observed_bytes;
-        assert!(before > 0);
         // Keep the accepted headers selectable; only the oversized body is invalid.
         assert_eq!(
             tx.execute(
@@ -743,10 +707,8 @@ fn selected_output_raw_material_is_budgeted_before_decode_and_failure_releases_a
             ),
             "{error:#}"
         );
-        assert_eq!(ledger.report()?.observed_bytes, before);
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -829,7 +791,6 @@ fn pruned_owning_transcript_invalidates_recall_without_reentering_old_pinned_byt
         Ok(())
     })?;
     drop((next, domain, tasks, capture, old));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -881,7 +842,6 @@ fn output_read_retired_scope_and_no_state_never_hydrate_successor_or_ready() -> 
             );
             Ok(())
         })?;
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -952,7 +912,6 @@ fn accepted_output_rejects_canonical_message_and_brief_tombstones() -> Result<()
             }
             Ok(())
         })?;
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -971,19 +930,17 @@ fn fixed_source_actual_prune_removes_output_head_and_excludes_raw_restore() -> R
         let delta=prune_input_evidence_for_test_tx(tx,&scope(),&[InputEvidenceKey::new(InputEvidenceFamily::Message,SOURCE)])?;
         assert!(delta.output_recall_invalidation.is_some());
         assert_eq!(delta.removals.len(),1,"the original owned row has one removal receipt");
-        let (task_delta,_material)=register_task_source_metadata_tx(tx,&scope(),&delta,&request(&ledger)?.load,&ledger,None)?.context("actual focused prune did not refresh the same Task domain")?;
+        let task_delta=register_task_source_metadata_tx(tx,&scope(),&delta,&request(&ledger)?.load,&ledger,None)?.context("actual focused prune did not refresh the same Task domain")?;
         assert_eq!(task_delta.base_revision,current.resident.coverage().revision);
         assert_eq!(task_delta.revision,task_delta.base_revision+1);
         assert!(task_delta.coverage.output.heads[TASK].source.is_none());
         let installed=current.resident.with_committed(&task_delta)?;
         assert_eq!(installed.coverage().revision,task_delta.revision);
         tx.execute("INSERT INTO messages SELECT * FROM original_readonly_source",[])?;
-        let head=query_sources::observe_output_heads_tx(tx,&scope(),&[&fact.locator],|_,_|Ok(()))?;
+        let head=query_sources::observe_output_heads_tx(tx,&scope(),&[&fact.locator])?;
         assert!(head.heads[TASK].source.is_none(),"a raw restore must not put a pruned Message back in output ordering");
-        assert_eq!(tx.query_row("SELECT COUNT(*) FROM input_evidence_current WHERE agent_id='task-agent'",[],|row|row.get::<_,u64>(0))?,0);
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -999,116 +956,59 @@ fn readonly_output_recall_above_legacy_history_hint_keeps_exact_guards() -> Resu
         let (_tasks, recall) = recall(tx, &ledger)?;
         ResidentInputEvidence::with_task_output_recall(None, recall, ledger.clone())
     })?;
-    assert!(ledger.report()?.observed_bytes > 1024);
     drop(domain);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    db.transaction(|tx| {
-        assert_eq!(
-            tx.query_row(
-                "SELECT COUNT(*) FROM input_evidence_current WHERE agent_id='task-agent'",
-                [],
-                |row| row.get::<_, u64>(0)
-            )?,
-            0
-        );
-        Ok(())
-    })?;
     Ok(())
 }
 
 #[test]
-fn output_sql_material_and_recall_copy_ignore_cumulative_request_hints() -> Result<()> {
-    for mode in ["bytes", "records"] {
-        let (_home, db) = legacy_historical_output()?;
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let (tasks, domain) = db.transaction(|tx| {
-            let (tasks, recall) = recall(tx, &ledger)?;
-            Ok((
-                tasks,
-                ResidentInputEvidence::with_task_output_recall(None, recall, ledger.clone())?,
-            ))
-        })?;
-        let capture = tasks.capture_query(&request(&ledger)?.query)?;
-        let fact = capture
-            .lookup(&TaskKey::new(TaskFamily::Task, TASK))?
-            .unwrap();
-        let original = domain.capture_task_output_for_request(&fact.locator, &inputs())?;
-        let baseline = ledger.report()?.observed_bytes;
-        db.transaction(|tx| {
-            let state: AgentState = serde_json::from_str(&tx.query_row(
-                "SELECT payload_json FROM agent_states WHERE agent_id='task-agent'",
-                [],
-                |row| row.get::<_, String>(0),
-            )?)?;
-            let probe = prepare_task_output_input_recall_tx(
-                tx,
-                &state,
-                tasks.coverage().revision,
-                fact,
-                capture.output_source(TASK)?,
-                &request(&ledger)?.load,
-                &ledger,
-            )?;
-            let (sql_bytes, sql_records) = probe.admitted_material()?;
-            drop(probe);
-            let (copy_bytes, copy_records) = domain.task_output_recall_copy_material(3)?;
-            assert!(copy_bytes > 0 && copy_records > 0);
-            let mut limited = request(&ledger)?;
-            if mode == "bytes" {
-                limited.byte_limit =
-                    sql_bytes.checked_add(usize::try_from(copy_bytes)?).unwrap() - 1;
-                assert!(
-                    sql_bytes < limited.byte_limit
-                        && usize::try_from(copy_bytes)? < limited.byte_limit
-                );
-            } else {
-                limited.record_limit = sql_records.checked_add(copy_records).unwrap() - 1;
-                assert!(sql_records < limited.record_limit && copy_records < limited.record_limit);
-            }
-            let selected = prepare_task_output_input_recall_tx(
-                tx,
-                &state,
-                tasks.coverage().revision,
-                fact,
-                capture.output_source(TASK)?,
-                &limited,
-                &ledger,
-            )?;
-            let merged = ResidentInputEvidence::with_task_output_recall(
-                Some(&domain),
-                selected,
-                ledger.clone(),
-            )?;
-            assert!(ledger.report()?.observed_bytes > baseline);
-            drop(merged);
-            drop(limited);
-            assert_eq!(
-                ledger.report()?.observed_bytes,
-                baseline,
-                "failed merge released only its new guards"
-            );
-            assert_eq!(
-                tx.query_row(
-                    "SELECT COUNT(*) FROM input_evidence_current WHERE agent_id='task-agent'",
-                    [],
-                    |row| row.get::<_, u64>(0)
-                )?,
-                0
-            );
-            Ok(())
-        })?;
-        let repeated = domain.capture_task_output_for_request(&fact.locator, &inputs())?;
-        assert!(Arc::ptr_eq(
-            original
-                .lookup(&InputEvidenceKey::new(InputEvidenceFamily::Message, SOURCE))?
-                .unwrap(),
-            repeated
-                .lookup(&InputEvidenceKey::new(InputEvidenceFamily::Message, SOURCE))?
-                .unwrap()
-        ));
-        drop((original, repeated, capture, tasks, domain));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-    }
+fn output_recall_merge_preserves_original_selected_records() -> Result<()> {
+    let (_home, db) = legacy_historical_output()?;
+    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
+    let (tasks, domain) = db.transaction(|tx| {
+        let (tasks, recall) = recall(tx, &ledger)?;
+        Ok((
+            tasks,
+            ResidentInputEvidence::with_task_output_recall(None, recall, ledger.clone())?,
+        ))
+    })?;
+    let capture = tasks.capture_query(&request(&ledger)?.query)?;
+    let fact = capture
+        .lookup(&TaskKey::new(TaskFamily::Task, TASK))?
+        .unwrap();
+    let original = domain.capture_task_output_for_request(&fact.locator, &inputs())?;
+    db.transaction(|tx| {
+        let state: AgentState = serde_json::from_str(&tx.query_row(
+            "SELECT payload_json FROM agent_states WHERE agent_id='task-agent'",
+            [],
+            |row| row.get::<_, String>(0),
+        )?)?;
+        let selected = prepare_task_output_input_recall_tx(
+            tx,
+            &state,
+            tasks.coverage().revision,
+            fact,
+            capture.output_source(TASK)?,
+            &request(&ledger)?.load,
+            &ledger,
+        )?;
+        let merged = ResidentInputEvidence::with_task_output_recall(
+            Some(&domain),
+            selected,
+            ledger.clone(),
+        )?;
+        drop(merged);
+        Ok(())
+    })?;
+    let repeated = domain.capture_task_output_for_request(&fact.locator, &inputs())?;
+    assert!(Arc::ptr_eq(
+        original
+            .lookup(&InputEvidenceKey::new(InputEvidenceFamily::Message, SOURCE))?
+            .unwrap(),
+        repeated
+            .lookup(&InputEvidenceKey::new(InputEvidenceFamily::Message, SOURCE))?
+            .unwrap()
+    ));
+    drop((original, repeated, capture, tasks, domain));
     Ok(())
 }
 
@@ -1133,19 +1033,25 @@ fn original_read_only_fixed_task_preflight_authorizes_output_without_current_tas
         };
         prepare_task_domain_snapshot_with_budget_tx(tx, &scope(), &empty, &ledger)?
             .require_current()?;
-        assert!(task_alias(tx)?.is_none());
+        let original_publication = task_publication(tx)?;
         let load = request(&ledger)?;
-        let preflight =
-            loader::preflight_original_with_budget(tx, &scope(), &load.load, false, &ledger, None)?
-                .require_current()?;
+        let preflight = loader::preflight_original_with_budget(
+            tx,
+            &scope(),
+            &load.load,
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+            &ledger,
+        )?
+        .require_current()?;
         let captured = preflight.resident.capture_query(&load.query)?;
         let fact = captured
             .lookup(&TaskKey::new(TaskFamily::Task, TASK))?
             .unwrap();
         assert_eq!(fact.locator.revision, 1);
-        assert!(
-            task_alias(tx)?.is_none(),
-            "original preflight creates no alias"
+        assert_eq!(
+            task_publication(tx)?,
+            original_publication,
+            "original preflight does not mutate canonical Task publication"
         );
         let recall = prepare_task_output_input_recall_tx(
             tx,
@@ -1156,17 +1062,10 @@ fn original_read_only_fixed_task_preflight_authorizes_output_without_current_tas
             &load.load,
             &ledger,
         )?;
-        assert!(
-            task_alias(tx)?.is_none(),
-            "private readcap grants no Task mutation alias"
-        );
         assert_eq!(
-            tx.query_row(
-                "SELECT COUNT(*) FROM input_evidence_current WHERE agent_id='task-agent'",
-                [],
-                |row| row.get::<_, u64>(0)
-            )?,
-            0
+            task_publication(tx)?,
+            original_publication,
+            "private readcap does not mutate canonical Task publication"
         );
         let domain = ResidentInputEvidence::with_task_output_recall(None, recall, ledger.clone())?;
         let selected = domain.capture_task_output_for_request(&fact.locator, &inputs())?;
@@ -1179,6 +1078,5 @@ fn original_read_only_fixed_task_preflight_authorizes_output_without_current_tas
             .is_some());
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }

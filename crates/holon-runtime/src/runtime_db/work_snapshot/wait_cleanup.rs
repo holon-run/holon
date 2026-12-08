@@ -102,8 +102,8 @@ fn register_wait_cleanup_ids_tx<'a>(
     final_state: Option<&AgentState>,
     request: &WorkDomainLoadRequest,
 ) -> Result<Option<CommittedWorkFacts>> {
-    let facts = scope_facts(tx, &proof.scope, proof.original_recovery)?
-        .context("Wait cleanup identity retired")?;
+    let facts =
+        scope_facts(tx, &proof.scope, proof.liveness)?.context("Wait cleanup identity retired")?;
     ensure!(
         facts.state.as_deref() == final_state,
         "Wait cleanup State epilogue differs"
@@ -231,7 +231,7 @@ fn register_wait_cleanup_ids_tx<'a>(
                 current.payload == stored.payload && current.fingerprint == stored.fingerprint,
                 "Wait cleanup owner changed in the original transaction"
             );
-            let version = qualification::validate_member(tx, &proof.scope, &child)?;
+            let version = validate_member(tx, &proof.scope, &child)?;
             body_bytes = body_bytes.saturating_add(current.payload.len());
 
             match &current.record {
@@ -250,9 +250,7 @@ fn register_wait_cleanup_ids_tx<'a>(
                     if !coverage.latest_results.contains_key(&work.id) {
                         let mut head = loader::result_head_on(tx, &proof.scope, &work.id)?;
                         if head.is_none() {
-                            for manifest in
-                                qualification::manifests(tx, binding(tx, &proof.scope)?.as_deref())?
-                            {
+                            for manifest in manifests(tx, binding(tx, &proof.scope)?.as_deref())? {
                                 if let Some(value) = manifest.latest_results.get(&work.id) {
                                     head = Some(value.as_ref().map(|value| WorkCompletionRef {
                                         brief_id: value.brief_id.clone(),
@@ -416,23 +414,23 @@ pub(crate) fn prepare_existing_work_wait_cleanup_tx(
     scope: &InputEvidenceScope,
     wait_ids: &BTreeSet<String>,
     request: &WorkDomainLoadRequest,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
 ) -> Result<PreparedExistingWorkWaitCleanup> {
-    prepare_existing(tx, scope, wait_ids, request, original_recovery)
+    prepare_existing(tx, scope, wait_ids, request, liveness)
 }
 fn prepare_existing(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     wait_ids: &BTreeSet<String>,
     request: &WorkDomainLoadRequest,
-    original: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
 ) -> Result<PreparedExistingWorkWaitCleanup> {
     ensure!(
-        scope_facts(tx, scope, original)?.is_some(),
+        scope_facts(tx, scope, liveness)?.is_some(),
         "startup Work identity changed"
     );
     let seed = binding(tx, scope)?;
-    qualification::manifests(tx, seed.as_deref())?;
+    manifests(tx, seed.as_deref())?;
     observe_metadata(wait_ids.len(), wait_ids.iter().map(String::len).sum())?;
     let mut qualified_waits = BTreeSet::new();
     for id in wait_ids {
@@ -446,7 +444,7 @@ fn prepare_existing(
             qualified_waits.insert(id.clone());
         }
     }
-    let proof = if original {
+    let proof = if liveness.allows_deleting_recovery() {
         prepare_original_work_wait_cleanup_tx(tx, scope, &qualified_waits, request)?
     } else {
         prepare_work_wait_cleanup_tx(tx, scope, &qualified_waits, request)?

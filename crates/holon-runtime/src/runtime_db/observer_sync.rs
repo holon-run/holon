@@ -45,9 +45,6 @@ fn count_rows(connection: &Connection, sql: &str) -> Result<u64> {
 }
 
 const OBSERVER_SYNC: ObserverSync = ObserverSync {
-    material: super::AGENT_REGISTRY_MATERIAL,
-    active_material: crate::runtime::agent_observation::active_observation_material,
-    check_active_budget: crate::diagnostics::resource_io::check_active_budget,
     write_probe_identity: super::evidence::upsert_agent_identity_tx,
     diagnostics: &super::storage_diagnostics::DIAGNOSTICS,
 };
@@ -199,54 +196,7 @@ impl crate::runtime_db::RuntimeDb {
 
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]
-mod verification_success_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod verification_error_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod projection_members_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod projection_scalar_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod roster_material_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod inventory_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
 mod foundation_epoch_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod append_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod foundation_timestamp_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod foundation_probe_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod state_identity_budget_tests;
-
-#[cfg(test)]
-mod registry_verdict_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod foundation_metadata_budget_tests;
 
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]

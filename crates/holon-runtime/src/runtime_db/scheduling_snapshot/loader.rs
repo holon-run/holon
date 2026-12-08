@@ -1,9 +1,5 @@
 use super::*;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "selector_budget_tests.rs"]
-mod selector_budget_tests;
+use crate::runtime::versioned_domain::ScopeLiveness;
 
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]
@@ -41,7 +37,7 @@ pub(crate) fn load_scheduling_domain_snapshot_tx(
         scope,
         request,
         ledger,
-        false,
+        ScopeLiveness::ActiveOnly,
         SchedulingLoadMode::LoadOnly,
     )
 }
@@ -61,7 +57,7 @@ pub(crate) fn prepare_scheduling_domain_snapshot_tx(
         scope,
         request,
         ledger,
-        false,
+        ScopeLiveness::ActiveOnly,
         SchedulingLoadMode::Publish,
     )
 }
@@ -72,7 +68,7 @@ pub(crate) fn load_scheduling_with_context_scope_tx(
     scope: &InputEvidenceScope,
     request: &SchedulingDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     read: &super::super::context_inputs::ContextScopeRead<'_>,
 ) -> Result<SchedulingBootstrapSnapshot> {
     scheduling_with_context_scope_tx(
@@ -80,7 +76,7 @@ pub(crate) fn load_scheduling_with_context_scope_tx(
         scope,
         request,
         ledger,
-        original_recovery,
+        liveness,
         SchedulingLoadMode::LoadOnly,
         read,
     )
@@ -93,7 +89,7 @@ pub(crate) fn prepare_scheduling_with_context_scope_tx(
     scope: &InputEvidenceScope,
     request: &SchedulingDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     read: &super::super::context_inputs::ContextScopeRead<'_>,
 ) -> Result<SchedulingBootstrapSnapshot> {
     scheduling_with_context_scope_tx(
@@ -101,7 +97,7 @@ pub(crate) fn prepare_scheduling_with_context_scope_tx(
         scope,
         request,
         ledger,
-        original_recovery,
+        liveness,
         SchedulingLoadMode::Publish,
         read,
     )
@@ -112,41 +108,26 @@ fn scheduling_with_context_scope_tx(
     scope: &InputEvidenceScope,
     request: &SchedulingDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     mode: SchedulingLoadMode<'_>,
     read: &super::super::context_inputs::ContextScopeRead<'_>,
 ) -> Result<SchedulingBootstrapSnapshot> {
     read.validate(tx, scope)?;
     let facts = read.facts();
     ensure!(
-        facts.identity.as_ref().is_some_and(|identity| {
-            identity.status == AgentRegistryStatus::Active
-                || (original_recovery && identity.status == AgentRegistryStatus::Deleting)
-        }),
+        facts
+            .identity
+            .as_ref()
+            .is_some_and(|identity| liveness.accepts(identity.status)),
         SchedulingSnapshotError::RetiredScope
     );
-    crate::diagnostics::resource_io::admit_typed_cloned_value(&(
-        &facts.identity,
-        facts.control_revision,
-    ))?;
     let read = SchedulingScopeRead {
         tx,
         facts: facts.clone(),
-        original_recovery,
+        liveness,
         fingerprint: scope_fingerprint(tx, scope)?,
     };
-    load_with_revision(
-        tx,
-        scope,
-        request,
-        ledger,
-        original_recovery,
-        mode,
-        None,
-        None,
-        None,
-        Some(read),
-    )
+    load_with_revision(tx, scope, request, ledger, liveness, mode, None, Some(read))
 }
 
 /// Existing original-scope positive recovery only; this grants no business admission.
@@ -161,28 +142,29 @@ pub(crate) fn prepare_original_scheduling_recovery_snapshot_tx(
         scope,
         request,
         ledger,
-        true,
+        ScopeLiveness::ActiveOrDeletingRecovery,
         SchedulingLoadMode::Publish,
     )
 }
 pub(super) fn scope_identity(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    material: &mut Material<'_, '_>,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
 ) -> Result<Option<crate::types::AgentIdentityRecord>> {
     ensure!(
         !scope.agent_id.is_empty() && scope.identity_incarnation > 0,
         "invalid Scheduling scope"
     );
-    let bytes:Option<usize>=tx.query_row("SELECT length(CAST(agent_id AS BLOB))+length(CAST(status AS BLOB))+length(CAST(payload_json AS BLOB)) FROM agent_identities WHERE agent_id=?1",[&scope.agent_id],|r|r.get(0)).optional()?;
-    let Some(bytes) = bytes else { return Ok(None) };
-    material.charge(bytes, 1)?;
-    let (id, status, raw): (String, String, String) = tx.query_row(
-        "SELECT agent_id,status,payload_json FROM agent_identities WHERE agent_id=?1",
-        [&scope.agent_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
+    let row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT agent_id,status,payload_json FROM agent_identities WHERE agent_id=?1",
+            [&scope.agent_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((id, status, raw)) = row else {
+        return Ok(None);
+    };
     let identity = repositories::decode_agent_identity_payload(&raw)?;
     ensure!(
         identity.agent_id == id
@@ -191,10 +173,7 @@ pub(super) fn scope_identity(
             && serde_json::to_value(&identity.status)?.as_str() == Some(status.as_str()),
         "Scheduling identity projection differs"
     );
-    if identity.incarnation != scope.identity_incarnation
-        || !(identity.status == AgentRegistryStatus::Active
-            || (original_recovery && identity.status == AgentRegistryStatus::Deleting))
-    {
+    if identity.incarnation != scope.identity_incarnation || !liveness.accepts(identity.status) {
         return Ok(None);
     }
     Ok(Some(identity))
@@ -203,51 +182,19 @@ pub(super) fn scope_identity(
 pub(super) fn scope_facts(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    material: &mut Material<'_, '_>,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
 ) -> Result<Option<ContextScopeFacts>> {
-    let Some(identity) = scope_identity(tx, scope, material, original_recovery)? else {
+    let Some(identity) = scope_identity(tx, scope, liveness)? else {
         return Ok(None);
     };
-    let bytes: Option<usize> = tx
-        .query_row(
-            "SELECT length(CAST(payload_json AS BLOB))+256 FROM agent_states WHERE agent_id=?1",
-            [&scope.agent_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(bytes) = bytes else { return Ok(None) };
-    material.charge(bytes, 1)?;
-    // The raw guard precedes SQLite JSON traversal; the node guard precedes
-    // WorkingMemory/State collection allocation in the canonical decoder.
     let mut statement =
         tx.prepare("SELECT payload_json,control_revision FROM agent_states WHERE agent_id=?1")?;
     let mut rows = statement.query([&scope.agent_id])?;
-    let row = rows.next()?.context("Scheduling State disappeared")?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
     let payload = repositories::borrowed_payload(row)?;
     let revision: i64 = row.get(1)?;
-    let nodes: usize = match tx.query_row(
-        "SELECT COUNT(*) FROM json_tree((SELECT payload_json FROM agent_states WHERE agent_id=?1))",
-        [&scope.agent_id],
-        |row| row.get(0),
-    ) {
-        Ok(nodes) => nodes,
-        Err(error) => {
-            // Preserve the canonical decoder's exact error, including field
-            // errors before the syntax fault. Admit its fallback envelope first.
-            crate::diagnostics::resource_io::admit_json_payload(payload)?;
-            repositories::decode_agent_state_payload(payload)?;
-            return Err(error.into());
-        }
-    };
-    material.charge(
-        nodes
-            .checked_mul(std::mem::size_of::<serde_json::Value>())
-            .context("Scheduling State node bytes overflow")?,
-        nodes,
-    )?;
-    // Identity and State are already admitted by this Material. Decode the
-    // canonical State once, without a second generic scope/JSON acquisition.
     let pending = super::super::current_query::pending_queue_count(tx, &scope.agent_id)?;
     let state = repositories::decode_agent_state_projection(payload, pending)?;
     ensure!(
@@ -265,7 +212,7 @@ pub(super) fn scope_facts(
 pub(super) struct SchedulingScopeRead<'tx, 'conn> {
     tx: &'tx Transaction<'conn>,
     facts: ContextScopeFacts,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     fingerprint: [u8; 32],
 }
 
@@ -278,11 +225,11 @@ impl SchedulingScopeRead<'_, '_> {
         self,
         tx: &Transaction<'_>,
         scope: &InputEvidenceScope,
-        original_recovery: bool,
+        liveness: ScopeLiveness,
     ) -> Result<ContextScopeFacts> {
         ensure!(
             std::ptr::eq(tx, self.tx)
-                && self.original_recovery == original_recovery
+                && self.liveness == liveness
                 && self
                     .facts
                     .identity
@@ -314,16 +261,14 @@ impl SchedulingScopeRead<'_, '_> {
 pub(super) fn read_scope_facts<'tx, 'conn>(
     tx: &'tx Transaction<'conn>,
     scope: &InputEvidenceScope,
-    material: &mut Material<'_, '_>,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
 ) -> Result<SchedulingScopeRead<'tx, 'conn>> {
-    let facts = scope_facts(tx, scope, material, original_recovery)?
-        .context(SchedulingSnapshotError::RetiredScope)?;
+    let facts = scope_facts(tx, scope, liveness)?.context(SchedulingSnapshotError::RetiredScope)?;
     let fingerprint = scope_fingerprint(tx, scope)?;
     Ok(SchedulingScopeRead {
         tx,
         facts,
-        original_recovery,
+        liveness,
         fingerprint,
     })
 }
@@ -350,35 +295,17 @@ fn scope_fingerprint(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result
 pub(super) fn current(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    material: &mut Material<'_, '_>,
 ) -> Result<Option<SchedulingCoverage>> {
-    let size:Option<usize>=tx.query_row("SELECT length(CAST(coverage_json AS BLOB))+32 FROM scheduling_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",params![scope.agent_id,scope.identity_incarnation],|r|r.get(0)).optional()?;
-    let Some(size) = size else { return Ok(None) };
-    material.charge(size, 1)?;
-    // Admit every saved collection before Serde allocates its sets/maps. Count
-    // array entries before deduplication, including each family's history keys.
-    let records: usize = tx.query_row(
-        "SELECT
-            (SELECT COUNT(*) FROM json_each(d.coverage_json,'$.active_timers')) +
-            (SELECT COUNT(*) FROM json_each(d.coverage_json,'$.pending_wakes')) +
-            (SELECT COUNT(*) FROM json_each(d.coverage_json,'$.active_triggers')) +
-            (SELECT COUNT(*) FROM json_each(d.coverage_json,'$.required_keys')) +
-            (SELECT COUNT(*) FROM json_each(d.coverage_json,'$.observations')) +
-            (SELECT COUNT(*) FROM json_each(d.coverage_json,'$.history')) +
-            COALESCE((SELECT SUM(COALESCE(json_array_length(h.value,'$.keys'),0)+COALESCE(json_array_length(h.value,'$.loaded_keys'),0))
-                FROM json_each(d.coverage_json,'$.history') h),0)
-         FROM scheduling_domain_current d
-         WHERE d.agent_id=?1 AND d.identity_incarnation=?2",
-        params![scope.agent_id, scope.identity_incarnation],
-        |row| row.get(0),
-    )?;
-    material.charge(
-        records
-            .checked_mul(128)
-            .context("saved Scheduling collection metadata overflow")?,
-        records,
-    )?;
-    let (revision,raw):(u64,String)=tx.query_row("SELECT revision,coverage_json FROM scheduling_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",params![scope.agent_id,scope.identity_incarnation],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let row: Option<(u64, String)> = tx
+        .query_row(
+            "SELECT revision,coverage_json FROM scheduling_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
+            params![scope.agent_id, scope.identity_incarnation],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((revision, raw)) = row else {
+        return Ok(None);
+    };
     let coverage: SchedulingCoverage = serde_json::from_str(&raw)?;
     ensure!(
         coverage.revision == revision,
@@ -386,8 +313,6 @@ pub(super) fn current(
     );
     Ok(Some(coverage))
 }
-const IDS_AGGREGATE_PREFIX: &str =
-    "SELECT COUNT(*),COALESCE(SUM(length(CAST(selected_id AS BLOB))+64),0) FROM (";
 
 #[derive(Clone, Copy)]
 enum IdWindow {
@@ -396,13 +321,8 @@ enum IdWindow {
     LoadedHistory,
 }
 
-fn id_selector(
-    family: SchedulingFamily,
-    window: IdWindow,
-    limit: Option<usize>,
-    material: &mut Material<'_, '_>,
-) -> Result<String> {
-    use super::selector_sql::{borrowed_fragment, format_selector, Limit};
+fn id_selector(family: SchedulingFamily, window: IdWindow, limit: Option<usize>) -> String {
+    use super::selector_sql::{borrowed_fragment, Limit};
     let (from, id, owner, predicate, sort) = stored::source(family);
     let live = matches!(window, IdWindow::Live);
     let ownership = if live {
@@ -436,13 +356,13 @@ fn id_selector(
         }
     });
     let family = family_name(family);
-    let selected = borrowed_fragment(|f| {
-        write!(f, "SELECT {id} AS selected_id FROM {from}
+    format!(
+        "SELECT {id} AS selected_id FROM {from}
             WHERE {owner}=?1 AND {ownership}{parent} AND {polarity}({predicate})
             AND NOT EXISTS(SELECT 1 FROM scheduling_prune_tombstones p WHERE p.family='{family}' AND p.record_id={id})
-            ORDER BY {order}{}", Limit(limit))
-    });
-    format_selector(material, format_args!("{IDS_AGGREGATE_PREFIX}{selected})"))
+            ORDER BY {order}{}",
+        Limit(limit)
+    )
 }
 fn ids(
     tx: &Transaction<'_>,
@@ -450,18 +370,9 @@ fn ids(
     family: SchedulingFamily,
     window: IdWindow,
     limit: Option<usize>,
-    material: &mut Material<'_, '_>,
 ) -> Result<Vec<SchedulingKey>> {
-    let sql = id_selector(family, window, limit, material)?;
-    let (count, bytes): (usize, usize) = tx.query_row(
-        &sql,
-        params![scope.agent_id, scope.identity_incarnation],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    material.charge(bytes, count)?;
-    // Both executions borrow the single admitted allocation; the wrapper is ASCII.
-    let selected = &sql[IDS_AGGREGATE_PREFIX.len()..sql.len() - 1];
-    let mut statement = tx.prepare(selected)?;
+    let sql = id_selector(family, window, limit);
+    let mut statement = tx.prepare(&sql)?;
     let read = |r: &rusqlite::Row<'_>| r.get::<_, String>(0);
     let values: Vec<String> = statement
         .query_map(params![scope.agent_id, scope.identity_incarnation], read)?
@@ -476,70 +387,45 @@ fn load(
     scope: &InputEvidenceScope,
     request: &SchedulingDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     mode: SchedulingLoadMode<'_>,
 ) -> Result<SchedulingBootstrapSnapshot> {
-    load_with_revision(
-        tx,
-        scope,
-        request,
-        ledger,
-        original_recovery,
-        mode,
-        None,
-        None,
-        None,
-        None,
-    )
+    load_with_revision(tx, scope, request, ledger, liveness, mode, None, None)
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_with_revision(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &SchedulingDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     mode: SchedulingLoadMode<'_>,
     revision_override: Option<u64>,
-    prior_material: Option<(usize, usize)>,
-    memory_budget: Option<&mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget>,
     scope_read: Option<SchedulingScopeRead<'_, '_>>,
 ) -> Result<SchedulingBootstrapSnapshot> {
-    observe_material(0, 0, request)?;
     ensure!(
         request.capture.history_limit <= SCHEDULING_HISTORY_WINDOW,
         "Scheduling history policy exceeded"
     );
-    let mut material = Material::new(scope, request, ledger);
-    material.memory_budget = memory_budget;
-    if let Some((bytes, records)) = prior_material {
-        material.bytes = bytes;
-        material.records = records;
-    }
-    material.charge(usize::try_from(serialized_bytes(scope)?)?, 1)?;
     let facts = match scope_read {
-        Some(read) => Some(read.into_facts(tx, scope, original_recovery)?),
-        None => scope_facts(tx, scope, &mut material, original_recovery)?,
+        Some(read) => Some(read.into_facts(tx, scope, liveness)?),
+        None => scope_facts(tx, scope, liveness)?,
     };
     let Some(facts) = facts else {
         return Ok(SchedulingBootstrapSnapshot::Retired {
             _scope: scope.clone(),
-            _read_material: material.guards,
         });
     };
-    let previous = current(tx, scope, &mut material)?;
+    let previous = current(tx, scope)?;
     let revision = revision_override.unwrap_or_else(|| previous.as_ref().map_or(1, |c| c.revision));
     ensure!(
         revision >= previous.as_ref().map_or(1, |c| c.revision),
         "Scheduling final revision went backwards"
     );
     let mut coverage = SchedulingCoverage::empty(revision);
-    let selector_bytes = usize::try_from(serialized_bytes(&request.capture.required_keys)?)?;
-    material.charge(selector_bytes, request.capture.required_keys.len())?;
-    crate::diagnostics::resource_io::admit_typed_cloned_value(&request.capture.required_keys)?;
     coverage.required_keys = request.capture.required_keys.clone();
-    crate::diagnostics::resource_io::admit_typed_cloned_value(&request.capture.required_keys)?;
     use ownership::Ownership;
-    qualification::ensure_sealed_tx(tx, scope, &mut material)?;
+    ensure_sealed_tx(tx, scope)?;
     let cold_discovery = !matches!(mode, SchedulingLoadMode::LoadOnly)
         && previous.as_ref().is_none_or(unpublished_history);
     if previous.is_none() && !cold_discovery {
@@ -566,7 +452,7 @@ pub(super) fn load_with_revision(
         SchedulingFamily::TimerWake,
         SchedulingFamily::ExternalTrigger,
     ] {
-        for key in ids(tx, scope, family, IdWindow::Live, None, &mut material)? {
+        for key in ids(tx, scope, family, IdWindow::Live, None)? {
             match ownership::ownership(tx, scope, &key)? {
                 Ownership::Published(member_revision)
                     if member_revision <= revision
@@ -586,18 +472,10 @@ pub(super) fn load_with_revision(
                 family,
                 IdWindow::History,
                 Some(limit.saturating_add(1)),
-                &mut material,
             )?;
             let is_exhaustive = keys.len() <= limit;
             keys.truncate(limit);
-            let loaded_keys = ids(
-                tx,
-                scope,
-                family,
-                IdWindow::LoadedHistory,
-                Some(limit),
-                &mut material,
-            )?;
+            let loaded_keys = ids(tx, scope, family, IdWindow::LoadedHistory, Some(limit))?;
             SchedulingHistory {
                 keys,
                 loaded_keys,
@@ -615,12 +493,12 @@ pub(super) fn load_with_revision(
                 })
         };
         for key in history.keys.iter().chain(&history.loaded_keys) {
-            include_missing_key(&mut selected, key)?;
+            include_missing_key(&mut selected, key);
         }
         next_history.insert(family, history);
     }
     for key in &live_candidates {
-        include_missing_key(&mut selected, key)?;
+        include_missing_key(&mut selected, key);
     }
     // History-declared keys (seed heads or inherited windows) count as
     // acknowledged membership even when their canonical row is gone.
@@ -629,11 +507,9 @@ pub(super) fn load_with_revision(
         .flat_map(|history| history.keys.iter().chain(&history.loaded_keys))
         .cloned()
         .collect();
-    crate::diagnostics::resource_io::admit_typed_cloned_value(&selected)?;
     let mut core = selected.clone();
     let mut records = BTreeMap::new();
     let mut observations = BTreeMap::new();
-    crate::diagnostics::resource_io::admit_typed_cloned_value(&selected)?;
     let mut pending: Vec<_> = selected.iter().cloned().collect();
     let mut inputs = BTreeSet::new();
     while let Some(key) = pending.pop() {
@@ -686,7 +562,7 @@ pub(super) fn load_with_revision(
             SchedulingSnapshotError::NeedsPreparation(key.clone())
         );
         {
-            let stored = stored::read_stored(tx, &key, &scope.agent_id, Some(&mut material))?
+            let stored = stored::read_stored(tx, &key, &scope.agent_id)?
                 .context("published canonical Scheduling row missing")?;
             let value = stored.qualified(scope, member_revision)?;
             let acknowledged_live = live_candidates.contains(&key);
@@ -716,7 +592,6 @@ pub(super) fn load_with_revision(
                                 &key,
                                 &stored,
                                 &scope.agent_id,
-                                &mut material,
                                 request.capture.history_limit,
                             )?;
                         }
@@ -725,9 +600,8 @@ pub(super) fn load_with_revision(
             }
             if core.contains(&key) {
                 if let CanonicalSchedulingFact::TimerWake(w) = &value.fact {
-                    include_wake_parent(&mut core, &mut selected, &mut pending, &w.timer_id)?;
+                    include_wake_parent(&mut core, &mut selected, &mut pending, &w.timer_id);
                     if w.status == SchedulingWakeStatus::Pending {
-                        crate::diagnostics::resource_io::admit_typed_cloned_value(&w.message_id)?;
                         inputs.insert(InputEvidenceKey::new(
                             InputEvidenceFamily::Message,
                             &w.message_id,
@@ -764,8 +638,6 @@ pub(super) fn load_with_revision(
         .into_iter()
         .map(|(key, availability)| SchedulingObservation { key, availability })
         .collect();
-    let metadata = usize::try_from(serialized_bytes(&coverage)?)?;
-    material.charge(metadata, 1)?;
     let resident = ResidentSchedulingDomain::bootstrap_from_map(
         scope.clone(),
         coverage,
@@ -773,8 +645,7 @@ pub(super) fn load_with_revision(
         request.record_limit,
         request.byte_limit,
     )?
-    .with_budget(ledger.clone())?
-    .with_context_material(crate::diagnostics::resource_io::ResourceReadMaterial::active_guard()?);
+    .with_budget(ledger.clone())?;
     if matches!(mode, SchedulingLoadMode::LoadOnly) {
         // A load-only view must equal its publication: canonical rows that
         // moved without a registering transaction stay invisible until one
@@ -798,16 +669,11 @@ pub(super) fn load_with_revision(
             ],
         )?;
     }
-    // Owned decode guards stay until the resident's actual shared allocation views exist.
-    let material_usage = (material.bytes, material.records);
-    let guards = material.guards;
     Ok(SchedulingBootstrapSnapshot::Current(Box::new(
         SchedulingCurrentSnapshot {
             facts,
             resident,
             input_roots: inputs,
-            material_usage,
-            _read_material: guards,
         },
     )))
 }
@@ -822,7 +688,6 @@ fn demote_history_key(
     key: &SchedulingKey,
     stored: &stored::StoredScheduling,
     agent_id: &str,
-    material: &mut Material<'_, '_>,
     limit: usize,
 ) -> Result<()> {
     let entry = history
@@ -840,12 +705,11 @@ fn demote_history_key(
     let mut position = 0;
     while position < entry.keys.len() {
         let existing = &entry.keys[position];
-        let newer =
-            stored::read_stored(tx, existing, agent_id, Some(material))?.is_some_and(|row| {
-                (&row.sort_at, &row.created_at) > (&stored.sort_at, &stored.created_at)
-                    || (&row.sort_at, &row.created_at) == (&stored.sort_at, &stored.created_at)
-                        && row.fact.key().id < key.id
-            });
+        let newer = stored::read_stored(tx, existing, agent_id)?.is_some_and(|row| {
+            (&row.sort_at, &row.created_at) > (&stored.sort_at, &stored.created_at)
+                || (&row.sort_at, &row.created_at) == (&stored.sort_at, &stored.created_at)
+                    && row.fact.key().id < key.id
+        });
         if !newer {
             break;
         }
@@ -855,8 +719,6 @@ fn demote_history_key(
     entry
         .loaded_keys
         .insert(position.min(entry.loaded_keys.len()), key.clone());
-    let admit = crate::diagnostics::resource_io::admit_typed_cloned_value;
-    admit(&key)?;
     entry.keys.truncate(limit);
     entry.loaded_keys.truncate(limit);
     Ok(())
@@ -872,12 +734,10 @@ pub(super) fn unpublished_history(coverage: &SchedulingCoverage) -> bool {
         && coverage.observations.is_empty()
 }
 
-fn include_missing_key(selected: &mut BTreeSet<SchedulingKey>, key: &SchedulingKey) -> Result<()> {
+fn include_missing_key(selected: &mut BTreeSet<SchedulingKey>, key: &SchedulingKey) {
     if !selected.contains(key) {
-        crate::diagnostics::resource_io::admit_typed_cloned_value(key)?;
         selected.insert(key.clone());
     }
-    Ok(())
 }
 
 // Keep the current closure separate from prior heads checked only for drift.
@@ -887,7 +747,7 @@ fn include_wake_parent(
     selected: &mut BTreeSet<SchedulingKey>,
     pending: &mut Vec<SchedulingKey>,
     timer_id: &str,
-) -> Result<()> {
+) {
     let has_parent = |keys: &BTreeSet<SchedulingKey>| {
         keys.iter()
             .any(|key| key.family == SchedulingFamily::Timer && key.id == timer_id)
@@ -895,25 +755,16 @@ fn include_wake_parent(
     let add_core = !has_parent(core);
     let add_selected = !has_parent(selected);
     if !add_core && !add_selected {
-        return Ok(());
+        return;
     }
-    crate::diagnostics::resource_io::admit_typed_cloned_value(&timer_id)?;
     let parent = SchedulingKey::new(SchedulingFamily::Timer, timer_id);
     if add_selected {
         if add_core {
-            crate::diagnostics::resource_io::admit_typed_cloned_value(&parent)?;
             core.insert(parent.clone());
         }
-        crate::diagnostics::resource_io::admit_typed_cloned_value(&parent)?;
         selected.insert(parent.clone());
         pending.push(parent);
     } else {
         core.insert(parent);
     }
-    Ok(())
 }
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "parent_budget_tests.rs"]
-mod parent_budget_tests;

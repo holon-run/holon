@@ -3,12 +3,9 @@ use std::{borrow::Borrow, ops::Deref, sync::Arc};
 use anyhow::{ensure, Result};
 use serde::{Serialize, Serializer};
 
-use super::{
-    turns::HistoryTurnMaterial, BriefRecord, PreparedInputEvidence, QualifiedInputEvidence,
-};
-use crate::diagnostics::resource_io;
+use super::{BriefRecord, PreparedInputEvidence, QualifiedInputEvidence};
 
-/// Both history windows retain the same qualified Brief and its material.
+/// Both history windows retain the same qualified Brief.
 #[derive(Debug, Clone)]
 pub(crate) struct ContextHistoryBrief(HistoryBrief);
 
@@ -16,32 +13,20 @@ pub(crate) struct ContextHistoryBrief(HistoryBrief);
 enum HistoryBrief {
     Qualified {
         evidence: Arc<QualifiedInputEvidence>,
-        _material: Arc<HistoryTurnMaterial>,
     },
     Owned(Arc<BriefRecord>),
 }
 
 impl ContextHistoryBrief {
-    pub(super) fn qualified(
-        evidence: Arc<QualifiedInputEvidence>,
-        material: Arc<HistoryTurnMaterial>,
-    ) -> Result<Self> {
+    pub(super) fn qualified(evidence: Arc<QualifiedInputEvidence>) -> Result<Self> {
         ensure!(
             matches!(evidence.record, PreparedInputEvidence::Brief(_)),
             "resident history Brief family mismatch"
         );
-        resource_io::charge_owned_metadata(std::mem::size_of::<Self>() as u64, 1)?;
-        Ok(Self(HistoryBrief::Qualified {
-            evidence,
-            _material: material,
-        }))
+        Ok(Self(HistoryBrief::Qualified { evidence }))
     }
 
     pub(crate) fn owned(record: BriefRecord) -> Result<Self> {
-        resource_io::charge_owned_metadata(
-            (std::mem::size_of::<BriefRecord>() + 2 * std::mem::size_of::<usize>()) as u64,
-            1,
-        )?;
         Ok(Self(HistoryBrief::Owned(Arc::new(record))))
     }
 }

@@ -367,7 +367,7 @@ fn run_matrix_path(
         installed,
         elapsed_ns,
         selected_records_before: resident.selected_install_records().len(),
-        budget: serde_json::to_value(ledger.report()?)?,
+        budget: serde_json::json!({}),
         before,
         after,
     })

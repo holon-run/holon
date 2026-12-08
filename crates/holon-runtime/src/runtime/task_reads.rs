@@ -5,15 +5,8 @@ use super::state_mutation::RuntimeMutation;
 use super::*;
 use crate::types::TaskListEntry;
 use crate::{
-    runtime::{
-        input_evidence_budget::{
-            serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-            OwnedBytesEstimate,
-        },
-        resident_task::{
-            CanonicalTaskFact, CapturedTasks, TaskCaptureRequest, TaskFamily, TaskKey,
-            TaskReadError,
-        },
+    runtime::resident_task::{
+        CanonicalTaskFact, CapturedTasks, TaskCaptureRequest, TaskFamily, TaskKey, TaskReadError,
     },
     runtime_db::task_result_settlement::{TaskResultSettlementRecord, TaskResultSettlementState},
 };
@@ -23,7 +16,7 @@ use std::collections::BTreeSet;
 mod dispatch;
 pub(crate) use dispatch::scheduler_task_request;
 pub(in crate::runtime) use dispatch::{
-    dispatch_plan_material, dispatch_result_is_invalid, dispatch_task_record, dispatch_task_rejoin,
+    dispatch_result_is_invalid, dispatch_task_record, dispatch_task_rejoin,
     exact_recovery_metadata, exact_waiter_recovery_replay_wait, exact_waiter_recovery_wait,
     recovery_result_candidates, result_record, scheduler_recovery_source_required,
     settled_recovery_source, task_result_recovery_deliverable, task_result_recovery_delivery,
@@ -247,10 +240,9 @@ pub(crate) fn admitted_results<'a>(
 pub(crate) fn context_task_request(
     tasks: &CapturedTasks,
     state: &AgentState,
-    ledger: &super::input_evidence_budget::InputEvidenceBudgetLedger,
     _record_limit: usize,
     _byte_limit: usize,
-) -> Result<(TaskCaptureRequest, Arc<BudgetViewGuard>)> {
+) -> Result<TaskCaptureRequest> {
     anyhow::ensure!(
         state.id == tasks.scope.agent_id,
         "context Task selector State scope differs"
@@ -279,36 +271,13 @@ pub(crate) fn context_task_request(
     } else {
         None
     };
-    // Borrow metadata until its independent request allocation has a guard.
-    let count = ids.map_or(0, BTreeSet::len);
-    let bytes = serialized_bytes(&ids)?
-        .checked_add(
-            u64::try_from(count)?
-                .checked_mul(128)
-                .context("context Task selector nodes overflow")?,
-        )
-        .and_then(|n| n.checked_add(128))
-        .and_then(|n| n.checked_mul(4))
-        .context("context Task selector bytes overflow")?;
-    let _records = count
-        .checked_mul(4)
-        .context("context Task selector count overflow")?;
-
-    let guard = ledger.register_owned_bytes(
-        &tasks.scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: 0,
-            metadata_estimate_bytes: bytes,
-        },
-    )?;
     let mut request = active_task_request();
     request.required_keys.extend(
         ids.into_iter()
             .flatten()
             .map(|id| TaskKey::new(TaskFamily::ResultSettlement, id)),
     );
-    Ok((request, guard))
+    Ok(request)
 }
 
 impl RuntimeMutation {
@@ -333,23 +302,21 @@ impl super::resident_state::AgentSnapshot {
         input_request: &crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest,
         work_request: &super::resident_work::WorkCaptureRequest,
         task_request: &TaskCaptureRequest,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
         scheduling_plan: super::scheduling_reads::ContextSchedulingPlan,
     ) -> Result<super::resident_state::CapturedAgentContext> {
         let root = self;
-        let inputs=root.input_evidence.as_ref().ok_or_else(||
+        let inputs = root.input_evidence.as_ref().ok_or_else(|| {
             crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(
-                "resident input domain has not been prepared".into()))?;
+                "resident input domain has not been prepared".into(),
+            )
+        })?;
         let work = root
             .work
             .as_ref()
             .ok_or(super::resident_work::WorkReadError::IncompleteLive)?;
         let tasks = root.tasks.as_ref().ok_or(TaskReadError::IncompleteActive)?;
         anyhow::ensure!(
-            inputs.scope() == work.scope()
-                && work.scope() == tasks.scope()
-                && material
-                    .matches_identity(&tasks.scope().agent_id, tasks.scope().identity_incarnation),
+            inputs.scope() == work.scope() && work.scope() == tasks.scope(),
             "context domain scope differs"
         );
         let mut captured = root.capture_context(episode_limit)?;
@@ -363,21 +330,17 @@ impl super::resident_state::AgentSnapshot {
             scheduling.scope() == inputs.scope(),
             "context Scheduling scope differs"
         );
-        captured.scheduling = Some({
-            let _resource_io = material.enter();
-            scheduling_plan.into_current_capture(&root.state, scheduling)?
-        });
+        captured.scheduling = Some(scheduling_plan.into_current_capture(&root.state, scheduling)?);
         captured.tasks = Some(tasks.capture(task_request)?);
         Ok(captured)
     }
 }
 
-/// Ordinary current-task selection retains only selected Arcs and accounting.
+/// Ordinary current-task selection retains only selected Arcs.
 /// No owner, published root, domain maps or durable reader survives capture.
 pub(in crate::runtime) struct CurrentTaskRecordRead {
     tasks: CapturedTasks,
     index: Option<usize>,
-    _selector: Arc<BudgetViewGuard>,
 }
 impl CurrentTaskRecordRead {
     pub(in crate::runtime) fn locator(&self) -> Option<&super::resident_task::TaskFactLocator> {
@@ -451,20 +414,6 @@ impl RuntimeHandle {
                 && tasks.scope().identity_incarnation == self.inner.identity_incarnation,
             "current Task capture scope differs"
         );
-        let _limits = self.inner.input_evidence_budget.limits();
-        let bytes = serialized_bytes(&id)?
-            .checked_add(128)
-            .and_then(|bytes| bytes.checked_mul(4))
-            .context("Task selector bytes overflow")?;
-
-        let guard = self.inner.input_evidence_budget.register_owned_bytes(
-            tasks.scope(),
-            InputMemoryCategory::Pins,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: bytes,
-            },
-        )?;
         let key = TaskKey::new(TaskFamily::Task, id);
         let capture = tasks.capture(&TaskCaptureRequest {
             include_active: false,
@@ -488,7 +437,6 @@ impl RuntimeHandle {
         Ok(CurrentTaskRecordRead {
             tasks: capture,
             index,
-            _selector: guard,
         })
     }
 
@@ -530,44 +478,11 @@ impl RuntimeHandle {
             tasks: tasks.capture(request)?,
         })
     }
-
-    pub(in crate::runtime) fn task_projection_budget(
-        &self,
-        tasks: &CapturedTasks,
-        records: &[&TaskRecord],
-        copies: u64,
-    ) -> Result<Arc<BudgetViewGuard>> {
-        projection_budget(&self.inner.input_evidence_budget, tasks, records, copies)
-    }
 }
 
-pub(crate) fn projection_budget(
-    ledger: &InputEvidenceBudgetLedger,
-    tasks: &CapturedTasks,
-    records: &[&TaskRecord],
-    copies: u64,
-) -> Result<Arc<BudgetViewGuard>> {
-    let bytes = serialized_bytes(&records)?
-        .checked_mul(copies)
-        .context("Task projection budget overflow")?;
-    Ok(ledger.register_owned_bytes(
-        &tasks.scope,
-        InputMemoryCategory::Pins,
-        OwnedBytesEstimate {
-            payload_bytes: bytes,
-            metadata_estimate_bytes: u64::try_from(records.len())?
-                .checked_mul(std::mem::size_of::<TaskRecord>() as u64)
-                .and_then(|size| size.checked_mul(copies))
-                .context("Task projection metadata overflow")?,
-        },
-    )?)
-}
-
-/// Internal projection guard survives until its final synchronous wire return.
 pub(crate) struct TaskListRead {
     pub total_active: usize,
     pub entries: Vec<TaskListEntry>,
-    pub(crate) _owned_budget: Arc<BudgetViewGuard>,
 }
 
 #[cfg(test)]
@@ -584,7 +499,6 @@ pub(crate) fn reply_work_request(
     for id in tasks.reply_task_ids(message_id)? {
         let task = task_record(tasks, id)?.context("accepted reply Task body is missing")?;
         if let Some(owner) = task.work_item_id.as_deref() {
-            crate::diagnostics::resource_io::admit_cloned_value(&owner)?;
             request
                 .mandatory_roots
                 .insert(WorkKey::new(WorkFamily::Work, owner));
@@ -645,7 +559,6 @@ impl super::resident_state::AgentSnapshot {
             &crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest,
         >,
         task_request: &TaskCaptureRequest,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
     ) -> Result<(
         Arc<AgentState>,
         super::resident_work::CapturedWork,
@@ -656,9 +569,11 @@ impl super::resident_state::AgentSnapshot {
             .work
             .as_ref()
             .ok_or(super::resident_work::WorkReadError::IncompleteLive)?;
-        let inputs = self.input_evidence.as_ref().ok_or_else(||
+        let inputs = self.input_evidence.as_ref().ok_or_else(|| {
             crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(
-                "resident input domain has not been prepared".into()))?;
+                "resident input domain has not been prepared".into(),
+            )
+        })?;
         let tasks = self.tasks.as_ref().ok_or(TaskReadError::IncompleteActive)?;
         anyhow::ensure!(
             work.scope() == scope
@@ -670,8 +585,8 @@ impl super::resident_state::AgentSnapshot {
             self.state.clone(),
             work.capture(request)?,
             match input_request {
-                Some(request) => inputs.capture_for_request_with_material(request, material)?,
-                None => inputs.capture_with_material(material)?,
+                Some(request) => inputs.capture_for_request(request)?,
+                None => inputs.capture()?,
             },
             tasks.capture(task_request)?,
         ))

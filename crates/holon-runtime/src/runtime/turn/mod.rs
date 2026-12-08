@@ -87,11 +87,6 @@ pub(crate) struct TurnTerminalTransition {
 
 impl TurnTerminalTransition {
     pub(super) fn try_clone(&self) -> Result<Self> {
-        self.turn_record.with_material(|| {
-            crate::diagnostics::resource_io::admit_cloned_value(&self.terminal)?;
-            crate::diagnostics::resource_io::admit_cloned_value(&self.provider_recovery_message)?;
-            crate::diagnostics::resource_io::admit_cloned_value(&self.terminal_tool_executions)
-        })?;
         Ok(Self {
             terminal: self.terminal.clone(),
             turn_record: self.turn_record.try_clone()?,
@@ -345,180 +340,140 @@ impl RuntimeHandle {
         terminal: &TurnTerminalRecord,
     ) -> Result<inputs::BuiltTurnRecord> {
         let turn_id = terminal.turn_id.trim();
-        let material = read.material.clone();
-        let record = material.read(|| {
-            // StartedTurn's named owner preparation guarantees the complete
-            // all-status Wait relation. This assembler never hydrates a miss.
-            let (
-                agent_id,
-                run_id,
+        // StartedTurn's named owner preparation guarantees the complete
+        // all-status Wait relation. This assembler never hydrates a miss.
+        let (
+            agent_id,
+            run_id,
+            current_work_item_id,
+            owner,
+            source_message_id,
+            waiting_condition_ids,
+        ) = {
+            let state = read.work.state.as_ref();
+            let current_work_item_id = state
+                .current_execution_binding
+                .as_ref()
+                .map(|binding| binding.work_item_id.clone())
+                .unwrap_or_else(|| {
+                    state
+                        .current_turn_work_item_id
+                        .clone()
+                        .or_else(|| state.current_work_item_id.clone())
+                });
+            let owner = state
+                .current_execution_binding
+                .as_ref()
+                .and_then(|binding| binding.owner.clone())
+                .or_else(|| {
+                    current_work_item_id.as_ref().map(|work_item_id| {
+                        crate::types::TurnOwner::WorkItem {
+                            work_item_id: work_item_id.clone(),
+                        }
+                    })
+                })
+                .unwrap_or_else(|| crate::types::TurnOwner::AgentLifecycle {
+                    agent_id: state.id.clone(),
+                });
+            let source_message_id = state
+                .current_execution_binding
+                .as_ref()
+                .map(|binding| binding.source_message_id.clone());
+            let waiting_condition_ids = read
+                .work
+                .work
+                .waits_for_turn(turn_id)?
+                .into_iter()
+                .map(|condition| condition.id.clone())
+                .collect::<Vec<_>>();
+            (
+                state.id.clone(),
+                state.current_run_id.clone(),
                 current_work_item_id,
                 owner,
                 source_message_id,
                 waiting_condition_ids,
-            ) = {
-                let state = read.work.state.as_ref();
-                crate::diagnostics::resource_io::admit_cloned_value(&(
-                    &state.id,
-                    &state.current_run_id,
-                    &state.current_execution_binding,
-                    &state.current_turn_work_item_id,
-                    &state.current_work_item_id,
-                ))?;
-                let current_work_item_id = state
-                    .current_execution_binding
-                    .as_ref()
-                    .map(|binding| binding.work_item_id.clone())
-                    .unwrap_or_else(|| {
-                        state
-                            .current_turn_work_item_id
-                            .clone()
-                            .or_else(|| state.current_work_item_id.clone())
-                    });
-                let owner = state
-                    .current_execution_binding
-                    .as_ref()
-                    .and_then(|binding| binding.owner.clone())
-                    .or_else(|| {
-                        current_work_item_id.as_ref().map(|work_item_id| {
-                            crate::types::TurnOwner::WorkItem {
-                                work_item_id: work_item_id.clone(),
-                            }
-                        })
-                    })
-                    .unwrap_or_else(|| crate::types::TurnOwner::AgentLifecycle {
-                        agent_id: state.id.clone(),
-                    });
-                let source_message_id = state
-                    .current_execution_binding
-                    .as_ref()
-                    .map(|binding| binding.source_message_id.clone());
-                let waiting_condition_ids = read
-                    .work
-                    .work
-                    .waits_for_turn(turn_id)?
-                    .into_iter()
-                    .map(|condition| {
-                        crate::diagnostics::resource_io::admit_cloned_value(&condition.id)?;
-                        Ok(condition.id.clone())
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                (
-                    state.id.clone(),
-                    state.current_run_id.clone(),
-                    current_work_item_id,
-                    owner,
-                    source_message_id,
-                    waiting_condition_ids,
-                )
-            };
-            let input_messages = read.messages()?;
-            let briefs = read.briefs()?;
-            let tools = read.tools()?;
+            )
+        };
+        let input_messages = read.messages()?;
+        let briefs = read.briefs()?;
+        let tools = read.tools()?;
 
-            let existing = read.turn(turn_id)?;
-            let mut record = if let Some(existing) = existing {
-                // Admission identity remains fixed even when execution changes focus.
-                crate::diagnostics::resource_io::admit_cloned_value(existing)?;
-                existing.clone()
-            } else {
-                let mut record = TurnRecord::new(agent_id, turn_id, terminal.turn_index);
-                record.run_id = run_id;
-                record.current_work_item_id = current_work_item_id;
-                record.owner = Some(owner);
-                if let Some(message) = input_messages.first() {
-                    crate::diagnostics::resource_io::admit_cloned_value(&(
-                        &message.id,
-                        &message.kind,
-                        &message.origin,
-                        &message.priority,
-                        &message.task_id,
-                    ))?;
-                }
-                record.trigger = input_messages
-                    .first()
-                    .map(|message| TurnTriggerSummary::from_message(message));
-                record
-            };
-            // Interjections are attached at admission without rewriting immutable messages.
-            // Preserve those durable identities when assembling the terminal record.
-            for message in &input_messages {
-                if !record.input_message_ids.contains(&message.id) {
-                    crate::diagnostics::resource_io::admit_cloned_value(&message.id)?;
-                    record.input_message_ids.push(message.id.clone());
-                }
+        let existing = read.turn(turn_id)?;
+        let mut record = if let Some(existing) = existing {
+            // Admission identity remains fixed even when execution changes focus.
+            existing.clone()
+        } else {
+            let mut record = TurnRecord::new(agent_id, turn_id, terminal.turn_index);
+            record.run_id = run_id;
+            record.current_work_item_id = current_work_item_id;
+            record.owner = Some(owner);
+            record.trigger = input_messages
+                .first()
+                .map(|message| TurnTriggerSummary::from_message(message));
+            record
+        };
+        // Interjections are attached at admission without rewriting immutable messages.
+        // Preserve those durable identities when assembling the terminal record.
+        for message in &input_messages {
+            if !record.input_message_ids.contains(&message.id) {
+                record.input_message_ids.push(message.id.clone());
             }
-            record.tool_execution_ids = tools
-                .iter()
-                .filter(|tool| {
-                    tool.status != crate::types::ToolExecutionStatus::Pending
-                        && turn_optional_id_matches(tool.turn_id.as_deref(), turn_id)
+        }
+        record.tool_execution_ids = tools
+            .iter()
+            .filter(|tool| {
+                tool.status != crate::types::ToolExecutionStatus::Pending
+                    && turn_optional_id_matches(tool.turn_id.as_deref(), turn_id)
+            })
+            .map(|tool| tool.id.clone())
+            .collect();
+        record.produced_brief_ids = briefs
+            .iter()
+            .filter(|brief| turn_optional_id_matches(brief.turn_id.as_deref(), turn_id))
+            .map(|brief| brief.id.clone())
+            .collect();
+        record.completed_work_item_ids = briefs
+            .iter()
+            .filter(|brief| {
+                brief.kind == BriefKind::Result
+                    && turn_optional_id_matches(brief.turn_id.as_deref(), turn_id)
+            })
+            .filter_map(|brief| brief.work_item_id.as_ref())
+            .cloned()
+            .collect();
+        record.completed_work_item_ids.sort_unstable();
+        record.completed_work_item_ids.dedup();
+        record.waiting_condition_ids = waiting_condition_ids;
+        record.terminal = Some(TurnTerminalSummary::from_terminal(terminal));
+        // A started Turn already froze replay identity at admission.
+        // A later Message hint cannot amend that immutable decision.
+        if existing.is_none() && record.replay.is_none() {
+            let replay_source = source_message_id
+                .as_deref()
+                .and_then(|source_message_id| {
+                    input_messages
+                        .iter()
+                        .find(|message| message.id == source_message_id)
                 })
-                .map(|tool| {
-                    crate::diagnostics::resource_io::admit_cloned_value(&tool.id)?;
-                    Ok(tool.id.clone())
-                })
-                .collect::<Result<_>>()?;
-            record.produced_brief_ids = briefs
-                .iter()
-                .filter(|brief| turn_optional_id_matches(brief.turn_id.as_deref(), turn_id))
-                .map(|brief| {
-                    crate::diagnostics::resource_io::admit_cloned_value(&brief.id)?;
-                    Ok(brief.id.clone())
-                })
-                .collect::<Result<_>>()?;
-            record.completed_work_item_ids = briefs
-                .iter()
-                .filter(|brief| {
-                    brief.kind == BriefKind::Result
-                        && turn_optional_id_matches(brief.turn_id.as_deref(), turn_id)
-                })
-                .filter_map(|brief| brief.work_item_id.as_ref())
-                .map(|id| {
-                    crate::diagnostics::resource_io::admit_cloned_value(id)?;
-                    Ok(id.clone())
-                })
-                .collect::<Result<_>>()?;
-            record.completed_work_item_ids.sort_unstable();
-            record.completed_work_item_ids.dedup();
-            record.waiting_condition_ids = waiting_condition_ids;
-            crate::diagnostics::resource_io::admit_cloned_value(terminal)?;
-            record.terminal = Some(TurnTerminalSummary::from_terminal(terminal));
-            // A started Turn already froze replay identity at admission.
-            // A later Message hint cannot amend that immutable decision.
-            if existing.is_none() && record.replay.is_none() {
-                let replay_source = source_message_id
-                    .as_deref()
-                    .and_then(|source_message_id| {
-                        input_messages
-                            .iter()
-                            .find(|message| message.id == source_message_id)
-                    })
-                    .and_then(|message| {
-                        let source_turn_id = message.turn_id.as_deref()?.trim();
-                        (!source_turn_id.is_empty() && source_turn_id != turn_id)
-                            .then_some((*message, source_turn_id))
-                    });
-                if let Some((message, source_turn_id)) = replay_source {
-                    let prior_terminal = read
-                        .turn(source_turn_id)?
-                        .and_then(|turn| turn.terminal.as_ref());
-                    crate::diagnostics::resource_io::admit_cloned_value(&(
-                        &message.id,
-                        source_turn_id,
-                        prior_terminal,
-                    ))?;
-                    record.replay = Some(crate::types::TurnReplayProvenance {
-                        source_message_id: message.id.clone(),
-                        source_turn_id: source_turn_id.to_string(),
-                        reason: "interrupted_queue_claim_reentry".into(),
-                        prior_terminal: prior_terminal.cloned(),
-                    });
-                }
+                .and_then(|message| {
+                    let source_turn_id = message.turn_id.as_deref()?.trim();
+                    (!source_turn_id.is_empty() && source_turn_id != turn_id)
+                        .then_some((*message, source_turn_id))
+                });
+            if let Some((message, source_turn_id)) = replay_source {
+                let prior_terminal = read
+                    .turn(source_turn_id)?
+                    .and_then(|turn| turn.terminal.as_ref());
+                record.replay = Some(crate::types::TurnReplayProvenance {
+                    source_message_id: message.id.clone(),
+                    source_turn_id: source_turn_id.to_string(),
+                    reason: "interrupted_queue_claim_reentry".into(),
+                    prior_terminal: prior_terminal.cloned(),
+                });
             }
+        }
 
-            Ok(record)
-        })?;
         read.own(record)
     }
 

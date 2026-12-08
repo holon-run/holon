@@ -23,8 +23,6 @@ pub(crate) struct InputEvidenceCommit<T> {
     pub agent_state: Option<super::transitions::AgentStateMutation>,
     pub work_delta: Option<crate::runtime::resident_work::CommittedWorkDelta>,
     pub task_delta: Option<crate::runtime::resident_task::CommittedTaskDelta>,
-    pub task_material_budget_views:
-        Vec<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
 }
 
 pub(crate) fn validate_input_evidence_scope_tx(
@@ -108,7 +106,6 @@ fn input_evidence_commit<T>(
         current_read_writes: None,
         work_delta: None,
         task_delta: None,
-        task_material_budget_views: Vec::new(),
         record,
         input_delta,
         agent_state: None,

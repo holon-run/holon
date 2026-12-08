@@ -431,7 +431,6 @@ async fn original_running_no_state_and_retired_scope_do_not_decode_or_install_su
             [&scope.agent_id],
             |row| row.get(0),
         )?;
-        let pending_before = f.runtime.inner.input_evidence_budget.report()?.pending;
         f.runtime.runtime_db().transaction(|tx| {
             if retired {
                 let mut next: serde_json::Value = serde_json::from_str(&identity)?;
@@ -452,24 +451,16 @@ async fn original_running_no_state_and_retired_scope_do_not_decode_or_install_su
             }
             Ok(())
         })?;
-        let limits = f.runtime.inner.input_evidence_budget.limits();
-        let (record_limit, byte_limit) =
-            crate::runtime_db::task_snapshot::TaskDomainLoadRequest::bounded_material_limits(
-                usize::try_from(limits.record_limit)?,
-                usize::try_from(limits.history_per_agent_bytes + limits.pending_per_agent_bytes)?,
-            );
-        let request = crate::runtime_db::task_snapshot::TaskDomainLoadRequest {
-            recovery_at: None,
-            capture: resident_task::TaskCaptureRequest::current(),
-            query: Default::default(),
-            record_limit,
-            byte_limit,
-        };
-        let error = f.runtime.runtime_db().transaction_once(|tx| {
-            crate::runtime_db::transitions::PreparedInputTransition::prepare_original_child_running_tx(
-                tx, &f.monitor.source, &request, &f.runtime.inner.input_evidence_budget,
-            )
-        }).expect_err("an authentic source cannot turn Running into a sparse ACK");
+        let error = f
+            .runtime
+            .runtime_db()
+            .transaction_once(|tx| {
+                crate::runtime_db::transitions::PreparedInputTransition::prepare_original_child_running_tx(
+                    tx,
+                    &f.monitor.source,
+                )
+            })
+            .expect_err("an authentic source cannot turn Running into a sparse ACK");
         assert!(
             error
                 .to_string()
@@ -479,10 +470,6 @@ async fn original_running_no_state_and_retired_scope_do_not_decode_or_install_su
         assert_eq!(f.counts()?, (0, 0, 0));
         assert!(f.monitor.source.has_terminal_responsibility());
         assert!(f.monitor.source.frozen_running()?.is_some());
-        assert_eq!(
-            f.runtime.inner.input_evidence_budget.report()?.pending,
-            pending_before
-        );
         f.runtime.runtime_db().transaction(|tx| {
             tx.execute(
                 "UPDATE agent_identities SET payload_json=?1 WHERE agent_id=?2",
@@ -592,12 +579,10 @@ async fn child_monitor_fixture(fault: Option<TransitionFaultPoint>) -> Result<Ch
     let (registration, lease, source) = runtime.admit_original_child_monitor(&task).await?;
     let (start, started) = oneshot::channel();
     let (completed, done) = oneshot::channel();
-    let runner = source.runner_material()?;
     let producer = source.clone();
     let monitor_runtime = runtime.clone();
     let original = task.clone();
     lease.attach(tokio::spawn(async move {
-        let _runner=runner;
         if started.await.is_err(){return}
         let mut terminal=original;terminal.status=TaskStatus::Completed;terminal.updated_at=monitor_runtime.now();
         terminal.detail.as_mut().unwrap()["output_summary"]=serde_json::json!("actual child result");
@@ -758,7 +743,6 @@ async fn child_no_state_terminal_preserves_preexisting_accepted_input_and_keeps_
             },
         ))
         .await?;
-    let before = f.runtime.inner.input_evidence_budget.report()?;
     let original_resident_state = f.runtime.agent_state().await?;
     f.runtime.runtime_db().transaction(|tx| {
         tx.execute("DELETE FROM agent_states WHERE agent_id='default'", [])?;
@@ -807,8 +791,6 @@ async fn child_no_state_terminal_preserves_preexisting_accepted_input_and_keeps_
         |row| row.get(0),
     )?;
     assert_eq!(queued, 1);
-    let after = f.runtime.inner.input_evidence_budget.report()?;
-    assert_eq!(after.pending, before.pending);
     Ok(())
 }
 #[cfg(holon_lib_test_shard = "a")]
@@ -935,7 +917,6 @@ pub(crate) async fn register_child_monitor_for_test(
     }
     let (start, started) = oneshot::channel();
     let (completed, done) = oneshot::channel();
-    let runner = source.runner_material()?;
     let producer = source.clone();
     let runtime = runtime.clone();
     let original = task.clone();
@@ -943,7 +924,6 @@ pub(crate) async fn register_child_monitor_for_test(
     let handle = tokio::spawn({
         let runtime = runtime.clone();
         async move {
-            let _runner = runner;
             if started.await.is_err() {
                 return;
             }
@@ -1274,9 +1254,19 @@ async fn child_current_entry_rejects_large_malformed_state_and_task_without_size
             record_limit: 65_536,
             byte_limit: 1024 * 1024,
         };
-        let prepared=f.runtime.runtime_db().transaction(|tx|{
-            let inventory=crate::runtime_db::child_task_terminal::discover_original_child_observers_tx(tx,&f.source,&request,&f.runtime.inner.input_evidence_budget)?;
-            crate::runtime_db::transitions::PreparedInputTransition::prepare_original_child_terminal_tx(tx,&f.source,&frozen,inventory,Vec::new(),None,&request,&f.runtime.inner.input_evidence_budget)
+        let prepared = f.runtime.runtime_db().transaction(|tx| {
+            let inventory =
+                crate::runtime_db::child_task_terminal::discover_original_child_observers_tx(
+                    tx, &f.source,
+                )?;
+            crate::runtime_db::transitions::PreparedInputTransition::prepare_original_child_terminal_tx(
+                tx,
+                &f.source,
+                &frozen,
+                inventory,
+                Vec::new(),
+                None,
+            )
         })?;
         let bad = format!("{{malformed{}", "x".repeat(1024 * 1024));
         f.runtime.runtime_db().transaction(|tx| {
@@ -1296,12 +1286,6 @@ async fn child_current_entry_rejects_large_malformed_state_and_task_without_size
             }
             Ok(())
         })?;
-        let before = f
-            .runtime
-            .inner
-            .input_evidence_budget
-            .report()?
-            .observed_bytes;
         let work = WorkDomainLoadRequest {
             capture: resident_work::WorkCaptureRequest::current(),
             record_limit: request.record_limit,
@@ -1328,15 +1312,6 @@ async fn child_current_entry_rejects_large_malformed_state_and_task_without_size
             "{table} must hit the typed resource gate before serde/SQLite JSON: {error:#}"
         );
         assert!(child_receipt(&f.runtime, &f.source)?.is_none());
-        assert_eq!(
-            f.runtime
-                .inner
-                .input_evidence_budget
-                .report()?
-                .observed_bytes,
-            before,
-            "failed temporary body view releases all guards"
-        );
     }
     Ok(())
 }
@@ -1375,12 +1350,6 @@ async fn child_receipt_large_nested_ack_still_requires_exact_scope_and_checksum(
             record_limit: 4096,
             byte_limit: 16 * 1024 * 1024,
         };
-        let before = f
-            .runtime
-            .inner
-            .input_evidence_budget
-            .report()?
-            .observed_bytes;
         let fresh = f
             .runtime
             .runtime_db()
@@ -1427,14 +1396,6 @@ async fn child_receipt_large_nested_ack_still_requires_exact_scope_and_checksum(
                 .downcast_ref::<TaskSnapshotError>()
                 .is_some_and(|error| matches!(error, TaskSnapshotError::ResourceExhausted(_)))),
             "{error:#}"
-        );
-        assert_eq!(
-            before,
-            f.runtime
-                .inner
-                .input_evidence_budget
-                .report()?
-                .observed_bytes
         );
         assert!(!f.source.is_durable_finished());
     }
@@ -1913,7 +1874,6 @@ async fn actual_creator_without_current_turn_keeps_child_terminal_partial_contra
     let (registration, lease, source) = runtime.admit_original_child_monitor(&task).await?;
     let (send, start) = oneshot::channel();
     let (completed, done) = oneshot::channel();
-    let runner = source.runner_material()?;
     let producer = source.clone();
     let monitor = runtime.clone();
     let original = task.clone();
@@ -1922,7 +1882,6 @@ async fn actual_creator_without_current_turn_keeps_child_terminal_partial_contra
     let delivery_id = spawned.delivery_id.clone();
     let monitor_detail = detail.clone();
     lease.attach(tokio::spawn(async move {
-        let _runner = runner;
         if start.await.is_err() {
             return;
         }
@@ -2088,27 +2047,6 @@ async fn actual_task_ack_cannot_change_partial_generation_under_an_original_chil
     // DB Current/sparse constructors use this same sealed source view validator,
     // so no second None-based DB comparison can authorize the stale producer.
     let keys = std::collections::BTreeSet::from([source.address().admitted.key.clone()]);
-    let material = runtime.runtime_db().transaction(|tx| {
-        crate::runtime_db::task_snapshot::task_maintenance_material_tx(
-            tx,
-            &source.address().scope,
-            &keys,
-        )
-    })?;
-    let request = crate::runtime_db::task_snapshot::TaskDomainLoadRequest {
-        recovery_at: None,
-        query: Default::default(),
-        capture: resident_task::TaskCaptureRequest::current(),
-        record_limit: 65_536,
-        byte_limit: 64 * 1024 * 1024,
-    };
-    let _guard = crate::runtime_db::command_task_terminal::charge_material(
-        &source.address().scope,
-        material.bytes,
-        material.records,
-        &request,
-        &runtime.inner.input_evidence_budget,
-    )?;
     let error = runtime
         .runtime_db()
         .transaction(|tx| {
@@ -2359,150 +2297,14 @@ async fn child_physical_retirement_hands_exact_durable_monitor_to_real_reload_wi
     lease.join().await?;
     assert!(source.observed_terminal().is_none());
     assert!(source.monitor_stage().is_some());
-    // A real small request must reject the native Task material before decode,
-    // keep the source responsibility, and release all temporary view guards.
-    let request = TaskDomainLoadRequest {
-        recovery_at: None,
-        query: Default::default(),
-        capture: resident_task::TaskCaptureRequest::current(),
-        record_limit: 1024,
-        byte_limit: 64 * 1024 * 1024,
-    };
-    let owned_before = runtime
-        .inner
-        .input_evidence_budget
-        .report()?
-        .scopes
-        .into_iter()
-        .find(|scope| scope.scope == source.address().scope)
-        .context("original scope budget absent")?
-        .owned;
     let observation = runtime.runtime_db().transaction(|tx| {
         crate::runtime_db::child_task_terminal::observe_original_child_monitor_recovery_handoff_tx(
-            tx,
-            &source,
-            &request,
-            &runtime.inner.input_evidence_budget,
+            tx, &source,
         )
     })?;
     drop(observation);
-    assert_eq!(
-        runtime
-            .inner
-            .input_evidence_budget
-            .report()?
-            .scopes
-            .into_iter()
-            .find(|scope| scope.scope == source.address().scope)
-            .context("original scope budget absent")?
-            .owned,
-        owned_before
-    );
     assert!(source.has_terminal_responsibility());
     assert!(child_receipt(&runtime, &source)?.is_none());
-    // The configured request exceeds the phase hard cap. Size one bad raw row
-    // so the DB's original full hard cap fits its raw material, but Host slots
-    // plus that same acquisition do not. Budget must win before JSON parsing.
-    let high = TaskDomainLoadRequest {
-        recovery_at: None,
-        query: Default::default(),
-        capture: resident_task::TaskCaptureRequest::current(),
-        record_limit: 131072,
-        byte_limit: 128 * 1024 * 1024,
-    };
-    assert!(runtime.inner.input_evidence_budget.limits().record_limit > 65_536);
-    let address_bytes = usize::try_from(super::input_evidence_budget::serialized_bytes(
-        source.address(),
-    )?)?;
-    let slots = (address_bytes + 512) * 8;
-    let (original_raw,raw_len,owner_bytes,coverage_bytes):(String,usize,usize,usize)=runtime.runtime_db().connection()?.query_row(
-        "SELECT t.payload_json,length(CAST(t.payload_json AS BLOB)),(SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST(status AS BLOB)) FROM agent_identities WHERE agent_id=?2),(SELECT length(CAST(coverage_json AS BLOB)) FROM task_domain_current WHERE agent_id=?2 AND identity_incarnation=?3) FROM tasks t WHERE task_id=?1",
-        rusqlite::params![task.id,parent_id,source.address().scope.identity_incarnation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
-    let maintenance = runtime.runtime_db().transaction(|tx| {
-        crate::runtime_db::task_snapshot::task_maintenance_material_tx(
-            tx,
-            &source.address().scope,
-            &std::collections::BTreeSet::from([source.address().admitted.key.clone()]),
-        )
-    })?;
-    let prefix = (owner_bytes + parent_id.len() + 256) * 8 + slots + maintenance.bytes
-        - raw_len * 8
-        + coverage_bytes * 8;
-    let bad_len = (64 * 1024 * 1024 - prefix) / 8;
-    assert!(prefix + bad_len * 8 <= 64 * 1024 * 1024);
-    assert!(
-        slots + prefix + bad_len * 8 > 64 * 1024 * 1024,
-        "separate fits must not share the full hard cap twice"
-    );
-    let bad_raw = format!("[{}", "x".repeat(bad_len - 1));
-    runtime.runtime_db().transaction(|tx| {
-        tx.execute(
-            "UPDATE tasks SET payload_json=?2 WHERE task_id=?1",
-            rusqlite::params![task.id, bad_raw],
-        )?;
-        Ok(())
-    })?;
-    let before = runtime
-        .inner
-        .input_evidence_budget
-        .report()?
-        .scopes
-        .into_iter()
-        .find(|scope| scope.scope == source.address().scope)
-        .context("original scope budget absent")?
-        .owned;
-    let direct = match runtime.runtime_db().transaction(|tx| {
-        crate::runtime_db::child_task_terminal::observe_original_child_monitor_recovery_handoff_tx(
-            tx,
-            &source,
-            &high,
-            &runtime.inner.input_evidence_budget,
-        )
-    }) {
-        Err(error) => error,
-        Ok(_) => anyhow::bail!("bad raw Task must be rejected"),
-    };
-    assert!(
-        direct.downcast_ref::<TaskSnapshotError>().is_none(),
-        "standalone DB raw gate fits before its malformed JSON: {direct:#}"
-    );
-    let combined = match runtime
-        .inner
-        .host_bridge
-        .as_ref()
-        .unwrap()
-        .handoff_original_child_monitor_recovery(&source, &high)
-        .await
-    {
-        Err(error) => error,
-        Ok(_) => anyhow::bail!("Host plus DB must exceed the single phase hard cap"),
-    };
-    assert!(
-        !(combined
-            .downcast_ref::<TaskSnapshotError>()
-            .is_some_and(|error| matches!(error, TaskSnapshotError::ResourceExhausted(_)))),
-        "{combined:#}"
-    );
-    assert_eq!(
-        runtime
-            .inner
-            .input_evidence_budget
-            .report()?
-            .scopes
-            .into_iter()
-            .find(|scope| scope.scope == source.address().scope)
-            .context("original scope budget absent")?
-            .owned,
-        before
-    );
-    assert!(source.has_terminal_responsibility());
-    runtime.runtime_db().transaction(|tx| {
-        tx.execute(
-            "UPDATE tasks SET payload_json=?2 WHERE task_id=?1",
-            rusqlite::params![task.id, original_raw],
-        )?;
-        Ok(())
-    })?;
     drop((resource_refresh, run_loop));
     tokio::time::timeout(Duration::from_secs(15), host.unload_runtime(&parent_id)).await?;
     assert!(

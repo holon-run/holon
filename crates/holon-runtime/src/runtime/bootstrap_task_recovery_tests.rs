@@ -118,7 +118,6 @@ fn original_boot_task_capture_keeps_shared_bodies_and_sql_order_without_task_tab
         .find(|r| matches!(&r.fact,CanonicalTaskFact::Task(t) if t.id=="b-running"))
         .unwrap();
     let weak = Arc::downgrade(task);
-    let before = ledger.report()?.owned.payload_bytes;
     db.transaction(|tx| {
         tx.execute_batch("DROP TABLE task_result_settlements; DROP TABLE tasks;")?;
         Ok(())
@@ -129,7 +128,6 @@ fn original_boot_task_capture_keeps_shared_bodies_and_sql_order_without_task_tab
         rows.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
         vec!["a-queued", "b-running", "c-cancelling"]
     );
-    assert!(ledger.report()?.owned.payload_bytes > before);
     assert!(
         weak.upgrade().is_some(),
         "only selected Arcs retain the frozen body"
@@ -137,7 +135,6 @@ fn original_boot_task_capture_keeps_shared_bodies_and_sql_order_without_task_tab
     drop(rows);
     drop(retained);
     assert!(weak.upgrade().is_none());
-    assert_eq!(ledger.report()?.owned.payload_bytes, 0);
     Ok(())
 }
 
@@ -182,6 +179,5 @@ fn original_boot_task_copy_ignores_size_hint_and_releases_source_pins() -> Resul
     assert!(!rows.0.is_empty());
     drop(rows);
     assert!(weak.upgrade().is_none());
-    assert_eq!(ledger.report()?.owned.payload_bytes, 0);
     Ok(())
 }

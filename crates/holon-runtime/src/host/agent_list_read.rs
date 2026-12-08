@@ -1,15 +1,11 @@
-//! Public roster products retain each original Agent acquisition through the wire.
+//! Public roster products assembled under each Agent's committed identity view.
 use super::*;
-use crate::{
-    diagnostics::resource_io::{self, ResourceReadMaterial},
-    runtime::agent_list_projection::{is_listed, AgentListUnavailable},
-};
+use crate::runtime::agent_list_projection::{is_listed, AgentListUnavailable};
 use std::ops::Deref;
 
 #[derive(Debug)]
 pub struct OwnedAgentListEntry {
     entry: AgentListEntry,
-    material: ResourceReadMaterial,
 }
 
 impl Deref for OwnedAgentListEntry {
@@ -69,7 +65,7 @@ impl IntoIterator for OwnedAgentListRead {
 
 struct FleetWire {
     bytes: Vec<u8>,
-    _materials: Vec<ResourceReadMaterial>,
+    _entries: Vec<OwnedAgentListEntry>,
 }
 
 impl AsRef<[u8]> for FleetWire {
@@ -80,63 +76,22 @@ impl AsRef<[u8]> for FleetWire {
 
 impl OwnedAgentListRead {
     #[cfg(test)]
-    pub(super) fn from_observer_entries(
-        entries: Vec<AgentListEntry>,
-        material: ResourceReadMaterial,
-    ) -> Result<Self> {
-        material.read(|| {
-            let mut owned = Vec::new();
-            for entry in entries {
-                crate::runtime_db::repositories::reserve_source_vec_slot(&mut owned)?;
-                owned.push(OwnedAgentListEntry {
-                    entry,
-                    material: material.clone(),
-                });
-            }
-            Ok(Self { entries: owned })
-        })
+    pub(super) fn from_observer_entries(entries: Vec<AgentListEntry>) -> Result<Self> {
+        let mut owned = Vec::with_capacity(entries.len());
+        for entry in entries {
+            owned.push(OwnedAgentListEntry { entry });
+        }
+        Ok(Self { entries: owned })
     }
 
     pub fn into_json_bytes(self) -> Result<tokio_util::bytes::Bytes> {
-        let Some(first) = self.entries.first() else {
+        if self.entries.is_empty() {
             return Ok(tokio_util::bytes::Bytes::from_static(b"[]"));
-        };
-        let mut size = self
-            .entries
-            .len()
-            .checked_add(1)
-            .context("roster framing overflow")?;
-        first.material.read(|| {
-            resource_io::charge_owned_payload(u64::try_from(size)?)?;
-            resource_io::charge_owned_metadata(
-                u64::try_from(std::mem::size_of::<FleetWire>() + 128)?,
-                1,
-            )?;
-            Ok(())
-        })?;
-        let mut materials = Vec::new();
-        for entry in &self.entries {
-            entry.material.read(|| {
-                let bytes = crate::runtime::input_evidence_budget::serialized_bytes(&entry.entry)?;
-                resource_io::charge_owned_payload(bytes)?;
-                size = size
-                    .checked_add(usize::try_from(bytes)?)
-                    .context("roster JSON size overflow")?;
-                crate::runtime_db::repositories::reserve_source_vec_slot(&mut materials)?;
-                materials.push(entry.material.clone());
-                Ok(())
-            })?;
         }
-        let mut bytes = vec![0; size];
-        let mut writer = std::io::Cursor::new(bytes.as_mut_slice());
-        serde_json::to_writer(&mut writer, &self)?;
-        anyhow::ensure!(
-            usize::try_from(writer.position())? == size,
-            "roster JSON size changed"
-        );
+        let bytes = serde_json::to_vec(&self)?;
         Ok(tokio_util::bytes::Bytes::from_owner(FleetWire {
             bytes,
-            _materials: materials,
+            _entries: self.entries,
         }))
     }
 }
@@ -160,21 +115,18 @@ impl RuntimeHost {
         db: &RuntimeDb,
     ) -> Result<OwnedAgentListRead> {
         db.check_read_scope()?;
-        let identities = self.inner.registry.agent_identity_reads(
-            &self.inner.input_evidence_budget,
-            |record| {
-                is_listed(record)
-                    && parent_agent_id.is_none_or(|parent| {
-                        record
-                            .lineage_parent_agent_id
-                            .as_deref()
-                            .or(record.parent_agent_id.as_deref())
-                            == Some(parent)
-                    })
-            },
-        )?;
-        let mut entries = Vec::new();
-        for (identity, material) in identities {
+        let identities = self.inner.registry.agent_identity_reads(|record| {
+            is_listed(record)
+                && parent_agent_id.is_none_or(|parent| {
+                    record
+                        .lineage_parent_agent_id
+                        .as_deref()
+                        .or(record.parent_agent_id.as_deref())
+                        == Some(parent)
+                })
+        })?;
+        let mut entries = Vec::with_capacity(identities.len());
+        for identity in identities {
             db.check_read_scope()?;
             let ((projection, observation), runtime) =
                 {
@@ -213,29 +165,19 @@ impl RuntimeHost {
                     };
                     (projection, runtime.cloned())
                 };
-            let entry = material.read(|| {
-                let mut entry = if let Some(runtime) = runtime {
-                    runtime.agent_list_entry_from_projection(&identity, &projection)?
-                } else {
-                    projection.to_entry(
-                        &identity,
-                        false,
-                        self.inner.registry.model_catalog().as_ref(),
-                        &self.config().default_agent_id,
-                    )?
-                };
-                entry.observation = Some(observation);
-                Ok(entry)
-            })?;
+            let mut entry = if let Some(runtime) = runtime {
+                runtime.agent_list_entry_from_projection(&identity, &projection)?
+            } else {
+                projection.to_entry(
+                    &identity,
+                    false,
+                    self.inner.registry.model_catalog().as_ref(),
+                    &self.config().default_agent_id,
+                )?
+            };
+            entry.observation = Some(observation);
             db.check_read_scope()?;
-            material.read(|| {
-                crate::runtime_db::repositories::reserve_source_vec_slot(&mut entries)?;
-                entries.push(OwnedAgentListEntry {
-                    entry,
-                    material: material.clone(),
-                });
-                Ok(())
-            })?;
+            entries.push(OwnedAgentListEntry { entry });
         }
         // Inventory is already ordered by its unique canonical ID.
         db.check_read_scope()?;

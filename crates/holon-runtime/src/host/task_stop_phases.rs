@@ -1,13 +1,7 @@
 //! Original Stop continuations keep their exact Input witness through publication.
 use super::*;
 use crate::{
-    runtime::{
-        input_evidence_budget::{
-            serialized_bytes, BudgetViewGuard, InputMemoryCategory, OwnedBytesEstimate,
-            PendingAdmission,
-        },
-        mutation_witness::MutationWitness,
-    },
+    runtime::mutation_witness::MutationWitness,
     runtime_db::{
         input_mutation_receipts::{
             InputMutationFamily, InputMutationResult, OriginalInputMutationAttempt,
@@ -19,10 +13,8 @@ use crate::{
     },
 };
 
-/// The internal continuation keeps its owned ACK charged across worker awaits.
 pub(crate) struct TaskStopMetadataPhaseRead {
     pub(crate) ack: Box<TaskStopPhaseAck>,
-    _material: Arc<BudgetViewGuard>,
 }
 impl RuntimeHostBridge {
     /// Called only by the already owned original Stop continuation. This does
@@ -53,26 +45,6 @@ impl RuntimeHost {
         );
         let ledger = &self.inner.input_evidence_budget;
         let limits = ledger.limits();
-        let selector_bytes = serialized_bytes(&request.capture.required_keys)?
-            .checked_mul(8)
-            .context("Stop request material overflow")?;
-
-        let _selectors = ledger.register_owned_bytes(
-            scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: selector_bytes,
-            },
-        )?;
-        let _prepared = ledger.register_owned_bytes(
-            scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: prepared.owned_payload_bytes()?,
-                metadata_estimate_bytes: serialized_bytes(prepared.descriptor())?,
-            },
-        )?;
         let scope = scope.clone();
         let mut reservations = self
             .reserve_mutation_scopes(&[(scope.agent_id.clone(), scope.identity_incarnation)])
@@ -128,14 +100,6 @@ impl RuntimeHost {
             prepared,
             Utc::now(),
         )?;
-        let _decorated = ledger.register_owned_bytes(
-            &scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: prepared.owned_payload_bytes()?,
-                metadata_estimate_bytes: 0,
-            },
-        )?;
         let work_request = WorkDomainLoadRequest {
             capture: crate::runtime::resident_work::WorkCaptureRequest::current(),
             record_limit: usize::try_from(limits.record_limit)?,
@@ -146,51 +110,18 @@ impl RuntimeHost {
                     .context("Stop Work limits overflow")?,
             )?,
         };
-        let mut pending = Vec::new();
-        for message in prepared.pending_messages()? {
-            match ledger.reserve_pending(&scope, &message.id, serialized_bytes(&message.body)?) {
-                Ok(PendingAdmission::Reserved(ticket)) => pending.push((ledger.clone(), ticket)),
-                Ok(PendingAdmission::ExistingAccepted) => {}
-                Err(error) => {
-                    for (ledger, ticket) in &pending {
-                        ledger.definitely_not_committed(ticket)?;
-                    }
-                    return Err(error.into());
-                }
-            }
-        }
         let operation_id = prepared.descriptor().command_nonce().to_owned();
-        let pending_cleanup = pending.clone();
-        let witness = match MutationWitness::input_mutation(
+        let witness = MutationWitness::input_mutation(
             operation_id.clone(),
             OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
-            pending,
-        )
-        .and_then(|witness| witness.with_input_runtime(runtime_facts))
-        .and_then(|witness| witness.with_task_stop_parent_observation(&reservations[0], &prepared))
-        {
-            Ok(witness) => witness,
-            Err(error) => {
-                for (ledger, ticket) in &pending_cleanup {
-                    ledger.definitely_not_committed(ticket)?;
-                }
-                return Err(error);
-            }
-        };
-        if let Err(error) = MutationReservation::begin_all_with_witness(
+        )?
+        .with_input_runtime(runtime_facts)?
+        .with_task_stop_parent_observation(&reservations[0], &prepared)?;
+        MutationReservation::begin_all_with_witness(
             &mut reservations,
             operation_id,
             witness.clone(),
-        ) {
-            witness.release_pending_not_committed(false)?;
-            return Err(error.into());
-        }
-        if let Err(error) = witness.mark_pending_started() {
-            witness.finish_original_attempt();
-            witness.release_pending_not_committed(false)?;
-            MutationReservation::definitely_not_committed_all(&mut reservations)?;
-            return Err(error);
-        }
+        )?;
         let result = self
             .runtime_db()
             .transitions_in_scope(&scope)
@@ -212,42 +143,24 @@ impl RuntimeHost {
                 if crate::runtime_db::persistence_certainty(&error)
                     == Some(crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted)
                 {
-                    witness.release_pending_not_committed(false)?;
                     MutationReservation::definitely_not_committed_all(&mut reservations)?;
-                } else {
-                    witness.mark_pending_unknown()?;
                 }
                 return Err(error);
             }
         };
-        let (receipt, _actual_material, fault) = match execution {
+        let (receipt, fault) = match execution {
             InputMutationExecution::Committed { value, receipt } => {
                 witness.mark_original_input_receipt_pending(&receipt, false)?;
-                (
-                    receipt,
-                    value.effects.task_material_budget_views,
-                    value.effects.fault,
-                )
+                (receipt, value.effects.fault)
             }
-            InputMutationExecution::Replayed {
-                receipt,
-                _material_budget_views,
-            } => {
+            InputMutationExecution::Replayed { receipt } => {
                 witness.mark_original_input_receipt_pending(&receipt, true)?;
-                (receipt, _material_budget_views, None)
+                (receipt, None)
             }
         };
         let InputMutationResult::TaskStopPhase { ack } = &receipt.outcome.result else {
             bail!("Host Stop ACK has another result family")
         };
-        let result_guard = ledger.register_owned_bytes(
-            &scope,
-            InputMemoryCategory::Pins,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: serialized_bytes(ack.as_ref())?,
-            },
-        )?;
         // Fresh receipt resolution seals all actual partial domains and records
         // Known synchronously, before cancellation can interrupt publication.
         crate::runtime::input_recovery::resolve_input_recovery_with_queries(
@@ -258,10 +171,7 @@ impl RuntimeHost {
             &RuntimeModelCatalog::from_config(&self.config()),
             task_queries.as_slice(),
         )?;
-        let result = TaskStopMetadataPhaseRead {
-            ack: ack.clone(),
-            _material: result_guard,
-        };
+        let result = TaskStopMetadataPhaseRead { ack: ack.clone() };
         if fault == Some(crate::runtime_db::transitions::TransitionFaultPoint::BeforeCacheUpdate) {
             bail!("original Stop phase committed but publication requires reconciliation");
         }

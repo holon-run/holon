@@ -61,7 +61,6 @@ impl RuntimeMutation {
         if prior.terminal.is_some() || !prior.external_side_effect_possible {
             return Ok(None);
         }
-        crate::diagnostics::resource_io::admit_cloned_value(prior)?;
         Ok(Some(prior.clone()))
     }
 
@@ -139,7 +138,6 @@ impl RuntimeMutation {
             prior,
             possible,
             tool_call_id,
-            &self.runtime.inner.input_evidence_budget,
         )?;
         self.commit_prepared_evidence(prepared, None).await?;
         let (kind, recovery_policy) = if possible {

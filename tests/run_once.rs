@@ -111,7 +111,6 @@ impl AgentProvider for TokenReportingProvider {
     async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "token counted result".into(),
             }],
@@ -139,7 +138,6 @@ impl AgentProvider for DelayedProvider {
         }
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: if call == 0 {
                     "initial result".into()
@@ -269,7 +267,6 @@ impl AgentProvider for WorkItemDeliverySummaryProvider {
         if request.tools.is_empty() {
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "Implemented broad prompt/context snapshot coverage, then fixed annotation warnings in a later continuation. Verification: focused tests passed.".into(),
                 }],
@@ -292,7 +289,6 @@ impl AgentProvider for WorkItemDeliverySummaryProvider {
         if *self.after_completion.lock().await {
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "Fixed two test annotation issues.".into(),
                 }],
@@ -310,7 +306,6 @@ impl AgentProvider for WorkItemDeliverySummaryProvider {
             *self.after_completion.lock().await = true;
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::Text {
                         text: "Implemented broad prompt/context snapshot coverage".into(),
@@ -360,7 +355,6 @@ impl AgentProvider for WorkItemDeliverySummaryProvider {
 
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 100,
@@ -507,7 +501,6 @@ impl AgentProvider for FileEditingProvider {
         if *calls == 1 {
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::ToolUse {
                         id: "patch-1".into(),
@@ -541,7 +534,6 @@ impl AgentProvider for FileEditingProvider {
 
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "file tools complete".into(),
             }],
@@ -601,7 +593,6 @@ impl AgentProvider for MultiMutatingToolsProvider {
         if *calls == 1 {
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::ToolUse {
                         id: "patch-1".into(),
@@ -643,7 +634,6 @@ impl AgentProvider for MultiMutatingToolsProvider {
 
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "multiple mutating tools complete".into(),
             }],
@@ -726,7 +716,6 @@ impl AgentProvider for TerminalDeliveryProvider {
         match *calls {
             1 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::ToolUse {
                         id: "patch-1".into(),
@@ -758,7 +747,6 @@ impl AgentProvider for TerminalDeliveryProvider {
             }),
             2 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::Text {
                         text: "Perfect! All tests pass. Let me create a summary document of what was changed:".into(),
@@ -819,7 +807,6 @@ impl AgentProvider for SleepOnlyTerminalProvider {
         match *calls {
             1 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "patch-1".into(),
                     name: "ApplyPatch".into(),
@@ -839,7 +826,6 @@ impl AgentProvider for SleepOnlyTerminalProvider {
             }),
             2 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "sleep-1".into(),
                     name: "Sleep".into(),
@@ -871,7 +857,6 @@ impl AgentProvider for EmptyTerminalDeliveryProvider {
         match *calls {
             1 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::ToolUse {
                         id: "patch-1".into(),
@@ -903,7 +888,6 @@ impl AgentProvider for EmptyTerminalDeliveryProvider {
             }),
             2 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::Text {
                         text: "Verification is done. I'll package the final answer now.".into(),
@@ -1028,7 +1012,6 @@ impl AgentProvider for SleepTaskProvider {
             assert!(request.tools.iter().any(|tool| tool.name == "WaitFor"));
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "task-1".into(),
                     name: "Sleep".into(),
@@ -1051,7 +1034,6 @@ impl AgentProvider for SleepTaskProvider {
 
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "sleep finished".into(),
             }],
@@ -1113,7 +1095,6 @@ impl AgentProvider for CommandTaskProvider {
             assert!(request.tools.iter().any(|tool| tool.name == "ExecCommand"));
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "task-1".into(),
                     name: "ExecCommand".into(),
@@ -1140,7 +1121,6 @@ impl AgentProvider for CommandTaskProvider {
 
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "command task queued".into(),
             }],
@@ -1379,7 +1359,6 @@ impl AgentProvider for DelegatedRunOnceProvider {
             sleep(Duration::from_millis(100)).await;
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "child delegated result".into(),
                 }],
@@ -1398,7 +1377,6 @@ impl AgentProvider for DelegatedRunOnceProvider {
         match *parent_calls {
             1 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "task-1".into(),
                     name: "InvokeAgent".into(),
@@ -1422,7 +1400,6 @@ impl AgentProvider for DelegatedRunOnceProvider {
             }),
             _ => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "parent final result".into(),
                 }],
@@ -1455,7 +1432,6 @@ impl AgentProvider for TwoRoundProvider {
             assert!(request.tools.iter().any(|tool| tool.name == "GetAgent"));
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "tool-1".into(),
                     name: "GetAgent".into(),
@@ -1474,7 +1450,6 @@ impl AgentProvider for TwoRoundProvider {
         }
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "two rounds complete".into(),
             }],
@@ -1694,7 +1669,6 @@ impl AgentProvider for BudgetWarningCheckProvider {
             // injected on round 2 via the runtime_reminder projection path.
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "exec-1".into(),
                     name: "ExecCommand".into(),
@@ -1726,7 +1700,6 @@ impl AgentProvider for BudgetWarningCheckProvider {
         };
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text { text: text.into() }],
             stop_reason: None,
             input_tokens: 50,
@@ -1757,7 +1730,6 @@ impl AgentProvider for WorktreeTaskProvider {
         if request.tools.is_empty() {
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "worktree subagent finished".into(),
                 }],
@@ -1776,7 +1748,6 @@ impl AgentProvider for WorktreeTaskProvider {
         if *calls == 1 {
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "task-1".into(),
                     name: "InvokeAgent".into(),
@@ -1802,7 +1773,6 @@ impl AgentProvider for WorktreeTaskProvider {
 
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "worktree task queued".into(),
             }],

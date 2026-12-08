@@ -35,10 +35,6 @@ fn result_with_source(id: &str, owner: &str, source: &str) -> BriefRecord {
 
 #[test]
 fn completion_existing_source_reuses_scope_without_state_redecode() -> Result<()> {
-    use crate::{
-        diagnostics::resource_io::ResourceReadMaterial,
-        runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    };
     let (_dir, db) = fresh()?;
     db.transaction(|tx| {
         insert_qualified_work(tx, &work("scope-work", WorkItemState::Completed))?;
@@ -61,18 +57,11 @@ fn completion_existing_source_reuses_scope_without_state_redecode() -> Result<()
         )?;
         let scope = scope();
         let read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
-        let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-        let header = (scope.agent_id.len() as u64 + 256) * 8;
-        let material = ResourceReadMaterial::with_test_limits(&ledger, &scope, header, 64)?;
         let selected = BTreeSet::from([head.id.clone()]);
         let key = InputEvidenceKey::new(InputEvidenceFamily::Brief, &head.id);
-        {
-            let _phase = material.enter();
-            assert!(completion_source_observations_with_scope_tx(
-                tx, &scope, &selected, &key, Some(&read),
-            )?.is_empty());
-        }
-        assert_eq!(material.finish()?, (header, 64));
+        assert!(completion_source_observations_with_scope_tx(
+            tx, &scope, &selected, &key, Some(&read),
+        )?.is_empty());
         tx.execute(
             "UPDATE transcript_entries SET payload_json=json_set(payload_json,'$.data.text','raw replacement') WHERE evidence_id=?1",
             [&source.id],
@@ -259,7 +248,13 @@ fn read_only_preparation_loads_fixed_completion_heads_without_writer_backfill() 
     let request = input_request(&["a-head", "z-head"]);
     let InputEvidenceBootstrapSnapshot::Current(snapshot) = db.read_for_preparation(|tx| {
         let read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
-        load_input_evidence_with_scope_read_tx(tx, &scope, request.borrowed(), false, read)
+        load_input_evidence_with_scope_read_tx(
+            tx,
+            &scope,
+            request.borrowed(),
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+            read,
+        )
     })?
     else {
         anyhow::bail!("fixture unexpectedly retired");
@@ -267,12 +262,6 @@ fn read_only_preparation_loads_fixed_completion_heads_without_writer_backfill() 
     let captured = snapshot.resident.capture_for_request(&request)?;
     assert_eq!(captured.records.len(), 2);
     assert_eq!(captured.completion_source_observations.len(), 2);
-    let aliases: i64 = db.connection()?.query_row(
-        "SELECT COUNT(*) FROM input_evidence_current WHERE agent_id=?1",
-        [&scope.agent_id],
-        |r| r.get(0),
-    )?;
-    assert_eq!(aliases, 0);
     Ok(())
 }
 

@@ -98,13 +98,10 @@ async fn actual_child_terminal_task_baseline_has_zero_writer_load_and_full_ack_o
         .context("registered Task root missing")?;
     // ACK recovery selects the frozen command's install keys plus live roles,
     // not the expanded preparation request used to trigger the reader miss.
-    let oracle_queries = parent.inner.task_queries.snapshot(
-        &run.source.address().scope,
-        before.token.owner_epoch,
-        &parent.inner.input_evidence_budget,
-        request.record_limit,
-        request.byte_limit,
-    )?;
+    let oracle_queries = parent
+        .inner
+        .task_queries
+        .snapshot(&run.source.address().scope, before.token.owner_epoch)?;
     let mut oracle_request = request.clone();
     oracle_request.query = oracle_queries.selection.clone();
     oracle_request.capture = TaskCaptureRequest::current();

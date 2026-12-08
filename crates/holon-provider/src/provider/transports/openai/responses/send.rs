@@ -2,12 +2,12 @@ use super::super::*;
 use super::compaction::error_status;
 use super::parse::{
     parse_native_web_search_response_with_transport_state,
-    parse_openai_response_with_transport_state, read_openai_streaming_response_with_material,
+    parse_openai_response_with_transport_state, read_openai_streaming_response,
 };
 
 type OpenAiResponsesParseFn = fn(Value) -> Result<ParsedOpenAiResponse>;
 
-pub(in super::super) async fn send_openai_responses_request(
+pub async fn send_openai_responses_request(
     client: &Client,
     url: String,
     body: Value,
@@ -18,7 +18,7 @@ pub(in super::super) async fn send_openai_responses_request(
     model_ref: &str,
     dispatch_guard: Option<&dyn ProviderDispatchGuard>,
 ) -> Result<ParsedOpenAiResponse> {
-    send_openai_responses_request_with_material(
+    send_openai_responses_request_and_parse(
         client,
         url,
         body,
@@ -28,34 +28,6 @@ pub(in super::super) async fn send_openai_responses_request(
         provider,
         model_ref,
         dispatch_guard,
-        &Default::default(),
-    )
-    .await
-}
-
-pub async fn send_openai_responses_request_with_material(
-    client: &Client,
-    url: String,
-    body: Value,
-    headers: Vec<(&str, String)>,
-    trace: Option<&ProviderHttpTrace>,
-    agent_id: Option<&str>,
-    provider: &str,
-    model_ref: &str,
-    dispatch_guard: Option<&dyn ProviderDispatchGuard>,
-    material: &crate::provider::ProviderRequestMaterial,
-) -> Result<ParsedOpenAiResponse> {
-    send_openai_responses_request_with_material_and_parse(
-        client,
-        url,
-        body,
-        headers,
-        trace,
-        agent_id,
-        provider,
-        model_ref,
-        dispatch_guard,
-        material,
         parse_openai_response_with_transport_state,
     )
     .await
@@ -76,7 +48,7 @@ pub(in super::super) async fn send_native_web_search_request(
     model_ref: &str,
     dispatch_guard: Option<&dyn ProviderDispatchGuard>,
 ) -> Result<ParsedOpenAiResponse> {
-    send_openai_responses_request_with_material_and_parse(
+    send_openai_responses_request_and_parse(
         client,
         url,
         body,
@@ -86,13 +58,12 @@ pub(in super::super) async fn send_native_web_search_request(
         provider,
         model_ref,
         dispatch_guard,
-        &Default::default(),
         parse_native_web_search_response_with_transport_state,
     )
     .await
 }
 
-async fn send_openai_responses_request_with_material_and_parse(
+async fn send_openai_responses_request_and_parse(
     client: &Client,
     url: String,
     body: Value,
@@ -102,25 +73,20 @@ async fn send_openai_responses_request_with_material_and_parse(
     provider: &str,
     model_ref: &str,
     dispatch_guard: Option<&dyn ProviderDispatchGuard>,
-    material: &crate::provider::ProviderRequestMaterial,
     parse: OpenAiResponsesParseFn,
 ) -> Result<ParsedOpenAiResponse> {
     let result: Result<ParsedOpenAiResponse> = async {
-        let request_trace = trace
-            .map(|trace| {
-                trace.begin_request_with_material(
-                    agent_id,
-                    provider,
-                    Some(model_ref),
-                    url.as_str(),
-                    "responses",
-                    &headers,
-                    &body,
-                    material,
-                )
-            })
-            .transpose()?
-            .flatten();
+        let request_trace = trace.and_then(|trace| {
+            trace.begin_request(
+                agent_id,
+                provider,
+                Some(model_ref),
+                url.as_str(),
+                "responses",
+                &headers,
+                &body,
+            )
+        });
         let mut request = client.post(&url).header("content-type", "application/json");
         for (name, value) in headers {
             request = request.header(name, value);
@@ -128,7 +94,7 @@ async fn send_openai_responses_request_with_material_and_parse(
 
         let request_started_at = chrono::Utc::now();
         let response = send_openai_request(
-            request.body(material.json_bytes(&body)?),
+            request.body(serde_json::to_vec(&body)?),
             "OpenAI-style request failed",
             "request_send",
             provider,
@@ -150,7 +116,7 @@ async fn send_openai_responses_request_with_material_and_parse(
         if !response.status().is_success() {
             let status = response.status();
             let retry_after = parse_retry_after(response.headers());
-            let body = read_error_response_body(response, request_trace.as_ref(), material).await?;
+            let body = read_error_response_body(response, request_trace.as_ref()).await?;
             return Err(crate::provider::retry::set_provider_transport_streaming(
                 classify_status_error_with_trace(
                     "OpenAI-style request failed",
@@ -167,41 +133,33 @@ async fn send_openai_responses_request_with_material_and_parse(
             ));
         }
 
-        let body =
-            match tokio::time::timeout(response_body_timeout(), material.response_text(response))
-                .await
-            {
-                Ok(Ok(text)) => text,
-                Ok(Err(error)) => {
-                    let error = match error.downcast::<reqwest::Error>() {
-                        Ok(error) => error,
-                        Err(error) => return Err(material.hold_error(error)),
-                    };
-                    return Err(classify_reqwest_transport_error_with_trace(
-                        "OpenAI-style response body failed",
-                        "response_body",
-                        provider,
-                        Some(model_ref),
-                        Some(url.as_str()),
-                        error,
-                        request_trace.as_ref(),
-                    ));
-                }
-                Err(_elapsed) => {
-                    return Err(timeout_transport_error_with_trace(
-                        "OpenAI-style response body read timed out",
-                        "response_body",
-                        provider,
-                        Some(model_ref),
-                        Some(url.as_str()),
-                        format!("timed out after {:?}", response_body_timeout()),
-                        request_trace.as_ref(),
-                    ));
-                }
-            };
+        let body = match tokio::time::timeout(response_body_timeout(), response.text()).await {
+            Ok(Ok(text)) => text,
+            Ok(Err(error)) => {
+                return Err(classify_reqwest_transport_error_with_trace(
+                    "OpenAI-style response body failed",
+                    "response_body",
+                    provider,
+                    Some(model_ref),
+                    Some(url.as_str()),
+                    error,
+                    request_trace.as_ref(),
+                ));
+            }
+            Err(_elapsed) => {
+                return Err(timeout_transport_error_with_trace(
+                    "OpenAI-style response body read timed out",
+                    "response_body",
+                    provider,
+                    Some(model_ref),
+                    Some(url.as_str()),
+                    format!("timed out after {:?}", response_body_timeout()),
+                    request_trace.as_ref(),
+                ));
+            }
+        };
         let response_body_completed_at = chrono::Utc::now();
         trace_response_body(request_trace.as_ref(), &body);
-        material.read(|| crate::resource_io::admit_json_payload(&body))?;
         let parsed: Value = serde_json::from_str(&body)
             .map_err(|error| invalid_response_error("invalid OpenAI-style JSON", error))?;
         let parsed = parse(parsed)?;
@@ -243,9 +201,7 @@ pub(in super::super) async fn retry_openai_responses_with_lossless_replay(
     {
         return Err(error);
     }
-    let Some((fallback_body, fallback_provider_input)) =
-        plan.material.cloned(&plan.fallback_replay)?
-    else {
+    let Some((fallback_body, fallback_provider_input)) = plan.fallback_replay.clone() else {
         return Err(error).with_context(|| {
             format!(
                 "OpenAI Responses continuation failed and Holon refused provider-window replay because it would lose {}",
@@ -263,7 +219,7 @@ pub(in super::super) async fn retry_openai_responses_with_lossless_replay(
         continuation.fallback_reason = Some("previous_response_id_rejected".into());
         continuation.server_side_context_may_be_lost = None;
     }
-    let mut stable_shape = plan.material.cloned(&fallback_body)?;
+    let mut stable_shape = fallback_body.clone();
     if let Some(object) = stable_shape.as_object_mut() {
         object.remove("input");
         object.remove("previous_response_id");
@@ -274,7 +230,7 @@ pub(in super::super) async fn retry_openai_responses_with_lossless_replay(
         final_provider_input,
         diagnostics,
     ));
-    send_openai_responses_request_with_material(
+    send_openai_responses_request(
         client,
         url,
         fallback_body,
@@ -284,7 +240,6 @@ pub(in super::super) async fn retry_openai_responses_with_lossless_replay(
         provider,
         model_ref,
         dispatch_guard,
-        &plan.material,
     )
     .await
 }
@@ -300,7 +255,7 @@ pub(in super::super) async fn send_openai_responses_streaming_request(
     model_ref: &str,
     dispatch_guard: Option<&dyn ProviderDispatchGuard>,
 ) -> Result<ParsedOpenAiResponse> {
-    send_openai_responses_streaming_request_with_material(
+    send_openai_responses_streaming_request_ref(
         client,
         url,
         &body,
@@ -310,12 +265,11 @@ pub(in super::super) async fn send_openai_responses_streaming_request(
         provider,
         model_ref,
         dispatch_guard,
-        &Default::default(),
     )
     .await
 }
 
-pub async fn send_openai_responses_streaming_request_with_material(
+pub async fn send_openai_responses_streaming_request_ref(
     client: &Client,
     url: String,
     body: &Value,
@@ -325,9 +279,8 @@ pub async fn send_openai_responses_streaming_request_with_material(
     provider: &str,
     model_ref: &str,
     dispatch_guard: Option<&dyn ProviderDispatchGuard>,
-    material: &crate::provider::ProviderRequestMaterial,
 ) -> Result<ParsedOpenAiResponse> {
-    send_openai_responses_streaming_request_with_material_and_parse(
+    send_openai_responses_streaming_request_and_parse(
         client,
         url,
         body,
@@ -337,7 +290,6 @@ pub async fn send_openai_responses_streaming_request_with_material(
         provider,
         model_ref,
         dispatch_guard,
-        material,
         parse_openai_response_with_transport_state,
     )
     .await
@@ -359,7 +311,7 @@ pub(in super::super) async fn send_native_web_search_streaming_request(
     model_ref: &str,
     dispatch_guard: Option<&dyn ProviderDispatchGuard>,
 ) -> Result<ParsedOpenAiResponse> {
-    send_openai_responses_streaming_request_with_material_and_parse(
+    send_openai_responses_streaming_request_and_parse(
         client,
         url,
         &body,
@@ -369,13 +321,12 @@ pub(in super::super) async fn send_native_web_search_streaming_request(
         provider,
         model_ref,
         dispatch_guard,
-        &Default::default(),
         parse_native_web_search_response_with_transport_state,
     )
     .await
 }
 
-async fn send_openai_responses_streaming_request_with_material_and_parse(
+async fn send_openai_responses_streaming_request_and_parse(
     client: &Client,
     url: String,
     body: &Value,
@@ -385,25 +336,20 @@ async fn send_openai_responses_streaming_request_with_material_and_parse(
     provider: &str,
     model_ref: &str,
     dispatch_guard: Option<&dyn ProviderDispatchGuard>,
-    material: &crate::provider::ProviderRequestMaterial,
     parse: OpenAiResponsesParseFn,
 ) -> Result<ParsedOpenAiResponse> {
     let result: Result<ParsedOpenAiResponse> = async {
-        let request_trace = trace
-            .map(|trace| {
-                trace.begin_request_with_material(
-                    agent_id,
-                    provider,
-                    Some(model_ref),
-                    url.as_str(),
-                    "responses_streaming",
-                    &headers,
-                    &body,
-                    material,
-                )
-            })
-            .transpose()?
-            .flatten();
+        let request_trace = trace.and_then(|trace| {
+            trace.begin_request(
+                agent_id,
+                provider,
+                Some(model_ref),
+                url.as_str(),
+                "responses_streaming",
+                &headers,
+                &body,
+            )
+        });
         let mut request = client
             .post(&url)
             .header("content-type", "application/json")
@@ -423,7 +369,7 @@ async fn send_openai_responses_streaming_request_with_material_and_parse(
             RequestDeadline::TextStream
         };
         let response = send_openai_request(
-            request.body(material.json_bytes(body)?),
+            request.body(serde_json::to_vec(body)?),
             "OpenAI-style streaming request failed",
             "streaming_request_send",
             provider,
@@ -445,7 +391,7 @@ async fn send_openai_responses_streaming_request_with_material_and_parse(
         if !response.status().is_success() {
             let status = response.status();
             let retry_after = parse_retry_after(response.headers());
-            let body = read_error_response_body(response, request_trace.as_ref(), material).await?;
+            let body = read_error_response_body(response, request_trace.as_ref()).await?;
             return Err(crate::provider::retry::set_provider_transport_streaming(
                 classify_status_error_with_trace(
                     if provider == "openai-codex" {
@@ -468,18 +414,11 @@ async fn send_openai_responses_streaming_request_with_material_and_parse(
 
         // Allow the bounded image payload in both output-item and terminal events.
         let image_stream_limit = generates_image.then_some(96 * 1024 * 1024);
-        let terminal_response = read_openai_streaming_response_with_material(
-            response,
-            request_trace.as_ref(),
-            image_stream_limit,
-            material,
-        )
-        .await?;
+        let terminal_response =
+            read_openai_streaming_response(response, request_trace.as_ref(), image_stream_limit)
+                .await?;
         let response_body_completed_at = chrono::Utc::now();
-        let parsed = material.read(|| {
-            crate::resource_io::admit_serialized_value(&terminal_response)?;
-            parse(terminal_response)
-        })?;
+        let parsed = parse(terminal_response)?;
         let parse_completed_at = chrono::Utc::now();
         Ok(parsed
             .with_provider_request_id(provider_request_id)

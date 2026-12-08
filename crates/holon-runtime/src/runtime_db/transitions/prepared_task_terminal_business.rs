@@ -1,8 +1,6 @@
 //! Shared original Task terminal business projection; this helper grants no producer authority.
 use super::*;
-use crate::runtime::input_evidence_budget::{BudgetViewGuard, InputEvidenceBudgetLedger};
-use crate::runtime_db::{command_task_terminal as producer, task_snapshot as tasks};
-use std::sync::Arc;
+use crate::runtime_db::command_task_terminal as producer;
 
 pub(super) fn project_original_terminal_business_tx(
     tx: &Transaction<'_>,
@@ -15,75 +13,6 @@ pub(super) fn project_original_terminal_business_tx(
     no_op: bool,
     task_will_change: bool,
     event_kind: &'static str,
-    request: &tasks::TaskDomainLoadRequest,
-    ledger: &InputEvidenceBudgetLedger,
-    guards: &mut Vec<Arc<BudgetViewGuard>>,
-) -> Result<(TaskTransitionCommand, Option<(String, String)>)> {
-    project_original_terminal_business_inner_tx(
-        tx,
-        scope,
-        task,
-        message,
-        at,
-        fault,
-        mode,
-        no_op,
-        task_will_change,
-        event_kind,
-        request,
-        ledger,
-        guards,
-        None,
-    )
-}
-pub(super) fn project_original_child_business_using_phase_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    task: crate::types::TaskRecord,
-    message: Option<&crate::types::MessageEnvelope>,
-    at: chrono::DateTime<Utc>,
-    fault: Option<TransitionFaultPoint>,
-    mode: producer::CommandTaskTerminalInstallMode,
-    no_op: bool,
-    task_will_change: bool,
-    event_kind: &'static str,
-    request: &tasks::TaskDomainLoadRequest,
-    ledger: &InputEvidenceBudgetLedger,
-    guards: &mut Vec<Arc<BudgetViewGuard>>,
-    phase: &mut crate::runtime_db::task_status_metadata::PhaseMaterial<'_>,
-) -> Result<(TaskTransitionCommand, Option<(String, String)>)> {
-    project_original_terminal_business_inner_tx(
-        tx,
-        scope,
-        task,
-        message,
-        at,
-        fault,
-        mode,
-        no_op,
-        task_will_change,
-        event_kind,
-        request,
-        ledger,
-        guards,
-        Some(phase),
-    )
-}
-pub(super) fn project_original_terminal_business_inner_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    task: crate::types::TaskRecord,
-    message: Option<&crate::types::MessageEnvelope>,
-    at: chrono::DateTime<Utc>,
-    fault: Option<TransitionFaultPoint>,
-    mode: producer::CommandTaskTerminalInstallMode,
-    no_op: bool,
-    task_will_change: bool,
-    event_kind: &'static str,
-    request: &tasks::TaskDomainLoadRequest,
-    ledger: &InputEvidenceBudgetLedger,
-    guards: &mut Vec<Arc<BudgetViewGuard>>,
-    mut phase: Option<&mut crate::runtime_db::task_status_metadata::PhaseMaterial<'_>>,
 ) -> Result<(TaskTransitionCommand, Option<(String, String)>)> {
     let mut command = TaskTransitionCommand {
         agent_id: scope.agent_id.clone(),
@@ -113,44 +42,7 @@ pub(super) fn project_original_terminal_business_inner_tx(
     }
     let mut requested = None;
     if mode == producer::CommandTaskTerminalInstallMode::Current && !no_op {
-        let (state, state_guard) = if let Some(phase) = phase.as_deref_mut() {
-            let raw:usize=tx.query_row("SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+COALESCE(length(CAST(current_run_id AS BLOB)),0) FROM agent_states WHERE agent_id=?1",[&scope.agent_id],|row|row.get(0))?;
-            let raw_bytes = raw
-                .checked_add(256)
-                .and_then(|n| n.checked_mul(8))
-                .context("child prepared State bytes overflow")?;
-            guards.push(producer::charge_material(
-                scope,
-                raw_bytes,
-                8,
-                &phase.remaining()?,
-                ledger,
-            )?);
-            phase.include(raw_bytes, 8)?;
-            let nodes: usize = tx.query_row(
-                "SELECT COUNT(*) FROM agent_states s,json_tree(s.payload_json) WHERE s.agent_id=?1",
-                [&scope.agent_id],
-                |row| row.get(0),
-            )?;
-            let node_records = nodes
-                .checked_mul(8)
-                .context("child prepared State nodes overflow")?;
-            let node_bytes = node_records
-                .checked_mul(256)
-                .context("child prepared State node bytes overflow")?;
-            guards.push(producer::charge_material(
-                scope,
-                node_bytes,
-                node_records,
-                &phase.remaining()?,
-                ledger,
-            )?);
-            phase.include(node_bytes, node_records)?;
-            producer::read_original_state_tx(tx, scope, &phase.remaining()?, ledger)?
-        } else {
-            producer::read_original_state_tx(tx, scope, request, ledger)?
-        };
-        guards.push(state_guard);
+        let state = producer::read_original_state_tx(tx, scope)?;
         let mut next = state.clone();
         // Same projection as the original reducer: this producer cannot
         // clear another dispatch's run or wake an administratively stopped owner.
@@ -170,27 +62,6 @@ pub(super) fn project_original_terminal_business_inner_tx(
                     "task_detail".into(),
                     serde_json::to_value(&command.task.detail)?,
                 );
-            }
-            let bytes: usize = tx.query_row("SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM queue_entries WHERE message_id=?1),0)", [&message.id], |r| r.get(0))?;
-            let remaining = phase.as_ref().map(|phase| phase.remaining()).transpose()?;
-            guards.push(producer::charge_material(
-                scope,
-                bytes
-                    .checked_add(512)
-                    .and_then(|n| n.checked_mul(8))
-                    .context("Command queue material overflow")?,
-                8,
-                remaining.as_ref().unwrap_or(request),
-                ledger,
-            )?);
-            if let Some(phase) = phase.as_deref_mut() {
-                phase.include(
-                    bytes
-                        .checked_add(512)
-                        .and_then(|n| n.checked_mul(8))
-                        .context("child prepared Queue bytes overflow")?,
-                    8,
-                )?;
             }
             let old: Option<String> = tx
                 .query_row(
@@ -225,7 +96,11 @@ pub(super) fn project_original_terminal_business_inner_tx(
                         .map_or(message.created_at, |old| old.created_at),
                     updated_at: at,
                 });
-                let pending: usize = tx.query_row("SELECT COUNT(*) FROM queue_entries WHERE agent_id=?1 AND status IN ('queued','interrupted')", [&scope.agent_id], |r|r.get(0))?;
+                let pending: usize = tx.query_row(
+                    "SELECT COUNT(*) FROM queue_entries WHERE agent_id=?1 AND status IN ('queued','interrupted')",
+                    [&scope.agent_id],
+                    |r| r.get(0),
+                )?;
                 let already_pending = old.as_ref().is_some_and(|old| {
                     matches!(
                         old.status,

@@ -64,11 +64,6 @@ fn write_legacy(path: &Path, at: DateTime<Utc>, history_count: usize) -> Result<
         ),
     )?;
     upsert_agent_state_tx(&tx, &AgentState::new("default"))?;
-    tx.execute(
-        "INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at)
-         VALUES('context_episode_anchors',1,'complete','db',?1)",
-        [at.to_rfc3339()],
-    )?;
     let mut source = MessageEnvelope::new(
         "default",
         MessageKind::OperatorPrompt,

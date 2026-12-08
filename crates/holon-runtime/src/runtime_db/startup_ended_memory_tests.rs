@@ -835,7 +835,6 @@ fn committed_stop_then_crash_uses_real_exclusive_startup_without_completing_os_o
     let sizes = f
         .db
         .transaction(|tx| session.stopped_proof_material_tx(tx, &f.binding, &f.original_run()))?;
-    assert!(sizes.0 > 0 && sizes.1 >= 5);
     let token = f
         .db
         .transaction(|tx| session.authorize_stopped_tx(tx, &f.binding, &key, &f.original_run()))?;

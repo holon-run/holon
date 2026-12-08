@@ -94,7 +94,6 @@ pub(super) struct ResolvedCommandTask {
     execution: ExecutionSnapshot,
     env: Vec<(String, String)>,
     output_policy: CommandTaskOutputPolicy,
-    _trigger_material: Option<std::sync::Arc<super::input_evidence_budget::BudgetViewGuard>>,
     #[cfg(test)]
     output_open_errno: Option<i32>,
 }
@@ -200,7 +199,6 @@ struct CommandTaskMatch {
     status: crate::types::TaskStatus,
     summary: Option<String>,
     command: Option<CommandTaskStatusSnapshot>,
-    _owned_budget: std::sync::Arc<super::input_evidence_budget::BudgetViewGuard>,
 }
 
 impl CapturedOutput {
@@ -899,7 +897,6 @@ impl RuntimeHandle {
         workdir: &PathBuf,
     ) -> Result<Option<CommandTaskMatch>> {
         let mut read = self.managed_tasks().latest_task_list_entries().await?;
-        let owned_budget = read._owned_budget.clone();
         let found = read
             .entries
             .drain(..)
@@ -915,7 +912,6 @@ impl RuntimeHandle {
                 status: entry.status,
                 summary: entry.summary,
                 command: entry.command,
-                _owned_budget: owned_budget,
             });
         Ok(found)
     }
@@ -1030,7 +1026,6 @@ impl RuntimeHandle {
             execution: execution_snapshot,
             env,
             output_policy: self.inner.config_snapshot.load().command_task_output_policy,
-            _trigger_material: trigger.material,
             #[cfg(test)]
             output_open_errno: None,
         })
@@ -1204,7 +1199,6 @@ impl RuntimeHandle {
             }
         };
         control_lease.install_original_command(producer.clone())?;
-        let runner_material = producer.runner_material()?;
         // Hold map lock until the monitor JoinHandle is attached.
         let mut registered_handles = self.inner.task_handles.lock().await;
         registered_handles.insert(
@@ -1225,7 +1219,6 @@ impl RuntimeHandle {
             .take()
             .expect("original command process transferred twice");
         let monitor = tokio::spawn(async move {
-            let _runner_material = runner_material;
             if let Err(err) = runtime
                 .run_command_task(
                     task_record,
@@ -1478,12 +1471,7 @@ impl RuntimeHandle {
             identity_incarnation: self.inner.identity_incarnation,
         };
         let observed = OriginalCommandProcessExit::from_successful_process_exit(
-            &scope,
-            task,
-            lease,
-            status,
-            process,
-            &self.inner.input_evidence_budget,
+            &scope, task, lease, status, process,
         )
         .and_then(|fact| lease.record_original_command_process_exit(fact));
         if let Err(error) = observed {
@@ -1846,8 +1834,7 @@ impl RuntimeHandle {
             identity_incarnation: self.inner.identity_incarnation,
         };
         let process_responsibility =
-            OriginalManagedProcess::before_spawn(&process_scope, &self.inner.input_evidence_budget)
-                .context(ProcessNotStarted)?;
+            OriginalManagedProcess::before_spawn(&process_scope).context(ProcessNotStarted)?;
         process_responsibility
             .record_resource_start(
                 self.inner.resources.gate.clone(),
@@ -1860,10 +1847,7 @@ impl RuntimeHandle {
             .context(ProcessNotStarted)?;
         self.inner
             .control_cancellations
-            .retain_managed_process(
-                process_responsibility.clone(),
-                &self.inner.input_evidence_budget,
-            )
+            .retain_managed_process(process_responsibility.clone())
             .context(ProcessNotStarted)?;
         let spawned = system
             .spawn(
@@ -3176,7 +3160,6 @@ mod tests {
                 };
                 Ok(ProviderTurnResponse {
                     normalized_token_usage: None,
-                    material: Default::default(),
                     blocks,
                     stop_reason: None,
                     input_tokens: 10,
@@ -4226,12 +4209,6 @@ mod tests {
             .default_external_trigger(CallbackDeliveryMode::EnqueueMessage)
             .await
             .unwrap();
-        let before = runtime
-            .inner
-            .input_evidence_budget
-            .report()
-            .unwrap()
-            .observed_bytes;
         runtime.runtime_db().transaction(|tx| {
             tx.execute_batch("ALTER TABLE external_triggers RENAME TO command_trigger_forbidden; ALTER TABLE timers RENAME TO command_timers_forbidden; ALTER TABLE timer_wakes RENAME TO command_wakes_forbidden")?;
             Ok(())
@@ -4241,28 +4218,7 @@ mod tests {
             resolved_env(&resolved).get("HOLON_EXTERNAL_TRIGGER_URL"),
             Some(&capability.trigger_url)
         );
-        let guard = std::sync::Arc::downgrade(resolved._trigger_material.as_ref().unwrap());
-        assert!(
-            runtime
-                .inner
-                .input_evidence_budget
-                .report()
-                .unwrap()
-                .observed_bytes
-                > before
-        );
-        assert!(guard.upgrade().is_some());
         drop(resolved);
-        assert!(guard.upgrade().is_none());
-        assert_eq!(
-            runtime
-                .inner
-                .input_evidence_budget
-                .report()
-                .unwrap()
-                .observed_bytes,
-            before
-        );
         runtime.runtime_db().transaction(|tx| {
             tx.execute_batch("ALTER TABLE command_wakes_forbidden RENAME TO timer_wakes; ALTER TABLE command_timers_forbidden RENAME TO timers; ALTER TABLE command_trigger_forbidden RENAME TO external_triggers")?;
             Ok(())

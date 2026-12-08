@@ -1473,7 +1473,6 @@ pub fn context_latest_completion_brief_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
     work_item_id: &str,
-    admit_payload: impl FnOnce(&str) -> Result<()>,
 ) -> Result<Option<BriefRecord>> {
     let mut statement = tx.prepare(
         "SELECT payload_json FROM briefs
@@ -1486,7 +1485,6 @@ pub fn context_latest_completion_brief_tx(
         return Ok(None);
     };
     let payload = crate::codec::borrowed_sql_text(row, 0)?;
-    admit_payload(payload)?;
     let brief: BriefRecord = serde_json::from_str(payload)?;
     ensure!(
         !agent_id.is_empty() && brief.agent_id == agent_id,
@@ -1501,13 +1499,11 @@ pub fn context_latest_completion_brief_tx(
     Ok(Some(brief))
 }
 
-/// Read each Work item's latest nonempty summary in selector order. Admission
-/// runs on SQLite's borrowed text before allocating or decoding the payload.
+/// Read each Work item's latest nonempty summary in selector order.
 pub fn context_completion_delivery_summaries_tx<'id>(
     tx: &Transaction<'_>,
     agent_id: &str,
     work_item_ids: impl Iterator<Item = &'id str>,
-    mut admit_payload: impl FnMut(&str) -> Result<()>,
 ) -> Result<Vec<DeliverySummaryRecord>> {
     let mut selected = Vec::new();
     let mut work_item_ids = work_item_ids.peekable();
@@ -1523,7 +1519,6 @@ pub fn context_completion_delivery_summaries_tx<'id>(
         let mut rows = statement.query(params![agent_id, work_item_id])?;
         while let Some(row) = rows.next()? {
             let payload = row.get_ref(0)?.as_str()?;
-            admit_payload(payload)?;
             let summary: DeliverySummaryRecord = serde_json::from_str(payload)?;
             ensure!(
                 !agent_id.is_empty() && summary.agent_id == agent_id,

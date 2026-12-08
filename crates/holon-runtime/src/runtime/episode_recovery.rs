@@ -77,12 +77,10 @@ fn load_episode_recovery_with_domains(
         identity_incarnation: scope.identity_incarnation,
     };
     let owner_epoch = reservation.owner_epoch();
-    let input_roles = runtime.inner.input_queries.snapshot(
-        &input_scope,
-        owner_epoch,
-        budget,
-        (record_limit, byte_limit),
-    )?;
+    let input_roles = runtime
+        .inner
+        .input_queries
+        .snapshot(&input_scope, owner_epoch, budget)?;
     let task_recovery = runtime.task_recovery_queries(reservation, record_limit, byte_limit)?;
     let task_selection = task_recovery.as_ref().and_then(|queries| {
         queries.selection_for_owner(&scope.agent_id, scope.identity_incarnation, owner_epoch)

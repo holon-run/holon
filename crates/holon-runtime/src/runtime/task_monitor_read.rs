@@ -1,7 +1,6 @@
 //! Monitor Task facts are selected from the child publication, never raw history.
 use super::*;
 use super::{
-    input_evidence_budget::{BudgetViewGuard, InputMemoryCategory, OwnedBytesEstimate},
     resident_task::{CapturedTasks, TaskParentTurnHeader, TaskReadError},
     state_mutation::PreparedSchedulerRead,
     task_queries::{TaskQueryLease, TaskQuerySpec},
@@ -67,7 +66,6 @@ impl ChildMonitorRead {
 /// The caller owns this live role across polling; it retains no Runtime/root.
 pub(crate) struct TaskParentTurnSession {
     lease: TaskQueryLease,
-    _slot_budget: Arc<BudgetViewGuard>,
 }
 impl TaskParentTurnSession {
     pub(crate) fn turn_id(&self) -> &str {
@@ -171,51 +169,29 @@ impl RuntimeHandle {
             self.inner.identity_incarnation == expected_incarnation,
             "monitor Task role incarnation changed"
         );
-        let slot_budget = self
-            .with_task_publication(|| {
-                // A missing/retired Task view cannot be replaced by a historical read.
-                let root = self
-                    .inner
-                    .mutation_owner
-                    .capture()?
-                    .context("monitor Task root is unpublished")?;
-                let tasks = root.tasks.as_ref().ok_or(TaskReadError::IncompleteActive)?;
-                anyhow::ensure!(
-                    tasks.scope().agent_id == self.instance_agent_id()
-                        && tasks.scope().identity_incarnation == expected_incarnation,
-                    "monitor Task role scope differs"
-                );
-                let limits = self.inner.input_evidence_budget.limits();
-                let bytes = std::mem::size_of::<TaskParentTurnSession>()
-                    .checked_add(256)
-                    .and_then(|n| n.checked_mul(8))
-                    .context("monitor role slots overflow")?;
-                let _max_bytes = limits
-                    .history_per_agent_bytes
-                    .checked_add(limits.pending_per_agent_bytes)
-                    .context("monitor role limits overflow")?;
-
-                // Eight slots cover the caller's Vec growth before inserting the role.
-                Ok(self.inner.input_evidence_budget.register_owned_bytes(
-                    tasks.scope(),
-                    InputMemoryCategory::Pins,
-                    OwnedBytesEstimate {
-                        payload_bytes: 0,
-                        metadata_estimate_bytes: u64::try_from(bytes)?,
-                    },
-                )?)
-            })
-            .await?;
+        self.with_task_publication(|| {
+            // A missing/retired Task view cannot be replaced by a historical read.
+            let root = self
+                .inner
+                .mutation_owner
+                .capture()?
+                .context("monitor Task root is unpublished")?;
+            let tasks = root.tasks.as_ref().ok_or(TaskReadError::IncompleteActive)?;
+            anyhow::ensure!(
+                tasks.scope().agent_id == self.instance_agent_id()
+                    && tasks.scope().identity_incarnation == expected_incarnation,
+                "monitor Task role scope differs"
+            );
+            Ok(())
+        })
+        .await?;
         let mut owner = self.begin_mutation().await?;
         let lease = self.register_task_query(TaskQuerySpec {
             parent_turn_ids: &[turn],
             ..Default::default()
         })?;
         owner.prepare_owner_task_query(&lease).await?;
-        Ok(TaskParentTurnSession {
-            lease,
-            _slot_budget: slot_budget,
-        })
+        Ok(TaskParentTurnSession { lease })
     }
 
     pub(crate) async fn capture_parent_turn_tasks(

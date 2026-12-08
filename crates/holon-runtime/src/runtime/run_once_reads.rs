@@ -14,7 +14,6 @@ pub(crate) struct RunOnceRead {
     pub(crate) inputs: CapturedBirthInputs,
     pub(crate) current: crate::runtime_db::current_query::CapturedCurrent,
     cursor: u64,
-    _task_selectors: Option<Arc<BudgetViewGuard>>,
 }
 
 fn referenced_task_ids<'a>(
@@ -80,20 +79,11 @@ pub(crate) fn run_event_task_id(event: &crate::types::AuditEvent) -> Option<&str
 
 pub(crate) struct RunOnceOwnedRecords {
     _read: RunOnceRead,
-    _copies: Arc<BudgetViewGuard>,
-    _tools: Option<crate::diagnostics::resource_io::ResourceReadMaterial>,
 }
 
 impl RunOnceOwnedRecords {
     pub(crate) fn events(&self) -> impl DoubleEndedIterator<Item = &crate::types::AuditEvent> {
         self._read.events()
-    }
-
-    pub(crate) fn retain_tools(
-        &mut self,
-        material: crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) {
-        self._tools = Some(material);
     }
 }
 
@@ -145,13 +135,7 @@ impl RunOnceRead {
 }
 
 impl crate::runtime::RuntimeHandle {
-    pub(crate) fn run_once_tools(
-        &self,
-        read: &RunOnceRead,
-    ) -> Result<(
-        Vec<ToolExecutionRecord>,
-        crate::diagnostics::resource_io::ResourceReadMaterial,
-    )> {
+    pub(crate) fn run_once_tools(&self, read: &RunOnceRead) -> Result<Vec<ToolExecutionRecord>> {
         anyhow::ensure!(
             read.tasks.scope.agent_id == self.inner.mutation_owner.agent_id()
                 && read.tasks.scope.identity_incarnation == self.inner.identity_incarnation,
@@ -159,41 +143,26 @@ impl crate::runtime::RuntimeHandle {
         );
         read.inputs
             .validate_binding(&read.tasks.scope, &self.inner.input_evidence_budget)?;
-        let material = crate::diagnostics::resource_io::ResourceReadMaterial::new(
-            &self.inner.input_evidence_budget,
-            &read.tasks.scope,
-        )?;
-        let tools = material.read(|| {
-            let count = read.tools().count();
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                u64::try_from(
-                    count
-                        .checked_mul(std::mem::size_of::<ToolExecutionRecord>())
-                        .context("RunOnce Tool vector size overflow")?,
-                )?,
-                count,
-            )?;
-            let mut connection = self.runtime_db().connection()?;
-            let transaction = connection.transaction()?;
-            let mut tools = Vec::with_capacity(count);
-            for accepted in &read.inputs.records {
-                if matches!(accepted.record, PreparedInputEvidence::ToolExecution(_)) {
-                    tools.push(
-                        crate::runtime_db::input_evidence_snapshot::qualified_tool_body_on(
-                            &transaction,
-                            accepted,
-                        )?,
-                    );
-                }
+        let count = read.tools().count();
+        let mut connection = self.runtime_db().connection()?;
+        let transaction = connection.transaction()?;
+        let mut tools = Vec::with_capacity(count);
+        for accepted in &read.inputs.records {
+            if matches!(accepted.record, PreparedInputEvidence::ToolExecution(_)) {
+                tools.push(
+                    crate::runtime_db::input_evidence_snapshot::qualified_tool_body_on(
+                        &transaction,
+                        accepted,
+                    )?,
+                );
             }
-            tools.sort_by(|left, right| {
-                left.created_at
-                    .cmp(&right.created_at)
-                    .then_with(|| left.id.cmp(&right.id))
-            });
-            Ok(tools)
-        })?;
-        Ok((tools, material))
+        }
+        tools.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(tools)
     }
 
     pub(crate) fn capture_run_once(&self, session: &TaskBirthSession) -> Result<RunOnceRead> {
@@ -287,11 +256,9 @@ impl crate::runtime::RuntimeHandle {
                 session.current_lease.selection(),
                 &self.inner.input_evidence_budget,
             )?;
-        let (tasks, selectors) = if statuses {
+        let tasks = if statuses {
             // References choose existing qualified Task bodies, never hydrate
             // canonical rows or turn an unobserved address into an empty set.
-            let selectors =
-                self.task_session_id_budget(session, referenced_task_ids(&inputs, &current))?;
             let selection = TaskQuerySelection {
                 birth_after: Some(session.cursor),
                 required_keys: referenced_task_ids(&inputs, &current)
@@ -299,9 +266,9 @@ impl crate::runtime::RuntimeHandle {
                     .collect(),
                 ..Default::default()
             };
-            (domain.capture_query(&selection)?, Some(selectors))
+            domain.capture_query(&selection)?
         } else {
-            (domain.capture_query(session.lease.selection())?, None)
+            domain.capture_query(session.lease.selection())?
         };
         Ok(RunOnceRead {
             state: root.state.clone(),
@@ -309,7 +276,6 @@ impl crate::runtime::RuntimeHandle {
             inputs,
             current,
             cursor: session.cursor,
-            _task_selectors: selectors,
         })
     }
 
@@ -317,27 +283,6 @@ impl crate::runtime::RuntimeHandle {
         &self,
         read: RunOnceRead,
     ) -> Result<(Vec<TaskRecord>, Vec<MessageEnvelope>, RunOnceOwnedRecords)> {
-        let mut bytes = 128u64;
-        let mut count = 0usize;
-        for id in read.task_ids()? {
-            let task = super::super::task_reads::task_record(&read.tasks, id)?
-                .context("RunOnce accepted Task body is missing")?;
-            bytes = bytes
-                .checked_add(serialized_bytes(task)?)
-                .and_then(|n| n.checked_add(std::mem::size_of::<TaskRecord>() as u64))
-                .context("RunOnce Task bytes overflow")?;
-            count = count.checked_add(1).context("RunOnce count overflow")?;
-        }
-        for message in read.messages() {
-            bytes = bytes
-                .checked_add(serialized_bytes(message)?)
-                .and_then(|n| n.checked_add(std::mem::size_of::<MessageEnvelope>() as u64))
-                .context("RunOnce Message bytes overflow")?;
-            count = count.checked_add(1).context("RunOnce count overflow")?;
-        }
-        // Events stay borrowed from the retained Current capture; unlike the
-        // Task/Message products below, they allocate no second body.
-        let copies = self.task_birth_owned_budget(&read.tasks.scope, bytes, count)?;
         let mut tasks = read
             .task_ids()?
             .map(|id| {
@@ -350,15 +295,7 @@ impl crate::runtime::RuntimeHandle {
         tasks.sort_by(|left, right| left.created_at.cmp(&right.created_at));
         let mut messages = read.messages().cloned().collect::<Vec<_>>();
         messages.sort_by(compare_message_order);
-        Ok((
-            tasks,
-            messages,
-            RunOnceOwnedRecords {
-                _read: read,
-                _copies: copies,
-                _tools: None,
-            },
-        ))
+        Ok((tasks, messages, RunOnceOwnedRecords { _read: read }))
     }
 }
 
@@ -442,7 +379,6 @@ mod current_preparation_tests {
         );
         assert!(Arc::ptr_eq(&read.state, &unprepared.state));
         let ready = runtime.inner.mutation_owner.capture()?.unwrap();
-        let before = runtime.inner.input_evidence_budget.report()?.observed_bytes;
         runtime.runtime_db().transaction(|tx| {
             tx.execute_batch(
                 "ALTER TABLE messages RENAME TO run_once_messages_forbidden;
@@ -453,10 +389,6 @@ mod current_preparation_tests {
             Ok(())
         })?;
         runtime.prepare_run_once_current_query(&session).await?;
-        assert_eq!(
-            runtime.inner.input_evidence_budget.report()?.observed_bytes,
-            before
-        );
         assert!(Arc::ptr_eq(
             &ready,
             &runtime.inner.mutation_owner.capture()?.unwrap()

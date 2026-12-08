@@ -23,21 +23,12 @@ pub struct LightweightAgentStateProjection {
     pub model: AgentModelState,
     pub closure: ClosureDecision,
     pub work_queue: StateWorkQueue,
-    pub(crate) _scheduling_material: Option<super::SchedulingReadMaterial>,
-}
-
-#[cfg(feature = "http-test-support")]
-impl LightweightAgentStateProjection {
-    pub fn has_scheduling_material_for_http_test(&self) -> bool {
-        self._scheduling_material.is_some()
-    }
 }
 
 pub(crate) struct ChildAgentSummaryObservation {
     pub(crate) state: Arc<AgentState>,
     pub(crate) active_task_count: usize,
     pub(crate) observability: ChildAgentObservabilitySnapshot,
-    pub(crate) acquisition: crate::diagnostics::resource_io::ResourceReadMaterial,
 }
 
 fn resolve_enter_cwd(execution_root: &Path, cwd: Option<&Path>) -> Result<PathBuf> {
@@ -112,12 +103,7 @@ impl RuntimeHandle {
             )
             .await?;
         drop(mutation);
-        let closure = Self::closure_decision_from_projection(
-            &read.state,
-            &read.projection,
-            None,
-            &read.acquisition,
-        )?;
+        let closure = Self::closure_decision_from_projection(&read.state, &read.projection, None)?;
         let Some(latest) = read.work.work_item(&work_item_id)?.cloned() else {
             self.append_original_audit_event(AuditEvent::legacy(
                 "work_item_turn_end_commit_skipped",
@@ -133,16 +119,6 @@ impl RuntimeHandle {
             return Ok(None);
         };
 
-        let _planning_owned = self.inner.input_evidence_budget.register_owned_bytes(
-            &read.work.scope,
-            super::input_evidence_budget::InputMemoryCategory::Pins,
-            super::input_evidence_budget::OwnedBytesEstimate {
-                // Latest and refreshed planning copies live beside selected Arcs.
-                payload_bytes: super::input_evidence_budget::serialized_bytes(&latest)?
-                    .saturating_mul(2),
-                metadata_estimate_bytes: 0,
-            },
-        )?;
         let mut refreshed = latest.clone();
         let plan_artifact_changed = crate::work_item_plan::refresh_plan_artifact_metadata(
             self.agent_home().as_path(),
@@ -238,14 +214,6 @@ impl RuntimeHandle {
                     })
             })
             .collect::<Vec<_>>();
-        let _candidates_owned = self.inner.input_evidence_budget.register_owned_bytes(
-            &read.work.scope,
-            super::input_evidence_budget::InputMemoryCategory::Pins,
-            super::input_evidence_budget::OwnedBytesEstimate {
-                payload_bytes: super::input_evidence_budget::serialized_bytes(&candidate_refs)?,
-                metadata_estimate_bytes: 0,
-            },
-        )?;
         let candidates = candidate_refs.into_iter().cloned().collect::<Vec<_>>();
         for existing in candidates {
             let mut completion_intent = existing
@@ -300,11 +268,8 @@ impl RuntimeHandle {
         state: &AgentState,
         projection: &scheduler::SchedulerProjection,
         runtime_error_override: Option<bool>,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
     ) -> Result<ClosureDecision> {
-        material.read(|| {
-            Self::derive_closure_from_projection(state, projection, runtime_error_override)
-        })
+        Self::derive_closure_from_projection(state, projection, runtime_error_override)
     }
 
     /// Native finalization already prepaid the complete projection/planner chain.
@@ -690,7 +655,6 @@ impl RuntimeHandle {
             &read.state,
             &read.projection,
             None,
-            &read.acquisition,
         )?))
     }
 
@@ -711,12 +675,11 @@ impl RuntimeHandle {
         runtime_error_override: Option<bool>,
     ) -> Result<ClosureDecision> {
         let read = self.capture_scheduler_projection().await?;
-        Ok(Self::closure_decision_from_projection(
+        Self::closure_decision_from_projection(
             &read.state,
             &read.projection,
             runtime_error_override,
-            &read.acquisition,
-        )?)
+        )
     }
 
     pub(crate) async fn record_closure_decision_event(
@@ -734,7 +697,6 @@ impl RuntimeHandle {
             &read.state,
             &read.projection,
             runtime_error_override,
-            &read.acquisition,
         )?;
         self.append_original_audit_event(AuditEvent::legacy(
             "closure_decided",
@@ -760,27 +722,16 @@ impl RuntimeHandle {
             .await?;
         let (read, identity, _) = self.roster_scheduler_from_root(&root)?;
         drop(root);
-        let mut agent = read.acquisition.read(|| {
-            crate::diagnostics::resource_io::admit_cloned_value(&read.state.as_ref())?;
-            Ok(read.state.as_ref().clone())
-        })?;
+        let mut agent = read.state.as_ref().clone();
         self.project_provider_cooldown_wait(&mut agent);
         self.project_acp_model(&mut agent).await?;
         let posture_timer = attribution::POSTURE.start();
         let scheduling_posture = read.scheduling_posture.clone();
         drop(posture_timer);
         let closure_timer = attribution::CLOSURE.start();
-        let closure = Self::closure_decision_from_projection(
-            &agent,
-            &read.projection,
-            None,
-            &read.acquisition,
-        )?;
+        let closure = Self::closure_decision_from_projection(&agent, &read.projection, None)?;
         drop(closure_timer);
-        let model = read.acquisition.read(|| self.try_model_state_for(&agent))?;
-        let scheduling_material = self
-            .scheduling_observation_material(read.scheduling)?
-            .with_acquisition_material(read.acquisition.guard()?)?;
+        let model = self.try_model_state_for(&agent)?;
         let tasks_timer = attribution::ACTIVE_TASKS.start();
         let active_task_count = read.projection.active_tasks.len();
         drop(tasks_timer);
@@ -796,7 +747,6 @@ impl RuntimeHandle {
             scheduling_posture,
             closure,
             work_queue: StateWorkQueue::default(),
-            _scheduling_material: Some(scheduling_material),
         })
     }
 
@@ -898,31 +848,19 @@ impl RuntimeHandle {
                 Err(error) => return Err(error),
             }
         };
-        let acquisition = read.acquisition.clone();
-        let mut agent = acquisition.read(|| {
-            crate::diagnostics::resource_io::admit_cloned_value(&read.state.as_ref())?;
-            Ok(read.state.as_ref().clone())
-        })?;
+        let mut agent = read.state.as_ref().clone();
         self.project_provider_cooldown_wait(&mut agent);
         let active_task_count = read.projection.active_tasks.len();
-        let model = acquisition.read(|| self.try_model_state_for(&agent))?;
+        let model = self.try_model_state_for(&agent)?;
         let scheduling_posture = read.scheduling_posture;
-        let closure = Self::closure_decision_from_projection(
-            &agent,
-            &read.projection,
-            None,
-            &read.acquisition,
-        )?;
+        let closure = Self::closure_decision_from_projection(&agent, &read.projection, None)?;
         let (active_external_triggers, scheduling_material) =
             self.summary_triggers_from_capture(read.scheduling)?;
-        let active_wait_conditions = acquisition.read(|| {
-            let mut waits = Vec::new();
-            for wait in read.active_waits {
-                crate::runtime_db::repositories::reserve_source_vec_slot(&mut waits)?;
-                waits.push(crate::types::WaitConditionSummary::from(wait));
-            }
-            Ok(waits)
-        })?;
+        let active_wait_conditions = read
+            .active_waits
+            .into_iter()
+            .map(crate::types::WaitConditionSummary::from)
+            .collect();
         let (
             execution,
             loaded_agents_md,
@@ -932,66 +870,27 @@ impl RuntimeHandle {
             recent_operator_notifications,
         ) = tokio::join!(
             async {
-                acquisition.read(|| {
-                    crate::diagnostics::resource_io::admit_cloned_value(&(
-                        &agent.execution_profile,
-                        &agent.active_workspace_entry,
-                        &agent.attached_workspaces,
-                    ))?;
-                    let workspace = self.workspace_view_from_state(&agent)?;
-                    let execution = workspace::build_effective_execution(
-                        &self.inner.storage,
-                        ExecutionScopeKind::AgentTurn,
-                        agent.execution_profile.clone(),
-                        workspace,
-                        &agent.attached_workspaces,
-                    );
-                    crate::diagnostics::resource_io::admit_cloned_value(&(
-                        &agent.execution_profile,
-                        &agent.active_workspace_entry,
-                        &execution.attached_workspaces,
-                    ))?;
-                    Ok(execution.snapshot())
-                })
+                let workspace = self.workspace_view_from_state(&agent)?;
+                let execution = workspace::build_effective_execution(
+                    &self.inner.storage,
+                    ExecutionScopeKind::AgentTurn,
+                    agent.execution_profile.clone(),
+                    workspace,
+                    &agent.attached_workspaces,
+                );
+                Ok::<_, anyhow::Error>(execution.snapshot())
             },
             async {
-                acquisition.read(|| {
-                    let guidance = resources.guidance();
-                    for source in [
-                        guidance.user_global_source.as_ref(),
-                        guidance.agent_source.as_ref(),
-                        guidance.workspace_source.as_ref(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        crate::diagnostics::resource_io::charge_owned_metadata(
-                            source.path.as_os_str().len() as u64 + 256,
-                            2,
-                        )?;
-                    }
-                    Ok(crate::types::LoadedAgentsMdView::from(guidance))
-                })
+                Ok::<_, anyhow::Error>(crate::types::LoadedAgentsMdView::from(resources.guidance()))
             },
-            async {
-                acquisition.read(|| {
-                    let skills = resources.skills();
-                    crate::diagnostics::resource_io::admit_cloned_value(&(
-                        &skills.agent_templates_catalog,
-                        &skills.discovered_roots,
-                        &skills.active_skills,
-                    ))?;
-                    crate::diagnostics::resource_io::charge_owned_metadata(128, 2)?;
-                    Ok(skills.clone())
-                })
-            },
+            async { Ok::<_, anyhow::Error>(resources.skills().clone()) },
             async {
                 if let (Some(bridge), Some(entry)) = (
                     self.inner.host_bridge.as_ref(),
                     agent.active_workspace_entry.as_ref(),
                 ) {
                     if let Some(occupancy_id) = entry.occupancy_id.as_deref() {
-                        acquisition.read(|| bridge.workspace_occupancy_by_id(occupancy_id))
+                        bridge.workspace_occupancy_by_id(occupancy_id)
                     } else {
                         Ok(None)
                     }
@@ -1006,9 +905,7 @@ impl RuntimeHandle {
                     Ok(Vec::new())
                 }
             },
-            async {
-                acquisition.read(|| self.inner.storage.read_recent_operator_notifications(10))
-            },
+            async { self.inner.storage.read_recent_operator_notifications(10) },
         );
         let execution = execution?;
         let loaded_agents_md = loaded_agents_md?;
@@ -1016,17 +913,11 @@ impl RuntimeHandle {
         let active_workspace_occupancy = active_workspace_occupancy?;
         let active_children = active_children?;
         let recent_operator_notifications = recent_operator_notifications?;
-        let (token_usage, loaded_agents_md) = acquisition.read(|| {
-            crate::diagnostics::resource_io::admit_cloned_value(&agent.last_turn_token_usage)?;
-            Ok((
-                AgentTokenUsageSummary {
-                    total: TokenUsage::new(agent.total_input_tokens, agent.total_output_tokens),
-                    total_model_rounds: agent.total_model_rounds,
-                    last_turn: agent.last_turn_token_usage.clone(),
-                },
-                loaded_agents_md,
-            ))
-        })?;
+        let token_usage = AgentTokenUsageSummary {
+            total: TokenUsage::new(agent.total_input_tokens, agent.total_output_tokens),
+            total_model_rounds: agent.total_model_rounds,
+            last_turn: agent.last_turn_token_usage.clone(),
+        };
         let summary = AgentSummary {
             identity,
             provider_cooldown_wait: agent.provider_cooldown_wait.clone(),
@@ -1052,17 +943,7 @@ impl RuntimeHandle {
             recent_event_count: metadata.recent_event_count,
         };
         crate::diagnostics::record_agent_summary_projection(started_at.elapsed());
-        let owned = acquisition.read(|| {
-            let mut owned = Vec::new();
-            for guard in [read._owned_budget, read._task_owned_budget] {
-                crate::runtime_db::repositories::reserve_source_vec_slot(&mut owned)?;
-                owned.push(guard);
-            }
-            Ok(owned)
-        })?;
-        OwnedAgentSummaryRead::new(summary, scheduling_material, owned)
-            .with_resources(resources)
-            .with_acquisition(acquisition)
+        Ok(OwnedAgentSummaryRead::new(summary, scheduling_material).with_resources(resources))
     }
 
     pub async fn agent_list_entry(&self) -> Result<AgentListEntry> {
@@ -1118,9 +999,6 @@ impl RuntimeHandle {
             .into_iter()
             .take(limit)
             .collect::<Vec<_>>();
-        let _owned_budget = self.task_projection_budget(&read.tasks, &selected, 1)?;
-        // The public observability Vec is the final output boundary. Internal
-        // Task clones stay charged through this synchronous return.
         Ok(selected.into_iter().cloned().collect())
     }
 
@@ -1157,52 +1035,38 @@ impl RuntimeHandle {
     pub(crate) fn child_agent_observability_from_storage(
         storage: &AppStorage,
         state: &AgentState,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
     ) -> Result<ChildAgentObservabilitySnapshot> {
-        material.read(|| {
-            let projection =
-                scheduler::SchedulerProjection::from_state_with_material(storage, state, material)?;
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                u64::try_from(
-                    projection
-                        .active_tasks
-                        .len()
-                        .checked_mul(std::mem::size_of::<&TaskRecord>())
-                        .context("child Task reference slots overflow")?,
-                )?,
-                projection.active_tasks.len(),
-            )?;
-            let active_tasks = projection.active_tasks.iter().collect::<Vec<_>>();
-            let closure = derive_closure_decision(ClosureFacts {
-                runtime_error: projection.runtime_error,
-                awaiting_operator_input: projection.current_work_item_waits_for_operator(),
-                active_blocking_tasks: blocking_task_count(&active_tasks),
-                active_waiting_intents: projection.active_waiting_intents,
-                active_agent_waiting_intents: projection.active_agent_waiting_intents,
-                active_timers: projection.active_timers,
-                waiting_work_item_scheduling_state: projection.waiting_work_item_scheduling_state,
-                work_signal: projection.try_work_reactivation_signal()?,
-                turn_started: state.turn_index > 0,
-                turn_in_progress: state.current_run_id.is_some(),
-                turn_terminal_kind: state
-                    .last_turn_terminal
-                    .as_ref()
-                    .filter(|record| record.turn_index == state.turn_index)
-                    .map(|record| record.kind),
-                runtime_posture: Some(if state.status == AgentStatus::Asleep {
-                    RuntimePosture::Sleeping
-                } else {
-                    RuntimePosture::Awake
-                }),
-            })?;
-            let briefs = storage.read_recent_briefs(16)?;
-            build_child_agent_observability_with_active_tasks(
-                state,
-                closure.waiting_reason,
-                &active_tasks,
-                briefs.iter(),
-            )
-        })
+        let projection = scheduler::SchedulerProjection::from_state(storage, state)?;
+        let active_tasks = projection.active_tasks.iter().collect::<Vec<_>>();
+        let closure = derive_closure_decision(ClosureFacts {
+            runtime_error: projection.runtime_error,
+            awaiting_operator_input: projection.current_work_item_waits_for_operator(),
+            active_blocking_tasks: blocking_task_count(&active_tasks),
+            active_waiting_intents: projection.active_waiting_intents,
+            active_agent_waiting_intents: projection.active_agent_waiting_intents,
+            active_timers: projection.active_timers,
+            waiting_work_item_scheduling_state: projection.waiting_work_item_scheduling_state,
+            work_signal: projection.try_work_reactivation_signal()?,
+            turn_started: state.turn_index > 0,
+            turn_in_progress: state.current_run_id.is_some(),
+            turn_terminal_kind: state
+                .last_turn_terminal
+                .as_ref()
+                .filter(|record| record.turn_index == state.turn_index)
+                .map(|record| record.kind),
+            runtime_posture: Some(if state.status == AgentStatus::Asleep {
+                RuntimePosture::Sleeping
+            } else {
+                RuntimePosture::Awake
+            }),
+        })?;
+        let briefs = storage.read_recent_briefs(16)?;
+        build_child_agent_observability_with_active_tasks(
+            state,
+            closure.waiting_reason,
+            &active_tasks,
+            briefs.iter(),
+        )
     }
 
     pub async fn latest_work_items(&self) -> Result<super::OwnedWorkItemsRead> {
@@ -2325,7 +2189,7 @@ impl RuntimeHandle {
                 + chrono::Duration::milliseconds(i64::try_from(duration_ms).unwrap_or(i64::MAX))
         });
         if sleeping_until.is_none() && allow_runnable_work_override {
-            if let Some((work_item, generation, reason, _owned)) =
+            if let Some((work_item, generation, reason)) =
                 self.indefinite_sleep_runnable_work().await?
             {
                 let state = Box::new(self.inner.agent.lock().await.state.clone());
@@ -2439,14 +2303,7 @@ impl RuntimeHandle {
 
     async fn indefinite_sleep_runnable_work(
         &self,
-    ) -> Result<
-        Option<(
-            crate::types::WorkItemRecord,
-            Option<u64>,
-            &'static str,
-            Arc<super::input_evidence_budget::BudgetViewGuard>,
-        )>,
-    > {
+    ) -> Result<Option<(crate::types::WorkItemRecord, Option<u64>, &'static str)>> {
         let mut owner = self.begin_mutation().await?;
         let read = owner
             .prepare_scheduler_read(None, Default::default(), Default::default(), self.now())
@@ -2458,14 +2315,6 @@ impl RuntimeHandle {
         else {
             return Ok(None);
         };
-        let owned = self.inner.input_evidence_budget.register_owned_bytes(
-            &read.work.scope,
-            super::input_evidence_budget::InputMemoryCategory::Pins,
-            super::input_evidence_budget::OwnedBytesEstimate {
-                payload_bytes: super::input_evidence_budget::serialized_bytes(work_item)?,
-                metadata_estimate_bytes: 0,
-            },
-        )?;
         Ok(Some((
             work_item.clone(),
             generation,
@@ -2473,7 +2322,6 @@ impl RuntimeHandle {
                 crate::types::WorkReactivationMode::ContinueActive => "continue_active",
                 crate::types::WorkReactivationMode::ActivateQueued => "queued_available",
             },
-            owned,
         )))
     }
 
@@ -2631,25 +2479,6 @@ pub(crate) fn build_child_agent_observability_with_active_tasks<'a>(
         .rev()
         .find(|brief| brief.kind == BriefKind::Ack);
     let result = briefs.rev().find(|brief| brief.kind.is_terminal());
-    for text in [
-        agent
-            .working_memory
-            .current_working_memory
-            .current_work_item_id
-            .as_deref(),
-        agent
-            .working_memory
-            .current_working_memory
-            .work_summary
-            .as_deref(),
-        progress.map(|brief| brief.text.as_str()),
-        result.map(|brief| brief.text.as_str()),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        crate::diagnostics::resource_io::admit_cloned_value(&text)?;
-    }
     Ok(ChildAgentObservabilitySnapshot {
         phase,
         blocked_reason,
@@ -2666,8 +2495,6 @@ pub(crate) fn build_child_agent_observability_with_active_tasks<'a>(
             .clone(),
         last_progress_brief: progress.map(|brief| brief.text.clone()),
         last_result_brief: result.map(|brief| brief.text.clone()),
-        _read_material: crate::runtime::agent_observation::active_observation_material()?,
-        _source_material: None,
     })
 }
 
@@ -3506,18 +3333,8 @@ mod tests {
             ))
             .expect("append task");
 
-        let ledger = super::super::input_evidence_budget::InputEvidenceBudgetLedger::new(
-            crate::config::StateMemoryLimits::default(),
-        )
-        .expect("ledger");
-        let material =
-            crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new_for_identity(
-                &ledger, &agent.id, 1,
-            )
-            .expect("material");
         let snapshot =
-            RuntimeHandle::child_agent_observability_from_storage(&storage, &agent, &material)
-                .expect("view");
+            RuntimeHandle::child_agent_observability_from_storage(&storage, &agent).expect("view");
 
         assert_eq!(snapshot.blocked_reason, None);
         assert_eq!(snapshot.waiting_reason, None);

@@ -7,10 +7,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    diagnostics::resource_io::{self, ResourceReadMaterial},
     domain::execution_protocol::StoredExecutionBinding,
     runtime::{
-        input_evidence_budget::InputEvidenceBudgetLedger,
         resident_input_evidence::{
             CapturedInputEvidence, InputEvidenceFamily, InputEvidenceScope, PreparedInputEvidence,
             QualifiedInputEvidence,
@@ -1322,7 +1320,6 @@ fn interrupted_predecessor_matches_tx(
         let Ok(payload) = row.get_ref(index)?.as_str() else {
             return Ok(None);
         };
-        resource_io::admit_json_payload(payload)?;
         Ok(serde_json::from_str(payload).ok())
     };
     let (Some(prior), Some(current)) = (decode(0)?, decode(1)?) else {
@@ -1345,7 +1342,6 @@ fn reply_admission_attempt_tx(
         return Ok(None);
     };
     let payload = row.get_ref(0)?.as_str()?;
-    crate::diagnostics::resource_io::admit_json_payload(payload)?;
     serde_json::from_str(payload).map(Some).map_err(Into::into)
 }
 
@@ -2223,7 +2219,6 @@ pub(crate) struct TaskResultTaskLoan {
     cut: *const (),
     fact: Arc<QualifiedTaskFact>,
     capture: Arc<CapturedTasks>,
-    material: ResourceReadMaterial,
 }
 
 impl TaskResultTaskLoan {
@@ -2231,13 +2226,11 @@ impl TaskResultTaskLoan {
         tx: &Transaction<'_>,
         fact: Arc<QualifiedTaskFact>,
         capture: Arc<CapturedTasks>,
-        material: ResourceReadMaterial,
     ) -> Self {
         Self {
             cut: std::ptr::from_ref(tx).cast(),
             fact,
             capture,
-            material,
         }
     }
 }
@@ -2282,8 +2275,6 @@ impl SourceScopeRead<'_> {
 pub(crate) struct TaskResultSourceResolver<'a, 'connection> {
     tx: &'a Transaction<'connection>,
     scope: &'a InputEvidenceScope,
-    ledger: &'a InputEvidenceBudgetLedger,
-    material: ResourceReadMaterial,
     scope_read: SourceScopeRead<'a>,
     resolve: &'a SourceResolve<'a>,
     resolve_task: Option<&'a TaskSourceResolve<'a>>,
@@ -2294,15 +2285,11 @@ impl<'a, 'connection> TaskResultSourceResolver<'a, 'connection> {
     pub(crate) fn new(
         tx: &'a Transaction<'connection>,
         scope: &'a InputEvidenceScope,
-        ledger: &'a InputEvidenceBudgetLedger,
         resolve: &'a SourceResolve<'a>,
     ) -> Result<Self> {
-        resource_io::check_active()?;
         Ok(Self {
             tx,
             scope,
-            ledger,
-            material: ResourceReadMaterial::current_or_new(ledger, scope)?,
             scope_read: SourceScopeRead::Owned(
                 super::context_inputs::ContextDurableRead::new(tx, &scope.agent_id).scope_read()?,
             ),
@@ -2314,17 +2301,13 @@ impl<'a, 'connection> TaskResultSourceResolver<'a, 'connection> {
     pub(crate) fn with_scope_read(
         tx: &'a Transaction<'connection>,
         scope: &'a InputEvidenceScope,
-        ledger: &'a InputEvidenceBudgetLedger,
         scope_read: &'a super::context_inputs::ContextScopeRead<'a>,
         resolve: &'a SourceResolve<'a>,
     ) -> Result<Self> {
-        resource_io::check_active()?;
         scope_read.validate_identity_scope(tx, scope)?;
         Ok(Self {
             tx,
             scope,
-            ledger,
-            material: ResourceReadMaterial::current_or_new(ledger, scope)?,
             scope_read: SourceScopeRead::Borrowed(scope_read),
             resolve,
             resolve_task: None,
@@ -2346,15 +2329,13 @@ impl<'a, 'connection> TaskResultSourceResolver<'a, 'connection> {
         let Some(loan) = loan else {
             return Ok(None);
         };
-        loan.material.finish()?;
         ensure!(
             loan.cut == std::ptr::from_ref(self.tx).cast()
-                && loan.material.shares_allowance(&self.material)
                 && loan.capture.scope == *self.scope
                 && loan.fact.locator.scope == *self.scope
                 && loan.fact.locator.key.family == TaskFamily::Task
                 && loan.fact.locator.key.id == id,
-            "Task source loan scope, selector or resource phase changed"
+            "Task source loan scope or selector changed"
         );
         ensure!(
             loan.capture
@@ -2376,29 +2357,16 @@ impl<'a, 'connection> TaskResultSourceResolver<'a, 'connection> {
     }
 
     fn validate(&self, tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
-        resource_io::check_active()?;
         ensure!(
             std::ptr::eq(self.tx, tx) && self.scope.agent_id == agent_id,
             "task result source resolver belongs to another cut or agent"
         );
-        let active = ResourceReadMaterial::current_or_new(self.ledger, self.scope)?;
-        ensure!(
-            active.shares_allowance(&self.material)
-                && active.matches_owner_identity(
-                    self.ledger,
-                    &self.scope.agent_id,
-                    self.scope.identity_incarnation
-                ),
-            "task result source resolver belongs to another resource phase"
-        );
-        self.material.finish()?;
         self.scope_read.validate(tx, self.scope)
     }
 
     fn loan(&self, family: InputEvidenceFamily, id: &str) -> Result<Option<TaskResultSourceLoan>> {
         self.validate(self.tx, &self.scope.agent_id)?;
         let loan = (self.resolve)(family, id)?;
-        // Preparation in a resolver must not hide a newly latched failure.
         self.validate(self.tx, &self.scope.agent_id)?;
         let Some(loan) = loan else {
             return Ok(None);
@@ -2416,9 +2384,6 @@ impl<'a, 'connection> TaskResultSourceResolver<'a, 'connection> {
                 .is_some_and(|fact| Arc::ptr_eq(fact, &loan.fact)),
             "task result source loan omitted its qualified capture"
         );
-        if let Some(material) = &loan.capture.query_acquisition {
-            material.finish()?;
-        }
         ensure!(
             super::input_evidence_snapshot::qualified_source_body_matches_tx(self.tx, &loan.fact)?,
             "task result source loan canonical body changed"
@@ -2730,9 +2695,7 @@ impl<'de> Deserialize<'de> for SourceJsonValue {
     }
 }
 
-/// The allowance is the phase witness, not an equal agent/scope string.
 struct SourceMetadata {
-    material: ResourceReadMaterial,
     tasks: BTreeMap<String, AdmittedSourceMetadata<TaskRecord>>,
     deliveries: BTreeMap<
         (String, String),
@@ -2741,11 +2704,10 @@ struct SourceMetadata {
 }
 
 struct NonReplySourceMetadata {
-    material: ResourceReadMaterial,
     tasks: BTreeMap<String, AdmittedSourceMetadata<NonReplyTaskIdentity>>,
 }
 
-/// Reuse typed metadata only inside one read-only SQL cut and actual allowance.
+/// Reuse typed metadata only inside one read-only SQL cut.
 /// Every access still reads current SQL witnesses; eligibility is never cached.
 /// Writers enter through the independent `_tx` functions, never a shared reader.
 pub(crate) struct TaskResultSourceRead<'a, 'connection> {
@@ -2813,44 +2775,15 @@ impl<'a, 'connection> TaskResultSourceRead<'a, 'connection> {
         Ok(())
     }
 
-    fn admit_fresh_payload_records(&self, payload: &str) -> Result<()> {
-        if let Some(resolver) = self.resolver {
-            let (_, records) = resource_io::json_payload_material(payload)?;
-            // The caller's byte envelope is separate from decoded structure.
-            let charge = resource_io::charge_owned_metadata(0, records);
-            resolver.material.finish()?;
-            charge?;
-        }
-        Ok(())
-    }
-
-    fn admit_metadata(&self, bytes: usize, records: usize) -> Result<()> {
-        if let Some(resolver) = self.resolver {
-            let charge = resource_io::charge_owned_metadata(u64::try_from(bytes)?, records);
-            resolver.material.finish()?;
-            charge?;
-        }
-        Ok(())
-    }
-
     fn metadata(&self) -> Result<Option<&RefCell<Option<SourceMetadata>>>> {
         self.validate_cut(self.tx, self.agent_id)?;
-        let Some(resolver) = self.resolver else {
+        if self.resolver.is_none() {
             return Ok(None);
-        };
+        }
         let metadata = self.shared_metadata.unwrap_or(&self.metadata);
         let mut phase = metadata.borrow_mut();
-        if phase
-            .as_ref()
-            .is_some_and(|phase| !phase.material.shares_allowance(&resolver.material))
-        {
-            // A new allowance must acquire its own objects, even in the same SQL cut.
-            *phase = None;
-        }
         if phase.is_none() {
-            self.admit_metadata(std::mem::size_of::<SourceMetadata>(), 4)?;
             *phase = Some(SourceMetadata {
-                material: resolver.material.clone(),
                 tasks: BTreeMap::new(),
                 deliveries: BTreeMap::new(),
             });
@@ -2860,51 +2793,20 @@ impl<'a, 'connection> TaskResultSourceRead<'a, 'connection> {
 
     fn non_reply_metadata(&self) -> Result<&RefCell<Option<NonReplySourceMetadata>>> {
         self.validate_cut(self.tx, self.agent_id)?;
-        let resolver = self
-            .resolver
-            .context("nonreply projection requires a material reader")?;
+        ensure!(
+            self.resolver.is_some(),
+            "nonreply projection requires a material reader"
+        );
         let metadata = self
             .shared_non_reply_metadata
             .unwrap_or(&self.non_reply_metadata);
         let mut phase = metadata.borrow_mut();
-        if phase
-            .as_ref()
-            .is_some_and(|phase| !phase.material.shares_allowance(&resolver.material))
-        {
-            *phase = None;
-        }
         if phase.is_none() {
-            self.admit_metadata(std::mem::size_of::<NonReplySourceMetadata>(), 3)?;
             *phase = Some(NonReplySourceMetadata {
-                material: resolver.material.clone(),
                 tasks: BTreeMap::new(),
             });
         }
         Ok(metadata)
-    }
-
-    fn admit_metadata_entry<T>(&self, key_bytes: usize, keys: usize) -> Result<()> {
-        // Include the map node, keys, typed Rc allocation and its control block.
-        let bytes = key_bytes
-            .checked_add(std::mem::size_of::<AdmittedSourceMetadata<T>>())
-            .and_then(|n| n.checked_add(std::mem::size_of::<T>()))
-            .and_then(|n| n.checked_add(keys.checked_mul(std::mem::size_of::<String>())?))
-            .and_then(|n| n.checked_add(128))
-            .context("source metadata entry material overflow")?;
-        self.admit_metadata(bytes, keys + 4)
-    }
-
-    fn admit_fresh_payload(&self, payload: &str) -> Result<()> {
-        if let Some(resolver) = self.resolver {
-            let charge = resource_io::charge_owned_payload(
-                u64::try_from(payload.len())?
-                    .checked_mul(16)
-                    .context("source metadata payload material overflow")?,
-            );
-            resolver.material.finish()?;
-            charge?;
-        }
-        self.admit_fresh_payload_records(payload)
     }
 
     fn non_reply_task_matches(&self, record: &TaskResultSettlementRecord) -> Result<bool> {
@@ -2939,7 +2841,6 @@ impl<'a, 'connection> TaskResultSourceRead<'a, 'connection> {
             return Ok(false);
         };
         let payload = row.get_ref(0)?.as_str()?;
-        self.admit_metadata(std::mem::size_of::<Sha256>() + 32, 1)?;
         let mut digest = Sha256::new();
         for field in [
             payload,
@@ -2963,15 +2864,6 @@ impl<'a, 'connection> TaskResultSourceRead<'a, 'connection> {
             self.validate_cut(self.tx, &record.agent_id)?;
             return Ok(matches);
         }
-        // At most seven retained strings plus reusable parser string scratch,
-        // including spare capacity. Discarded containers acquire no Value tree.
-        self.admit_metadata(
-            payload
-                .len()
-                .checked_mul(4)
-                .context("nonreply projection material overflow")?,
-            16,
-        )?;
         let identity = match serde_json::from_str::<NonReplyTaskIdentity>(payload) {
             Ok(identity) => identity,
             // Preserve full TaskRecord/recovery/Value decode semantics for every
@@ -2984,7 +2876,6 @@ impl<'a, 'connection> TaskResultSourceRead<'a, 'connection> {
         {
             return Ok(false);
         }
-        self.admit_metadata_entry::<NonReplyTaskIdentity>(record.task_id.len(), 1)?;
         let identity = Rc::new(identity);
         let matches = identity.matches(record);
         metadata
@@ -3045,12 +2936,10 @@ impl<'a, 'connection> TaskResultSourceRead<'a, 'connection> {
                     .then(|| SourceTask::Owned(Rc::clone(&cached.record))));
             }
         }
-        self.admit_fresh_payload(payload)?;
         let task: TaskRecord = serde_json::from_str(payload)?;
         if task.id != id || task.agent_id != self.agent_id || rows.next()?.is_some() {
             return Ok(None);
         }
-        self.admit_metadata_entry::<TaskRecord>(id.len(), 1)?;
         let task = Rc::new(task);
         if let Some(metadata) = metadata {
             metadata
@@ -3118,7 +3007,6 @@ impl<'a, 'connection> TaskResultSourceRead<'a, 'connection> {
                 );
             }
         }
-        self.admit_fresh_payload(payload)?;
         let delivery: crate::types::AgentMessageDeliveryRecord = serde_json::from_str(payload)?;
         if delivery.delivery_id != delivery_id
             || delivery.message_id.as_deref() != Some(reply_id)
@@ -3126,13 +3014,6 @@ impl<'a, 'connection> TaskResultSourceRead<'a, 'connection> {
         {
             return Ok(None);
         }
-        self.admit_metadata_entry::<crate::types::AgentMessageDeliveryRecord>(
-            delivery_id
-                .len()
-                .checked_add(reply_id.len())
-                .context("source Delivery key material overflow")?,
-            2,
-        )?;
         let delivery = Rc::new(delivery);
         if let Some(metadata) = metadata {
             metadata

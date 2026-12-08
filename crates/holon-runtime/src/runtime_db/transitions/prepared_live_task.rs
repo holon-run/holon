@@ -1,9 +1,6 @@
 //! Explicit proof that a live-input writer can retain its original Task Arc.
 use super::*;
-use crate::runtime::{
-    input_evidence_budget::{BudgetViewGuard, InputEvidenceBudgetLedger},
-    resident_task::{ResidentTaskDomain, TaskKey},
-};
+use crate::runtime::resident_task::{ResidentTaskDomain, TaskKey};
 use crate::runtime_db::task_snapshot::{self as tasks, unchanged};
 use std::sync::Arc;
 
@@ -28,7 +25,6 @@ pub(super) fn with_full_task_oracle<T>(run: impl FnOnce() -> T) -> T {
 pub(super) struct UnchangedLiveTask {
     _resident: Arc<ResidentTaskDomain>,
     allowed: BTreeSet<TaskKey>,
-    guards: Vec<Arc<BudgetViewGuard>>,
 }
 
 impl UnchangedLiveTask {
@@ -37,26 +33,18 @@ impl UnchangedLiveTask {
         prepared: &PreparedInputTransition,
         scope: &InputEvidenceScope,
         request: &tasks::TaskDomainLoadRequest,
-        ledger: &InputEvidenceBudgetLedger,
-        memory: Option<&mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget>,
         bases: Option<&PreparedTaskBaselines>,
     ) -> Result<Option<Self>> {
         #[cfg(test)]
         if FULL_TASK_ORACLE.get() {
             return Ok(None);
         }
-        let (messages, queues, attempt) = match prepared.command.as_ref() {
-            InputTransitionCommand::LiveInputAttachment(command) => (
-                command.messages.as_slice(),
-                command.queues.as_slice(),
-                &command.expected_attempt,
-            ),
-            InputTransitionCommand::LiveInputRecovery(command) => {
-                (&[][..], &[][..], &command.expected_attempt)
+        let (messages, queues) = match prepared.command.as_ref() {
+            InputTransitionCommand::LiveInputAttachment(command) => {
+                (command.messages.as_slice(), command.queues.as_slice())
             }
-            InputTransitionCommand::ProviderResultHandoff(command) => {
-                (&[][..], &[][..], &command.expected_attempt)
-            }
+            InputTransitionCommand::LiveInputRecovery(_)
+            | InputTransitionCommand::ProviderResultHandoff(_) => (&[][..], &[][..]),
             _ => return Ok(None),
         };
         let _check = attribution::TASK_LIVE_DEPENDENCY_CHECK.start();
@@ -66,28 +54,6 @@ impl UnchangedLiveTask {
         else {
             return Ok(None);
         };
-        let mut material =
-            tasks::read_preparation::TaskReadMaterial::new(scope, request, Some(ledger))
-                .with_memory_budget(memory);
-        // Scalar probes return no owned SQL bodies. Charge their finite address
-        // copies and the retained proof before constructing the Result selector.
-        let addresses = match prepared.command.as_ref() {
-            InputTransitionCommand::LiveInputAttachment(command) => {
-                crate::runtime::input_evidence_budget::serialized_bytes(
-                    &command.batch.result_identities,
-                )? as usize
-            }
-            _ => attempt.attempt_id.len(),
-        };
-        material.charge_ids(
-            addresses
-                .checked_add(scope.agent_id.len() + 1024)
-                .context("live Task observation address overflow")?,
-            messages
-                .len()
-                .checked_add(queues.len() + 4)
-                .context("live Task observation count overflow")?,
-        )?;
         if !unchanged::resident_is_current_tx(tx, scope, resident, request)?
             || live_input::has_result_writes_tx(tx, prepared)?
         {
@@ -107,7 +73,6 @@ impl UnchangedLiveTask {
         Ok(Some(Self {
             _resident: Arc::clone(resident),
             allowed: BTreeSet::new(),
-            guards: material.into_guards(),
         }))
     }
 
@@ -130,7 +95,6 @@ impl UnchangedLiveTask {
                     .is_none(),
             "independent live input changed a Task dependency"
         );
-        effects.task_material_budget_views.extend(self.guards);
         Ok(())
     }
 }

@@ -19,7 +19,7 @@ fn exact_foreign_owner_precedes_oversize_corrupt_body_without_granting_raw_tail(
         })?;
         let counts = || -> Result<(usize, usize)> {
             Ok(db.connection()?.query_row(
-                "SELECT (SELECT COUNT(*) FROM scheduling_domain_records),
+                "SELECT (SELECT COUNT(*) FROM timers WHERE identity_incarnation IS NOT NULL),
                         (SELECT COUNT(*) FROM scheduling_domain_current)",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -41,7 +41,6 @@ fn exact_foreign_owner_precedes_oversize_corrupt_body_without_granting_raw_tail(
                 Some(SchedulingSnapshotError::NeedsPreparation(actual)) if !is_foreign && actual == &key),
             "{error:#}"
         );
-        assert_eq!(budget.report()?.observed_bytes, 0);
         assert_eq!(
             counts()?,
             before,

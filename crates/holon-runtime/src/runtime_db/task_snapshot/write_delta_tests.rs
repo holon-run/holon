@@ -109,17 +109,8 @@ fn oracle(
     tx: &Transaction<'_>,
     load: &TaskDomainLoadRequest,
     keys: &BTreeSet<TaskKey>,
-    write: impl FnMut(&Transaction<'_>) -> Result<()>,
-) -> Result<CommittedTaskFacts> {
-    oracle_with_material(tx, load, keys, write).map(|(facts, _)| facts)
-}
-
-fn oracle_with_material(
-    tx: &Transaction<'_>,
-    load: &TaskDomainLoadRequest,
-    keys: &BTreeSet<TaskKey>,
     mut write: impl FnMut(&Transaction<'_>) -> Result<()>,
-) -> Result<(CommittedTaskFacts, usize)> {
+) -> Result<CommittedTaskFacts> {
     let scope = scope();
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     let proof = prepare_task_write_tx(tx, &scope, keys)?;
@@ -132,7 +123,6 @@ fn oracle_with_material(
         .find(|record| !keys.contains(&record.locator.key));
     tx.execute_batch("SAVEPOINT task_delta_oracle")?;
     write(tx)?;
-    let mut material = read_preparation::TaskReadMaterial::new(&scope, load, Some(&ledger));
     let actual = proof.register_incremental_tx(
         tx,
         baseline,
@@ -140,7 +130,6 @@ fn oracle_with_material(
         &AgentState::new("task-agent"),
         load,
         &ledger,
-        &mut material,
         None,
     )?;
     if let Some(reused) = reused {
@@ -156,8 +145,6 @@ fn oracle_with_material(
             );
         }
     }
-    let material_bytes = material.material_estimate().bytes;
-    drop(material);
     tx.execute_batch("ROLLBACK TO task_delta_oracle")?;
     write(tx)?;
     let expected = register_task_writes_with_budget_tx(
@@ -170,13 +157,14 @@ fn oracle_with_material(
     )?;
     assert_whole_ack(&actual, &expected);
     tx.execute_batch("RELEASE task_delta_oracle")?;
-    Ok((actual, material_bytes))
+    Ok(actual)
 }
 
 #[test]
 fn incremental_changed_result_reuses_prepared_target_body() -> Result<()> {
-    fn run(body_bytes: usize) -> Result<(usize, usize)> {
+    fn run(body_bytes: usize) -> Result<()> {
         let (_home, db) = fresh()?;
+        let load = request();
         db.transaction(|tx| {
             let mut value = task("prepared-target", TaskStatus::Completed);
             value.summary = Some("x".repeat(body_bytes));
@@ -216,16 +204,12 @@ fn incremental_changed_result_reuses_prepared_target_body() -> Result<()> {
                 .locator
                 .clone();
             stale.revision += 1;
-            let load = request();
-            let mut material = read_preparation::TaskReadMaterial::new(&owner, &load, None);
             let error = result_relation::observe_task_predicate_tx(
                 tx,
                 &owner,
                 binding(tx, &owner)?.as_deref(),
                 &result,
                 Some(&stale),
-                &load,
-                &mut material,
                 false,
             )
             .unwrap_err();
@@ -237,20 +221,19 @@ fn incremental_changed_result_reuses_prepared_target_body() -> Result<()> {
                 TaskFamily::ResultSettlement,
                 &result.result_identity,
             )]);
-            let (_, inserted_bytes) = oracle_with_material(tx, &load, &keys, |tx| {
+            oracle(tx, &load, &keys, |tx| {
                 upsert_pending_tx(tx, &result).map(|_| ())
             })?;
             let mut deferred = result.clone();
             deferred.next_recheck_at = Some(at() + chrono::Duration::seconds(3));
-            let (_, changed_bytes) = oracle_with_material(tx, &load, &keys, |tx| {
+            oracle(tx, &load, &keys, |tx| {
                 upsert_pending_tx(tx, &deferred).map(|_| ())
             })?;
-            Ok((inserted_bytes, changed_bytes))
+            Ok(())
         })
     }
-    // Both ACKs are compared with the full-loader oracle. Neither insertion
-    // nor a changed dependency may acquire the already selected target again.
-    assert_eq!(run(16)?, run(256 * 1024)?);
+    run(16)?;
+    run(256 * 1024)?;
     Ok(())
 }
 
@@ -507,7 +490,6 @@ fn incremental_finalizer_rejects_outside_w1_and_retired_scope() -> Result<()> {
         let proof = prepare_task_write_tx(tx, &scope, &keys)?;
         let baseline = preflight_task_write_snapshot_with_budget_tx(tx, &proof, &load, &ledger)?
             .require_current()?;
-        let mut material = read_preparation::TaskReadMaterial::new(&scope, &load, Some(&ledger));
         let error = proof
             .register_incremental_tx(
                 tx,
@@ -516,7 +498,6 @@ fn incremental_finalizer_rejects_outside_w1_and_retired_scope() -> Result<()> {
                 &AgentState::new("task-agent"),
                 &load,
                 &ledger,
-                &mut material,
                 None,
             )
             .unwrap_err();
@@ -534,7 +515,6 @@ fn incremental_finalizer_rejects_outside_w1_and_retired_scope() -> Result<()> {
                 &AgentState::new("task-agent"),
                 &load,
                 &ledger,
-                &mut material,
                 None,
             )
             .is_err());
@@ -652,8 +632,6 @@ fn incremental_finalizer_charges_new_selected_material_before_decode() -> Result
         repositories::upsert_task_tx(tx, &large)?;
         let size = checkpoint_material_size_on(tx, keys.first().unwrap())?.unwrap();
         assert!(size > 1024);
-        let mut material = read_preparation::TaskReadMaterial::new(&scope, &load, Some(&ledger));
-        let before = ledger.report()?.owned.payload_bytes;
         // Original write completion observes owned material; legacy byte_limit
         // does not reject data already produced by the business write.
         let actual = proof.register_incremental_tx(
@@ -663,7 +641,6 @@ fn incremental_finalizer_charges_new_selected_material_before_decode() -> Result
             &AgentState::new("task-agent"),
             &load,
             &ledger,
-            &mut material,
             None,
         )?;
         assert!(actual
@@ -671,14 +648,12 @@ fn incremental_finalizer_charges_new_selected_material_before_decode() -> Result
             .records
             .iter()
             .any(|record| record.locator.key == TaskKey::new(TaskFamily::Task, &large.id)));
-        assert!(ledger.report()?.owned.payload_bytes >= before + u64::try_from(size * 8)?);
-        assert!(material.material_estimate().bytes >= size * 8);
         Ok(())
     })
 }
 
 #[test]
-fn incremental_finalizer_accounts_actual_writes_before_decode_failure() -> Result<()> {
+fn incremental_finalizer_rejects_malformed_actual_write() -> Result<()> {
     let (_home, db) = fresh()?;
     db.transaction(|tx| {
         let scope = scope();
@@ -695,9 +670,6 @@ fn incremental_finalizer_accounts_actual_writes_before_decode_failure() -> Resul
             "UPDATE tasks SET payload_json='{}' WHERE task_id=?1",
             [&large.id],
         )?;
-        let size = checkpoint_material_size_on(tx, keys.first().unwrap())?.unwrap();
-        let mut material = read_preparation::TaskReadMaterial::new(&scope, &load, Some(&ledger));
-        let before = ledger.report()?.owned.payload_bytes;
         let error = proof
             .register_incremental_tx(
                 tx,
@@ -706,13 +678,10 @@ fn incremental_finalizer_accounts_actual_writes_before_decode_failure() -> Resul
                 &AgentState::new("task-agent"),
                 &load,
                 &ledger,
-                &mut material,
                 None,
             )
             .unwrap_err();
         assert!(format!("{error:#}").contains("missing field"));
-        assert!(ledger.report()?.owned.payload_bytes >= before + u64::try_from(size * 8)?);
-        assert!(material.material_estimate().bytes >= size * 8);
         Ok(())
     })
 }
@@ -740,9 +709,7 @@ fn adopted_baseline_replays_full_preflight_ack() -> Result<()> {
         assert_eq!(adopted.resident.coverage(), full.resident.coverage());
         tx.execute_batch("SAVEPOINT adopted_ack")?;
         repositories::upsert_task_tx(tx, &running)?;
-        let scope = scope();
         let load = request();
-        let mut material = read_preparation::TaskReadMaterial::new(&scope, &load, Some(&ledger));
         let actual = proof.register_incremental_tx(
             tx,
             adopted,
@@ -750,7 +717,6 @@ fn adopted_baseline_replays_full_preflight_ack() -> Result<()> {
             &AgentState::new("task-agent"),
             &load,
             &ledger,
-            &mut material,
             None,
         )?;
         tx.execute_batch("ROLLBACK TO adopted_ack; RELEASE adopted_ack")?;
@@ -833,8 +799,6 @@ fn deleting_baseline_adoption_requires_original_cleanup_and_matches_full_ack() -
         tx.execute_batch("SAVEPOINT deleting_adopt_ack")?;
         repositories::upsert_task_tx(tx, &completed)?;
         let load = request();
-        let owner = scope();
-        let mut material = read_preparation::TaskReadMaterial::new(&owner, &load, Some(&ledger));
         let actual = cleanup.register_incremental_tx(
             tx,
             adopted,
@@ -842,7 +806,6 @@ fn deleting_baseline_adoption_requires_original_cleanup_and_matches_full_ack() -
             &AgentState::new("task-agent"),
             &load,
             &ledger,
-            &mut material,
             None,
         )?;
         tx.execute_batch("ROLLBACK TO deleting_adopt_ack; RELEASE deleting_adopt_ack")?;

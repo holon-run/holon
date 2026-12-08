@@ -23,8 +23,13 @@ fn qualified(record: PreparedInputEvidence) -> Arc<QualifiedInputEvidence> {
 fn mixed_mandatory_roots_preserve_execution_frontier_and_reject_missing_descendants() -> Result<()>
 {
     let original = resident(true);
-    let mut coverage = original.coverage.clone();
-    let mut records = original.records.values().cloned().collect::<Vec<_>>();
+    let mut coverage = original.coverage().clone();
+    let mut records = original
+        .domain
+        .records()
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
     let mut message = MessageEnvelope::new(
         "agent-a",
         MessageKind::OperatorPrompt,
@@ -183,9 +188,13 @@ fn mixed_mandatory_roots_preserve_execution_frontier_and_reject_missing_descenda
         }
         for proven_unavailable in [false, true] {
             let mut missing = resident.clone();
-            missing.records.remove(&key);
+            missing.domain.records_mut().remove(&key);
             if proven_unavailable {
-                missing.coverage.unavailable.insert(key.clone());
+                missing
+                    .domain
+                    .coverage_mut()
+                    .unavailable
+                    .insert(key.clone());
             }
             missing.validated_keys = None;
             assert!(

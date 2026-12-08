@@ -736,7 +736,6 @@ fn empty_truncation_settles_without_failure_or_cooldown() {
 fn empty_truncation_classification_matches_the_truncated_response() {
     let response = ProviderTurnResponse {
         normalized_token_usage: None,
-        material: Default::default(),
         blocks: Vec::new(),
         stop_reason: Some("length".into()),
         input_tokens: 12,

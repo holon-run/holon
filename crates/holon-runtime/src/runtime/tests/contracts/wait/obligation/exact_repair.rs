@@ -38,7 +38,6 @@ impl AgentProvider for RepairProvider {
         );
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: request.material,
             blocks: vec![ModelBlock::Text {
                 text: "done".into(),
             }],

@@ -2,7 +2,6 @@ use anyhow::Result;
 use rusqlite::Connection;
 
 use super::relations::AgentRelations;
-use super::AgentRegistryMaterial;
 use crate::migrations::{
     apply_migration, backfill_wait_condition_payload_columns, backfill_work_item_recheck_columns,
     ensure_migration_table, MIGRATIONS,
@@ -11,13 +10,7 @@ use crate::migrations::{
 mod list;
 mod relations;
 
-const MATERIAL: AgentRegistryMaterial = AgentRegistryMaterial {
-    admit_json_payload: |_| Ok(()),
-    charge_owned_metadata: |_, _| Ok(()),
-    admit_serialized: |_| Ok(()),
-};
-
-const RELATIONS: AgentRelations = AgentRelations { material: MATERIAL };
+const RELATIONS: AgentRelations = AgentRelations;
 
 fn registry_connection() -> Result<Connection> {
     let mut connection = Connection::open_in_memory()?;

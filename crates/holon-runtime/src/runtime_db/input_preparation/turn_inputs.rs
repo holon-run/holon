@@ -37,7 +37,6 @@ impl TurnInputMembers {
             (Family::Turn, &self.turns),
         ] {
             for id in ids {
-                crate::diagnostics::resource_io::admit_cloned_value(&(family, id))?;
                 query.selection.required_keys.insert(Key::new(family, id));
             }
         }
@@ -51,50 +50,6 @@ pub(crate) fn select_tx(
     selector: &TurnInputSelector<'_>,
     _record_limit: usize,
 ) -> Result<TurnInputMembers> {
-    // Bound and admit the complete relation before allocating any selected ID.
-    // No history-window cutoff is allowed for a terminal Turn.
-    let (messages, message_bytes): (usize, u64) = tx.query_row(
-        "SELECT COUNT(*),COALESCE(SUM(length(CAST(message_id AS BLOB))),0)
-         FROM messages WHERE agent_id=?1 AND (turn_id=?2 OR message_id=?3)",
-        params![scope.agent_id, selector.turn_id, selector.source_message_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let mut count = messages;
-    let mut bytes = message_bytes;
-    for table in ["briefs", "tool_executions"] {
-        let (rows, raw): (usize, u64) = tx.query_row(
-            &format!(
-                "SELECT COUNT(*),COALESCE(SUM(length(CAST(evidence_id AS BLOB))),0)
-                 FROM {table} WHERE agent_id=?1 AND turn_id=?2"
-            ),
-            params![scope.agent_id, selector.turn_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        count = count
-            .checked_add(rows)
-            .context("Turn member count overflow")?;
-        bytes = bytes
-            .checked_add(raw)
-            .context("Turn member bytes overflow")?;
-    }
-    let source_bytes: u64 = tx.query_row(
-        "SELECT COALESCE(SUM(length(CAST(turn_id AS BLOB))),0)
-         FROM messages WHERE agent_id=?1 AND message_id=?2",
-        params![scope.agent_id, selector.source_message_id],
-        |row| row.get(0),
-    )?;
-
-    let nodes = count
-        .checked_mul(4)
-        .and_then(|n| n.checked_add(16))
-        .context("Turn member nodes overflow")?;
-    let bytes = bytes
-        .checked_add(source_bytes)
-        .and_then(|n| n.checked_add(u64::try_from(selector.turn_id.len()).ok()?))
-        .and_then(|n| n.checked_mul(8))
-        .and_then(|n| n.checked_add(u64::try_from(nodes).ok()?.checked_mul(256)?))
-        .context("Turn member material overflow")?;
-    crate::diagnostics::resource_io::admit_owned_metadata(bytes, nodes)?;
     let mut statement = tx.prepare(
         "SELECT message_id FROM messages
          WHERE agent_id=?1 AND (turn_id=?2 OR message_id=?3)

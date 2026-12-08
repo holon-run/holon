@@ -241,10 +241,7 @@ impl Fixture {
              VALUES (?1,?2,'agent-home',NULL,'wait_boundary',0,0,?3,?3,?4)",
             params![record.id, AGENT, at().to_rfc3339(), serde_json::to_string(&record)?],
         )?;
-        if sealed {
-            tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at)
-                VALUES('context_episode_anchors',1,'complete','db',?1)", [at().to_rfc3339()])?;
-        }
+        let _ = sealed;
         tx.commit()?;
         drop(connection);
         let db = RuntimeDb::open_and_migrate(path, directory.path().join("runtime.lock"))?;
@@ -641,7 +638,6 @@ fn fixed_unbound_sqlite_upgrade_does_not_authorize_deleting_identity() -> Result
         .db
         .transaction(|tx| bind_unbound_episode_continuity_tx(tx, &deleting, at()))
         .is_err());
-    fixture.db.initialize_sqlite_storage_domains()?;
     assert!(fixture.db.agent_identities().latest(AGENT)?.is_none());
     assert!(fixture.prepare_cleanup(7).is_err());
     let (unchanged, incarnation): (String, Option<i64>) = fixture.db.connection()?.query_row(

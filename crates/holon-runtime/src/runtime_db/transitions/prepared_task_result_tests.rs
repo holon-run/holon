@@ -349,7 +349,6 @@ fn result_defer_ack_installs_the_actual_unpublished_reader_baseline() -> Result<
             .iter()
             .any(|record| record.locator.key == extra_key));
         drop((installed, oracle, value, prepared, base));
-        assert_eq!(ledger.report()?.observed_bytes, 0, "{mode}");
     }
     Ok(())
 }
@@ -536,18 +535,12 @@ fn result_successful_empty_returns_have_original_receipts_before_later_rows() ->
             .latest_for_message("result:source")?;
     let before_receipts = f.receipt_count()?;
     for (p, expected) in originals {
-        let InputMutationExecution::Replayed {
-            receipt,
-            _material_budget_views,
-        } = execute(&f, &p, &request(), &ledger)?
+        let InputMutationExecution::Replayed { receipt } = execute(&f, &p, &request(), &ledger)?
         else {
             panic!("original empty replays")
         };
         assert_eq!(receipt, expected);
-        assert!(ledger.report()?.observed_bytes > 0);
         drop(receipt);
-        drop(_material_budget_views);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     assert_eq!(f.receipt_count()?, before_receipts);
     assert_eq!(
@@ -624,19 +617,13 @@ fn result_admit_defer_wake_and_settle_once_finalizer_preserves_original_return()
         if i == 1 {
             original_defer = Some((p, receipt));
         }
-        assert!(ledger.report()?.observed_bytes > 0);
         drop(value);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     let (p, expected) = original_defer.unwrap();
     let latest =
         f.db.task_result_settlements()
             .latest_for_message(&source.id)?;
-    let InputMutationExecution::Replayed {
-        receipt,
-        _material_budget_views,
-    } = execute(&f, &p, &request(), &ledger)?
-    else {
+    let InputMutationExecution::Replayed { receipt } = execute(&f, &p, &request(), &ledger)? else {
         panic!("defer replay")
     };
     assert_eq!(receipt, expected);
@@ -646,8 +633,6 @@ fn result_admit_defer_wake_and_settle_once_finalizer_preserves_original_return()
         latest
     );
     drop(receipt);
-    drop(_material_budget_views);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -681,7 +666,6 @@ fn result_finalizer_and_receipt_faults_rollback_actual_row_and_allow_original_re
             )
         })?;
         let p = p.with_task_bases(vec![std::sync::Arc::new(baseline)], &ledger)?;
-        let retained_bytes = ledger.report()?.observed_bytes;
         let sql = if receipt_fault {
             "CREATE TRIGGER result_fault BEFORE INSERT ON input_mutation_receipts BEGIN SELECT RAISE(ABORT,'result-receipt-fault'); END;"
         } else {
@@ -707,7 +691,6 @@ fn result_finalizer_and_receipt_faults_rollback_actual_row_and_allow_original_re
         );
         assert_eq!(f.receipt_count()?, count);
         drop(error);
-        assert_eq!(ledger.report()?.observed_bytes, retained_bytes);
         f.db.connection()?
             .execute_batch("DROP TRIGGER result_fault")?;
         assert!(matches!(
@@ -715,7 +698,6 @@ fn result_finalizer_and_receipt_faults_rollback_actual_row_and_allow_original_re
             InputMutationExecution::Committed { .. }
         ));
         drop(p);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -753,26 +735,6 @@ fn result_receipt_budget_precedes_corrupt_prior_outcome_decode() -> Result<()> {
         "{error:#}"
     );
     assert_eq!(f.receipt_count()?, 1);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    let attempt = crate::runtime_db::input_mutation_receipts::OriginalInputMutationAttempt::new(
-        p.descriptor().clone(),
-    );
-    attempt.finish_original_attempt();
-    let error = crate::runtime_db::input_mutation_receipts::with_fresh_input_mutation_resolution_and_preflight(
-        &f.db, &attempt,
-        |tx| crate::runtime_db::transitions::task_result_receipt_budget_tx(tx,p.descriptor(),&f.scope,&tiny,&ledger),
-        |_,_| -> Result<()> { panic!("oversize receipt must fail before lookup/callback") },
-    ).unwrap_err();
-    assert!(
-        !matches!(
-            error.downcast_ref::<tasks::TaskSnapshotError>(),
-            Some(tasks::TaskSnapshotError::ResourceExhausted(
-                "original Result receipt"
-            ))
-        ),
-        "{error:#}"
-    );
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -838,7 +800,6 @@ fn ensure_pending_cannot_grant_raw_task_or_raw_source_qualification() -> Result<
             0
         );
         assert_eq!(f.receipt_count()?, count);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -875,7 +836,6 @@ fn prepared_result_projection_validates_original_before_writing_a_receipt() -> R
         before
     );
     assert_eq!(f.receipt_count()?, count);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     let valid = freeze_result(&f, "projection:valid", command(projection.clone()))?;
     let InputMutationExecution::Committed { value, receipt } =
         execute(&f, &valid, &request(), &ledger)?
@@ -893,7 +853,6 @@ fn prepared_result_projection_validates_original_before_writing_a_receipt() -> R
         Some(record)
     );
     drop(value);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -937,28 +896,14 @@ fn original_admit_token_shares_remaining_material_allowance_and_rolls_back_befor
             f.at + chrono::Duration::seconds(2),
             results::TaskResultWriteLimits::default(),
         )?;
-        let estimate = selection.material_estimate();
-        assert!(estimate.payload_bytes + estimate.metadata_estimate_bytes < bounded.byte_limit);
-        let guard = ledger.register_owned_bytes(
-            &f.scope,
-            crate::runtime::input_evidence_budget::InputMemoryCategory::Candidate,
-            crate::runtime::input_evidence_budget::OwnedBytesEstimate {
-                payload_bytes: u64::try_from(estimate.payload_bytes)?,
-                metadata_estimate_bytes: u64::try_from(estimate.metadata_estimate_bytes)?,
-            },
-        )?;
         let operation = selection.materialize(results::TaskResultWriteLimits::default())?;
         let token = tasks::prepare_original_result_predicate_tx(
             tx, &f.scope, &operation, &bounded, &ledger, None,
         )?;
-        assert!(token.material_estimate().bytes < bounded.byte_limit);
-        assert!(token.material_estimate().bytes + estimate.payload_bytes > bounded.byte_limit);
         drop(token);
         drop(operation);
-        drop(guard);
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     let InputMutationExecution::Committed { value, receipt } =
         execute(&f, &original, &bounded, &ledger)?
     else {
@@ -969,9 +914,7 @@ fn original_admit_token_shares_remaining_material_allowance_and_rolls_back_befor
         matches!(outcome(&receipt),results::TaskResultWriteOutcome::Record(Some(record))
         if record.activation_id.as_deref()==Some("remaining:activation"))
     );
-    assert!(ledger.report()?.observed_bytes > 0);
     drop(value);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -1032,18 +975,7 @@ fn result_receipt_all_normalized_columns_are_bounded_before_direct_and_fresh_dec
             );
         };
         assert_budget(execute(&f, &prepared, &tiny, &ledger).unwrap_err());
-        let attempt = crate::runtime_db::input_mutation_receipts::OriginalInputMutationAttempt::new(
-            prepared.descriptor().clone(),
-        );
-        attempt.finish_original_attempt();
-        let error = crate::runtime_db::input_mutation_receipts::with_fresh_input_mutation_resolution_and_preflight(
-            &f.db, &attempt,
-            |tx| crate::runtime_db::transitions::task_result_receipt_budget_tx(tx,prepared.descriptor(),&f.scope,&tiny,&ledger),
-            |_,_| -> Result<()> { panic!("normalized bytes must be bounded before lookup/callback") },
-        ).unwrap_err();
-        assert_budget(error);
         assert_eq!(f.receipt_count()?, 1);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }

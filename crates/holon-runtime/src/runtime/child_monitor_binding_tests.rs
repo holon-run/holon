@@ -312,7 +312,6 @@ async fn original_binding_no_state_or_retired_owner_does_not_read_successor_or_r
         [&scope.agent_id],
         |row| row.get(0),
     )?;
-    let before = f.runtime.inner.input_evidence_budget.report()?.pending;
     f.runtime.runtime_db().transaction(|tx| {
         tx.execute(
             "DELETE FROM agent_states WHERE agent_id=?1",
@@ -352,10 +351,6 @@ async fn original_binding_no_state_or_retired_owner_does_not_read_successor_or_r
     );
     assert!(f.source.monitor_stage_present());
     assert_eq!(receipt_count(&f)?, 0);
-    assert_eq!(
-        f.runtime.inner.input_evidence_budget.report()?.pending,
-        before
-    );
     f.runtime.runtime_db().transaction(|tx| {
         tx.execute(
             "UPDATE agent_identities SET payload_json=?1 WHERE agent_id=?2",
@@ -384,19 +379,6 @@ async fn original_binding_target_rejects_corrupt_body_and_rechecks_incarnation()
         [id],
         |row| row.get(0),
     )?;
-    let mut request = TaskDomainLoadRequest {
-        recovery_at: None,
-        query: Default::default(),
-        capture: crate::runtime::resident_task::TaskCaptureRequest::current(),
-        record_limit: 65536,
-        byte_limit: 64 * 1024,
-    };
-    let baseline = f
-        .runtime
-        .inner
-        .input_evidence_budget
-        .report()?
-        .observed_bytes;
     f.runtime.runtime_db().connection()?.execute(
         "UPDATE agent_identities SET payload_json=?1 WHERE agent_id=?2",
         rusqlite::params!["{".repeat(1024 * 1024), id],
@@ -409,8 +391,6 @@ async fn original_binding_target_rejects_corrupt_body_and_rechecks_incarnation()
                 tx,
                 &f.source,
                 f.runtime.now(),
-                &request,
-                &f.runtime.inner.input_evidence_budget,
             )
         })
         .err()
@@ -422,21 +402,12 @@ async fn original_binding_target_rejects_corrupt_body_and_rechecks_incarnation()
         )),
         "{error:#}"
     );
-    assert_eq!(
-        f.runtime
-            .inner
-            .input_evidence_budget
-            .report()?
-            .observed_bytes,
-        baseline
-    );
     let mut changed: serde_json::Value = serde_json::from_str(&raw)?;
     changed["incarnation"] = serde_json::json!(2);
     f.runtime.runtime_db().connection()?.execute(
         "UPDATE agent_identities SET payload_json=?1 WHERE agent_id=?2",
         rusqlite::params![serde_json::to_string(&changed)?, id],
     )?;
-    request.byte_limit = 64 * 1024 * 1024;
     assert!(f
         .runtime
         .runtime_db()
@@ -445,8 +416,6 @@ async fn original_binding_target_rejects_corrupt_body_and_rechecks_incarnation()
                 tx,
                 &f.source,
                 f.runtime.now(),
-                &request,
-                &f.runtime.inner.input_evidence_budget
             )
         )
         .is_err());
@@ -802,22 +771,10 @@ async fn actual_new_subagent_invocation_has_exact_durable_recovery_and_typed_tar
     );
     lease.cancel();
     lease.join().await?;
-    let request = crate::runtime_db::task_snapshot::TaskDomainLoadRequest {
-        recovery_at: None,
-        query: Default::default(),
-        capture: crate::runtime::resident_task::TaskCaptureRequest::current(),
-        record_limit: 65_536,
-        byte_limit: 64 * 1024 * 1024,
-    };
     let held = runtime.inner.mutation_owner.reserve().await?;
-    let proof = runtime.runtime_db().transaction(|tx| {
-        observe_original_child_monitor_recovery_handoff_tx(
-            tx,
-            &source,
-            &request,
-            &runtime.inner.input_evidence_budget,
-        )
-    })?;
+    let proof = runtime
+        .runtime_db()
+        .transaction(|tx| observe_original_child_monitor_recovery_handoff_tx(tx, &source))?;
     let proof = match proof {
         Some(proof) => proof,
         None => {
@@ -842,13 +799,13 @@ async fn actual_new_subagent_invocation_has_exact_durable_recovery_and_typed_tar
     runtime.runtime_db().transaction(|tx| {
         let raw:String=tx.query_row("SELECT payload_json FROM agent_identities WHERE agent_id=?1",[&spawned.child_agent_id],|row|row.get(0))?;
         tx.execute("UPDATE agent_identities SET payload_json=json_set(payload_json,'$.incarnation',2) WHERE agent_id=?1",[&spawned.child_agent_id])?;
-        let error=observe_original_child_monitor_recovery_handoff_tx(tx,&source,&request,&runtime.inner.input_evidence_budget).err().context("successor incarnation cannot replace original recovery target")?;
+        let error=observe_original_child_monitor_recovery_handoff_tx(tx,&source).err().context("successor incarnation cannot replace original recovery target")?;
         assert!(format!("{error:#}").contains("original incarnation/association"));
         tx.execute("UPDATE agent_identities SET payload_json=?2,status='active' WHERE agent_id=?1",rusqlite::params![spawned.child_agent_id,raw])?;
         // Explicit repository-state unavailability fixture: not child exit/FS
         // evidence, and no successor State is consulted or granted.
         tx.execute("UPDATE agent_identities SET status='deleted',payload_json=json_set(payload_json,'$.status','deleted') WHERE agent_id=?1",[&spawned.child_agent_id])?;
-        let unavailable=observe_original_child_monitor_recovery_handoff_tx(tx,&source,&request,&runtime.inner.input_evidence_budget)?.context("unavailable target must retain explicit bootstrap Interrupted responsibility")?;
+        let unavailable=observe_original_child_monitor_recovery_handoff_tx(tx,&source)?.context("unavailable target must retain explicit bootstrap Interrupted responsibility")?;
         assert_eq!(unavailable.disposition(),Disposition::InterruptedUnavailableTarget);
         tx.execute("UPDATE agent_identities SET payload_json=json_set(payload_json,'$.status','active'),status='active' WHERE agent_id=?1",[&spawned.child_agent_id])?;
         Ok(())

@@ -226,19 +226,11 @@ pub fn update_openai_continuation(
     provider_input: Vec<Value>,
     prior_replay_loss_reason: Option<String>,
     parsed: &ParsedOpenAiResponse,
-    material: &crate::provider::ProviderRequestMaterial,
 ) -> Result<()> {
     let Some(scope) = scope else {
         return Ok(());
     };
-    material.read(|| {
-        crate::resource_io::admit_cloned_value(&provider_input)?;
-        crate::resource_io::admit_cloned_value(&parsed.output_items)?;
-        crate::resource_io::admit_cloned_value(&parsed.output_items)?;
-        Ok(())
-    })?;
-    admit_openai_window_header(material)?;
-    let response_id = material.cloned(&parsed.response_id)?;
+    let response_id = parsed.response_id.clone();
     let mut state = lock_openai_continuation(continuation);
     let latest_input_tokens = parsed.response.input_tokens;
     let next = match (response_id, parsed.output_items.is_empty()) {
@@ -258,7 +250,6 @@ pub fn update_openai_continuation(
             let mut append_match_items = append_match_input;
             append_match_items.extend(openai_append_match_output_items(&parsed.output_items));
             Some(OpenAiProviderWindow {
-                material: material.clone(),
                 response_id,
                 request_shape,
                 latest_compaction_index: latest_openai_compaction_index(&items),

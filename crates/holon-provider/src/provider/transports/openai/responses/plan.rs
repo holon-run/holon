@@ -163,8 +163,7 @@ pub fn plan_openai_responses_request(
     let full_input = body
         .get("input")
         .and_then(Value::as_array)
-        .map(|items| request.material.cloned(items))
-        .transpose()?
+        .cloned()
         .ok_or_else(|| {
             invalid_response_error(
                 "OpenAI request did not contain input array",
@@ -172,18 +171,12 @@ pub fn plan_openai_responses_request(
             )
         })?;
     let full_input_items = full_input.len();
-    request
-        .material
-        .read(|| crate::resource_io::admit_cloned_value(&full_input))?;
     let append_match_input = openai_append_match_input_items(&full_input);
-    admit_openai_request_shape(&body, request, &["input", "previous_response_id"])?;
     let request_shape = request_shape_without_input(&body, request);
-    request.material.admit_value(&request_shape)?;
     let scope = continuation_scope(request);
     let request_controls = Some(openai_request_controls_diagnostics(&body));
     let Some(scope_ref) = scope.as_ref() else {
         return Ok(OpenAiRequestPlan {
-            material: request.material.clone(),
             body,
             fallback_replay: None,
             scope,
@@ -209,7 +202,6 @@ pub fn plan_openai_responses_request(
         .cloned();
     let Some(previous) = previous else {
         return Ok(OpenAiRequestPlan {
-            material: request.material.clone(),
             body,
             fallback_replay: None,
             scope,
@@ -253,13 +245,12 @@ pub fn plan_openai_responses_request(
                 .server_side_context_may_be_lost = Some(true);
         }
         return Ok(OpenAiRequestPlan {
-            material: request.material.clone(),
             body,
             fallback_replay: None,
             scope,
             append_match_input,
             provider_input: full_input,
-            replay_loss_reason: request.material.cloned(&previous.replay_loss_reason)?,
+            replay_loss_reason: previous.replay_loss_reason.clone(),
             request_shape,
             diagnostics,
         });
@@ -293,42 +284,38 @@ pub fn plan_openai_responses_request(
                 .server_side_context_may_be_lost = Some(true);
         }
         return Ok(OpenAiRequestPlan {
-            material: request.material.clone(),
             body,
             fallback_replay: None,
             scope,
             append_match_input,
             provider_input: full_input,
-            replay_loss_reason: request.material.cloned(&previous.replay_loss_reason)?,
+            replay_loss_reason: previous.replay_loss_reason.clone(),
             request_shape,
             diagnostics,
         });
     }
 
-    let incremental_input = request
-        .material
-        .cloned_slice(&full_input[expected_prefix.len()..])?;
+    let incremental_input = full_input[expected_prefix.len()..].to_vec();
     let incremental_input_items = incremental_input.len();
     let response_id = allow_previous_response_id
-        .then(|| request.material.cloned(&previous.response_id))
-        .transpose()?
+        .then(|| previous.response_id.clone())
         .flatten();
     let has_response_id = response_id.is_some();
     let replay_is_compacted = previous.latest_compaction_index.is_some();
     let mut fallback_replay = None;
     let provider_input = if let Some(response_id) = response_id {
-        let mut replay_input = request.material.cloned(&previous.items)?;
-        replay_input.extend(request.material.cloned(&incremental_input)?);
+        let mut replay_input = previous.items.clone();
+        replay_input.extend(incremental_input.clone());
         if previous.replay_loss_reason.is_none() {
-            let mut replay_body = request.material.cloned(&body)?;
-            replay_body["input"] = Value::Array(request.material.cloned(&replay_input)?);
+            let mut replay_body = body.clone();
+            replay_body["input"] = Value::Array(replay_input.clone());
             replay_body
                 .as_object_mut()
                 .expect("OpenAI Responses request body should be an object")
                 .remove("previous_response_id");
             fallback_replay = Some((replay_body, replay_input));
         }
-        body["input"] = Value::Array(request.material.cloned(&incremental_input)?);
+        body["input"] = Value::Array(incremental_input.clone());
         body["previous_response_id"] = Value::String(response_id);
         if continuation_contract
             == OpenAiResponsesContinuationContract::StoreResponsesAndOmitInstructionsWithPreviousResponseId
@@ -339,20 +326,19 @@ pub fn plan_openai_responses_request(
         }
         incremental_input
     } else {
-        let mut provider_input = request.material.cloned(&previous.items)?;
+        let mut provider_input = previous.items.clone();
         provider_input.extend(incremental_input);
-        body["input"] = Value::Array(request.material.cloned(&provider_input)?);
+        body["input"] = Value::Array(provider_input.clone());
         provider_input
     };
     let request_shape_hash = request_shape_hash(&request_shape);
     Ok(OpenAiRequestPlan {
-        material: request.material.clone(),
         body,
         fallback_replay,
         scope,
         append_match_input,
         provider_input,
-        replay_loss_reason: request.material.cloned(&previous.replay_loss_reason)?,
+        replay_loss_reason: previous.replay_loss_reason.clone(),
         request_shape,
         diagnostics: ProviderRequestDiagnostics {
             request_lowering_mode: openai_append_match_lowering_mode(

@@ -120,7 +120,6 @@ fn parse_chat_completion_with(
     Ok(ParsedOpenAiResponse {
         served_service_tier,
         response: ProviderTurnResponse {
-            material: Default::default(),
             blocks,
             stop_reason: parsed.finish_reason,
             input_tokens,

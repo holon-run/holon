@@ -1,14 +1,14 @@
 //! Full invariant validation with bounded row ownership for memory closure.
 use std::collections::BTreeMap;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use holon_domain::execution_protocol::{
     self, ExecutionAttempt, ExecutionAttemptState, ExecutionOutcomeRecord, WorkItemExecutionRecord,
 };
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::de::DeserializeOwned;
 
-use super::{decode_outcome_record_with_migration, read::load_payload_map, ExecutionReadMaterial};
+use super::{decode_outcome_record_with_migration, read::load_payload_map};
 use crate::codec::borrowed_sql_text;
 
 pub struct ValidatedClosureProtocol {
@@ -36,59 +36,6 @@ impl ValidatedClosureProtocol {
         );
         Ok(self.work_items)
     }
-}
-
-/// SQL sizes precede every decode. History remains subject to the original
-/// inventory bound; only the Work map and individually validated rows are owned.
-pub fn closure_protocol_material_tx(
-    tx: &Transaction<'_>,
-    agent_id: &str,
-) -> Result<(usize, usize)> {
-    let (works, work_bytes): (usize, usize) = tx.query_row(
-        "SELECT COUNT(*),COALESCE(SUM(length(CAST(payload_json AS BLOB))+length(CAST(work_item_id AS BLOB))),0) FROM execution_protocol_work_items WHERE agent_id=?1",
-        [agent_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    let mut inventory_records = works;
-    let mut inventory_bytes = work_bytes;
-    let mut bytes = work_bytes
-        .checked_mul(4)
-        .and_then(|n| {
-            n.checked_add(agent_id.len() + std::mem::size_of::<ValidatedClosureProtocol>())
-        })
-        .context("closure Work material overflow")?;
-    for (table, id) in [
-        ("execution_protocol_attempts", "attempt_id"),
-        ("execution_protocol_outcomes", "outcome_id"),
-    ] {
-        let (count, total, peak): (usize, usize, usize) = tx.query_row(
-            &format!(
-                "SELECT COUNT(*),COALESCE(SUM(length(CAST(payload_json AS BLOB))),0),
-                      COALESCE(MAX(length(CAST(payload_json AS BLOB))+length(CAST({id} AS BLOB))),0)
-                      FROM {table} WHERE agent_id=?1"
-            ),
-            [agent_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        inventory_records = inventory_records
-            .checked_add(count)
-            .context("closure inventory overflow")?;
-        inventory_bytes = inventory_bytes
-            .checked_add(total)
-            .context("closure inventory overflow")?;
-
-        bytes = bytes
-            .checked_add(
-                peak.checked_mul(2)
-                    .context("closure row material overflow")?,
-            )
-            .context("closure material overflow")?;
-    }
-    Ok((
-        bytes,
-        works
-            .checked_mul(4)
-            .and_then(|n| n.checked_add(4))
-            .context("closure record material overflow")?,
-    ))
 }
 
 fn related<T: DeserializeOwned>(
@@ -131,11 +78,10 @@ fn related_outcome(
     Ok(Some(decode_outcome_record_with_migration(&payload)?))
 }
 
-/// Stream validated history rows after the caller has admitted the read material.
+/// Stream validated history rows while retaining only the WorkItem map.
 pub fn read_closure_rows_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
-    material: ExecutionReadMaterial,
 ) -> Result<ValidatedClosureProtocol> {
     // One map survives the traversal. Each decoded history row and its one
     // reciprocal row die before advancing the cursor; no history Vec/map grows.
@@ -143,7 +89,6 @@ pub fn read_closure_rows_tx(
         tx,
         "SELECT work_item_id,payload_json FROM execution_protocol_work_items WHERE agent_id=?1",
         agent_id,
-        material,
     )?;
     let mut attempts = tx.prepare(
         "SELECT attempt_id,payload_json FROM execution_protocol_attempts WHERE agent_id=?1",

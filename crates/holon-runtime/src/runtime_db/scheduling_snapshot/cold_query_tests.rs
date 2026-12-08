@@ -14,7 +14,6 @@ fn legacy_complete_empty_no_state_summary_requires_all_original_domain_proofs() 
     assert_eq!(read.identity, identity());
     assert!(db.agent_states().latest(&scope().agent_id)?.is_none());
     drop(read);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     // Remove only the Task proof from the adopted seed; the other domain proofs stay intact.
     let updated = db.connection()?.execute(
         "UPDATE episode_continuity_seeds
@@ -33,7 +32,6 @@ fn legacy_complete_empty_no_state_summary_requires_all_original_domain_proofs() 
         format!("{error:#}").contains("complete empty-domain continuity"),
         "{error:#}"
     );
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -61,7 +59,6 @@ fn no_state_summary_rejects_pruned_or_foreign_incarnation_members_as_metadata() 
         "{error:#}"
     );
     assert!(db.agent_states().latest(&scope().agent_id)?.is_none());
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -81,9 +78,7 @@ fn original_fixed_empty_no_state_query_stays_metadata_and_does_not_adopt_later_r
         read,
         ColdSchedulingQuery::ProvenEmptyNoState { .. }
     ));
-    assert!(budget.report()?.observed_bytes > 0);
     drop(read);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     db.transaction(|tx| {
         repositories::upsert_timer_tx(tx, &timer("late-raw-no-state", TimerStatus::Active))
     })?;
@@ -98,8 +93,7 @@ fn original_fixed_empty_no_state_query_stays_metadata_and_does_not_adopt_later_r
         ),
         "{error:#}"
     );
-    let counts:(usize,usize,usize)=db.connection()?.query_row("SELECT (SELECT COUNT(*) FROM agent_states),(SELECT COUNT(*) FROM scheduling_domain_current),(SELECT COUNT(*) FROM scheduling_domain_records)",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
-    assert_eq!(counts, (0, 0, 0));
-    assert_eq!(budget.report()?.observed_bytes, 0);
+    let counts:(usize,usize)=db.connection()?.query_row("SELECT (SELECT COUNT(*) FROM agent_states),(SELECT COUNT(*) FROM scheduling_domain_current)",[],|row|Ok((row.get(0)?,row.get(1)?)))?;
+    assert_eq!(counts, (0, 0));
     Ok(())
 }

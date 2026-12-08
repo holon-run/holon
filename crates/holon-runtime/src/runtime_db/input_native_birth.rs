@@ -1,29 +1,12 @@
 //! Before-SQL absence observations. Birth metadata never grants body authority.
 use super::*;
-use crate::runtime::input_evidence_budget::{
-    serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger,
-};
+use crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger;
 use crate::runtime::resident_input_evidence::{InputQueryCoverage, OriginalInputQuerySource};
 
 const BIRTH_SEQUENCE: &str = "input_evidence_birth";
 
 fn sequence_scope(scope: &InputEvidenceScope) -> String {
     format!("{}:{}", scope.identity_incarnation, scope.agent_id)
-}
-
-/// Native material uses the original Input policy, not another domain's selector.
-pub(in crate::runtime_db) fn original_material_limits(
-    ledger: &InputEvidenceBudgetLedger,
-) -> Result<(usize, usize)> {
-    let limits = ledger.limits();
-    let bytes = limits
-        .history_per_agent_bytes
-        .checked_add(limits.pending_per_agent_bytes)
-        .context("Input original material byte limit overflow")?;
-    Ok((
-        usize::try_from(bytes)?.min(MAX_METADATA_BYTES),
-        usize::try_from(limits.record_limit)?.min(MAX_RECORDS),
-    ))
 }
 
 pub(super) fn installed(tx: &Transaction<'_>) -> Result<bool> {
@@ -68,9 +51,6 @@ pub(in crate::runtime_db) struct NativeInputWriteProof<'tx, 'conn> {
     scope: InputEvidenceScope,
     first: BTreeMap<Key, Option<NativeInputBirth>>,
     base_cursor: u64,
-    limits: (usize, usize),
-    usage: (usize, usize),
-    guards: Vec<Arc<BudgetViewGuard>>,
     query_source: Option<&'tx OriginalInputQuerySource>,
 }
 
@@ -86,59 +66,26 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
     pub(in crate::runtime_db) fn prepare_tx(
         tx: &'tx Transaction<'conn>,
         scope: &InputEvidenceScope,
-        ledger: &InputEvidenceBudgetLedger,
-        limits: (usize, usize),
-        memory: Option<&mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget>,
         visit: impl FnMut(&mut dyn FnMut(Family, &str) -> Result<()>) -> Result<()>,
     ) -> Result<Option<Self>> {
-        Self::prepare_with_scope_read_tx(tx, scope, ledger, limits, memory, None, visit)
+        Self::prepare_with_scope_read_tx(tx, scope, None, visit)
     }
 
     pub(in crate::runtime_db) fn prepare_with_scope_read_tx(
         tx: &'tx Transaction<'conn>,
         scope: &InputEvidenceScope,
-        ledger: &InputEvidenceBudgetLedger,
-        limits: (usize, usize),
-        memory: Option<&mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget>,
         scope_read: Option<&crate::runtime_db::context_inputs::ContextScopeRead<'_>>,
         mut visit: impl FnMut(&mut dyn FnMut(Family, &str) -> Result<()>) -> Result<()>,
     ) -> Result<Option<Self>> {
         if !installed(tx)? {
             return Ok(None);
         }
-        let mut material = read_material::InputReadMaterial::new(scope, ledger, limits, memory)?;
-        material.validate_binding(scope)?;
-        let raw: usize = tx.query_row(
-            "SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST(status AS BLOB))+256 FROM agent_identities WHERE agent_id=?1",
-            [&scope.agent_id], |row| row.get(0),
-        ).optional()?.ok_or(InputEvidenceSnapshotError::RetiredScope)?;
-        let base_bytes = scope
-            .agent_id
-            .len()
-            .checked_add(raw)
-            .and_then(|n| n.checked_add(512))
-            .context("Input birth scope overflow")?;
-        let mut bytes = base_bytes;
-        let mut records = 16usize;
-        visit(&mut |_, id| {
-            ensure!(!id.is_empty(), "Input birth original address is empty");
-            bytes = address_bytes(scope, id)?
-                .checked_add(bytes)
-                .context("Input birth bytes overflow")?;
-            records = records
-                .checked_add(16)
-                .context("Input birth records overflow")?;
-            Ok(())
-        })?;
-        let bytes = bytes
-            .checked_mul(8)
-            .context("Input birth copies overflow")?;
-        let records = records
-            .checked_mul(8)
-            .context("Input birth nodes overflow")?;
-        let _remaining = material.remaining_limits();
-
-        material.observe_native_footprint(bytes, records)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_identities WHERE agent_id=?1)",
+            [&scope.agent_id],
+            |row| row.get(0),
+        )?;
+        ensure!(exists, InputEvidenceSnapshotError::RetiredScope);
         let current = if let Some(read) = scope_read {
             // Borrow the canonical decode from this unchanged transaction;
             // do not materialize a second SQLite identity tree.
@@ -158,43 +105,19 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
         };
         ensure!(current, InputEvidenceSnapshotError::RetiredScope);
         let base_cursor = cursor_tx(tx, scope)?.unwrap_or(0);
-        let mut copied_bytes = base_bytes;
-        let mut copied_records = 16usize;
         let mut first = BTreeMap::new();
         visit(&mut |family, id| {
-            copied_bytes = address_bytes(scope, id)?
-                .checked_add(copied_bytes)
-                .context("Input copied bytes overflow")?;
-            copied_records = copied_records
-                .checked_add(16)
-                .context("Input copied nodes overflow")?;
-            ensure!(
-                !id.is_empty()
-                    && copied_bytes.checked_mul(8).is_some_and(|n| n <= bytes)
-                    && copied_records.checked_mul(8).is_some_and(|n| n <= records),
-                InputEvidenceSnapshotError::ResourceExhausted(
-                    "Input birth borrowed footprint changed"
-                )
-            );
+            ensure!(!id.is_empty(), "Input birth original address is empty");
             if original_absent(tx, family, id)? {
                 first.insert(Key::new(family, id), None);
             }
             Ok(())
         })?;
-        ensure!(
-            copied_bytes.checked_mul(8) == Some(bytes)
-                && copied_records.checked_mul(8) == Some(records),
-            "Input birth footprint changed between borrowed passes"
-        );
-        let (limits, usage, guards) = material.retain();
         Ok(Some(Self {
             tx,
             scope: scope.clone(),
             first,
             base_cursor,
-            limits,
-            usage,
-            guards,
             query_source: None,
         }))
     }
@@ -220,56 +143,19 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
         Ok(())
     }
 
-    /// Continue the original allowance, never a fresh post-write Native budget.
-    pub(in crate::runtime_db) fn with_input_phase<T>(
-        &mut self,
-        tx: &Transaction<'_>,
-        ledger: &InputEvidenceBudgetLedger,
-        memory: Option<&mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget>,
-        action: impl FnOnce(&mut read_material::InputReadMaterial<'_>) -> Result<T>,
-    ) -> Result<T> {
-        ensure!(
-            std::ptr::eq(self.tx, tx),
-            "Native Input phase changed original transaction"
-        );
-        for guard in &self.guards {
-            guard.validate_owned_material_binding(&self.scope, ledger, 0)?;
-        }
-        if let Some(memory) = memory.as_deref() {
-            memory.validate_input_accounting(&self.scope, ledger)?;
-        }
-        let mut material = read_material::InputReadMaterial::resume_native_phase(
-            &self.scope,
-            ledger,
-            self.limits,
-            self.usage,
-            std::mem::take(&mut self.guards),
-            memory,
-        )?;
-        let result = action(&mut material);
-        let (limits, usage, guards) = material.retain();
-        self.limits = limits;
-        self.usage = usage;
-        self.guards = guards;
-        result
-    }
-
     pub(in crate::runtime_db) fn finish_delta_tx(
         mut self,
         tx: &Transaction<'_>,
         delta: &mut CommittedInputEvidenceDelta,
-        ledger: &InputEvidenceBudgetLedger,
-        mut memory: Option<
-            &mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget,
-        >,
     ) -> Result<()> {
+        ensure!(
+            std::ptr::eq(self.tx, tx),
+            "Native Input phase changed original transaction"
+        );
         ensure!(
             delta.query_advance.is_none(),
             "Input delta already has an original birth advance"
         );
-        // Validate the original phase even when no allocation remains. The
-        // pre-admitted slots become the ACK; no second map/locator is built.
-        self.with_input_phase(tx, ledger, memory.as_deref_mut(), |_| Ok(()))?;
         ensure!(
             cursor_tx(tx, &self.scope)?.unwrap_or(0) == self.base_cursor,
             "Input birth cursor changed within original transaction"
@@ -328,41 +214,22 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
             "Input birth advance is not the complete original transaction frontier"
         );
         let publication = if let Some(source) = self.query_source {
-            Some(self.with_input_phase(tx, ledger, memory, |material| {
-                let nodes = source
-                    .coverage()
-                    .born
-                    .len()
-                    .checked_add(source.coverage().required_keys.len())
-                    .and_then(|n| n.checked_add(source.material().len()))
-                    .and_then(|n| n.checked_add(born.len()))
-                    .and_then(|n| n.checked_add(16))
-                    .and_then(|n| n.checked_mul(8))
-                    .context("Input query publication nodes overflow")?;
-                let bytes = usize::try_from(serialized_bytes(source.coverage().as_ref())?)?
-                    .checked_mul(8)
-                    .and_then(|n| n.checked_add(nodes.checked_mul(256)?))
-                    .context("Input query publication bytes overflow")?;
-                material.observe_native_footprint(bytes, nodes)?;
-                let mut coverage = source.coverage().as_ref().clone();
-                coverage.birth_cursor = cursor;
-                if coverage.birth_after.is_some() {
-                    for (key, birth) in &born {
-                        let seq = birth.as_ref().expect("actual birth").seq;
-                        ensure!(
-                            coverage.born.insert(seq, key.clone()).is_none(),
-                            "Input query publication duplicated birth"
-                        );
-                    }
+            let mut coverage = source.coverage().as_ref().clone();
+            coverage.birth_cursor = cursor;
+            if coverage.birth_after.is_some() {
+                for (key, birth) in &born {
+                    let seq = birth.as_ref().expect("actual birth").seq;
+                    ensure!(
+                        coverage.born.insert(seq, key.clone()).is_none(),
+                        "Input query publication duplicated birth"
+                    );
                 }
-                coverage.validate()?;
-                Ok(CommittedInputQueryPublication {
-                    base: source.baseline().clone(),
-                    coverage: Arc::new(coverage),
-                    _base_material: source.material().to_vec(),
-                    acquisition: source.acquisition().clone(),
-                })
-            })?)
+            }
+            coverage.validate()?;
+            Some(CommittedInputQueryPublication {
+                base: source.baseline().clone(),
+                coverage: Arc::new(coverage),
+            })
         } else {
             None
         };
@@ -371,7 +238,6 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
             base_cursor: self.base_cursor,
             cursor,
             born,
-            _material: self.guards,
             publication,
         }));
         Ok(())
@@ -385,7 +251,6 @@ pub(crate) struct CommittedInputQueryAdvance {
     base_cursor: u64,
     cursor: u64,
     born: BTreeMap<Key, Option<NativeInputBirth>>,
-    _material: Vec<Arc<BudgetViewGuard>>,
     publication: Option<CommittedInputQueryPublication>,
 }
 
@@ -393,8 +258,6 @@ pub(crate) struct CommittedInputQueryAdvance {
 struct CommittedInputQueryPublication {
     base: Arc<InputQueryCoverage>,
     coverage: Arc<InputQueryCoverage>,
-    _base_material: Vec<Arc<BudgetViewGuard>>,
-    acquisition: crate::diagnostics::resource_io::ResourceReadMaterial,
 }
 
 impl CommittedInputQueryAdvance {
@@ -426,14 +289,8 @@ impl CommittedInputQueryAdvance {
     pub(crate) fn install_query(
         &self,
         base: Option<&Arc<InputQueryCoverage>>,
-        ledger: Option<&InputEvidenceBudgetLedger>,
-    ) -> Result<
-        Option<(
-            Arc<InputQueryCoverage>,
-            Vec<Arc<BudgetViewGuard>>,
-            crate::diagnostics::resource_io::ResourceReadMaterial,
-        )>,
-    > {
+        _ledger: Option<&InputEvidenceBudgetLedger>,
+    ) -> Result<Option<Arc<InputQueryCoverage>>> {
         let Some(publication) = &self.publication else {
             return Ok(None);
         };
@@ -441,31 +298,7 @@ impl CommittedInputQueryAdvance {
             base.is_some_and(|base| Arc::ptr_eq(base, &publication.base)),
             "Input query installer changed original accepted baseline"
         );
-        let ledger = ledger.context("Input query installer has no original ledger")?;
-        for guard in &self._material {
-            guard.validate_owned_material_binding(&self.scope, ledger, 0)?;
-        }
-        publication.acquisition.read(|| {
-            let bytes = self
-                ._material
-                .len()
-                .checked_mul(std::mem::size_of::<Arc<BudgetViewGuard>>())
-                .context("Input query install guards overflow")?;
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                u64::try_from(bytes)?,
-                self._material.len(),
-            )?;
-            Ok(Some((
-                publication.coverage.clone(),
-                self._material.clone(),
-                publication.acquisition.clone(),
-            )))
-        })
-    }
-
-    #[cfg(test)]
-    pub(in crate::runtime_db) fn weak_guard_for_fixture(&self) -> std::sync::Weak<BudgetViewGuard> {
-        Arc::downgrade(&self._material[0])
+        Ok(Some(publication.coverage.clone()))
     }
 
     pub(crate) fn validate_delta(
@@ -501,14 +334,6 @@ impl CommittedInputQueryAdvance {
         }
         Ok(())
     }
-}
-
-fn address_bytes(scope: &InputEvidenceScope, id: &str) -> Result<usize> {
-    id.len()
-        .checked_mul(2)
-        .and_then(|n| n.checked_add(scope.agent_id.len()))
-        .and_then(|n| n.checked_add(512))
-        .context("Input birth address overflow")
 }
 
 pub(super) fn cursor_tx(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<Option<u64>> {

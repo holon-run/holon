@@ -28,7 +28,6 @@ pub(crate) struct OriginalChildSpawn {
     registration_return_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     #[cfg(test)]
     enqueue_fault: Mutex<Option<TransitionFaultPoint>>,
-    _material: Arc<BudgetViewGuard>,
 }
 impl OriginalChildTaskProducer {
     pub(in crate::runtime) fn retain_original_child_spawn(
@@ -57,28 +56,6 @@ impl OriginalChildTaskProducer {
                 lifecycle
             ),
             "original spawn changed accepted command"
-        );
-        let material = self.completion_material()?;
-        let bytes = serialized_bytes(&(
-            &task, &prompt, &authority, worktree, recovered, lifecycle, &model, at,
-        ))?;
-        let model_nodes = model
-            .resolved_parameters
-            .as_ref()
-            .map(|values| {
-                values.values().try_fold(1usize, |n, value| {
-                    n.checked_add(completion_value_nodes(Some(value))?)
-                        .context("original model nodes overflow")
-                })
-            })
-            .transpose()?
-            .unwrap_or(0);
-        let nodes = completion_value_nodes(task.detail.as_ref())?
-            .checked_add(model_nodes)
-            .context("original spawn node count overflow")?;
-        material.observe_material(
-            bytes.saturating_mul(8),
-            (nodes as u64).saturating_add(64).saturating_mul(8 * 256),
         );
         let mut slot = self
             .spawn
@@ -110,7 +87,6 @@ impl OriginalChildTaskProducer {
             registration_return_gate: Mutex::new(None),
             #[cfg(test)]
             enqueue_fault: Mutex::new(None),
-            _material: material.guard(),
         }));
         Ok(())
     }
@@ -184,23 +160,6 @@ impl OriginalChildTaskProducer {
         let spawn = self
             .original_child_spawn()
             .context("original spawn completion has no plan")?;
-        if let Err(error) = &result {
-            struct Counter(usize);
-            impl std::fmt::Write for Counter {
-                fn write_str(&mut self, value: &str) -> std::fmt::Result {
-                    self.0 = self.0.saturating_add(value.len());
-                    Ok(())
-                }
-            }
-            let mut count = Counter(0);
-            std::fmt::write(&mut count, format_args!("{error:#}"))?;
-            self.completion_material()?.observe_material(
-                (count.0 as u64).saturating_mul(8),
-                (error.chain().count() as u64)
-                    .saturating_add(8)
-                    .saturating_mul(8 * 256),
-            );
-        }
         let result = result.map_err(Arc::new);
         // Store the actual error before any Display/body conversion can fail.
         *spawn
@@ -227,12 +186,6 @@ impl OriginalChildTaskProducer {
         let spawn = self
             .original_child_spawn()
             .context("owned spawn identity lacks plan")?;
-        self.completion_material()?.observe_material(
-            (identity.agent_id.len() as u64)
-                .saturating_add(256)
-                .saturating_mul(8),
-            1024,
-        );
         let mut slot = spawn
             .identity
             .lock()
@@ -269,13 +222,6 @@ impl OriginalChildTaskProducer {
         ensure!(
             spawn.registered.load(Ordering::Acquire) && spawn.worktree,
             "original spawn has no worktree command"
-        );
-        let material = self.completion_material()?;
-        material.observe_material(
-            serialized_bytes(&(cwd, original_branch, path, branch))
-                .unwrap_or(u64::MAX)
-                .saturating_mul(8),
-            8 * 8 * 256,
         );
         let mut slot = spawn
             .worktree_seed
@@ -556,18 +502,6 @@ impl RuntimeHandle {
                         source.retain_failed_spawn(failure)?;
                     }
                     // Display is counted without allocating an intermediate String.
-                    struct Counter(usize);
-                    impl std::fmt::Write for Counter {
-                        fn write_str(&mut self, value: &str) -> std::fmt::Result {
-                            self.0 = self.0.saturating_add(value.len());
-                            Ok(())
-                        }
-                    }
-                    let mut count = Counter(0);
-                    std::fmt::write(&mut count, format_args!("{error:#}"))?;
-                    source
-                        .completion_material()?
-                        .observe_material((count.0 as u64).saturating_mul(8), 1024);
                     let created_scope = source.original_created_spawn_scope()?;
                     let child = error
                         .downcast_ref::<crate::host::ChildTaskSpawnFailure>()
@@ -784,10 +718,6 @@ impl OriginalChildTaskProducer {
             .lock()
             .map_err(|_| anyhow::anyhow!("original child source poisoned"))?
             .take();
-        self.completion
-            .lock()
-            .map_err(|_| anyhow::anyhow!("original completion poisoned"))?
-            .take();
         self.finished.store(true, Ordering::Release);
         Ok(())
     }
@@ -829,7 +759,11 @@ impl RuntimeHandle {
                 && held.identity_incarnation() == source.address().scope.identity_incarnation,
             "unstarted child local owner differs"
         );
-        let proof=self.inner.runtime_db.transaction(|tx|crate::runtime_db::child_task_terminal::observe_original_child_spawn_no_start_handoff_tx(tx,&source,&token,&request,&self.inner.input_evidence_budget))?;
+        let proof = self.inner.runtime_db.transaction(|tx| {
+            crate::runtime_db::child_task_terminal::observe_original_child_spawn_no_start_handoff_tx(
+                tx, &source, &token,
+            )
+        })?;
         let Some(proof) = proof else { return Ok(false) };
         source.acknowledge_unstarted_child_handoff(&token, &proof)?;
         drop(held);

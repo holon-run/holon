@@ -1037,32 +1037,14 @@ impl RuntimeHandle {
             activation_id: lease.activation_id(),
             source,
         };
-        let frozen = crate::runtime_db::provider_admission::FrozenStoppedProviderPause::freeze(
-            &original, pause,
-        )?;
         let mut mutation = self.begin_mutation().await?;
         mutation
             .prepare_owner_inputs(Default::default(), Default::default())
             .await?;
-        let scope = mutation.input_evidence_scope();
-        let (request, _request_material) = mutation.owner_task_load_request()?;
-        // Readback is not admission: the final Queue writer owns that proof.
-        // Its own decoded material still belongs to the same shared ledger.
-        let (acknowledged, _proof_material) = self.inner.runtime_db.transaction_once(|tx| {
-            let material =
-                crate::runtime_db::provider_admission::charge_frozen_stopped_provider_pause_tx(
-                    tx,
-                    &frozen,
-                    &scope,
-                    &request,
-                    &self.inner.input_evidence_budget,
-                    None,
-                )?;
-            let acknowledged =
-                crate::runtime_db::provider_admission::acknowledge_stopped_provider_pause_tx(
-                    tx, &original, pause,
-                )?;
-            Ok((acknowledged, material))
+        let acknowledged = self.inner.runtime_db.transaction_once(|tx| {
+            crate::runtime_db::provider_admission::acknowledge_stopped_provider_pause_tx(
+                tx, &original, pause,
+            )
         })?;
         Ok(acknowledged)
     }

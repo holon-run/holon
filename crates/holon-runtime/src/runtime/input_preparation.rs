@@ -5,9 +5,7 @@ use std::sync::Arc;
 use anyhow::{ensure, Context, Result};
 
 use super::{
-    input_evidence_budget::{
-        BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory, PendingBodyCharge,
-    },
+    input_evidence_budget::InputEvidenceBudgetLedger,
     mutation_owner::{MutationReservation, PublicationToken},
     resident_input_evidence::{InputEvidenceReadError, InputEvidenceScope, ResidentInputEvidence},
     resident_state::{AgentSnapshot, ResidentEpisodes},
@@ -40,9 +38,6 @@ pub(crate) struct PreparedInputDomains {
     pub scheduling: Arc<super::resident_scheduling::ResidentSchedulingDomain>,
     pub queue: RuntimeQueue,
     pub queue_posture: crate::queue::QueuePostureFacts,
-    /// Retain the observation with the prepared queue until core installs a
-    /// Current view. This guard owns no body and never grants queue authority.
-    pub queue_budget_view: Arc<BudgetViewGuard>,
 }
 
 pub(crate) enum InputPreparation {
@@ -140,16 +135,13 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
     if scheduling_ready && current_ready {
         if let Some(inputs) = &published.input_evidence {
             ensure!(inputs.belongs_to(&scope), "published input scope differs");
-            let material = crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new(
-                budget, &scope,
-            )?;
             let ready = inputs
-                .preparation_request_is_covered(request, &material)
+                .preparation_request_is_covered(request)
                 .and_then(|covered| {
                     if covered {
                         Ok(())
                     } else {
-                        inputs.validate_prepared_request(request, &material)
+                        inputs.validate_prepared_request(request)
                     }
                 });
             match ready {
@@ -208,7 +200,11 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
             })
             .transpose()
     };
-    let original_recovery = cause == InputPreparationCause::ExistingAdmissionCleanup;
+    let liveness = if cause == InputPreparationCause::ExistingAdmissionCleanup {
+        super::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery
+    } else {
+        super::versioned_domain::ScopeLiveness::ActiveOnly
+    };
     let read = || {
         let _span = tracing::info_span!("input_preparation_read", agent_id=%scope.agent_id,
             identity_incarnation=scope.identity_incarnation, ?cause)
@@ -223,7 +219,7 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
                 recent_episode_limit,
                 budget,
                 scheduling,
-                original_recovery,
+                liveness,
             )?;
             Ok((prepared, current_query(tx)?))
         });
@@ -254,7 +250,7 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
                     request,
                     budget,
                     scheduling,
-                    original_recovery,
+                    liveness,
                 )
             },
         )?;
@@ -266,26 +262,10 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
     // it does not resolve a business family's unknown ticket.
     validate_ready_root(reservation, published, &scope)?;
     let inputs = Arc::new(prepared.inputs.with_budget(budget.clone())?);
-    let charges = prepared
-        .pending
-        .iter()
-        .map(|message| {
-            Ok(PendingBodyCharge {
-                message_id: message.id.clone(),
-                body_bytes: u64::try_from(serde_json::to_vec(&message.body)?.len())?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    budget.install_actual_pending(&scope, &charges)?;
     let mut queue = RuntimeQueue::default();
     for message in prepared.pending {
         queue.push(message);
     }
-    let queue_budget_view = budget.register_queue_view(
-        &scope,
-        InputMemoryCategory::Candidate,
-        queue.shared_messages(),
-    )?;
     tracing::debug!(agent_id=%scope.agent_id, incarnation=scope.identity_incarnation,
         owner_epoch=published.token.owner_epoch, generation=published.token.generation,
         ?cause, "prepared input domains at explicit owner boundary");
@@ -299,7 +279,6 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
         current,
         scheduling: prepared.scheduling,
         queue,
-        queue_budget_view,
     }))
 }
 
@@ -309,7 +288,7 @@ pub(super) fn read_owner_input<T>(
     db: &RuntimeDb,
     scope: &InputEvidenceScope,
     state: &AgentState,
-    original_recovery: bool,
+    liveness: super::versioned_domain::ScopeLiveness,
     mut observe: impl FnMut(&rusqlite::Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
     let mut loaded = db.read_for_preparation(&mut observe);
@@ -325,10 +304,7 @@ pub(super) fn read_owner_input<T>(
             ),
             |tx| {
                 crate::runtime_db::input_preparation::prepare_scheduling_scope_for_read_tx(
-                    tx,
-                    scope,
-                    state,
-                    original_recovery,
+                    tx, scope, state, liveness,
                 )
             },
         )?;

@@ -1,4 +1,4 @@
-use super::qualification::validate_member_for_load;
+use super::validate_member_for_load;
 use super::*;
 use crate::runtime_db::task_result_settlement::{
     TaskResultSettlementRecord, TaskResultSettlementState,
@@ -17,7 +17,14 @@ pub(crate) fn prepare_task_domain_snapshot_tx(
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
 ) -> Result<TaskBootstrapSnapshot> {
-    load(tx, scope, request, TaskLoadMode::Publish, false, None)
+    load(
+        tx,
+        scope,
+        request,
+        TaskLoadMode::Publish,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+        None,
+    )
 }
 #[cfg(test)]
 pub(crate) fn load_task_domain_snapshot_tx(
@@ -25,65 +32,54 @@ pub(crate) fn load_task_domain_snapshot_tx(
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
 ) -> Result<TaskBootstrapSnapshot> {
-    load(tx, scope, request, TaskLoadMode::LoadOnly, false, None)
+    load(
+        tx,
+        scope,
+        request,
+        TaskLoadMode::LoadOnly,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+        None,
+    )
 }
 pub(super) fn preflight_original(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
 ) -> Result<TaskBootstrapSnapshot> {
-    load(
-        tx,
-        scope,
-        request,
-        TaskLoadMode::Preflight,
-        original_recovery,
-        None,
-    )
+    load(tx, scope, request, TaskLoadMode::Preflight, liveness, None)
 }
 
 pub(super) fn publish_original(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
 ) -> Result<TaskBootstrapSnapshot> {
-    load(
-        tx,
-        scope,
-        request,
-        TaskLoadMode::Publish,
-        original_recovery,
-        None,
-    )
+    load(tx, scope, request, TaskLoadMode::Publish, liveness, None)
 }
 
 /// The original writer preflights the same namespace without writing aliases.
-pub(super) fn preflight_original_with_budget<'a>(
+pub(super) fn preflight_original_with_budget(
     tx: &Transaction<'_>,
-    scope: &'a InputEvidenceScope,
-    request: &'a TaskDomainLoadRequest,
-    original_recovery: bool,
-    budget: &'a crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    memory_budget: Option<
-        &'a mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget,
-    >,
+    scope: &InputEvidenceScope,
+    request: &TaskDomainLoadRequest,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
+    budget: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
 ) -> Result<TaskBootstrapSnapshot> {
     load_selected(
         tx,
         scope,
         request,
         TaskLoadMode::Preflight,
-        original_recovery,
+        liveness,
         Some(budget),
-        memory_budget,
         None,
         None,
     )
 }
 
-/// Production read-preparation charges owned decode/metadata copies before SQL body reads.
+/// Production read-preparation.
 pub(crate) fn prepare_task_domain_snapshot_with_budget_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
@@ -95,7 +91,7 @@ pub(crate) fn prepare_task_domain_snapshot_with_budget_tx(
         scope,
         request,
         TaskLoadMode::Publish,
-        false,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
         Some(budget),
     )
 }
@@ -111,7 +107,7 @@ pub(crate) fn load_task_domain_snapshot_with_budget_tx(
         scope,
         request,
         TaskLoadMode::LoadOnly,
-        false,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
         Some(budget),
     )
 }
@@ -125,17 +121,15 @@ pub(crate) fn preflight_named_task_snapshot_tx(
     budget: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     read: &super::super::context_inputs::ContextScopeRead<'_>,
 ) -> Result<TaskBootstrapSnapshot> {
-    let mut material = read_preparation::TaskReadMaterial::new(scope, request, Some(budget));
-    load_selected_with_scope_material(
+    load_selected_with_scope(
         tx,
         scope,
         request,
         TaskLoadMode::Preflight,
-        false,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
         Some(budget),
         None,
         None,
-        &mut material,
         Some(read),
         None,
     )
@@ -153,7 +147,7 @@ pub(crate) fn prepare_original_task_recovery_snapshot_with_budget_tx(
         scope,
         request,
         TaskLoadMode::Publish,
-        true,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery,
         Some(budget),
     )
 }
@@ -163,31 +157,18 @@ fn load(
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
     mode: TaskLoadMode,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
     budget: Option<&crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
 ) -> Result<TaskBootstrapSnapshot> {
-    load_selected(
-        tx,
-        scope,
-        request,
-        mode,
-        original_recovery,
-        budget,
-        None,
-        None,
-        None,
-    )
+    load_selected(tx, scope, request, mode, liveness, budget, None, None)
 }
 
-pub(super) fn publish_with_stop_result_observation<'a>(
+pub(super) fn publish_with_stop_result_observation(
     tx: &Transaction<'_>,
-    scope: &'a InputEvidenceScope,
-    request: &'a TaskDomainLoadRequest,
-    original_recovery: bool,
-    budget: Option<&'a crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
-    memory_budget: Option<
-        &'a mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget,
-    >,
+    scope: &InputEvidenceScope,
+    request: &TaskDomainLoadRequest,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
+    budget: Option<&crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
     inserted: Option<&crate::runtime_db::task_stop::TaskStopInsertedObservation<'_, '_>>,
     result: Option<&crate::runtime_db::task_stop::TaskStopResultObservation<'_, '_>>,
 ) -> Result<TaskBootstrapSnapshot> {
@@ -196,9 +177,8 @@ pub(super) fn publish_with_stop_result_observation<'a>(
         scope,
         request,
         TaskLoadMode::Publish,
-        original_recovery,
+        liveness,
         budget,
-        memory_budget,
         inserted,
         result,
     )
@@ -215,75 +195,34 @@ pub(crate) fn prepare_task_output_snapshot_with_budget_tx(
     prepare_task_domain_snapshot_with_budget_tx(tx, scope, request, budget)
 }
 
-fn load_selected<'a>(
-    tx: &Transaction<'_>,
-    scope: &'a InputEvidenceScope,
-    request: &'a TaskDomainLoadRequest,
-    mode: TaskLoadMode,
-    original_recovery: bool,
-    budget: Option<&'a crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
-    memory_budget: Option<
-        &'a mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget,
-    >,
-    inserted: Option<&crate::runtime_db::task_stop::TaskStopInsertedObservation<'_, '_>>,
-    result: Option<&crate::runtime_db::task_stop::TaskStopResultObservation<'_, '_>>,
-) -> Result<TaskBootstrapSnapshot> {
-    let mut material = read_preparation::TaskReadMaterial::new(scope, request, budget)
-        .with_memory_budget(memory_budget);
-    load_selected_with_scope_material(
-        tx,
-        scope,
-        request,
-        mode,
-        original_recovery,
-        budget,
-        inserted,
-        result,
-        &mut material,
-        None,
-        None,
-    )
-}
-
-/// Only an enclosing original producer uses this shared phase allowance.
-/// The material grants no alias, mutation, State or related-scope authority.
-pub(in crate::runtime_db) fn publish_using_material(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    request: &TaskDomainLoadRequest,
-    original_recovery: bool,
-    budget: Option<&crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
-    inserted: Option<&crate::runtime_db::task_stop::TaskStopInsertedObservation<'_, '_>>,
-    result: Option<&crate::runtime_db::task_stop::TaskStopResultObservation<'_, '_>>,
-    material: &mut read_preparation::TaskReadMaterial<'_>,
-) -> Result<TaskBootstrapSnapshot> {
-    load_selected_with_scope_material(
-        tx,
-        scope,
-        request,
-        TaskLoadMode::Publish,
-        original_recovery,
-        budget,
-        inserted,
-        result,
-        material,
-        None,
-        None,
-    )
-}
-
-fn load_selected_with_scope_material(
+#[allow(clippy::too_many_arguments)]
+fn load_selected(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
     mode: TaskLoadMode,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
     budget: Option<&crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
     inserted: Option<&crate::runtime_db::task_stop::TaskStopInsertedObservation<'_, '_>>,
     result: Option<&crate::runtime_db::task_stop::TaskStopResultObservation<'_, '_>>,
-    mut material: &mut read_preparation::TaskReadMaterial<'_>,
+) -> Result<TaskBootstrapSnapshot> {
+    load_selected_with_scope(
+        tx, scope, request, mode, liveness, budget, inserted, result, None, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_selected_with_scope(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    request: &TaskDomainLoadRequest,
+    mode: TaskLoadMode,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
+    budget: Option<&crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
+    inserted: Option<&crate::runtime_db::task_stop::TaskStopInsertedObservation<'_, '_>>,
+    result: Option<&crate::runtime_db::task_stop::TaskStopResultObservation<'_, '_>>,
     read: Option<&super::super::context_inputs::ContextScopeRead<'_>>,
-    mut qualification: Option<&mut super::candidate::CandidateQualification>,
+    mut qualification: Option<&mut super::preparation::CandidateQualification>,
 ) -> Result<TaskBootstrapSnapshot> {
     #[cfg(all(test, holon_lib_test_shard = "a"))]
     super::test_probe::record_load();
@@ -298,14 +237,9 @@ fn load_selected_with_scope_material(
                     .is_some_and(|identity| identity.status == AgentRegistryStatus::Active),
                 "Task observation retired"
             );
-            let facts = read.facts();
-            crate::diagnostics::resource_io::admit_cloned_value(&(
-                &facts.identity,
-                facts.control_revision,
-            ))?;
             Some(read.facts().clone())
         }
-        None => scope_facts(tx, scope, original_recovery)?,
+        None => scope_facts(tx, scope, liveness)?,
     };
     let Some(facts) = facts else {
         return Ok(TaskBootstrapSnapshot::Retired {
@@ -316,9 +250,8 @@ fn load_selected_with_scope_material(
         request.capture.terminal_limit <= TASK_TERMINAL_WINDOW,
         "Task terminal request exceeds fixed maximum"
     );
-    observe_material(0, 0, Some(request))?;
     let seed = binding(tx, scope)?;
-    let mut previous = material.read_current_metadata(tx)?;
+    let mut previous = current_coverage(tx, scope)?;
     let revision = previous.as_ref().map_or(1, |c| c.revision);
     // Named reads never publish coverage; only load their requested namespaces.
     // Bootstrap and finalization still install complete current metadata.
@@ -328,13 +261,9 @@ fn load_selected_with_scope_material(
         namespace_ids(
             tx,
             scope,
-            seed.as_deref(),
             TaskFamily::Task,
             "c.status IN ('queued','running','cancelling')",
             None,
-            request,
-            None,
-            material,
         )?
     } else {
         Vec::new()
@@ -344,13 +273,9 @@ fn load_selected_with_scope_material(
         namespace_ids(
             tx,
             scope,
-            seed.as_deref(),
             TaskFamily::ResultSettlement,
             "c.state!='settled'",
             None,
-            request,
-            None,
-            material,
         )?
     } else {
         Vec::new()
@@ -358,17 +283,13 @@ fn load_selected_with_scope_material(
     let mut terminal = namespace_ids(
         tx,
         scope,
-        seed.as_deref(),
         TaskFamily::Task,
         "c.status NOT IN ('queued','running','cancelling')",
         Some(request.capture.terminal_limit + 1),
-        request,
-        None,
-        material,
     )?;
     let exhaustive = terminal.len() <= request.capture.terminal_limit;
     terminal.truncate(request.capture.terminal_limit);
-    let query_coverage = query_relations::observe_tx(tx, scope, &request.query, &mut material)?;
+    let query_coverage = query_relations::observe_tx(tx, scope, &request.query)?;
     let mut keys = request.capture.required_keys.clone();
     keys.extend(
         query_coverage
@@ -382,15 +303,9 @@ fn load_selected_with_scope_material(
             .map(|id| TaskKey::new(TaskFamily::ResultSettlement, id)),
     );
     keys.extend(terminal.iter().map(|id| TaskKey::new(TaskFamily::Task, id)));
-    observe_material(
-        keys.len(),
-        keys.iter().map(|k| k.id.len() + 128).sum(),
-        Some(request),
-    )?;
     let mut stored = BTreeMap::new();
     let mut observations = BTreeMap::new();
     let mut result_dependencies = BTreeMap::new();
-    let mut body_bytes = keys.iter().map(|k| k.id.len() + 128).sum::<usize>();
     let mut pending: Vec<_> = keys.iter().cloned().collect();
     while let Some(key) = pending.pop() {
         if observations.contains_key(&key) {
@@ -398,12 +313,6 @@ fn load_selected_with_scope_material(
         }
         let observed = publication(tx, scope, &key)?;
         let item = if observed.is_some_and(|p| p.availability == TaskAvailability::Present) {
-            let size = checkpoint_material_size_on(tx, &key)?.context("qualified Task missing")?;
-            body_bytes = body_bytes
-                .checked_add(size)
-                .context("Task material bytes overflow")?;
-            observe_material(keys.len(), body_bytes, Some(request))?;
-            material.charge_record(&key, size)?;
             let stored = stored_on(tx, &scope.agent_id, &key).map_err(|error| {
                 if key.family == TaskFamily::Task
                     && error.downcast_ref::<TaskProjectionConflict>().is_some()
@@ -422,7 +331,6 @@ fn load_selected_with_scope_material(
             })?;
             Some(stored.context("qualified Task body missing")?)
         } else {
-            material.charge_record(&key, 0)?;
             None
         };
         match item {
@@ -434,8 +342,6 @@ fn load_selected_with_scope_material(
                         scope,
                         seed.as_deref(),
                         &item,
-                        request,
-                        material,
                         true,
                     )?;
                     let related = match &observation.relation {
@@ -444,10 +350,6 @@ fn load_selected_with_scope_material(
                         }
                         TaskResultDependencyRelation::Invalid { .. } => None,
                     };
-                    body_bytes = body_bytes
-                        .checked_add(read_preparation::encoded_metadata_bytes(&observation)?)
-                        .context("Task relation coverage bytes overflow")?;
-                    observe_material(keys.len(), body_bytes, Some(request))?;
                     result_dependencies.insert(key.id.clone(), observation);
                     related
                 } else {
@@ -455,10 +357,6 @@ fn load_selected_with_scope_material(
                 };
                 if let Some(related) = related_task {
                     if keys.insert(related.clone()) {
-                        body_bytes = body_bytes
-                            .checked_add(related.id.len() + 128)
-                            .context("Task closure bytes overflow")?;
-                        observe_material(keys.len(), body_bytes, Some(request))?;
                         pending.push(related);
                     }
                 }
@@ -467,20 +365,12 @@ fn load_selected_with_scope_material(
                     for id in namespace_ids(
                         tx,
                         scope,
-                        seed.as_deref(),
                         TaskFamily::ResultSettlement,
                         &format!("c.task_id={}", sql_text(&key.id)),
                         None,
-                        request,
-                        None,
-                        material,
                     )? {
                         let related = TaskKey::new(TaskFamily::ResultSettlement, id);
                         if keys.insert(related.clone()) {
-                            body_bytes = body_bytes
-                                .checked_add(related.id.len() + 128)
-                                .context("Task closure bytes overflow")?;
-                            observe_material(keys.len(), body_bytes, Some(request))?;
                             pending.push(related);
                         }
                     }
@@ -492,7 +382,7 @@ fn load_selected_with_scope_material(
                 if let Some(current) = observed {
                     observations.insert(key, current.availability);
                 } else {
-                    if qualification::known_anywhere(tx, &key)? {
+                    if known_anywhere(tx, &key)? {
                         // Keep the preparation diagnostic for an unpublished local
                         // row without reading its body or granting it a generation.
                         if is_raw_owned_address(tx, &scope.agent_id, &key)? {
@@ -516,7 +406,6 @@ fn load_selected_with_scope_material(
                 }
             }
         }
-        observe_material(keys.len(), body_bytes, Some(request))?;
     }
     let mut coverage = TaskCoverage {
         revision,
@@ -580,7 +469,6 @@ fn load_selected_with_scope_material(
                         &fence.source,
                         task.work_item_id.as_deref(),
                         Some(task),
-                        |bytes, records| material.charge(bytes, records, 8, false),
                     )?;
                     if let Some(parent) = fence.source.parent_turn_id() {
                         input_roots
@@ -589,8 +477,7 @@ fn load_selected_with_scope_material(
                 }
             }
             CanonicalTaskFact::ResultSettlement(result) => {
-                let metadata =
-                    result_metadata(tx, scope, result, request, body_bytes, &mut material)?;
+                let metadata = result_metadata(tx, scope, result)?;
                 coverage
                     .task_result_ids
                     .entry(result.task_id.clone())
@@ -646,8 +533,8 @@ fn load_selected_with_scope_material(
         if let Some(qualification) = qualification.as_deref_mut() {
             qualification
                 .present
-                .push(super::candidate::CandidateRecordDependency {
-                    canonical_observation: canonical_observation_on(tx, key, material)?
+                .push(super::preparation::CandidateRecordDependency {
+                    canonical_observation: canonical_observation_on(tx, key)?
                         .context("qualified Task canonical row disappeared")?,
                     revision: r,
                     key: key.clone(),
@@ -655,30 +542,15 @@ fn load_selected_with_scope_material(
         }
     }
     let (stop_coverage, stop_records) =
-        stop_observation::observe_with_result(tx, scope, &records, material, inserted, result)?;
+        stop_observation::observe_with_result(tx, scope, &records, inserted, result)?;
     coverage.stop = stop_coverage;
-    // The ordinary current policy owns bounded heads/window metadata for
-    // every selected Task. Body acquisition remains a separate Input request.
-    material.charge_ids(
-        records
-            .len()
-            .checked_mul(std::mem::size_of::<&TaskFactLocator>())
-            .context("Task output selector slots overflow")?,
-        records.len(),
-    )?;
     let task_locators = records
         .iter()
         .filter(|record| record.locator.key.family == TaskFamily::Task)
         .map(|record| &record.locator)
         .collect::<Vec<_>>();
-    coverage.output =
-        query_sources::observe_output_heads_tx(tx, scope, &task_locators, |bytes, count| {
-            material.charge_ids(bytes, count)
-        })?;
-    coverage.running =
-        running_sources::observe_tx(tx, scope, seed.as_deref(), &[], |bytes, count| {
-            material.charge_ids(bytes, count)
-        })?;
+    coverage.output = query_sources::observe_output_heads_tx(tx, scope, &task_locators)?;
+    coverage.running = running_sources::observe_tx(tx, scope, seed.as_deref(), &[])?;
     coverage.status = status_observation::observe_with_reused_heads_tx(
         tx,
         scope,
@@ -688,10 +560,8 @@ fn load_selected_with_scope_material(
         } else {
             None
         },
-        |bytes, count| material.charge_ids(bytes, count),
     )?;
-    coverage.recovery_sources =
-        recovery_sources::observe_tx(tx, scope, request, &records, material)?;
+    coverage.recovery_sources = recovery_sources::observe_tx(tx, scope, request, &records)?;
     if !request.capture.recovery_source_ids.is_empty() {
         coverage.recovery_at = request.recovery_at;
     }
@@ -707,26 +577,12 @@ fn load_selected_with_scope_material(
             if *availability != TaskAvailability::Present {
                 qualification
                     .absent
-                    .push(super::candidate::CandidateAbsenceDependency {
+                    .push(super::preparation::CandidateAbsenceDependency {
                         key: key.clone(),
                         publication: publication(tx, scope, key)?,
                     });
             }
         }
-    }
-    let bytes = read_preparation::encoded_metadata_bytes(&coverage)?;
-    observe_material(
-        keys.len() + input_roots.len() + work_roots.len(),
-        bytes,
-        Some(request),
-    )?;
-    if previous.is_some() {
-        // The comparison is complete. Retire the old decoded coverage before
-        // its envelope is reused for the final resident/encoding copies.
-        drop(previous);
-        material.charge_reused_current_metadata(&coverage)?;
-    } else {
-        material.charge_final_metadata(bytes, coverage.owned_metadata_record_count()?)?;
     }
     if mode == TaskLoadMode::Publish {
         sync_child_observers_tx(tx, scope, &records)?;
@@ -766,29 +622,23 @@ pub(super) fn load_preparation_candidate_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
     budget: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    qualification: &mut super::candidate::CandidateQualification,
-) -> Result<(
-    TaskCurrentSnapshot,
-    Vec<Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
-)> {
-    let mut material = read_preparation::TaskReadMaterial::new(scope, request, Some(budget));
-    let snapshot = load_selected_with_scope_material(
+    qualification: &mut super::preparation::CandidateQualification,
+) -> Result<TaskCurrentSnapshot> {
+    load_selected_with_scope(
         tx,
         scope,
         request,
         TaskLoadMode::Preflight,
-        original_recovery,
+        liveness,
         Some(budget),
         None,
         None,
-        &mut material,
         None,
         Some(qualification),
     )?
-    .require_current()?;
-    Ok((snapshot, material.into_guards()))
+    .require_current()
 }
 
 fn sql_text(value: &str) -> String {
@@ -809,17 +659,10 @@ fn namespace_ids_sql(family: TaskFamily, predicate: &str, limit: Option<usize>) 
 pub(super) fn namespace_ids(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    _seed: Option<&str>,
     family: TaskFamily,
     predicate: &str,
     limit: Option<usize>,
-    request: &TaskDomainLoadRequest,
-    _query_inventory: Option<
-        &super::super::episode_snapshot::task_checkpoint::queries::TaskQueryInventory,
-    >,
-    material: &mut read_preparation::TaskReadMaterial<'_>,
 ) -> Result<Vec<String>> {
-    let (_, id, _) = family_table(family);
     let sql = namespace_ids_sql(family, predicate, limit);
     let query_limit = limit.map(i64::try_from).transpose()?.unwrap_or(-1);
     let query_values = params![
@@ -828,44 +671,18 @@ pub(super) fn namespace_ids(
         family_name(family),
         query_limit
     ];
-    let (count, bytes): (usize, usize) = tx.query_row(
-        &format!("SELECT COUNT(*),COALESCE(SUM(length(CAST({id} AS BLOB))+128),0) FROM ({sql})"),
-        query_values,
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    observe_material(count, bytes, Some(request))?;
-    material.charge_ids(bytes, count)?;
     let mut q = tx.prepare(&sql)?;
-    let mut out = Vec::with_capacity(count);
-    let mut bytes = 0usize;
-    for row in q.query_map(query_values, |r| r.get::<_, String>(0))? {
-        let id = row?;
-        bytes = bytes
-            .checked_add(id.len() + 128)
-            .context("Task ID bytes overflow")?;
-        observe_material(out.len() + 1, bytes, Some(request))?;
-        out.push(id)
-    }
-    ensure!(
-        out.len() == count,
-        "Task namespace changed in original view"
-    );
+    let out = q
+        .query_map(query_values, |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(out)
 }
 pub(super) fn result_metadata(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     x: &TaskResultSettlementRecord,
-    request: &TaskDomainLoadRequest,
-    resident_body_bytes: usize,
-    material: &mut read_preparation::TaskReadMaterial<'_>,
 ) -> Result<TaskResultMetadata> {
     let activation_open = if x.state == TaskResultSettlementState::CallerAdmitted {
-        let bytes:Option<usize>=tx.query_row(
-            "SELECT length(CAST(agent_id AS BLOB))+length(CAST(attempt_id AS BLOB))+length(CAST(lifecycle_state AS BLOB))+COALESCE(length(CAST(json_extract(payload_json,'$.agent_id') AS BLOB)),0)+COALESCE(length(CAST(json_extract(payload_json,'$.state') AS BLOB)),0) FROM execution_protocol_attempts WHERE agent_id=?1 AND attempt_id=?2",
-            params![scope.agent_id,x.activation_id],|r|r.get(0)).optional()?;
-        observe_material(1, bytes.unwrap_or_default(), Some(request))?;
-        material.charge_relation(bytes.unwrap_or_default())?;
         let row:Option<(String,String,String,String,String)>=tx.query_row(
             "SELECT agent_id,attempt_id,lifecycle_state,json_extract(payload_json,'$.agent_id'),json_extract(payload_json,'$.state') FROM execution_protocol_attempts WHERE agent_id=?1 AND attempt_id=?2",
             params![scope.agent_id,x.activation_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
@@ -886,21 +703,6 @@ pub(super) fn result_metadata(
         false
     };
     let reply_message_id = if x.state != TaskResultSettlementState::Settled {
-        let size: Option<usize> = tx
-            .query_row(
-                "SELECT length(CAST(payload_json AS BLOB)) FROM messages WHERE message_id=?1",
-                [&x.message_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        observe_material(
-            1,
-            resident_body_bytes
-                .checked_add(size.unwrap_or_default())
-                .context("Task reply material overflow")?,
-            Some(request),
-        )?;
-        material.charge_message(&x.message_id, size.unwrap_or_default())?;
         let raw: Option<(String, String)> = tx
             .query_row(
                 "SELECT agent_id,payload_json FROM messages WHERE message_id=?1",
@@ -953,12 +755,16 @@ pub(super) fn current_coverage(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
 ) -> Result<Option<TaskCoverage>> {
-    let size:Option<(u64,usize)>=tx.query_row("SELECT revision,length(CAST(coverage_json AS BLOB)) FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",params![scope.agent_id,scope.identity_incarnation],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    let Some((revision, size)) = size else {
+    let row: Option<(u64, String)> = tx
+        .query_row(
+            "SELECT revision,coverage_json FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
+            params![scope.agent_id, scope.identity_incarnation],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((revision, raw)) = row else {
         return Ok(None);
     };
-    observe_material(0, size, None)?;
-    let raw:String=tx.query_row("SELECT coverage_json FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",params![scope.agent_id,scope.identity_incarnation],|r|r.get(0))?;
     let coverage: TaskCoverage = serde_json::from_str(&raw)?;
     ensure!(
         coverage.revision == revision,
@@ -972,7 +778,6 @@ pub(super) fn persist_coverage(
     coverage: &TaskCoverage,
 ) -> Result<()> {
     let raw = serde_json::to_string(coverage)?;
-    observe_material(coverage.observations.len(), raw.len(), None)?;
     tx.execute("INSERT INTO task_domain_current(agent_id,identity_incarnation,revision,coverage_json) VALUES(?1,?2,?3,?4) ON CONFLICT(agent_id,identity_incarnation) DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",params![scope.agent_id,scope.identity_incarnation,coverage.revision,raw])?;
     Ok(())
 }
@@ -983,7 +788,12 @@ pub(crate) fn validate_task_domain_observation_tx(
     revision: u64,
 ) -> Result<()> {
     ensure!(
-        scope_facts(tx, scope, false)?.is_some(),
+        scope_facts(
+            tx,
+            scope,
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+        )?
+        .is_some(),
         "Task observation retired"
     );
     validate_task_observation_revision_tx(tx, scope, revision)
@@ -1109,9 +919,6 @@ mod status_loader_tests {
             child.parent_work_item_id.as_deref(),
             Some("global-parent-work")
         );
-        assert!(ledger.report()?.observed_bytes > 0);
-        drop((captured, resident, facts));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
 
@@ -1133,89 +940,6 @@ mod status_loader_tests {
             "SELECT child_agent_id,task_revision FROM task_status_child_observers WHERE agent_id=?1 AND identity_incarnation=?2 ORDER BY task_id",
         )?.query_map(params![scope.agent_id,scope.identity_incarnation], |row| Ok((row.get(0)?,row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         assert_eq!(rows, vec![("after-child".into(), next.task.revision)]);
-        Ok(())
-    }
-
-    #[test]
-    fn loader_rejects_oversized_accepted_status_before_publication_and_preserves_previous_index(
-    ) -> Result<()> {
-        let (_home, db) = super::super::tests::fresh()?;
-        let scope = super::super::tests::scope();
-        let mut task = super::super::tests::task("loader-status-budget", TaskStatus::Cancelled);
-        task.kind = TaskKind::WorktreeSubagentTask;
-        task.detail = Some(
-            serde_json::json!({"child_agent_id":"budget-child","worktree":{"path":"/original","branch":"original"}}),
-        );
-        db.transaction(|tx| write(tx, &task))?;
-        let mut request = super::super::tests::request();
-        request.record_limit = 1024;
-        let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-        db.transaction(|tx| {
-            prepare_task_domain_snapshot_with_budget_tx(tx, &scope, &request, &ledger)?
-                .require_current()
-        })?;
-
-        // A bounded observer fixture; original Control acceptance has separate writer tests.
-        let generation = serde_json::json!({"created_at":task.created_at,"rejoin":task.rejoin_fence().ok(),"artifact":task.detail.as_ref().unwrap()["worktree"]});
-        db.transaction(|tx| {
-            tx.execute("INSERT INTO task_status_control_sources VALUES(?1,?2,'budget-source','worktree',?3,?4,?5,?6)",params![scope.agent_id,scope.identity_incarnation,task.id,generation.to_string(),serde_json::json!({"changed_files":vec!["file";1536]}).to_string(),repositories::timestamp(task.updated_at)])?;
-            Ok(())
-        })?;
-        let loaded = db
-            .transaction(|tx| {
-                prepare_task_domain_snapshot_with_budget_tx(tx, &scope, &request, &ledger)
-            })?
-            .require_current()?;
-        drop(loaded);
-        let child: String = db.connection()?.query_row("SELECT child_agent_id FROM task_status_child_observers WHERE agent_id=?1 AND identity_incarnation=?2 AND task_id=?3", params![scope.agent_id,scope.identity_incarnation,task.id], |row| row.get(0))?;
-        assert_eq!(child, "budget-child");
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn saved_large_status_is_bounded_before_any_corrupt_current_coverage_decode() -> Result<()> {
-        let (_home, db) = super::super::tests::fresh()?;
-        let scope = super::super::tests::scope();
-        let mut task = super::super::tests::task("saved-status-budget", TaskStatus::Cancelled);
-        task.kind = TaskKind::WorktreeSubagentTask;
-        task.detail = Some(
-            serde_json::json!({"child_agent_id":"saved-child","worktree":{"path":"/original","branch":"original"}}),
-        );
-        db.transaction(|tx| write(tx, &task))?;
-        let generation = serde_json::json!({"created_at":task.created_at,"rejoin":task.rejoin_fence().ok(),"artifact":task.detail.as_ref().unwrap()["worktree"]});
-        db.transaction(|tx| {
-            tx.execute("INSERT INTO task_status_control_sources VALUES(?1,?2,'saved-source','worktree',?3,?4,?5,?6)",params![scope.agent_id,scope.identity_incarnation,task.id,generation.to_string(),serde_json::json!({"changed_files":vec!["file";1536]}).to_string(),repositories::timestamp(task.updated_at)])?;
-            Ok(())
-        })?;
-        let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-        let mut large = super::super::tests::request();
-        large.record_limit = 65_536;
-        db.transaction(|tx| {
-            prepare_task_domain_snapshot_with_budget_tx(tx, &scope, &large, &ledger)?
-                .require_current()
-        })?;
-        db.transaction(|tx| {
-            tx.execute("UPDATE task_domain_current SET coverage_json=json_set(coverage_json,'$.revision','malformed-original-revision') WHERE agent_id=?1 AND identity_incarnation=?2",params![scope.agent_id,scope.identity_incarnation])?;
-            Ok(())
-        })?;
-        let mut small = large;
-        small.record_limit = 1024;
-        let error = db
-            .transaction(|tx| {
-                prepare_task_domain_snapshot_with_budget_tx(tx, &scope, &small, &ledger)
-            })
-            .unwrap_err();
-        assert!(
-            !matches!(
-                error.downcast_ref::<TaskSnapshotError>(),
-                Some(TaskSnapshotError::ResourceExhausted(_))
-            ),
-            "capacity must reject before malformed revision decode: {error:#}"
-        );
-        let saved: String = db.connection()?.query_row("SELECT json_extract(coverage_json,'$.revision') FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",params![scope.agent_id,scope.identity_incarnation], |row|row.get(0))?;
-        assert_eq!(saved, "malformed-original-revision");
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
 }

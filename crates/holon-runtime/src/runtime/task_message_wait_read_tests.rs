@@ -175,7 +175,6 @@ async fn accepted_message_wait_terminal_early_return_uses_current_task_without_b
         .persist_task_transition(&terminal, "message_wait_terminal_ack")
         .await?;
     let token = runtime.inner.mutation_owner.capture()?.unwrap().token;
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     deny_body_tables(runtime)?;
     runtime
         .finish_agent_message_wait(
@@ -191,10 +190,6 @@ async fn accepted_message_wait_terminal_early_return_uses_current_task_without_b
     assert_eq!(
         runtime.inner.mutation_owner.capture()?.unwrap().token,
         token
-    );
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
     );
     restore_body_tables(runtime)?;
     assert_eq!(
@@ -218,7 +213,6 @@ async fn actual_delivery_reply_reconciliation_keeps_complete_active_waits_withou
     runtime.await_initial_resources_for_test().await;
     let _resources = runtime.hold_resource_refresh_for_test().await?;
     let token = runtime.inner.mutation_owner.capture()?.unwrap().token;
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     deny_body_tables(runtime)?;
     let mut foreign = actual.clone();
     foreign.agent_id = "other-reply-target".into();
@@ -235,10 +229,6 @@ async fn actual_delivery_reply_reconciliation_keeps_complete_active_waits_withou
     assert_eq!(
         runtime.inner.mutation_owner.capture()?.unwrap().token,
         token
-    );
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
     );
     restore_body_tables(runtime)?;
     assert_eq!(
@@ -258,7 +248,6 @@ async fn message_wait_current_generation_and_foreign_owner_are_rejected_without_
     runtime
         .persist_task_transition(&original, "message_wait_original_ack")
         .await?;
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     deny_body_tables(runtime)?;
     let mut foreign = original.clone();
     foreign.agent_id = "other-agent".into();
@@ -305,10 +294,6 @@ async fn message_wait_current_generation_and_foreign_owner_are_rejected_without_
         error.downcast_ref::<TaskReadError>(),
         Some(TaskReadError::NeedsPreparation(_))
     ));
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     restore_body_tables(runtime)?;
     assert_eq!(
         runtime.runtime_db().tasks().latest(&original.id)?.unwrap(),
@@ -380,7 +365,6 @@ async fn message_wait_no_state_original_ack_never_falls_back_to_raw_active_task(
     assert!(monitor.source.is_durable_finished());
     assert!(runtime.inner.mutation_owner.capture()?.is_none());
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch("ALTER TABLE tasks RENAME TO no_state_wait_task_body_forbidden")?;
         Ok(())
@@ -394,10 +378,6 @@ async fn message_wait_no_state_original_ack_never_falls_back_to_raw_active_task(
         )
         .await
         .is_err());
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch("ALTER TABLE no_state_wait_task_body_forbidden RENAME TO tasks")?;
         Ok(())
@@ -696,7 +676,6 @@ async fn actual_message_wait_rejoin_contract_rejects_missing_and_changed_generat
         accepted.rejoin_fence().unwrap()
     );
     let token = runtime.inner.mutation_owner.capture()?.unwrap().token;
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     deny_body_tables(runtime)?;
     for case in [
         "missing_markers",
@@ -741,10 +720,6 @@ async fn actual_message_wait_rejoin_contract_rejects_missing_and_changed_generat
         assert_eq!(
             runtime.inner.mutation_owner.capture()?.unwrap().token,
             token
-        );
-        assert_eq!(
-            runtime.inner.input_evidence_budget.report()?.observed_bytes,
-            baseline
         );
     }
     restore_body_tables(runtime)?;
@@ -793,7 +768,6 @@ async fn actual_unbound_message_wait_creator_preserves_partial_contract_through_
     drop(selected);
     let token = runtime.inner.mutation_owner.capture()?.unwrap().token;
     let resource_refresh = runtime.hold_resource_refresh_for_test().await?;
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     deny_body_tables(runtime)?;
     for case in [
         "missing_obligation",
@@ -848,10 +822,6 @@ async fn actual_unbound_message_wait_creator_preserves_partial_contract_through_
         assert_eq!(
             runtime.inner.mutation_owner.capture()?.unwrap().token,
             token
-        );
-        assert_eq!(
-            runtime.inner.input_evidence_budget.report()?.observed_bytes,
-            baseline
         );
     }
     restore_body_tables(runtime)?;

@@ -25,7 +25,6 @@ pub(crate) fn reply_work_owner_tx(
             .context("reply owner byte limit overflow")?
             .min(MAX_BYTES as u64),
     )?;
-    crate::diagnostics::resource_io::admit_cloned_value(&message_id)?;
     let query = TaskQuerySelection {
         reply_message_ids: BTreeSet::from([message_id.to_owned()]),
         ..Default::default()
@@ -59,6 +58,5 @@ pub(crate) fn reply_work_owner_tx(
         .with_budget(ledger.clone())?
         .capture(&work_request.capture)?;
     let owner = crate::runtime::task_reads::reply_work_owner(&tasks, &work, message_id)?;
-    crate::diagnostics::resource_io::admit_cloned_value(&owner)?;
     Ok(owner.map(str::to_owned))
 }

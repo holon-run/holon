@@ -109,15 +109,12 @@ fn rows(db: &RuntimeDb) -> Result<Vec<(String, i64)>> {
             "audit_events",
             "input_mutation_receipts",
             "scheduling_domain_current",
-            "scheduling_domain_records",
             "work_domain_current",
             "work_prune_tombstones",
             "work_items",
             "wait_conditions",
             "work_item_continuations",
             "task_domain_current",
-            "task_message_order_headers",
-            "input_evidence_current",
             "runtime_index_outbox",
         ]
         .iter()
@@ -129,9 +126,6 @@ fn rows(db: &RuntimeDb) -> Result<Vec<(String, i64)>> {
         })
         .collect()
     })
-}
-fn counts(budget: &InputEvidenceBudgetLedger) -> u64 {
-    budget.report().unwrap().observed_bytes
 }
 #[test]
 fn timer_scheduling_finalizer_rejects_unacknowledged_state_drift() -> Result<()> {
@@ -159,8 +153,6 @@ fn timer_scheduling_finalizer_rejects_unacknowledged_state_drift() -> Result<()>
 }
 #[test]
 fn timer_typed_bodies_keep_whole_ack_through_create_fire_merge_and_cancel() -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
-    use std::sync::Arc;
     let (_home, db) = legacy(true, |_| Ok(()))?;
     let budget = ledger()?;
     for operation in 0..4 {
@@ -200,17 +192,10 @@ fn timer_typed_bodies_keep_whole_ack_through_create_fire_merge_and_cancel() -> R
             }
         };
         let prepared = freeze(&format!("typed-body-{operation}"), command)?;
-        let phase =
-            ResourceReadMaterial::with_test_limits(&budget, &scope(), 16 * 1024 * 1024, 65536)?;
-        let (mut value, receipt, original) = {
-            let _entry = phase.enter();
-            let original = ResourceReadMaterial::active_guard()?.unwrap();
-            let InputMutationExecution::Committed { value, receipt } =
-                execute(&db, &prepared, &budget)?
-            else {
-                panic!("fresh Timer typed-body ACK");
-            };
-            (value, receipt, original)
+        let InputMutationExecution::Committed { value, receipt } =
+            execute(&db, &prepared, &budget)?
+        else {
+            panic!("fresh Timer typed-body ACK");
         };
         assert_eq!(value.effects.timers.len(), 1);
         assert_eq!(value.effects.messages.len(), usize::from(operation == 1));
@@ -223,27 +208,13 @@ fn timer_typed_bodies_keep_whole_ack_through_create_fire_merge_and_cancel() -> R
             value.effects.removed_queue_message_ids.len(),
             usize::from(operation == 3)
         );
-        assert!(value
-            .effects
-            .scheduling_material_budget_views
-            .iter()
-            .any(|guard| Arc::ptr_eq(guard, &original)));
-        let used = phase.finish()?;
         let before = rows(&db)?;
         assert!(matches!(
             execute(&db, &prepared, &budget)?,
             InputMutationExecution::Replayed { .. }
         ));
         assert_eq!(rows(&db)?, before);
-        assert_eq!(phase.finish()?, used);
-        let held = std::mem::take(&mut value.effects.scheduling_material_budget_views);
-        let last = held.clone();
-        drop((prepared, value, receipt, phase, original));
-        assert!(counts(&budget) > 0);
-        drop(held);
-        assert!(counts(&budget) > 0);
-        drop(last);
-        assert_eq!(counts(&budget), 0);
+        drop((prepared, value, receipt));
     }
     Ok(())
 }
@@ -296,34 +267,18 @@ fn triggered_wait_fixture() -> Result<(
 
 #[test]
 fn triggered_wait_body_survives_real_timer_writer_ack_and_replay() -> Result<()> {
-    use crate::{
-        diagnostics::resource_io::ResourceReadMaterial,
-        types::{WaitConditionRecord, WaitConditionStatus},
-    };
-    use std::sync::Arc;
+    use crate::types::{WaitConditionRecord, WaitConditionStatus};
     let (_home, db, prepared, wait) = triggered_wait_fixture()?;
     let budget = ledger()?;
-    let phase = ResourceReadMaterial::with_test_limits(&budget, &scope(), 16 * 1024 * 1024, 65536)?;
-    let (mut value, receipt, original) = {
-        let _entry = phase.enter();
-        let original = ResourceReadMaterial::active_guard()?.unwrap();
-        let InputMutationExecution::Committed { value, receipt } =
-            execute(&db, &prepared, &budget)?
-        else {
-            panic!("fresh Timer Wait body ACK");
-        };
-        (value, receipt, original)
+    let InputMutationExecution::Committed { value, receipt } = execute(&db, &prepared, &budget)?
+    else {
+        panic!("fresh Timer Wait body ACK");
     };
     assert!(value
         .effects
         .wait_condition_writes
         .wait_ids
         .contains(&wait.id));
-    assert!(value
-        .effects
-        .scheduling_material_budget_views
-        .iter()
-        .any(|guard| Arc::ptr_eq(guard, &original)));
     db.transaction(|tx| {
         let triggered: WaitConditionRecord = serde_json::from_str(&tx.query_row(
             "SELECT payload_json FROM wait_conditions WHERE wait_condition_id=?1",
@@ -344,109 +299,13 @@ fn triggered_wait_body_survives_real_timer_writer_ack_and_replay() -> Result<()>
         );
         Ok(())
     })?;
-    let used = phase.finish()?;
     let before = rows(&db)?;
     assert!(matches!(
         execute(&db, &prepared, &budget)?,
         InputMutationExecution::Replayed { .. }
     ));
     assert_eq!(rows(&db)?, before);
-    assert_eq!(phase.finish()?, used);
-    let held = std::mem::take(&mut value.effects.scheduling_material_budget_views);
-    let last = held.clone();
-    drop((prepared, value, receipt, phase, original));
-    assert!(counts(&budget) > 0);
-    drop(held);
-    assert!(counts(&budget) > 0);
-    drop(last);
-    assert_eq!(counts(&budget), 0);
-    Ok(())
-}
-
-#[test]
-fn timer_prediction_without_ambient_phase_keeps_whole_ack_and_replay() -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
-    let (_home, db, prepared, wait) = triggered_wait_fixture()?;
-    let budget = ledger()?;
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    let InputMutationExecution::Committed { mut value, receipt } =
-        execute(&db, &prepared, &budget)?
-    else {
-        panic!("fresh Timer prediction ACK");
-    };
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    assert!(value
-        .effects
-        .wait_condition_writes
-        .wait_ids
-        .contains(&wait.id));
-    db.transaction(|tx| {
-        let triggered: crate::types::WaitConditionRecord = serde_json::from_str(&tx.query_row(
-            "SELECT payload_json FROM wait_conditions WHERE wait_condition_id=?1",
-            [&wait.id], |row| row.get::<_, String>(0),
-        )?)?;
-        let mut expected = wait.clone();
-        expected.mark_triggered("wait-body-wake", at());
-        assert_eq!(triggered, expected);
-        assert_eq!(
-            tx.query_row(
-                "SELECT COUNT(*) FROM audit_events WHERE audit_event_id='audit:wait-triggered:wait-body-wake'",
-                [], |row| row.get::<_, usize>(0),
-            )?,
-            1,
-        );
-        Ok(())
-    })?;
-    let before = rows(&db)?;
-    let held_bytes = counts(&budget);
-    assert!(held_bytes > 0);
-    assert!(matches!(
-        execute(&db, &prepared, &budget)?,
-        InputMutationExecution::Replayed { .. }
-    ));
-    assert_eq!(rows(&db)?, before);
-    assert_eq!(counts(&budget), held_bytes);
-    let held = std::mem::take(&mut value.effects.scheduling_material_budget_views);
-    assert!(!held.is_empty());
-    let last = held.clone();
     drop((prepared, value, receipt));
-    let ack_bytes = counts(&budget);
-    assert!(ack_bytes > 0);
-    drop(held);
-    assert_eq!(counts(&budget), ack_bytes);
-    drop(last);
-    assert_eq!(counts(&budget), 0);
-    Ok(())
-}
-
-#[test]
-fn timer_preparation_selector_phase_survives_real_writer_ack() -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
-    let (_home, db) = legacy(true, |_| Ok(()))?;
-    let budget = ledger()?;
-    let prepared = freeze(
-        "selector-phase-create",
-        PreparedTimerTransition::create(created("selector-phase"), None),
-    )?;
-    let InputMutationExecution::Committed { mut value, receipt } =
-        execute(&db, &prepared, &budget)?
-    else {
-        panic!("original Timer ACK")
-    };
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    assert_eq!(
-        value.effects.scheduling_write_keys,
-        BTreeSet::from([SchedulingKey::new(
-            SchedulingFamily::Timer,
-            "selector-phase"
-        )])
-    );
-    let guards = std::mem::take(&mut value.effects.scheduling_material_budget_views);
-    assert!(!guards.is_empty());
-    drop((prepared, value, receipt));
-    assert!(counts(&budget) > 0);
-    drop(guards);
-    assert_eq!(counts(&budget), 0);
     Ok(())
 }
 
@@ -503,56 +362,6 @@ fn timer_create_exact_receipt_replay_keeps_original_ack_after_later_fire() -> Re
     )
     .is_err());
     drop((receipt, p));
-    assert_eq!(counts(&budget), 0);
-    Ok(())
-}
-
-#[test]
-fn timer_effects_keep_caller_phase_through_ack_and_receipt_replay() -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
-    use std::sync::Arc;
-    let (_home, db) = legacy(true, |_| Ok(()))?;
-    let budget = ledger()?;
-    let phase =
-        ResourceReadMaterial::with_test_limits(&budget, &scope(), 16 * 1024 * 1024, 65_536)?;
-    let prepared = freeze(
-        "effects-phase-create",
-        PreparedTimerTransition::create(created("effects-phase"), None),
-    )?;
-    let (mut value, receipt, original_guard) = {
-        let _entry = phase.enter();
-        let guard = ResourceReadMaterial::active_guard()?.unwrap();
-        let InputMutationExecution::Committed { value, receipt } =
-            execute(&db, &prepared, &budget)?
-        else {
-            panic!("original Timer ACK")
-        };
-        assert!(Arc::ptr_eq(
-            &guard,
-            &ResourceReadMaterial::active_guard()?.unwrap()
-        ));
-        (value, receipt, guard)
-    };
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    let used = phase.finish()?;
-    assert!(used.0 > (scope().agent_id.len() as u64 + 256) * 8);
-    assert!(value
-        .effects
-        .scheduling_material_budget_views
-        .iter()
-        .any(|guard| Arc::ptr_eq(guard, &original_guard)));
-    let before = rows(&db)?;
-    assert!(matches!(
-        execute(&db, &prepared, &budget)?,
-        InputMutationExecution::Replayed { .. }
-    ));
-    assert_eq!(phase.finish()?, used);
-    assert_eq!(rows(&db)?, before);
-    let guards = std::mem::take(&mut value.effects.scheduling_material_budget_views);
-    drop((prepared, value, receipt, phase, original_guard));
-    assert!(counts(&budget) > 0);
-    drop(guards);
-    assert_eq!(counts(&budget), 0);
     Ok(())
 }
 
@@ -619,7 +428,6 @@ fn timer_new_wake_and_pending_merge_keep_independent_pending_namespace() -> Resu
         0
     );
     drop((merge, value, receipt));
-    assert_eq!(counts(&budget), 0);
     Ok(())
 }
 #[test]
@@ -673,7 +481,6 @@ fn timer_cancel_changes_exact_pending_wake_and_queue_in_original_tx() -> Result<
     assert_eq!(status, "dropped");
     assert_eq!(state(&db)?.pending, 0);
     drop((value, receipt, p));
-    assert_eq!(counts(&budget), 0);
     Ok(())
 }
 #[test]
@@ -695,7 +502,6 @@ fn timer_pending_branch_restore_is_conflict_and_no_new_ticket_or_canonical_effec
     assert!(format!("{error:#}").contains("pending branch changed"));
     assert_eq!(rows(&db)?, before);
     assert_eq!(state(&db)?, before_state);
-    assert_eq!(counts(&budget), 0);
     Ok(())
 }
 #[test]
@@ -723,7 +529,6 @@ fn timer_whole_receipt_and_scheduling_fault_rollback_all_original_writes() -> Re
         assert_eq!(rows(&db)?, before);
         assert_eq!(state(&db)?, before_state);
         assert_eq!(db.timers().latest("fault")?, before_timer);
-        assert_eq!(counts(&budget), 0);
     }
     Ok(())
 }
@@ -757,7 +562,6 @@ fn timer_stale_noop_ignores_unused_new_wake_collision_but_does_not_ack_later_mut
         matches!(&receipt.outcome.result,InputMutationResult::Timer {outcome} if matches!(outcome.as_ref(),TimerMutationOutcome::Fired {result} if !result.advanced))
     );
     drop((value, receipt));
-    assert_eq!(counts(&budget), 0);
     Ok(())
 }
 #[test]
@@ -784,7 +588,6 @@ fn timer_new_ordinary_command_rejects_deleting_identity() -> Result<()> {
     )
     .is_err());
     assert_eq!(rows(&db)?, before);
-    assert_eq!(counts(&budget), 0);
     Ok(())
 }
 #[test]
@@ -865,7 +668,6 @@ fn queue_claim_incorporates_only_original_wake_with_completed_timer_owner() -> R
         InputMutationExecution::Replayed { .. }
     ));
     assert_eq!(rows(&db)?, before);
-    assert_eq!(counts(&budget), 0);
     Ok(())
 }
 fn terminal_queue(
@@ -936,7 +738,6 @@ fn terminal_queue_retires_original_pending_wake_with_atomic_scheduling_ack() -> 
             )?,
             "pending"
         );
-        assert_eq!(counts(&budget), 0);
 
         let prepared = terminal_queue(&db, status, None)?;
         let InputMutationExecution::Committed { value, receipt } =
@@ -973,7 +774,6 @@ fn terminal_queue_retires_original_pending_wake_with_atomic_scheduling_ack() -> 
             InputMutationExecution::Replayed { .. }
         ));
         assert_eq!(rows(&db)?, before);
-        assert_eq!(counts(&budget), 0);
     }
     Ok(())
 }
@@ -993,7 +793,6 @@ fn terminal_queue_accepts_timer_locator_above_legacy_size_hint() -> Result<()> {
     assert!(matches!(ack, InputMutationExecution::Committed { .. }));
     assert_ne!(rows(&db)?, before);
     drop(ack);
-    assert_eq!(counts(&budget), 0);
     Ok(())
 }
 
@@ -1016,7 +815,6 @@ fn timer_writer_observation_budgets_malformed_normalized_address_before_decode()
         .pending_wake_for_writer(&scope(), "observe", &small, &budget)
         .unwrap_err();
     assert!(!format!("{error:#}").to_lowercase().contains("resource"));
-    assert_eq!(counts(&budget), 0);
     db.connection()?.execute(
         "UPDATE timer_wakes SET updated_at=?1 WHERE timer_id='observe'",
         [repositories::timestamp(at())],
@@ -1025,9 +823,7 @@ fn timer_writer_observation_budgets_malformed_normalized_address_before_decode()
         .timers()
         .pending_wake_for_writer(&scope(), "observe", &request(), &budget)?;
     assert!(observed.record.is_some());
-    assert!(counts(&budget) > 0);
     drop(observed);
-    assert_eq!(counts(&budget), 0);
     Ok(())
 }
 #[test]
@@ -1160,7 +956,6 @@ fn timer_fire_keeps_actual_wait_source_metadata_and_all_domain_acks_in_one_tx() 
     assert_eq!(status, "triggered");
     assert_eq!(pending, 1);
     drop((value, receipt));
-    assert_eq!(counts(&budget), 0);
     Ok(())
 }
 
@@ -1224,6 +1019,5 @@ fn timer_fire_with_retained_history_fits_default_resource_record_budget() -> Res
             .collect::<rusqlite::Result<Vec<_>>>()?,
         original
     );
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }

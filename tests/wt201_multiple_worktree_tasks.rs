@@ -139,7 +139,6 @@ impl AgentProvider for ParallelWorktreeProvider {
 
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![holon::provider::ModelBlock::Text {
                 text: format!("Completed worktree task {}", id),
             }],

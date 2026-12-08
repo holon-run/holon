@@ -116,15 +116,8 @@ pub struct ContextSnapshot {
     descriptors: Arc<[ContextSourceDescriptor]>,
     resources: ContextResourceObservation,
     resident_resources: Option<Arc<crate::runtime::resource_observation::ResourceObservation>>,
-    resource_allocation: Option<Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
 }
 impl ContextSnapshot {
-    pub(crate) fn resource_allocation(
-        &self,
-    ) -> Option<&Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>> {
-        self.resource_allocation.as_ref()
-    }
-
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -179,11 +172,6 @@ pub(crate) struct ContextAdmissionPlan<'a> {
 
 impl ContextSnapshotSkills {
     fn owned(skills: &SkillsRuntimeView) -> Result<Self> {
-        crate::diagnostics::resource_io::admit_cloned_value(&(
-            &skills.discovered_roots,
-            &skills.active_skills,
-            &skills.agent_templates_catalog,
-        ))?;
         Ok(Self::Owned(Arc::new(skills.clone())))
     }
 
@@ -438,16 +426,13 @@ impl DurableContextInputs {
     pub(crate) fn observe_loaded(
         self,
         observation: Arc<crate::runtime::resource_observation::ResourceObservation>,
-        allocation: Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>,
     ) -> Result<ContextSnapshot> {
-        crate::diagnostics::resource_io::check_active_budget()?;
         let mut snapshot = observe_context_resource_views(
             self,
             ContextResourceInput::Loaded(observation.clone()),
             observation.epoch(),
         )?;
         snapshot.resident_resources = Some(observation);
-        snapshot.resource_allocation = Some(allocation);
         Ok(snapshot)
     }
 }
@@ -506,7 +491,6 @@ pub fn capture_context_from_storage(
         .into_iter()
         .map(Arc::new)
         .collect();
-    crate::diagnostics::resource_io::admit_cloned_value(agent)?;
     let durable = acquire_durable_context_inputs(
         storage,
         Arc::new(agent.clone()),
@@ -628,25 +612,6 @@ fn acquire_durable_context_inputs(
             || history_policy.work_item_scoped_window.is_some(),
         "work-item history policy requires a frozen window before acquisition"
     );
-    // State and loaded skills retain their original qualified holders. Admit
-    // only the remaining owning Current clones before any reader.
-    match &execution {
-        Cow::Borrowed(execution) => {
-            crate::diagnostics::resource_io::admit_cloned_value(&(
-                execution,
-                current_message,
-                continuation,
-                &config.callback_base_url,
-            ))?;
-        }
-        Cow::Owned(_) => {
-            crate::diagnostics::resource_io::admit_typed_cloned_value(&(
-                current_message,
-                continuation,
-                &config.callback_base_url,
-            ))?;
-        }
-    }
     macro_rules! read {
         ($name:literal, $read:expr, $count:expr) => {
             report.read($name, || $read, $count)?
@@ -972,7 +937,6 @@ fn observe_context_resource_views(
             digest,
         },
         resident_resources: None,
-        resource_allocation: None,
     })
 }
 
@@ -982,7 +946,6 @@ pub(crate) fn completion_work_item_ids(
     current_work_item: Option<&WorkItemRecord>,
     projection: &crate::work_item_scheduling::ContextWorkQueue,
 ) -> Result<BTreeSet<String>> {
-    crate::diagnostics::resource_io::check_active_budget()?;
     let mut ids = BTreeSet::new();
     for work in current_work_item
         .into_iter()
@@ -992,13 +955,6 @@ pub(crate) fn completion_work_item_ids(
         if ids.contains(work.id.as_str()) {
             continue;
         }
-        // Only an owned ID and its set slot are allocated, not a JSON resolver.
-        let bytes = work
-            .id
-            .len()
-            .checked_add(std::mem::size_of::<String>() + 128)
-            .ok_or_else(|| anyhow::anyhow!("ResourceExhausted: completion selector bytes"))?;
-        crate::diagnostics::resource_io::charge_owned_metadata(u64::try_from(bytes)?, 2)?;
         ids.insert(work.id.clone());
     }
     Ok(ids)
@@ -1390,61 +1346,6 @@ mod tests {
     };
 
     #[test]
-    fn completion_selector_admits_unique_allocations_and_preserves_both_axis_refusals() -> Result<()>
-    {
-        use crate::{
-            config::StateMemoryLimits,
-            diagnostics::resource_io::ResourceReadMaterial,
-            runtime::{
-                input_evidence_budget::InputEvidenceBudgetLedger,
-                resident_input_evidence::InputEvidenceScope,
-            },
-        };
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let baseline = ledger.report()?.observed_bytes;
-        let scope = InputEvidenceScope {
-            agent_id: "default".into(),
-            identity_incarnation: 1,
-        };
-        let work = WorkItemRecord::new("default", "selector", WorkItemState::Open);
-        let projection = crate::work_item_scheduling::ContextWorkQueue {
-            current: Some(work.clone()),
-            ..Default::default()
-        };
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope, 1_000_000, 80)?;
-        let (_, header_records) = phase.finish()?;
-        {
-            let _active = phase.enter();
-            let ids = completion_work_item_ids(Some(&work), &projection)?;
-            assert_eq!(ids, BTreeSet::from([work.id.clone()]));
-        }
-        let (bytes, records) = phase.finish()?;
-        assert_eq!(
-            records - header_records,
-            16,
-            "one ID and set slot, at the original 8x factor"
-        );
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, baseline);
-        for (bytes, records) in [(bytes - 1, records), (bytes, records - 1)] {
-            let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope, bytes, records)?;
-            {
-                let _active = phase.enter();
-                assert!(completion_work_item_ids(Some(&work), &projection).is_err());
-                assert!(completion_work_item_ids(
-                    None,
-                    &crate::work_item_scheduling::ContextWorkQueue::default()
-                )
-                .is_err());
-            }
-            assert!(phase.finish().is_err());
-            drop(phase);
-            assert_eq!(ledger.report()?.observed_bytes, baseline);
-        }
-        Ok(())
-    }
-
-    #[test]
     fn copied_brief_source_survives_in_snapshot_clone() {
         let dir = tempfile::tempdir().unwrap();
         let storage = AppStorage::new_for_test(dir.path()).unwrap();
@@ -1757,173 +1658,6 @@ mod coherent_acquisition_tests {
             self.calls.set(self.calls.get() + 1);
             Some(self.notes.borrow().clone())
         }
-    }
-
-    #[tokio::test]
-    async fn completion_snapshot_handoff_keeps_phase_through_pure_builder_and_final_clone(
-    ) -> Result<()> {
-        use crate::{
-            config::{AppConfig, StateMemoryLimits},
-            diagnostics::resource_io::ResourceReadMaterial,
-            host::RuntimeHost,
-            runtime::{
-                input_evidence_budget::InputEvidenceBudgetLedger,
-                resident_input_evidence::InputEvidenceScope, tests::support::StubProvider,
-            },
-        };
-        let home = tempfile::tempdir()?;
-        std::fs::write(
-            home.path().join("config.json"),
-            r#"{"model":{"default":"openai/gpt-5.4"}}"#,
-        )?;
-        let mut host_config = AppConfig::load_with_home(Some(home.path().into()))?;
-        host_config.user_home_dir = None;
-        host_config.default_agent_id = "default".into();
-        let host =
-            RuntimeHost::new_with_provider(host_config, Arc::new(StubProvider::new("unused")))?;
-        let runtime = host.default_runtime().await?;
-        let work = runtime
-            .create_work_item(
-                "snapshot completion".into(),
-                Some(crate::types::WorkItemPlanStatus::NeedsInput),
-                None,
-                Vec::new(),
-            )
-            .await?;
-        let completed = runtime
-            .complete_work_item_with_report(
-                work.id.clone(),
-                crate::runtime::WorkItemCompletionAuthority::Control,
-                "ORIGINAL_SNAPSHOT_COMPLETION".into(),
-                Vec::new(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Vec::new(),
-            )
-            .await?
-            .into_record();
-        let observation = runtime.refresh_context_resources().await?;
-        let dir = tempfile::tempdir()?;
-        let storage = AppStorage::new_for_test(dir.path())?;
-        let agent = AgentState::new("default");
-        storage.write_agent_for_fixture(&agent)?;
-        storage.append_work_item(&work)?;
-        storage.append_work_item(&completed)?;
-        let mut brief = BriefRecord::new(
-            "default",
-            BriefKind::Result,
-            "ORIGINAL_SNAPSHOT_COMPLETION",
-            None,
-            None,
-        );
-        brief.id = completed.result_brief_id.clone().unwrap();
-        brief.work_item_id = Some(completed.id.clone());
-        storage.append_brief(&brief)?;
-        let message = message("inspect snapshot");
-        let execution = super::super::tests::execution_snapshot_for(&agent);
-        let config = ContextConfig::default();
-        let captured = captured(&agent, config.recent_episode_candidates);
-        let db = storage.runtime_db()?.unwrap();
-        let mut connection = db.connection()?;
-        let tx = connection.transaction()?;
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let phase = ResourceReadMaterial::new(
-            &ledger,
-            &InputEvidenceScope {
-                agent_id: "default".into(),
-                identity_incarnation: 1,
-            },
-        )?;
-        let snapshot = {
-            let _active = phase.enter();
-            crate::diagnostics::resource_io::admit_cloned_value(&execution)?;
-            let owned_execution = execution.clone();
-            let original_cwd = owned_execution.cwd.as_os_str().as_encoded_bytes().as_ptr();
-            let durable = acquire_durable_context_with_work_queue(
-                &ContextDurableRead::new(&tx, "default"),
-                &agent,
-                Cow::Owned(owned_execution),
-                ContextSnapshotSkills::Observed(observation.clone()),
-                &message,
-                None,
-                &config,
-                ContextHistoryPreparation::default(),
-                &captured,
-                None,
-                None,
-            )?;
-            assert_eq!(
-                durable
-                    .data
-                    .execution
-                    .cwd
-                    .as_os_str()
-                    .as_encoded_bytes()
-                    .as_ptr(),
-                original_cwd,
-                "loaded execution moves its admitted allocation into Context"
-            );
-            assert!(Arc::ptr_eq(&durable.data.agent, &captured.state));
-            assert!(std::ptr::eq(
-                durable.data.skills.view(),
-                &observation.body().skills
-            ));
-            assert_eq!(
-                durable.data.completion_reports[&completed.id].text,
-                "ORIGINAL_SNAPSHOT_COMPLETION"
-            );
-            durable.observe_loaded(observation, phase.guard()?)?
-        };
-        phase.finish()?;
-        tx.commit()?;
-        let original = Arc::downgrade(snapshot.resource_allocation().unwrap());
-        let original_skills = match &snapshot.data.skills {
-            ContextSnapshotSkills::Observed(observation) => Arc::downgrade(observation),
-            _ => panic!("loaded snapshot copied its resource skills"),
-        };
-        let identity = crate::types::AgentIdentityView::from_record(
-            &crate::types::AgentIdentityRecord::new(
-                "default",
-                crate::types::AgentKind::Default,
-                crate::types::AgentVisibility::Public,
-                crate::types::AgentOwnership::SelfOwned,
-                crate::types::AgentProfilePreset::PublicNamed,
-                None,
-                None,
-            ),
-            "default",
-        );
-        let prompt = crate::prompt::build_effective_prompt_from_context_snapshot(
-            &snapshot,
-            dir.path(),
-            dir.path(),
-            &identity,
-            crate::types::LoadedAgentsMd::default(),
-            crate::types::LoadedAgentMemory::default(),
-            &[],
-            crate::prompt::ToolPromptContext::default(),
-            None,
-        )?;
-        let clone = prompt.clone();
-        host.shutdown().await?;
-        drop((snapshot, phase, storage, connection, runtime, host));
-        assert!(original.upgrade().is_some());
-        assert!(original_skills.upgrade().is_some());
-        let before = ledger.report()?.observed_bytes;
-        drop(prompt);
-        assert!(original.upgrade().is_none());
-        assert!(ledger.report()?.observed_bytes < before);
-        assert!(clone
-            .rendered_context_attachment
-            .contains("ORIGINAL_SNAPSHOT_COMPLETION"));
-        drop(clone);
-        assert!(original_skills.upgrade().is_none());
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
     }
 
     #[test]
@@ -2244,59 +1978,6 @@ mod coherent_acquisition_tests {
         ) -> Result<Vec<TaskResultSettlementRecord>> {
             panic!("durable reads must not precede resident scope validation")
         }
-    }
-
-    #[test]
-    fn owned_current_input_admission_precedes_all_durable_reads() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits,
-            diagnostics::resource_io::ResourceReadMaterial,
-            runtime::{
-                input_evidence_budget::InputEvidenceBudgetLedger,
-                resident_input_evidence::InputEvidenceScope,
-            },
-        };
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let scope = InputEvidenceScope {
-            agent_id: "default".into(),
-            identity_incarnation: 1,
-        };
-        for field in 0..3 {
-            let agent = AgentState::new("default");
-            let mut execution = super::super::tests::execution_snapshot_for(&agent);
-            let mut config = ContextConfig::default();
-            let mut current = message("current");
-            let large = "x".repeat(65_536);
-            match field {
-                0 => current.body = MessageBody::Text { text: large },
-                1 => execution.cwd = large.into(),
-                _ => config.callback_base_url = large,
-            }
-            let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope, 1_000_000, 65_536)?;
-            {
-                let _active = phase.enter();
-                let result = acquire_durable_context(
-                    &NoReads,
-                    &agent,
-                    &execution,
-                    &SkillsRuntimeView::default(),
-                    &current,
-                    None,
-                    &config,
-                    ContextHistoryPreparation::default(),
-                    &captured(&agent, config.recent_episode_candidates),
-                );
-                assert!(result
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("ResourceExhausted"));
-            }
-            assert!(phase.finish().is_err());
-            drop(phase);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
-        }
-        Ok(())
     }
 
     #[test]

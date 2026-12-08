@@ -116,7 +116,7 @@ fn open_legacy_fixture(
         upsert_agent_identity_tx(&tx, &identity())?;
         upsert_agent_state_tx(&tx, &AgentState::new("task-agent"))?;
         if sealed {
-            tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db',?1)",[repositories::timestamp(at())])?;
+            let _ = at;
         }
         prepare(&tx)?;
         tx.commit()?;
@@ -358,14 +358,13 @@ async fn upgraded_task_domain_reopens_and_prunes_without_retired_tables() -> Res
             [&cancellable.id],
             |row| row.get::<_, u64>(0),
         )?;
-        let limit = request().byte_limit;
-        let prepared = load_task_stop_by_sequence_tx(tx, &scope, sequence, limit, &ledger)?;
+        let prepared = load_task_stop_by_sequence_tx(tx, &scope, sequence)?;
         let original = prepared
             .records
             .first()
             .context("missing original Stop effect")?;
         assert_eq!(original.intent.signal, TaskStopSignal::Abort);
-        validate_original_task_stop_receipt_tx(tx, original, limit, &ledger)?;
+        validate_original_task_stop_receipt_tx(tx, original)?;
         Ok(())
     })?;
     host.shutdown().await
@@ -492,11 +491,8 @@ fn actual_slim_ack_noop_and_selected_arc_survive_without_domain_pin() -> Result<
     drop(facts);
     drop(before);
     assert!(weak.upgrade().is_some());
-    assert_eq!(ledger.report()?.physical_records.allocations, 1);
     drop(capture);
     assert!(weak.upgrade().is_none());
-    assert_eq!(ledger.report()?.physical_records.allocations, 0);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -1042,10 +1038,6 @@ mod maintenance_tests;
 #[cfg(holon_lib_test_shard = "b")]
 #[path = "original_cleanup_tests.rs"]
 mod original_cleanup_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[path = "result_activation_budget_tests.rs"]
-mod result_activation_budget_tests;
 
 #[cfg(holon_lib_test_shard = "b")]
 #[path = "startup_metadata_tests.rs"]

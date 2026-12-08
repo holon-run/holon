@@ -1,8 +1,4 @@
 use super::*;
-use crate::{
-    config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-    runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-};
 
 fn scope() -> InputEvidenceScope {
     InputEvidenceScope {
@@ -12,75 +8,24 @@ fn scope() -> InputEvidenceScope {
 }
 
 #[test]
-fn native_original_material_hints_do_not_gate_preparation() -> Result<()> {
-    use crate::runtime::resident_input_evidence::InputEvidenceFamily;
-    use crate::runtime_db::input_evidence_snapshot::native_birth::{
-        original_material_limits, NativeInputWriteProof,
-    };
-    let (_home, db) = fixture()?;
-    let scope = scope();
-    for (bytes, records, expected) in [
-        (1024 * 1024, 1024, (2 * 1024 * 1024, 1024)),
-        (128 * 1024 * 1024, 131_072, (64 * 1024 * 1024, 65_536)),
-        (1024 * 1024, 1, (2 * 1024 * 1024, 1)),
-    ] {
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits {
-            history_per_agent_bytes: bytes,
-            pending_per_agent_bytes: bytes,
-            record_limit: records,
-            ..Default::default()
-        })?;
-        assert_eq!(original_material_limits(&ledger)?, expected);
-        db.transaction(|tx| {
-            NativeInputWriteProof::prepare_tx(
-                tx,
-                &scope,
-                &ledger,
-                original_material_limits(&ledger)?,
-                None,
-                |visit| visit(InputEvidenceFamily::Transcript, "native-configured-hint"),
-            )
-            .map(drop)
-        })?;
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-    }
-    Ok(())
-}
-
-#[test]
-fn native_birth_borrows_validated_scope_with_same_encoded_charge() -> Result<()> {
+fn native_birth_borrows_validated_scope_and_rejects_drift() -> Result<()> {
     use crate::runtime::resident_input_evidence::InputEvidenceFamily;
     use crate::runtime_db::input_evidence_snapshot::native_birth::NativeInputWriteProof;
     let (_home, db) = fixture()?;
     let scope = scope();
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    // Both paths charge the original material header (2) and one native
-    // scope/address group (257).
-    let limits = (64 * 1024 * 1024, 259);
     db.transaction(|tx| {
         let read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
-        let independent =
-            NativeInputWriteProof::prepare_tx(tx, &scope, &ledger, limits, None, |visit| {
+        let independent = NativeInputWriteProof::prepare_tx(tx, &scope, |visit| {
+            visit(InputEvidenceFamily::Transcript, "native-scope-read")
+        })?
+        .expect("native source");
+        drop(independent);
+        let proof =
+            NativeInputWriteProof::prepare_with_scope_read_tx(tx, &scope, Some(&read), |visit| {
                 visit(InputEvidenceFamily::Transcript, "native-scope-read")
             })?
-            .expect("native source");
-        let independent_bytes = ledger.report()?.observed_bytes;
-        assert!(independent_bytes > 0);
-        drop(independent);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        let proof = NativeInputWriteProof::prepare_with_scope_read_tx(
-            tx,
-            &scope,
-            &ledger,
-            limits,
-            None,
-            Some(&read),
-            |visit| visit(InputEvidenceFamily::Transcript, "native-scope-read"),
-        )?
-        .expect("installed native source");
-        assert_eq!(ledger.report()?.observed_bytes, independent_bytes);
+            .expect("installed native source");
         drop(proof);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         tx.execute(
             "UPDATE agent_states SET control_revision=control_revision+1",
             [],
@@ -88,14 +33,10 @@ fn native_birth_borrows_validated_scope_with_same_encoded_charge() -> Result<()>
         assert!(NativeInputWriteProof::prepare_with_scope_read_tx(
             tx,
             &scope,
-            &ledger,
-            limits,
-            None,
             Some(&read),
             |visit| visit(InputEvidenceFamily::Transcript, "native-scope-drift"),
         )
         .is_err());
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     })?;
     Ok(())
@@ -108,8 +49,6 @@ fn native_birth_accepts_initial_state_absence_without_qualifying_full_context() 
     let (_home, db) = fixture()?;
     let (_other_home, other) = fixture()?;
     let scope = scope();
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    let limits = (64 * 1024 * 1024, 259);
     db.transaction(|tx| {
         tx.execute(
             "CREATE TEMP TABLE initial_state AS SELECT * FROM agent_states WHERE agent_id=?1",
@@ -122,19 +61,12 @@ fn native_birth_accepts_initial_state_absence_without_qualifying_full_context() 
         let read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
         assert!(read.facts().state.is_none());
         assert!(read.validate(tx, &scope).is_err());
-        let proof = NativeInputWriteProof::prepare_with_scope_read_tx(
-            tx,
-            &scope,
-            &ledger,
-            limits,
-            None,
-            Some(&read),
-            |visit| visit(InputEvidenceFamily::Transcript, "native-first-state"),
-        )?
-        .expect("active identity permits native birth before State");
-        assert!(ledger.report()?.observed_bytes > 0);
+        let proof =
+            NativeInputWriteProof::prepare_with_scope_read_tx(tx, &scope, Some(&read), |visit| {
+                visit(InputEvidenceFamily::Transcript, "native-first-state")
+            })?
+            .expect("active identity permits native birth before State");
         drop(proof);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         let foreign = InputEvidenceScope {
             identity_incarnation: scope.identity_incarnation + 1,
             ..scope.clone()
@@ -148,63 +80,11 @@ fn native_birth_accepts_initial_state_absence_without_qualifying_full_context() 
         assert!(NativeInputWriteProof::prepare_with_scope_read_tx(
             tx,
             &scope,
-            &ledger,
-            limits,
-            None,
             Some(&read),
             |visit| visit(InputEvidenceFamily::Transcript, "native-first-state-drift"),
         )
         .is_err());
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         tx.execute_batch("DROP TABLE initial_state")?;
-        Ok(())
-    })?;
-    Ok(())
-}
-
-#[test]
-fn canonical_state_direct_decode_admits_raw_and_nodes_at_both_original_bounds() -> Result<()> {
-    let (_home, db) = fixture()?;
-    let scope = scope();
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    db.transaction(|tx| {
-        let (raw, nodes): (u64, usize) = tx.query_row(
-            "SELECT length(CAST(payload_json AS BLOB))+256,(SELECT COUNT(*) FROM json_tree(payload_json)) FROM agent_states WHERE agent_id=?1",
-            [&scope.agent_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let header = ResourceReadMaterial::new(&ledger, &scope)?;
-        let (header_bytes, header_records) = header.finish()?;
-        drop(header);
-        // Independent scalar oracle: one raw JSON plus one owning State tree.
-        let bytes = usize::try_from(header_bytes)?
-            + 8 * (usize::try_from(raw)? + nodes * std::mem::size_of::<serde_json::Value>());
-        let records = header_records + 8 * (1 + nodes);
-        for (byte_limit, record_limit, succeeds) in [
-            (bytes, records, true),
-            (bytes - 1, records, false),
-            (bytes, records - 1, false),
-        ] {
-            let phase = ResourceReadMaterial::with_test_limits(
-                &ledger, &scope, u64::try_from(byte_limit)?, record_limit,
-            )?;
-            {
-                let _entry = phase.enter();
-                let read = ContextDurableRead::new(tx, &scope.agent_id);
-                let result = read.state_facts();
-                if succeeds {
-                    assert_eq!(result?.0.as_ref().unwrap().id, scope.agent_id);
-                    assert_eq!(phase.finish()?, (u64::try_from(bytes)?, records));
-                } else {
-                    let error = result.unwrap_err();
-                    assert!(format!("{error:#}").contains("ResourceExhausted"), "{error:#}");
-                    assert!(phase.finish().is_err());
-                    assert!(read.state_facts().is_err(), "failure remains latched");
-                }
-            }
-            drop(phase);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
-        }
         Ok(())
     })?;
     Ok(())
@@ -213,26 +93,18 @@ fn canonical_state_direct_decode_admits_raw_and_nodes_at_both_original_bounds() 
 #[test]
 fn context_scope_read_reuses_original_decode_without_more_material() -> Result<()> {
     let (_home, db) = fixture()?;
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     let scope = scope();
-    let phase = ResourceReadMaterial::new(&ledger, &scope)?;
     db.transaction(|tx| {
-        let _entry = phase.enter();
         let read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
         let original = read.facts().state.as_ref().unwrap().id.as_ptr();
-        let used = phase.finish()?;
         for _ in 0..3 {
             read.validate(tx, &scope)?;
             assert_eq!(read.facts().state.as_ref().unwrap().id.as_ptr(), original);
-            assert_eq!(phase.finish()?, used);
         }
         let facts = read.into_facts(tx, &scope)?;
         assert_eq!(facts.state.as_ref().unwrap().id.as_ptr(), original);
-        assert_eq!(phase.finish()?, used);
         Ok(())
     })?;
-    drop(phase);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -428,52 +300,32 @@ fn context_scope_read_rejects_canonical_drift_and_normalized_mismatch() -> Resul
 }
 
 #[test]
-fn canonical_state_decode_reuses_body_at_identity_only_limits_and_keeps_original_guard(
-) -> Result<()> {
+fn canonical_state_decode_reuses_body_and_rejects_drift() -> Result<()> {
     let (_home, db) = fixture()?;
     let scope = scope();
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let source = ResourceReadMaterial::new(&ledger, &scope)?;
     let proof = db.transaction(|tx| {
-        source.read(|| {
-            ContextDurableRead::new(tx, &scope.agent_id)
-                .scope_read()?
-                .decoded_state()
-                .ok_or_else(|| anyhow::anyhow!("canonical decode missing"))
-        })
+        ContextDurableRead::new(tx, &scope.agent_id)
+            .scope_read()?
+            .decoded_state()
+            .ok_or_else(|| anyhow::anyhow!("canonical decode missing"))
     })?;
-    drop(source);
-    assert!(ledger.report()?.observed_bytes > 0);
-    let identity = ResourceReadMaterial::new(&ledger, &scope)?;
-    db.transaction(|tx| {
-        identity.read(|| ContextDurableRead::new(tx, &scope.agent_id).identity_fact())
-    })?;
-    let (bytes, records) = identity.finish()?;
-    drop(identity);
-    let exact = ResourceReadMaterial::with_test_limits(&ledger, &scope, bytes, records)?;
     let retained = db.transaction(|tx| {
-        exact.read(|| {
-            let read = ContextDurableRead::new(tx, &scope.agent_id)
-                .scope_read_using_decode(Some(&proof))?;
-            read.validate(tx, &scope)?;
-            assert!(Arc::ptr_eq(
-                read.facts().state.as_ref().unwrap(),
-                &proof.state
-            ));
-            assert_eq!(exact.finish()?, (bytes, records));
-            let retained = read.decoded_state().unwrap();
-            tx.execute(
-                "UPDATE agent_states SET control_revision=control_revision+1",
-                [],
-            )?;
-            assert!(read.validate(tx, &scope).is_err());
-            Ok(retained)
-        })
+        let read =
+            ContextDurableRead::new(tx, &scope.agent_id).scope_read_using_decode(Some(&proof))?;
+        read.validate(tx, &scope)?;
+        assert!(Arc::ptr_eq(
+            read.facts().state.as_ref().unwrap(),
+            &proof.state
+        ));
+        let retained = read.decoded_state().unwrap();
+        tx.execute(
+            "UPDATE agent_states SET control_revision=control_revision+1",
+            [],
+        )?;
+        assert!(read.validate(tx, &scope).is_err());
+        Ok(retained)
     })?;
-    drop((exact, proof));
-    assert!(ledger.report()?.observed_bytes > 0);
-    drop(retained);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
+    drop((proof, retained));
     Ok(())
 }
 

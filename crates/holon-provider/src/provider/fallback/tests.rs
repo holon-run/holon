@@ -546,7 +546,6 @@ impl AgentProvider for ConversationRecorder {
             .push(request.conversation.clone());
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text { text: "ok".into() }],
             stop_reason: None,
             input_tokens: 0,
@@ -564,7 +563,6 @@ impl AgentProvider for PolicyProvider {
     async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text { text: "ok".into() }],
             stop_reason: None,
             input_tokens: 0,
@@ -600,7 +598,6 @@ impl AgentProvider for RecordingProvider {
         }
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text { text: "ok".into() }],
             stop_reason: None,
             input_tokens: 1,
@@ -621,7 +618,6 @@ impl AgentProvider for SearchProvider {
     async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text { text: "ok".into() }],
             stop_reason: None,
             input_tokens: 0,
@@ -646,7 +642,6 @@ impl AgentProvider for ImageProvider {
     async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text { text: "ok".into() }],
             stop_reason: None,
             input_tokens: 0,
@@ -766,7 +761,6 @@ impl AgentProvider for ScriptedProvider {
             ),
             ScriptedFailure::Succeed => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text { text: "ok".into() }],
                 stop_reason: None,
                 input_tokens: 0,
@@ -817,7 +811,6 @@ fn plain_turn_request() -> ProviderTurnRequest {
     ProviderTurnRequest {
         dispatch_guard: None,
         provider_session_id: None,
-        material: Default::default(),
         continuation_scope_id: None,
         prompt_frame: ProviderPromptFrame::plain("system"),
         conversation: Vec::new(),
@@ -1675,7 +1668,6 @@ async fn generate_image_uses_current_turn_candidate() {
 
     let response = provider
         .generate_image(ProviderGenerateImageRequest {
-            material: Default::default(),
             prompt: "holon".into(),
             size: None,
             aspect_ratio: None,
@@ -1863,7 +1855,6 @@ async fn model_visible_hint_preserves_structured_system_shape_and_marks_cache_br
     let request = ProviderTurnRequest {
         dispatch_guard: None,
         provider_session_id: None,
-        material: Default::default(),
         continuation_scope_id: None,
         prompt_frame: ProviderPromptFrame::structured(
             "existing",

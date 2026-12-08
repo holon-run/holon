@@ -44,14 +44,7 @@ pub(crate) fn ensure_plan_artifact(
 ) -> Result<WorkItemPlanArtifact> {
     let path = admitted_plan_path(agent_home, &record.id)?;
     if !path.exists() {
-        // Admit the entire first-file kernel before creating even its directory.
         let body = initial_plan.unwrap_or_default().as_bytes();
-        crate::diagnostics::resource_io::admit_owned_metadata(
-            plan_owned_metadata_bytes(&path, &record.agent_id, &record.id, body.len() as u64)
-                .saturating_add((body.len() as u64).saturating_mul(2))
-                .saturating_add(4096),
-            32,
-        )?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
@@ -142,13 +135,6 @@ pub(crate) fn query_plan_artifact(agent_home: &Path, record: &WorkItemRecord) ->
 }
 
 fn admitted_plan_path(agent_home: &Path, work_item_id: &str) -> Result<PathBuf> {
-    crate::diagnostics::resource_io::check_active()?;
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        (agent_home.as_os_str().len() as u64)
-            .saturating_add(work_item_id.len() as u64)
-            .saturating_add(512),
-        1,
-    )?;
     Ok(plan_path(agent_home, work_item_id))
 }
 
@@ -206,21 +192,9 @@ fn describe_open_plan_artifact(
     let metadata = file
         .metadata()
         .with_context(|| format!("failed to stat {}", path.display()))?;
-    let owned_bytes = plan_owned_metadata_bytes(path, owner_agent_id, work_item_id, metadata.len());
-    crate::diagnostics::resource_io::charge_owned_metadata(owned_bytes, 8)?;
-    crate::diagnostics::resource_io::admit_file_bytes(metadata.len())?;
-    #[cfg(test)]
-    crate::diagnostics::resource_io::run_after_file_metadata();
     let mut content = Vec::new();
     crate::diagnostics::io_probe::read_to_end(&mut file, &mut content)
         .with_context(|| format!("failed to read {}", path.display()))?;
-    // A concurrently growing file must also admit its larger lossy text/preview.
-    let actual_owned_bytes =
-        plan_owned_metadata_bytes(path, owner_agent_id, work_item_id, content.len() as u64);
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        actual_owned_bytes.saturating_sub(owned_bytes),
-        0,
-    )?;
     let hash = format!("sha256:{:x}", Sha256::digest(&content));
     let text = String::from_utf8_lossy(&content);
     let mut chars = text.chars();
@@ -243,21 +217,4 @@ fn describe_open_plan_artifact(
         preview,
         preview_complete,
     })
-}
-
-fn plan_owned_metadata_bytes(
-    path: &Path,
-    owner_agent_id: &str,
-    work_item_id: &str,
-    body_bytes: u64,
-) -> u64 {
-    // Descriptor, both owner copies, paths, hash, alias, worst-case UTF-8
-    // replacement text and the bounded Unicode preview.
-    (std::mem::size_of::<WorkItemPlanArtifact>() as u64)
-        .saturating_add(512)
-        .saturating_add((owner_agent_id.len() as u64).saturating_mul(2))
-        .saturating_add(work_item_id.len() as u64)
-        .saturating_add(path.as_os_str().len() as u64)
-        .saturating_add(body_bytes.saturating_mul(3))
-        .saturating_add(body_bytes.min(PLAN_PREVIEW_CHARS as u64).saturating_mul(4))
 }

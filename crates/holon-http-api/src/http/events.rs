@@ -382,10 +382,7 @@ pub async fn global_events_stream(
                     let Some(agent_id) = published.agent_id.as_deref() else {
                         continue;
                     };
-                    let frame = host
-                        .observer_inventory_material()
-                        .and_then(|material| crate::host::observer_hint_bytes(agent_id, material));
-                    let Ok(bytes) = frame else {
+                    let Ok(bytes) = crate::host::observer_hint_bytes(agent_id) else {
                         warn!("global metadata hint material refused");
                         break;
                     };

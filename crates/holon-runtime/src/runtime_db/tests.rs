@@ -17,8 +17,6 @@ use crate::runtime_db::migrations::{
 #[cfg(test)]
 use crate::runtime_db::repositories::{upsert_queue_entry_tx, upsert_wait_condition_tx};
 #[cfg(test)]
-use crate::runtime_db::storage_domain::upsert_storage_domain;
-#[cfg(test)]
 use crate::runtime_db::{RuntimeDb, RuntimeDbRetryableError, RuntimeStateTransitionConflict};
 #[cfg(test)]
 use crate::types::{
@@ -61,7 +59,6 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime_db::input_evidence_snapshot::legacy_recovery::NeedsLegacyRecoveryPreparation;
     use crate::{
         domain::execution_protocol::{
             ExecutionAttempt, ExecutionSourceIdentity, WaitReference, WorkItemExecutionRecord,
@@ -403,11 +400,8 @@ mod tests {
         let error = db
             .startup_input_recovery_scopes(&agents)
             .err()
-            .context("live orphan still requires its original fixed seed")?;
-        let missing = error
-            .downcast_ref::<NeedsLegacyRecoveryPreparation>()
-            .context("live orphan must report missing fixed-seed preparation")?;
-        assert_eq!(missing.0, "closed-benchmark");
+            .context("live orphan cannot acquire a startup recovery scope")?;
+        assert!(format!("{error:#}").contains("closed-benchmark"));
         Ok(())
     }
 
@@ -461,11 +455,11 @@ mod tests {
                 let error = db
                     .startup_input_recovery_scopes(&agents)
                     .err()
-                    .context("live orphan must retain the original fixed-seed requirement")?;
-                let missing = error
-                    .downcast_ref::<NeedsLegacyRecoveryPreparation>()
-                    .with_context(|| format!("{terminal}/{source}: {error:#}"))?;
-                assert_eq!(missing.0, "closed-attempt-owner", "{terminal}/{source}");
+                    .context("live orphan cannot acquire a startup recovery scope")?;
+                assert!(
+                    format!("{error:#}").contains("closed-attempt-owner"),
+                    "{terminal}/{source}: {error:#}"
+                );
                 db.transaction(|tx| {
                     tx.execute(
                         "UPDATE execution_protocol_attempts SET lifecycle_state=?1",
@@ -1392,50 +1386,50 @@ mod tests {
              DROP TABLE source_revision_repair_block_sources;
              DROP TABLE source_revision_repair_blocks;
              DROP TABLE command_task_creation_sources;
-             DROP TABLE current_read_qualification;
-             DROP TABLE current_read_revisions;
-             DROP TABLE input_query_birth_members;
-             DROP TABLE input_query_birth_cursors;
-             DROP INDEX input_native_known_current;
-             DROP INDEX input_native_known_fixed;
-             DROP INDEX input_native_known_recovery;
-             DROP TABLE scheduling_import_inventory;
-             DROP TABLE scheduling_domain_captures;
-             DROP TABLE scheduling_domain_records;
+             DROP TABLE IF EXISTS current_read_qualification;
+             DROP TABLE IF EXISTS current_read_revisions;
+             DROP TABLE IF EXISTS input_query_birth_members;
+             DROP TABLE IF EXISTS input_query_birth_cursors;
+             DROP INDEX IF EXISTS input_native_known_current;
+             DROP INDEX IF EXISTS input_native_known_fixed;
+             DROP INDEX IF EXISTS input_native_known_recovery;
+             DROP TABLE IF EXISTS scheduling_import_inventory;
+             DROP TABLE IF EXISTS scheduling_domain_captures;
+             DROP TABLE IF EXISTS scheduling_domain_records;
              DROP TABLE scheduling_domain_current;
-             DROP TABLE scheduling_fixed_members;
-             DROP TABLE scheduling_fixed_manifests;
+             DROP TABLE IF EXISTS scheduling_fixed_members;
+             DROP TABLE IF EXISTS scheduling_fixed_manifests;
              DROP TABLE task_stop_effects;
              DROP TABLE task_status_child_observers;
-             DROP TABLE task_status_fixed_delegations;
-             DROP TABLE task_status_fixed_controls;
-             DROP TABLE task_status_source_inventory;
-             DROP TABLE task_status_delegation_sources;
-             DROP TABLE task_status_control_sources;
-             DROP TABLE task_query_task_members;
-             DROP TABLE task_query_task_births;
-             DROP TABLE task_query_birth_cursors;
-             DROP TABLE task_query_task_inventory;
-             DROP TABLE task_message_order_headers;
-             DROP TABLE task_message_sources;
-             DROP TABLE task_message_source_inventory;
-             DROP TABLE task_domain_seed_recovery_current;
-             DROP TABLE task_domain_import_inventory;
-             DROP TABLE task_domain_records;
+             DROP TABLE IF EXISTS task_status_fixed_delegations;
+             DROP TABLE IF EXISTS task_status_fixed_controls;
+             DROP TABLE IF EXISTS task_status_source_inventory;
+             DROP TABLE IF EXISTS task_status_delegation_sources;
+             DROP TABLE IF EXISTS task_status_control_sources;
+             DROP TABLE IF EXISTS task_query_task_members;
+             DROP TABLE IF EXISTS task_query_task_births;
+             DROP TABLE IF EXISTS task_query_birth_cursors;
+             DROP TABLE IF EXISTS task_query_task_inventory;
+             DROP TABLE IF EXISTS task_message_order_headers;
+             DROP TABLE IF EXISTS task_message_sources;
+             DROP TABLE IF EXISTS task_message_source_inventory;
+             DROP TABLE IF EXISTS task_domain_seed_recovery_current;
+             DROP TABLE IF EXISTS task_domain_import_inventory;
+             DROP TABLE IF EXISTS task_domain_records;
              DROP TABLE task_domain_current;
-             DROP TABLE task_domain_eligibility;
-             DROP TABLE task_domain_captures;
+             DROP TABLE IF EXISTS task_domain_eligibility;
+             DROP TABLE IF EXISTS task_domain_captures;
              DROP TABLE dispatch_memory_retired_handoffs;
              DROP TABLE dispatch_memory_auto_commands;
              DROP TABLE dispatch_memory_checkpoints;
              DROP TABLE dispatch_memory_legacy_dispatches;
-             DROP TABLE work_domain_seed_recovery_current;
+             DROP TABLE IF EXISTS work_domain_seed_recovery_current;
              DROP TABLE work_domain_wait_edges;
              DROP TABLE work_domain_result_heads;
-             DROP TABLE work_domain_records;
+             DROP TABLE IF EXISTS work_domain_records;
              DROP TABLE work_domain_current;
-             DROP TABLE work_domain_eligibility;
-             DROP TABLE work_domain_captures;
+             DROP TABLE IF EXISTS work_domain_eligibility;
+             DROP TABLE IF EXISTS work_domain_captures;
              DROP TABLE agent_message_wait_outcomes;
              DROP TABLE provider_queue_parking;
              DROP TABLE provider_recovery_requests;
@@ -1531,10 +1525,10 @@ mod tests {
 
         let version = db.current_schema_version()?;
         assert_eq!(version, max_known_migration_version());
+        assert!(!table_exists(&connection, "storage_domains")?);
         for table in [
             "schema_migrations",
             "schema_migration_baselines",
-            "storage_domains",
             "runtime_metadata",
             "agents",
             "audit_events",
@@ -2866,12 +2860,7 @@ INSERT INTO storage_domains (
 
         assert!(!table_exists(&connection, "context_episodes")?);
         assert!(table_exists(&connection, "context_episode_anchors")?);
-        let old_domain_count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM storage_domains WHERE domain = 'context_episodes'",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(old_domain_count, 0);
+        assert!(!table_exists(&connection, "storage_domains")?);
         Ok(())
     }
 
@@ -4989,6 +4978,19 @@ CREATE TABLE working_memory_deltas (
                     "{}",
                 ),
             )?;
+            connection.execute_batch(
+                r#"
+CREATE TABLE storage_domains (
+  domain TEXT PRIMARY KEY,
+  schema_version INTEGER NOT NULL,
+  import_status TEXT NOT NULL,
+  canonical_source TEXT NOT NULL,
+  source_checkpoint_json TEXT,
+  imported_at TEXT,
+  updated_at TEXT NOT NULL
+);
+"#,
+            )?;
             connection.execute(
                 "INSERT OR REPLACE INTO storage_domains (
                     domain, schema_version, import_status, canonical_source, updated_at
@@ -5001,7 +5003,10 @@ CREATE TABLE working_memory_deltas (
                     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 ),
             )?;
-            connection.execute("DELETE FROM schema_migrations WHERE version = 14", [])?;
+            connection.execute(
+                "DELETE FROM schema_migrations WHERE version IN (14, ?1)",
+                [crate::runtime_db::migrations::STORAGE_DOMAINS_RETIREMENT_VERSION],
+            )?;
         }
 
         RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
@@ -5011,12 +5016,7 @@ CREATE TABLE working_memory_deltas (
             &connection,
             "working_memory_deltas_unscoped_legacy"
         )?);
-        let domain_count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM storage_domains WHERE domain = ?1",
-            ["working_memory_deltas"],
-            |row| row.get(0),
-        )?;
-        assert_eq!(domain_count, 0);
+        assert!(!table_exists(&connection, "storage_domains")?);
         Ok(())
     }
 
@@ -8338,7 +8338,6 @@ CREATE TABLE working_memory_deltas (
         assert!(!event.event_log_epoch.is_empty());
         assert_eq!(event.data["incarnation"], identity.incarnation);
         assert_eq!(event.data["requested_by"], "operator:test");
-        assert_eq!(ledger.report()?.observed_bytes, 0);
 
         // Historical visibility survives reopen without qualifying a live read.
         drop(db);
@@ -8384,7 +8383,6 @@ CREATE TABLE working_memory_deltas (
             "tampered"
         );
         drop(page);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
 
@@ -8415,7 +8413,6 @@ CREATE TABLE working_memory_deltas (
         let recreated: u64 = db.connection()?.query_row(
             "SELECT COUNT(*) FROM audit_events WHERE agent_id='reborn-event-budget' AND kind='agent_recreated'", [], |row| row.get(0))?;
         assert_eq!(recreated, 1);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
 
@@ -8691,31 +8688,26 @@ CREATE TABLE working_memory_deltas (
 
         db.transaction(|tx| {
             tx.execute(
-                "INSERT INTO storage_domains (
-                    domain, schema_version, import_status, canonical_source, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
-                ("test", 1_i64, "pending", "jsonl", Utc::now().to_rfc3339()),
+                "INSERT INTO runtime_metadata (key, value, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?3)",
+                ("tx_commit_probe", "committed", Utc::now().to_rfc3339()),
             )?;
             Ok(())
         })?;
         let connection = db.connection()?;
-        let count: i64 =
-            connection.query_row("SELECT COUNT(*) FROM storage_domains", [], |row| row.get(0))?;
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM runtime_metadata WHERE key LIKE 'tx_%_probe'",
+            [],
+            |row| row.get(0),
+        )?;
         assert_eq!(count, 1);
 
         let error = db
             .transaction(|tx| {
                 tx.execute(
-                    "INSERT INTO storage_domains (
-                        domain, schema_version, import_status, canonical_source, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    (
-                        "rollback",
-                        1_i64,
-                        "pending",
-                        "jsonl",
-                        Utc::now().to_rfc3339(),
-                    ),
+                    "INSERT INTO runtime_metadata (key, value, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?3)",
+                    ("tx_rollback_probe", "rolled_back", Utc::now().to_rfc3339()),
                 )?;
                 Err::<(), anyhow::Error>(anyhow!("force rollback"))
             })
@@ -8723,48 +8715,12 @@ CREATE TABLE working_memory_deltas (
         assert_eq!(error.to_string(), "force rollback");
 
         let connection = db.connection()?;
-        let count: i64 =
-            connection.query_row("SELECT COUNT(*) FROM storage_domains", [], |row| row.get(0))?;
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM runtime_metadata WHERE key LIKE 'tx_%_probe'",
+            [],
+            |row| row.get(0),
+        )?;
         assert_eq!(count, 1);
-        Ok(())
-    }
-
-    #[test]
-    fn cutover_diagnostics_detect_missing_failed_and_mixed_sources() -> Result<()> {
-        let (_temp_dir, db_path, lock_path) = temp_paths()?;
-        let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
-
-        let missing = db.diagnose_cutover(RuntimeDb::expected_storage_domains())?;
-        assert!(missing
-            .iter()
-            .any(|diagnostic| diagnostic.contains("storage domain work_items is missing")));
-
-        db.transaction(|tx| {
-            upsert_storage_domain(tx, "work_items", "complete", "jsonl", None)?;
-            upsert_storage_domain(
-                tx,
-                "tasks",
-                "failed",
-                "jsonl",
-                Some(serde_json::json!({ "error": "forced failure" })),
-            )?;
-            upsert_storage_domain(tx, "external_triggers", "complete", "db", None)?;
-            upsert_storage_domain(tx, "evidence", "complete", "db", None)?;
-            upsert_storage_domain(tx, "audit_events", "complete", "db", None)?;
-            Ok(())
-        })?;
-
-        let diagnostics = db.diagnose_cutover(RuntimeDb::expected_storage_domains())?;
-        assert!(diagnostics.iter().any(|diagnostic| {
-            diagnostic.contains("storage domain work_items has canonical_source=jsonl")
-        }));
-        assert!(diagnostics.iter().any(|diagnostic| {
-            diagnostic.contains("storage domain tasks import failed")
-                && diagnostic.contains("forced failure")
-        }));
-        assert!(db
-            .validate_expected_storage_domains(RuntimeDb::expected_storage_domains())
-            .is_err());
         Ok(())
     }
 

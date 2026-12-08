@@ -15,10 +15,9 @@ use crate::types::{
     AgentState, WaitConditionRecord, WaitConditionStatus, WorkItemRecord, WorkItemState,
 };
 
-/// Durable Work history, retaining its original acquisition through the wire.
+/// Durable Work history.
 pub struct OwnedWorkItemsRead {
     records: Vec<WorkItemRecord>,
-    _material: Arc<super::input_evidence_budget::BudgetViewGuard>,
 }
 
 impl std::fmt::Debug for OwnedWorkItemsRead {
@@ -46,18 +45,7 @@ impl RuntimeHandle {
         &self,
         read: impl FnOnce() -> Result<Vec<WorkItemRecord>>,
     ) -> Result<OwnedWorkItemsRead> {
-        let material =
-            crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new_for_identity(
-                &self.inner.input_evidence_budget,
-                self.inner.mutation_owner.agent_id(),
-                self.inner.identity_incarnation,
-            )?;
-        material.read(|| {
-            Ok(OwnedWorkItemsRead {
-                records: read()?,
-                _material: material.guard()?,
-            })
-        })
+        Ok(OwnedWorkItemsRead { records: read()? })
     }
 }
 
@@ -275,129 +263,71 @@ mod tests;
 /// The ordinary list query uses the original full-live/128-history policy.
 /// Trigger facts remain an explicit D6 adapter observed under this same owner.
 pub(crate) struct WorkQuerySnapshot {
-    scope: super::resident_input_evidence::InputEvidenceScope,
     pub state: Arc<AgentState>,
     pub items: Vec<crate::work_item_scheduling::WorkItemSchedulingProjection>,
-    _owned: Arc<super::input_evidence_budget::BudgetViewGuard>,
-    _queue_material: Arc<super::input_evidence_budget::BudgetViewGuard>,
 }
 impl WorkReadSnapshot {
     fn into_query_snapshot(
         self,
         items: Vec<crate::work_item_scheduling::WorkItemSchedulingProjection>,
-        queue_material: Arc<super::input_evidence_budget::BudgetViewGuard>,
-        ledger: &super::input_evidence_budget::InputEvidenceBudgetLedger,
-    ) -> Result<WorkQuerySnapshot> {
-        let owned = ledger.register_owned_bytes(
-            &self.work.scope,
-            super::input_evidence_budget::InputMemoryCategory::Pins,
-            super::input_evidence_budget::OwnedBytesEstimate {
-                payload_bytes: super::input_evidence_budget::serialized_bytes(&items)?
-                    .saturating_mul(3),
-                metadata_estimate_bytes: 0,
-            },
-        )?;
-        Ok(WorkQuerySnapshot {
-            scope: self.work.scope,
+    ) -> WorkQuerySnapshot {
+        WorkQuerySnapshot {
             state: self.state,
             items,
-            _owned: owned,
-            _queue_material: queue_material,
-        })
+        }
     }
 }
 impl RuntimeHandle {
-    /// A by-ID historical result belongs to this request's Pins, never its current domain.
-    pub(crate) fn account_historical_work_query_record(
-        &self,
-        snapshot: &WorkQuerySnapshot,
-        record: &WorkItemRecord,
-    ) -> Result<Arc<super::input_evidence_budget::BudgetViewGuard>> {
-        Ok(self.inner.input_evidence_budget.register_owned_bytes(
-            &snapshot.scope,
-            super::input_evidence_budget::InputMemoryCategory::Pins,
-            super::input_evidence_budget::OwnedBytesEstimate {
-                payload_bytes: super::input_evidence_budget::serialized_bytes(record)?
-                    .saturating_mul(3),
-                metadata_estimate_bytes: 0,
-            },
-        )?)
-    }
     pub(crate) async fn capture_work_query_snapshot(&self) -> Result<WorkQuerySnapshot> {
-        let acquisition =
-            crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new_for_identity(
-                &self.inner.input_evidence_budget,
-                self.inner.mutation_owner.agent_id(),
-                self.inner.identity_incarnation,
-            )?;
         let mut mutation = self.begin_mutation().await?;
         // Accepted list/result query: metadata can invalidate Scheduling while
         // retaining Work. Restore its original current proof before capture.
         if mutation.capture_published_root()?.scheduling.is_none() {
             mutation.prepare_current_scheduler_query(None).await?;
         }
-        let request = acquisition.read(|| {
-            Ok(super::context_capture::context_work_capture_request(
-                &mutation.state,
-            ))
-        })?;
-        let captured = match acquisition.read(|| mutation.capture_work_read(&request)) {
+        let request = super::context_capture::context_work_capture_request(&mutation.state);
+        let captured = match mutation.capture_work_read(&request) {
             Ok(captured) => captured,
             Err(error) if error.downcast_ref::<WorkReadError>().is_some() => {
-                mutation
-                    .prepare_owner_work_request_with_material(&request, &acquisition)
-                    .await?;
-                acquisition.read(|| mutation.capture_work_read(&request))?
+                mutation.prepare_owner_work_request(&request).await?;
+                mutation.capture_work_read(&request)?
             }
             Err(error) => return Err(error),
         };
         let scheduling_request = super::resident_scheduling::SchedulingCaptureRequest::current();
-        let scheduling =
-            match acquisition.read(|| mutation.capture_scheduling_read(&scheduling_request)) {
-                Ok(scheduling) => scheduling,
-                Err(error)
-                    if error
-                        .downcast_ref::<super::resident_scheduling::SchedulingReadError>()
-                        .is_some() =>
-                {
-                    // A retained publication can be a stale narrow window. Repair
-                    // it through the owner's full-window preparation, then read the
-                    // same request again; a second miss is a publication conflict.
-                    mutation
-                        .prepare_owner_scheduling_request(&scheduling_request)
-                        .await?;
-                    acquisition
-                        .read(|| mutation.capture_scheduling_read(&scheduling_request))
-                        .map_err(|error| {
-                            super::operator_state::normalize_state_publication_error(
-                                error,
-                                &self.inner.runtime_db,
-                            )
-                        })?
-                }
-                Err(error) => return Err(error),
-            };
-        acquisition.read(|| {
-            ensure!(
-                scheduling.state == captured.state
-                    && scheduling.scheduling.scope == captured.work.scope,
-                "Work and Scheduling publication differ"
-            );
-            let (_, records, bytes) = mutation.context_input_evidence_policy()?;
-            let triggers = scheduling.scheduling.clone_trigger_records(
-                &self.inner.input_evidence_budget,
-                records,
-                bytes,
-            )?;
-            let work_queue = captured
-                .work
-                .work_queue(&captured.state, triggers.records)?;
-            let queue_guard = acquisition.guard()?;
-            captured.into_query_snapshot(
-                work_queue.items,
-                queue_guard,
-                &self.inner.input_evidence_budget,
-            )
-        })
+        let scheduling = match mutation.capture_scheduling_read(&scheduling_request) {
+            Ok(scheduling) => scheduling,
+            Err(error)
+                if error
+                    .downcast_ref::<super::resident_scheduling::SchedulingReadError>()
+                    .is_some() =>
+            {
+                // A retained publication can be a stale narrow window. Repair
+                // it through the owner's full-window preparation, then read the
+                // same request again; a second miss is a publication conflict.
+                mutation
+                    .prepare_owner_scheduling_request(&scheduling_request)
+                    .await?;
+                mutation
+                    .capture_scheduling_read(&scheduling_request)
+                    .map_err(|error| {
+                        super::operator_state::normalize_state_publication_error(
+                            error,
+                            &self.inner.runtime_db,
+                        )
+                    })?
+            }
+            Err(error) => return Err(error),
+        };
+        ensure!(
+            scheduling.state == captured.state
+                && scheduling.scheduling.scope == captured.work.scope,
+            "Work and Scheduling publication differ"
+        );
+        let triggers = scheduling.scheduling.clone_trigger_records()?;
+        let work_queue = captured
+            .work
+            .work_queue(&captured.state, triggers.records)?;
+        Ok(captured.into_query_snapshot(work_queue.items))
     }
 }

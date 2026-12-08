@@ -819,13 +819,7 @@ impl RuntimeHandle {
                 identity.incarnation
             }
             None => {
-                // Preserve the independent file cutover gate. Reject detached
-                // records before resolving any original mutation receipts.
-                AppStorage::validate_sqlite_layout(
-                    storage_setup.storage.data_dir(),
-                    Some(&agent_id),
-                    &runtime_db,
-                )?;
+                // Reject detached records before resolving any original mutation receipts.
                 identities.reject_unowned_direct_access(&agent_id)?;
                 anyhow::ensure!(
                     host_bridge.is_none(),
@@ -890,14 +884,6 @@ impl RuntimeHandle {
             &input_evidence_budget,
             recovered_at,
         )?;
-        let queue_budget_view = input_evidence_budget.register_queue_view(
-            &super::resident_input_evidence::InputEvidenceScope {
-                agent_id: state.id.clone(),
-                identity_incarnation,
-            },
-            super::input_evidence_budget::InputMemoryCategory::Current,
-            queue.shared_messages(),
-        )?;
         bootstrap_reservation.publish(Arc::new(state.clone()))?;
         drop(bootstrap_reservation);
         if let Some(event_bus) = event_bus {
@@ -961,7 +947,6 @@ impl RuntimeHandle {
                     state,
                     queue,
                     current_run_abort: None,
-                    _queue_budget_view: Some(queue_budget_view),
                 }),
                 acp_session: Mutex::new(None),
                 acp_model_live: std::sync::Mutex::new(None),
@@ -1910,8 +1895,7 @@ impl RuntimeHandle {
                     .with_recovery_hint(error.recovery_hint.clone())
             })?;
         let resolved = &parameters.provider_parameters;
-        let mut request = ProviderGenerateImageRequest {
-            material: request.material,
+        let request = ProviderGenerateImageRequest {
             prompt: request.prompt,
             size: resolved.size.clone(),
             aspect_ratio: resolved.aspect_ratio.clone(),
@@ -1924,19 +1908,6 @@ impl RuntimeHandle {
         })?;
         let provider =
             build_candidate_from_model_route(&reconfig.config.home_dir, &route)?.provider;
-        if !request.material.is_scoped() {
-            request.material =
-                crate::provider::ProviderRequestMaterial::scoped(self.context_resource_material()?);
-        }
-        anyhow::ensure!(
-            crate::provider::material_matches_runtime(
-                &request.material,
-                &self.inner.input_evidence_budget,
-                self.inner.mutation_owner.agent_id(),
-                self.inner.identity_incarnation,
-            ),
-            "image generation material differs from Runtime identity"
-        );
         let response = generate_image_with_shared_quota(provider.as_ref(), request)
             .await
             .map_err(|error| image_generation_tool_error(&error, &route.route_ref))?;
@@ -2178,18 +2149,14 @@ pub(super) struct BootstrapTaskRecovery {
 }
 pub(super) struct BootstrapTaskRecoveryRetention {
     _selected: super::resident_task::CapturedTasks,
-    _owned: Arc<super::input_evidence_budget::BudgetViewGuard>,
 }
 impl BootstrapTaskRecovery {
-    /// Old transient recovery APIs still consume owned records. Charge before
-    /// cloning, and retain both that allocation and its frozen source until ACK.
+    /// Old transient recovery APIs still consume owned records. Retain the
+    /// frozen source until ACK.
     pub(super) fn into_records(
         self,
-        ledger: &super::input_evidence_budget::InputEvidenceBudgetLedger,
+        _ledger: &super::input_evidence_budget::InputEvidenceBudgetLedger,
     ) -> Result<(Vec<TaskRecord>, BootstrapTaskRecoveryRetention)> {
-        use super::input_evidence_budget::{
-            serialized_bytes, InputMemoryCategory, OwnedBytesEstimate,
-        };
         use super::resident_task::CanonicalTaskFact;
         tracing::trace!(
             record_hint = self.record_limit,
@@ -2197,7 +2164,6 @@ impl BootstrapTaskRecovery {
             "bootstrap recovery material observation"
         );
         let count = super::task_reads::active_task_count(&self.selected)?;
-        let mut bytes = 256u64;
         let mut present = 0usize;
         for row in &self.selected.records {
             let CanonicalTaskFact::Task(task) = &row.fact else {
@@ -2217,31 +2183,11 @@ impl BootstrapTaskRecovery {
             present = present
                 .checked_add(1)
                 .context("bootstrap Task count overflow")?;
-            bytes = bytes
-                .checked_add(serialized_bytes(task)?)
-                .and_then(|n| n.checked_add(std::mem::size_of::<TaskRecord>() as u64))
-                .context("bootstrap Task material overflow")?;
         }
         anyhow::ensure!(
             present == count,
             "bootstrap active Task snapshot missing body"
         );
-        let bytes = bytes
-            .checked_mul(8)
-            .context("bootstrap Task copies overflow")?;
-        let _records = count
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(8))
-            .context("bootstrap Task copies overflow")?;
-
-        let guard = ledger.register_owned_bytes(
-            &self.selected.scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: bytes,
-                metadata_estimate_bytes: 0,
-            },
-        )?;
         let mut tasks = self
             .selected
             .records
@@ -2273,7 +2219,6 @@ impl BootstrapTaskRecovery {
             tasks,
             BootstrapTaskRecoveryRetention {
                 _selected: self.selected,
-                _owned: guard,
             },
         ))
     }
@@ -2477,7 +2422,6 @@ fn append_bootstrap_audit_event(
     let witness = super::mutation_witness::MutationWitness::input_mutation(
         prepared.descriptor().command_nonce().to_owned(),
         OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
-        Vec::new(),
     )?;
     if let Some(reservation) = reservation.as_deref_mut() {
         finish_bootstrap_metadata_ack(reservation, prior.clone())?;
@@ -2837,7 +2781,6 @@ fn prepare_runtime_storage_owned(
         agent_id,
         initial_workspace_entry,
     } = setup;
-    AppStorage::validate_sqlite_layout(storage.data_dir(), Some(&agent_id), &runtime_db)?;
     // Initialization and recovery normalization retain their existing transactions.
     // An error before the posture ACK cannot prove their combined outcome.
     if let Some(reservation) = reservation.as_deref_mut() {
@@ -2879,7 +2822,6 @@ fn prepare_runtime_storage_owned(
         );
     }
 
-    runtime_db.initialize_sqlite_storage_domains()?;
     runtime_db.prepare_workspace_context()?;
     if let Some(workspace) = initial_workspace_entry.as_ref() {
         let exists = runtime_db.with_workspace_context(|context| {
@@ -3198,7 +3140,6 @@ fn prepare_runtime_storage_owned(
             ))],
         )?;
     }
-    runtime_db.validate_expected_storage_domains(RuntimeDb::expected_storage_domains())?;
     storage.enable_audit_event_index(runtime_db.clone(), Some(state.id.clone()))?;
 
     let recent_episode_candidates = context_config.recent_episode_candidates;
@@ -5492,7 +5433,6 @@ mod mutation_bootstrap_tests {
         );
         let prepared = result.unwrap();
         assert_eq!(prepared.state.pending, 1);
-        assert_eq!(tiny_budget.report().unwrap().pending.count, 1);
         reservation
             .publish(Arc::new(prepared.state.clone()))
             .unwrap();

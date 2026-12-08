@@ -7,44 +7,35 @@ use crate::runtime_db::{
 
 #[test]
 fn startup_filtered_write_ids_keep_empty_shortcut_and_candidate_fence() -> Result<()> {
-    use crate::{
-        config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-        runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    };
     let (_dir, db) = fresh()?;
     let late = active_wait("unqualified-filtered-wait")?;
     db.transaction(|tx| {
         repositories::upsert_wait_condition_with_writes_tx(tx, &late)?;
         let candidates = BTreeSet::from([late.id.clone()]);
-        let proof =
-            prepare_existing_work_wait_cleanup_tx(tx, &scope(), &candidates, &request(), false)?;
+        let proof = prepare_existing_work_wait_cleanup_tx(
+            tx,
+            &scope(),
+            &candidates,
+            &request(),
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+        )?;
         let mut writes = repositories::WaitConditionWrites {
             primary_applied: true,
             wait_ids: candidates,
             turn_ids: BTreeSet::from(["unused-turn-路".to_owned()]),
         };
         let turn_ptr = writes.turn_ids.first().unwrap().as_ptr();
-        let budget = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let header = ((scope().agent_id.len() as u64 + 256) * 8, 64);
-        let phase = ResourceReadMaterial::with_test_limits(&budget, &scope(), header.0, header.1)?;
-        {
-            let _entry = phase.enter();
-            // Even an invalid epilogue is not examined for an empty intersection.
-            assert!(
-                register_existing_work_wait_cleanup_tx(tx, &proof, &writes, None, &request(),)?
-                    .is_none()
-            );
-            writes.wait_ids.insert("not-a-prepared-candidate".into());
-            let error =
-                register_existing_work_wait_cleanup_tx(tx, &proof, &writes, None, &request())
-                    .unwrap_err();
-            assert!(error.to_string().contains("unprepared actual Wait writes"));
-            assert!(writes.primary_applied);
-            assert_eq!(writes.turn_ids.first().unwrap().as_ptr(), turn_ptr);
-        }
-        assert_eq!(phase.finish()?, header);
-        drop(phase);
-        assert_eq!(budget.report()?.observed_bytes, 0);
+        // Even an invalid epilogue is not examined for an empty intersection.
+        assert!(
+            register_existing_work_wait_cleanup_tx(tx, &proof, &writes, None, &request(),)?
+                .is_none()
+        );
+        writes.wait_ids.insert("not-a-prepared-candidate".into());
+        let error = register_existing_work_wait_cleanup_tx(tx, &proof, &writes, None, &request())
+            .unwrap_err();
+        assert!(error.to_string().contains("unprepared actual Wait writes"));
+        assert!(writes.primary_applied);
+        assert_eq!(writes.turn_ids.first().unwrap().as_ptr(), turn_ptr);
         Ok(())
     })
 }
@@ -68,7 +59,7 @@ fn startup_filtered_write_ids_publish_only_qualified_cancelled_waits() -> Result
             &scope(),
             &BTreeSet::from([qualified.id.clone(), late.id.clone()]),
             &request(),
-            false,
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
         )?;
         let mut writes = repositories::WaitConditionWrites::default();
         for source in [&qualified, &late] {
@@ -179,7 +170,7 @@ fn unbound_at_v89(with_identity: bool) -> Result<tempfile::TempDir> {
         state.status = crate::types::AgentStatus::Stopped;
         upsert_agent_state_tx(&tx, &state)?;
         raw_legacy_wait(&tx, &wait)?;
-        tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db',?1)",[time().to_rfc3339()])?;
+        let _ = time;
         tx.commit()?;
     }
     Ok(dir)
@@ -213,7 +204,8 @@ fn v125_leaves_unbound_and_unsealed_seed_rows_unowned() -> Result<()> {
     )?;
     assert_eq!(unbound_owner, (None, None));
 
-    // 2. Bound identity with unsealed import_required=1 seed also stays unowned (NULL).
+    // 2. Bound identity with unsealed import_required=1 seed also stays unowned (NULL)
+    // through v125..=v133, and v134 fails closed before dropping storage_domains.
     let unsealed_dir = unbound_at_v89(true)?;
     let mut connection = Connection::open(unsealed_dir.path().join("runtime.sqlite"))?;
     for migration in MIGRATIONS.iter().filter(|m| (90..125).contains(&m.version)) {
@@ -224,15 +216,20 @@ fn v125_leaves_unbound_and_unsealed_seed_rows_unowned() -> Result<()> {
         "UPDATE episode_continuity_seeds SET import_required=1 WHERE seed_id=?1",
         [&seed],
     )?;
-    drop(connection);
-    let unsealed_db = open_legacy_dir(&unsealed_dir)?;
-    strip_retired_work_tables(&unsealed_db)?;
-    let unsealed_owner: (Option<i64>, Option<i64>) = unsealed_db.connection()?.query_row(
+    for migration in MIGRATIONS
+        .iter()
+        .filter(|m| (125..=133).contains(&m.version))
+    {
+        apply_migration(&mut connection, migration)?;
+    }
+    let unsealed_owner: (Option<i64>, Option<i64>) = connection.query_row(
         "SELECT identity_incarnation, work_publication_revision FROM wait_conditions WHERE wait_condition_id='fixed-legacy-wait'",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     assert_eq!(unsealed_owner, (None, None));
+    drop(connection);
+    assert!(open_legacy_dir(&unsealed_dir).is_err());
     Ok(())
 }
 

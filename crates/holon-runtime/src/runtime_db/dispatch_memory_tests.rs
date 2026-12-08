@@ -818,10 +818,6 @@ mod retired_tests;
 #[path = "dispatch_memory_auto_tests.rs"]
 mod automatic_tests;
 
-#[cfg(holon_lib_test_shard = "b")]
-#[path = "dispatch_memory_task_budget_tests.rs"]
-mod task_budget_tests;
-
 impl RuntimeDb {
     /// The original canonical assignment + typed Started posture, with no
     /// runtime construction or guessed physical producer completion.

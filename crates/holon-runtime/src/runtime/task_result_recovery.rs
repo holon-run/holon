@@ -225,7 +225,6 @@ pub(super) fn outstanding_recovery_message_id(
     work_item_id: Option<&str>,
     owner_key: &str,
 ) -> Result<Option<String>> {
-    use super::input_evidence_budget::{InputMemoryCategory, OwnedBytesEstimate};
     anyhow::ensure!(
         agent_id == runtime.inner.mutation_owner.agent_id(),
         "recovery Queue observation belongs to another agent"
@@ -234,7 +233,6 @@ pub(super) fn outstanding_recovery_message_id(
         agent_id: agent_id.to_owned(),
         identity_incarnation: runtime.inner.identity_incarnation,
     };
-    let _limits = runtime.inner.input_evidence_budget.limits();
     runtime.inner.runtime_db.transaction(|tx| {
         let owner_live: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM agent_identities
@@ -246,24 +244,6 @@ pub(super) fn outstanding_recovery_message_id(
             |row| row.get(0),
         )?;
         anyhow::ensure!(owner_live, "recovery Queue owner incarnation is unavailable");
-        let (count, bytes): (u64, u64) = tx.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(length(CAST(m.payload_json AS BLOB))),0)
-             FROM messages m JOIN queue_entries q ON q.message_id=m.message_id
-             WHERE m.agent_id=?1 AND q.agent_id=?1
-               AND q.status NOT IN ('processed','aborted','dropped','quarantined')",
-            [agent_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let bytes = count.checked_mul(512)
-            .and_then(|n| n.checked_add(bytes))
-            .and_then(|n| n.checked_mul(8))
-            .context("recovery active source material overflow")?;
-
-        let _guard = runtime.inner.input_evidence_budget.register_owned_bytes(
-            &scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate { payload_bytes: bytes, metadata_estimate_bytes: 128 },
-        )?;
         let mut query = tx.prepare(
             "SELECT m.message_id,m.payload_json FROM messages m
              JOIN queue_entries q ON q.message_id=m.message_id
@@ -445,7 +425,7 @@ impl RuntimeHandle {
             matches!(&selected.fact, super::resident_task::CanonicalTaskFact::ResultSettlement(current) if current == &record),
             "exact recovery Result differs from the selected current record"
         );
-        let (wait_witness, _wait_observation) = self.capture_task_result_wait_witness(
+        let wait_witness = self.capture_task_result_wait_witness(
             &mutation,
             &work,
             Some(&predecessor.id),
@@ -569,13 +549,8 @@ impl RuntimeHandle {
         work: &super::resident_work::CapturedWork,
         predecessor_id: Option<&str>,
         source_ids: &[&str],
-    ) -> Result<(
-        crate::runtime_db::transitions::WaitTaskResultWitness,
-        Arc<super::input_evidence_budget::BudgetViewGuard>,
-    )> {
-        use super::input_evidence_budget::{InputMemoryCategory, OwnedBytesEstimate};
+    ) -> Result<crate::runtime_db::transitions::WaitTaskResultWitness> {
         let scope = mutation.input_evidence_scope();
-        let (_, _record_limit, _byte_limit) = mutation.context_input_evidence_policy()?;
         anyhow::ensure!(
             work.scope == scope,
             "exact recovery Wait witness scope differs"
@@ -598,41 +573,12 @@ impl RuntimeHandle {
         });
         exact_waits.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         exact_waits.dedup_by(|a, b| a.id == b.id);
-        let count = live_waits
-            .len()
-            .checked_add(exact_waits.len())
-            .context("exact recovery Wait witness count overflow")?;
-        let bytes = super::input_evidence_budget::serialized_bytes(&(
-            &scope,
-            work.revision,
-            &live_waits,
-            &exact_waits,
-        ))?
-        .checked_add(
-            u64::try_from(count)?
-                .checked_mul(512)
-                .context("exact recovery Wait witness metadata overflow")?,
-        )
-        .and_then(|bytes| bytes.checked_mul(8))
-        .context("exact recovery Wait witness material overflow")?;
-
-        let guard = self.inner.input_evidence_budget.register_owned_bytes(
-            &scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: bytes,
-                metadata_estimate_bytes: 128,
-            },
-        )?;
-        Ok((
-            crate::runtime_db::transitions::WaitTaskResultWitness {
-                scope,
-                work_revision: work.revision,
-                live_waits: live_waits.into_iter().cloned().collect(),
-                exact_waits: exact_waits.into_iter().cloned().collect(),
-            },
-            guard,
-        ))
+        Ok(crate::runtime_db::transitions::WaitTaskResultWitness {
+            scope,
+            work_revision: work.revision,
+            live_waits: live_waits.into_iter().cloned().collect(),
+            exact_waits: exact_waits.into_iter().cloned().collect(),
+        })
     }
 
     async fn publish_paused_task_result_diagnostics(&self, agent_id: &str) -> Result<()> {

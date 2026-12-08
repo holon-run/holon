@@ -992,7 +992,7 @@ fn validate_recovery_origin(
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-struct Fingerprint {
+pub(super) struct Fingerprint {
     content_hash: Option<String>,
     sequence: Option<i64>,
     turn_index: Option<i64>,
@@ -1006,7 +1006,7 @@ struct Fingerprint {
     frozen_payload_digest: Option<String>,
 }
 
-fn validate_canonical(
+pub(super) fn validate_canonical(
     tx: &Transaction<'_>,
     agent: &str,
     family: Family,
