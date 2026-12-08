@@ -7,7 +7,7 @@ import json
 import subprocess
 import tempfile
 import unittest
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from importlib.util import resolve_name
@@ -411,6 +411,115 @@ class OidcTest(unittest.TestCase):
             opener.assert_not_called()
 
 
+class ClaimsOnlyTest(unittest.TestCase):
+    def setUp(self):
+        self.env = {
+            "HOLON_RELEASE_MIRROR_CLAIMS_ONLY": "1",
+            "HOLON_RELEASE_MIRROR_TARGET": "aliyun-oss-rehearsal",
+            "HOLON_OSS_REHEARSAL_PROTECTED_READY": "1",
+            "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": REPO, "GITHUB_REF": MAIN,
+            "GITHUB_REF_PROTECTED": "true", "GITHUB_WORKFLOW_REF": oidc.WORKFLOW_REF,
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "ACTIONS_ID_TOKEN_REQUEST_URL": "https://fixture.actions.githubusercontent.com/token?api=1",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "fixture-request-credential",
+        }
+        self.expected = {
+            "iss": "https://token.actions.githubusercontent.com", "aud": "holon-cn-release-mirror",
+            "sub": "repo:holon-run/holon:environment:aliyun-oss-rehearsal",
+            "ref": MAIN, "environment": "aliyun-oss-rehearsal", "workflow_ref": oidc.WORKFLOW_REF,
+            "job_workflow_ref": oidc.WORKFLOW_REF, "workflow": "Stable Release Mirror",
+            "repository": REPO, "repository_id": "123", "repository_owner_id": "456",
+            "ref_type": "branch", "event_name": "workflow_dispatch",
+        }
+        self.claims = {
+            **self.expected, "exp": int(datetime.now(timezone.utc).timestamp()) + 600,
+            "jti": "fixture-jti", "Authorization": "Bearer fixture-secret",
+            "unknown": {"credentials": "fixture-extra-secret"},
+        }
+        self.signature = "fixture-jwt-signature"
+
+    def token(self):
+        payload = base64.urlsafe_b64encode(json.dumps(self.claims).encode()).decode().rstrip("=")
+        return f"eyJhbGciOiJSUzI1NiJ9.{payload}.{self.signature}"
+
+    def run_claims(self, reply=None):
+        request = Mock(return_value={"value": self.token()} if reply is None else reply)
+        with ExitStack() as stack:
+            for name in (
+                "scripts.release_mirror.github.sync_release", "scripts.release_mirror.github.open_target",
+                "scripts.release_mirror.oss.open_oss", "scripts.release_mirror.oss.open_session",
+                "http.client.HTTPSConnection",
+            ):
+                stack.enter_context(patch(name, side_effect=AssertionError(f"unexpected call: {name}")))
+            stack.enter_context(patch.dict("os.environ", self.env, clear=True))
+            stack.enter_context(patch.object(oidc, "json_request", request))
+            stdout = stack.enter_context(redirect_stdout(io.StringIO()))
+            stderr = stack.enter_context(redirect_stderr(io.StringIO()))
+            status = mirror_main()
+        return status, stdout.getvalue(), stderr.getvalue(), request
+
+    def test_projects_only_allowed_fields_and_never_opens_cloud(self):
+        status, stdout, stderr, request = self.run_claims()
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertEqual(len(stdout.splitlines()), 1)
+        self.assertEqual(json.loads(stdout), self.expected)
+        request.assert_called_once_with("fixture.actions.githubusercontent.com", "GET",
+                                        "/token?api=1&audience=holon-cn-release-mirror",
+                                        {"Authorization": "Bearer fixture-request-credential"})
+
+    def test_observes_nondefault_subject_without_fabricating_optional_claims(self):
+        del self.claims["job_workflow_ref"]
+        self.claims["sub"] = "repo:holon-run/holon:custom:observed"
+        status, stdout, stderr, _ = self.run_claims()
+        self.assertEqual((status, stderr), (0, ""))
+        observed = json.loads(stdout)
+        self.assertNotIn("job_workflow_ref", observed)
+        self.assertEqual(observed["sub"], "repo:holon-run/holon:custom:observed")
+
+    def test_wrong_target_trigger_or_missing_runner_inputs_fail_before_token_request(self):
+        for key, value in (
+            ("HOLON_RELEASE_MIRROR_TARGET", "aliyun-oss"),
+            ("HOLON_RELEASE_MIRROR_TARGET", ""),
+            ("GITHUB_EVENT_NAME", "workflow_run"),
+            ("GITHUB_REF_PROTECTED", "false"),
+            ("HOLON_OSS_REHEARSAL_PROTECTED_READY", ""),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", ""),
+            ("ACTIONS_ID_TOKEN_REQUEST_URL", "https://example.com/token"),
+            ("HOLON_RELEASE_MIRROR_CLAIMS_ONLY", ""),
+        ):
+            with self.subTest(key=key, value=value), patch.dict(self.env, {key: value}):
+                status, stdout, stderr, request = self.run_claims()
+                self.assertEqual((status, stdout), (1, ""))
+                self.assertTrue(stderr.startswith("OIDC: "))
+                request.assert_not_called()
+
+    def test_invalid_claims_never_print_partial_output_or_open_cloud(self):
+        for key, value in (
+            ("aud", "unexpected-audience"),
+            ("environment", "aliyun-oss"),
+            ("exp", 0),
+            ("workflow", {"credential": "fixture-secret"}),
+            ("workflow", "Bearer fixture-request-credential"),
+            ("sub", self.signature),
+            ("ref_type", "branch\nfixture-secret"),
+        ):
+            with self.subTest(key=key), patch.dict(self.claims, {key: value}):
+                status, stdout, stderr, request = self.run_claims()
+                self.assertEqual((status, stdout), (1, ""))
+                self.assertTrue(stderr.startswith("OIDC: "))
+                self.assertNotIn("fixture-", stderr)
+                request.assert_called_once()
+
+    def test_missing_subject_and_malformed_token_fail_without_output(self):
+        del self.claims["sub"]
+        for reply in (None, {}, {"value": "malformed-fixture-token"}):
+            with self.subTest(reply=reply):
+                status, stdout, stderr, request = self.run_claims(reply)
+                self.assertEqual((status, stdout), (1, ""))
+                self.assertNotIn("fixture-", stderr)
+                request.assert_called_once()
+
+
 def digest(content):
     return hashlib.sha256(content).hexdigest()
 
@@ -719,6 +828,21 @@ class SourceTest(unittest.TestCase):
         self.assertEqual(self.run_sync(), (TAG, "advanced"))
         self.assertEqual(self.run_sync(), (TAG, "unchanged"))
         self.assertFalse(any(call.args[0].startswith("actions/") for call in self.api.request.call_args_list))
+
+    def test_claims_only_disabled_uses_regular_production_entrypoint(self):
+        event_path = self.target.parent / "event.json"
+        event_path.write_text(json.dumps(self.event), encoding="utf-8")
+        for mode in ({}, {"HOLON_RELEASE_MIRROR_CLAIMS_ONLY": "0"}):
+            self.open.reset_mock()
+            env = {
+                "HOLON_RELEASE_MIRROR_TARGET": "aliyun-oss", "GITHUB_EVENT_NAME": "workflow_dispatch",
+                "GITHUB_EVENT_PATH": str(event_path), "GITHUB_REF": MAIN, **mode,
+            }
+            with patch.dict("os.environ", env, clear=True), patch(
+                "scripts.release_mirror.github.GitHub", return_value=self.api,
+            ), patch("scripts.release_mirror.github.open_target", self.open), redirect_stdout(io.StringIO()):
+                self.assertEqual(mirror_main(), 0)
+            self.open.assert_called_once_with("aliyun-oss")
 
     def test_no_target_and_nonstable_or_unsuccessful_auto_need_no_access(self):
         self.assertIn("no mirror target", self.run_sync(target="")[1])

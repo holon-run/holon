@@ -1,4 +1,4 @@
-"""Exchange only this protected mirror job's GitHub identity for in-memory STS."""
+"""Use the protected mirror job's GitHub identity for STS or a claims-only rehearsal."""
 
 import base64
 import http.client
@@ -21,6 +21,10 @@ AUDIENCE = "holon-cn-release-mirror"
 WORKFLOW_REF = f"{REPOSITORY}/.github/workflows/release-mirror.yml@{REF}"
 STS_HOST = "sts.aliyuncs.com"
 HTTP_TIMEOUT = 30
+CLAIMS_ONLY_FIELDS = (
+    "iss", "aud", "sub", "ref", "environment", "workflow_ref", "job_workflow_ref",
+    "workflow", "repository", "repository_id", "repository_owner_id", "ref_type", "event_name",
+)
 
 
 @dataclass(frozen=True, repr=False)
@@ -66,7 +70,7 @@ def environment_for(target, event_name):
     raise MirrorError("OIDC: unsupported mirror target or trigger event")
 
 
-def github_token(env, audience, environment, request, now):
+def _github_identity(env, audience, environment, request, now):
     if (
         env.get("GITHUB_ACTIONS") != "true"
         or env.get("GITHUB_REPOSITORY") != REPOSITORY
@@ -76,8 +80,6 @@ def github_token(env, audience, environment, request, now):
         or env.get("GITHUB_EVENT_NAME") not in {"workflow_run", "workflow_dispatch"}
     ):
         raise MirrorError("OIDC: mirror must run from its trusted main workflow")
-    # Platform default subject: environment-scoped, no ref or workflow_ref suffix.
-    subject = f"repo:{REPOSITORY}:environment:{environment}"
     try:
         url = urlsplit(env["ACTIONS_ID_TOKEN_REQUEST_URL"])
         if (
@@ -96,16 +98,50 @@ def github_token(env, audience, environment, request, now):
             raise ValueError
         data = token.split(".")[1]
         claims = json.loads(base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)))
-        # These checks reject wiring mistakes before exchange. RAM validates the signature.
+        # These checks reject wiring mistakes. Only RAM validates the signature during exchange.
         if any(claims[k] != v for k, v in {
-            "iss": ISSUER, "aud": audience, "sub": subject, "ref": REF,
+            "iss": ISSUER, "aud": audience, "ref": REF,
             "repository": REPOSITORY, "environment": environment,
             "workflow_ref": WORKFLOW_REF,
         }.items()) or type(claims["exp"]) is not int or claims["exp"] <= now.timestamp():
             raise ValueError
-        return token
+        return token, claims
     except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError):
         raise MirrorError("OIDC: token request or trusted claim check failed") from None
+
+
+def github_token(env, audience, environment, request, now):
+    token, claims = _github_identity(env, audience, environment, request, now)
+    # Platform default subject: environment-scoped, no ref or workflow_ref suffix.
+    if claims.get("sub") != f"repo:{REPOSITORY}:environment:{environment}":
+        raise MirrorError("OIDC: token request or trusted claim check failed")
+    return token
+
+
+def collect_rehearsal_claims(env, target, *, request=None, clock=lambda: datetime.now(timezone.utc)):
+    if target != REHEARSAL or env.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
+        raise MirrorError("OIDC: claims-only requires a manual rehearsal")
+    if env.get("HOLON_OSS_REHEARSAL_PROTECTED_READY") != "1":
+        raise MirrorError("OIDC: protected rehearsal environment setup not confirmed")
+    request_token = env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
+    if not request_token.strip():
+        raise MirrorError("OIDC: missing runner token request credential")
+
+    token, claims = _github_identity(env, AUDIENCE, REHEARSAL, request or json_request, clock())
+    # Observe the actual subject, even when it differs from the default STS expects.
+    if "sub" not in claims:
+        raise MirrorError("OIDC: missing subject claim")
+    sensitive = (token, token.rsplit(".", 1)[-1], request_token)
+    projected = {}
+    for name in CLAIMS_ONLY_FIELDS:
+        if name not in claims:
+            continue
+        value = claims[name]
+        if (not isinstance(value, str) or not value or not value.isprintable()
+                or any(secret in value for secret in sensitive)):
+            raise MirrorError("OIDC: invalid claims-only metadata")
+        projected[name] = value
+    return projected
 
 
 def open_session(env, target, *, request=json_request, clock=lambda: datetime.now(timezone.utc)):
