@@ -172,7 +172,10 @@ type, storage roles, sampled time, available bytes, and effective threshold.
 Use ordinary background queue admission to schedule a turn for each alert;
 do not interrupt a running turn or coalesce transitions. The alert is a normal
 turn input, not a separate conversation notice. Do not fall back to another
-agent when the default is unset or unavailable. Record delivery failure in
+agent when the default is unset or unavailable (including stopped). Attempt
+delivery in order outside the sampling loop, with a bounded in-memory backlog
+and a bounded wait for the target to be ready. Daemon shutdown cancels this
+best-effort delivery. Record delivery failure, including a full backlog, in
 daemon diagnostics; a full disk can prevent durable message delivery, so logs
 and health/status remain independent signals. Do not replay a failed delivery
 on every sample.

@@ -275,8 +275,11 @@ async fn daemon_disk_monitor_queues_each_alert_behind_busy_default_agent() -> Re
         .pop()
         .unwrap();
     assert!(monitor.observe(config, sampled_at, samples(12)).is_empty());
-    host.report_disk_transition(low).await;
-    host.report_disk_transition(recovered).await;
+    let (alerts, pending) = mpsc::channel(ALERT_BUFFER_ROUNDS);
+    assert!(alerts.try_send(vec![low]).is_ok());
+    assert!(alerts.try_send(vec![recovered]).is_ok());
+    drop(alerts);
+    tokio::time::timeout(timeout, host.run_disk_alert_delivery(pending)).await?;
 
     let state = runtime.agent_state().await?;
     assert_eq!(state.current_turn_id, prompt.turn_id);
@@ -338,21 +341,105 @@ async fn daemon_disk_monitor_missing_default_never_uses_another_agent() -> Resul
     config.default_agent_id = "missing-agent".into();
     host.inner.registry.replace_config(config);
 
-    let mut monitor = Monitor::default();
-    let low = monitor
-        .observe(
-            DaemonDiskMonitorConfig::default(),
-            Utc::now(),
-            vec![Sample {
-                filesystem: Some(1),
-                roles: vec![Role::CommandOutput],
-                space: Some((0, 100)),
-            }],
-        )
-        .pop()
-        .unwrap();
-    assert!(!host.deliver_disk_alert(&low).await?);
+    assert!(!host.deliver_disk_alert(&low_disk_transition()).await?);
     assert!(other.storage().read_recent_messages(10)?.is_empty());
     host.shutdown().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn daemon_disk_monitor_stopped_default_does_not_persist_alert() -> Result<()> {
+    use crate::types::{AgentStatus, ControlAction};
+
+    let (_home, host) = crate::runtime::http_test_support::test_host();
+    let agent_id = host.config().default_agent_id.clone();
+    let runtime = host
+        .control_public_agent(&agent_id, ControlAction::Stop)
+        .await?;
+    let before = runtime.agent_state().await?;
+    assert_eq!(before.status, AgentStatus::Stopped);
+
+    assert!(!host.deliver_disk_alert(&low_disk_transition()).await?);
+    assert!(runtime.storage().read_recent_messages(10)?.is_empty());
+    let after = runtime.agent_state().await?;
+    assert_eq!(after.status, AgentStatus::Stopped);
+    assert_eq!(after.last_wake_reason, before.last_wake_reason);
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_disk_monitor_samples_and_shuts_down_while_target_bootstraps() -> Result<()> {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+
+    let (_home, host) = crate::runtime::http_test_support::test_host();
+    host.inner
+        .bootstrap_provider_active
+        .store(true, Ordering::Release);
+    let mut config = (*host.config()).clone();
+    config.daemon_disk_monitor.interval_secs = 3600;
+    let service = RuntimeServiceHandle::new(&config)?;
+    host.inner.registry.replace_config(config.clone());
+    let available = Arc::new(AtomicU64::new(5));
+    let worker = tokio::spawn({
+        let host = host.clone();
+        let service = service.clone();
+        let available = available.clone();
+        async move {
+            let shutdown = service.shutdown_signal();
+            host.run_disk_monitor_with_probe(service, shutdown, move || {
+                (
+                    Utc::now(),
+                    vec![disk_sample(available.load(Ordering::Acquire))],
+                )
+            })
+            .await;
+        }
+    });
+
+    let wait_for_sample = |pressure| {
+        let service = &service;
+        async move {
+            while !service.disk_monitor_status().is_some_and(|status| {
+                status
+                    .filesystems
+                    .first()
+                    .is_some_and(|sample| sample.pressure == pressure)
+            }) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+    let timeout = Duration::from_secs(2);
+    tokio::time::timeout(timeout, wait_for_sample(Pressure::Low)).await?;
+    available.store(15, Ordering::Release);
+    config.daemon_disk_monitor.interval_secs = 3599;
+    host.inner.registry.replace_config(config);
+    tokio::time::timeout(timeout, wait_for_sample(Pressure::Healthy)).await?;
+    service.request_shutdown()?;
+    tokio::time::timeout(timeout, worker).await??;
+    host.shutdown().await?;
+    Ok(())
+}
+
+fn disk_sample(available: u64) -> Sample {
+    Sample {
+        filesystem: Some(1),
+        roles: vec![Role::CommandOutput],
+        space: Some((available, 100)),
+    }
+}
+
+fn low_disk_transition() -> Transition {
+    Monitor::default()
+        .observe(
+            DaemonDiskMonitorConfig::default(),
+            Utc::now(),
+            vec![disk_sample(0)],
+        )
+        .pop()
+        .unwrap()
 }
