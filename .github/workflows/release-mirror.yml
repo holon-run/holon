@@ -16,23 +16,44 @@ permissions:
   contents: read
 
 jobs:
-  sync:
-    # No target means no runner, checkout, token use, or mirror action.
-    # A configured target still requires an approved adapter in trusted code.
+  reject-unknown-target:
+    permissions: {}
     if: >-
       github.repository == 'holon-run/holon' &&
       github.ref == 'refs/heads/main' &&
       vars.HOLON_RELEASE_MIRROR_TARGET != '' &&
+      vars.HOLON_RELEASE_MIRROR_TARGET != 'aliyun-oss' &&
+      vars.HOLON_RELEASE_MIRROR_TARGET != 'aliyun-oss-rehearsal'
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo 'Release mirror target is not supported.'
+          exit 1
+  sync:
+    # These gate variables are repository-level. Unset means no runner.
+    if: >-
+      github.repository == 'holon-run/holon' &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected &&
+      (vars.HOLON_RELEASE_MIRROR_TARGET == 'aliyun-oss' ||
+       vars.HOLON_RELEASE_MIRROR_TARGET == 'aliyun-oss-rehearsal') &&
       (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'))
+       (github.event_name == 'workflow_run' &&
+        vars.HOLON_RELEASE_MIRROR_AUTOMATIC == '1' &&
+        github.event.workflow_run.conclusion == 'success'))
     name: Sync stable assets and pointer
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: ${{ vars.HOLON_RELEASE_MIRROR_TARGET == 'aliyun-oss' && 'aliyun-oss' || 'aliyun-oss-rehearsal' }}
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
     concurrency:
       group: stable-release-mirror
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           # Check out the trusted downstream ref, never the upstream run's SHA.
           ref: ${{ github.sha }}
@@ -42,4 +63,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_PROMPT_DISABLED: '1'
           HOLON_RELEASE_MIRROR_TARGET: ${{ vars.HOLON_RELEASE_MIRROR_TARGET }}
+          HOLON_OSS_PROTECTED_READY: ${{ vars.HOLON_OSS_PROTECTED_READY }}
+          HOLON_OSS_BUCKET: ${{ vars.HOLON_OSS_BUCKET }}
+          HOLON_OSS_REGION: ${{ vars.HOLON_OSS_REGION }}
+          HOLON_OSS_PREFIX: ${{ vars.HOLON_OSS_PREFIX }}
+          HOLON_OSS_OIDC_AUDIENCE: ${{ vars.HOLON_OSS_OIDC_AUDIENCE }}
+          HOLON_OSS_OIDC_SUBJECT_MODE: ${{ vars.HOLON_OSS_OIDC_SUBJECT_MODE }}
+          HOLON_OSS_OIDC_PROVIDER_ARN: ${{ vars.HOLON_OSS_OIDC_PROVIDER_ARN }}
+          HOLON_OSS_ROLE_ARN: ${{ vars.HOLON_OSS_ROLE_ARN }}
+          HOLON_OSS_REHEARSAL_PROTECTED_READY: ${{ vars.HOLON_OSS_REHEARSAL_PROTECTED_READY }}
+          HOLON_OSS_REHEARSAL_BUCKET: ${{ vars.HOLON_OSS_REHEARSAL_BUCKET }}
+          HOLON_OSS_REHEARSAL_REGION: ${{ vars.HOLON_OSS_REHEARSAL_REGION }}
+          HOLON_OSS_REHEARSAL_PREFIX: ${{ vars.HOLON_OSS_REHEARSAL_PREFIX }}
+          HOLON_OSS_REHEARSAL_OIDC_AUDIENCE: ${{ vars.HOLON_OSS_REHEARSAL_OIDC_AUDIENCE }}
+          HOLON_OSS_REHEARSAL_OIDC_SUBJECT_MODE: ${{ vars.HOLON_OSS_REHEARSAL_OIDC_SUBJECT_MODE }}
+          HOLON_OSS_REHEARSAL_OIDC_PROVIDER_ARN: ${{ vars.HOLON_OSS_REHEARSAL_OIDC_PROVIDER_ARN }}
+          HOLON_OSS_REHEARSAL_ROLE_ARN: ${{ vars.HOLON_OSS_REHEARSAL_ROLE_ARN }}
         run: python3 -m scripts.release_mirror.github

@@ -219,12 +219,11 @@ is available, dispatch `Stable Release Mirror` on `main` with the exact
 published `vX.Y.Z` tag. Use manual dispatch if an upstream re-run did not
 republish the Release or if automatic runs were superseded while queued.
 
-The job skips entirely when the repository variable
-`HOLON_RELEASE_MIRROR_TARGET` is unset. It is an opaque target name, not a URL
-or a credential. Do not set it yet: this change provides only a local fixture
-adapter. For a qualified stable release with the variable set, the job fails
-before downloading assets or requesting any mirror write authority. It does
-not change the upstream release.
+No job starts when the repository variable `HOLON_RELEASE_MIRROR_TARGET` is
+unset. `aliyun-oss-rehearsal` and `aliyun-oss` are the only recognized names.
+An unknown name fails without requesting OIDC or downloading assets. A valid
+target does not change the upstream Release. Leave the target unset until the
+rehearsal prerequisites below are ready.
 
 All keys below are relative to the mirror base (which may include a prefix).
 There is no root-level `latest.json` or alternate pointer.
@@ -271,13 +270,164 @@ the origin pointer. Older versions only backfill; identical retries do not
 replace the pointer. A failed pre-commit attempt leaves the previous pointer
 intact, and a lost commit response requires an origin read-back, not a rollback.
 
-A future target adapter must enforce create-only fixed keys and separate
-pointer write authority scoped to the target prefix. Require a proven single
-writer and short-lived identity (prefer OIDC in a protected `main` environment).
-GitHub job concurrency is not proof of origin exclusivity. Do not grant
-delete, ACL changes, or infrastructure administration to the sync, or export
-credentials to logs or artifacts. Actual storage and CDN acceptance are
-separate from the offline fixture:
+### OSS publication lock
+
+Use a private, never-versioned bucket. OSS ignores `x-oss-forbid-overwrite`
+in buckets with versioning enabled **or suspended**. The sync holds the same
+origin lock for fixed uploads and pointer updates. It checks for existing
+objects, sends that header on every fixed PUT, and verifies actual bytes
+from the origin with SHA-256 and length. A 409 is only idempotent when the
+existing bytes match.
+
+Before handing this prefix to any publisher, an administrator must create
+`<prefix>/.holon-mirror/lease-v1` as a private, unsealed, Standard **Appendable**
+object: append two bytes at position 0 once, then verify its type and even
+length via origin HEAD. Omit `<prefix>/` when the prefix is empty. Exclude the
+object from CDN access, sealing, lifecycle rules, replication, replacement, and
+deletion. Give no other publisher write access to this prefix.
+
+An even position `N` is free. The first one-byte `AppendObject(position=N)`
+that OSS accepts advances the length to `N+1`; by OSS's single-object
+atomicity and position check, no second append at `N` can succeed. Only the
+request's own HTTP 200 with next-position `N+1` confers authority; a 409
+can also contain `N+1` and never confers authority. The holder compares,
+writes at most one candidate, and reads back the pointer directly from OSS
+under that lock. Only after any write is known complete does it append at
+its original odd position to release. This is not a bucket transaction or
+a TTL lease. GitHub concurrency reduces contention but is not the lock.
+Ordinary OSS `PutObject` is not conditional on the lock: this proof requires
+that every principal with write access to the prefix uses this protocol,
+including any maintenance or alternate CI entry point.
+
+An odd or missing lock never triggers a takeover or bootstrap. If a pointer
+PUT loses its receipt, the only success evidence is a byte-for-byte match
+to the single strictly newer candidate on an origin GET. Otherwise the lock
+stays held: a timeout is not proof the old request will not land later. Do
+not retry that PUT, roll back, or unlock based on age. For recovery, disable
+all publishing paths, contain old sessions, and prove that prior workers,
+retries, and in-flight writes have drained. Inspect the pointer and all
+referenced bytes. Only then may an authorized operator append one byte at
+the current odd position and confirm the next even position. If the old
+write cannot be ruled out, leave the lock held and escalate to storage
+operations. Never reset, replace, delete, or recreate the lock to recover.
+
+See OSS [AppendObject](https://www.alibabacloud.com/help/en/oss/developer-reference/appendobject),
+[HeadObject](https://www.alibabacloud.com/help/en/oss/developer-reference/headobject),
+and [PutObject](https://www.alibabacloud.com/help/en/oss/developer-reference/putobject).
+
+### OIDC identity and staged enablement
+
+1. Pre-create GitHub Environments `aliyun-oss-rehearsal` and `aliyun-oss`;
+   restrict deployments to the protected `main` branch only, with no tag
+   rule. Require branch reviews and CODEOWNERS review for workflow changes.
+   Rehearsal may use required reviewers. In production, require reviewers
+   for the first manual verification and remove that requirement before
+   enabling automatic runs. The workflow never checks out the upstream
+   run's SHA, and within this workflow only the protected mirror job can
+   request OIDC.
+2. Register the OIDC issuer `https://token.actions.githubusercontent.com`
+   in RAM with the dedicated audience `holon-cn-release-mirror`. Create
+   separate rehearsal and production roles scoped to their respective
+   destinations. Use exact `aud` and `sub`. Production requires the customized GitHub subject with
+   `include_claim_keys` in this order: `repo`, `context`, `ref`, `workflow_ref`.
+   Inventory other repository OIDC consumers (including publishing) before
+   changing any subject template: GitHub's setting can affect other
+   workflows. Coordinate compatibility with release owners. Do not switch
+   or enable production if this cannot be done without breaking another
+   consumer. An environment-only subject does **not** bind the workflow/ref;
+   it is accepted only for an isolated rehearsal destination.
+3. Use environment variables (GitHub Environment **Variables**, not secrets)
+   from the following table. There is no long-lived key or fallback. Set
+   `*_PROTECTED_READY=1` only after verifying environment restrictions,
+   subject configuration and the corresponding RAM role. GitHub repository
+   variables `HOLON_RELEASE_MIRROR_TARGET` and
+   `HOLON_RELEASE_MIRROR_AUTOMATIC` are separate: the job gate is evaluated
+   before environment variables are available.
+
+   | Suffix | Value |
+   | --- | --- |
+   | `BUCKET` / `REGION` | Private OSS bucket and region; separate rehearsal destination |
+   | `PREFIX` | Optional path without leading/trailing slash; empty means bucket root |
+   | `OIDC_AUDIENCE` | Explicitly set `holon-cn-release-mirror`, identical to the provider and trust policy |
+   | `OIDC_PROVIDER_ARN` / `ROLE_ARN` | Explicit provider and role ARNs for this destination |
+   | `OIDC_SUBJECT_MODE` | `workflow` for production; `environment` or `workflow` for rehearsal |
+   | `PROTECTED_READY` | `1` only after the above checks |
+
+   Production names start with `HOLON_OSS_`; rehearsal names start with
+   `HOLON_OSS_REHEARSAL_`.
+4. With `HOLON_RELEASE_MIRROR_AUTOMATIC` unset, select `aliyun-oss-rehearsal`
+   and dispatch from `main`. Independently verify real GitHub token claims
+   (`iss`, `aud`, `sub`, `ref`, `workflow_ref`, `environment`) in the approved
+   rehearsal, including the **production-style subject format** before any
+   production setup. Decode in memory and record only the selected claims
+   or their equality checks in #5006; never print the JWT. Prove create-only
+   conflict handling, byte-for-byte retries, pointer resolution after a
+   lost receipt, and failure on denied STS or an unsupported target. Verify
+   the role cannot delete objects, manage ACLs or the bucket, or write
+   outside its documented keys. Offline fixtures simulate the publish and
+   exchange; they do not prove a live GitHub token or OSS response. If the
+   server cannot enforce the exact workflow/ref-bound subject, keep
+   production disabled and escalate to the release owner and operator.
+5. After rehearsal and release-owner sign-off, select `aliyun-oss` with
+   automatic still unset. Dispatch an already published stable tag from
+   `main` and verify the private origin's fixed objects, manifest and
+   pointer. After verification, remove the production environment's required
+   reviewers before setting `HOLON_RELEASE_MIRROR_AUTOMATIC=1` for the
+   successful `Release` workflow trigger. CDN and public download acceptance
+   are separate. Do not change the Release workflow to depend on this sync.
+
+Example production trust policy, with placeholder ARN and an expected
+subject shape that must be verified before production enablement:
+
+```json
+{
+  "Version": "1",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": "sts:AssumeRole",
+    "Principal": {"Federated": ["<OIDC_PROVIDER_ARN>"]},
+    "Condition": {"StringEquals": {
+      "oidc:iss": "https://token.actions.githubusercontent.com",
+      "oidc:aud": "holon-cn-release-mirror",
+      "oidc:sub": "repo:holon-run/holon:environment:aliyun-oss:ref:refs/heads/main:workflow_ref:holon-run/holon/.github/workflows/release-mirror.yml@refs/heads/main"
+    }}
+  }]
+}
+```
+
+In the role's permissions policy, grant `oss:GetObject` and `oss:PutObject`
+only on the resources below; `<path>` is empty or the configured prefix
+followed by `/`. `GetObject` also covers HEAD; `PutObject` covers both PUT and
+AppendObject. Do not grant a bucket-wide wildcard, list, delete, ACL, or
+management permissions. RAM cannot make the lock key append-only or turn
+`oss:PutObject` into create-only; the lock protocol and request header are
+required.
+
+```json
+{
+  "Version": "1",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["oss:GetObject", "oss:PutObject"],
+    "Resource": [
+      "acs:oss:*:*:<bucket>/<path>releases/download/*",
+      "acs:oss:*:*:<bucket>/<path>releases/latest.json",
+      "acs:oss:*:*:<bucket>/<path>.holon-mirror/lease-v1"
+    ]
+  }]
+}
+```
+
+To disable new runs, unset the repository target. For rotation or revocation,
+disable entry points first, remove the old RAM trust for new exchanges and
+revoke its data access or let already issued sessions expire under operator
+supervision. Do not assume disabling GitHub cancels in-flight OSS requests.
+Validate the new role and trust in rehearsal before re-enabling. The sync
+keeps STS credentials only in memory and reports skipped runs, successful
+outcomes, and sanitized failures without JWTs, STS credentials or storage
+configuration.
+
+Run the offline fixture with:
 
 ```bash
 python3 -m unittest discover -s tests -p release_mirror_test.py
