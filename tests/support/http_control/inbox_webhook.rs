@@ -28,12 +28,13 @@ fn webhook_url(body: &Value, base: &str) -> String {
     url.replace("http://127.0.0.1:7878", base.trim_end_matches('/'))
 }
 
-/// Full contract roundtrip: ensure, sanitized listing, dedup, custom headers,
-/// rotate/revoke fencing, and no token leakage in GET responses.
+/// Full contract roundtrip: ensure, sanitized listing, dedup and conflicts,
+/// custom headers, rotate/revoke fencing, and no token leakage in GET responses.
 pub async fn inbox_webhook_contract_roundtrip() -> Result<()> {
     let config = TestConfigBuilder::new()
         .with_control_token(TOKEN)
         .build_retained();
+    let inbox_db = config.runtime_db_path().with_file_name("inbox.db");
     let (host, base, server) = spawn_server_with_config(config).await?;
     host.mount_inbox().await?;
     let client = Client::new();
@@ -78,12 +79,13 @@ pub async fn inbox_webhook_contract_roundtrip() -> Result<()> {
         "list response must never contain the token secret"
     );
 
-    // Custom headers, dedup by idempotency key, and event metadata.
+    // Custom headers, dedup by delivery ID, and event metadata.
     let ingress = format!("{base}/api/inbox/webhooks/{token}");
+    let delivery_id = "delivery-42";
     let first = expect_json(
         client
             .post(&ingress)
-            .header("idempotency-key", "delivery-42")
+            .header("X-GitHub-Delivery", delivery_id)
             .header("x-holon-event", "push")
             .header("x-holon-group-key", "ci")
             .header("x-holon-subject", "repo/main")
@@ -98,7 +100,7 @@ pub async fn inbox_webhook_contract_roundtrip() -> Result<()> {
     let replay = expect_json(
         client
             .post(&ingress)
-            .header("Idempotency-Key", "delivery-42")
+            .header("Idempotency-Key", delivery_id)
             .body(r#"{"status":"ok"}"#)
             .send()
             .await?,
@@ -108,6 +110,50 @@ pub async fn inbox_webhook_contract_roundtrip() -> Result<()> {
     assert_eq!(replay["disposition"], "duplicate");
     assert_eq!(replay["entry_id"], first["entry_id"]);
     assert_eq!(replay["position"], first["position"]);
+
+    let conflict = expect_json(
+        client
+            .post(&ingress)
+            .header("X-GitHub-Delivery", delivery_id)
+            .body(r#"{"status":"changed"}"#)
+            .send()
+            .await?,
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    assert_eq!(
+        conflict,
+        json!({
+            "ok": false,
+            "error": "external event ID payload conflict",
+            "code": "external_event_id_conflict",
+            "retryable": false,
+            "entry_id": first["entry_id"],
+            "position": first["position"],
+        }),
+    );
+    {
+        let db = rusqlite::Connection::open_with_flags(
+            &inbox_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let count: u64 =
+            db.query_row("SELECT COUNT(*) FROM inbox_entries", [], |row| row.get(0))?;
+        assert_eq!(count, 1);
+        let (entry_id, position): (String, u64) =
+            db.query_row("SELECT entry_id, position FROM inbox_entries", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        assert_eq!(first["entry_id"], entry_id);
+        assert_eq!(first["position"], position);
+        let quarantined: u64 = db.query_row(
+            "SELECT conflict_quarantined FROM inbox_dedup_tombstones
+             WHERE external_event_id = ?1 AND first_entry_id = ?2 AND first_position = ?3",
+            rusqlite::params![delivery_id, entry_id, position],
+            |row| row.get(0),
+        )?;
+        assert_eq!(quarantined, 1);
+    }
 
     // Bare pings coalesce within the pending wake batch: the second knock
     // with no payload and no idempotency key merges into the first.
@@ -128,7 +174,7 @@ pub async fn inbox_webhook_contract_roundtrip() -> Result<()> {
         StatusCode::BAD_REQUEST
     );
 
-    // Oversized payloads are rejected with 413 before the ledger commits.
+    // The router also rejects oversized bodies with 413.
     let oversized = vec![0u8; 600 * 1024];
     assert_eq!(
         client
@@ -281,7 +327,11 @@ async fn assert_unread_backpressure(
         .with_control_token(TOKEN)
         .build_retained();
     let (host, base, server) = spawn_server_with_config(test_config).await?;
-    host.mount_inbox_with_config(inbox_config).await?;
+    host.mount_inbox_with_config(InboxConfig {
+        max_payload_bytes: 64 * 1024,
+        ..inbox_config
+    })
+    .await?;
     let client = Client::new();
     let root = format!("{base}/api/control/agents/default/inbox/webhooks");
     let ensured = expect_json(
@@ -349,6 +399,18 @@ async fn assert_unread_backpressure(
     )
     .await?;
     assert_eq!(active["items"][0]["status"], "active");
+
+    // A payload below the router's body limit can still exceed the ledger limit.
+    let oversized = expect_json(
+        client
+            .post(&ingress)
+            .body(vec![0u8; 65 * 1024])
+            .send()
+            .await?,
+        StatusCode::PAYLOAD_TOO_LARGE,
+    )
+    .await?;
+    assert_eq!(oversized["code"], "payload_too_large");
 
     server.abort();
     Ok(())
