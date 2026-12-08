@@ -6630,12 +6630,301 @@ pub async fn control_agent_delete_cli_shared_admission_rejects_unsafe_targets() 
 /// down.
 #[cfg(unix)]
 pub async fn real_daemon_offline_non_default_constructor_quarantine_keeps_serving() -> Result<()> {
-    offline_daemon_sample("isolated-local").await
+    offline_daemon_sample("isolated-local", true).await
 }
 
 #[cfg(unix)]
 pub async fn real_daemon_offline_default_constructor_quarantine_keeps_serving() -> Result<()> {
-    offline_daemon_sample("default").await
+    offline_daemon_sample("default", true).await?;
+    offline_daemon_sample("default", false).await
+}
+
+#[cfg(unix)]
+pub async fn real_daemon_offline_shared_queue_failure_keeps_management_available() -> Result<()> {
+    offline_daemon_queue_failure_sample(false, false).await
+}
+
+#[cfg(unix)]
+pub async fn real_daemon_start_retains_queue_degraded_management() -> Result<()> {
+    offline_daemon_queue_failure_sample(false, true).await
+}
+
+#[cfg(unix)]
+pub async fn real_daemon_offline_queue_recovery_write_failure_keeps_management_available(
+) -> Result<()> {
+    offline_daemon_queue_failure_sample(true, false).await
+}
+
+#[cfg(unix)]
+async fn offline_daemon_queue_failure_sample(
+    recovery_write_failure: bool,
+    via_daemon_start: bool,
+) -> Result<()> {
+    use anyhow::{ensure, Context as _};
+    use holon::types::{QueueEntryRecord, QueueEntryStatus};
+    use serde_json::{json, Value};
+    use tokio::time::timeout;
+
+    const TOKEN: &str = "fixture-control-token";
+    const A: &str = "selected-a";
+    const B: &str = "healthy-b";
+    let home = tempdir()?;
+    let path = home.path();
+    let config = TestConfigBuilder::new()
+        .with_data_dir(path.to_path_buf())
+        .with_workspace_dir(path.join("workspace"))
+        .with_control_token(TOKEN)
+        .build_retained();
+    let db_path = config.runtime_db_path();
+    let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("fixture")))?;
+    for agent_id in [A, B] {
+        host.create_public_named_agent(agent_id, None, None, None)
+            .await?;
+    }
+    let runtime = host.get_or_create_agent(A).await?;
+    let input = runtime
+        .storage()
+        .commit_message_evidence(&MessageEnvelope::new(
+            A,
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "pending before queue failure".into(),
+            },
+        ))?;
+    let now = chrono::Utc::now();
+    let queued = QueueEntryRecord {
+        message_id: input.id,
+        agent_id: A.into(),
+        priority: Priority::Normal,
+        status: if recovery_write_failure {
+            QueueEntryStatus::Dequeued
+        } else {
+            QueueEntryStatus::Queued
+        },
+        created_at: now,
+        updated_at: now,
+    };
+    host.runtime_db().queue_entries().upsert(&queued)?;
+    drop(runtime);
+    host.shutdown().await?;
+    drop(host);
+
+    let db = rusqlite::Connection::open(&db_path)?;
+    let (payload_column, expected_status, expected_failure) = if recovery_write_failure {
+        // Keep the table readable. Fail the actual orphan-claim recovery
+        // UPDATE, without producing an ACK or making the fixture DB corrupt.
+        db.execute_batch(
+            "CREATE TRIGGER fixture_fail_queue_update BEFORE UPDATE ON queue_entries
+             BEGIN SELECT RAISE(ABORT, 'fixture queue update failure'); END",
+        )?;
+        (
+            "payload_json",
+            "dequeued",
+            "queue_recovery_write_failed_unknown_scope",
+        )
+    } else {
+        db.execute_batch(
+            "ALTER TABLE queue_entries RENAME COLUMN payload_json TO fixture_preserved_payload_json",
+        )?;
+        (
+            "fixture_preserved_payload_json",
+            "queued",
+            "shared_queue_schema_unavailable",
+        )
+    };
+    let queue_rows = || -> Result<Vec<(String, String, String, String)>> {
+        let mut stmt = db.prepare(&format!(
+            "SELECT message_id, agent_id, status, {payload_column} FROM queue_entries ORDER BY message_id",
+        ))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    };
+    let before = queue_rows()?;
+    ensure!(before
+        .iter()
+        .any(|row| row.0 == queued.message_id && row.2 == expected_status));
+    let quarantine_summary = || -> Result<Option<Vec<u8>>> {
+        match std::fs::read(path.join("run/quarantine-summary.json")) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).context("reading quarantine summary"),
+        }
+    };
+    let quarantine_before = quarantine_summary()?;
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    let (mut child, address, log) = if via_daemon_start {
+        (
+            None,
+            prepare_offline_fixture_daemon(path, TOKEN)?,
+            path.join("run/daemon.log"),
+        )
+    } else {
+        let (child, address, log) =
+            spawn_offline_fixture_daemon(path, A, TOKEN, OFFLINE_PROVIDER_URL)?;
+        (Some(child), address, log)
+    };
+    let check = async {
+        let launch_pid = if let Some(child) = child.as_mut() {
+            wait_for_offline_fixture_ready(child, &client, &address).await?;
+            None
+        } else {
+            let run_launch = |action: &str| {
+                let mut command = offline_fixture_daemon_command(path, A, OFFLINE_PROVIDER_URL);
+                command.args(["daemon", action, "--json", "--start-timeout", "20"]);
+                add_offline_fixture_serve_args(&mut command, &address);
+                command
+            };
+            let mut last_pid = Value::Null;
+            for (action, creates_process) in [("start", true), ("start", false), ("restart", true)]
+            {
+                let output =
+                    timeout(Duration::from_secs(45), run_launch(action).output()).await??;
+                let envelope: Value =
+                    serde_json::from_slice(&output.stdout).with_context(|| {
+                        format!(
+                            "daemon {action} stderr: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        )
+                    })?;
+                ensure!(
+                    output.status.code() == Some(holon::daemon_cli::exit_codes::BLOCKED.into()),
+                    "{envelope}"
+                );
+                ensure!(envelope["status"] == "blocked", "{envelope}");
+                ensure!(
+                    envelope["error"]["code"] == "startup_queue_failure",
+                    "{envelope}"
+                );
+                let data = &envelope["data"];
+                ensure!(
+                    data["ok"] == false && data["healthy"] == false,
+                    "{envelope}"
+                );
+                ensure!(
+                    data["state"] == "degraded" && data["control_connectivity"] == true,
+                    "{envelope}"
+                );
+                ensure!(
+                    data["startup_queue_failure"] == expected_failure,
+                    "{envelope}"
+                );
+                ensure!(data["process_created"] == creates_process, "{envelope}");
+                ensure!(data["pid"].is_u64(), "{envelope}");
+                ensure!((data["pid"] != last_pid) == creates_process, "{envelope}");
+                last_pid = data["pid"].clone();
+            }
+            Some(last_pid)
+        };
+        let base = format!("http://{address}");
+        for endpoint in ["status", "readiness"] {
+            let url = format!("{base}/api/control/runtime/{endpoint}");
+            let unauthenticated = client.get(&url).send().await?;
+            ensure!(unauthenticated.status() == reqwest::StatusCode::UNAUTHORIZED);
+            let status: Value = client
+                .get(&url)
+                .bearer_auth(TOKEN)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            ensure!(
+                status["healthy"] == false,
+                "degraded mode claimed health: {status}"
+            );
+            ensure!(
+                status["startup_queue_failure"] == expected_failure,
+                "{status}"
+            );
+            if let Some(pid) = &launch_pid {
+                ensure!(&status["pid"] == pid, "{status}");
+            }
+        }
+        client
+            .get(format!("{base}/api/control/runtime/config"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await?
+            .error_for_status()?;
+        let response = client
+            .get(format!("{base}/api/status"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await?;
+        ensure!(response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        ensure!(response.text().await?.contains(A));
+        for agent_id in [A, B] {
+            let response = client
+                .post(format!("{base}/api/control/agents/{agent_id}/prompt"))
+                .bearer_auth(TOKEN)
+                .json(&json!({"text": "must not be accepted"}))
+                .send()
+                .await?;
+            ensure!(response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        }
+        ensure!(
+            queue_rows()? == before,
+            "degraded daemon modified durable queue records"
+        );
+        ensure!(
+            quarantine_summary()? == quarantine_before,
+            "queue failure was recorded as named quarantine"
+        );
+        if let Some(child) = child.as_mut() {
+            client
+                .post(format!("{base}/api/control/runtime/shutdown"))
+                .bearer_auth(TOKEN)
+                .send()
+                .await?
+                .error_for_status()?;
+            ensure!(timeout(Duration::from_secs(10), child.wait())
+                .await??
+                .success());
+        } else {
+            let output = stop_offline_fixture_daemon(path, A).await?;
+            ensure!(
+                output.status.success(),
+                "daemon stop: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+        ensure!(
+            queue_rows()? == before,
+            "shutdown modified durable queue records"
+        );
+        ensure!(
+            quarantine_summary()? == quarantine_before,
+            "shutdown persisted queue failure as named quarantine"
+        );
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if check.is_err() {
+        if let Some(child) = child.as_mut() {
+            let _ = child.kill().await;
+        } else {
+            let _ = stop_offline_fixture_daemon(path, A).await;
+        }
+    }
+    check.with_context(|| {
+        format!(
+            "queue degradation daemon log:\n{}",
+            std::fs::read_to_string(log).unwrap_or_default()
+        )
+    })
 }
 
 #[cfg(unix)]
@@ -6819,42 +7108,422 @@ pub async fn real_daemon_offline_shared_db_corruption_fails_before_listening() -
 }
 
 #[cfg(unix)]
-async fn offline_daemon_sample(isolated: &str) -> Result<()> {
+fn spawn_offline_fixture_daemon(
+    home: &std::path::Path,
+    default_agent_id: &str,
+    token: &str,
+    provider_url: &str,
+) -> Result<(tokio::process::Child, String, std::path::PathBuf)> {
+    use std::{fs, process::Stdio};
+
+    let address = prepare_offline_fixture_daemon(home, token)?;
+    let log_path = home.join("serve.log");
+    let log = fs::File::create(&log_path)?;
+    let mut command = offline_fixture_daemon_command(home, default_agent_id, provider_url);
+    command.arg("serve");
+    add_offline_fixture_serve_args(&mut command, &address);
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        .spawn()?;
+    Ok((child, address, log_path))
+}
+
+#[cfg(unix)]
+fn prepare_offline_fixture_daemon(home: &std::path::Path, token: &str) -> Result<String> {
+    use std::fs;
+
+    fs::create_dir_all(home.join("ui"))?;
+    fs::write(home.join("ui/index.html"), "offline-daemon-fixture")?;
+    fs::write(home.join("control.token"), token)?;
+    Ok(std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .to_string())
+}
+
+#[cfg(unix)]
+fn offline_fixture_daemon_command(
+    home: &std::path::Path,
+    default_agent_id: &str,
+    provider_url: &str,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_holon"));
+    command
+        .kill_on_drop(true)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("HOLON_HOME", home)
+        .env("HOLON_WORKSPACE_DIR", home.join("workspace"))
+        .env("HOLON_SOCKET_PATH", home.join("run/control.sock"))
+        .env("HOLON_AGENT_ID", default_agent_id)
+        .env("HOLON_MODEL", "openai/gpt-5.4")
+        .env("OPENAI_API_KEY", "offline-fixture-key")
+        .env("OPENAI_BASE_URL", provider_url)
+        .env("RUST_LOG", "info")
+        .current_dir(home);
+    command
+}
+
+#[cfg(unix)]
+fn add_offline_fixture_serve_args(command: &mut tokio::process::Command, address: &str) {
+    command.args([
+        "--listen",
+        address,
+        "--token-file",
+        "control.token",
+        "--web-dist",
+        "ui",
+        "--desktop-integration=false",
+    ]);
+}
+
+#[cfg(unix)]
+async fn stop_offline_fixture_daemon(
+    home: &std::path::Path,
+    default_agent_id: &str,
+) -> Result<std::process::Output> {
+    Ok(tokio::time::timeout(
+        Duration::from_secs(20),
+        offline_fixture_daemon_command(home, default_agent_id, OFFLINE_PROVIDER_URL)
+            .args(["daemon", "stop", "--json"])
+            .output(),
+    )
+    .await??)
+}
+
+#[cfg(unix)]
+const OFFLINE_PROVIDER_URL: &str = "http://127.0.0.1:9";
+
+#[cfg(unix)]
+struct DiagnosticProvider {
+    url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl Drop for DiagnosticProvider {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[cfg(unix)]
+async fn start_diagnostic_provider() -> Result<DiagnosticProvider> {
+    use axum::{extract::OriginalUri, http::StatusCode, routing::post, Json};
+    use serde_json::{json, Value};
+
+    let app = Router::new().route(
+        "/{*path}",
+        post(|OriginalUri(uri): OriginalUri, Json(body): Json<Value>| async move {
+            if !uri.path().ends_with("/responses") {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            let request = body.to_string();
+            let boot = if request.contains("diagnostic input boot two") {
+                "two"
+            } else if request.contains("diagnostic input boot one") {
+                "one"
+            } else {
+                return Err(StatusCode::BAD_REQUEST);
+            };
+            Ok(Json(json!({
+                "status": "completed",
+                "usage": {"input_tokens": 3, "output_tokens": 1},
+                "output": [{
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": format!("diagnostic finished boot {boot}")}]
+                }]
+            })))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("diagnostic provider");
+    });
+    Ok(DiagnosticProvider { url, task })
+}
+
+#[cfg(unix)]
+async fn complete_offline_diagnostic(
+    client: &Client,
+    base: &str,
+    token: &str,
+    agent_id: &str,
+    boot: &str,
+) -> Result<()> {
+    use anyhow::ensure;
+    use serde_json::{json, Value};
+
+    let marker = format!("diagnostic finished boot {boot}");
+    let receipt: Value = client
+        .post(format!("{base}/api/control/agents/{agent_id}/prompt"))
+        .bearer_auth(token)
+        .json(&json!({"text": format!("diagnostic input boot {boot}")}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    ensure!(
+        receipt["message_id"].is_string(),
+        "missing prompt receipt: {receipt}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let response = client
+            .get(format!("{base}/api/agents/{agent_id}/briefs?limit=16"))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        if response.status().is_success() && response.text().await?.contains(&marker) {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "{agent_id} did not complete {receipt}"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_offline_fixture_ready(
+    child: &mut tokio::process::Child,
+    client: &Client,
+    address: &str,
+) -> Result<()> {
+    use anyhow::ensure;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        ensure!(
+            child.try_wait()?.is_none(),
+            "serve exited before reaching ready"
+        );
+        let response = client.get(format!("http://{address}/health")).send().await;
+        if let Ok(response) = response.and_then(reqwest::Response::error_for_status) {
+            if response.json::<serde_json::Value>().await?["startup"]["phase"] == "ready" {
+                return Ok(());
+            }
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "daemon did not reach serving_ready"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(unix)]
+async fn read_offline_fixture_status(
+    client: &Client,
+    url: &str,
+    token: &str,
+) -> Result<serde_json::Value> {
+    use anyhow::ensure;
+    use serde_json::Value;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let response = client.get(url).bearer_auth(token).send().await?;
+        let http_status = response.status();
+        let body: Value = response.json().await?;
+        if http_status.is_success() {
+            return Ok(body);
+        }
+        // Readiness does not freeze the observer snapshot. Either the
+        // parent or a child projection can advance during this read.
+        // Retry only those two transient publication errors.
+        ensure!(
+            http_status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                && body["code"] == "runtime_db_busy"
+                && body["retryable"] == true
+                && body["context"]["persistence_certainty"] == "definitely_not_committed"
+                && matches!(
+                    body["context"]["operation"].as_str(),
+                    Some("observer publication" | "child observer publication")
+                )
+                && Instant::now() < deadline,
+            "{url}: HTTP {http_status}: {body}"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(unix)]
+pub async fn real_daemon_keeps_explicit_default_selection_across_restarts() -> Result<()> {
+    use anyhow::{ensure, Context as _};
+    use holon::types::AgentRegistryStatus;
+    use serde_json::Value;
+
+    const TOKEN: &str = "fixture-control-token";
+    const A: &str = "selected-a";
+    const B: &str = "default";
+    let provider = start_diagnostic_provider().await?;
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+
+    for (a_status, has_b) in [
+        (Some(AgentRegistryStatus::Active), true),
+        (None, false),
+        (None, true),
+        (Some(AgentRegistryStatus::Deleted), false),
+        (Some(AgentRegistryStatus::Deleted), true),
+    ] {
+        let home = tempdir()?;
+        let path = home.path();
+        let config = TestConfigBuilder::new()
+            .with_data_dir(path.to_path_buf())
+            .with_workspace_dir(path.join("workspace"))
+            .with_control_token(TOKEN)
+            .build_retained();
+        let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("fixture")))?;
+        let a_identity = if let Some(status) = a_status {
+            host.create_public_named_agent(A, None, None, None).await?;
+            let mut identity = host
+                .runtime_db()
+                .agent_identities()
+                .latest(A)?
+                .expect("seeded agent identity");
+            identity.status = status;
+            if status != AgentRegistryStatus::Active {
+                host.runtime_db().agent_identities().upsert(&identity)?;
+            }
+            Some(identity)
+        } else {
+            None
+        };
+        if has_b {
+            host.create_public_named_agent(B, None, None, None).await?;
+        }
+        let config = host.config();
+        host.shutdown().await?;
+        drop(host);
+
+        for boot in 1..=2 {
+            // The previous child is reaped before removing its fixture socket.
+            let socket = path.join("run/control.sock");
+            if socket.exists() {
+                std::fs::remove_file(socket)?;
+            }
+            let (mut child, address, log) =
+                spawn_offline_fixture_daemon(path, A, TOKEN, &provider.url)?;
+            let check = async {
+                wait_for_offline_fixture_ready(&mut child, &client, &address).await?;
+                let base = format!("http://{address}");
+                let status: Value = client
+                    .get(format!("{base}/api/control/runtime/status"))
+                    .bearer_auth(TOKEN)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                ensure!(status["healthy"] == true, "management not ready: {status}");
+                let default = client
+                    .get(format!("{base}/api/status"))
+                    .bearer_auth(TOKEN)
+                    .send()
+                    .await?;
+                let default_status = default.status();
+                let default_body: Value = default.json().await?;
+                if a_status == Some(AgentRegistryStatus::Active) {
+                    ensure!(
+                        default_status.is_success(),
+                        "{default_status} {default_body}"
+                    );
+                    let named = read_offline_fixture_status(
+                        &client,
+                        &format!("{base}/api/agents/{A}/status"),
+                        TOKEN,
+                    )
+                    .await?;
+                    ensure!(
+                        default_body["identity"]["agent_id"] == named["identity"]["agent_id"]
+                            && named["identity"]["agent_id"] == A,
+                        "default and named requests must select A: {default_body} {named}"
+                    );
+                } else {
+                    ensure!(
+                        default_status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                            && default_body
+                                .to_string()
+                                .contains(&format!("configured default agent {A} is unavailable")),
+                        "default request must fail against A: {default_status} {default_body}"
+                    );
+                }
+                if has_b {
+                    read_offline_fixture_status(
+                        &client,
+                        &format!("{base}/api/agents/{B}/status"),
+                        TOKEN,
+                    )
+                    .await?;
+                }
+                let diagnostic_agent = if a_status == Some(AgentRegistryStatus::Active) {
+                    Some(A)
+                } else {
+                    has_b.then_some(B)
+                };
+                if let Some(agent) = diagnostic_agent {
+                    let boot_marker = if boot == 1 { "one" } else { "two" };
+                    complete_offline_diagnostic(&client, &base, TOKEN, agent, boot_marker).await?;
+                }
+                client
+                    .post(format!("{base}/api/control/runtime/shutdown"))
+                    .bearer_auth(TOKEN)
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                ensure!(tokio::time::timeout(Duration::from_secs(10), child.wait())
+                    .await??
+                    .success());
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            if check.is_err() {
+                let _ = child.kill().await;
+            }
+            check.with_context(|| {
+                format!(
+                    "A={a_status:?}, B={has_b}, boot={boot}\n{}",
+                    std::fs::read_to_string(log).unwrap_or_default()
+                )
+            })?;
+            let db = holon::runtime_db::RuntimeDb::open_and_migrate(
+                config.runtime_db_path(),
+                config.runtime_db_lock_path(),
+            )?;
+            let persisted = db.agent_identities().latest(A)?;
+            ensure!(
+                persisted
+                    .as_ref()
+                    .map(|record| (record.status, record.incarnation))
+                    == a_identity
+                        .as_ref()
+                        .map(|record| (record.status, record.incarnation)),
+                "startup created or changed the selected identity"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn offline_daemon_sample(isolated: &str, has_peer: bool) -> Result<()> {
     use anyhow::{ensure, Context as _};
     use holon::types::TurnTriggerSummary;
     use serde_json::{json, Value};
-    use std::{fs, process::Stdio};
+    use std::fs;
 
     const TOKEN: &str = "fixture-control-token";
     const PEER: &str = "healthy-peer";
-
-    async fn read_authenticated_status(client: &Client, url: &str) -> Result<Value> {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let response = client.get(url).bearer_auth(TOKEN).send().await?;
-            let http_status = response.status();
-            let body: Value = response.json().await?;
-            if http_status.is_success() {
-                return Ok(body);
-            }
-            // Readiness does not freeze the observer snapshot. Either the
-            // parent or a child projection can advance during this read.
-            // Retry only those two transient publication errors.
-            ensure!(
-                http_status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                    && body["code"] == "runtime_db_busy"
-                    && body["retryable"] == true
-                    && body["context"]["persistence_certainty"] == "definitely_not_committed"
-                    && matches!(
-                        body["context"]["operation"].as_str(),
-                        Some("observer publication" | "child observer publication")
-                    )
-                    && Instant::now() < deadline,
-                "{url}: HTTP {http_status}: {body}"
-            );
-            sleep(Duration::from_millis(100)).await;
-        }
-    }
 
     let home = tempdir()?;
     let home = home.path();
@@ -6873,7 +7542,12 @@ async fn offline_daemon_sample(isolated: &str) -> Result<()> {
     // Seed on the current schema. Corruption must happen after migration
     // and after all seed writers have shut down.
     let (host, base, server) = spawn_server_with_config(config).await?;
-    for agent_id in [PEER, isolated].into_iter().filter(|id| *id != "default") {
+    let active_agents: Vec<_> = has_peer
+        .then_some(PEER)
+        .into_iter()
+        .chain(std::iter::once(isolated))
+        .collect();
+    for agent_id in active_agents.iter().copied().filter(|id| *id != "default") {
         client
             .post(format!("{base}/api/control/agents/{agent_id}/create"))
             .bearer_auth(TOKEN)
@@ -6884,7 +7558,7 @@ async fn offline_daemon_sample(isolated: &str) -> Result<()> {
     }
     // Both owners must be recovered during startup, not activated on demand
     // by the later status probes. Neither timer can fire during the test.
-    for agent_id in [PEER, isolated] {
+    for &agent_id in &active_agents {
         client
             .post(format!("{base}/api/control/agents/{agent_id}/timers"))
             .bearer_auth(TOKEN)
@@ -6972,128 +7646,138 @@ async fn offline_daemon_sample(isolated: &str) -> Result<()> {
         tx.commit()?;
     }
 
-    fs::create_dir_all(home.join("ui"))?;
-    fs::write(home.join("ui/index.html"), "offline-quarantine-fixture")?;
-    fs::write(home.join("control.token"), TOKEN)?;
-    let address = std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .to_string();
-    let log_path = home.join("serve.log");
-    let log = fs::File::create(&log_path)?;
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_holon"))
-        .kill_on_drop(true)
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", home)
-        .env("HOLON_HOME", home)
-        .env("HOLON_WORKSPACE_DIR", &workspace)
-        .env("HOLON_SOCKET_PATH", home.join("run/control.sock"))
-        .env("HOLON_AGENT_ID", "default")
-        .env("HOLON_MODEL", "openai/gpt-5.4")
-        .env("OPENAI_API_KEY", "offline-fixture-key")
-        .env("OPENAI_BASE_URL", "http://127.0.0.1:9")
-        .env("RUST_LOG", "info")
-        .current_dir(home)
-        .args([
-            "serve",
-            "--listen",
-            &address,
-            "--token-file",
-            "control.token",
-            "--web-dist",
-            "ui",
-            "--desktop-integration=false",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log.try_clone()?))
-        .stderr(Stdio::from(log))
-        .spawn()?;
-
-    let check = async {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            ensure!(
-                child.try_wait()?.is_none(),
-                "serve exited before reaching ready"
-            );
-            let response = client.get(format!("http://{address}/health")).send().await;
-            if let Ok(response) = response.and_then(reqwest::Response::error_for_status) {
-                if response.json::<Value>().await?["startup"]["phase"] == "ready" {
-                    break;
-                }
-            }
-            ensure!(
-                Instant::now() < deadline,
-                "daemon did not reach serving_ready"
-            );
-            sleep(Duration::from_millis(100)).await;
+    let provider = if has_peer {
+        Some(start_diagnostic_provider().await?)
+    } else {
+        None
+    };
+    let provider_url = provider
+        .as_ref()
+        .map_or(OFFLINE_PROVIDER_URL, |provider| provider.url.as_str());
+    for boot in ["one", "two"] {
+        let socket = home.join("run/control.sock");
+        if socket.exists() {
+            fs::remove_file(socket)?;
         }
-        let status = read_authenticated_status(
-            &client,
-            &format!("http://{address}/api/control/runtime/status"),
-        )
-        .await?;
-        ensure!(
-            status["healthy"] == true,
-            "daemon must stay healthy: {status}"
-        );
-        let activity = &status["activity"];
-        let live = &activity["quarantined_agents"];
-        let expected = json!([{
-            "agent_id": isolated,
-            "stage": "storage_constructor",
-            "reason": "bootstrap_state_inconsistent",
-            "detail_code": "input_evidence_reference_missing"
-        }]);
-        ensure!(
-            *live == expected,
-            "unexpected quarantine activity: {activity}"
-        );
-        ensure!(
-            activity["quarantined_agent_count"] == 1 && activity["quarantined_agents_omitted"] == 0,
-            "quarantine count and list diverged: {activity}"
-        );
-
-        let summary: Value =
-            serde_json::from_slice(&fs::read(home.join("run/quarantine-summary.json"))?)?;
-        let current = &summary["current"];
-        let entries = current["entries"]
-            .as_array()
-            .context("missing current quarantine entries")?;
-        ensure!(
-            summary["version"] == 2 && entries.len() == 1 && current["omitted_entries"] == 0,
-            "unexpected quarantine summary: {summary}"
-        );
-        for field in ["agent_id", "stage", "reason", "detail_code"] {
-            ensure!(
-                entries[0][field] == live[0][field],
-                "summary and status differ on {field}"
-            );
-        }
-        for healthy in [PEER, "default"]
-            .into_iter()
-            .filter(|agent| *agent != isolated)
-        {
-            read_authenticated_status(
+        let (mut child, address, log_path) =
+            spawn_offline_fixture_daemon(home, "default", TOKEN, provider_url)?;
+        let check = async {
+            wait_for_offline_fixture_ready(&mut child, &client, &address).await?;
+            let status = read_offline_fixture_status(
                 &client,
-                &format!("http://{address}/api/agents/{healthy}/status"),
+                &format!("http://{address}/api/control/runtime/status"),
+                TOKEN,
             )
-            .await
-            .with_context(|| format!("healthy agent {healthy} must serve after recovery"))?;
+            .await?;
+            ensure!(
+                status["healthy"] == true,
+                "daemon must stay healthy: {status}"
+            );
+            let activity = &status["activity"];
+            let live = &activity["quarantined_agents"];
+            let expected = json!([{
+                "agent_id": isolated,
+                "stage": "storage_constructor",
+                "reason": "bootstrap_state_inconsistent",
+                "detail_code": "input_evidence_reference_missing"
+            }]);
+            ensure!(
+                *live == expected,
+                "unexpected quarantine activity: {activity}"
+            );
+            ensure!(
+                activity["quarantined_agent_count"] == 1
+                    && activity["quarantined_agents_omitted"] == 0,
+                "quarantine count and list diverged: {activity}"
+            );
+
+            let summary: Value =
+                serde_json::from_slice(&fs::read(home.join("run/quarantine-summary.json"))?)?;
+            let current = &summary["current"];
+            let entries = current["entries"]
+                .as_array()
+                .context("missing current quarantine entries")?;
+            ensure!(
+                summary["version"] == 2 && entries.len() == 1 && current["omitted_entries"] == 0,
+                "unexpected quarantine summary: {summary}"
+            );
+            for field in ["agent_id", "stage", "reason", "detail_code"] {
+                ensure!(
+                    entries[0][field] == live[0][field],
+                    "summary and status differ on {field}"
+                );
+            }
+            let default_response = client
+                .get(format!("http://{address}/api/status"))
+                .bearer_auth(TOKEN)
+                .send()
+                .await?;
+            if isolated == "default" {
+                let status = default_response.status();
+                let body = default_response.text().await?;
+                ensure!(
+                    status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        && body.contains("configured default agent default is unavailable"),
+                    "default request must fail against the configured identity: {status} {body}"
+                );
+            } else {
+                default_response.error_for_status()?;
+            }
+            for healthy in has_peer
+                .then_some(PEER)
+                .into_iter()
+                .chain(std::iter::once("default"))
+                .filter(|agent| *agent != isolated)
+            {
+                read_offline_fixture_status(
+                    &client,
+                    &format!("http://{address}/api/agents/{healthy}/status"),
+                    TOKEN,
+                )
+                .await
+                .with_context(|| format!("healthy agent {healthy} must serve after recovery"))?;
+            }
+            if has_peer {
+                complete_offline_diagnostic(
+                    &client,
+                    &format!("http://{address}"),
+                    TOKEN,
+                    PEER,
+                    boot,
+                )
+                .await?;
+            }
+            let log = fs::read_to_string(&log_path)?;
+            let default_warning = log.lines().any(|line| {
+                line.contains("NoActiveDefaultAgent")
+                    && line.contains("startup_id=")
+                    && line.contains("default")
+            });
+            ensure!(
+                default_warning == (isolated == "default"),
+                "unexpected default agent warning"
+            );
+            client
+                .post(format!("http://{address}/api/control/runtime/shutdown"))
+                .bearer_auth(TOKEN)
+                .send()
+                .await?
+                .error_for_status()?;
+            ensure!(tokio::time::timeout(Duration::from_secs(10), child.wait())
+                .await??
+                .success());
+            Ok::<(), anyhow::Error>(())
         }
-        let log = fs::read_to_string(&log_path)?;
-        let default_warning = log.lines().any(|line| {
-            line.contains("NoActiveDefaultAgent")
-                && line.contains("startup_id=")
-                && line.contains("default")
-        });
-        ensure!(
-            default_warning == (isolated == "default"),
-            "unexpected default agent warning"
-        );
-        Ok::<(), anyhow::Error>(())
+        .await;
+        if check.is_err() {
+            let _ = child.kill().await;
+        }
+        check.with_context(|| {
+            format!(
+                "isolated={isolated} peer={has_peer} boot={boot}\n{}",
+                fs::read_to_string(&log_path).unwrap_or_default()
+            )
+        })?;
     }
-    .await;
-    child.kill().await?;
-    check.with_context(|| fs::read_to_string(&log_path).unwrap_or_default())
+    Ok(())
 }

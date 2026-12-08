@@ -53,6 +53,15 @@ pub enum RuntimeStartupPhase {
     Ready,
 }
 
+/// Evidence available when startup cannot safely use the durable queue.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeStartupQueueFailure {
+    SharedQueueSchemaUnavailable,
+    QueueReadFailedUnknownScope,
+    QueueRecoveryWriteFailedUnknownScope,
+}
+
 /// Progress counters for obligated-agent recovery during startup.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimeStartupProgressCounts {
@@ -171,6 +180,8 @@ pub struct RuntimeStatusResponse {
     pub last_failure: Option<RuntimeFailureSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_db_protection: Option<RuntimeDbProtectionStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_queue_failure: Option<RuntimeStartupQueueFailure>,
     /// Structured startup phase and recovery progress while the daemon is
     /// still starting. Absent on surfaces without a startup tracker.
     #[serde(default, skip_serializing_if = "Option::is_none")]

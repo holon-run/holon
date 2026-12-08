@@ -93,6 +93,7 @@ mod desktop;
 pub(crate) mod observer_sync;
 mod projection_gate;
 mod skills;
+mod startup_queue_degraded;
 mod state;
 #[cfg(test)]
 mod state_workspace_tests;
@@ -104,6 +105,7 @@ mod web;
 mod workspace_files;
 pub use crate::runtime_db::InboxNotificationList;
 pub use desktop::{DesktopCapabilities, RevealFileRequest};
+pub use startup_queue_degraded::startup_queue_degraded_router;
 pub use tailscale_serve::TailscaleServeStatus;
 pub use unread::MarkBriefReadRequest;
 

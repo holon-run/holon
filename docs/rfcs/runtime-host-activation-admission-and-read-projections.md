@@ -134,6 +134,25 @@ evidence that startup reconciliation completed.
 
 Agent creation owns the optional initialization message. Daemon startup
 activates the configured default agent and resumes existing bootstrap work.
+When `HOLON_AGENT_ID` explicitly selects A, an absent, inactive, or failed A
+does not select B in its place or create A on demand. Default requests report
+that A is unavailable instead of reaching B. A healthy B can be addressed
+explicitly. Restart preserves the explicit selection; first-agent onboarding
+without an explicit selection is unchanged.
+
+If the runtime DB opens but the shared queue relation is unavailable, or a
+startup queue compare-and-set is rejected by a constraint and its transaction
+is confirmed rolled back, the daemon accepts authorized status, readiness,
+config reads, and shutdown on the existing management endpoints. Startup has
+finished but `healthy` is false; authorized status and readiness include
+`startup_queue_failure`. `daemon start` and `daemon restart` leave the daemon
+running for management but return a blocked result with the same diagnostic
+instead of reporting a successful launch or timing out and stopping it.
+The daemon does not continue queue recovery or start queue consumers, and
+business routes return unavailable. A failed queue
+operation does not by itself prove which agent is affected and does not create
+an Agent quarantine record. An uncertain write is never retried by this path.
+The runtime DB open and migration gates still fail before listening.
 
 ### Agent-local constructor isolation
 

@@ -3,8 +3,8 @@ pub use holon_client::wire::{
     RuntimeDecisionLocalOnnxSurface, RuntimeDecisionSurface, RuntimeDecisionToolsSurface,
     RuntimeProviderDiscoverySummary, RuntimeProviderSummary, RuntimeShutdownResponse,
     RuntimeStartupPhase, RuntimeStartupProgress, RuntimeStartupProgressCounts,
-    RuntimeStartupSurface, RuntimeStatusResponse, RuntimeWebSearchProviderKindSummary,
-    RuntimeWebSearchProviderSummary, RuntimeWebSearchSummary,
+    RuntimeStartupQueueFailure, RuntimeStartupSurface, RuntimeStatusResponse,
+    RuntimeWebSearchProviderKindSummary, RuntimeWebSearchProviderSummary, RuntimeWebSearchSummary,
 };
 
 use std::{
@@ -179,6 +179,7 @@ struct RuntimeServiceInner {
     startup: RuntimeStartupProgressTracker,
     tunnel: RwLock<Option<crate::cloudflare_tunnel::TunnelStatusHandle>>,
     disk_monitor: RwLock<Option<DaemonDiskMonitorStatus>>,
+    startup_queue_failure: std::sync::OnceLock<RuntimeStartupQueueFailure>,
 }
 
 impl RuntimeServiceHandle {
@@ -221,6 +222,7 @@ impl RuntimeServiceHandle {
                 }),
                 tunnel: RwLock::new(None),
                 disk_monitor: RwLock::new(None),
+                startup_queue_failure: std::sync::OnceLock::new(),
             }),
         })
     }
@@ -228,6 +230,15 @@ impl RuntimeServiceHandle {
     pub fn mark_healthy(&self) {
         self.inner.healthy.store(true, Ordering::Release);
         self.inner.startup.set_phase(RuntimeStartupPhase::Ready);
+    }
+
+    pub fn finish_startup_with_queue_failure(&self, failure: RuntimeStartupQueueFailure) {
+        let _ = self.inner.startup_queue_failure.set(failure);
+        self.inner.startup.set_phase(RuntimeStartupPhase::Ready);
+    }
+
+    pub fn startup_queue_failure(&self) -> Option<RuntimeStartupQueueFailure> {
+        self.inner.startup_queue_failure.get().copied()
     }
 
     /// Current health flag value.
@@ -311,6 +322,7 @@ impl RuntimeServiceHandle {
             last_failure_from_previous_run,
             last_failure,
             runtime_db_protection: None,
+            startup_queue_failure: self.startup_queue_failure(),
             startup: Some(self.inner.startup.snapshot()),
             disk_monitor: self.disk_monitor_status(),
         }
@@ -356,6 +368,7 @@ impl RuntimeServiceHandle {
             last_failure_from_previous_run: None,
             last_failure: None,
             runtime_db_protection: None,
+            startup_queue_failure: self.startup_queue_failure(),
             startup: Some(self.inner.startup.snapshot()),
             disk_monitor: self.disk_monitor_status(),
         }

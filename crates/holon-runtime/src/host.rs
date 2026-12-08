@@ -1299,6 +1299,16 @@ impl RuntimeHost {
                 "could not open or migrate the runtime database during storage preparation"
             );
         })?;
+        if let Some(startup) = startup {
+            if let Some(failure) = runtime_db.check_startup_queue()? {
+                tracing::warn!(
+                    startup_id = %startup.startup_id,
+                    ?failure,
+                    "deferring queue failure to the daemon management listener"
+                );
+                return Ok(());
+            }
+        }
         // Pre-server preparation targets the *resolved* default agent. A fresh
         // install has no agent yet, so there is nothing to prepare for the
         // configured fallback id: doing so would seed runtime/index rows for a
@@ -1601,6 +1611,32 @@ impl RuntimeHost {
             .agent_identity_record(&configured)?
             .filter(|identity| identity.status == AgentRegistryStatus::Active)
             .map(|_| configured))
+    }
+
+    /// Resolve the selected identity without constructing it. Public ingress
+    /// must validate visibility before reporting bootstrap availability.
+    pub async fn default_agent_for_http_route(
+        &self,
+        public_ingress: bool,
+    ) -> std::result::Result<Option<String>, PublicAgentError> {
+        let config = self.config();
+        let agent_id = &config.default_agent_id;
+        let identity = self
+            .agent_identity_record(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        let Some(identity) = identity.filter(|i| i.status == AgentRegistryStatus::Active) else {
+            return Ok(None);
+        };
+        if public_ingress {
+            self.public_agent_identity(agent_id)?;
+        }
+        if self
+            .agent_is_quarantined(agent_id, identity.incarnation)
+            .await
+        {
+            return Ok(None);
+        }
+        Ok(Some(agent_id.clone()))
     }
 
     pub fn schedule_config_reload(&self) -> Result<u64> {
@@ -4031,14 +4067,21 @@ impl RuntimeHost {
         &self,
         observation: Option<crate::startup::StartupObservation>,
     ) -> Result<RuntimeHandle> {
-        if self
-            .agent_identity_record(&self.config().default_agent_id)?
-            .is_none()
+        let config = self.config();
+        let agent_id = &config.default_agent_id;
+        let identity = self.agent_identity_record(agent_id)?;
+        if config.default_agent_explicitly_configured
+            && !identity
+                .as_ref()
+                .is_some_and(|identity| identity.status == AgentRegistryStatus::Active)
         {
+            bail!("configured default agent {agent_id} is unavailable");
+        }
+        if !config.default_agent_explicitly_configured && identity.is_none() {
             self.ensure_default_agent_identity()?;
         }
         self.activate_agent_observed(
-            &self.config().default_agent_id,
+            agent_id,
             RuntimeActivationReason::AgentLifecycle,
             observation,
         )
@@ -6748,7 +6791,8 @@ impl RuntimeHost {
                 let bootstrap_lock = host.agent_bootstrap_lock(&agent_id_owned);
                 let _bootstrap_guard = bootstrap_lock.lock().await;
                 let handoff = host.inner.bootstrap_handoff_lock.lock().await;
-                let had_default_agent = host.configured_default_agent_id()?.is_some();
+                let can_select_default = !host.config().default_agent_explicitly_configured
+                    && host.configured_default_agent_id()?.is_none();
                 let prepared = host.prepare_named_agent(
                     &agent_id_owned,
                     lineage_parent_agent_id.as_deref(),
@@ -6758,7 +6802,7 @@ impl RuntimeHost {
                 )?;
                 match prepared {
                     NamedAgentPreparation::Ready(identity, created) => {
-                        if created && !had_default_agent {
+                        if created && can_select_default {
                             let mut config = (*host.config()).clone();
                             config.default_agent_id = identity.agent_id.clone();
                             host.inner.registry.replace_config(config);
@@ -7907,7 +7951,8 @@ impl RuntimeHost {
             }
             self.ensure_runtime_recovery_coordinator();
             self.validate_agent_id(agent_id)?;
-            let default_identity_missing = if agent_id == self.config().default_agent_id {
+            let config = self.config();
+            let default_identity_missing = if agent_id == config.default_agent_id {
                 let host = self.clone();
                 let agent_id = agent_id.to_string();
                 spawn_blocking(move || host.agent_identity_record(&agent_id))
@@ -7917,6 +7962,9 @@ impl RuntimeHost {
                 false
             };
             if default_identity_missing {
+                if config.default_agent_explicitly_configured {
+                    bail!("configured default agent {agent_id} is unavailable");
+                }
                 match reason {
                     RuntimeActivationReason::StartupRecovery
                     | RuntimeActivationReason::SchedulerDispatch
@@ -15571,6 +15619,7 @@ mod tests {
         let workspace_path = workspace.path().to_path_buf();
         let config = AppConfig {
             default_agent_id: "default".into(),
+            default_agent_explicitly_configured: false,
             http_addr: "127.0.0.1:0".into(),
             callback_base_url: "http://127.0.0.1:0".into(),
             user_home_dir: None,
@@ -15715,7 +15764,11 @@ mod tests {
     #[tokio::test]
     async fn first_public_named_agent_becomes_default_after_restart() {
         let (home, host) = empty_test_host();
-        let startup_config = host.config().as_ref().clone();
+        let mut startup_config = host.config().as_ref().clone();
+        // The test runner may itself be hosted with HOLON_AGENT_ID set.
+        startup_config.default_agent_id = "unconfigured-default".into();
+        startup_config.default_agent_explicitly_configured = false;
+        host.inner.registry.replace_config(startup_config.clone());
 
         let created = host
             .create_public_named_agent("first-onboarding", None, None, None)
@@ -15737,6 +15790,47 @@ mod tests {
             .map(|summary| summary.identity.agent_id.clone())
             .collect::<Vec<_>>();
         assert_eq!(listed, vec!["first-onboarding".to_string()]);
+        restarted.shutdown().await.unwrap();
+        drop(home);
+    }
+
+    #[cfg(holon_lib_test_shard = "d")]
+    #[tokio::test]
+    async fn explicitly_selected_missing_default_is_not_created_or_replaced_after_restart() {
+        let (home, initial) = empty_test_host();
+        let mut config = initial.config().as_ref().clone();
+        initial.shutdown().await.unwrap();
+        drop(initial);
+        config.default_agent_id = "configured-a".into();
+        config.default_agent_explicitly_configured = true;
+        let provider = Arc::new(StubProvider::new("done"));
+        let host = RuntimeHost::new_with_provider(config.clone(), provider.clone()).unwrap();
+
+        assert!(host.configured_default_agent_id().unwrap().is_none());
+        let error = host.default_runtime().await.err().expect("A is missing");
+        assert!(
+            error
+                .to_string()
+                .contains("configured default agent configured-a is unavailable"),
+            "{error:#}"
+        );
+        host.create_public_named_agent("diagnostic-b", None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(host.config().default_agent_id, "configured-a");
+        assert!(host
+            .agent_identity_record("configured-a")
+            .unwrap()
+            .is_none());
+        host.shutdown().await.unwrap();
+        drop(host);
+
+        let restarted = RuntimeHost::new_with_provider(config, provider).unwrap();
+        assert_eq!(restarted.config().default_agent_id, "configured-a");
+        assert!(restarted.configured_default_agent_id().unwrap().is_none());
+        let listed = restarted.list_agents().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].identity.agent_id, "diagnostic-b");
         restarted.shutdown().await.unwrap();
         drop(home);
     }

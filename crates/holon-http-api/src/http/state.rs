@@ -21,18 +21,28 @@ pub struct AgentSummaryQuery {
     detail: AgentSummaryDetail,
 }
 
-/// Resolve the operator-facing default agent, rejecting the request with a
-/// clear error when no agent has been configured yet.
-///
-/// Reading `config.default_agent_id` directly would surface the legacy fallback
-/// id (for example `main`) even when no such agent exists, producing a
-/// misleading `agent <id> not found` (issue #3445).
-fn resolve_default_agent_id(state: &AppState) -> Result<String, (StatusCode, Json<Value>)> {
+/// Distinguish an unavailable explicit selection from a new installation
+/// that has not selected any agent yet (#3445).
+async fn resolve_default_agent_id(
+    state: &AppState,
+    public_ingress: bool,
+) -> Result<String, (StatusCode, Json<Value>)> {
     state
         .host
-        .configured_default_agent_id()
-        .map_err(error_response)?
-        .ok_or_else(|| not_found("no default agent configured"))
+        .default_agent_for_http_route(public_ingress)
+        .await
+        .map_err(agent_access_error)?
+        .ok_or_else(|| {
+            let config = state.host.config();
+            if config.default_agent_explicitly_configured {
+                holon_server::error::service_unavailable(format!(
+                    "configured default agent {} is unavailable",
+                    config.default_agent_id
+                ))
+            } else {
+                not_found("no default agent configured")
+            }
+        })
 }
 
 fn authorize_default_route(
@@ -48,7 +58,7 @@ pub async fn enqueue_default(
     ApiJson(request): ApiJson<EnqueueRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_remote_access(&headers, &state).map_err(authentication_error_response)?;
-    let agent_id = resolve_default_agent_id(&state)?;
+    let agent_id = resolve_default_agent_id(&state, true).await?;
     let trace_context = trace_context_from_headers(&headers)?;
     enqueue_internal(
         state,
@@ -271,7 +281,7 @@ pub async fn status_default(
     Query(query): Query<AgentSummaryQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_default_route(&headers, &state)?;
-    let agent_id = resolve_default_agent_id(&state)?;
+    let agent_id = resolve_default_agent_id(&state, false).await?;
     agent_summary(
         agent_id,
         state,
@@ -384,7 +394,7 @@ pub async fn state_default(State(state): State<Arc<AppState>>, headers: HeaderMa
     if let Err(error) = authorize_default_route(&headers, &state) {
         return error.into_response();
     }
-    let agent_id = match resolve_default_agent_id(&state) {
+    let agent_id = match resolve_default_agent_id(&state, false).await {
         Ok(agent_id) => agent_id,
         Err(error) => return error.into_response(),
     };
@@ -1422,7 +1432,7 @@ pub async fn briefs_default(
     Query(query): Query<LimitQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_default_route(&headers, &state)?;
-    let agent_id = resolve_default_agent_id(&state)?;
+    let agent_id = resolve_default_agent_id(&state, false).await?;
     briefs(Path(agent_id), State(state), headers, Query(query)).await
 }
 
@@ -1536,7 +1546,7 @@ pub async fn transcript_default(
     Query(query): Query<LimitQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_default_route(&headers, &state)?;
-    let agent_id = resolve_default_agent_id(&state)?;
+    let agent_id = resolve_default_agent_id(&state, false).await?;
     transcript(Path(agent_id), State(state), headers, Query(query)).await
 }
 
@@ -1545,7 +1555,7 @@ pub async fn worktree_summary_default(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_default_route(&headers, &state)?;
-    let agent_id = resolve_default_agent_id(&state)?;
+    let agent_id = resolve_default_agent_id(&state, false).await?;
     worktree_summary(Path(agent_id), State(state), headers).await
 }
 

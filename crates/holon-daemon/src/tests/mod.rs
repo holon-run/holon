@@ -1647,6 +1647,7 @@ fn runtime_status_metadata_match_rejects_foreign_runtime() {
         last_failure: None,
         last_failure_from_previous_run: None,
         runtime_db_protection: None,
+        startup_queue_failure: None,
         disk_monitor: None,
         startup: None,
     };
