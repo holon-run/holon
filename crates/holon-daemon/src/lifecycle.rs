@@ -148,6 +148,8 @@ fn daemon_status_from_probe(
                         .map(runtime_activity_message)
                         .unwrap_or("runtime is healthy")
                         .into()
+                } else if status.startup_queue_failure.is_some() {
+                    "runtime management is available; execution is unavailable due to a startup queue failure".into()
                 } else if status
                     .startup
                     .as_ref()
@@ -1702,6 +1704,7 @@ fn status_from_metadata(metadata: RuntimeServiceMetadata) -> RuntimeStatusRespon
         last_failure_from_previous_run: None,
         last_failure: None,
         runtime_db_protection: None,
+        startup_queue_failure: None,
         startup: None,
         disk_monitor: None,
     }

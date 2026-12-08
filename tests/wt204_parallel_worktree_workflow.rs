@@ -19,6 +19,7 @@ fn test_config() -> AppConfig {
     let home_dir = tempdir().unwrap().keep();
     AppConfig {
         default_agent_id: "default".into(),
+        default_agent_explicitly_configured: false,
         http_addr: "127.0.0.1:0".into(),
         callback_base_url: "http://127.0.0.1:0".into(),
         user_home_dir: None,

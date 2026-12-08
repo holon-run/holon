@@ -262,6 +262,7 @@ impl TestConfigBuilder {
             .unwrap_or_else(|| workspace_dir_owner.as_ref().unwrap().path().to_path_buf());
         let config = AppConfig {
             default_agent_id: "default".into(),
+            default_agent_explicitly_configured: false,
             http_addr: self.http_addr,
             callback_base_url: "http://127.0.0.1:0".into(),
             user_home_dir: Some(data_dir.clone()),

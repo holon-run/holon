@@ -938,6 +938,25 @@ pub async fn startup_route_unavailable() -> AxumResponse {
     (status, [(axum::http::header::RETRY_AFTER, "1")], body).into_response()
 }
 
+pub async fn startup_queue_route_unavailable(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> AxumResponse {
+    let path = uri.path().strip_prefix("/api").unwrap_or(uri.path());
+    let reason = if (path == "/status" || path.starts_with("/control/agents/default/"))
+        && authorize_control(&headers, &state).is_ok()
+    {
+        format!(
+            "default agent `{}` is unavailable: startup queue failure",
+            state.host.config().default_agent_id
+        )
+    } else {
+        "operation unavailable: startup queue failure".into()
+    };
+    service_unavailable(&reason).into_response()
+}
+
 /// `runtime status` for the pre-recovery listener (#4713).
 ///
 /// Structurally identical to [`runtime_status`] but omits host activity

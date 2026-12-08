@@ -137,6 +137,9 @@ impl RuntimeRegistry {
         {
             return Ok(Some(config.default_agent_id.clone()));
         }
+        if config.default_agent_explicitly_configured {
+            return Ok(None);
+        }
 
         let fallback = self
             .agent_identity_records()?

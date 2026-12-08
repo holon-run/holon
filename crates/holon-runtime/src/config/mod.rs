@@ -50,6 +50,9 @@ pub fn provider_config_view(
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub default_agent_id: String,
+    /// Explicit selection must survive an unavailable identity; implicit selection
+    /// keeps the first-agent onboarding behavior.
+    pub default_agent_explicitly_configured: bool,
     pub http_addr: String,
     pub callback_base_url: String,
     pub user_home_dir: Option<PathBuf>,
@@ -160,6 +163,7 @@ impl AppConfig {
         let mut reloaded =
             Self::load_with_home_and_mode(Some(self.home_dir.clone()), ConfigLoadMode::Runtime)?;
         reloaded.default_agent_id = self.default_agent_id.clone();
+        reloaded.default_agent_explicitly_configured = self.default_agent_explicitly_configured;
         reloaded.http_addr = self.http_addr.clone();
         reloaded.callback_base_url = self.callback_base_url.clone();
         reloaded.user_home_dir = self.user_home_dir.clone();
@@ -252,8 +256,10 @@ impl AppConfig {
         let workspace_dir = env::var("HOLON_WORKSPACE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let configured_default_agent_id = env::var("HOLON_AGENT_ID").ok();
+        let default_agent_explicitly_configured = configured_default_agent_id.is_some();
         let default_agent_id =
-            env::var("HOLON_AGENT_ID").unwrap_or_else(|_| DEFAULT_LOCAL_AGENT_ID.into());
+            configured_default_agent_id.unwrap_or_else(|| DEFAULT_LOCAL_AGENT_ID.into());
         let context_window_messages = env::var("HOLON_CONTEXT_WINDOW_MESSAGES")
             .ok()
             .and_then(|value| value.parse().ok())
@@ -460,6 +466,7 @@ impl AppConfig {
 
         let config = Self {
             default_agent_id,
+            default_agent_explicitly_configured,
             http_addr,
             callback_base_url,
             user_home_dir,

@@ -1737,7 +1737,6 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
             drop(registration_lock);
 
             let projection_owner = tcp_state.clone();
-            let tcp_router = startup.observe_sync("router", || Ok(http::router(tcp_state)))?;
             let tcp_server_task = tokio::spawn(holon_server::serve_tcp(
                 listener,
                 http::startup_swap_router(probe_state.clone(), router_swap.clone()),
@@ -1755,7 +1754,43 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
             // until initialization succeeds, so business dispatch remains
             // blocked for not-yet-ready agents.
             runtime_service.set_startup_phase(RuntimeStartupPhase::Reconciling);
-            let (_, startup_dispatch) = host.recover_startup_deferred_observed(&startup).await?;
+            let queue_failure = startup.observe_sync("check_startup_queue", || {
+                host.runtime_db().check_startup_queue()
+            })?;
+            let recovery = if let Some(failure) = queue_failure {
+                Err(failure)
+            } else {
+                match host.recover_startup_deferred_observed(&startup).await {
+                    Ok((_, dispatch)) => Ok(dispatch),
+                    Err(error) => {
+                        match holon::runtime_db::RuntimeDb::startup_queue_recovery_failure(&error) {
+                            Some(failure) => Err(failure),
+                            None => return Err(error),
+                        }
+                    }
+                }
+            };
+            let startup_dispatch = match recovery {
+                Ok(dispatch) => dispatch,
+                Err(failure) => {
+                    tracing::warn!(?failure, "starting in queue-degraded management mode");
+                    router_swap.install(http::startup_queue_degraded_router(tcp_state));
+                    #[cfg(unix)]
+                    unix_router_swap.install(http::startup_queue_degraded_router(unix_state));
+                    runtime_service.finish_startup_with_queue_failure(failure);
+                    return Ok((
+                        host,
+                        diagnostics_writer,
+                        otlp_exporter,
+                        runtime_service,
+                        tcp_server_task,
+                        local_server_task,
+                        unix_server,
+                        projection_owner,
+                        None,
+                    ));
+                }
+            };
             startup
                 .observe("bootstrap_sweep", async {
                     let swept = host.sweep_pending_agent_bootstraps()?;
@@ -1772,6 +1807,7 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
             host.prepare_default_runtime_for_serve_observed(&startup)
                 .await?;
             host.publish_quarantine_report().await;
+            let tcp_router = startup.observe_sync("router", || Ok(http::router(tcp_state)))?;
             startup.observe_sync("serving_ready", || {
                 runtime_service.mark_healthy();
                 Ok(())
@@ -1779,7 +1815,7 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
             // #4713: startup recovery and default preparation are complete, so
             // the full daemon router may now replace the pre-recovery probe
             // router on the already-bound listeners.
-            router_swap.install(tcp_router.clone());
+            router_swap.install(tcp_router);
             #[cfg(unix)]
             unix_router_swap.install(http::router(unix_state));
             Ok((
@@ -1791,24 +1827,26 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
                 local_server_task,
                 unix_server,
                 projection_owner,
-                startup_dispatch,
+                Some(startup_dispatch),
             ))
         })
         .await?;
-    startup_dispatch.release();
     let disk_monitor = tokio::spawn({
         let host = host.clone();
         let service = runtime_service.clone();
         let shutdown = service.shutdown_signal();
         async move { host.run_daemon_disk_monitor(service, shutdown).await }
     });
-    host.spawn_daemon_memory_indexer();
-    host.spawn_daemon_runtime_db_retention();
-    host.spawn_daemon_session_activity();
-    host.spawn_daemon_deletion_coordinator();
-    host.spawn_inbox_wake_bridge();
-    host.spawn_mcp_subscriptions();
-    spawn_stale_agent_template_remote_source_sync(&config, &host);
+    if let Some(startup_dispatch) = startup_dispatch {
+        startup_dispatch.release();
+        host.spawn_daemon_memory_indexer();
+        host.spawn_daemon_runtime_db_retention();
+        host.spawn_daemon_session_activity();
+        host.spawn_daemon_deletion_coordinator();
+        host.spawn_inbox_wake_bridge();
+        host.spawn_mcp_subscriptions();
+        spawn_stale_agent_template_remote_source_sync(&config, &host);
+    }
     #[cfg(not(unix))]
     let _ = unix_server;
 
@@ -2652,6 +2690,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap().keep();
         AppConfig {
             default_agent_id: "default".into(),
+            default_agent_explicitly_configured: false,
             http_addr: "127.0.0.1:7878".into(),
             callback_base_url: "http://127.0.0.1:7878".into(),
             user_home_dir: None,

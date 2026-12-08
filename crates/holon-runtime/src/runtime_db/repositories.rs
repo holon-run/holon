@@ -7875,6 +7875,10 @@ pub(crate) fn compare_and_set_queue_entry_tx(
     compare_and_set_queue_entry_with_audits_tx(tx, expected, record, &mut Vec::new())
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("queue compare-and-set SQL failed")]
+pub(super) struct QueueCompareAndSetSqlFailure;
+
 pub(crate) fn compare_and_set_queue_entry_with_audits_tx(
     tx: &Transaction<'_>,
     expected: &QueueEntryRecord,
@@ -7898,8 +7902,9 @@ pub(crate) fn compare_and_set_queue_entry_with_audits_tx(
     let payload_json = serde_json::to_string(record)?;
     let priority = enum_string(&record.priority)?;
     let status = enum_string(&record.status)?;
-    let changed = tx.execute(
-        "UPDATE queue_entries
+    let changed = tx
+        .execute(
+            "UPDATE queue_entries
          SET priority = ?3,
              status = ?4,
              created_at = ?5,
@@ -7908,17 +7913,18 @@ pub(crate) fn compare_and_set_queue_entry_with_audits_tx(
          WHERE message_id = ?1
            AND agent_id = ?2
            AND payload_json = ?8",
-        params![
-            record.message_id,
-            record.agent_id,
-            priority,
-            status,
-            timestamp(record.created_at),
-            timestamp(record.updated_at),
-            payload_json,
-            expected_payload_json,
-        ],
-    )?;
+            params![
+                record.message_id,
+                record.agent_id,
+                priority,
+                status,
+                timestamp(record.created_at),
+                timestamp(record.updated_at),
+                payload_json,
+                expected_payload_json,
+            ],
+        )
+        .context(QueueCompareAndSetSqlFailure)?;
     if changed == 1 {
         retire_terminal_timer_wake_with_audits_tx(tx, record, record.updated_at, actual_audits)?;
         let assigned_turn_id = assigned_turn_id_tx(tx, &record.agent_id, &record.message_id)?;
