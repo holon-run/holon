@@ -93,6 +93,7 @@ mod desktop;
 pub(crate) mod observer_sync;
 mod projection_gate;
 mod skills;
+mod startup_queue_degraded;
 mod state;
 #[cfg(test)]
 mod state_workspace_tests;
@@ -104,6 +105,7 @@ mod web;
 mod workspace_files;
 pub use crate::runtime_db::InboxNotificationList;
 pub use desktop::{DesktopCapabilities, RevealFileRequest};
+pub use startup_queue_degraded::startup_queue_degraded_router;
 pub use tailscale_serve::TailscaleServeStatus;
 pub use unread::MarkBriefReadRequest;
 
@@ -393,35 +395,6 @@ pub fn startup_probe_router(state: AppState) -> Router {
         // installed (#4713).
         .fallback(control::startup_route_unavailable)
         .with_state(Arc::new(state))
-}
-
-/// Management-only router when the durable queue cannot safely start. Keep
-/// the same management handlers and guards, but do not mount business routes.
-pub fn startup_queue_degraded_router(state: AppState) -> Router {
-    let shared = Arc::new(state.clone());
-    let api = Router::new()
-        .route(
-            "/control/runtime/readiness",
-            get(control::runtime_readiness),
-        )
-        .route("/control/runtime/status", get(control::startup_status))
-        .route("/control/runtime/config", get(control::runtime_config))
-        .route("/control/runtime/shutdown", post(control::runtime_shutdown))
-        .fallback(control::startup_queue_route_unavailable)
-        .layer(from_fn_with_state(shared.clone(), session_auth_middleware))
-        .layer(from_fn_with_state(
-            shared.clone(),
-            bootstrap_guard_middleware,
-        ))
-        .layer(from_fn_with_state(shared, origin_guard_middleware));
-    holon_server::apply_http_layers(
-        Router::new()
-            .route("/health", get(control::health))
-            .nest("/api", api)
-            .fallback(control::startup_queue_route_unavailable),
-        &state.host.config().api_cors,
-    )
-    .with_state(Arc::new(state))
 }
 
 /// Shared swap point between the pre-recovery probe router and the full

@@ -10,6 +10,8 @@
 use serde::Serialize;
 use serde_json::Value;
 
+// Do not scan the management-only queue-degraded router. It reuses existing
+// endpoints; its reduced surface is exercised by the real-daemon tests.
 const HTTP_SOURCE_PATH: &str = "crates/holon-http-api/src/http/mod.rs";
 const SNAPSHOT_PATH: &str = "tests/snapshots/http_route_inventory.json";
 
