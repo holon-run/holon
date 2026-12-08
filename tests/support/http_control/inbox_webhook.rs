@@ -472,6 +472,42 @@ pub async fn inbox_webhook_uses_mounted_payload_limit() -> Result<()> {
                 assert_eq!(response.status(), expected, "{callback} at {size} bytes");
             }
         }
+
+        // The existing config CLI uses this route when connected to the daemon.
+        let key = "runtime.inbox_max_payload_bytes";
+        for (update, expected_effect, persisted_limit) in [
+            (json!({"key": key, "value": "0"}), "rejected", Some(LIMIT)),
+            (
+                json!({"key": key, "value": "1"}),
+                "accepted_requires_restart",
+                Some(1),
+            ),
+            (
+                json!({"key": key, "unset": true}),
+                "accepted_requires_restart",
+                None,
+            ),
+        ] {
+            let result = expect_json(
+                client
+                    .patch(format!("{base}/api/control/runtime/config"))
+                    .bearer_auth(TOKEN)
+                    .json(&json!({"updates": [update]}))
+                    .send()
+                    .await?,
+                StatusCode::OK,
+            )
+            .await?;
+            assert_eq!(result["results"][0]["effect"], expected_effect, "{result}");
+            let persisted =
+                holon::config::load_persisted_config_at(&host.config().config_file_path)?;
+            assert_eq!(persisted.runtime.inbox_max_payload_bytes, persisted_limit);
+            assert_eq!(
+                host.with_inbox(|store| Ok(store.max_payload_bytes()))
+                    .await?,
+                LIMIT as u64
+            );
+        }
         server.abort();
     }
     Ok(())

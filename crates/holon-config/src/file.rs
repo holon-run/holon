@@ -1107,15 +1107,18 @@ where
             "runtime.inbox_max_payload_bytes must be a positive integer in bytes within the supported range",
         )
     };
-    let bytes = u64::deserialize(deserializer).map_err(invalid)?;
-    if bytes == 0 || bytes > i64::MAX as u64 {
-        return Err(D::Error::custom(
-            "runtime.inbox_max_payload_bytes must be between 1 and min(usize::MAX, i64::MAX) bytes",
-        ));
+    validate_inbox_max_payload_bytes(u64::deserialize(deserializer).map_err(invalid)?)
+        .map(Some)
+        .map_err(D::Error::custom)
+}
+
+pub(crate) fn validate_inbox_max_payload_bytes(bytes: u64) -> Result<usize, &'static str> {
+    let max = (usize::MAX as u64).min(i64::MAX as u64);
+    if (1..=max).contains(&bytes) {
+        Ok(bytes as usize)
+    } else {
+        Err("runtime.inbox_max_payload_bytes must be between 1 and min(usize::MAX, i64::MAX) bytes")
     }
-    usize::try_from(bytes).map(Some).map_err(|_| {
-        D::Error::custom("runtime.inbox_max_payload_bytes exceeds the platform byte limit")
-    })
 }
 
 impl RuntimeConfigFile {

@@ -1333,19 +1333,31 @@ fn runtime_config_update_blocking(
             .begin_write()
             .map_err(error_response)?;
         transaction.save(&candidate).map_err(error_response)?;
-        let generation = state
-            .host
-            .schedule_config_reload()
-            .map_err(error_response)?;
+        let generation = if results.iter().any(|result| {
+            result.effect == RuntimeConfigUpdateEffect::AcceptedRequiresRestart
+                && result.key != "runtime.inbox_max_payload_bytes"
+        }) {
+            Some(
+                state
+                    .host
+                    .schedule_config_reload()
+                    .map_err(error_response)?,
+            )
+        } else {
+            None
+        };
         for result in &mut results {
             if result.effect == RuntimeConfigUpdateEffect::AcceptedRequiresRestart {
                 if crate::config::is_runtime_db_reader_config_key(&result.key) {
                     result.reason = "persisted in config.json; reader pool limits take effect after daemon restart".into();
-                    continue;
+                } else if result.key == "runtime.inbox_max_payload_bytes" {
+                    result.reason = "persisted in config.json; the inbox payload limit takes effect after daemon restart".into();
+                } else if let Some(generation) = generation {
+                    result.effect = RuntimeConfigUpdateEffect::AcceptedReloadScheduled;
+                    result.reason = format!(
+                        "persisted in config.json; reload generation {generation} scheduled"
+                    );
                 }
-                result.effect = RuntimeConfigUpdateEffect::AcceptedReloadScheduled;
-                result.reason =
-                    format!("persisted in config.json; reload generation {generation} scheduled");
             }
         }
     }
@@ -1530,6 +1542,7 @@ fn is_runtime_mutable_config_key(key: &str) -> bool {
             | "runtime.disable_provider_fallback"
             | "runtime.db_readers.ordinary_max_connections"
             | "runtime.db_readers.preparation_max_connections"
+            | "runtime.inbox_max_payload_bytes"
             | "runtime.daemon_disk_monitor_enabled"
             | "runtime.daemon_disk_monitor_interval_secs"
             | "runtime.daemon_disk_warn_free_bytes"

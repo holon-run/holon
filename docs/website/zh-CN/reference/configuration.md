@@ -800,7 +800,9 @@ webhook 回调仍可正常工作。
 |--------|------|--------|------|
 | `runtime.inbox_max_payload_bytes` | 整数 | `524288`（512 KiB） | 载荷上限，单位为字节。合法范围为 1 到 `min(usize::MAX, 9223372036854775807)`，包含端点（`usize::MAX` 取决于平台）。 |
 
-在 `config.json` 中设置后重启 daemon。内置 `POST /api/inbox/webhooks/{token}`
+可在 `config.json` 中设置，也可运行 `holon config set runtime.inbox_max_payload_bytes 307200`；
+设置后重启 daemon。内置 webhook 以前单独使用 256 KiB 上限，现在与 inbox store
+共享 512 KiB 的默认上限。内置 `POST /api/inbox/webhooks/{token}`
 按原始请求体的字节数计算，超限返回 HTTP `413` 和错误码 `payload_too_large`。
 经其他入口写入 inbox store 的载荷也受同一上限约束。enqueue 和 wake 的 HTTP 回调
 仍各自使用 256 KiB 的请求体上限。未读 inbox 配额耗尽仍返回 HTTP `429`。

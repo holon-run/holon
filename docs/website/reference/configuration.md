@@ -923,7 +923,9 @@ address.
 |-----|------|---------|-------------|
 | `runtime.inbox_max_payload_bytes` | integer | `524288` (512 KiB) | Maximum payload size in bytes. Valid range: 1 through `min(usize::MAX, 9223372036854775807)`, inclusive (`usize::MAX` depends on the platform). |
 
-Set this in `config.json` and restart the daemon. The built-in
+Set this in `config.json` or with `holon config set runtime.inbox_max_payload_bytes 307200`,
+then restart the daemon. The built-in webhook previously had its own 256 KiB
+limit and now shares the inbox store's 512 KiB default. The built-in
 `POST /api/inbox/webhooks/{token}` counts raw request body bytes and returns
 HTTP `413` with code `payload_too_large` above the limit. The same limit applies
 to payloads written to the inbox store through other entry points. The enqueue
