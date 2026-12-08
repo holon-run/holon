@@ -3436,6 +3436,94 @@
     "aliases": []
   },
   {
+    "path": "queue",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "queue.dead-letter",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "queue.dead-letter.ack",
+    "positionals": [
+      {
+        "name": "message_id",
+        "value_name": "MESSAGE_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "incarnation",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "queue.dispositions",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "cursor",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "disposition",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "degraded",
+          "dead-lettered"
+        ],
+        "required": false
+      },
+      {
+        "long": "include-acknowledged",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "limit",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "run",
     "positionals": [
       {

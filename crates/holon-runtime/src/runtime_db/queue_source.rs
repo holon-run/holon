@@ -161,6 +161,12 @@ enum LinkedTarget {
 }
 
 impl SelectedSourceLinks {
+    fn ownership_unproven(&self) -> bool {
+        [&self.task, &self.work, &self.turn]
+            .into_iter()
+            .any(|link| matches!(link, Some(LinkedTarget::OwnershipUnproven)))
+    }
+
     fn optional_link_loss(&self) -> Option<QueueDispositionReason> {
         // A fresh envelope can already carry its future Turn ID. A bare
         // absence does not prove there was ever a Turn to continue.
@@ -233,8 +239,18 @@ fn independent_plain_admission(message: &MessageEnvelope) -> bool {
         (&message.kind, &message.origin),
         (MessageKind::OperatorPrompt, MessageOrigin::Operator { .. })
     ) {
-        return message.authority_class == AuthorityClass::OperatorInstruction
-            || holon_scheduler::activation::authenticated_operator_ingress(message);
+        // An explicit operator WorkItem target is part of the activation
+        // contract, not an optional link that plain delivery can discard.
+        use holon_scheduler::activation::{
+            canonical_activation_candidate, CanonicalActivationCandidate,
+        };
+        return matches!(
+            canonical_activation_candidate(message, None),
+            Ok(Some(CanonicalActivationCandidate::ExactWaitResume {
+                expected_work_item_id: None,
+                correlated_wait: None,
+            }))
+        );
     }
     if message.priority == Priority::Interject || !message.message_seq.is_some_and(|seq| seq > 0) {
         return false;
@@ -272,6 +288,7 @@ fn independent_plain_admission(message: &MessageEnvelope) -> bool {
 
 fn pending_timer_fire_count_tx(
     tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
     message: &MessageEnvelope,
 ) -> Result<Option<u64>> {
     let MessageOrigin::Timer { timer_id } = &message.origin else {
@@ -281,8 +298,14 @@ fn pending_timer_fire_count_tx(
         .query_row(
             "SELECT w.fire_count FROM timer_wakes w
              JOIN timers t ON t.timer_id=w.timer_id
-             WHERE w.timer_id=?1 AND w.message_id=?2 AND t.agent_id=?3 AND w.status='pending'",
-            params![timer_id, message.id, message.agent_id],
+             WHERE w.timer_id=?1 AND w.message_id=?2 AND t.agent_id=?3
+               AND t.identity_incarnation=?4 AND w.status='pending'",
+            params![
+                timer_id,
+                message.id,
+                scope.agent_id,
+                scope.identity_incarnation
+            ],
             |row| row.get(0),
         )
         .optional()?;
@@ -436,6 +459,79 @@ impl RuntimeDb {
         self.read_for_preparation(|tx| selected_pending_source_tx(tx, scope, message_id))
     }
 
+    pub(crate) fn qualify_selected_pending_source(
+        &self,
+        scope: &InputEvidenceScope,
+        budget: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
+        message_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<PendingSourceRead> {
+        let initial = self.selected_pending_source(scope, message_id)?;
+        let PendingSourceRead::Rejected(PendingSourceFailure::RequiredTimerProtocol, version) =
+            &initial
+        else {
+            return Ok(initial);
+        };
+        // The writer repeats canonical source qualification before repairing a
+        // legacy tick. Modern fires always require their atomically written Wake.
+        self.transaction_once(|tx| {
+            let PendingSourceRead::Verified(source) =
+                read_selected_source_tx(tx, scope, message_id, true)?
+            else {
+                return Ok(());
+            };
+            if source.selection.version != *version
+                || version.incarnation != Some(scope.identity_incarnation)
+                || source.selection.timer_fire_count.is_some()
+            {
+                return Ok(());
+            }
+            let message = *source.message;
+            let MessageOrigin::Timer { timer_id } = &message.origin else {
+                return Ok(());
+            };
+            let eligible: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM timers t
+                 WHERE t.timer_id=?1 AND t.agent_id=?2 AND t.identity_incarnation=?3
+                   AND t.status IN ('active','paused','completed')
+                   AND NOT EXISTS (SELECT 1 FROM timer_wakes w WHERE w.timer_id=t.timer_id
+                       AND (w.message_id=?4 OR w.status='pending' OR
+                            (w.status='incorporated' AND w.fire_count=MAX(t.fire_count,1)))))",
+                params![
+                    timer_id,
+                    scope.agent_id,
+                    scope.identity_incarnation,
+                    message_id
+                ],
+                |row| row.get(0),
+            )?;
+            if !eligible {
+                return Ok(());
+            }
+            let payload: String = tx.query_row(
+                "SELECT payload_json FROM queue_entries WHERE agent_id=?1 AND message_id=?2",
+                params![scope.agent_id, message_id],
+                |row| row.get(0),
+            )?;
+            let input = repositories::TimerWakeNormalizationInput {
+                live_messages: vec![(repositories::decode_queue_entry_payload(&payload)?, message)],
+                pending_wakes: Vec::new(),
+            };
+            let proof = super::scheduling_snapshot::prepare_selected_wake_normalization_tx(
+                tx, scope, budget,
+            )?
+            .observe_inputs_tx(tx, &input)?;
+            let writes = repositories::normalize_timer_wakes_at_with_writes_tx(tx, input, now)?;
+            ensure!(
+                writes.result.created_wakes == 1,
+                "selected legacy Tick did not create its Wake"
+            );
+            proof.finish_tx(tx, &writes.wake_pairs)?;
+            Ok(())
+        })?;
+        self.selected_pending_source(scope, message_id)
+    }
+
     /// An indeterminate writer result is not permission to replay. Accept
     /// only the exact current-scope terminal disposition as a positive receipt.
     pub(crate) fn rejected_pending_source_quarantine_committed(
@@ -573,6 +669,15 @@ pub(crate) fn selected_pending_source_tx(
     scope: &InputEvidenceScope,
     message_id: &str,
 ) -> Result<PendingSourceRead> {
+    read_selected_source_tx(tx, scope, message_id, false)
+}
+
+fn read_selected_source_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    message_id: &str,
+    allow_legacy_timer_repair: bool,
+) -> Result<PendingSourceRead> {
     use PendingSourceFailure as Failure;
     use PendingSourceRead::{NotPending, Rejected, Verified};
 
@@ -674,6 +779,9 @@ pub(crate) fn selected_pending_source_tx(
     // obligation. These checks are only for unclaimed queue delivery.
     if version.status == "queued" {
         let failure = match message.kind {
+            MessageKind::OperatorPrompt if links.ownership_unproven() => {
+                Some(Failure::OwnershipUnproven)
+            }
             MessageKind::TaskResult
                 if !matches!(
                     &message.origin,
@@ -697,9 +805,15 @@ pub(crate) fn selected_pending_source_tx(
                 if message.delivery_surface == Some(MessageDeliverySurface::TimerScheduler)
                     && message.admission_context == Some(AdmissionContext::RuntimeOwned) =>
             {
-                timer_fire_count = pending_timer_fire_count_tx(tx, &message)?;
-                timer_fire_count
-                    .is_none()
+                timer_fire_count = pending_timer_fire_count_tx(tx, scope, &message)?;
+                let is_selected_legacy_repair = allow_legacy_timer_repair
+                    && message.authority_class == AuthorityClass::RuntimeInstruction
+                    && matches!(message.origin, MessageOrigin::Timer { .. })
+                    && message
+                        .metadata
+                        .as_ref()
+                        .is_none_or(|metadata| metadata.get("timer_fire_count").is_none());
+                (timer_fire_count.is_none() && !is_selected_legacy_repair)
                     .then_some(Failure::RequiredTimerProtocol)
             }
             MessageKind::SystemTick

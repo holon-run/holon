@@ -5,6 +5,7 @@ use crate::host::context_resources::ContextResourceWritersActive;
 use crate::queue::provider_recovery_replay_root;
 use crate::runtime_db::RuntimeStateTransitionConflict;
 use crate::types::ExecutionAdmissionProvenance;
+use std::ops::ControlFlow;
 
 const QUEUE_HEAD_NO_PROGRESS_MAX_ATTEMPTS: u32 = 3;
 
@@ -294,6 +295,22 @@ struct QueueCandidate {
     provider_parked: std::collections::BTreeSet<String>,
 }
 
+struct PreparedMessageClaim {
+    candidate: QueueCandidate,
+    planning_guard: super::state_mutation::RuntimeMutation,
+    persisted_message: MessageEnvelope,
+    isolated_legacy_execution_bindings: bool,
+    canonical_claim: Option<CanonicalClaimPlan>,
+    wait_transition: Option<crate::runtime_db::transitions::QueueWaitTransition>,
+    task_result_replay: Option<TaskResultReplayProjection>,
+    replay_source_turn_id: Option<String>,
+    dispatch_plan: MessageDispatchPlan,
+    effective_decision: scheduler::SchedulerDecision,
+    scheduler_decision_events: [AuditEvent; 2],
+}
+
+type MessagePlanning = ControlFlow<PrepareMessageOutcome, Box<PreparedMessageClaim>>;
+
 #[derive(Default)]
 struct CanonicalClaimObservation {
     candidate: Option<scheduler::CanonicalActivationCandidate>,
@@ -368,7 +385,12 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             use crate::runtime_db::{persistence_certainty, PersistenceCertainty};
 
             let mut id = head.selection.id.clone();
-            let mut read = db.selected_pending_source(&scope, &id)?;
+            let mut read = db.qualify_selected_pending_source(
+                &scope,
+                &self.runtime.inner.input_evidence_budget,
+                &id,
+                self.runtime.now(),
+            )?;
             if let PendingSourceRead::Verified(source) = read {
                 if let Some(recovery_id) = self.attached_recovery_candidate(
                     &guard.queue,
@@ -1312,26 +1334,42 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         Ok(RunLoopPoll::Shutdown)
     }
 
-    // Keep the large claim future out of its caller's poll frame.
-    #[inline(never)]
-    fn prepare_message(
-        &self,
-        candidate: QueueCandidate,
-    ) -> std::pin::Pin<
-        Box<impl std::future::Future<Output = Result<PrepareMessageOutcome>> + Send + '_>,
-    > {
-        Box::pin(self.prepare_message_inner(candidate))
-    }
-
-    async fn prepare_message_inner(
-        &self,
-        candidate: QueueCandidate,
-    ) -> Result<PrepareMessageOutcome> {
+    async fn prepare_message(&self, candidate: QueueCandidate) -> Result<PrepareMessageOutcome> {
         #[cfg(test)]
         let clock_fixture_permit = self
             .runtime
             .wait_clock_recovery_dispatch_gate_for_test()
             .await?;
+        let claim = match self.plan_message(candidate).await? {
+            ControlFlow::Continue(claim) => claim,
+            ControlFlow::Break(outcome) => return Ok(outcome),
+        };
+        let outcome = self.commit_message_claim(claim).await?;
+        // Replans refund the cfg permit; only a real claimed dispatch consumes it.
+        #[cfg(test)]
+        if matches!(
+            &outcome,
+            PrepareMessageOutcome::Poll(RunLoopPoll::Message(_))
+        ) {
+            if let Some(permit) = clock_fixture_permit {
+                permit.forget();
+            }
+        }
+        Ok(outcome)
+    }
+
+    // Drop the planning future before entering the write phase, while keeping
+    // its mutation reservation and the evidence fences in the prepared claim.
+    #[inline(never)]
+    fn plan_message(
+        &self,
+        candidate: QueueCandidate,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<MessagePlanning>> + Send + '_>>
+    {
+        Box::pin(self.plan_message_inner(candidate))
+    }
+
+    async fn plan_message_inner(&self, candidate: QueueCandidate) -> Result<MessagePlanning> {
         let queue_entry = self
             .runtime
             .inner
@@ -1346,15 +1384,17 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         }) {
             let mut guard = self.runtime.begin_mutation().await?;
             if guard.committed_state() != &candidate.prior_state {
-                return Ok(PrepareMessageOutcome::Replan);
+                return Ok(ControlFlow::Break(PrepareMessageOutcome::Replan));
             }
             if guard
                 .reconcile_unclaimable_queue_source(&candidate.message.id)
                 .await?
             {
-                return Ok(PrepareMessageOutcome::Poll(RunLoopPoll::Idle));
+                return Ok(ControlFlow::Break(PrepareMessageOutcome::Poll(
+                    RunLoopPoll::Idle,
+                )));
             }
-            return Ok(PrepareMessageOutcome::Replan);
+            return Ok(ControlFlow::Break(PrepareMessageOutcome::Replan));
         }
         let selection = candidate.selection.as_ref();
         let prior_plain_delivery = selection.and_then(|proof| proof.prior_plain_delivery.as_ref());
@@ -1377,7 +1417,9 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         if super::recovery_acceptance::hold_task_result(self.runtime, &candidate.message)? {
             // Park only this original source before planning/claiming. The
             // scanner and all unrelated queue sources remain schedulable.
-            return Ok(PrepareMessageOutcome::ProviderParked(None));
+            return Ok(ControlFlow::Break(PrepareMessageOutcome::ProviderParked(
+                None,
+            )));
         }
         let isolated_legacy_execution_bindings = if queue_entry
             .as_ref()
@@ -1420,12 +1462,14 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             {
                 super::tasks::ReplyReconciliation::Ready => {}
                 super::tasks::ReplyReconciliation::Changed => {
-                    return Ok(PrepareMessageOutcome::Replan)
+                    return Ok(ControlFlow::Break(PrepareMessageOutcome::Replan))
                 }
                 // Receipt attachment notifies the scheduler. This is an in-flight
                 // producer, not a failed canonical claim or a poison queue head.
                 super::tasks::ReplyReconciliation::WaitingForReceipt => {
-                    return Ok(PrepareMessageOutcome::Poll(RunLoopPoll::AuthorityBlocked));
+                    return Ok(ControlFlow::Break(PrepareMessageOutcome::Poll(
+                        RunLoopPoll::AuthorityBlocked,
+                    )));
                 }
             }
         }
@@ -1471,7 +1515,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             || super::provider_recovery::captured_message(inputs, &candidate.message.id)?.as_ref()
                 != Some(&candidate.message)
         {
-            return Ok(PrepareMessageOutcome::Replan);
+            return Ok(ControlFlow::Break(PrepareMessageOutcome::Replan));
         }
         require_interrupted_source_allocations(inputs, &persisted_message.id)?;
         let projection = &read.projection;
@@ -1533,7 +1577,8 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 drop(planning_guard.take());
                 return self
                     .consume_settled_recovery_source(&candidate, &persisted_message)
-                    .await;
+                    .await
+                    .map(ControlFlow::Break);
             }
             Ok(CanonicalClaimOutcome::Plan(plan)) => Some(plan),
             Ok(CanonicalClaimOutcome::RejectQueued {
@@ -1551,14 +1596,16 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                     )
                     .await?
                 {
-                    return Ok(PrepareMessageOutcome::Replan);
+                    return Ok(ControlFlow::Break(PrepareMessageOutcome::Replan));
                 }
                 // Terminalization notifies the scheduler, so the next poll can
                 // advance past the rejected queue head in the same session.
-                return Ok(PrepareMessageOutcome::Poll(RunLoopPoll::Idle));
+                return Ok(ControlFlow::Break(PrepareMessageOutcome::Poll(
+                    RunLoopPoll::Idle,
+                )));
             }
             Ok(CanonicalClaimOutcome::WaitForReplyOwner) => {
-                return Ok(PrepareMessageOutcome::WaitingReply);
+                return Ok(ControlFlow::Break(PrepareMessageOutcome::WaitingReply));
             }
             Ok(CanonicalClaimOutcome::DeferUntilRunnable {
                 scenario_class,
@@ -1582,14 +1629,16 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                         .append_original_audit_event(event)
                         .await?;
                 }
-                return Ok(PrepareMessageOutcome::DeferredUntilRunnable);
+                return Ok(ControlFlow::Break(
+                    PrepareMessageOutcome::DeferredUntilRunnable,
+                ));
             }
             Ok(CanonicalClaimOutcome::RetainQueued {
                 scenario_class,
                 reason,
             }) => {
                 drop(planning_guard.take());
-                return Ok(PrepareMessageOutcome::Poll(
+                return Ok(ControlFlow::Break(PrepareMessageOutcome::Poll(
                     self.defer_or_quarantine_queue_head(
                         &candidate,
                         QueueHeadNoProgressCause::RetainedAuthority {
@@ -1598,17 +1647,17 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                         },
                     )
                     .await?,
-                ));
+                )));
             }
             Ok(CanonicalClaimOutcome::HardBlocker(blocker)) => {
                 drop(planning_guard.take());
-                return Ok(PrepareMessageOutcome::Poll(
+                return Ok(ControlFlow::Break(PrepareMessageOutcome::Poll(
                     self.defer_or_quarantine_queue_head(
                         &candidate,
                         QueueHeadNoProgressCause::HardBlocker(blocker),
                     )
                     .await?,
-                ));
+                )));
             }
             Err(error) => {
                 return Err(error);
@@ -1704,7 +1753,9 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                     // the original Audit transaction. Committing here would
                     // wait on the same mutation owner and deadlock.
                     drop(planning_guard.take());
-                    return Ok(PrepareMessageOutcome::ProviderParked(parked_event));
+                    return Ok(ControlFlow::Break(PrepareMessageOutcome::ProviderParked(
+                        parked_event,
+                    )));
                 }
             }
         } else {
@@ -1791,20 +1842,20 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                     self.runtime
                         .append_prepared_scheduling_advisories(&read.advisories)
                         .await?;
-                    return Ok(PrepareMessageOutcome::Poll(
+                    return Ok(ControlFlow::Break(PrepareMessageOutcome::Poll(
                         self.defer_or_quarantine_queue_head(
                             &candidate,
                             QueueHeadNoProgressCause::InterruptedReplaySourceInvalid,
                         )
                         .await?,
-                    ));
+                    )));
                 }
             };
             attached_turn_id.or_else(|| persisted_message.turn_id.clone())
         } else {
             None
         };
-        let mut task_result_replay = if persisted_message.kind == MessageKind::TaskResult {
+        let task_result_replay = if persisted_message.kind == MessageKind::TaskResult {
             replay_source_turn_id
                 .as_deref()
                 .map(|source_turn_id| {
@@ -1899,7 +1950,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             {
                 Ok(projection) => projection,
                 Err(error) if error.is::<super::context_capture::AdmissionContextChanged>() => {
-                    return Ok(PrepareMessageOutcome::Replan);
+                    return Ok(ControlFlow::Break(PrepareMessageOutcome::Replan));
                 }
                 Err(error) if error.is::<crate::context::ContextPlanningError>() => None,
                 Err(error)
@@ -1913,9 +1964,9 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                     tracing::debug!(agent_id = %candidate.message.agent_id,
                         message_id = %candidate.message.id, error = %error,
                         "deferring unclaimed input for context resource preparation");
-                    return Ok(PrepareMessageOutcome::Poll(
+                    return Ok(ControlFlow::Break(PrepareMessageOutcome::Poll(
                         RunLoopPoll::ContextResourcesPending,
-                    ));
+                    )));
                 }
                 Err(error)
                     if error.is::<super::context_capture::ContextPreparationRetryExhausted>() =>
@@ -1928,11 +1979,11 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                         )
                         .await?
                     {
-                        return Ok(PrepareMessageOutcome::Replan);
+                        return Ok(ControlFlow::Break(PrepareMessageOutcome::Replan));
                     }
-                    return Ok(PrepareMessageOutcome::Poll(
+                    return Ok(ControlFlow::Break(PrepareMessageOutcome::Poll(
                         RunLoopPoll::ContextPreparationInterrupted,
-                    ));
+                    )));
                 }
                 Err(error) => return Err(error),
             };
@@ -1991,7 +2042,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                         .any(|current| current.locator == original.locator)
                 })
             {
-                return Ok(PrepareMessageOutcome::Replan);
+                return Ok(ControlFlow::Break(PrepareMessageOutcome::Replan));
             }
             planning_guard = Some(guard);
             let Some(projection) = projection else {
@@ -2005,7 +2056,9 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                         "action": "split the input or explicitly adjust the context budget; source remains unclaimed",
                     }),
                 ))?;
-                return Ok(PrepareMessageOutcome::Poll(RunLoopPoll::AuthorityBlocked));
+                return Ok(ControlFlow::Break(PrepareMessageOutcome::Poll(
+                    RunLoopPoll::AuthorityBlocked,
+                )));
             };
             for command in &mut plan.execution_protocol.commands {
                 if let crate::domain::execution_protocol::ExecutionProtocolCommand::Admit(admit) =
@@ -2086,6 +2139,50 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             planning_guard = Some(self.runtime.begin_mutation().await?);
         }
 
+        Ok(ControlFlow::Continue(Box::new(PreparedMessageClaim {
+            candidate,
+            planning_guard: planning_guard
+                .take()
+                .expect("claim reuses its planning reservation"),
+            persisted_message,
+            isolated_legacy_execution_bindings,
+            canonical_claim,
+            wait_transition,
+            task_result_replay,
+            replay_source_turn_id,
+            dispatch_plan,
+            effective_decision,
+            scheduler_decision_events,
+        })))
+    }
+
+    #[inline(never)]
+    fn commit_message_claim(
+        &self,
+        claim: Box<PreparedMessageClaim>,
+    ) -> std::pin::Pin<
+        Box<impl std::future::Future<Output = Result<PrepareMessageOutcome>> + Send + '_>,
+    > {
+        Box::pin(self.commit_message_claim_inner(claim))
+    }
+
+    async fn commit_message_claim_inner(
+        &self,
+        claim: Box<PreparedMessageClaim>,
+    ) -> Result<PrepareMessageOutcome> {
+        let PreparedMessageClaim {
+            candidate,
+            planning_guard,
+            persisted_message,
+            isolated_legacy_execution_bindings,
+            canonical_claim,
+            wait_transition,
+            task_result_replay,
+            replay_source_turn_id,
+            mut dispatch_plan,
+            effective_decision,
+            scheduler_decision_events,
+        } = *claim;
         let (message, running_state, transition_commit, run_completion) = {
             let queue_record = QueueEntryRecord {
                 message_id: candidate.message.id.clone(),
@@ -2123,9 +2220,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             }
             let agent_id = candidate.message.agent_id.clone();
             {
-                let mut guard = planning_guard
-                    .take()
-                    .expect("claim reuses its planning reservation");
+                let mut guard = planning_guard;
                 if self.runtime.inner.shutdown_requested.load(Ordering::SeqCst) {
                     drop(guard);
                     return Ok(PrepareMessageOutcome::Poll(self.shutdown().await?));
@@ -2287,7 +2382,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 let commit_result = {
                     let mut prepared =
                         crate::runtime_db::transitions::PreparedQueueTransition::new(command);
-                    prepared.claim_source = Some(claim_source);
+                    prepared.claim_source = Some(Box::new(claim_source));
                     prepared.execution_protocol = execution_protocol;
                     prepared.wait_transition = wait_transition.clone();
                     prepared.extra_wait_conditions = wait_transition
@@ -2336,7 +2431,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                     };
                 }
                 let mut claimed_message = persisted_message.clone();
-                if let Some(replay) = task_result_replay.take() {
+                if let Some(replay) = task_result_replay {
                     replay.apply_to_dispatch(&mut claimed_message);
                     dispatch_plan.task_result_replay = Some(replay);
                 } else if let Some(source_turn_id) = replay_source_turn_id.as_ref() {
@@ -2357,11 +2452,6 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         // Reply waiters and additional results share the bounded post-start
         // selection before their source-specific admission commits.
 
-        // Replans refund the cfg permit; only a real claimed dispatch consumes it.
-        #[cfg(test)]
-        if let Some(permit) = clock_fixture_permit {
-            permit.forget();
-        }
         Ok(PrepareMessageOutcome::Poll(RunLoopPoll::Message(
             ScheduledMessage {
                 message,

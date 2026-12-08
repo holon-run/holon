@@ -4233,16 +4233,16 @@ pub(in crate::runtime_db) const PENDING_TERMINAL_TIMER_WAKE_SOURCES: &str = "tim
      JOIN queue_entries q ON q.message_id = w.message_id AND q.agent_id = t.agent_id
      JOIN messages m ON m.message_id = w.message_id AND m.agent_id = t.agent_id
      WHERE w.status = 'pending'
-       AND q.status IN ('processed', 'aborted', 'dropped', 'quarantined')";
+       AND q.status IN ('processed', 'aborted', 'dropped')";
 
 pub(in crate::runtime_db) fn read_timer_wake_normalization_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
 ) -> Result<TimerWakeNormalizationInput> {
     let live_messages = {
-        // Current fires write the Wake atomically. Do not repair a missing
-        // Wake from an unclaimed modern envelope. Legacy and interrupted
-        // recovery still apply; honor an exact durable cancellation fence.
+        // A queue row alone is not a recovery obligation. Queue-only legacy
+        // ticks qualify at selection; independent Wake/Wait roots and
+        // interrupted consumption retain their recovery and cancellation rules.
         let mut statement = tx.prepare(
             "SELECT q.payload_json, m.payload_json
              FROM queue_entries q
@@ -4252,17 +4252,23 @@ pub(in crate::runtime_db) fn read_timer_wake_normalization_tx(
                    SELECT w.message_id FROM timer_wakes w JOIN timers t ON t.timer_id=w.timer_id
                    WHERE t.agent_id=?1 AND w.status='pending'
                ))
-               AND (q.status = 'interrupted' OR CASE WHEN json_valid(m.payload_json) THEN
-                    NOT (COALESCE(json_extract(m.payload_json, '$.delivery_surface'), '') = 'timer_scheduler'
-                         AND COALESCE(json_extract(m.payload_json, '$.admission_context'), '') = 'runtime_owned'
-                         AND json_type(m.payload_json, '$.metadata.timer_fire_count') IS NOT NULL)
-                    OR EXISTS (
+               AND (q.status = 'interrupted' OR EXISTS (
+                        SELECT 1 FROM wait_conditions c
+                        WHERE c.agent_id=q.agent_id AND c.identity_incarnation=q.identity_incarnation
+                          AND c.kind='timer' AND c.status='triggered'
+                          AND c.trigger_message_id=q.message_id
+                    ) OR EXISTS (
                         SELECT 1 FROM timer_wakes w JOIN timers t ON t.timer_id=w.timer_id
                         WHERE w.message_id=q.message_id AND t.agent_id=q.agent_id
-                          AND w.timer_id=json_extract(m.payload_json, '$.origin.timer_id')
-                          AND w.status='cancelled'
-                    )
-                    ELSE 0 END)
+                          AND t.identity_incarnation=q.identity_incarnation
+                          AND CASE WHEN json_valid(m.payload_json) THEN
+                              w.timer_id=json_extract(m.payload_json, '$.origin.timer_id')
+                              AND (w.status IN ('cancelled', 'incorporated') OR (
+                                   w.status='pending' AND
+                                   json_type(m.payload_json, '$.metadata.timer_fire_count') IS NULL
+                              ))
+                              ELSE 0 END
+                    ))
              ORDER BY q.created_at ASC, q.message_id ASC",
         )?;
         let rows = statement.query_map([agent_id], |row| {
@@ -4318,6 +4324,47 @@ pub(in crate::runtime_db) fn normalize_timer_wakes_at_with_writes_tx(
            AND w.timer_id = ?1 AND w.message_id = ?2"
     );
     for (timer_id, message_id, fire_count) in pending_wakes {
+        // The current-incarnation dead-letter receipt, not the rejected
+        // envelope, proves this queue row can no longer consume the Wake.
+        // Never retire an independently admitted consumption here.
+        let quarantined_owner: Option<String> = tx
+            .query_row(
+                "SELECT q.agent_id
+                 FROM queue_entries q
+                 JOIN queue_message_dispositions d ON d.agent_id=q.agent_id
+                   AND d.message_id=q.message_id AND d.identity_incarnation=q.identity_incarnation
+                 JOIN timers t ON t.timer_id=?1 AND t.agent_id=q.agent_id
+                   AND t.identity_incarnation=q.identity_incarnation
+                 JOIN agent_identities i ON i.agent_id=q.agent_id
+                   AND i.status='active'
+                   AND CASE WHEN json_valid(i.payload_json) THEN
+                     CASE WHEN json_extract(i.payload_json,'$.agent_id')=i.agent_id
+                            AND json_extract(i.payload_json,'$.status')=i.status THEN
+                       CASE WHEN json_type(i.payload_json,'$.incarnation') IS NULL THEN 1
+                            WHEN json_type(i.payload_json,'$.incarnation')='integer'
+                               THEN json_extract(i.payload_json,'$.incarnation') END
+                     END
+                   END=q.identity_incarnation
+                 WHERE q.message_id=?2 AND q.status='quarantined' AND d.disposition='dead_lettered'",
+                params![timer_id, message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(owner) = quarantined_owner {
+            if !timer_message_has_unsettled_consumption_tx(tx, &owner, &message_id)? {
+                let changed = tx.execute(
+                    "UPDATE timer_wakes
+                     SET status='cancelled', updated_at=MAX(updated_at,?4), cancelled_at=?4
+                     WHERE timer_id=?1 AND message_id=?2 AND fire_count=?3 AND status='pending'",
+                    params![timer_id, message_id, fire_count, timestamp(recovered_at)],
+                )?;
+                if changed == 1 {
+                    actual.insert((timer_id, message_id));
+                    result.invalidated_wakes += 1;
+                    continue;
+                }
+            }
+        }
         let entry = tx
             .query_row(&terminal_source_sql, params![timer_id, message_id], |row| {
                 Ok((

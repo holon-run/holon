@@ -4773,8 +4773,21 @@ async fn p1_terminal_replay_lineage_rejects_missing_foreign_cycles_and_overflow(
 async fn p1_claim_only_replay_without_source_turn_does_not_admit_a_batch() {
     for (operator, degraded) in [(true, false), (false, false), (true, true)] {
         let (home, host, sender, target, provider) = fixture().await;
-        let old_work = degraded
-            .then(|| WorkItemRecord::new("batch-target", "restored old work", WorkItemState::Open));
+        // An explicit operator WorkItem is a required target. Use an optional
+        // historical Task link on ordinary operator input to exercise degradation.
+        let old_task = degraded.then(|| TaskRecord {
+            id: crate::ids::task_id(),
+            agent_id: "batch-target".into(),
+            kind: TaskKind::CommandTask,
+            status: TaskStatus::Completed,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            parent_message_id: None,
+            work_item_id: None,
+            summary: None,
+            detail: None,
+            recovery: None,
+        });
         let first = if operator {
             let mut message = MessageEnvelope::new(
                 "batch-target",
@@ -4790,7 +4803,7 @@ async fn p1_claim_only_replay_without_source_turn_does_not_admit_a_batch() {
                 },
             );
             message.turn_id = Some(crate::ids::turn_id());
-            message.work_item_id = old_work.as_ref().map(|work| work.id.clone());
+            message.task_id = old_task.as_ref().map(|task| task.id.clone());
             target.enqueue(message).await.unwrap().id
         } else {
             send(
@@ -4812,7 +4825,7 @@ async fn p1_claim_only_replay_without_source_turn_does_not_admit_a_batch() {
         };
         let query = holon_client::wire::QueueDispositionsQuery::default();
         if degraded {
-            assert!(scheduled.message.work_item_id.is_none());
+            assert!(scheduled.message.task_id.is_none());
             assert_eq!(
                 scheduled.message.authority_class,
                 AuthorityClass::OperatorInstruction
@@ -4837,10 +4850,10 @@ async fn p1_claim_only_replay_without_source_turn_does_not_admit_a_batch() {
                 .unwrap()
                 .is_none());
         }
-        if let Some(work) = &old_work {
+        if let Some(task) = &old_task {
             // Recovery must keep the original Claim's disposition even though
             // its old structured target can now be read.
-            target.storage().insert_work_item(work).unwrap();
+            target.storage().append_task(task).unwrap();
         }
         drop(target);
         drop(host);
@@ -4864,11 +4877,11 @@ async fn p1_claim_only_replay_without_source_turn_does_not_admit_a_batch() {
         .await;
         let scheduled = claim_model_input(&target).await;
         assert_eq!(scheduled.message.id, first);
-        if let Some(work) = &old_work {
+        if let Some(task) = &old_task {
             assert!(target
                 .runtime_db()
-                .work_items()
-                .latest(&work.id)
+                .tasks()
+                .latest(&task.id)
                 .unwrap()
                 .is_some());
             let original = target
@@ -4876,10 +4889,10 @@ async fn p1_claim_only_replay_without_source_turn_does_not_admit_a_batch() {
                 .read_message_by_id(&first)
                 .unwrap()
                 .unwrap();
-            assert_eq!(original.work_item_id.as_deref(), Some(work.id.as_str()));
+            assert_eq!(original.task_id.as_deref(), Some(task.id.as_str()));
             assert_eq!(scheduled.message.authority_class, original.authority_class);
             assert_eq!(scheduled.message.body, original.body);
-            assert!(scheduled.message.work_item_id.is_none());
+            assert!(scheduled.message.task_id.is_none());
             assert!(scheduled.dispatch_plan.continuation_resolution.is_none());
             assert!(scheduled.running_state.current_work_item_id.is_none());
         }
@@ -4934,6 +4947,10 @@ async fn p1_claim_only_replay_without_source_turn_does_not_admit_a_batch() {
             assert_eq!(
                 page.entries[0].decision.disposition,
                 holon_domain::QueueDisposition::Degraded
+            );
+            assert_eq!(
+                page.entries[0].decision.reason_code,
+                holon_domain::QueueDispositionReason::LinkedTargetMissing
             );
         }
         assert_eq!(recovered.input_message_ids, [first.clone()]);

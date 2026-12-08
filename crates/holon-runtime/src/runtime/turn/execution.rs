@@ -1929,7 +1929,7 @@ impl RuntimeHandle {
                     };
                     let mut prepared =
                         crate::runtime_db::transitions::PreparedQueueTransition::new(command);
-                    prepared.claim_source = Some(source);
+                    prepared.claim_source = Some(Box::new(source));
                     let commit_result = guard.commit_prepared_queue(operation_id, prepared).await;
                     let commit = match commit_result {
                         Ok(commit) => commit,

@@ -681,11 +681,6 @@ impl RuntimeMutation {
                 && self.input_evidence.as_ref().is_none_or(|inputs| {
                     inputs.mandatory_roots().is_subset(&request.mandatory_roots)
                 })
-                && self
-                    .candidate
-                    .queue
-                    .shared_messages()
-                    .all(|message| request.contains_root(Family::Message, &message.id))
                 && state
                     .current_turn_id
                     .as_ref()
@@ -752,12 +747,6 @@ impl RuntimeMutation {
                         .map(|key| (key.family, key.id.as_str()))
                 })?;
             }
-            request.extend_admitted_roots(|| {
-                self.candidate
-                    .queue
-                    .shared_messages()
-                    .map(|message| (Family::Message, message.id.as_str()))
-            })?;
             if let Some(turn) = &self.candidate.state.current_turn_id {
                 request.insert_admitted_root(Family::Turn, turn)?;
             }
@@ -2148,7 +2137,7 @@ impl RuntimeMutation {
             if self
                 .candidate
                 .queue
-                .peek_next_matching(|queued| queued.id == message.id)
+                .select(|queued| queued.id == message.id)
                 .is_none()
             {
                 self.candidate.queue.push(message.clone());
@@ -2176,7 +2165,6 @@ impl RuntimeMutation {
                 inputs,
                 &committed.effects.input_evidence_delta,
                 &self.candidate.state,
-                &self.candidate.queue,
             )
             .and_then(|mandatory| {
                 if inputs.can_retain_after(&committed.effects.input_evidence_delta, &mandatory) {
@@ -2808,13 +2796,9 @@ fn runtime_input_mandatory_roots(
     inputs: &super::resident_input_evidence::ResidentInputEvidence,
     delta: &super::resident_input_evidence::CommittedInputEvidenceDelta,
     state: &AgentState,
-    queue: &RuntimeQueue,
 ) -> Result<std::collections::BTreeSet<super::resident_input_evidence::InputEvidenceKey>> {
     use super::resident_input_evidence::{InputEvidenceFamily as Family, InputEvidenceKey as Key};
-    let mut roots = queue
-        .shared_messages()
-        .map(|message| Key::new(Family::Message, &message.id))
-        .collect::<std::collections::BTreeSet<_>>();
+    let mut roots = std::collections::BTreeSet::new();
     if let Some(turn_id) = &state.current_turn_id {
         roots.insert(Key::new(Family::Turn, turn_id));
     }

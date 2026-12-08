@@ -1095,7 +1095,7 @@ impl Fixture {
                 self.assert_source_processed(message_id);
                 return;
             }
-            if Instant::now() >= deadline {
+            if status == "dropped" || Instant::now() >= deadline {
                 let db = self.database();
                 let mut query = db
                     .prepare(
@@ -1110,8 +1110,19 @@ impl Fixture {
                     .unwrap()
                     .collect::<Result<Vec<_>, _>>()
                     .unwrap();
+                let rejection: Option<String> = db
+                    .query_row(
+                        "SELECT (SELECT json_extract(data_json, '$.data.reason')
+                         FROM audit_events WHERE agent_id = ?1
+                         AND kind = 'scheduler_authority_input_rejected'
+                         AND json_extract(data_json, '$.data.message_id') = ?2
+                         ORDER BY event_seq DESC LIMIT 1)",
+                        [AGENT_ID, message_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
                 panic!(
-                    "input did not reach {terminal_kind}: source={message_id}, matching_turns={terminal_count}, queue_status={status}, turns={turns:?}"
+                    "input did not reach {terminal_kind}: source={message_id}, matching_turns={terminal_count}, queue_status={status}, rejection={rejection:?}, turns={turns:?}"
                 );
             }
             thread::sleep(Duration::from_millis(100));

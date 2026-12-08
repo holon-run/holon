@@ -33,6 +33,16 @@ pub(crate) fn prepare_bootstrap_wake_normalization_tx<'tx, 'conn>(
     scope: &InputEvidenceScope,
     ledger: &InputEvidenceBudgetLedger,
 ) -> Result<BootstrapWakeMaterial<'tx, 'conn>> {
+    let material = prepare_selected_wake_normalization_tx(tx, scope, ledger)?;
+    prepare_pending_terminal_sources_tx(tx, scope)?;
+    Ok(material)
+}
+
+pub(crate) fn prepare_selected_wake_normalization_tx<'tx, 'conn>(
+    tx: &'tx Transaction<'conn>,
+    scope: &InputEvidenceScope,
+    ledger: &InputEvidenceBudgetLedger,
+) -> Result<BootstrapWakeMaterial<'tx, 'conn>> {
     let request = load_request(ledger)?;
     loader::scope_identity(
         tx,
@@ -42,7 +52,6 @@ pub(crate) fn prepare_bootstrap_wake_normalization_tx<'tx, 'conn>(
     .context(SchedulingSnapshotError::RetiredScope)?;
     // Preserve the original logical pending gate before native JSON parsing.
     crate::runtime_db::bootstrap_inputs::pending_metadata_tx(tx, scope, ledger)?;
-    prepare_pending_terminal_sources_tx(tx, scope)?;
     Ok(BootstrapWakeMaterial {
         tx,
         scope: scope.clone(),

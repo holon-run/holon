@@ -240,7 +240,7 @@ impl RuntimeHandle {
             .filter(|queue| {
                 mutation
                     .queue
-                    .peek_next_matching(|message| message.id == queue.message_id)
+                    .select(|message| message.id == queue.message_id)
                     .is_some()
             })
             .count();

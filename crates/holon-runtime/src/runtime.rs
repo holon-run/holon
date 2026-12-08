@@ -5494,7 +5494,7 @@ impl RuntimeHandle {
             }
             let queue_needs_push = guard
                 .queue
-                .peek_next_matching(|queued| queued.id == message.id)
+                .select(|queued| queued.id == message.id)
                 .is_none();
             let expected_persisted_state = guard.committed_state().clone();
             let mut committed_state = guard.state.clone();
@@ -6394,7 +6394,7 @@ impl RuntimeHandle {
                         + usize::from(
                             guard
                                 .queue
-                                .peek_next_matching(|message| message.id == settlement.source.id)
+                                .select(|message| message.id == settlement.source.id)
                                 .is_none(),
                         );
                 }
@@ -6406,7 +6406,7 @@ impl RuntimeHandle {
                         + usize::from(
                             guard
                                 .queue
-                                .peek_next_matching(|message| message.id == admission.message.id)
+                                .select(|message| message.id == admission.message.id)
                                 .is_none(),
                         );
                     state.last_wake_reason = Some("TaskResult".into());
@@ -6680,7 +6680,7 @@ impl RuntimeHandle {
             .context("parked provider agent state missing")?;
         if mutation
             .queue
-            .peek_next_matching(|queued| queued.id == source.id)
+            .select(|queued| queued.id == source.id)
             .is_none()
         {
             #[cfg(test)]
@@ -7152,7 +7152,7 @@ impl RuntimeHandle {
             let mut guard = self.begin_mutation().await?;
             if guard
                 .queue
-                .peek_next_matching(|message| message.id == recovery_message.id)
+                .select(|message| message.id == recovery_message.id)
                 .is_none()
             {
                 continue;

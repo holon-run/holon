@@ -2730,7 +2730,7 @@ async fn completed_one_shot_wait_binds_existing_pending_wake() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn recovery_normalizes_legacy_timer_backlog_idempotently() {
+async fn recovery_defers_queue_only_legacy_timer_backlog_until_selection() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let clock = controlled_clock();
@@ -2811,60 +2811,45 @@ async fn recovery_normalizes_legacy_timer_backlog_idempotently() {
         .unwrap()
     };
     let runtime = make_runtime();
-    let active_statuses = active_message_ids
-        .iter()
-        .map(|message_id| {
-            runtime
-                .inner
-                .runtime_db
-                .queue_entries()
-                .latest(message_id)
-                .unwrap()
-                .unwrap()
-                .status
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        active_statuses
-            .iter()
-            .filter(|status| **status == QueueEntryStatus::Queued)
-            .count(),
-        1
-    );
-    assert_eq!(
-        active_statuses
-            .iter()
-            .filter(|status| **status == QueueEntryStatus::Dropped)
-            .count(),
-        2
-    );
-    assert!(cancelled_message_ids.iter().all(|message_id| {
-        runtime
-            .inner
-            .runtime_db
-            .queue_entries()
-            .latest(message_id)
-            .unwrap()
-            .unwrap()
-            .status
-            == QueueEntryStatus::Dropped
-    }));
-    let wake = runtime
-        .inner
-        .runtime_db
-        .timers()
-        .pending_wake(&active_timer.id)
+    let db = &runtime.inner.runtime_db;
+    for timer in [&active_timer, &cancelled_timer] {
+        assert!(db.timers().pending_wake(&timer.id).unwrap().is_none());
+    }
+    assert_eq!(runtime.agent_state().await.unwrap().pending, messages.len());
+
+    use crate::runtime_db::queue_source::{PendingSourceFailure, PendingSourceRead};
+    let scope = runtime
+        .begin_mutation()
+        .await
         .unwrap()
-        .unwrap();
-    assert!(active_message_ids.contains(&wake.message_id));
-    assert!(runtime
-        .inner
-        .runtime_db
+        .input_evidence_scope();
+    let qualify = |id: &str| {
+        db.qualify_selected_pending_source(
+            &scope,
+            &runtime.inner.input_evidence_budget,
+            id,
+            runtime.now(),
+        )
+        .unwrap()
+    };
+    let selected = &active_message_ids[0];
+    assert!(matches!(qualify(selected), PendingSourceRead::Verified(_)));
+    assert!(matches!(qualify(selected), PendingSourceRead::Verified(_)));
+    for id in active_message_ids[1..].iter().chain(&cancelled_message_ids) {
+        assert!(matches!(
+            qualify(id),
+            PendingSourceRead::Rejected(PendingSourceFailure::RequiredTimerProtocol, _)
+        ));
+        assert_eq!(
+            db.queue_entries().latest(id).unwrap().unwrap().status,
+            QueueEntryStatus::Queued
+        );
+    }
+    assert!(db
         .timers()
         .pending_wake(&cancelled_timer.id)
         .unwrap()
         .is_none());
-    assert_eq!(runtime.agent_state().await.unwrap().pending, 1);
 
     let recovered_again = make_runtime();
     let wake_again = recovered_again
@@ -2874,8 +2859,11 @@ async fn recovery_normalizes_legacy_timer_backlog_idempotently() {
         .pending_wake(&active_timer.id)
         .unwrap()
         .unwrap();
-    assert_eq!(wake_again.message_id, wake.message_id);
-    assert_eq!(recovered_again.agent_state().await.unwrap().pending, 1);
+    assert_eq!(&wake_again.message_id, selected);
+    assert_eq!(
+        recovered_again.agent_state().await.unwrap().pending,
+        messages.len()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -2935,16 +2923,15 @@ async fn recovery_reactivates_incorporated_wake_for_restored_timer_message() {
         .unwrap()
     };
 
-    // First bootstrap records the pending wake for the queued timer message.
+    // The queue-only source is first qualified when selected.
     let runtime = make_runtime();
     let wake = runtime
         .inner
         .runtime_db
         .timers()
         .pending_wake(&timer.id)
-        .unwrap()
         .unwrap();
-    assert_eq!(wake.message_id, message.id);
+    assert!(wake.is_none());
 
     // Use the actual Queue claim/whole ACK; a raw Wake status update cannot
     // stand in for its scheduling alias and original pending disposition.

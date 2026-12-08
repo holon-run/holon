@@ -4844,7 +4844,9 @@ WITH sources AS (
              AND COALESCE(json_extract(src,'$.delivery_surface')='runtime_system',0)
              AND COALESCE(json_extract(src,'$.admission_context')='runtime_owned',0)
              AS runtime_followup,
-           COALESCE(json_extract(src,'$.authority_class')='operator_instruction',0)
+           COALESCE(COALESCE(json_extract(src,'$.authority_class'),
+                             json_extract(src,'$.trust'))
+                    IN ('operator_instruction','trusted_operator'),0)
              AS operator_label,
            CASE WHEN json_extract(src,'$.origin.kind')='system'
                 THEN json_extract(src,'$.origin.subsystem') END AS subsystem

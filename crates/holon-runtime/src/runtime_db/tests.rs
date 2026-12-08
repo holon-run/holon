@@ -4950,6 +4950,7 @@ INSERT INTO queue_entries (
         RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
         {
             let connection = open_connection(&db_path)?;
+            crate::runtime_db::migrations::rewind_queue_disposition_schema_for_test(&connection)?;
             connection.execute_batch(
                 r#"
 CREATE TABLE working_memory_deltas (
@@ -5004,7 +5005,7 @@ CREATE TABLE storage_domains (
                 ),
             )?;
             connection.execute(
-                "DELETE FROM schema_migrations WHERE version IN (14, ?1)",
+                "DELETE FROM schema_migrations WHERE version=14 OR version>=?1",
                 [crate::runtime_db::migrations::STORAGE_DOMAINS_RETIREMENT_VERSION],
             )?;
         }

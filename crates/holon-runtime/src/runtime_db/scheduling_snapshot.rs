@@ -59,11 +59,11 @@ pub(crate) use writes::ExternalTriggerWriterObservation;
 pub(crate) use writes::{
     prepare_bootstrap_wake_normalization_tx, prepare_existing_scheduling_maintenance_tx,
     prepare_original_scheduling_cleanup_tx, prepare_scheduling_write_tx,
-    prepare_scheduling_write_with_memory_budget_tx, register_existing_scheduling_cleanup_tx,
-    register_existing_scheduling_maintenance_tx, register_scheduling_writes_tx,
-    register_scheduling_writes_with_memory_budget_tx, reserve_scheduling_write_keys_tx,
-    CommittedSchedulingFacts, ExistingSchedulingMaintenanceProof, SchedulingMaintenanceAck,
-    SchedulingScopeInvalidation, SchedulingWriteProof,
+    prepare_scheduling_write_with_memory_budget_tx, prepare_selected_wake_normalization_tx,
+    register_existing_scheduling_cleanup_tx, register_existing_scheduling_maintenance_tx,
+    register_scheduling_writes_tx, register_scheduling_writes_with_memory_budget_tx,
+    reserve_scheduling_write_keys_tx, CommittedSchedulingFacts, ExistingSchedulingMaintenanceProof,
+    SchedulingMaintenanceAck, SchedulingScopeInvalidation, SchedulingWriteProof,
 };
 
 const MAX_RECORDS: usize = 65_536;

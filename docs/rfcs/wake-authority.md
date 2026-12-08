@@ -69,8 +69,10 @@ unavailable. The scheduler proves the selected input before delivery. This
 does not remove evidence required by an already-started execution, an
 independently owned task or wait, or pending external side-effect recovery.
 
-Only an `OperatorPrompt`, `ChannelEvent`, or contentful `WebhookEvent` or
-`CallbackEvent` can be delivered without an optional structured link. This
+Only an `OperatorPrompt`, `ChannelEvent`, or contentful `WebhookEvent` can
+be delivered without an optional structured link. A `CallbackEvent` with
+an unprovable required binding is quarantined: callback admission does
+not independently authorize plain delivery. Plain delivery
 requires proof of the original source, body, current owner and incarnation,
 and independent admission. Delivery preserves the original authority and
 body, drops the unusable continuation and reply route, and attaches a separate
@@ -78,6 +80,12 @@ body, drops the unusable continuation and reply route, and attaches a separate
 focus, settle a task, or authorize a side-effect replay. A contentless
 timer/system signal only prompts a scheduler recheck; loss of a required
 binding is not grounds for plain delivery.
+
+An unclaimed legacy timer tick that has no independent recovery obligation
+is checked only when selected. The scheduler may reconstruct its first Wake
+from the canonical legacy source and current Timer state; modern fires must
+already have their exact Wake. A dead-lettered timer input cannot consume a
+Wake, but retiring that Wake must not settle an independent wait or execution.
 
 A proven unusable source or required binding quarantines the selected entry
 without model delivery. A proven ownership mismatch takes precedence and is

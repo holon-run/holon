@@ -235,6 +235,20 @@ fn upgraded_database_uses_canonical_input_after_retired_objects_are_removed() ->
             fault: None,
             brief_evidence: vec![brief.clone()],
         })?;
+    // This case reads operator history, not the pending dispatch queue.
+    db.transaction(|tx| {
+        upsert_queue_entry_tx(
+            tx,
+            &QueueEntryRecord {
+                message_id: operator.id.clone(),
+                agent_id: operator.agent_id.clone(),
+                priority: operator.priority.clone(),
+                status: QueueEntryStatus::Processed,
+                created_at: operator.created_at,
+                updated_at: operator.created_at,
+            },
+        )
+    })?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     write_tool(&db, &ledger, &tool)?;
     let cases = [
@@ -264,26 +278,13 @@ fn upgraded_database_uses_canonical_input_after_retired_objects_are_removed() ->
     let recovery = reopened.recover_interrupted_runtime_state_at_startup()?;
     assert_eq!(recovery.daemon_restart_turns, 1);
     let historical_key = Key::new(Family::Message, &historical_message.id);
-    let history = current(reopened.transaction(|tx| {
-        load_input_evidence_snapshot_tx(
-            tx,
-            &scope(),
-            &request(InputWindowSelector::TrustedOperator, 2),
-        )
-    })?)
-    .resident
-    .capture()?;
-    let historical_record = history
-        .lookup(&historical_key)?
-        .context("missing historical operator input after DROP and reopen")?;
-    let PreparedInputEvidence::Message(source) = &historical_record.record else {
-        panic!("historical operator input has the wrong family");
-    };
-    assert_eq!(source.body, historical_message.body);
-
+    // Interrupted input belongs to the exact recovery read, not the
+    // opportunistic operator history window.
     let mut recovery_policy = request(InputWindowSelector::TrustedOperator, 0);
     recovery_policy.windows.clear();
-    recovery_policy.mandatory_roots.insert(historical_key);
+    recovery_policy
+        .mandatory_roots
+        .insert(historical_key.clone());
     recovery_policy
         .interrupted_sources
         .insert(historical_message.id.clone());
@@ -293,6 +294,13 @@ fn upgraded_database_uses_canonical_input_after_retired_objects_are_removed() ->
     )
     .resident
     .capture_for_request(&recovery_policy)?;
+    let historical_record = historical_recovery
+        .lookup(&historical_key)?
+        .context("missing historical operator input after DROP and reopen")?;
+    let PreparedInputEvidence::Message(source) = &historical_record.record else {
+        panic!("historical operator input has the wrong family");
+    };
+    assert_eq!(source.body, historical_message.body);
     assert_eq!(
         historical_recovery.execution_predecessor_candidates(source, &historical_turn.turn_id)?,
         vec![&historical_attempt],
@@ -3575,7 +3583,7 @@ fn nullable_hash_fixed_messages_validate_original_pretty_bytes_before_first_alia
     use crate::runtime_db::repositories::upsert_queue_entry_tx;
     use crate::types::{QueueEntryRecord, QueueEntryStatus};
     let (_directory, db) = legacy(|tx| {
-        for id in ["nullable-bad", "nullable-good"] {
+        for id in ["nullable-first", "nullable-last"] {
             let mut input = message(id);
             input.body = MessageBody::Text {
                 text: "before".into(),
@@ -3594,44 +3602,47 @@ fn nullable_hash_fixed_messages_validate_original_pretty_bytes_before_first_alia
                     message_id: id.into(),
                     agent_id: "agent-a".into(),
                     priority: Priority::Normal,
-                    status: QueueEntryStatus::Queued,
+                    status: QueueEntryStatus::Processed,
                     created_at: time(),
                     updated_at: time(),
                 },
             )?;
         }
-        let mut state = AgentState::new("agent-a");
-        state.pending = 2;
-        upsert_agent_state_tx(tx, &state)
+        Ok(())
     })?;
-    let good = Key::new(Family::Message, "nullable-good");
-    let bad = Key::new(Family::Message, "nullable-bad");
+    let keys = ["nullable-first", "nullable-last"].map(|id| Key::new(Family::Message, id));
+    let originals = db.transaction(|tx| {
+        keys.iter()
+            .map(|key| payload_on(tx, "agent-a", key)?.context("missing original legacy bytes"))
+            .collect::<Result<Vec<_>>>()
+    })?;
+    // The upgrade boundary qualifies only the newest operator-history item,
+    // even if a later request asks for a wider window.
     let snapshot = current(db.transaction(|tx| {
         prepare_input_evidence_snapshot_tx(
             tx,
             &scope(),
-            &request(InputWindowSelector::TrustedOperator, 1),
+            &request(InputWindowSelector::TrustedOperator, keys.len()),
         )
     })?);
     let captured = snapshot.resident.capture()?;
     assert_eq!(captured.records.len(), 1);
-    assert_eq!(captured.records[0].locator.key, good);
-    let original_good = db
-        .transaction(|tx| payload_on(tx, "agent-a", &good))?
-        .unwrap();
+    assert_eq!(captured.records[0].locator.key, keys[1]);
     assert_eq!(
         captured.records[0].locator.content_digest,
-        bytes_digest(original_good.as_bytes())
+        bytes_digest(originals[1].as_bytes())
     );
-    assert_eq!(
-        db.transaction(|tx| canonical_input::revision_on(tx, &scope(), &bad))?,
-        Some(1)
-    );
-    assert_eq!(
-        db.transaction(|tx| payload_on(tx, "agent-a", &good))?
-            .as_deref(),
-        Some(original_good.as_str())
-    );
+    db.transaction(|tx| {
+        assert_eq!(
+            canonical_input::revision_on(tx, &scope(), &keys[1])?,
+            Some(1)
+        );
+        assert_eq!(canonical_input::revision_on(tx, &scope(), &keys[0])?, None);
+        for (key, original) in keys.iter().zip(&originals) {
+            assert_eq!(payload_on(tx, "agent-a", key)?.as_ref(), Some(original));
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
