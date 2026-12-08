@@ -1270,24 +1270,7 @@ impl RuntimeHandle {
 }
 
 fn task_transition_error_is_retryable_conflict(error: &anyhow::Error) -> bool {
-    if crate::runtime_db::retryable_state_transition_conflict(error).is_some() {
-        return true;
-    }
-    if crate::runtime_db::persistence_certainty(error)
-        != Some(crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted)
-    {
-        return false;
-    }
-    matches!(
-        error
-            .chain()
-            .find_map(|source| source
-                .downcast_ref::<crate::runtime_db::task_snapshot::TaskSnapshotError>()),
-        Some(
-            crate::runtime_db::task_snapshot::TaskSnapshotError::CanonicalChanged(_)
-                | crate::runtime_db::task_snapshot::TaskSnapshotError::RevisionMismatch { .. }
-        )
-    )
+    super::versioned_domain::is_retryable_domain_conflict(error, |drift| drift.task)
 }
 
 fn should_emit_task_result_brief(task: &TaskRecord) -> bool {

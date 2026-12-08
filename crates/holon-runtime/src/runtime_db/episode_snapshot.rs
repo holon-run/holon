@@ -119,7 +119,13 @@ pub(crate) fn load_episode_memory_snapshot_in(
     recent_limit: usize,
     witness: Option<(&EpisodeMemoryKey, &str, &EpisodeMemoryInvocation)>,
 ) -> Result<EpisodeMemoryBootstrapSnapshot> {
-    load_episode_memory_snapshot_inner(connection, scope, recent_limit, witness, false)
+    load_episode_memory_snapshot_inner(
+        connection,
+        scope,
+        recent_limit,
+        witness,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+    )
 }
 /// Bounded read by an already accepted original input receipt. It grants no new
 /// Episode writer or activation permission to a Deleting identity.
@@ -128,14 +134,20 @@ pub(crate) fn load_episode_memory_for_input_recovery_in(
     scope: &EpisodeMemoryLoadScope,
     recent_limit: usize,
 ) -> Result<EpisodeMemoryBootstrapSnapshot> {
-    load_episode_memory_snapshot_inner(connection, scope, recent_limit, None, true)
+    load_episode_memory_snapshot_inner(
+        connection,
+        scope,
+        recent_limit,
+        None,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery,
+    )
 }
 fn load_episode_memory_snapshot_inner(
     connection: &Connection,
     scope: &EpisodeMemoryLoadScope,
     recent_limit: usize,
     witness: Option<(&EpisodeMemoryKey, &str, &EpisodeMemoryInvocation)>,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
 ) -> Result<EpisodeMemoryBootstrapSnapshot> {
     ensure!(
         !scope.agent_id.is_empty() && scope.identity_incarnation > 0,
@@ -155,9 +167,7 @@ fn load_episode_memory_snapshot_inner(
         None
     };
     let Some(identity) = identity.filter(|identity| {
-        identity.incarnation == scope.identity_incarnation
-            && (identity.status == AgentRegistryStatus::Active
-                || (original_recovery && identity.status == AgentRegistryStatus::Deleting))
+        identity.incarnation == scope.identity_incarnation && liveness.accepts(identity.status)
     }) else {
         return Ok(EpisodeMemoryBootstrapSnapshot::Retired {
             requested_scope: scope.clone(),

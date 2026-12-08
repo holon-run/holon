@@ -32,7 +32,7 @@ pub(super) fn finish_snapshot_tx(
         request.capture.terminal_limit <= TASK_TERMINAL_WINDOW,
         "Task terminal request exceeds fixed maximum"
     );
-    let facts = scope_facts(tx, scope, proof.original_recovery)?
+    let facts = scope_facts(tx, scope, proof.liveness)?
         .context("Task incremental finalizer scope retired")?;
     let seed = binding(tx, scope)?;
 

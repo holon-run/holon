@@ -21,6 +21,7 @@ use crate::runtime::{
     resident_input_evidence::InputEvidenceScope,
     resident_scheduling::SchedulingCaptureRequest,
     resident_work::{WorkCaptureRequest, WorkFamily, WorkKey},
+    versioned_domain::{ScopeLiveness, SnapshotLoadAccess},
     SchedulerReadDomains,
 };
 use crate::types::{AgentIdentityRecord, OperatorNotificationRecord};
@@ -37,7 +38,7 @@ pub(crate) fn prepare_tx(
     scope: &InputEvidenceScope,
     ledger: &InputEvidenceBudgetLedger,
 ) -> Result<ColdSummaryRead> {
-    snapshot_tx(tx, scope, ledger, true)
+    snapshot_tx(tx, scope, ledger, SnapshotLoadAccess::PublishCoverage)
 }
 
 pub(crate) fn load_tx(
@@ -45,14 +46,14 @@ pub(crate) fn load_tx(
     scope: &InputEvidenceScope,
     ledger: &InputEvidenceBudgetLedger,
 ) -> Result<ColdSummaryRead> {
-    snapshot_tx(tx, scope, ledger, false)
+    snapshot_tx(tx, scope, ledger, SnapshotLoadAccess::ReadOnly)
 }
 
 fn snapshot_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     ledger: &InputEvidenceBudgetLedger,
-    prepare: bool,
+    access: SnapshotLoadAccess,
 ) -> Result<ColdSummaryRead> {
     let limits = ledger.limits();
     let records = usize::try_from(limits.record_limit)?;
@@ -62,11 +63,10 @@ fn snapshot_tx(
             .checked_add(limits.pending_per_agent_bytes)
             .context("cold Summary limit overflow")?,
     )?;
-    let scheduling = (if prepare {
-        prepare_cold_scheduling_query_tx
-    } else {
-        super::scheduling_snapshot::load_cold_scheduling_query_tx
-    })(
+    let scheduling = match access {
+        SnapshotLoadAccess::PublishCoverage => prepare_cold_scheduling_query_tx,
+        SnapshotLoadAccess::ReadOnly => super::scheduling_snapshot::load_cold_scheduling_query_tx,
+    }(
         tx,
         scope,
         &SchedulingDomainLoadRequest {
@@ -98,11 +98,14 @@ fn snapshot_tx(
         .context("cold Summary State missing")?;
     let mut work_request = WorkCaptureRequest::current();
     let task_request = crate::runtime::scheduler_task_request(&work_request, None, None)?;
-    let tasks = (if prepare {
-        super::task_snapshot::prepare_task_domain_snapshot_with_budget_tx
-    } else {
-        super::task_snapshot::load_task_domain_snapshot_with_budget_tx
-    })(
+    let tasks = match access {
+        SnapshotLoadAccess::PublishCoverage => {
+            super::task_snapshot::prepare_task_domain_snapshot_with_budget_tx
+        }
+        SnapshotLoadAccess::ReadOnly => {
+            super::task_snapshot::load_task_domain_snapshot_with_budget_tx
+        }
+    }(
         tx,
         scope,
         &super::task_snapshot::TaskDomainLoadRequest {
@@ -124,11 +127,12 @@ fn snapshot_tx(
     work_request
         .latest_result_work_ids
         .extend(state.current_work_item_id.clone());
-    let work = (if prepare {
-        super::work_snapshot::prepare_work_domain_snapshot_tx
-    } else {
-        super::work_snapshot::load_work_domain_snapshot_tx
-    })(
+    let work = match access {
+        SnapshotLoadAccess::PublishCoverage => {
+            super::work_snapshot::prepare_work_domain_snapshot_tx
+        }
+        SnapshotLoadAccess::ReadOnly => super::work_snapshot::load_work_domain_snapshot_tx,
+    }(
         tx,
         scope,
         &super::work_snapshot::WorkDomainLoadRequest {
@@ -159,16 +163,23 @@ fn snapshot_tx(
         byte_limit: bytes,
     };
     let scope_read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
-    let input = if prepare {
-        prepare_input_evidence_with_scope_read_tx(tx, scope, request.borrowed(), false, scope_read)
-    } else {
-        super::input_evidence_snapshot::load_input_evidence_with_scope_read_tx(
+    let input = match access {
+        SnapshotLoadAccess::PublishCoverage => prepare_input_evidence_with_scope_read_tx(
             tx,
             scope,
             request.borrowed(),
-            false,
+            ScopeLiveness::ActiveOnly,
             scope_read,
-        )
+        ),
+        SnapshotLoadAccess::ReadOnly => {
+            super::input_evidence_snapshot::load_input_evidence_with_scope_read_tx(
+                tx,
+                scope,
+                request.borrowed(),
+                ScopeLiveness::ActiveOnly,
+                scope_read,
+            )
+        }
     }?;
     let input = match input {
         InputEvidenceBootstrapSnapshot::Current(current) => current,

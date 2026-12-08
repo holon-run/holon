@@ -42,7 +42,8 @@ pub(crate) fn prepare_existing_scheduling_maintenance_tx<'tx, 'conn>(
     _request: &SchedulingDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
 ) -> Result<ExistingSchedulingMaintenanceProof<'tx, 'conn>> {
-    loader::scope_identity(tx, scope, true)?.context(SchedulingSnapshotError::RetiredScope)?;
+    loader::scope_identity(tx, scope, ScopeLiveness::ActiveOrDeletingRecovery)?
+        .context(SchedulingSnapshotError::RetiredScope)?;
     let current = loader::current(tx, scope)?;
     let mut targets = BTreeMap::new();
     let mut before = BTreeMap::new();
@@ -85,7 +86,7 @@ pub(crate) fn prepare_existing_scheduling_maintenance_tx<'tx, 'conn>(
             scope: scope.clone(),
             state_before: None,
             base_revision: current.as_ref().map_or(1, |c| c.revision),
-            original_recovery: true,
+            liveness: ScopeLiveness::ActiveOrDeletingRecovery,
             had_coverage: current.is_some(),
             before,
             ledger: ledger.clone(),
@@ -117,8 +118,12 @@ fn validate_actual(
         actual.iter().all(|key| proof.targets.contains_key(key)),
         "Scheduling maintenance actual footprint exceeds original targets"
     );
-    loader::scope_identity(tx, &proof.inner.scope, true)?
-        .context(SchedulingSnapshotError::RetiredScope)?;
+    loader::scope_identity(
+        tx,
+        &proof.inner.scope,
+        ScopeLiveness::ActiveOrDeletingRecovery,
+    )?
+    .context(SchedulingSnapshotError::RetiredScope)?;
     let current = loader::current(tx, &proof.inner.scope)?;
     ensure!(
         current.as_ref().map_or(1, |c| c.revision) == proof.inner.base_revision

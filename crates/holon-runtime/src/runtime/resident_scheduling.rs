@@ -345,9 +345,11 @@ pub(crate) struct CommittedSchedulingDelta {
 }
 #[derive(Debug)]
 pub(crate) struct ResidentSchedulingDomain {
-    scope: InputEvidenceScope,
-    coverage: SchedulingCoverage,
-    records: BTreeMap<SchedulingKey, Arc<QualifiedSchedulingFact>>,
+    domain: super::versioned_domain::VersionedDomain<
+        SchedulingKey,
+        QualifiedSchedulingFact,
+        SchedulingCoverage,
+    >,
     record_limit: usize,
     byte_limit: usize,
     budget: Option<InputEvidenceBudgetLedger>,
@@ -368,11 +370,9 @@ impl ResidentSchedulingDomain {
             _ => false,
         };
         ledger_matches
-            && self.scope == other.scope
             && self.record_limit == other.record_limit
             && self.byte_limit == other.byte_limit
-            && self.coverage == other.coverage
-            && self.records == other.records
+            && self.domain.same_core(&other.domain)
     }
 
     fn validate_bootstrap_header(
@@ -433,9 +433,12 @@ impl ResidentSchedulingDomain {
             );
         }
         let domain = Self {
-            scope,
-            coverage,
-            records: map,
+            domain: super::versioned_domain::VersionedDomain::new(
+                "Scheduling",
+                scope,
+                coverage,
+                map,
+            )?,
             record_limit,
             byte_limit,
             budget: None,
@@ -444,20 +447,20 @@ impl ResidentSchedulingDomain {
         Ok(domain)
     }
     pub(crate) fn scope(&self) -> &InputEvidenceScope {
-        &self.scope
+        self.domain.scope()
     }
     pub(crate) fn coverage(&self) -> &SchedulingCoverage {
-        &self.coverage
+        self.domain.coverage()
     }
     pub(super) fn active_default_trigger(&self) -> Result<Option<&ExternalTriggerRecord>> {
-        self.coverage
+        self.coverage()
             .active_default_trigger(|key| self.lookup(key).map(|record| record.map(AsRef::as_ref)))
     }
     #[cfg(test)]
     pub(crate) fn records_for_test(
         &self,
     ) -> impl ExactSizeIterator<Item = &Arc<QualifiedSchedulingFact>> {
-        self.records.values()
+        self.domain.records().values()
     }
     pub(crate) fn into_selected_install(
         self,
@@ -465,18 +468,19 @@ impl ResidentSchedulingDomain {
         SchedulingCoverage,
         Arc<BTreeMap<SchedulingKey, Arc<QualifiedSchedulingFact>>>,
     )> {
-        Ok((self.coverage, Arc::new(self.records)))
+        let (_, coverage, records) = self.domain.into_parts();
+        Ok((coverage, Arc::new(records)))
     }
     pub(crate) fn with_budget(mut self, budget: InputEvidenceBudgetLedger) -> Result<Self> {
         self.budget = Some(budget);
         Ok(self)
     }
     fn optional_pruned(&self, key: &SchedulingKey) -> bool {
-        self.coverage.availability(key) == Some(SchedulingAvailability::Pruned)
-            && !self.coverage.required_keys.contains(key)
-            && !self.coverage.active_timers.contains(key)
-            && !self.coverage.pending_wakes.contains(key)
-            && !self.coverage.active_triggers.contains(key)
+        self.coverage().availability(key) == Some(SchedulingAvailability::Pruned)
+            && !self.coverage().required_keys.contains(key)
+            && !self.coverage().active_timers.contains(key)
+            && !self.coverage().pending_wakes.contains(key)
+            && !self.coverage().active_triggers.contains(key)
     }
     fn required_closure(
         &self,
@@ -485,7 +489,7 @@ impl ResidentSchedulingDomain {
         let optional_pruned = |key: &SchedulingKey| self.optional_pruned(key);
         // Only Timer parents can be added. Walk the immutable fact map rather
         // than cloning every selected key to permit insertion into the set.
-        for key in self.records.keys() {
+        for key in self.domain.records().keys() {
             if !keys.contains(key) || optional_pruned(key) {
                 continue;
             }
@@ -507,7 +511,8 @@ impl ResidentSchedulingDomain {
             self.lookup(key)?;
         }
         for record in self
-            .records
+            .domain
+            .records()
             .values()
             .filter(|r| keys.contains(&r.locator.key))
         {
@@ -524,7 +529,7 @@ impl ResidentSchedulingDomain {
         Ok(keys)
     }
     fn lookup(&self, key: &SchedulingKey) -> Result<Option<&Arc<QualifiedSchedulingFact>>> {
-        match self.coverage.availability(key) {
+        match self.coverage().availability(key) {
             Some(SchedulingAvailability::Absent) => Ok(None),
             Some(SchedulingAvailability::Pruned) => {
                 Err(SchedulingReadError::Pruned(key.clone()).into())
@@ -532,21 +537,22 @@ impl ResidentSchedulingDomain {
             Some(SchedulingAvailability::HistoricalUnavailable) => {
                 Err(SchedulingReadError::HistoricalUnavailable(key.clone()).into())
             }
-            Some(SchedulingAvailability::Present) if self.records.contains_key(key) => {
-                Ok(self.records.get(key))
+            Some(SchedulingAvailability::Present) if self.domain.records().contains_key(key) => {
+                Ok(self.domain.records().get(key))
             }
             _ => Err(SchedulingReadError::NeedsPreparation(key.clone()).into()),
         }
     }
     fn validate(&self) -> Result<()> {
-        let ordered = self
-            .coverage
+        let coverage = self.coverage();
+        let records = self.domain.records();
+        let ordered = coverage
             .observations
             .windows(2)
             .all(|pair| pair[0].key <= pair[1].key);
         let mut previous = None;
         let mut unique = BTreeSet::new();
-        for o in &self.coverage.observations {
+        for o in &coverage.observations {
             let distinct = if ordered {
                 let distinct = previous != Some(&o.key);
                 previous = Some(&o.key);
@@ -556,67 +562,64 @@ impl ResidentSchedulingDomain {
             };
             ensure!(distinct, "duplicate Scheduling observation");
             ensure!(
-                self.records.contains_key(&o.key)
-                    == (o.availability == SchedulingAvailability::Present),
+                records.contains_key(&o.key) == (o.availability == SchedulingAvailability::Present),
                 "Scheduling availability/body mismatch"
             );
         }
         ensure!(
-            self.records
+            records
                 .keys()
-                .all(|k| self.coverage.availability(k) == Some(SchedulingAvailability::Present)),
+                .all(|k| coverage.availability(k) == Some(SchedulingAvailability::Present)),
             "Scheduling body lacks selected observation"
         );
         let mut wake_timers = BTreeSet::new();
-        for key in self
-            .coverage
+        for key in coverage
             .active_timers
             .iter()
-            .chain(&self.coverage.pending_wakes)
-            .chain(&self.coverage.active_triggers)
+            .chain(&coverage.pending_wakes)
+            .chain(&coverage.active_triggers)
         {
             let record = self
                 .lookup(key)?
                 .context("complete live Scheduling body missing")?;
             let valid = match &record.fact {
                 CanonicalSchedulingFact::Timer(x) => {
-                    self.coverage.active_timers.contains(key) && x.status.is_live()
+                    coverage.active_timers.contains(key) && x.status.is_live()
                 }
                 CanonicalSchedulingFact::TimerWake(x) => {
-                    self.coverage.pending_wakes.contains(key)
+                    coverage.pending_wakes.contains(key)
                         && x.status == SchedulingWakeStatus::Pending
                         && wake_timers.insert(&x.timer_id)
                 }
                 CanonicalSchedulingFact::ExternalTrigger(x) => {
-                    self.coverage.active_triggers.contains(key)
+                    coverage.active_triggers.contains(key)
                         && x.status == crate::types::ExternalTriggerStatus::Active
                 }
             };
             ensure!(valid, "complete live Scheduling index/body mismatch");
         }
         ensure!(
-            self.coverage.active_triggers.len() <= 1,
+            coverage.active_triggers.len() <= 1,
             "duplicate active Trigger default"
         );
-        self.coverage
-            .visit_roots(true, 0, &self.coverage.required_keys, |key| {
-                if let Some(record) = self.lookup(key)? {
-                    if let CanonicalSchedulingFact::TimerWake(wake) = &record.fact {
-                        let parent = self
-                            .lookup(&SchedulingKey::new(SchedulingFamily::Timer, &wake.timer_id))?
-                            .context("Scheduling Wake has no qualified Timer body")?;
-                        ensure!(
-                            matches!(&parent.fact, CanonicalSchedulingFact::Timer(timer) if timer.id == wake.timer_id),
-                            "Scheduling Wake parent family differs"
-                        );
-                    }
+        coverage.visit_roots(true, 0, &coverage.required_keys, |key| {
+            if let Some(record) = self.lookup(key)? {
+                if let CanonicalSchedulingFact::TimerWake(wake) = &record.fact {
+                    let parent = self
+                        .lookup(&SchedulingKey::new(SchedulingFamily::Timer, &wake.timer_id))?
+                        .context("Scheduling Wake has no qualified Timer body")?;
+                    ensure!(
+                        matches!(&parent.fact, CanonicalSchedulingFact::Timer(timer) if timer.id == wake.timer_id),
+                        "Scheduling Wake parent family differs"
+                    );
                 }
-                Ok(())
-            })?;
-        for (family, history) in &self.coverage.history {
+            }
+            Ok(())
+        })?;
+        for (family, history) in &coverage.history {
             for key in history.keys.iter().chain(&history.loaded_keys) {
                 ensure!(*family == key.family, "Scheduling history family differs");
-                if self.coverage.availability(key) != Some(SchedulingAvailability::Pruned) {
+                if coverage.availability(key) != Some(SchedulingAvailability::Pruned) {
                     self.lookup(key)?;
                 }
             }
@@ -624,21 +627,21 @@ impl ResidentSchedulingDomain {
         Ok(())
     }
     pub(crate) fn with_committed(&self, delta: &CommittedSchedulingDelta) -> Result<Self> {
-        ensure!(
-            delta.scope == self.scope
-                && delta.revision == delta.coverage.revision
-                && delta.revision >= delta.base_revision,
-            "Scheduling delta namespace/revision differs"
-        );
-        ensure!(
-            delta.base_revision == self.coverage.revision,
-            SchedulingReadError::RevisionMismatch
-        );
+        self.domain.validate_delta_header(
+            "Scheduling",
+            &delta.scope,
+            self.coverage().revision,
+            delta.base_revision,
+            delta.revision,
+            delta.coverage.revision,
+            |_, _| SchedulingReadError::RevisionMismatch.into(),
+        )?;
         let records = delta
             .records
             .values()
             .map(|r| {
-                self.records
+                self.domain
+                    .records()
                     .get(&r.locator.key)
                     .filter(|old| {
                         old.locator.scope == r.locator.scope
@@ -651,7 +654,7 @@ impl ResidentSchedulingDomain {
             })
             .collect();
         let mut next = Self::bootstrap(
-            self.scope.clone(),
+            self.scope().clone(),
             delta.coverage.clone(),
             records,
             self.record_limit,
@@ -667,7 +670,7 @@ impl ResidentSchedulingDomain {
         for key in &request.required_keys {
             self.lookup(key)?;
         }
-        self.coverage.visit_roots(request.include_live, request.history_limit, &request.required_keys, |key| {
+        self.coverage().visit_roots(request.include_live, request.history_limit, &request.required_keys, |key| {
             if self.optional_pruned(key) { return Ok(()); }
             if let Some(record) = self.lookup(key)? {
                 if let CanonicalSchedulingFact::TimerWake(wake) = &record.fact {
@@ -683,17 +686,21 @@ impl ResidentSchedulingDomain {
         for key in &request.required_keys {
             self.lookup(key)?;
         }
-        let selected = self.required_closure(self.coverage.roots(
+        let selected = self.required_closure(self.coverage().roots(
             request.include_live,
             request.history_limit,
             &request.required_keys,
         )?)?;
         let mut records = Vec::with_capacity(selected.len());
-        records.extend(selected.iter().filter_map(|k| self.records.get(k).cloned()));
+        records.extend(
+            selected
+                .iter()
+                .filter_map(|k| self.domain.records().get(k).cloned()),
+        );
         let coverage =
-            capture_coverage::clone_selected_coverage(&self.coverage, request, &selected)?;
+            capture_coverage::clone_selected_coverage(self.coverage(), request, &selected)?;
         Ok(CapturedScheduling {
-            scope: self.scope.clone(),
+            scope: self.scope().clone(),
             revision: coverage.revision,
             coverage,
             records,

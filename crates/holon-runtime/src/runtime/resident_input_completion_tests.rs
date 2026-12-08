@@ -223,7 +223,7 @@ fn newly_committed_completion_head_reuses_its_resident_strict_closure() {
         .unwrap()
         .unwrap();
     assert!(!resident
-        .coverage
+        .coverage()
         .selected_completion_brief_ids
         .contains("new-head"));
     assert!(resident
@@ -232,7 +232,7 @@ fn newly_committed_completion_head_reuses_its_resident_strict_closure() {
     assert!(!original
         .preparation_request_is_covered(&request("new-head"))
         .unwrap());
-    let mut window_coverage = resident.coverage.clone();
+    let mut window_coverage = resident.coverage().clone();
     window_coverage.mandatory_roots.clear();
     window_coverage.windows.push(InputWindowCoverage {
         selector: InputWindowSelector::RecentBriefs,
@@ -262,7 +262,7 @@ fn newly_committed_completion_head_reuses_its_resident_strict_closure() {
     assert!(original.capture_for_request(&request("new-head")).is_err());
 
     // Even a resident head cannot hide a missing strict descendant.
-    resident.records.remove(&source.locator.key);
+    resident.domain.records_mut().remove(&source.locator.key);
     let error = resident
         .capture_for_request(&request("new-head"))
         .unwrap_err();
@@ -286,7 +286,10 @@ fn newly_selected_head_cannot_borrow_another_heads_source_absence() {
     .unwrap();
     let other = self::head("new-head");
     // An extra candidate is not an owning path or an absence observation.
-    resident.records.insert(other.locator.key.clone(), other);
+    resident
+        .domain
+        .records_mut()
+        .insert(other.locator.key.clone(), other);
     assert!(!resident
         .preparation_request_is_covered(&request("new-head"))
         .unwrap());

@@ -37,7 +37,7 @@ pub(crate) struct TaskWriteProof {
     scope: InputEvidenceScope,
     base_revision: u64,
     before: BTreeMap<TaskKey, Option<StoredTask>>,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
 }
 impl TaskWriteProof {
     /// Only the already qualified pre-SQL body. New/absent keys cannot authorize Stop.
@@ -119,7 +119,7 @@ impl PreparedTaskDefer {
         base: &ResidentTaskDomain,
         request: &TaskDomainLoadRequest,
     ) -> Result<Option<Self>> {
-        if proof.original_recovery
+        if proof.liveness.allows_deleting_recovery()
             || base.scope() != &proof.scope
             || base.coverage().revision != proof.base_revision
             || request.query != Default::default()
@@ -266,7 +266,12 @@ pub(crate) fn prepare_task_write_tx(
     scope: &InputEvidenceScope,
     keys: &BTreeSet<TaskKey>,
 ) -> Result<TaskWriteProof> {
-    prepare(tx, scope, keys, false)
+    prepare(
+        tx,
+        scope,
+        keys,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+    )
 }
 /// Same-incarnation cleanup only; every target already exists and is qualified.
 pub(crate) fn prepare_original_task_cleanup_tx(
@@ -274,16 +279,21 @@ pub(crate) fn prepare_original_task_cleanup_tx(
     scope: &InputEvidenceScope,
     keys: &BTreeSet<TaskKey>,
 ) -> Result<TaskWriteProof> {
-    prepare(tx, scope, keys, true)
+    prepare(
+        tx,
+        scope,
+        keys,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery,
+    )
 }
 fn prepare(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     keys: &BTreeSet<TaskKey>,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
 ) -> Result<TaskWriteProof> {
     ensure!(
-        scope_facts(tx, scope, original_recovery)?.is_some(),
+        scope_facts(tx, scope, liveness)?.is_some(),
         "Task write scope retired"
     );
     let seed = binding(tx, scope)?;
@@ -307,7 +317,7 @@ fn prepare(
                 "known Task target has no canonical body"
             );
         }
-        if original_recovery {
+        if liveness.allows_deleting_recovery() {
             ensure!(
                 stored.is_some(),
                 "original Task cleanup cannot admit a new key"
@@ -319,7 +329,7 @@ fn prepare(
         scope: scope.clone(),
         base_revision: current_revision(tx, scope)?.unwrap_or(1),
         before,
-        original_recovery,
+        liveness,
     })
 }
 #[cfg(test)]
@@ -332,7 +342,7 @@ pub(crate) fn preflight_task_write_snapshot_tx(
         current_revision(tx, &proof.scope)?.unwrap_or(1) == proof.base_revision,
         "Task proof base changed"
     );
-    preflight_original(tx, &proof.scope, request, proof.original_recovery)
+    preflight_original(tx, &proof.scope, request, proof.liveness)
 }
 /// Preflight in the original read-only view precedes business SQL.
 pub(crate) fn preflight_task_write_snapshot_with_budget_tx(
@@ -345,13 +355,7 @@ pub(crate) fn preflight_task_write_snapshot_with_budget_tx(
         current_revision(tx, &proof.scope)?.unwrap_or(1) == proof.base_revision,
         "Task proof base changed"
     );
-    loader::preflight_original_with_budget(
-        tx,
-        &proof.scope,
-        request,
-        proof.original_recovery,
-        budget,
-    )
+    loader::preflight_original_with_budget(tx, &proof.scope, request, proof.liveness, budget)
 }
 
 /// Dynamic short re-verification for a prepared reader baseline. Adoption
@@ -400,7 +404,7 @@ pub(crate) fn adopt_task_write_baseline_tx(
     if !same_coverage {
         return Ok(None);
     }
-    let Some(facts) = scope_facts(tx, &proof.scope, proof.original_recovery)? else {
+    let Some(facts) = scope_facts(tx, &proof.scope, proof.liveness)? else {
         return Ok(None);
     };
     // Roots and the qualified namespace are re-observed from the actual write
@@ -564,8 +568,8 @@ fn register_task_writes_inner(
 ) -> Result<CommittedTaskFacts> {
     let mut finalize_stage = crate::diagnostics::attribution::TASK_WRITE_DELTA_FINALIZE.start();
     finalize_stage.rows(actual_final_keys.len());
-    let facts = scope_facts(tx, &proof.scope, proof.original_recovery)?
-        .context("Task finalizer scope retired")?;
+    let facts =
+        scope_facts(tx, &proof.scope, proof.liveness)?.context("Task finalizer scope retired")?;
     ensure!(
         facts.state.as_deref() == Some(final_state) && final_state.id == proof.scope.agent_id,
         "Task finalizer requires actual final canonical State"
@@ -661,12 +665,12 @@ fn register_task_writes_inner(
                 tx,
                 &proof.scope,
                 request,
-                proof.original_recovery,
+                proof.liveness,
                 Some(budget),
                 inserted,
                 result,
             )?,
-            None => publish_original(tx, &proof.scope, request, proof.original_recovery)?,
+            None => publish_original(tx, &proof.scope, request, proof.liveness)?,
         }
     }
     .require_current()?;
@@ -754,7 +758,7 @@ impl TaskWriteProof {
     /// cannot grant a fresh transaction authority over a successor identity.
     pub(crate) fn validate_task_stop_scope_tx(&self, tx: &Transaction<'_>) -> Result<()> {
         super::maintenance::require_existing_maintenance_scope_tx(tx, &self.scope)?;
-        if !self.original_recovery {
+        if !self.liveness.allows_deleting_recovery() {
             let active: bool = tx.query_row(
                 "SELECT status='active' FROM agent_identities WHERE agent_id=?1",
                 [&self.scope.agent_id],
@@ -776,6 +780,6 @@ pub(super) fn original_result_cleanup_proof(
         scope,
         base_revision,
         before,
-        original_recovery: true,
+        liveness: crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery,
     }
 }

@@ -68,8 +68,12 @@ impl StartupSchedulingMaterial {
                         "startup Scheduling current reservation differs"
                     );
                     Some(Arc::new(
-                        loader::scope_identity(tx, scope, false)?
-                            .context(SchedulingSnapshotError::RetiredScope)?,
+                        loader::scope_identity(
+                            tx,
+                            scope,
+                            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+                        )?
+                        .context(SchedulingSnapshotError::RetiredScope)?,
                     ))
                 }
                 StartupInputRecoveryScope::Retired {

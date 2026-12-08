@@ -1077,9 +1077,14 @@ fn original_read_only_fixed_task_preflight_authorizes_output_without_current_tas
             .require_current()?;
         assert!(task_alias(tx)?.is_none());
         let load = request(&ledger)?;
-        let preflight =
-            loader::preflight_original_with_budget(tx, &scope(), &load.load, false, &ledger)?
-                .require_current()?;
+        let preflight = loader::preflight_original_with_budget(
+            tx,
+            &scope(),
+            &load.load,
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+            &ledger,
+        )?
+        .require_current()?;
         let captured = preflight.resident.capture_query(&load.query)?;
         let fact = captured
             .lookup(&TaskKey::new(TaskFamily::Task, TASK))?

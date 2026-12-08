@@ -1332,8 +1332,7 @@ pub(crate) fn prepare_input_evidence_snapshot_tx(
         tx,
         scope,
         request,
-        true,
-        false,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
         None,
         prepare_attribution::Source::Bootstrap,
     )
@@ -1349,8 +1348,7 @@ pub(crate) fn load_input_evidence_snapshot_tx(
         tx,
         scope,
         request,
-        false,
-        false,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
         None,
         prepare_attribution::Source::Bootstrap,
     )
@@ -1367,8 +1365,7 @@ pub(crate) fn prepare_original_input_recovery_snapshot_tx(
         tx,
         scope,
         request,
-        true,
-        true,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery,
         None,
         prepare_attribution::Source::ValidatedRecovery,
     )
@@ -1377,91 +1374,56 @@ pub(crate) fn prepare_input_evidence_with_scope_read_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: InputEvidenceLoadRequestView<'_>,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
     read: ContextScopeRead<'_>,
 ) -> Result<InputEvidenceBootstrapSnapshot> {
-    let source = if original_recovery {
+    let source = if liveness.allows_deleting_recovery() {
         prepare_attribution::Source::ValidatedRecovery
     } else {
         prepare_attribution::Source::Generic
     };
-    snapshot_request_tx(
-        tx,
-        scope,
-        request,
-        true,
-        original_recovery,
-        Some(read),
-        source,
-    )
+    snapshot_request_tx(tx, scope, request, liveness, Some(read), source)
 }
 pub(crate) fn load_input_evidence_with_scope_read_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: InputEvidenceLoadRequestView<'_>,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
     read: ContextScopeRead<'_>,
 ) -> Result<InputEvidenceBootstrapSnapshot> {
-    let source = if original_recovery {
+    let source = if liveness.allows_deleting_recovery() {
         prepare_attribution::Source::ValidatedRecovery
     } else {
         prepare_attribution::Source::Generic
     };
-    snapshot_request_tx(
-        tx,
-        scope,
-        request,
-        false,
-        original_recovery,
-        Some(read),
-        source,
-    )
+    snapshot_request_tx(tx, scope, request, liveness, Some(read), source)
 }
 
 fn snapshot_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &InputEvidenceLoadRequest,
-    prepare: bool,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
     scope_read: Option<ContextScopeRead<'_>>,
     source: prepare_attribution::Source,
 ) -> Result<InputEvidenceBootstrapSnapshot> {
-    snapshot_request_tx(
-        tx,
-        scope,
-        request.borrowed(),
-        prepare,
-        original_recovery,
-        scope_read,
-        source,
-    )
+    snapshot_request_tx(tx, scope, request.borrowed(), liveness, scope_read, source)
 }
 fn snapshot_request_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: InputEvidenceLoadRequestView<'_>,
-    prepare: bool,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
     scope_read: Option<ContextScopeRead<'_>>,
     source: prepare_attribution::Source,
 ) -> Result<InputEvidenceBootstrapSnapshot> {
-    snapshot_inner_tx(
-        tx,
-        scope,
-        request,
-        prepare,
-        original_recovery,
-        scope_read,
-        source,
-    )
+    snapshot_inner_tx(tx, scope, request, liveness, scope_read, source)
 }
 fn snapshot_inner_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: InputEvidenceLoadRequestView<'_>,
-    prepare: bool,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
     scope_read: Option<ContextScopeRead<'_>>,
     source: prepare_attribution::Source,
 ) -> Result<InputEvidenceBootstrapSnapshot> {
@@ -1479,8 +1441,7 @@ fn snapshot_inner_tx(
     if !facts.identity.as_ref().is_some_and(|x| {
         x.agent_id == scope.agent_id
             && x.incarnation == scope.identity_incarnation
-            && (x.status == AgentRegistryStatus::Active
-                || (original_recovery && x.status == AgentRegistryStatus::Deleting))
+            && liveness.accepts(x.status)
     }) {
         return Ok(InputEvidenceBootstrapSnapshot::Retired {
             requested_scope: scope.clone(),
@@ -1490,15 +1451,7 @@ fn snapshot_inner_tx(
             },
         });
     }
-    let resident = prepare_input_records_tx(
-        tx,
-        scope,
-        request,
-        prepare,
-        scope_read.as_ref(),
-        true,
-        source,
-    )?;
+    let resident = prepare_input_records_tx(tx, scope, request, scope_read.as_ref(), true, source)?;
     let facts = match scope_read {
         Some(read) => read.into_facts(tx, scope)?,
         None => decoded.expect("original scope decode"),
@@ -1534,7 +1487,6 @@ pub(crate) fn prepare_named_input_evidence_tx(
         tx,
         scope,
         request.borrowed(),
-        false,
         Some(read),
         false,
         prepare_attribution::Source::Context,
@@ -1611,7 +1563,6 @@ fn prepare_input_records_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: InputEvidenceLoadRequestView<'_>,
-    _prepare: bool,
     scope_read: Option<&ContextScopeRead<'_>>,
     include_live_protocol: bool,
     source: prepare_attribution::Source,

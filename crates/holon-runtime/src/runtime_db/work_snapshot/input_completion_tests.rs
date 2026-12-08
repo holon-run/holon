@@ -234,7 +234,13 @@ fn read_only_preparation_loads_fixed_completion_heads_without_writer_backfill() 
     let request = input_request(&["a-head", "z-head"]);
     let InputEvidenceBootstrapSnapshot::Current(snapshot) = db.read_for_preparation(|tx| {
         let read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
-        load_input_evidence_with_scope_read_tx(tx, &scope, request.borrowed(), false, read)
+        load_input_evidence_with_scope_read_tx(
+            tx,
+            &scope,
+            request.borrowed(),
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+            read,
+        )
     })?
     else {
         anyhow::bail!("fixture unexpectedly retired");

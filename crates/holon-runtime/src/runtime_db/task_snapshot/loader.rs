@@ -17,7 +17,14 @@ pub(crate) fn prepare_task_domain_snapshot_tx(
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
 ) -> Result<TaskBootstrapSnapshot> {
-    load(tx, scope, request, TaskLoadMode::Publish, false, None)
+    load(
+        tx,
+        scope,
+        request,
+        TaskLoadMode::Publish,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+        None,
+    )
 }
 #[cfg(test)]
 pub(crate) fn load_task_domain_snapshot_tx(
@@ -25,38 +32,31 @@ pub(crate) fn load_task_domain_snapshot_tx(
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
 ) -> Result<TaskBootstrapSnapshot> {
-    load(tx, scope, request, TaskLoadMode::LoadOnly, false, None)
+    load(
+        tx,
+        scope,
+        request,
+        TaskLoadMode::LoadOnly,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+        None,
+    )
 }
 pub(super) fn preflight_original(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
 ) -> Result<TaskBootstrapSnapshot> {
-    load(
-        tx,
-        scope,
-        request,
-        TaskLoadMode::Preflight,
-        original_recovery,
-        None,
-    )
+    load(tx, scope, request, TaskLoadMode::Preflight, liveness, None)
 }
 
 pub(super) fn publish_original(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
 ) -> Result<TaskBootstrapSnapshot> {
-    load(
-        tx,
-        scope,
-        request,
-        TaskLoadMode::Publish,
-        original_recovery,
-        None,
-    )
+    load(tx, scope, request, TaskLoadMode::Publish, liveness, None)
 }
 
 /// The original writer preflights the same namespace without writing aliases.
@@ -64,7 +64,7 @@ pub(super) fn preflight_original_with_budget(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
     budget: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
 ) -> Result<TaskBootstrapSnapshot> {
     load_selected(
@@ -72,7 +72,7 @@ pub(super) fn preflight_original_with_budget(
         scope,
         request,
         TaskLoadMode::Preflight,
-        original_recovery,
+        liveness,
         Some(budget),
         None,
         None,
@@ -91,7 +91,7 @@ pub(crate) fn prepare_task_domain_snapshot_with_budget_tx(
         scope,
         request,
         TaskLoadMode::Publish,
-        false,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
         Some(budget),
     )
 }
@@ -107,7 +107,7 @@ pub(crate) fn load_task_domain_snapshot_with_budget_tx(
         scope,
         request,
         TaskLoadMode::LoadOnly,
-        false,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
         Some(budget),
     )
 }
@@ -126,7 +126,7 @@ pub(crate) fn preflight_named_task_snapshot_tx(
         scope,
         request,
         TaskLoadMode::Preflight,
-        false,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
         Some(budget),
         None,
         None,
@@ -147,7 +147,7 @@ pub(crate) fn prepare_original_task_recovery_snapshot_with_budget_tx(
         scope,
         request,
         TaskLoadMode::Publish,
-        true,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery,
         Some(budget),
     )
 }
@@ -157,26 +157,17 @@ fn load(
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
     mode: TaskLoadMode,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
     budget: Option<&crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
 ) -> Result<TaskBootstrapSnapshot> {
-    load_selected(
-        tx,
-        scope,
-        request,
-        mode,
-        original_recovery,
-        budget,
-        None,
-        None,
-    )
+    load_selected(tx, scope, request, mode, liveness, budget, None, None)
 }
 
 pub(super) fn publish_with_stop_result_observation(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
     budget: Option<&crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
     inserted: Option<&crate::runtime_db::task_stop::TaskStopInsertedObservation<'_, '_>>,
     result: Option<&crate::runtime_db::task_stop::TaskStopResultObservation<'_, '_>>,
@@ -186,7 +177,7 @@ pub(super) fn publish_with_stop_result_observation(
         scope,
         request,
         TaskLoadMode::Publish,
-        original_recovery,
+        liveness,
         budget,
         inserted,
         result,
@@ -204,36 +195,29 @@ pub(crate) fn prepare_task_output_snapshot_with_budget_tx(
     prepare_task_domain_snapshot_with_budget_tx(tx, scope, request, budget)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_selected(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
     mode: TaskLoadMode,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
     budget: Option<&crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
     inserted: Option<&crate::runtime_db::task_stop::TaskStopInsertedObservation<'_, '_>>,
     result: Option<&crate::runtime_db::task_stop::TaskStopResultObservation<'_, '_>>,
 ) -> Result<TaskBootstrapSnapshot> {
     load_selected_with_scope(
-        tx,
-        scope,
-        request,
-        mode,
-        original_recovery,
-        budget,
-        inserted,
-        result,
-        None,
-        None,
+        tx, scope, request, mode, liveness, budget, inserted, result, None, None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_selected_with_scope(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
     mode: TaskLoadMode,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
     budget: Option<&crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
     inserted: Option<&crate::runtime_db::task_stop::TaskStopInsertedObservation<'_, '_>>,
     result: Option<&crate::runtime_db::task_stop::TaskStopResultObservation<'_, '_>>,
@@ -255,7 +239,7 @@ fn load_selected_with_scope(
             );
             Some(read.facts().clone())
         }
-        None => scope_facts(tx, scope, original_recovery)?,
+        None => scope_facts(tx, scope, liveness)?,
     };
     let Some(facts) = facts else {
         return Ok(TaskBootstrapSnapshot::Retired {
@@ -622,7 +606,7 @@ pub(super) fn load_preparation_candidate_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
     budget: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     qualification: &mut super::preparation::CandidateQualification,
 ) -> Result<TaskCurrentSnapshot> {
@@ -631,7 +615,7 @@ pub(super) fn load_preparation_candidate_tx(
         scope,
         request,
         TaskLoadMode::Preflight,
-        original_recovery,
+        liveness,
         Some(budget),
         None,
         None,
@@ -788,7 +772,12 @@ pub(crate) fn validate_task_domain_observation_tx(
     revision: u64,
 ) -> Result<()> {
     ensure!(
-        scope_facts(tx, scope, false)?.is_some(),
+        scope_facts(
+            tx,
+            scope,
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+        )?
+        .is_some(),
         "Task observation retired"
     );
     validate_task_observation_revision_tx(tx, scope, revision)

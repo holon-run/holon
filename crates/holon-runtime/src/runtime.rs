@@ -97,6 +97,7 @@ mod resource_refresh;
 #[cfg(test)]
 mod resource_runtime_tests;
 mod scheduling_output;
+pub(crate) mod versioned_domain;
 pub use scheduling_output::{
     ExternalTriggerRecordLoan, OwnedExternalTriggersRead, OwnedTimerRead, OwnedTimersRead,
     TimerRecordLoan,

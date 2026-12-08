@@ -102,8 +102,8 @@ fn register_wait_cleanup_ids_tx<'a>(
     final_state: Option<&AgentState>,
     request: &WorkDomainLoadRequest,
 ) -> Result<Option<CommittedWorkFacts>> {
-    let facts = scope_facts(tx, &proof.scope, proof.original_recovery)?
-        .context("Wait cleanup identity retired")?;
+    let facts =
+        scope_facts(tx, &proof.scope, proof.liveness)?.context("Wait cleanup identity retired")?;
     ensure!(
         facts.state.as_deref() == final_state,
         "Wait cleanup State epilogue differs"
@@ -414,19 +414,19 @@ pub(crate) fn prepare_existing_work_wait_cleanup_tx(
     scope: &InputEvidenceScope,
     wait_ids: &BTreeSet<String>,
     request: &WorkDomainLoadRequest,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
 ) -> Result<PreparedExistingWorkWaitCleanup> {
-    prepare_existing(tx, scope, wait_ids, request, original_recovery)
+    prepare_existing(tx, scope, wait_ids, request, liveness)
 }
 fn prepare_existing(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     wait_ids: &BTreeSet<String>,
     request: &WorkDomainLoadRequest,
-    original: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
 ) -> Result<PreparedExistingWorkWaitCleanup> {
     ensure!(
-        scope_facts(tx, scope, original)?.is_some(),
+        scope_facts(tx, scope, liveness)?.is_some(),
         "startup Work identity changed"
     );
     let seed = binding(tx, scope)?;
@@ -444,7 +444,7 @@ fn prepare_existing(
             qualified_waits.insert(id.clone());
         }
     }
-    let proof = if original {
+    let proof = if liveness.allows_deleting_recovery() {
         prepare_original_work_wait_cleanup_tx(tx, scope, &qualified_waits, request)?
     } else {
         prepare_work_wait_cleanup_tx(tx, scope, &qualified_waits, request)?

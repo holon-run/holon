@@ -26,7 +26,12 @@ pub(super) fn prepare_task_input_read_base_tx<'a, 'tx, 'conn>(
     // Retired identity never authorizes reading a successor State body.
     let current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_identities WHERE agent_id=?1 AND status='active' AND json_extract(payload_json,'$.agent_id')=agent_id AND json_extract(payload_json,'$.status')=status AND CASE WHEN json_type(payload_json,'$.incarnation') IS NULL THEN 1 WHEN json_type(payload_json,'$.incarnation')='integer' AND json_extract(payload_json,'$.incarnation')>0 THEN json_extract(payload_json,'$.incarnation') END=?2)",params![scope.agent_id,scope.identity_incarnation],|row|row.get(0))?;
     ensure!(current, TaskSnapshotError::RetiredScope);
-    let facts = scope_facts(tx, scope, false)?.ok_or(TaskSnapshotError::RetiredScope)?;
+    let facts = scope_facts(
+        tx,
+        scope,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+    )?
+    .ok_or(TaskSnapshotError::RetiredScope)?;
     ensure!(
         facts.state.as_deref() == Some(expected_state),
         "Task output State changed from its original publication"

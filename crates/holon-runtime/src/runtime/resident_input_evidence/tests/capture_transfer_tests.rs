@@ -5,10 +5,10 @@ fn selected_domain_moves_metadata_and_preserves_capture_facts() -> Result<()> {
     let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
     let original = resident(true).with_budget(ledger)?;
     let expected = original.capture()?;
-    let scope_address = original.scope.agent_id.as_ptr();
-    let windows_address = original.coverage.windows.as_ptr();
+    let scope_address = original.scope().agent_id.as_ptr();
+    let windows_address = original.coverage().windows.as_ptr();
     let turn_address = original
-        .coverage
+        .coverage()
         .turn_transcript_keys
         .keys()
         .next()

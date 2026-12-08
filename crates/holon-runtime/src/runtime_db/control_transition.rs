@@ -1052,7 +1052,11 @@ impl RuntimeDb {
                 && (identity.status == AgentRegistryStatus::Active
                     || (receipt.is_some() && identity.status == AgentRegistryStatus::Deleting))
         }) {
-            let snapshot = load_snapshot_in_with_original_scope(&tx, key, true)?;
+            let snapshot = load_snapshot_in_with_original_scope(
+                &tx,
+                key,
+                crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery,
+            )?;
             let (episodes, domains, pending) =
                 if let (Some(receipt), Some((input, capture, budget, query))) =
                     (receipt.as_ref(), preparation)
@@ -1340,7 +1344,13 @@ impl RuntimeDb {
             let work_proof = if is_stop {
                 work_request.map(|request| {
                     let ids = command.expected.waits.iter().map(|wait| wait.id.clone()).collect();
-                    super::work_snapshot::prepare_existing_work_wait_cleanup_tx(tx, &input_scope, &ids, request, false)
+                    super::work_snapshot::prepare_existing_work_wait_cleanup_tx(
+                        tx,
+                        &input_scope,
+                        &ids,
+                        request,
+                        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+                    )
                 }).transpose()?
             } else { None };
             let fallback_ledger;
@@ -1658,12 +1668,16 @@ impl RuntimeDb {
 }
 
 fn load_snapshot_in(connection: &Connection, key: &ControlKey) -> Result<ControlSnapshot> {
-    load_snapshot_in_with_original_scope(connection, key, false)
+    load_snapshot_in_with_original_scope(
+        connection,
+        key,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+    )
 }
 fn load_snapshot_in_with_original_scope(
     connection: &Connection,
     key: &ControlKey,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
 ) -> Result<ControlSnapshot> {
     let identity: AgentIdentityRecord = payload_optional(
         connection,
@@ -1674,8 +1688,7 @@ fn load_snapshot_in_with_original_scope(
     ensure!(
         identity.agent_id == key.agent_id
             && identity.incarnation == key.identity_incarnation
-            && (identity.status == AgentRegistryStatus::Active
-                || (original_recovery && identity.status == AgentRegistryStatus::Deleting)),
+            && liveness.accepts(identity.status),
         "Control identity scope is retired"
     );
     let (state_payload, revision): (String, i64) = connection.query_row(

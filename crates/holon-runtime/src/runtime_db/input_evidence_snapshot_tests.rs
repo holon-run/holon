@@ -613,7 +613,7 @@ fn input_snapshot_consumes_original_scope_decode() -> Result<()> {
             tx,
             &scope,
             wanted.borrowed(),
-            false,
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
             read,
         )?);
         assert_eq!(snapshot.facts.state.as_ref().unwrap().id.as_ptr(), state);
@@ -639,7 +639,7 @@ fn input_snapshot_scope_transfer_rejects_foreign_transaction_and_canonical_drift
                     other_tx,
                     &scope,
                     wanted.borrowed(),
-                    false,
+                    crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
                     read
                 )
                 .unwrap_err()
@@ -654,9 +654,15 @@ fn input_snapshot_scope_transfer_rejects_foreign_transaction_and_canonical_drift
             [],
         )?;
         assert_eq!(
-            prepare_input_evidence_with_scope_read_tx(tx, &scope, wanted.borrowed(), false, read)
-                .unwrap_err()
-                .to_string(),
+            prepare_input_evidence_with_scope_read_tx(
+                tx,
+                &scope,
+                wanted.borrowed(),
+                crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+                read,
+            )
+            .unwrap_err()
+            .to_string(),
             "context scope changed after its validated read"
         );
         assert_eq!(
@@ -4306,7 +4312,13 @@ fn read_only_input_preparation_loads_fixed_members_without_writer_backfill() -> 
     );
     let prepared = current(db.read_for_preparation(|tx| {
         let read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
-        load_input_evidence_with_scope_read_tx(tx, &scope, wanted.borrowed(), false, read)
+        load_input_evidence_with_scope_read_tx(
+            tx,
+            &scope,
+            wanted.borrowed(),
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+            read,
+        )
     })?);
     let captured = prepared.resident.capture_for_request(&wanted)?;
     for key in &wanted.mandatory_roots {

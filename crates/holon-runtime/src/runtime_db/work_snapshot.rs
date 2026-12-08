@@ -235,21 +235,21 @@ fn binding(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<Option<St
 fn scope_facts(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
 ) -> Result<Option<ContextScopeFacts>> {
     ensure!(
         !scope.agent_id.is_empty() && scope.identity_incarnation > 0,
         "invalid Work scope"
     );
     let facts = ContextDurableRead::new(tx, &scope.agent_id).scope_facts()?;
-    Ok(scope_is_current(tx, scope, &facts, original_recovery)?.then_some(facts))
+    Ok(scope_is_current(tx, scope, &facts, liveness)?.then_some(facts))
 }
 
 fn scope_is_current(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     facts: &ContextScopeFacts,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
 ) -> Result<bool> {
     if let Some(identity) = &facts.identity {
         let status: String = tx.query_row(
@@ -267,8 +267,7 @@ fn scope_is_current(
     let current = facts.identity.as_ref().is_some_and(|identity| {
         identity.agent_id == scope.agent_id
             && identity.incarnation == scope.identity_incarnation
-            && (identity.status == AgentRegistryStatus::Active
-                || (original_recovery && identity.status == AgentRegistryStatus::Deleting))
+            && liveness.accepts(identity.status)
     });
     Ok(current)
 }

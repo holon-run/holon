@@ -1461,7 +1461,7 @@ impl RuntimeHandle {
             &self.inner.runtime_db,
             &scope,
             state,
-            false,
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
             |tx| observe(&IdleRead::new(self, tx, Some(state))?),
         )
     }

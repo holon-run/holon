@@ -1,5 +1,6 @@
 //! Finite original transaction proof. Business commands retain their own fences.
 use super::*;
+use crate::runtime::versioned_domain::ScopeLiveness;
 use crate::types::AgentState;
 #[path = "trigger_observation.rs"]
 mod trigger_observation;
@@ -17,7 +18,7 @@ pub(crate) struct SchedulingWriteProof<'tx, 'conn> {
     scope: InputEvidenceScope,
     state_before: Option<AgentState>,
     base_revision: u64,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     had_coverage: bool,
     before: BTreeMap<SchedulingKey, Option<stored::StoredScheduling>>,
     ledger: InputEvidenceBudgetLedger,
@@ -60,7 +61,7 @@ pub(crate) fn prepare_scheduling_write_tx<'tx, 'conn>(
     request: &SchedulingDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
 ) -> Result<SchedulingWriteProof<'tx, 'conn>> {
-    prepare(tx, scope, keys, request, ledger, false)
+    prepare(tx, scope, keys, request, ledger, ScopeLiveness::ActiveOnly)
 }
 pub(crate) fn prepare_scheduling_write_with_memory_budget_tx<'tx, 'conn>(
     tx: &'tx Transaction<'conn>,
@@ -70,7 +71,7 @@ pub(crate) fn prepare_scheduling_write_with_memory_budget_tx<'tx, 'conn>(
     ledger: &InputEvidenceBudgetLedger,
     _memory: Option<&mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget>,
 ) -> Result<SchedulingWriteProof<'tx, 'conn>> {
-    prepare(tx, scope, keys, request, ledger, false)
+    prepare(tx, scope, keys, request, ledger, ScopeLiveness::ActiveOnly)
 }
 /// Only existing admitted members, with exact same-inc Deleting identity/State.
 /// This is qualification maintenance, not authority for the business mutation.
@@ -82,7 +83,14 @@ pub(crate) fn prepare_original_scheduling_cleanup_tx<'tx, 'conn>(
     ledger: &InputEvidenceBudgetLedger,
 ) -> Result<SchedulingWriteProof<'tx, 'conn>> {
     ensure!(!keys.is_empty(), "empty original Scheduling cleanup");
-    prepare(tx, scope, keys, request, ledger, true)
+    prepare(
+        tx,
+        scope,
+        keys,
+        request,
+        ledger,
+        ScopeLiveness::ActiveOrDeletingRecovery,
+    )
 }
 fn prepare<'tx, 'conn>(
     tx: &'tx Transaction<'conn>,
@@ -90,20 +98,20 @@ fn prepare<'tx, 'conn>(
     keys: &BTreeSet<SchedulingKey>,
     _request: &SchedulingDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
 ) -> Result<SchedulingWriteProof<'tx, 'conn>> {
-    let facts = loader::scope_facts(tx, scope, original_recovery)?
-        .context(SchedulingSnapshotError::RetiredScope)?;
+    let facts =
+        loader::scope_facts(tx, scope, liveness)?.context(SchedulingSnapshotError::RetiredScope)?;
     let current = loader::current(tx, scope)?;
     let revision = current.as_ref().map_or(1, |c| c.revision);
     let mut before = BTreeMap::new();
-    observe_keys(tx, scope, keys, original_recovery, &mut before)?;
+    observe_keys(tx, scope, keys, liveness, &mut before)?;
     Ok(SchedulingWriteProof {
         tx,
         scope: scope.clone(),
         state_before: facts.into_owned_state()?,
         base_revision: revision,
-        original_recovery,
+        liveness,
         had_coverage: current.is_some(),
         before,
         ledger: ledger.clone(),
@@ -113,7 +121,7 @@ fn observe_keys(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     keys: &BTreeSet<SchedulingKey>,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     before: &mut BTreeMap<SchedulingKey, Option<stored::StoredScheduling>>,
 ) -> Result<()> {
     for key in keys {
@@ -140,7 +148,7 @@ fn observe_keys(
             before.insert(key.clone(), Some(value));
         } else {
             ensure!(
-                !original_recovery && !stored::exists_global(tx, key)?,
+                !liveness.allows_deleting_recovery() && !stored::exists_global(tx, key)?,
                 SchedulingSnapshotError::NeedsPreparation(key.clone())
             );
             before.insert(key.clone(), None);
@@ -160,13 +168,7 @@ pub(crate) fn reserve_scheduling_write_keys_tx(
         std::ptr::eq(tx, proof.tx),
         "Scheduling reserve belongs to another transaction"
     );
-    observe_keys(
-        tx,
-        &proof.scope,
-        keys,
-        proof.original_recovery,
-        &mut proof.before,
-    )
+    observe_keys(tx, &proof.scope, keys, proof.liveness, &mut proof.before)
 }
 pub(crate) fn register_scheduling_writes_tx(
     tx: &Transaction<'_>,
@@ -204,7 +206,7 @@ fn register_scheduling_writes_inner(
             && actual_keys.iter().all(|key| proof.before.contains_key(key)),
         "Scheduling actual footprint exceeds original proof"
     );
-    let scope_read = loader::read_scope_facts(tx, &proof.scope, proof.original_recovery)?;
+    let scope_read = loader::read_scope_facts(tx, &proof.scope, proof.liveness)?;
     ensure!(
         scope_read.facts().state.as_deref() == Some(final_state),
         "Scheduling final State differs from actual business ACK"
@@ -256,7 +258,7 @@ fn register_scheduling_writes_inner(
         &proof.scope,
         request,
         &proof.ledger,
-        proof.original_recovery,
+        proof.liveness,
         loader::SchedulingLoadMode::Register {
             keys: &authorized_keys,
         },

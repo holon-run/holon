@@ -53,8 +53,14 @@ fn work_loader_consumes_original_scope_state_without_redecoding() -> Result<()> 
         let scope = scope();
         let read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
         let original = read.facts().state.as_deref().unwrap().id.as_ptr();
-        let snapshot = loader::publish_with_scope_read(tx, &scope, &request(), false, read)?
-            .require_current()?;
+        let snapshot = loader::publish_with_scope_read(
+            tx,
+            &scope,
+            &request(),
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+            read,
+        )?
+        .require_current()?;
         assert_eq!(
             snapshot.facts.state.as_deref().unwrap().id.as_ptr(),
             original
@@ -116,8 +122,14 @@ fn work_loader_scope_transfer_rejects_drift_before_sidecar_writes() -> Result<()
         )?;
         assert_eq!(
             loader::publish_with_scope_read(
-                tx, &scope, &request(), false, read,
-            ).unwrap_err().to_string(),
+                tx,
+                &scope,
+                &request(),
+                crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+                read,
+            )
+            .unwrap_err()
+            .to_string(),
             "context scope changed after its validated read"
         );
         assert_eq!(

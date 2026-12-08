@@ -63,14 +63,18 @@ impl RuntimeMutation {
                     .required_keys
                     .insert(Key::new(Family::ToolExecution, id));
             }
-            let original_cleanup = read.facts().identity.as_ref().is_some_and(|identity| {
+            let liveness = if read.facts().identity.as_ref().is_some_and(|identity| {
                 identity.status == crate::types::AgentRegistryStatus::Deleting
-            });
+            }) {
+                crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery
+            } else {
+                crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly
+            };
             let snapshot = load_input_evidence_with_scope_read_tx(
                 tx,
                 &scope,
                 request.borrowed(),
-                original_cleanup,
+                liveness,
                 read,
             )?;
             let InputEvidenceBootstrapSnapshot::Current(snapshot) = snapshot else {
@@ -111,7 +115,7 @@ impl RuntimeMutation {
             &self.runtime.inner.runtime_db,
             &scope,
             root.state.as_ref(),
-            true,
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery,
             observe,
         )
     }

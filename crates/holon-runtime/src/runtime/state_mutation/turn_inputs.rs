@@ -34,14 +34,18 @@ impl RuntimeMutation {
             let members = turn_inputs::select_tx(tx, &scope, turn, request.record_limit)?;
             let mut request = request.clone();
             members.extend_request(&mut request)?;
-            let original_cleanup = read.facts().identity.as_ref().is_some_and(|identity| {
+            let liveness = if read.facts().identity.as_ref().is_some_and(|identity| {
                 identity.status == crate::types::AgentRegistryStatus::Deleting
-            });
+            }) {
+                crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery
+            } else {
+                crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly
+            };
             let snapshot = prepare_input_evidence_with_scope_read_tx(
                 tx,
                 &scope,
                 request.borrowed(),
-                original_cleanup,
+                liveness,
                 read,
             )?;
             let InputEvidenceBootstrapSnapshot::Current(snapshot) = snapshot else {

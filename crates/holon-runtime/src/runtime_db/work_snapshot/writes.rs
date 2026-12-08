@@ -7,13 +7,14 @@ pub(crate) use wait_cleanup::{
 pub(crate) use wait_cleanup::{prepare_work_wait_cleanup_tx, register_work_wait_cleanup_tx};
 
 use super::*;
+use crate::runtime::versioned_domain::ScopeLiveness;
 
 pub(crate) struct WorkWriteProof {
     scope: InputEvidenceScope,
     base_revision: u64,
     coverage: Option<WorkCoverage>,
     before: BTreeMap<WorkKey, Option<StoredRecord>>,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     decoded_state: Option<super::super::context_inputs::ContextStateDecode>,
 }
 
@@ -55,7 +56,7 @@ impl WorkWriteProof {
         revision: u64,
     ) -> Result<()> {
         ensure!(
-            scope_facts(tx, &self.scope, self.original_recovery)?.is_some(),
+            scope_facts(tx, &self.scope, self.liveness)?.is_some(),
             "original Work observation scope retired"
         );
         let _ = binding(tx, &self.scope)?;
@@ -76,7 +77,7 @@ impl WorkWriteProof {
     }
     pub(crate) fn validate_admission_tx(&self, tx: &Transaction<'_>, work_id: &str) -> Result<()> {
         ensure!(
-            scope_facts(tx, &self.scope, self.original_recovery)?.is_some(),
+            scope_facts(tx, &self.scope, self.liveness)?.is_some(),
             "original Work admission scope retired"
         );
         let key = WorkKey::new(WorkFamily::Work, work_id);
@@ -100,7 +101,7 @@ pub(crate) fn prepare_work_write_tx(
     scope: &InputEvidenceScope,
     keys: &BTreeSet<WorkKey>,
 ) -> Result<WorkWriteProof> {
-    prepare(tx, scope, keys, false)
+    prepare(tx, scope, keys, ScopeLiveness::ActiveOnly)
 }
 /// Only same-incarnation already-admitted cleanup may use this proof. Existing
 /// keys must already belong to its immutable/current namespace; no adoption.
@@ -109,13 +110,13 @@ pub(crate) fn prepare_original_work_write_tx(
     scope: &InputEvidenceScope,
     keys: &BTreeSet<WorkKey>,
 ) -> Result<WorkWriteProof> {
-    prepare(tx, scope, keys, true)
+    prepare(tx, scope, keys, ScopeLiveness::ActiveOrDeletingRecovery)
 }
 fn prepare(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     keys: &BTreeSet<WorkKey>,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
 ) -> Result<WorkWriteProof> {
     ensure!(
         !scope.agent_id.is_empty() && scope.identity_incarnation > 0,
@@ -123,7 +124,7 @@ fn prepare(
     );
     let scope_read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
     ensure!(
-        scope_is_current(tx, scope, scope_read.facts(), original_recovery)?,
+        scope_is_current(tx, scope, scope_read.facts(), liveness)?,
         "Work write scope retired"
     );
     observe_metadata(
@@ -164,7 +165,7 @@ fn prepare(
                 "known Work ID has no canonical body"
             );
         }
-        if original_recovery {
+        if liveness.allows_deleting_recovery() {
             ensure!(
                 stored.is_some(),
                 "original Work cleanup cannot mint a fresh key without a derived admission proof"
@@ -178,7 +179,7 @@ fn prepare(
         base_revision: coverage.as_ref().map_or(1, |coverage| coverage.revision),
         coverage,
         before,
-        original_recovery,
+        liveness,
         decoded_state: scope_read.decoded_state(),
     })
 }
@@ -194,7 +195,7 @@ pub(crate) fn preflight_work_write_snapshot_tx(
         tx,
         &proof.scope,
         request,
-        proof.original_recovery,
+        proof.liveness,
         proof.decoded_state.as_ref(),
     )
 }
@@ -315,7 +316,7 @@ fn register_work_writes_inner_tx(
     };
     let facts = scope_read.facts();
     ensure!(
-        scope_is_current(tx, &proof.scope, facts, proof.original_recovery)?,
+        scope_is_current(tx, &proof.scope, facts, proof.liveness)?,
         "Work writer identity changed during original transaction"
     );
     ensure!(
@@ -415,14 +416,9 @@ fn register_work_writes_inner_tx(
         coverage.revision = revision;
         loader::persist_coverage(tx, &proof.scope, coverage)?;
     }
-    let snapshot = loader::publish_with_scope_read(
-        tx,
-        &proof.scope,
-        request,
-        proof.original_recovery,
-        scope_read,
-    )?
-    .require_current()?;
+    let snapshot =
+        loader::publish_with_scope_read(tx, &proof.scope, request, proof.liveness, scope_read)?
+            .require_current()?;
     // Only ACK bodies outside the ordinary final selection need an extra
     // root. Promoting an already-live key would make its next no-op change
     // coverage just by removing that unnecessary mandatory membership.
@@ -440,7 +436,7 @@ fn register_work_writes_inner_tx(
         drop(snapshot);
         let mut request = request.clone();
         request.capture.mandatory_roots.extend(extra);
-        if proof.original_recovery {
+        if proof.liveness.allows_deleting_recovery() {
             loader::prepare_original_work_recovery_snapshot_tx(tx, &proof.scope, &request)?
         } else {
             loader::prepare_work_domain_snapshot_tx(tx, &proof.scope, &request)?
@@ -587,7 +583,7 @@ pub(crate) fn register_work_result_writes_tx(
     request: &WorkDomainLoadRequest,
 ) -> Result<CommittedWorkFacts> {
     ensure!(
-        scope_facts(tx, scope, false)?.is_some(),
+        scope_facts(tx, scope, ScopeLiveness::ActiveOnly)?.is_some(),
         "Result Work scope retired"
     );
     let mut coverage = loader::current_coverage(tx, scope)?

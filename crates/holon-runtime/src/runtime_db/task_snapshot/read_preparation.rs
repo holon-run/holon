@@ -9,7 +9,12 @@ pub(crate) fn qualified_task_recovery_selectors_tx(
     keys: &BTreeSet<TaskKey>,
 ) -> Result<BTreeSet<TaskKey>> {
     ensure!(
-        scope_facts(tx, scope, true)?.is_some(),
+        scope_facts(
+            tx,
+            scope,
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery,
+        )?
+        .is_some(),
         TaskSnapshotError::RetiredScope
     );
     binding(tx, scope)?;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::versioned_domain::ScopeLiveness;
 
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]
@@ -36,7 +37,7 @@ pub(crate) fn load_scheduling_domain_snapshot_tx(
         scope,
         request,
         ledger,
-        false,
+        ScopeLiveness::ActiveOnly,
         SchedulingLoadMode::LoadOnly,
     )
 }
@@ -56,7 +57,7 @@ pub(crate) fn prepare_scheduling_domain_snapshot_tx(
         scope,
         request,
         ledger,
-        false,
+        ScopeLiveness::ActiveOnly,
         SchedulingLoadMode::Publish,
     )
 }
@@ -67,7 +68,7 @@ pub(crate) fn load_scheduling_with_context_scope_tx(
     scope: &InputEvidenceScope,
     request: &SchedulingDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     read: &super::super::context_inputs::ContextScopeRead<'_>,
 ) -> Result<SchedulingBootstrapSnapshot> {
     scheduling_with_context_scope_tx(
@@ -75,7 +76,7 @@ pub(crate) fn load_scheduling_with_context_scope_tx(
         scope,
         request,
         ledger,
-        original_recovery,
+        liveness,
         SchedulingLoadMode::LoadOnly,
         read,
     )
@@ -88,7 +89,7 @@ pub(crate) fn prepare_scheduling_with_context_scope_tx(
     scope: &InputEvidenceScope,
     request: &SchedulingDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     read: &super::super::context_inputs::ContextScopeRead<'_>,
 ) -> Result<SchedulingBootstrapSnapshot> {
     scheduling_with_context_scope_tx(
@@ -96,7 +97,7 @@ pub(crate) fn prepare_scheduling_with_context_scope_tx(
         scope,
         request,
         ledger,
-        original_recovery,
+        liveness,
         SchedulingLoadMode::Publish,
         read,
     )
@@ -107,35 +108,26 @@ fn scheduling_with_context_scope_tx(
     scope: &InputEvidenceScope,
     request: &SchedulingDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     mode: SchedulingLoadMode<'_>,
     read: &super::super::context_inputs::ContextScopeRead<'_>,
 ) -> Result<SchedulingBootstrapSnapshot> {
     read.validate(tx, scope)?;
     let facts = read.facts();
     ensure!(
-        facts.identity.as_ref().is_some_and(|identity| {
-            identity.status == AgentRegistryStatus::Active
-                || (original_recovery && identity.status == AgentRegistryStatus::Deleting)
-        }),
+        facts
+            .identity
+            .as_ref()
+            .is_some_and(|identity| liveness.accepts(identity.status)),
         SchedulingSnapshotError::RetiredScope
     );
     let read = SchedulingScopeRead {
         tx,
         facts: facts.clone(),
-        original_recovery,
+        liveness,
         fingerprint: scope_fingerprint(tx, scope)?,
     };
-    load_with_revision(
-        tx,
-        scope,
-        request,
-        ledger,
-        original_recovery,
-        mode,
-        None,
-        Some(read),
-    )
+    load_with_revision(tx, scope, request, ledger, liveness, mode, None, Some(read))
 }
 
 /// Existing original-scope positive recovery only; this grants no business admission.
@@ -150,14 +142,14 @@ pub(crate) fn prepare_original_scheduling_recovery_snapshot_tx(
         scope,
         request,
         ledger,
-        true,
+        ScopeLiveness::ActiveOrDeletingRecovery,
         SchedulingLoadMode::Publish,
     )
 }
 pub(super) fn scope_identity(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
 ) -> Result<Option<crate::types::AgentIdentityRecord>> {
     ensure!(
         !scope.agent_id.is_empty() && scope.identity_incarnation > 0,
@@ -181,10 +173,7 @@ pub(super) fn scope_identity(
             && serde_json::to_value(&identity.status)?.as_str() == Some(status.as_str()),
         "Scheduling identity projection differs"
     );
-    if identity.incarnation != scope.identity_incarnation
-        || !(identity.status == AgentRegistryStatus::Active
-            || (original_recovery && identity.status == AgentRegistryStatus::Deleting))
-    {
+    if identity.incarnation != scope.identity_incarnation || !liveness.accepts(identity.status) {
         return Ok(None);
     }
     Ok(Some(identity))
@@ -193,9 +182,9 @@ pub(super) fn scope_identity(
 pub(super) fn scope_facts(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
 ) -> Result<Option<ContextScopeFacts>> {
-    let Some(identity) = scope_identity(tx, scope, original_recovery)? else {
+    let Some(identity) = scope_identity(tx, scope, liveness)? else {
         return Ok(None);
     };
     let mut statement =
@@ -223,7 +212,7 @@ pub(super) fn scope_facts(
 pub(super) struct SchedulingScopeRead<'tx, 'conn> {
     tx: &'tx Transaction<'conn>,
     facts: ContextScopeFacts,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     fingerprint: [u8; 32],
 }
 
@@ -236,11 +225,11 @@ impl SchedulingScopeRead<'_, '_> {
         self,
         tx: &Transaction<'_>,
         scope: &InputEvidenceScope,
-        original_recovery: bool,
+        liveness: ScopeLiveness,
     ) -> Result<ContextScopeFacts> {
         ensure!(
             std::ptr::eq(tx, self.tx)
-                && self.original_recovery == original_recovery
+                && self.liveness == liveness
                 && self
                     .facts
                     .identity
@@ -272,15 +261,14 @@ impl SchedulingScopeRead<'_, '_> {
 pub(super) fn read_scope_facts<'tx, 'conn>(
     tx: &'tx Transaction<'conn>,
     scope: &InputEvidenceScope,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
 ) -> Result<SchedulingScopeRead<'tx, 'conn>> {
-    let facts = scope_facts(tx, scope, original_recovery)?
-        .context(SchedulingSnapshotError::RetiredScope)?;
+    let facts = scope_facts(tx, scope, liveness)?.context(SchedulingSnapshotError::RetiredScope)?;
     let fingerprint = scope_fingerprint(tx, scope)?;
     Ok(SchedulingScopeRead {
         tx,
         facts,
-        original_recovery,
+        liveness,
         fingerprint,
     })
 }
@@ -399,26 +387,18 @@ fn load(
     scope: &InputEvidenceScope,
     request: &SchedulingDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     mode: SchedulingLoadMode<'_>,
 ) -> Result<SchedulingBootstrapSnapshot> {
-    load_with_revision(
-        tx,
-        scope,
-        request,
-        ledger,
-        original_recovery,
-        mode,
-        None,
-        None,
-    )
+    load_with_revision(tx, scope, request, ledger, liveness, mode, None, None)
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_with_revision(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &SchedulingDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     mode: SchedulingLoadMode<'_>,
     revision_override: Option<u64>,
     scope_read: Option<SchedulingScopeRead<'_, '_>>,
@@ -428,8 +408,8 @@ pub(super) fn load_with_revision(
         "Scheduling history policy exceeded"
     );
     let facts = match scope_read {
-        Some(read) => Some(read.into_facts(tx, scope, original_recovery)?),
-        None => scope_facts(tx, scope, original_recovery)?,
+        Some(read) => Some(read.into_facts(tx, scope, liveness)?),
+        None => scope_facts(tx, scope, liveness)?,
     };
     let Some(facts) = facts else {
         return Ok(SchedulingBootstrapSnapshot::Retired {

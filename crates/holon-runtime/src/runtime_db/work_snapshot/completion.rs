@@ -28,12 +28,22 @@ pub(crate) fn completion_source_observations_with_scope_tx(
     if let Some(read) = read {
         read.validate(tx, scope)?;
         ensure!(
-            scope_is_current(tx, scope, read.facts(), true)?,
+            scope_is_current(
+                tx,
+                scope,
+                read.facts(),
+                crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery,
+            )?,
             "completion source scope retired"
         );
     } else {
         ensure!(
-            scope_facts(tx, scope, true)?.is_some(),
+            scope_facts(
+                tx,
+                scope,
+                crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery,
+            )?
+            .is_some(),
             "completion source scope retired"
         );
     }

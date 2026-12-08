@@ -415,24 +415,12 @@ impl RuntimeHandle {
                             return Ok(prepared.outcome());
                         }
                         Err(error)
-                            if attempt + 1 < 3
-                                && (crate::runtime_db::retryable_state_transition_conflict(
+                            if attempt + 1
+                                < super::versioned_domain::DOMAIN_CONFLICT_RETRY_ATTEMPTS
+                                && super::versioned_domain::is_retryable_domain_conflict(
                                     &error,
-                                )
-                                .is_some()
-                                    || (crate::runtime_db::persistence_certainty(&error)
-                                        == Some(
-                                            crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted,
-                                        )
-                                        && matches!(
-                                            error.chain().find_map(|source| {
-                                                source.downcast_ref::<crate::runtime_db::work_snapshot::WorkSnapshotError>()
-                                            }),
-                                            Some(
-                                                crate::runtime_db::work_snapshot::WorkSnapshotError::CanonicalChanged { .. }
-                                                    | crate::runtime_db::work_snapshot::WorkSnapshotError::RevisionMismatch { .. }
-                                            )
-                                        ))) =>
+                                    |drift| drift.work,
+                                ) =>
                         {
                             continue;
                         }

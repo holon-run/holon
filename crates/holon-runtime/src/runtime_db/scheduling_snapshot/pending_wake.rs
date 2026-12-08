@@ -15,8 +15,12 @@ impl TimerRepository<'_> {
         self.db.transaction(|tx| {
             // The separate original Timer proof retains business and membership
             // authority; this is only an exact existing branch observation.
-            loader::scope_facts(tx, scope, true)?
-                .context(SchedulingSnapshotError::RetiredScope)?;
+            loader::scope_facts(
+                tx,
+                scope,
+                crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery,
+            )?
+            .context(SchedulingSnapshotError::RetiredScope)?;
             let count: usize = tx.query_row(
                 "SELECT COUNT(*) FROM timer_wakes WHERE timer_id=?1 AND status='pending'",
                 [timer_id],

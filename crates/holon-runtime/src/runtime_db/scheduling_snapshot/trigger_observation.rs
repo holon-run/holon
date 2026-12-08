@@ -32,13 +32,13 @@ fn observe_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     id: Option<&str>,
-    original_cleanup: bool,
+    liveness: ScopeLiveness,
     request: &SchedulingDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
     expected_state: Option<&crate::types::AgentState>,
 ) -> Result<ExternalTriggerWriterObservation> {
-    let facts = loader::scope_facts(tx, scope, original_cleanup)?
-        .context(SchedulingSnapshotError::RetiredScope)?;
+    let facts =
+        loader::scope_facts(tx, scope, liveness)?.context(SchedulingSnapshotError::RetiredScope)?;
     ensure!(
         expected_state.is_none_or(|state| facts.state.as_deref() == Some(state)),
         "Trigger observation differs from the held State"
@@ -65,7 +65,7 @@ fn observe_tx(
     };
     let key = SchedulingKey::new(SchedulingFamily::ExternalTrigger, id);
     let keys = BTreeSet::from([key.clone()]);
-    let proof = prepare(tx, scope, &keys, request, ledger, original_cleanup)?;
+    let proof = prepare(tx, scope, &keys, request, ledger, liveness)?;
     let record = match proof.fact_before(&key) {
         Some(CanonicalSchedulingFact::ExternalTrigger(record)) => Some(record.clone()),
         None => None,
@@ -86,7 +86,15 @@ impl ExternalTriggerRepository<'_> {
         expected_state: Option<&crate::types::AgentState>,
     ) -> Result<ExternalTriggerWriterObservation> {
         self.db.read_for_preparation(|tx| {
-            observe_tx(tx, scope, None, false, request, ledger, expected_state)
+            observe_tx(
+                tx,
+                scope,
+                None,
+                ScopeLiveness::ActiveOnly,
+                request,
+                ledger,
+                expected_state,
+            )
         })
     }
     pub(crate) fn observe_active_for_admission(
@@ -96,8 +104,17 @@ impl ExternalTriggerRepository<'_> {
         request: &SchedulingDomainLoadRequest,
         ledger: &InputEvidenceBudgetLedger,
     ) -> Result<ExternalTriggerWriterObservation> {
-        self.db
-            .transaction(|tx| observe_tx(tx, scope, Some(id), false, request, ledger, None))
+        self.db.transaction(|tx| {
+            observe_tx(
+                tx,
+                scope,
+                Some(id),
+                ScopeLiveness::ActiveOnly,
+                request,
+                ledger,
+                None,
+            )
+        })
     }
     /// Original accounting/revocation only; it grants no new Active ingress.
     pub(crate) fn observe_existing_for_cleanup(
@@ -107,8 +124,17 @@ impl ExternalTriggerRepository<'_> {
         request: &SchedulingDomainLoadRequest,
         ledger: &InputEvidenceBudgetLedger,
     ) -> Result<ExternalTriggerWriterObservation> {
-        self.db
-            .transaction(|tx| observe_tx(tx, scope, Some(id), true, request, ledger, None))
+        self.db.transaction(|tx| {
+            observe_tx(
+                tx,
+                scope,
+                Some(id),
+                ScopeLiveness::ActiveOrDeletingRecovery,
+                request,
+                ledger,
+                None,
+            )
+        })
     }
 }
 impl SchedulingWriteProof<'_, '_> {

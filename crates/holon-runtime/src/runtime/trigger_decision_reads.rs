@@ -70,13 +70,7 @@ impl RuntimeHandle {
                     .prepare_owner_scheduling_request(&SchedulingCaptureRequest::current())
                     .await
                 {
-                    if matches!(
-                        prep_error.downcast_ref::<crate::runtime_db::scheduling_snapshot::SchedulingSnapshotError>(),
-                        Some(
-                            crate::runtime_db::scheduling_snapshot::SchedulingSnapshotError::CanonicalChanged(_)
-                                | crate::runtime_db::scheduling_snapshot::SchedulingSnapshotError::RevisionMismatch { .. }
-                        )
-                    ) {
+                    if super::versioned_domain::DomainDrift::has_scheduling_drift(&prep_error) {
                         owner
                             .reload_owner_scheduling_request(&SchedulingCaptureRequest::current())
                             .await

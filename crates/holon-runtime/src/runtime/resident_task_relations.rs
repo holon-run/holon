@@ -129,7 +129,7 @@ impl ResidentTaskDomain {
             include_unsettled: false,
             terminal_limit: 0,
             recovery_source_ids: Default::default(),
-            required_keys: self.coverage.query.selected_keys(query)?,
+            required_keys: self.coverage().query.selected_keys(query)?,
         };
         self.capture(&request)
     }

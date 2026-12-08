@@ -1,5 +1,6 @@
 use super::*;
 use super::{manifests, validate_member};
+use crate::runtime::versioned_domain::ScopeLiveness;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkLoadMode {
@@ -13,14 +14,28 @@ pub(crate) fn load_work_domain_snapshot_tx(
     scope: &InputEvidenceScope,
     request: &WorkDomainLoadRequest,
 ) -> Result<WorkBootstrapSnapshot> {
-    load_with_scope_read(tx, scope, request, WorkLoadMode::LoadOnly, false, None)
+    load_with_scope_read(
+        tx,
+        scope,
+        request,
+        WorkLoadMode::LoadOnly,
+        ScopeLiveness::ActiveOnly,
+        None,
+    )
 }
 pub(crate) fn prepare_work_domain_snapshot_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &WorkDomainLoadRequest,
 ) -> Result<WorkBootstrapSnapshot> {
-    load_with_scope_read(tx, scope, request, WorkLoadMode::Publish, false, None)
+    load_with_scope_read(
+        tx,
+        scope,
+        request,
+        WorkLoadMode::Publish,
+        ScopeLiveness::ActiveOnly,
+        None,
+    )
 }
 /// The caller must hold the same original admitted-cleanup owner reservation;
 /// this entry never authorizes ordinary activation of a Deleting identity.
@@ -29,7 +44,14 @@ pub(crate) fn prepare_original_work_recovery_snapshot_tx(
     scope: &InputEvidenceScope,
     request: &WorkDomainLoadRequest,
 ) -> Result<WorkBootstrapSnapshot> {
-    load_with_scope_read(tx, scope, request, WorkLoadMode::Publish, true, None)
+    load_with_scope_read(
+        tx,
+        scope,
+        request,
+        WorkLoadMode::Publish,
+        ScopeLiveness::ActiveOrDeletingRecovery,
+        None,
+    )
 }
 
 /// Same finite qualification and body budget checks, without sidecar mutation.
@@ -39,13 +61,20 @@ pub(crate) fn preflight_work_domain_snapshot_tx(
     scope: &InputEvidenceScope,
     request: &WorkDomainLoadRequest,
 ) -> Result<WorkBootstrapSnapshot> {
-    load_with_scope_read(tx, scope, request, WorkLoadMode::Preflight, false, None)
+    load_with_scope_read(
+        tx,
+        scope,
+        request,
+        WorkLoadMode::Preflight,
+        ScopeLiveness::ActiveOnly,
+        None,
+    )
 }
 pub(super) fn preflight_original_work_snapshot_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &WorkDomainLoadRequest,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     decoded_state: Option<&super::super::context_inputs::ContextStateDecode>,
 ) -> Result<WorkBootstrapSnapshot> {
     let read =
@@ -55,7 +84,7 @@ pub(super) fn preflight_original_work_snapshot_tx(
         scope,
         request,
         WorkLoadMode::Preflight,
-        original_recovery,
+        liveness,
         Some(read),
     )
 }
@@ -69,7 +98,7 @@ pub(crate) fn preflight_named_work_snapshot_tx(
 ) -> Result<WorkBootstrapSnapshot> {
     read.validate(tx, scope)?;
     let facts = read.facts().clone();
-    let facts = scope_is_current(tx, scope, &facts, false)?.then_some(facts);
+    let facts = scope_is_current(tx, scope, &facts, ScopeLiveness::ActiveOnly)?.then_some(facts);
     load_with_scope_facts(tx, scope, request, WorkLoadMode::Preflight, facts)
 }
 
@@ -77,7 +106,7 @@ pub(super) fn publish_with_scope_read(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &WorkDomainLoadRequest,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     read: super::super::context_inputs::ContextScopeRead<'_>,
 ) -> Result<WorkBootstrapSnapshot> {
     load_with_scope_read(
@@ -85,7 +114,7 @@ pub(super) fn publish_with_scope_read(
         scope,
         request,
         WorkLoadMode::Publish,
-        original_recovery,
+        liveness,
         Some(read),
     )
 }
@@ -95,15 +124,15 @@ fn load_with_scope_read(
     scope: &InputEvidenceScope,
     request: &WorkDomainLoadRequest,
     mode: WorkLoadMode,
-    original_recovery: bool,
+    liveness: ScopeLiveness,
     read: Option<super::super::context_inputs::ContextScopeRead<'_>>,
 ) -> Result<WorkBootstrapSnapshot> {
     let facts = match read {
         Some(read) => {
             let facts = read.into_facts(tx, scope)?;
-            scope_is_current(tx, scope, &facts, original_recovery)?.then_some(facts)
+            scope_is_current(tx, scope, &facts, liveness)?.then_some(facts)
         }
-        None => scope_facts(tx, scope, original_recovery)?,
+        None => scope_facts(tx, scope, liveness)?,
     };
     load_with_scope_facts(tx, scope, request, mode, facts)
 }
@@ -559,7 +588,7 @@ pub(crate) fn validate_work_domain_observation_tx(
     revision: u64,
 ) -> Result<()> {
     ensure!(
-        scope_facts(tx, scope, false)?.is_some(),
+        scope_facts(tx, scope, ScopeLiveness::ActiveOnly)?.is_some(),
         "Work observation scope is retired"
     );
     validate_observation_revision(tx, scope, revision)

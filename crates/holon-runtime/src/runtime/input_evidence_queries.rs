@@ -224,20 +224,20 @@ impl ResidentInputEvidence {
                 InputEvidenceFamily::Message | InputEvidenceFamily::ToolExecution
             )
         }) {
-            if let Some(record) = self.records.get(key) {
+            if let Some(record) = self.domain.records().get(key) {
                 ensure!(
-                    record.locator.scope == self.scope && record.locator.key == *key,
+                    record.locator.scope == *self.scope() && record.locator.key == *key,
                     "Input birth body locator differs"
                 );
                 records.push(record.clone());
-            } else if !self.coverage.unavailable.contains(key) {
+            } else if !self.coverage().unavailable.contains(key) {
                 return Err(InputEvidenceReadError::NeedsPreparation(key.clone()).into());
             }
         }
         Ok(CapturedBirthInputs {
             query,
             records,
-            scope: self.scope.clone(),
+            scope: self.scope().clone(),
             ledger: ledger.clone(),
         })
     }
@@ -253,7 +253,7 @@ impl ResidentInputEvidence {
         roles: super::super::input_query_roles::InputQueryRoles,
     ) -> Result<Option<OriginalInputQuerySource>> {
         roles.validate_binding(
-            &self.scope,
+            self.scope(),
             self.budget
                 .as_ref()
                 .context("Input query source has no ledger")?,
@@ -279,13 +279,13 @@ impl ResidentInputEvidence {
             .as_ref()
             .context("Input query source has no ledger")?;
         let source = OriginalInputQuerySource {
-            scope: self.scope.clone(),
+            scope: self.scope().clone(),
             base: coverage.clone(),
             coverage: coverage.clone(),
             ledger: ledger.clone(),
             _roles: None,
         };
-        source.validate_binding(&self.scope, ledger)?;
+        source.validate_binding(self.scope(), ledger)?;
         Ok(Some(source))
     }
 }

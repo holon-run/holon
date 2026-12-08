@@ -200,7 +200,11 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
             })
             .transpose()
     };
-    let original_recovery = cause == InputPreparationCause::ExistingAdmissionCleanup;
+    let liveness = if cause == InputPreparationCause::ExistingAdmissionCleanup {
+        super::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery
+    } else {
+        super::versioned_domain::ScopeLiveness::ActiveOnly
+    };
     let read = || {
         let _span = tracing::info_span!("input_preparation_read", agent_id=%scope.agent_id,
             identity_incarnation=scope.identity_incarnation, ?cause)
@@ -215,7 +219,7 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
                 recent_episode_limit,
                 budget,
                 scheduling,
-                original_recovery,
+                liveness,
             )?;
             Ok((prepared, current_query(tx)?))
         });
@@ -246,7 +250,7 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
                     request,
                     budget,
                     scheduling,
-                    original_recovery,
+                    liveness,
                 )
             },
         )?;
@@ -284,7 +288,7 @@ pub(super) fn read_owner_input<T>(
     db: &RuntimeDb,
     scope: &InputEvidenceScope,
     state: &AgentState,
-    original_recovery: bool,
+    liveness: super::versioned_domain::ScopeLiveness,
     mut observe: impl FnMut(&rusqlite::Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
     let mut loaded = db.read_for_preparation(&mut observe);
@@ -300,10 +304,7 @@ pub(super) fn read_owner_input<T>(
             ),
             |tx| {
                 crate::runtime_db::input_preparation::prepare_scheduling_scope_for_read_tx(
-                    tx,
-                    scope,
-                    state,
-                    original_recovery,
+                    tx, scope, state, liveness,
                 )
             },
         )?;

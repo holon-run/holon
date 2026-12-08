@@ -34,8 +34,12 @@ pub(crate) fn prepare_cold_scheduling_query_tx(
     request: &SchedulingDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
 ) -> Result<ColdSchedulingQuery> {
-    let identity =
-        loader::scope_identity(tx, scope, false)?.ok_or(SchedulingSnapshotError::RetiredScope)?;
+    let identity = loader::scope_identity(
+        tx,
+        scope,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+    )?
+    .ok_or(SchedulingSnapshotError::RetiredScope)?;
     let has_state: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_states WHERE agent_id=?1)",
         [&scope.agent_id],
@@ -50,7 +54,7 @@ pub(crate) fn prepare_cold_scheduling_query_tx(
             scope,
             request,
             ledger,
-            false,
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
             loader::SchedulingLoadMode::Publish,
             None,
             None,
@@ -83,6 +87,10 @@ pub(crate) fn read_cold_scheduling_scope_tx(
     _request: &SchedulingDomainLoadRequest,
     _ledger: &InputEvidenceBudgetLedger,
 ) -> Result<ContextScopeFacts> {
-    loader::scope_facts(tx, scope, false)?
-        .ok_or_else(|| SchedulingSnapshotError::RetiredScope.into())
+    loader::scope_facts(
+        tx,
+        scope,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+    )?
+    .ok_or_else(|| SchedulingSnapshotError::RetiredScope.into())
 }

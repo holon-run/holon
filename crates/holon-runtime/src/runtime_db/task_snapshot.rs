@@ -451,7 +451,7 @@ fn parse_availability(x: &str) -> Result<TaskAvailability> {
 fn scope_facts(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
 ) -> Result<Option<ContextScopeFacts>> {
     ensure!(
         !scope.agent_id.is_empty() && scope.identity_incarnation > 0,
@@ -476,10 +476,7 @@ fn scope_facts(
             && serde_json::to_value(&identity.status)?.as_str() == Some(status.as_str()),
         "Task identity projection mismatch"
     );
-    if identity.incarnation != scope.identity_incarnation
-        || !(identity.status == AgentRegistryStatus::Active
-            || (original_recovery && identity.status == AgentRegistryStatus::Deleting))
-    {
+    if identity.incarnation != scope.identity_incarnation || !liveness.accepts(identity.status) {
         return Ok(None);
     }
     let facts = ContextDurableRead::new(tx, &scope.agent_id).scope_facts()?;

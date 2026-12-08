@@ -324,9 +324,7 @@ pub(crate) struct WorkCompletionDeliveries {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResidentWorkDomain {
-    scope: InputEvidenceScope,
-    coverage: WorkCoverage,
-    records: BTreeMap<WorkKey, Arc<QualifiedWorkRecord>>,
+    domain: super::versioned_domain::VersionedDomain<WorkKey, QualifiedWorkRecord, WorkCoverage>,
     record_limit: usize,
     byte_limit: usize,
     budget: Option<InputEvidenceBudgetLedger>,
@@ -361,14 +359,13 @@ impl ResidentWorkDomain {
         record_limit: usize,
         byte_limit: usize,
     ) -> Result<Self> {
-        ensure!(
-            scope.identity_incarnation > 0 && !scope.agent_id.is_empty(),
-            "Work scope is invalid"
-        );
         let mut domain = Self {
-            scope,
-            coverage,
-            records: BTreeMap::new(),
+            domain: super::versioned_domain::VersionedDomain::new(
+                "Work",
+                scope,
+                coverage,
+                BTreeMap::new(),
+            )?,
             record_limit,
             byte_limit,
             budget: None,
@@ -385,10 +382,10 @@ impl ResidentWorkDomain {
         Ok(self)
     }
     pub(crate) fn scope(&self) -> &InputEvidenceScope {
-        &self.scope
+        self.domain.scope()
     }
     pub(crate) fn coverage(&self) -> &WorkCoverage {
-        &self.coverage
+        self.domain.coverage()
     }
     pub(crate) fn with_completion_deliveries(
         &self,
@@ -400,33 +397,25 @@ impl ResidentWorkDomain {
     }
 
     pub(crate) fn with_committed(&self, delta: &CommittedWorkDelta) -> Result<Self> {
-        ensure!(
-            delta.scope == self.scope && delta.revision == delta.coverage.revision,
-            "Work delta scope/revision mismatch"
-        );
-        if delta.base_revision != self.coverage.revision {
-            return Err(WorkReadError::RevisionMismatch {
-                expected: self.coverage.revision,
-                actual: delta.base_revision,
-            }
-            .into());
-        }
-        ensure!(
-            delta.revision >= delta.base_revision,
-            "Work delta revision regressed"
-        );
+        self.domain.validate_delta_header(
+            "Work",
+            &delta.scope,
+            self.coverage().revision,
+            delta.base_revision,
+            delta.revision,
+            delta.coverage.revision,
+            |expected, actual| WorkReadError::RevisionMismatch { expected, actual }.into(),
+        )?;
         if delta.revision == delta.base_revision {
             ensure!(
                 delta.records.is_empty()
                     && delta.removals.is_empty()
-                    && delta.coverage == self.coverage,
+                    && delta.coverage == *self.coverage(),
                 "Work no-op delta changed facts"
             );
         }
         let mut next = Self {
-            scope: self.scope.clone(),
-            coverage: self.coverage.clone(),
-            records: self.records.clone(),
+            domain: self.domain.clone(),
             record_limit: self.record_limit,
             byte_limit: self.byte_limit,
             budget: self.budget.clone(),
@@ -438,7 +427,7 @@ impl ResidentWorkDomain {
                     && delta.coverage.observations.get(key) == Some(availability),
                 "Work removal has no exact availability"
             );
-            next.records.remove(key);
+            next.domain.records_mut().remove(key);
         }
         for record in &delta.records {
             ensure!(
@@ -447,45 +436,46 @@ impl ResidentWorkDomain {
             );
             next.insert(record.clone())?;
         }
-        next.coverage = delta.coverage.clone();
+        *next.domain.coverage_mut() = delta.coverage.clone();
         next.trim_and_validate()?;
         Ok(next)
     }
     pub(crate) fn capture(&self, request: &WorkCaptureRequest) -> Result<CapturedWork> {
-        if request.include_live && !self.coverage.live_complete {
+        let coverage = self.coverage();
+        if request.include_live && !coverage.live_complete {
             return Err(WorkReadError::IncompleteLive.into());
         }
-        if request.nonopen_limit > self.coverage.nonopen.limit {
+        if request.nonopen_limit > coverage.nonopen.limit {
             return Err(WorkReadError::WindowExpansion {
                 requested: request.nonopen_limit,
-                prepared: self.coverage.nonopen.limit,
+                prepared: coverage.nonopen.limit,
             }
             .into());
         }
-        let mut roots = self.coverage.mandatory_roots.clone();
+        let mut roots = coverage.mandatory_roots.clone();
         roots.extend(request.mandatory_roots.iter().cloned());
         if request.include_live {
             roots.extend(
-                self.coverage
+                coverage
                     .live_work_ids
                     .iter()
                     .map(|id| WorkKey::new(WorkFamily::Work, id)),
             );
             roots.extend(
-                self.coverage
+                coverage
                     .unresolved_wait_ids
                     .iter()
                     .map(|id| WorkKey::new(WorkFamily::Wait, id)),
             );
             roots.extend(
-                self.coverage
+                coverage
                     .active_frame_ids
                     .iter()
                     .map(|id| WorkKey::new(WorkFamily::Frame, id)),
             );
         }
         roots.extend(
-            self.coverage
+            coverage
                 .nonopen
                 .keys
                 .iter()
@@ -502,7 +492,7 @@ impl ResidentWorkDomain {
             .required_turn_ids
             .iter()
             .map(|turn_id| {
-                self.coverage
+                coverage
                     .turn_wait_keys
                     .get(turn_id)
                     .cloned()
@@ -520,7 +510,7 @@ impl ResidentWorkDomain {
             .required_task_ids
             .iter()
             .map(|id| {
-                self.coverage
+                coverage
                     .task_wait_keys
                     .get(id)
                     .cloned()
@@ -532,7 +522,7 @@ impl ResidentWorkDomain {
             .required_trigger_message_ids
             .iter()
             .map(|id| {
-                self.coverage
+                coverage
                     .trigger_wait_keys
                     .get(id)
                     .cloned()
@@ -556,7 +546,7 @@ impl ResidentWorkDomain {
         let latest_results = work_ids
             .iter()
             .map(|id| {
-                self.coverage
+                coverage
                     .latest_results
                     .get(id)
                     .cloned()
@@ -567,36 +557,35 @@ impl ResidentWorkDomain {
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
         Ok(CapturedWork {
-            scope: self.scope.clone(),
-            revision: self.coverage.revision,
-            live_complete: request.include_live && self.coverage.live_complete,
+            scope: self.scope().clone(),
+            revision: coverage.revision,
+            live_complete: request.include_live && coverage.live_complete,
             live_work_ids: if request.include_live {
-                self.coverage.live_work_ids.clone()
+                coverage.live_work_ids.clone()
             } else {
                 BTreeSet::new()
             },
             unresolved_wait_ids: if request.include_live {
-                self.coverage.unresolved_wait_ids.clone()
+                coverage.unresolved_wait_ids.clone()
             } else {
                 BTreeSet::new()
             },
             active_frame_ids: if request.include_live {
-                self.coverage.active_frame_ids.clone()
+                coverage.active_frame_ids.clone()
             } else {
                 BTreeSet::new()
             },
             nonopen: WorkHistoryCoverage {
                 limit: request.nonopen_limit,
-                keys: self
-                    .coverage
+                keys: coverage
                     .nonopen
                     .keys
                     .iter()
                     .take(request.nonopen_limit)
                     .cloned()
                     .collect(),
-                is_exhaustive: self.coverage.nonopen.is_exhaustive
-                    && self.coverage.nonopen.keys.len() <= request.nonopen_limit,
+                is_exhaustive: coverage.nonopen.is_exhaustive
+                    && coverage.nonopen.keys.len() <= request.nonopen_limit,
             },
             latest_results,
             turn_wait_keys,
@@ -604,25 +593,25 @@ impl ResidentWorkDomain {
             trigger_wait_keys,
             observations: selected
                 .iter()
-                .map(|key| (key.clone(), self.coverage.observations[key]))
+                .map(|key| (key.clone(), coverage.observations[key]))
                 .collect(),
             records: selected
                 .iter()
-                .filter_map(|key| self.records.get(key).cloned())
+                .filter_map(|key| self.domain.records().get(key).cloned())
                 .collect(),
             budget: self.budget.clone(),
         })
     }
     fn insert(&mut self, record: Arc<QualifiedWorkRecord>) -> Result<()> {
-        record.validate(&self.scope)?;
-        if let Some(old) = self.records.get(&record.key) {
+        record.validate(self.scope())?;
+        if let Some(old) = self.domain.records().get(&record.key) {
             ensure!(
                 record.revision >= old.revision
                     && (record.revision != old.revision || record.as_ref() == old.as_ref()),
                 "Work record revision/body conflict"
             );
         }
-        self.records.insert(record.key.clone(), record);
+        self.domain.records_mut().insert(record.key.clone(), record);
         Ok(())
     }
     fn closure(&self, roots: BTreeSet<WorkKey>) -> Result<BTreeSet<WorkKey>> {
@@ -633,10 +622,11 @@ impl ResidentWorkDomain {
                 continue;
             }
 
-            match self.coverage.observations.get(&key) {
+            match self.coverage().observations.get(&key) {
                 Some(WorkAvailability::Present) => {
                     let record = self
-                        .records
+                        .domain
+                        .records()
                         .get(&key)
                         .ok_or_else(|| WorkReadError::NeedsPreparation(key.clone()))?;
                     pending.extend(record.record.references());
@@ -648,267 +638,282 @@ impl ResidentWorkDomain {
         Ok(selected)
     }
     fn trim_and_validate(&mut self) -> Result<()> {
-        ensure!(
-            self.coverage.live_complete && self.coverage.revision > 0,
-            "Work domain needs complete live coverage"
-        );
-        let history = &self.coverage.nonopen;
-        ensure!(
-            history.limit <= WORK_NONOPEN_WINDOW
-                && history.keys.len() <= history.limit
-                && (history.is_exhaustive || history.keys.len() == history.limit),
-            "Work history coverage incomplete"
-        );
-        ensure!(
-            history.keys.iter().collect::<BTreeSet<_>>().len() == history.keys.len(),
-            "Work history has duplicate keys"
-        );
-        let selected = self.closure(self.coverage.roots())?;
-        for key in &selected {
-            if let Some(record) = self.records.get(key) {
-                record.validate(&self.scope)?;
-                ensure!(
-                    record.revision <= self.coverage.revision,
-                    "Work body is newer than its coverage"
-                );
-                if self.coverage.observations.get(key) == Some(&WorkAvailability::Present) {
-                    let agrees = match &record.record {
-                        CanonicalWorkRecord::Work(x) => {
-                            self.coverage.live_work_ids.contains(&x.id)
-                                == matches!(
-                                    x.state,
-                                    WorkItemState::Open | WorkItemState::Completing
-                                )
-                        }
-                        CanonicalWorkRecord::Wait(x) => {
-                            self.coverage.unresolved_wait_ids.contains(&x.id)
-                                == matches!(
-                                    x.status,
-                                    WaitConditionStatus::Active | WaitConditionStatus::Triggered
-                                )
-                        }
-                        CanonicalWorkRecord::Frame(x) => {
-                            self.coverage.active_frame_ids.contains(&x.id)
-                                == (x.state == WorkItemContinuationState::Active)
-                        }
-                    };
+        let selected = {
+            let scope = self.domain.scope();
+            let coverage = self.domain.coverage();
+            let records = self.domain.records();
+            ensure!(
+                coverage.live_complete && coverage.revision > 0,
+                "Work domain needs complete live coverage"
+            );
+            let history = &coverage.nonopen;
+            ensure!(
+                history.limit <= WORK_NONOPEN_WINDOW
+                    && history.keys.len() <= history.limit
+                    && (history.is_exhaustive || history.keys.len() == history.limit),
+                "Work history coverage incomplete"
+            );
+            ensure!(
+                history.keys.iter().collect::<BTreeSet<_>>().len() == history.keys.len(),
+                "Work history has duplicate keys"
+            );
+            let selected = self.closure(coverage.roots())?;
+            for key in &selected {
+                if let Some(record) = records.get(key) {
+                    record.validate(scope)?;
                     ensure!(
-                        agrees,
-                        "Work complete membership omits an actual live record"
+                        record.revision <= coverage.revision,
+                        "Work body is newer than its coverage"
                     );
-                    for dependency in record.record.references() {
+                    if coverage.observations.get(key) == Some(&WorkAvailability::Present) {
+                        let agrees = match &record.record {
+                            CanonicalWorkRecord::Work(x) => {
+                                coverage.live_work_ids.contains(&x.id)
+                                    == matches!(
+                                        x.state,
+                                        WorkItemState::Open | WorkItemState::Completing
+                                    )
+                            }
+                            CanonicalWorkRecord::Wait(x) => {
+                                coverage.unresolved_wait_ids.contains(&x.id)
+                                    == matches!(
+                                        x.status,
+                                        WaitConditionStatus::Active
+                                            | WaitConditionStatus::Triggered
+                                    )
+                            }
+                            CanonicalWorkRecord::Frame(x) => {
+                                coverage.active_frame_ids.contains(&x.id)
+                                    == (x.state == WorkItemContinuationState::Active)
+                            }
+                        };
                         ensure!(
-                            self.coverage.observations.get(&dependency)
-                                == Some(&WorkAvailability::Present),
-                            "Work owning dependency lacks a present qualified body"
+                            agrees,
+                            "Work complete membership omits an actual live record"
+                        );
+                        for dependency in record.record.references() {
+                            ensure!(
+                                coverage.observations.get(&dependency)
+                                    == Some(&WorkAvailability::Present),
+                                "Work owning dependency lacks a present qualified body"
+                            );
+                        }
+                    }
+                }
+            }
+            for id in &coverage.live_work_ids {
+                let key = WorkKey::new(WorkFamily::Work, id);
+                ensure!(
+                    coverage.observations.get(&key) == Some(&WorkAvailability::Present),
+                    "Work live membership has no present observation"
+                );
+                ensure!(
+                    matches!(&records.get(&key).ok_or_else(|| WorkReadError::NeedsPreparation(key.clone()))?.record,
+                    CanonicalWorkRecord::Work(x) if matches!(x.state,WorkItemState::Open|WorkItemState::Completing)),
+                    "Work live membership differs from actual record"
+                );
+            }
+            for id in &coverage.unresolved_wait_ids {
+                let key = WorkKey::new(WorkFamily::Wait, id);
+                ensure!(
+                    coverage.observations.get(&key) == Some(&WorkAvailability::Present),
+                    "Work live membership has no present observation"
+                );
+                ensure!(
+                    matches!(&records.get(&key).ok_or_else(|| WorkReadError::NeedsPreparation(key.clone()))?.record,
+                    CanonicalWorkRecord::Wait(x) if matches!(x.status,WaitConditionStatus::Active|WaitConditionStatus::Triggered)),
+                    "Work wait membership differs from actual record"
+                );
+            }
+            for id in &coverage.active_frame_ids {
+                let key = WorkKey::new(WorkFamily::Frame, id);
+                ensure!(
+                    coverage.observations.get(&key) == Some(&WorkAvailability::Present),
+                    "Work live membership has no present observation"
+                );
+                ensure!(
+                    matches!(&records.get(&key).ok_or_else(|| WorkReadError::NeedsPreparation(key.clone()))?.record,
+                    CanonicalWorkRecord::Frame(x) if x.state==WorkItemContinuationState::Active),
+                    "Work frame membership differs from actual record"
+                );
+            }
+            for (turn_id, wait_ids) in &coverage.turn_wait_keys {
+                ensure!(
+                    !turn_id.is_empty(),
+                    "Work Turn Wait relation has an empty Turn ID"
+                );
+                for wait_id in wait_ids {
+                    let key = WorkKey::new(WorkFamily::Wait, wait_id);
+                    ensure!(
+                        coverage.observations.get(&key) == Some(&WorkAvailability::Present),
+                        "Work Turn Wait relation lacks a present qualified Wait"
+                    );
+                    ensure!(
+                        matches!(&records.get(&key).ok_or_else(|| WorkReadError::NeedsPreparation(key.clone()))?.record,
+                        CanonicalWorkRecord::Wait(wait) if wait.turn_id.as_deref() == Some(turn_id.as_str())),
+                        "Work Turn Wait relation disagrees with its Wait"
+                    );
+                }
+            }
+            for record in records.values() {
+                if let CanonicalWorkRecord::Wait(wait) = &record.record {
+                    if let Some(observed) = wait
+                        .turn_id
+                        .as_ref()
+                        .and_then(|id| coverage.turn_wait_keys.get(id))
+                    {
+                        ensure!(
+                            observed.contains(&wait.id),
+                            "Work Turn Wait relation omits an observed Wait"
                         );
                     }
                 }
             }
-        }
-        for id in &self.coverage.live_work_ids {
-            let key = WorkKey::new(WorkFamily::Work, id);
-            ensure!(
-                self.coverage.observations.get(&key) == Some(&WorkAvailability::Present),
-                "Work live membership has no present observation"
-            );
-            ensure!(
-                matches!(&self.records.get(&key).ok_or_else(|| WorkReadError::NeedsPreparation(key.clone()))?.record,
-                CanonicalWorkRecord::Work(x) if matches!(x.state,WorkItemState::Open|WorkItemState::Completing)),
-                "Work live membership differs from actual record"
-            );
-        }
-        for id in &self.coverage.unresolved_wait_ids {
-            let key = WorkKey::new(WorkFamily::Wait, id);
-            ensure!(
-                self.coverage.observations.get(&key) == Some(&WorkAvailability::Present),
-                "Work live membership has no present observation"
-            );
-            ensure!(
-                matches!(&self.records.get(&key).ok_or_else(|| WorkReadError::NeedsPreparation(key.clone()))?.record,
-                CanonicalWorkRecord::Wait(x) if matches!(x.status,WaitConditionStatus::Active|WaitConditionStatus::Triggered)),
-                "Work wait membership differs from actual record"
-            );
-        }
-        for id in &self.coverage.active_frame_ids {
-            let key = WorkKey::new(WorkFamily::Frame, id);
-            ensure!(
-                self.coverage.observations.get(&key) == Some(&WorkAvailability::Present),
-                "Work live membership has no present observation"
-            );
-            ensure!(
-                matches!(&self.records.get(&key).ok_or_else(|| WorkReadError::NeedsPreparation(key.clone()))?.record,
-                CanonicalWorkRecord::Frame(x) if x.state==WorkItemContinuationState::Active),
-                "Work frame membership differs from actual record"
-            );
-        }
-        for (turn_id, wait_ids) in &self.coverage.turn_wait_keys {
-            ensure!(
-                !turn_id.is_empty(),
-                "Work Turn Wait relation has an empty Turn ID"
-            );
-            for wait_id in wait_ids {
-                let key = WorkKey::new(WorkFamily::Wait, wait_id);
+            for (task_id, ids) in &coverage.task_wait_keys {
                 ensure!(
-                    self.coverage.observations.get(&key) == Some(&WorkAvailability::Present),
-                    "Work Turn Wait relation lacks a present qualified Wait"
+                    !task_id.is_empty(),
+                    "Work Task Wait relation has an empty Task ID"
                 );
-                ensure!(
-                    matches!(&self.records.get(&key).ok_or_else(|| WorkReadError::NeedsPreparation(key.clone()))?.record,
-                    CanonicalWorkRecord::Wait(wait) if wait.turn_id.as_deref() == Some(turn_id.as_str())),
-                    "Work Turn Wait relation disagrees with its Wait"
-                );
-            }
-        }
-        for record in self.records.values() {
-            if let CanonicalWorkRecord::Wait(wait) = &record.record {
-                if let Some(observed) = wait
-                    .turn_id
-                    .as_ref()
-                    .and_then(|id| self.coverage.turn_wait_keys.get(id))
-                {
+                for id in ids {
+                    let key = WorkKey::new(WorkFamily::Wait, id);
                     ensure!(
-                        observed.contains(&wait.id),
-                        "Work Turn Wait relation omits an observed Wait"
+                        coverage.observations.get(&key) == Some(&WorkAvailability::Present),
+                        "Work Task Wait relation lacks a present qualified Wait"
+                    );
+                    ensure!(
+                        matches!(&records.get(&key).ok_or_else(|| WorkReadError::NeedsPreparation(key.clone()))?.record,
+                        CanonicalWorkRecord::Wait(wait) if task_wait_matches(wait, task_id)),
+                        "Work Task Wait relation disagrees with its Wait"
                     );
                 }
             }
-        }
-        for (task_id, ids) in &self.coverage.task_wait_keys {
-            ensure!(
-                !task_id.is_empty(),
-                "Work Task Wait relation has an empty Task ID"
-            );
-            for id in ids {
-                let key = WorkKey::new(WorkFamily::Wait, id);
+            for (message_id, ids) in &coverage.trigger_wait_keys {
                 ensure!(
-                    self.coverage.observations.get(&key) == Some(&WorkAvailability::Present),
-                    "Work Task Wait relation lacks a present qualified Wait"
+                    !message_id.is_empty(),
+                    "Work trigger Wait relation has an empty Message ID"
                 );
-                ensure!(
-                    matches!(&self.records.get(&key).ok_or_else(|| WorkReadError::NeedsPreparation(key.clone()))?.record,
-                    CanonicalWorkRecord::Wait(wait) if task_wait_matches(wait, task_id)),
-                    "Work Task Wait relation disagrees with its Wait"
-                );
+                for id in ids {
+                    let key = WorkKey::new(WorkFamily::Wait, id);
+                    ensure!(
+                        coverage.observations.get(&key) == Some(&WorkAvailability::Present),
+                        "Work trigger Wait relation lacks a present qualified Wait"
+                    );
+                    ensure!(
+                        matches!(&records.get(&key).ok_or_else(|| WorkReadError::NeedsPreparation(key.clone()))?.record,
+                        CanonicalWorkRecord::Wait(wait) if wait.trigger_message_id() == Some(message_id.as_str())),
+                        "Work trigger Wait relation disagrees with its Wait"
+                    );
+                }
             }
-        }
-        for (message_id, ids) in &self.coverage.trigger_wait_keys {
-            ensure!(
-                !message_id.is_empty(),
-                "Work trigger Wait relation has an empty Message ID"
-            );
-            for id in ids {
-                let key = WorkKey::new(WorkFamily::Wait, id);
-                ensure!(
-                    self.coverage.observations.get(&key) == Some(&WorkAvailability::Present),
-                    "Work trigger Wait relation lacks a present qualified Wait"
-                );
-                ensure!(
-                    matches!(&self.records.get(&key).ok_or_else(|| WorkReadError::NeedsPreparation(key.clone()))?.record,
-                    CanonicalWorkRecord::Wait(wait) if wait.trigger_message_id() == Some(message_id.as_str())),
-                    "Work trigger Wait relation disagrees with its Wait"
-                );
-            }
-        }
-        for record in self.records.values() {
-            if let CanonicalWorkRecord::Wait(wait) = &record.record {
-                for task_id in wait.wake_sources.iter().filter_map(|source| match source {
-                    crate::types::WakeSource::TaskResult { task_id } => Some(task_id),
-                    _ => None,
-                }) {
-                    if let Some(ids) = self.coverage.task_wait_keys.get(task_id) {
+            for record in records.values() {
+                if let CanonicalWorkRecord::Wait(wait) = &record.record {
+                    for task_id in wait.wake_sources.iter().filter_map(|source| match source {
+                        crate::types::WakeSource::TaskResult { task_id } => Some(task_id),
+                        _ => None,
+                    }) {
+                        if let Some(ids) = coverage.task_wait_keys.get(task_id) {
+                            ensure!(
+                                ids.contains(&wait.id),
+                                "Work Task Wait relation omits an observed Wait"
+                            );
+                        }
+                    }
+                    if let Some(ids) = wait
+                        .trigger_message_id()
+                        .and_then(|id| coverage.trigger_wait_keys.get(id))
+                    {
                         ensure!(
                             ids.contains(&wait.id),
-                            "Work Task Wait relation omits an observed Wait"
+                            "Work trigger Wait relation omits an observed Wait"
                         );
                     }
                 }
-                if let Some(ids) = wait
-                    .trigger_message_id()
-                    .and_then(|id| self.coverage.trigger_wait_keys.get(id))
+            }
+            for key in &history.keys {
+                ensure!(
+                    coverage.observations.get(key) == Some(&WorkAvailability::Present),
+                    "Work history membership has no present observation"
+                );
+                ensure!(
+                    key.family == WorkFamily::Work
+                        && matches!(&records.get(key).ok_or_else(|| WorkReadError::NeedsPreparation(key.clone()))?.record,
+                    CanonicalWorkRecord::Work(x) if x.state != WorkItemState::Open),
+                    "Work history membership differs from actual record"
+                );
+            }
+            for key in &selected {
+                if key.family == WorkFamily::Work && !coverage.latest_results.contains_key(&key.id)
                 {
+                    return Err(WorkReadError::NeedsPreparation(key.clone()).into());
+                }
+            }
+            for (id, result) in &coverage.latest_results {
+                if let Some(result) = result {
                     ensure!(
-                        ids.contains(&wait.id),
-                        "Work trigger Wait relation omits an observed Wait"
+                        !result.brief_id.is_empty()
+                            && result
+                                .transcript_entry_id
+                                .as_ref()
+                                .is_none_or(|id| !id.is_empty())
+                            && result
+                                .source_message_id
+                                .as_ref()
+                                .is_none_or(|id| !id.is_empty()),
+                        "Work completion reference has an empty identifier"
+                    );
+                    ensure!(
+                        coverage
+                            .observations
+                            .get(&WorkKey::new(WorkFamily::Work, id))
+                            == Some(&WorkAvailability::Present),
+                        "absent/pruned Work has a completion reference"
                     );
                 }
             }
-        }
-        for key in &history.keys {
-            ensure!(
-                self.coverage.observations.get(key) == Some(&WorkAvailability::Present),
-                "Work history membership has no present observation"
-            );
-            ensure!(
-                key.family == WorkFamily::Work
-                    && matches!(&self.records.get(key).ok_or_else(|| WorkReadError::NeedsPreparation(key.clone()))?.record,
-                CanonicalWorkRecord::Work(x) if x.state != WorkItemState::Open),
-                "Work history membership differs from actual record"
-            );
-        }
-        for key in &selected {
-            if key.family == WorkFamily::Work && !self.coverage.latest_results.contains_key(&key.id)
-            {
-                return Err(WorkReadError::NeedsPreparation(key.clone()).into());
-            }
-        }
-        for (id, result) in &self.coverage.latest_results {
-            if let Some(result) = result {
+            for pair in history.keys.windows(2) {
+                let work = |key: &WorkKey| match &records[key].record {
+                    CanonicalWorkRecord::Work(record) => record,
+                    _ => unreachable!("validated history family"),
+                };
+                let first = work(&pair[0]);
+                let second = work(&pair[1]);
                 ensure!(
-                    !result.brief_id.is_empty()
-                        && result
-                            .transcript_entry_id
-                            .as_ref()
-                            .is_none_or(|id| !id.is_empty())
-                        && result
-                            .source_message_id
-                            .as_ref()
-                            .is_none_or(|id| !id.is_empty()),
-                    "Work completion reference has an empty identifier"
-                );
-                ensure!(
-                    self.coverage
-                        .observations
-                        .get(&WorkKey::new(WorkFamily::Work, id))
-                        == Some(&WorkAvailability::Present),
-                    "absent/pruned Work has a completion reference"
+                    (
+                        std::cmp::Reverse(first.updated_at),
+                        std::cmp::Reverse(first.created_at),
+                        &first.id
+                    ) <= (
+                        std::cmp::Reverse(second.updated_at),
+                        std::cmp::Reverse(second.created_at),
+                        &second.id
+                    ),
+                    "Work history order differs from the canonical frontier"
                 );
             }
-        }
-        for pair in history.keys.windows(2) {
-            let work = |key: &WorkKey| match &self.records[key].record {
-                CanonicalWorkRecord::Work(record) => record,
-                _ => unreachable!("validated history family"),
-            };
-            let first = work(&pair[0]);
-            let second = work(&pair[1]);
-            ensure!(
-                (
-                    std::cmp::Reverse(first.updated_at),
-                    std::cmp::Reverse(first.created_at),
-                    &first.id
-                ) <= (
-                    std::cmp::Reverse(second.updated_at),
-                    std::cmp::Reverse(second.created_at),
-                    &second.id
-                ),
-                "Work history order differs from the canonical frontier"
-            );
-        }
-        self.records.retain(|key, _| {
-            selected.contains(key)
-                && self.coverage.observations.get(key) == Some(&WorkAvailability::Present)
-        });
-        self.coverage
+            selected
+        };
+        let present_keys: BTreeSet<WorkKey> = selected
+            .iter()
+            .filter(|key| {
+                self.domain.coverage().observations.get(*key) == Some(&WorkAvailability::Present)
+            })
+            .cloned()
+            .collect();
+        self.domain
+            .records_mut()
+            .retain(|key, _| present_keys.contains(key));
+        self.domain
+            .coverage_mut()
             .observations
             .retain(|key, _| selected.contains(key));
-        self.coverage
+        self.domain
+            .coverage_mut()
             .latest_results
             .retain(|id, _| selected.contains(&WorkKey::new(WorkFamily::Work, id)));
         self.completion_deliveries = self.completion_deliveries.take().filter(|view| {
             view.summaries
                 .keys()
-                .all(|id| self.coverage.latest_results.contains_key(id))
+                .all(|id| self.domain.coverage().latest_results.contains_key(id))
         });
 
         Ok(())
@@ -1554,7 +1559,7 @@ mod tests {
             1,
         )
         .unwrap();
-        assert_eq!(domain.records.len(), 1);
+        assert_eq!(domain.domain.records().len(), 1);
     }
 
     #[test]

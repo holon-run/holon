@@ -568,7 +568,16 @@ impl AgentStateRepository<'_> {
                         StartupInputRecoveryScope::Current(scope)=>{
                             super::input_evidence_writes::validate_input_evidence_scope_tx(tx,scope,agent)?;
                             if !ids.is_empty() {
-                                prepared_bound.insert(agent.to_owned(),work_snapshot::prepare_existing_work_wait_cleanup_tx(tx,scope,&ids,request,false)?);
+                                prepared_bound.insert(
+                                    agent.to_owned(),
+                                    work_snapshot::prepare_existing_work_wait_cleanup_tx(
+                                        tx,
+                                        scope,
+                                        &ids,
+                                        request,
+                                        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+                                    )?,
+                                );
                             }
                         }
                         StartupInputRecoveryScope::Retired{identity_incarnation,status,..}=>{
@@ -579,7 +588,16 @@ impl AgentStateRepository<'_> {
                                 && serde_json::to_value(&identity.status)?.as_str()==Some(normalized.as_str()),"retired startup Wait identity changed");
                             if *status == crate::types::AgentRegistryStatus::Deleting && !ids.is_empty() {
                                 let scope=InputEvidenceScope{agent_id:agent.into(),identity_incarnation:*identity_incarnation};
-                                prepared_bound.insert(agent.to_owned(),work_snapshot::prepare_existing_work_wait_cleanup_tx(tx,&scope,&ids,request,true)?);
+                                prepared_bound.insert(
+                                    agent.to_owned(),
+                                    work_snapshot::prepare_existing_work_wait_cleanup_tx(
+                                        tx,
+                                        &scope,
+                                        &ids,
+                                        request,
+                                        crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery,
+                                    )?,
+                                );
                             }
                         }
                     }

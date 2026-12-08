@@ -59,23 +59,24 @@ fn current_scope_facts_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
 ) -> Result<ContextScopeFacts> {
-    current_scope_facts_inner_tx(tx, scope, false)
+    current_scope_facts_inner_tx(
+        tx,
+        scope,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+    )
 }
 fn current_scope_facts_inner_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
 ) -> Result<ContextScopeFacts> {
     let facts = ContextDurableRead::new(tx, &scope.agent_id).scope_facts()?;
     ensure!(
-        facts
-            .identity
-            .as_ref()
-            .is_some_and(|identity| identity.agent_id == scope.agent_id
+        facts.identity.as_ref().is_some_and(|identity| {
+            identity.agent_id == scope.agent_id
                 && identity.incarnation == scope.identity_incarnation
-                && (identity.status == crate::types::AgentRegistryStatus::Active
-                    || (original_recovery
-                        && identity.status == crate::types::AgentRegistryStatus::Deleting))),
+                && liveness.accepts(identity.status)
+        }),
         "bootstrap pending inputs require the reserved current identity"
     );
     Ok(facts)
@@ -86,22 +87,32 @@ pub(crate) fn pending_metadata_tx(
     scope: &InputEvidenceScope,
     budget: &InputEvidenceBudgetLedger,
 ) -> Result<BootstrapPendingMetadata> {
-    pending_metadata_inner_tx(tx, scope, budget, false)
+    pending_metadata_inner_tx(
+        tx,
+        scope,
+        budget,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+    )
 }
 pub(crate) fn pending_metadata_for_input_recovery_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     budget: &InputEvidenceBudgetLedger,
 ) -> Result<BootstrapPendingMetadata> {
-    pending_metadata_inner_tx(tx, scope, budget, true)
+    pending_metadata_inner_tx(
+        tx,
+        scope,
+        budget,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery,
+    )
 }
 fn pending_metadata_inner_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     budget: &InputEvidenceBudgetLedger,
-    original_recovery: bool,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
 ) -> Result<BootstrapPendingMetadata> {
-    let facts = current_scope_facts_inner_tx(tx, scope, original_recovery)?;
+    let facts = current_scope_facts_inner_tx(tx, scope, liveness)?;
     let pending = prepare_pending_queue_read_tx(tx, scope, budget)?;
     Ok(BootstrapPendingMetadata {
         facts,

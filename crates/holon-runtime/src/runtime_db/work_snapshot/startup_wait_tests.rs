@@ -12,8 +12,13 @@ fn startup_filtered_write_ids_keep_empty_shortcut_and_candidate_fence() -> Resul
     db.transaction(|tx| {
         repositories::upsert_wait_condition_with_writes_tx(tx, &late)?;
         let candidates = BTreeSet::from([late.id.clone()]);
-        let proof =
-            prepare_existing_work_wait_cleanup_tx(tx, &scope(), &candidates, &request(), false)?;
+        let proof = prepare_existing_work_wait_cleanup_tx(
+            tx,
+            &scope(),
+            &candidates,
+            &request(),
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+        )?;
         let mut writes = repositories::WaitConditionWrites {
             primary_applied: true,
             wait_ids: candidates,
@@ -54,7 +59,7 @@ fn startup_filtered_write_ids_publish_only_qualified_cancelled_waits() -> Result
             &scope(),
             &BTreeSet::from([qualified.id.clone(), late.id.clone()]),
             &request(),
-            false,
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
         )?;
         let mut writes = repositories::WaitConditionWrites::default();
         for source in [&qualified, &late] {

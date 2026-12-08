@@ -34,7 +34,12 @@ pub(crate) fn prepare_bootstrap_wake_normalization_tx<'tx, 'conn>(
     ledger: &InputEvidenceBudgetLedger,
 ) -> Result<BootstrapWakeMaterial<'tx, 'conn>> {
     let request = load_request(ledger)?;
-    loader::scope_identity(tx, scope, false)?.context(SchedulingSnapshotError::RetiredScope)?;
+    loader::scope_identity(
+        tx,
+        scope,
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+    )?
+    .context(SchedulingSnapshotError::RetiredScope)?;
     // Preserve the original logical pending gate before native JSON parsing.
     crate::runtime_db::bootstrap_inputs::pending_metadata_tx(tx, scope, ledger)?;
     prepare_pending_terminal_sources_tx(tx, scope)?;

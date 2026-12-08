@@ -131,11 +131,16 @@ pub(crate) fn prepare_task_candidate_tx(
         repositories::borrowed_payload(row)?.to_owned()
     };
     let mut qualification = CandidateQualification::default();
+    let liveness = if identity.status == AgentRegistryStatus::Deleting {
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery
+    } else {
+        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly
+    };
     let snapshot = loader::load_preparation_candidate_tx(
         tx,
         scope,
         request,
-        identity.status == AgentRegistryStatus::Deleting,
+        liveness,
         budget,
         &mut qualification,
     )?;
