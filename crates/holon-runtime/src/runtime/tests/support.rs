@@ -2354,11 +2354,51 @@ impl AgentProvider for ContextLengthExceededProvider {
 
 #[async_trait]
 impl AgentProvider for RecoveringContextLengthProvider {
+    fn preview_context_retry(
+        &self,
+        previous: &ProviderTurnRequest,
+        candidate: &ProviderTurnRequest,
+    ) -> Option<holon_provider::provider::ContextRetryPreview> {
+        let input = |request: &ProviderTurnRequest| {
+            holon_context::turn_local_projection::ProjectionInputEstimate::new(
+                &request.prompt_frame,
+                &request.conversation,
+                &request.tools,
+            )
+            .original_tokens
+        };
+        let previous_input_tokens = input(previous);
+        let candidate_input_tokens = input(candidate);
+        Some(holon_provider::provider::ContextRetryPreview {
+            previous_input_tokens,
+            candidate_input_tokens,
+            requested_output_tokens: 1024,
+            effective_output_tokens: 1024,
+            fits: candidate_input_tokens + 1024 <= 128_000,
+            smaller: candidate_input_tokens < previous_input_tokens,
+        })
+    }
+
     async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         let mut calls = self.calls.lock().await;
         *calls += 1;
         if *calls == 1 {
             let now = Utc::now();
+            let diagnostics = ProviderTransportDiagnostics {
+                stage: "response_status".into(),
+                streaming: Some(false),
+                provider: Some("test".into()),
+                model_ref: Some("test/model".into()),
+                url: None,
+                status: Some(400),
+                reqwest: None,
+                context_budget: None,
+                http_trace: None,
+                quota_identity: None,
+                retry_after_not_before: None,
+                throttle: None,
+                source_chain: Vec::new(),
+            };
             return Err(provider_turn_error(
                 "context_length_exceeded",
                 ProviderAttemptTimeline {
@@ -2389,7 +2429,7 @@ impl AgentProvider for RecoveringContextLengthProvider {
                             parse_completed_at: now,
                             streaming: false,
                         }),
-                        transport_diagnostics: None,
+                        transport_diagnostics: Some(diagnostics.clone()),
                         transport: None,
                         served_service_tier: None,
                     }],
@@ -2407,7 +2447,7 @@ impl AgentProvider for RecoveringContextLengthProvider {
                     },
                     Some("context_length_exceeded"),
                     Some(400),
-                    None,
+                    Some(diagnostics),
                     "context_length_exceeded",
                 ),
             ));

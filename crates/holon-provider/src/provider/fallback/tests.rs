@@ -125,10 +125,11 @@ fn http_candidate_with_context_window(
             .unwrap(),
         ),
         ProviderTransportKind::GeminiGenerateContent => Arc::new(
-            GeminiProvider::from_runtime_config(
+            GeminiProvider::from_runtime_config_with_context_window(
                 &config,
                 "test",
                 128,
+                context_window,
                 home_dir,
                 env!("CARGO_PKG_VERSION"),
             )
@@ -166,6 +167,133 @@ async fn http_failure_server(
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (base_url, requests, server)
+}
+
+#[tokio::test]
+async fn context_retry_preview_matches_first_chat_route_wire_budget() {
+    use serde_json::{json, Value};
+
+    let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let received = captured.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let received = received.clone();
+            async move {
+                received.lock().await.push(body);
+                Json(json!({"choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "ok"}
+                }]}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let chat = http_candidate_with_context_window(
+        &base_url,
+        home.path(),
+        ProviderTransportKind::OpenAiChatCompletions,
+        Some(5_000),
+    );
+    let provider = FallbackProvider::new(vec![chat.clone()], |_| {});
+    let mut previous = plain_turn_request();
+    previous
+        .conversation
+        .push(ConversationMessage::UserText("x".repeat(12_000)));
+    let mut candidate = plain_turn_request();
+    candidate
+        .conversation
+        .push(ConversationMessage::UserText("a\"".repeat(1_000)));
+    candidate.conversation.push(ConversationMessage::UserImage {
+        prompt: "old screenshot".into(),
+        media_type: "image/png".into(),
+        data_base64: "aGVsbG8=".to_owned().into(),
+        optional_history: true,
+    });
+
+    let preview = provider
+        .preview_context_retry(&previous, &candidate)
+        .unwrap();
+    assert!(preview.smaller && preview.fits);
+    assert_eq!(preview.requested_output_tokens, 128);
+    assert!((1..128).contains(&preview.effective_output_tokens));
+    let unchanged = provider
+        .preview_context_retry(&candidate, &candidate)
+        .unwrap();
+    assert!(!unchanged.smaller);
+    let larger = provider
+        .preview_context_retry(&candidate, &previous)
+        .unwrap();
+    assert!(!larger.fits && !larger.smaller);
+    assert!(
+        captured.lock().await.is_empty(),
+        "preview performed HTTP I/O"
+    );
+
+    provider.complete_turn(candidate).await.unwrap();
+    let mut body = captured.lock().await.pop().unwrap();
+    assert!(body
+        .to_string()
+        .contains("Runtime: active_model=openai/test"));
+    assert!(body.to_string().contains("omitted 1 optional historical"));
+    let output = body.as_object_mut().unwrap().remove("max_tokens").unwrap();
+    assert_eq!(output, json!(preview.effective_output_tokens));
+    assert_eq!(
+        serde_json::to_vec(&body).unwrap().len().div_ceil(4),
+        preview.candidate_input_tokens
+    );
+    server.abort();
+
+    let unknown = http_candidate_with_context_window(
+        &base_url,
+        home.path(),
+        ProviderTransportKind::OpenAiChatCompletions,
+        None,
+    );
+    let fallback = FallbackProvider::new(vec![unknown, chat], |_| {});
+    assert!(
+        fallback
+            .preview_context_retry(&previous, &plain_turn_request())
+            .is_none(),
+        "must not preview using the second route's known budget"
+    );
+}
+
+#[test]
+fn gemini_context_retry_preview_uses_lowered_request_not_rust_message_length() {
+    let home = tempfile::tempdir().unwrap();
+    let gemini = http_candidate_with_context_window(
+        "http://127.0.0.1:1",
+        home.path(),
+        ProviderTransportKind::GeminiGenerateContent,
+        Some(5_000),
+    );
+    let candidate = plain_turn_request();
+    let mut previous = candidate.clone();
+    previous
+        .conversation
+        .push(ConversationMessage::UserText(" ".repeat(12_000)));
+    let preview = gemini
+        .provider
+        .preview_context_retry(&previous, &candidate)
+        .unwrap();
+    assert_eq!(
+        preview.previous_input_tokens,
+        preview.candidate_input_tokens
+    );
+    assert!(preview.fits && !preview.smaller);
+
+    previous
+        .conversation
+        .push(ConversationMessage::UserText("x".repeat(12_000)));
+    let preview = gemini
+        .provider
+        .preview_context_retry(&previous, &candidate)
+        .unwrap();
+    assert!(preview.fits && preview.smaller);
 }
 
 #[tokio::test]

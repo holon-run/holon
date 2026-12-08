@@ -268,6 +268,7 @@ pub enum ProviderRecoveryAdmissionReservation {
 pub enum ProviderRecoveryRequestOutcome<'a> {
     AvailableResponse,
     NonRecoveryResponse,
+    ContextLengthRejected,
     NetworkFailure(&'a ProviderAdmissionScope),
     RateLimited(&'a ProviderAdmissionScope),
     PaymentRequired(&'a ProviderAdmissionScope),
@@ -683,8 +684,9 @@ fn attempted_scopes(
     for row in rows {
         let (scopes, failed_scope, outcome) = row?;
         if episode.kind == ProviderRecoveryBudgetKind::Operator {
-            // A settled deterministic failure consumes only its failed scope,
-            // never a healthy shared one. Probes still consume their grant.
+            // A settled deterministic failure consumes only its failed scope.
+            // A request-level context rejection has no failed scope. Neither
+            // consumes healthy shared scopes, but probes still use their grant.
             let deterministic_failure = matches!(
                 outcome.as_deref(),
                 Some("payment_required" | "auth_failure" | "contract_failure")
@@ -832,7 +834,8 @@ impl RuntimeDb {
                         WHERE episode_key = ?1 AND epoch = ?2
                           AND settled_at IS NOT NULL
                           AND outcome IN ('network_failure', 'rate_limited', 'payment_required',
-                                          'auth_failure', 'contract_failure'))
+                                          'auth_failure', 'contract_failure')
+                          AND failed_scope_json IS NOT NULL)
                     AND NOT EXISTS(SELECT 1 FROM provider_recovery_requests
                         WHERE episode_key = ?1 AND epoch = ?2
                           AND (settled_at IS NULL OR outcome IS NULL
@@ -1181,6 +1184,12 @@ impl RuntimeDb {
             let (label, failed_scope, resolved) = match outcome {
                 ProviderRecoveryRequestOutcome::AvailableResponse => {
                     ("available_response", None, true)
+                }
+                ProviderRecoveryRequestOutcome::ContextLengthRejected => {
+                    // The existing contract-failure record with no failed
+                    // scope describes a request failure without a schema
+                    // change. It keeps both the charge and the current epoch.
+                    ("contract_failure", None, false)
                 }
                 ProviderRecoveryRequestOutcome::NonRecoveryResponse => {
                     let has_failure = tx.query_row(

@@ -6,7 +6,8 @@ use super::support::*;
 use super::*;
 use crate::provider::{
     budget::estimate_context_budget,
-    provider_error_code, provider_transport_diagnostics,
+    provider_error_code, provider_error_is_context_length_exceeded,
+    provider_error_is_http_context_length_exceeded, provider_transport_diagnostics,
     retry::{classify_provider_error, ProviderFailureKind, RetryDisposition},
     AgentProvider, ModelToolCallKind, ProviderBlockData, ProviderImageData,
     ProviderNativeSearchOutcome, ProviderNativeWebSearchKind, ProviderNativeWebSearchRequest,
@@ -318,11 +319,14 @@ async fn gemini_context_preflight_counts_system_text_and_tool_json_before_http()
         let error = response.expect_err("oversized final payload must not be sent");
         assert!(body.is_none());
         assert_eq!(provider_error_code(&error), Some("context_length_exceeded"));
+        assert!(provider_error_is_context_length_exceeded(&error));
+        assert!(!provider_error_is_http_context_length_exceeded(&error));
         let classification = classify_provider_error(&error);
         assert_eq!(classification.kind, ProviderFailureKind::ContractError);
         assert_eq!(classification.disposition, RetryDisposition::FailFast);
         let diagnostics = provider_transport_diagnostics(&error).unwrap();
         assert_eq!(diagnostics.stage, "request_preflight");
+        assert_eq!(diagnostics.status, None);
         assert_eq!(diagnostics.provider.as_deref(), Some("gemini"));
         let budget = diagnostics.context_budget.as_ref().unwrap();
         assert!(budget.estimated_input_tokens > 10_000);
@@ -338,6 +342,46 @@ async fn gemini_context_preflight_counts_system_text_and_tool_json_before_http()
             .unwrap()
             .contains("gemini-key"));
     }
+}
+
+#[tokio::test]
+async fn gemini_http_400_context_rejection_retains_non_streaming_status_metadata() {
+    let base_url = spawn_test_server(Router::new().fallback(post(|| async {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({"error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": "The input exceeds the maximum context length."
+            }})),
+        )
+    })))
+    .await;
+    let mut fixture = ProviderFixture::gemini("gemini-key");
+    fixture.config.base_url = base_url;
+    let provider = GeminiProvider::from_runtime_config(
+        &fixture.config,
+        "gemini-3-pro",
+        8192,
+        fixture.home.path(),
+        TEST_CLIENT_VERSION,
+    )
+    .unwrap();
+
+    let error = provider
+        .complete_turn(ProviderTurnRequest::plain(
+            "",
+            vec![ConversationMessage::UserText("test".into())],
+            Vec::new(),
+        ))
+        .await
+        .unwrap_err();
+    assert!(provider_error_is_context_length_exceeded(&error));
+    assert!(provider_error_is_http_context_length_exceeded(&error));
+    let diagnostics = provider_transport_diagnostics(&error).unwrap();
+    assert_eq!(diagnostics.stage, "response_status");
+    assert_eq!(diagnostics.status, Some(400));
+    assert_eq!(diagnostics.streaming, Some(false));
 }
 
 #[tokio::test]

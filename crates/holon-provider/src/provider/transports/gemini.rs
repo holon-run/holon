@@ -12,10 +12,10 @@ use crate::{
     provider::{
         builtin_web_search_probe_turn_request,
         http_trace::{ProviderHttpTrace, ProviderHttpTraceRequest},
-        native_web_search_turn_request, AgentProvider, AttemptTokenUsage, ConversationMessage,
-        ModelBlock, ModelToolCallKind, ProviderBlockData, ProviderBuiltinWebSearchCapability,
-        ProviderCacheUsage, ProviderContextBudgetDiagnostics, ProviderImageData,
-        ProviderNativeSearchFailure, ProviderNativeSearchOutcome,
+        native_web_search_turn_request, AgentProvider, AttemptTokenUsage, ContextRetryPreview,
+        ConversationMessage, ModelBlock, ModelToolCallKind, ProviderBlockData,
+        ProviderBuiltinWebSearchCapability, ProviderCacheUsage, ProviderContextBudgetDiagnostics,
+        ProviderImageData, ProviderNativeSearchFailure, ProviderNativeSearchOutcome,
         ProviderNativeWebSearchDiagnostics, ProviderNativeWebSearchKind,
         ProviderNativeWebSearchRequest, ProviderPromptCapability, ProviderRequestDiagnostics,
         ProviderResponseFormatDiagnostics, ProviderResponseFormatRequest,
@@ -25,16 +25,20 @@ use crate::{
 };
 
 use super::{build_http_client, response_body_timeout, send_provider_request, RequestDeadline};
-use crate::provider::budget::{effective_output_tokens, estimate_context_budget, ContextBudget};
+use crate::provider::budget::{
+    effective_output_tokens, estimate_context_budget, preview_context_retry, ContextBudget,
+};
 use crate::provider::retry::{
     classify_reqwest_transport_error_with_trace, classify_status_error_with_trace,
     empty_response_error_with_trace, invalid_response_error_with_trace, parse_retry_after,
     provider_transport_error_with_code, provider_transport_error_with_evidence,
-    sanitize_transport_url, set_provider_transport_usage_evidence,
-    timeout_transport_error_with_trace, ProviderFailureClassification, ProviderFailureKind,
-    RetryDisposition,
+    sanitize_transport_url, set_provider_transport_streaming,
+    set_provider_transport_usage_evidence, timeout_transport_error_with_trace,
+    ProviderFailureClassification, ProviderFailureKind, RetryDisposition,
 };
 use crate::types::TokenUsage;
+
+const OUTPUT_FIELDS: &[&str] = &["generationConfig.maxOutputTokens"];
 
 #[derive(Clone)]
 pub struct GeminiProvider {
@@ -175,6 +179,25 @@ struct GeminiUsageMetadata {
 }
 
 impl GeminiProvider {
+    fn full_wire_body(&self, request: &ProviderTurnRequest) -> Result<Value> {
+        let response_json_schema = request.response_format.as_ref().map(|format| match format {
+            ProviderResponseFormatRequest::JsonSchema(format) => format.schema.clone(),
+        });
+        let tools = build_gemini_tools(request);
+        let tool_config = build_gemini_tool_config(&tools);
+        Ok(serde_json::to_value(GenerateContentRequest {
+            system_instruction: build_system_instruction(request),
+            contents: build_gemini_contents(request),
+            tools,
+            tool_config,
+            generation_config: GeminiGenerationConfig {
+                max_output_tokens: Some(self.max_output_tokens),
+                response_mime_type: response_json_schema.as_ref().map(|_| "application/json"),
+                response_json_schema,
+            },
+        })?)
+    }
+
     pub fn from_runtime_config(
         provider_config: &ProviderRuntimeConfig,
         model: &str,
@@ -316,16 +339,19 @@ impl GeminiProvider {
             let status = response.status();
             let retry_after = parse_retry_after(response.headers());
             let body = super::read_error_response_body(response, request_trace.as_ref()).await?;
-            return Err(classify_status_error_with_trace(
-                "Gemini request failed",
-                "response_status",
-                Some("gemini"),
-                Some(&self.model_ref),
-                Some(url.as_str()),
-                status,
-                body,
-                request_trace.as_ref(),
-                retry_after,
+            return Err(set_provider_transport_streaming(
+                classify_status_error_with_trace(
+                    "Gemini request failed",
+                    "response_status",
+                    Some("gemini"),
+                    Some(&self.model_ref),
+                    Some(url.as_str()),
+                    status,
+                    body,
+                    request_trace.as_ref(),
+                    retry_after,
+                ),
+                false,
             ));
         }
         let text = match tokio::time::timeout(response_body_timeout(), response.text()).await {
@@ -385,6 +411,28 @@ impl AgentProvider for GeminiProvider {
         self.quota_identity.clone()
     }
 
+    fn preview_context_retry(
+        &self,
+        previous: &ProviderTurnRequest,
+        candidate: &ProviderTurnRequest,
+    ) -> Option<ContextRetryPreview> {
+        for request in [previous, candidate] {
+            self.request_headers
+                .require_session(request.provider_session_id.as_ref())
+                .ok()?;
+            if required_image_input_error(request).is_some() {
+                return None;
+            }
+        }
+        preview_context_retry(
+            self.context_window_tokens,
+            self.max_output_tokens,
+            &self.full_wire_body(previous).ok()?,
+            &self.full_wire_body(candidate).ok()?,
+            OUTPUT_FIELDS,
+        )
+    }
+
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         self.request_headers
             .require_session(request.provider_session_id.as_ref())?;
@@ -395,55 +443,28 @@ impl AgentProvider for GeminiProvider {
                     self.base_url,
                     utf8_percent_encode(&self.model, NON_ALPHANUMERIC)
                 );
-                for message in &request.conversation {
-                    if let ConversationMessage::UserImage {
-                        media_type,
-                        data_base64,
-                        optional_history: false,
-                        ..
-                    } = message
-                    {
-                        if let Some(reason) = gemini_image_input_error(media_type, data_base64) {
-                            return Err(gemini_preflight_error(
-                                &model_ref,
-                                &url,
-                                "image_input_invalid",
-                                reason,
-                                None,
-                            ));
-                        }
-                    }
+                if let Some(reason) = required_image_input_error(&request) {
+                    return Err(gemini_preflight_error(
+                        &model_ref,
+                        &url,
+                        "image_input_invalid",
+                        reason,
+                        None,
+                    ));
                 }
-                let response_json_schema = request.response_format.as_ref().map(|format| match format {
-                    ProviderResponseFormatRequest::JsonSchema(format) => format.schema.clone(),
-                });
-                let tools = build_gemini_tools(&request);
-                let tool_config = build_gemini_tool_config(&tools);
-                let request_body = GenerateContentRequest {
-                    system_instruction: build_system_instruction(&request),
-                    contents: build_gemini_contents(&request),
-                    tools,
-                    tool_config,
-                    generation_config: GeminiGenerationConfig {
-                        max_output_tokens: Some(self.max_output_tokens),
-                        response_mime_type: response_json_schema.as_ref().map(|_| "application/json"),
-                        response_json_schema,
-                    },
-                };
-                let mut request_payload = serde_json::to_value(&request_body)?;
-                let output_fields = &["generationConfig.maxOutputTokens"];
+                let mut request_payload = self.full_wire_body(&request)?;
                 let effective_output = effective_output_tokens(
                     self.context_window_tokens,
                     self.max_output_tokens,
                     &request_payload,
-                    output_fields,
+                    OUTPUT_FIELDS,
                 );
                 request_payload["generationConfig"]["maxOutputTokens"] = Value::from(effective_output);
                 if let Some(budget) = estimate_context_budget(
                     self.context_window_tokens,
                     effective_output,
                     &request_payload,
-                    output_fields,
+                    OUTPUT_FIELDS,
                 )
                 .filter(|budget| budget.overflow_tokens() > 0)
                 {
@@ -503,16 +524,19 @@ impl AgentProvider for GeminiProvider {
                     let status = response.status();
                     let retry_after = parse_retry_after(response.headers());
                     let body = super::read_error_response_body(response, request_trace.as_ref()).await?;
-                    return Err(classify_status_error_with_trace(
-                        "Gemini request failed",
-                        "response_status",
-                        Some("gemini"),
-                        Some(&model_ref),
-                        Some(url.as_str()),
-                        status,
-                        body,
-                        request_trace.as_ref(),
-                        retry_after,
+                    return Err(set_provider_transport_streaming(
+                        classify_status_error_with_trace(
+                            "Gemini request failed",
+                            "response_status",
+                            Some("gemini"),
+                            Some(&model_ref),
+                            Some(url.as_str()),
+                            status,
+                            body,
+                            request_trace.as_ref(),
+                            retry_after,
+                        ),
+                        false,
                     ));
                 }
 
@@ -724,6 +748,21 @@ fn build_gemini_contents(request: &ProviderTurnRequest) -> Vec<GeminiContent> {
         .iter()
         .filter_map(conversation_message_to_gemini_content)
         .collect()
+}
+
+fn required_image_input_error(request: &ProviderTurnRequest) -> Option<&'static str> {
+    request
+        .conversation
+        .iter()
+        .find_map(|message| match message {
+            ConversationMessage::UserImage {
+                media_type,
+                data_base64,
+                optional_history: false,
+                ..
+            } => gemini_image_input_error(media_type, data_base64),
+            _ => None,
+        })
 }
 
 fn gemini_image_input_error(media_type: &str, data_base64: &str) -> Option<&'static str> {

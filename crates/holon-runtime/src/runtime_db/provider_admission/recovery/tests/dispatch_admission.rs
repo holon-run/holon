@@ -235,6 +235,57 @@ fn network_preview_is_read_only_and_matches_admission_semantics() -> Result<()> 
 }
 
 #[test]
+fn context_rejection_keeps_the_request_charge_without_consuming_the_route() -> Result<()> {
+    for kind in [
+        ProviderRecoveryBudgetKind::Network,
+        ProviderRecoveryBudgetKind::Operator,
+    ] {
+        let (_dir, db) = database()?;
+        let original = episode(&db, kind)?;
+        let mut current = original.clone();
+        let scopes = [quota("context-rejected"), transport("context-rejected")];
+        for request_count in 1..=MAX_REQUESTS {
+            let admission = lease(&db, &scopes)?;
+            let dispatch = charge(
+                &db,
+                &current,
+                &admission,
+                &format!("context-rejected-{request_count}"),
+                1,
+            )?;
+            db.release_provider_admission(&admission)?;
+            assert!(db.record_provider_recovery_request_outcome(
+                &dispatch,
+                ProviderRecoveryRequestOutcome::ContextLengthRejected,
+                false,
+                now(),
+            )?);
+            current = refresh(&db, &original)?;
+            assert_eq!(current.epoch, original.epoch);
+            assert_eq!(
+                current.state,
+                if request_count == MAX_REQUESTS {
+                    ProviderRecoveryBudgetState::BudgetExhausted
+                } else {
+                    ProviderRecoveryBudgetState::Ready
+                }
+            );
+            assert_eq!(current.request_count, request_count);
+            assert_eq!(current.total_requests, i64::from(request_count));
+            assert!(!db.provider_recovery_candidate_attempted(&current, &scopes)?);
+            assert!(!db.provider_recovery_epoch_has_settled_failure(&current)?);
+        }
+        assert_eq!(
+            db.preview_provider_recovery_admission(&current, &scopes, now())?,
+            ProviderRecoveryAdmissionPreview::Denied(
+                ProviderRecoveryDispatchDenial::BudgetExhausted
+            )
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn operator_preview_ignores_local_cooldown_but_never_a_server_floor() -> Result<()> {
     let (_dir, db) = database()?;
     let operator = episode(&db, ProviderRecoveryBudgetKind::Operator)?;

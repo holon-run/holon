@@ -1316,6 +1316,33 @@ fn openai_streaming_error_event_keeps_unknown_codes_fail_fast_contract() {
 }
 
 #[test]
+fn openai_streaming_context_failure_requires_explicit_code_and_is_not_http_400() {
+    use crate::provider::{
+        provider_error_is_context_length_exceeded, provider_error_is_http_context_length_exceeded,
+    };
+
+    for (code, context_overflow) in [(Some("context_length_exceeded"), true), (None, false)] {
+        let mut data_lines = vec![json!({
+            "type": "response.failed",
+            "response": {
+                "status": "failed",
+                "error": { "code": code, "message": "Context window exceeded." }
+            }
+        })
+        .to_string()];
+        let error = match consume_openai_sse_event(&mut data_lines) {
+            Ok(_) => panic!("a failed response event should produce a provider error"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            provider_error_is_context_length_exceeded(&error),
+            context_overflow
+        );
+        assert!(!provider_error_is_http_context_length_exceeded(&error));
+    }
+}
+
+#[test]
 fn openai_responses_request_lowers_native_web_search_tool() {
     let mut request = ProviderTurnRequest::plain(
         "system",

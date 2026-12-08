@@ -699,6 +699,12 @@ pub fn classify_status_error_with_trace(
             kind: ProviderFailureKind::RateLimited,
             disposition: RetryDisposition::Retryable,
         },
+        StatusCode::BAD_REQUEST if is_upstream_auth_error(detail.as_ref()) => {
+            ProviderFailureClassification {
+                kind: ProviderFailureKind::AuthError,
+                disposition: RetryDisposition::FailFast,
+            }
+        }
         _ if deterministic_error => ProviderFailureClassification {
             kind: ProviderFailureKind::ContractError,
             disposition: RetryDisposition::FailFast,
@@ -720,9 +726,8 @@ pub fn classify_status_error_with_trace(
             disposition: RetryDisposition::FailFast,
         },
     };
-    let code = detail
-        .as_ref()
-        .and_then(|detail| detail.code.as_deref())
+    let code = canonical_context_length_status_code(status, detail.as_ref(), Some(&body))
+        .or_else(|| detail.as_ref().and_then(|detail| detail.code.as_deref()))
         .or_else(|| status_error_code(&body));
     let detail_message = detail
         .as_ref()
@@ -781,6 +786,81 @@ pub struct UpstreamErrorDetail {
     pub error_type: Option<String>,
     pub code: Option<String>,
     pub message: Option<String>,
+}
+
+pub(super) fn is_upstream_auth_error(detail: Option<&UpstreamErrorDetail>) -> bool {
+    detail.is_some_and(|detail| {
+        [detail.code.as_deref(), detail.error_type.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|value| {
+                matches!(
+                    value,
+                    "authentication_error" | "invalid_api_key" | "invalid_authentication"
+                )
+            })
+    })
+}
+
+pub(super) fn canonical_context_length_status_code(
+    status: StatusCode,
+    detail: Option<&UpstreamErrorDetail>,
+    raw_text: Option<&str>,
+) -> Option<&'static str> {
+    // Explicit authentication or account errors take precedence over wording
+    // in the upstream message, which might mention the rejected prompt.
+    if status != StatusCode::BAD_REQUEST
+        || is_upstream_auth_error(detail)
+        || detail.is_some_and(|detail| {
+            matches!(
+                detail.code.as_deref(),
+                Some("insufficient_quota" | "quota_exceeded")
+            )
+        })
+    {
+        return None;
+    }
+
+    if detail.is_some_and(|detail| {
+        [detail.code.as_deref(), detail.error_type.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|value| {
+                matches!(
+                    value,
+                    "context_length_exceeded" | "exceed_context_size_error"
+                )
+            })
+    }) {
+        return Some("context_length_exceeded");
+    }
+
+    let message = detail
+        .and_then(|detail| detail.message.as_deref())
+        .or_else(|| {
+            // Don't infer overflow from unrelated fields (e.g. echoed input) in a JSON body.
+            raw_text.filter(|text| !text.trim_start().starts_with(['{', '[', '"']))
+        });
+    let explicit_overflow = message.is_some_and(|message| {
+        let message = message.to_ascii_lowercase();
+        [
+            "context length exceeded",
+            "context size exceeded",
+            "context window exceeded",
+            "exceeds context window",
+            "exceeds the context window",
+            "exceeds the available context size",
+            "exceed the available context size",
+            "exceeded the available context size",
+            "exceeds the maximum context length",
+            "context window is too small",
+            "prompt is too long",
+        ]
+        .iter()
+        .any(|marker| message.contains(marker))
+    });
+
+    explicit_overflow.then_some("context_length_exceeded")
 }
 
 pub fn is_known_deterministic_provider_error(

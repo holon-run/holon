@@ -1,4 +1,4 @@
-//! Compiled-daemon provider recovery regressions for #3484 and #3766.
+//! Compiled-daemon provider recovery regressions for #3484, #3766 and #5011.
 //!
 //! These tests spawn the real `holon serve` binary against local mock
 //! providers to prove, at process level:
@@ -13,7 +13,9 @@
 //! - an agent override survives payment failure, while real fallback dispatch
 //!   and tool continuation agree with the recovery audit;
 //! - exhausted payment candidates park within the existing dispatch budget
-//!   and do not dispatch or create model turns before the deadline on restart.
+//!   and do not dispatch or create model turns before the deadline on restart;
+//! - explicit context overflow after tool use permits one smaller POST in the
+//!   same turn, or a local handoff on a second rejection.
 //!
 //! Every invocation has its own home, socket, environment, process group,
 //! and mock provider ports. No real provider or network endpoint is used.
@@ -97,6 +99,114 @@ struct MockState {
     wait_call_pending: bool,
     probe_command: Option<String>,
     task_id: Option<String>,
+    context_recovery: Option<ContextRecoveryMock>,
+}
+
+const CONTEXT_PROBE_CALLS: [&str; 3] = [
+    "context-probe-first",
+    "context-probe-middle",
+    "context-probe-tail",
+];
+const CONTEXT_TAIL_RESULT: &str = "context-probe-visible-tail-result";
+const CONTEXT_RECOVERED: &str = "context-recovery-successful-final";
+
+#[derive(Clone, Copy)]
+enum ContextRecoveryCase {
+    RetrySucceeds,
+    RetryRejected,
+    Calibration { reported_input_tokens: u64 },
+}
+
+#[derive(Debug)]
+struct ContextPost {
+    path: String,
+    bytes: usize,
+    stream: Option<bool>,
+    tool_calls: [bool; CONTEXT_PROBE_CALLS.len()],
+    tool_results: [bool; CONTEXT_PROBE_CALLS.len()],
+    tail_result: bool,
+}
+
+struct ContextRecoveryMock {
+    case: ContextRecoveryCase,
+    counter: PathBuf,
+    posts: Vec<ContextPost>,
+}
+
+impl ContextRecoveryMock {
+    fn handle(&mut self, stream: &mut TcpStream, path: String, request: &Value, bytes: usize) {
+        let item = |kind, id| {
+            request["input"].as_array().and_then(|input| {
+                input
+                    .iter()
+                    .find(|item| item["type"] == kind && item["call_id"] == id)
+            })
+        };
+        let step = self.posts.len();
+        let responses = path.ends_with("/responses");
+        self.posts.push(ContextPost {
+            path,
+            bytes,
+            stream: request["stream"].as_bool(),
+            tool_calls: CONTEXT_PROBE_CALLS.map(|id| item("function_call", id).is_some()),
+            tool_results: CONTEXT_PROBE_CALLS.map(|id| item("function_call_output", id).is_some()),
+            tail_result: item("function_call_output", CONTEXT_PROBE_CALLS[2])
+                .is_some_and(|output| json_contains(output, CONTEXT_TAIL_RESULT)),
+        });
+        if !responses {
+            write_mock_response(stream, 404, "Not Found", "{\"error\":\"not found\"}");
+        } else if let Some(id) = CONTEXT_PROBE_CALLS.get(step) {
+            let result = if step == CONTEXT_PROBE_CALLS.len() - 1 {
+                CONTEXT_TAIL_RESULT
+            } else {
+                "isolated probe finished"
+            };
+            let command = format!(
+                "set -e; printf '%s\\n' '{id}' >> '{}'; printf '%s' '{result}'",
+                self.counter.display()
+            );
+            // Put bulk in old visible rounds, not in tool output which has its own cap.
+            let text = if step == CONTEXT_PROBE_CALLS.len() - 1 {
+                "The last probe has a small required result.".to_string()
+            } else if matches!(self.case, ContextRecoveryCase::Calibration { .. }) {
+                r#"检查完成，结果如下：{"type":"probe","status":"ready"} "#.repeat(500)
+            } else {
+                "Synthetic detail from an already completed step. ".repeat(512)
+            };
+            let mut body = openai_probe_body(id, &command, &text, 10_000);
+            if let ContextRecoveryCase::Calibration {
+                reported_input_tokens,
+            } = self.case
+            {
+                if step + 1 == CONTEXT_PROBE_CALLS.len() {
+                    let mut response: Value = serde_json::from_str(&body).unwrap();
+                    response["usage"]["input_tokens"] = json!(reported_input_tokens);
+                    body = response.to_string();
+                }
+            }
+            write_mock_response(stream, 200, "OK", &body);
+        } else {
+            let (status, reason, body) = match (self.case, step - CONTEXT_PROBE_CALLS.len()) {
+                (ContextRecoveryCase::Calibration { .. }, _) => {
+                    (200, "OK", openai_text_body(CONTEXT_RECOVERED))
+                }
+                (ContextRecoveryCase::RetrySucceeds, 0) => (
+                    400,
+                    "Bad Request",
+                    r#"{"error":{"code":"context_length_exceeded","message":"The requested token count was 50001 (limit: 50000)."}}"#.to_string(),
+                ),
+                (ContextRecoveryCase::RetryRejected, 0 | 1) => (
+                    400,
+                    "Bad Request",
+                    // This is a plain HTTP error body with no structured provider code.
+                    "This request exceeds the maximum context length for the model.".to_string(),
+                ),
+                (_, 1) => (200, "OK", openai_text_body(CONTEXT_RECOVERED)),
+                _ => (200, "OK", openai_text_body("unexpected third recovery request")),
+            };
+            write_mock_response(stream, status, reason, &body);
+        }
+    }
 }
 
 struct MockStats {
@@ -137,6 +247,7 @@ impl MockProvider {
             wait_call_pending: false,
             probe_command: None,
             task_id: None,
+            context_recovery: None,
         }));
         let stats = MockStats::new();
         let thread_state = state.clone();
@@ -233,18 +344,22 @@ fn openai_text_body(text: &str) -> String {
 }
 
 fn openai_tool_call_body(command: &str) -> String {
+    openai_probe_body("call_recovery_probe", command, "running the probe", 0)
+}
+
+fn openai_probe_body(call_id: &str, command: &str, text: &str, yield_time_ms: u64) -> String {
     json!({
         "status": "completed",
         "usage": { "input_tokens": 5, "output_tokens": 2 },
         "output": [
-            { "type": "message", "content": [{ "type": "output_text", "text": "running the probe" }] },
+            { "type": "message", "content": [{ "type": "output_text", "text": text }] },
             {
                 "type": "function_call",
-                "call_id": "call_recovery_probe",
+                "call_id": call_id,
                 "name": "ExecCommand",
                 "arguments": json!({
                     "cmd": command,
-                    "yield_time_ms": 0
+                    "yield_time_ms": yield_time_ms
                 }).to_string()
             }
         ]
@@ -322,9 +437,16 @@ fn handle_mock_connection(
     stats: &MockStats,
     final_text: &str,
 ) {
-    let Some((path, request)) = read_http_request(stream) else {
+    let Some((path, request, bytes)) = read_http_request(stream) else {
         return;
     };
+    let mut state = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(recovery) = state.context_recovery.as_mut() {
+        recovery.handle(stream, path, &request, bytes);
+        return;
+    }
     let openai = path.ends_with("/responses");
     let anthropic = path.ends_with("/messages");
     if !openai && !anthropic {
@@ -337,9 +459,6 @@ fn handle_mock_connection(
             .expect("real provider request must include its model")
             .to_owned(),
     );
-    let mut state = state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if state.tool_call_pending {
         state.tool_call_pending = false;
         state.wait_call_pending = true;
@@ -448,8 +567,8 @@ fn handle_mock_connection(
     }
 }
 
-/// Reads the path and JSON body without logging provider request contents.
-fn read_http_request(stream: &mut TcpStream) -> Option<(String, Value)> {
+/// Reads the POST path, parsed JSON body and original byte length without logging contents.
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, Value, usize)> {
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .ok()?;
@@ -470,8 +589,11 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, Value)> {
     };
     let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
     let mut lines = head.split("\r\n");
-    let request_line = lines.next()?.to_string();
-    let path = request_line.split_whitespace().nth(1)?.to_string();
+    let mut request_line = lines.next()?.split_whitespace();
+    if request_line.next()? != "POST" {
+        return None;
+    }
+    let path = request_line.next()?.to_string();
     let mut content_length = 0usize;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
@@ -492,7 +614,7 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, Value)> {
         buf.extend_from_slice(&chunk[..read]);
     }
     let body = serde_json::from_slice(&buf[body_start..body_start + content_length]).ok()?;
-    Some((path, body))
+    Some((path, body, content_length))
 }
 
 fn write_mock_response(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
@@ -945,14 +1067,18 @@ impl Fixture {
     }
 
     fn wait_input_completed_until(&self, message_id: &str, deadline: Instant) {
+        self.wait_input_terminal_until(message_id, "completed", deadline);
+    }
+
+    fn wait_input_terminal_until(&self, message_id: &str, terminal_kind: &str, deadline: Instant) {
         loop {
-            let completed: i64 = self
+            let terminal_count: i64 = self
                 .database()
                 .query_row(
                     "SELECT COUNT(*) FROM turn_records
                      WHERE agent_id = ?1 AND trigger_message_id = ?2
-                       AND terminal_kind = 'completed'",
-                    [AGENT_ID, message_id],
+                       AND terminal_kind = ?3",
+                    [AGENT_ID, message_id, terminal_kind],
                     |row| row.get(0),
                 )
                 .unwrap();
@@ -964,8 +1090,8 @@ impl Fixture {
                     |row| row.get(0),
                 )
                 .unwrap();
-            if completed > 0 && status == "processed" {
-                assert_eq!(completed, 1, "input must complete only once");
+            if terminal_count > 0 && status == "processed" {
+                assert_eq!(terminal_count, 1, "input must settle only once");
                 self.assert_source_processed(message_id);
                 return;
             }
@@ -985,7 +1111,7 @@ impl Fixture {
                     .collect::<Result<Vec<_>, _>>()
                     .unwrap();
                 panic!(
-                    "input did not complete: source={message_id}, completed_turns={completed}, queue_status={status}, turns={turns:?}"
+                    "input did not reach {terminal_kind}: source={message_id}, matching_turns={terminal_count}, queue_status={status}, turns={turns:?}"
                 );
             }
             thread::sleep(Duration::from_millis(100));
@@ -1977,4 +2103,248 @@ fn task_result_continuation_parked_in_cooldown_survives_restart_and_finishes_onc
         fs::read_to_string(fixture.path("completed-probe-count")).unwrap(),
         "ran\n"
     );
+}
+
+fn start_context_case(
+    case: ContextRecoveryCase,
+    fallback: Option<&MockProvider>,
+) -> (Fixture, MockProvider, usize, String) {
+    let primary = MockProvider::start(MockMode::Initialize, "unused", false);
+    let mut env = primary_env(&primary);
+    if let Some(fallback) = fallback {
+        env.extend(fallback_env(fallback));
+    }
+    env.push((
+        "RUST_LOG".into(),
+        "info,holon_runtime::runtime::turn::execution=debug".into(),
+    ));
+    let mut fixture = Fixture::new(env);
+    fs::write(
+        fixture.path("config.json"),
+        json!({
+            "models": {"catalog": {
+                "openai/gpt-5.4": {"context_window_tokens": 131_072}
+            }},
+            "runtime": {"max_output_tokens": 4_096, "disable_provider_fallback": fallback.is_none()}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (serve, address) = fixture.spawn_serve();
+    fixture.initialize_agent(&address, &primary);
+    let counter = fixture.path("context-probe-count");
+    primary.state.lock().unwrap().context_recovery = Some(ContextRecoveryMock {
+        case,
+        counter: counter.clone(),
+        posts: Vec::new(),
+    });
+    (fixture, primary, serve, address)
+}
+
+fn round_audit_data(fixture: &Fixture, kind: &str, round: usize) -> Vec<Value> {
+    let db = fixture.database();
+    let mut query = db
+        .prepare(
+            "SELECT json_extract(data_json, '$.data') FROM audit_events
+             WHERE agent_id = ?1 AND kind = ?2 AND
+               coalesce(json_extract(data_json, '$.data.round'),
+                        json_extract(data_json, '$.data.request_input_budget.round')) = ?3
+             ORDER BY event_seq",
+        )
+        .unwrap();
+    query
+        .query_map(rusqlite::params![AGENT_ID, kind, round], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+        .map(|row| serde_json::from_str(&row.unwrap()).unwrap())
+        .collect()
+}
+
+fn assert_context_recovery_after_completed_tools(case: ContextRecoveryCase) {
+    let _lock = server_lock();
+    let fallback = matches!(case, ContextRecoveryCase::RetrySucceeds)
+        .then(|| MockProvider::start(MockMode::Success, "unexpected fallback", false));
+    let (fixture, primary, serve, address) = start_context_case(case, fallback.as_ref());
+    let initial_turn_count = fixture.turn_count();
+    let source = fixture.post_prompt(&address, "Run the three isolated probes and report back.");
+    let stopped =
+        "Turn stopped because the provider rejected the request with context_length_exceeded";
+    let (terminal_kind, expected_brief, absent_brief) = match case {
+        ContextRecoveryCase::RetrySucceeds => ("completed", CONTEXT_RECOVERED, stopped),
+        ContextRecoveryCase::RetryRejected => ("aborted", stopped, CONTEXT_RECOVERED),
+        ContextRecoveryCase::Calibration { .. } => unreachable!(),
+    };
+    fixture.wait_input_terminal_until(&source, terminal_kind, Instant::now() + DEADLINE);
+    let briefs = fixture
+        .try_get(&address, &format!("/api/agents/{AGENT_ID}/briefs?limit=64"))
+        .unwrap();
+    assert!(
+        json_contains(&briefs, expected_brief),
+        "missing {expected_brief}; brief kinds: {:?}; posts: {:?}",
+        briefs
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|brief| &brief["kind"])
+            .collect::<Vec<_>>(),
+        primary
+            .state
+            .lock()
+            .unwrap()
+            .context_recovery
+            .as_ref()
+            .unwrap()
+            .posts
+    );
+    fixture.assert_one_brief(&address, expected_brief);
+    assert!(!json_contains(&briefs, absent_brief));
+    if matches!(case, ContextRecoveryCase::RetryRejected) {
+        assert!(
+            json_contains(&briefs, "the single recovery request was also rejected"),
+            "unexpected handoff: {briefs}; {}; posts: {:?}",
+            fixture
+                .diagnostics(serve)
+                .lines()
+                .filter(|line| line.contains("context recovery"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            primary
+                .state
+                .lock()
+                .unwrap()
+                .context_recovery
+                .as_ref()
+                .unwrap()
+                .posts
+        );
+        assert!(json_contains(&briefs, "3 recorded tool result(s)"));
+        assert!(json_contains(&briefs, "The requested work is unfinished."));
+    }
+    assert_eq!(
+        fixture.turn_count(),
+        initial_turn_count + 1,
+        "all probes, recovery and delivery belong to the same turn"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.path("context-probe-count"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        CONTEXT_PROBE_CALLS,
+        "no completed command may run again"
+    );
+
+    let state = primary.state.lock().unwrap();
+    let posts = &state.context_recovery.as_ref().unwrap().posts;
+    assert_eq!(
+        posts.len(),
+        CONTEXT_PROBE_CALLS.len() + 2,
+        "expected the tool rounds, one rejected continuation and exactly one retry: {posts:?}"
+    );
+    assert!(
+        posts
+            .iter()
+            .all(|post| post.path.ends_with("/responses") && post.stream != Some(true)),
+        "expected only non-streaming Responses requests: {posts:?}"
+    );
+    let rejected = &posts[CONTEXT_PROBE_CALLS.len()];
+    let retry = &posts[CONTEXT_PROBE_CALLS.len() + 1];
+    assert_eq!(rejected.tool_calls, [true; CONTEXT_PROBE_CALLS.len()]);
+    assert_eq!(rejected.tool_results, [true; CONTEXT_PROBE_CALLS.len()]);
+    assert!(rejected.tail_result);
+    assert!(
+        retry.bytes < rejected.bytes,
+        "retry must send a smaller HTTP body, not merely a smaller estimate: {posts:?}"
+    );
+    assert!(
+        retry.tool_calls[CONTEXT_PROBE_CALLS.len() - 1] && retry.tail_result,
+        "retry must retain the latest necessary call and its visible result: {retry:?}"
+    );
+    drop(state);
+
+    let round = CONTEXT_PROBE_CALLS.len() + 1;
+    if let Some(fallback) = fallback.as_ref() {
+        assert_eq!(fallback.success_hits(), 0, "fallback was never dispatched");
+    }
+    let finished = round_audit_data(&fixture, "provider_request_finished", round);
+    let budgets = finished
+        .iter()
+        .map(|event| {
+            let budget = &event["request_input_budget"];
+            assert_eq!(budget["request_id"], event["request_id"]);
+            budget
+        })
+        .collect::<Vec<_>>();
+    let [failed, retried] = budgets.as_slice() else {
+        panic!("expected one budget diagnostic per attempted request: {budgets:?}");
+    };
+    assert_ne!(failed["request_id"], retried["request_id"]);
+    assert!(failed["actual_input_tokens"].is_null());
+    match case {
+        ContextRecoveryCase::RetrySucceeds => assert_eq!(retried["actual_input_tokens"], 3),
+        ContextRecoveryCase::RetryRejected => assert!(retried["actual_input_tokens"].is_null()),
+        ContextRecoveryCase::Calibration { .. } => unreachable!(),
+    }
+    for budget in &budgets {
+        assert!(budget["request_id"].is_string());
+        assert!(budget["projection_estimated_input_tokens"].is_u64());
+        assert!(budget["send_estimated_input_tokens"].is_u64());
+        assert!(budget["calibration_source"].is_string());
+        assert_eq!(budget["requested_output_tokens"], 4_096);
+        assert!(budget["effective_output_tokens"].as_u64().unwrap() > 0);
+        assert!(!json_contains(budget, CONTEXT_TAIL_RESULT));
+    }
+    assert!(
+        retried["send_estimated_input_tokens"].as_u64().unwrap()
+            < failed["send_estimated_input_tokens"].as_u64().unwrap()
+    );
+}
+
+#[test]
+fn context_recovery_after_completed_tools_retries_smaller_and_finishes_same_turn() {
+    assert_context_recovery_after_completed_tools(ContextRecoveryCase::RetrySucceeds);
+}
+
+#[test]
+fn context_recovery_after_completed_tools_second_rejection_hands_off_same_turn() {
+    assert_context_recovery_after_completed_tools(ContextRecoveryCase::RetryRejected);
+}
+
+#[test]
+fn context_calibration_crosses_the_soft_line_and_sends_a_smaller_request() {
+    let _lock = server_lock();
+    let run = |reported_input_tokens| {
+        let (fixture, primary, _, address) = start_context_case(
+            ContextRecoveryCase::Calibration {
+                reported_input_tokens,
+            },
+            None,
+        );
+        let source =
+            fixture.post_prompt(&address, "Run the three isolated probes and report back.");
+        fixture.wait_input_completed(&source);
+        fixture.assert_one_brief(&address, CONTEXT_RECOVERED);
+
+        let compactions = round_audit_data(
+            &fixture,
+            "turn_local_compaction_applied",
+            CONTEXT_PROBE_CALLS.len() + 1,
+        );
+        let state = primary.state.lock().unwrap();
+        let posts = &state.context_recovery.as_ref().unwrap().posts;
+        let next = &posts[CONTEXT_PROBE_CALLS.len()];
+        assert!(next.tool_calls[CONTEXT_PROBE_CALLS.len() - 1] && next.tail_result);
+        (next.bytes, compactions)
+    };
+
+    let (control_bytes, control_compactions) = run(5);
+    let (calibrated_bytes, compactions) = run(115_000);
+    assert!(control_compactions.is_empty());
+    assert_eq!(compactions.len(), 1);
+    assert_eq!(
+        compactions[0]["trigger_reason"],
+        "estimated_tokens_exceeded_trigger"
+    );
+    assert!(calibrated_bytes < control_bytes);
 }

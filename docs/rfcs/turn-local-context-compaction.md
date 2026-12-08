@@ -328,6 +328,15 @@ The relationship should be:
 This avoids compacting on every round while still acting before provider hard
 failure.
 
+For the current request, a comparable earlier success in the same turn can
+calibrate the projection: start with its actual input usage (including cached
+input once) and apply the estimated net change in input. The original projection
+estimate remains a floor. A route, template, or representation change, or
+missing comparable usage, invalidates the sample. With no sample and no known
+tokenizer, use a 30% rounded-up margin on text only, not on tool schemas or image
+reserves. The soft trigger does not move and does not forecast later rounds.
+The provider still applies its independent send-time hard limit.
+
 ## 11. Command-Family Specific Rule
 
 Since the main token pressure comes from command-family outputs, the recap
@@ -472,8 +481,22 @@ If implemented correctly, this should:
 - keep recap deterministic and testable
 - work especially well once command-family outputs are already standardized and
   bounded
-- if provider-side `context_length_exceeded` still occurs, treat it as a
-  fail-fast turn terminal instead of auto-continuing the same active work item
+- on an explicit provider context rejection, recover within the same turn only
+  when the failed dispatch is known to have produced no output or tool effects.
+  Try compacting completed rounds first, then shrinking eligible recent history
+  if needed. Send at most one smaller, hard-limit-checked request, without
+  executing completed tools again. Compacting for the retry does not turn an
+  ordinary agent reply into a private checkpoint. Otherwise end the turn with
+  a handoff based on recorded results, not another model call.
+- Settle an explicit non-streaming HTTP 400 context rejection as a failed
+  request, not a failed route. The dispatch still counts against its original
+  episode budget, and any retry goes through ordinary admission. If admission
+  refuses the retry, hand off from the recorded results without another
+  provider request. A canonical overflow from local preflight or a response
+  stream still gets the context-specific handoff but does not permit a retry.
+- Attach request budget counts and estimate provenance to the existing
+  request-finished audit record, keyed by its request ID; do not emit a
+  separate event or record prompt content.
 
 ## 18. Open Questions
 
@@ -481,9 +504,6 @@ If implemented correctly, this should:
   models?
 - Should recap include short assistant intent summaries, or only tool/result
   summaries?
-- If the request is still too large after recap plus stricter preview budgets,
-  should Holon hard-fail, or internally split the turn into a new queued
-  follow-up turn?
 - Should the recap text itself be stored in the turn transcript for debugging,
   or remain a derived ephemeral projection?
 

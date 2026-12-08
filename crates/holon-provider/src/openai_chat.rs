@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::budget::{effective_output_tokens, estimate_context_budget};
 use crate::provider::retry::CHAT_OUTPUT_TRUNCATION_HINT;
+use crate::provider::{budget, ContextRetryPreview};
 
 pub struct ChatCompletionsConfig {
     pub base_url: String,
@@ -125,6 +126,20 @@ impl OpenAiChatCompletionsProvider {
         if let Some(field) = body.get_mut(self.max_output_tokens_parameter) {
             *field = Value::from(output_limit);
         }
+    }
+
+    pub(crate) fn preview_context_retry(
+        &self,
+        previous_body: &Value,
+        candidate_body: &Value,
+    ) -> Option<ContextRetryPreview> {
+        budget::preview_context_retry(
+            self.context_window_tokens,
+            self.max_output_tokens,
+            previous_body,
+            candidate_body,
+            &[self.max_output_tokens_parameter],
+        )
     }
 
     /// Preview the hint against the full wire request and its actual

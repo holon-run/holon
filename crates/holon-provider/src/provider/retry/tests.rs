@@ -2,9 +2,9 @@ use reqwest::StatusCode;
 use std::time::Duration;
 
 use super::{
-    classify_status_error_with_trace, provider_fallback_disposition, provider_retry_delay,
-    set_provider_transport_quota_identity, ProviderFailureKind, ProviderRetryDelay,
-    ProviderRetryDelaySource, ProviderTransportError,
+    classify_provider_error, classify_status_error_with_trace, provider_fallback_disposition,
+    provider_retry_delay, set_provider_transport_quota_identity, ProviderFailureKind,
+    ProviderRetryDelay, ProviderRetryDelaySource, ProviderTransportError,
 };
 use crate::provider::{ProviderFallbackDisposition, ProviderQuotaIdentity};
 
@@ -801,6 +801,150 @@ fn rate_limit_status_wins_over_deterministic_marker() {
         super::RetryDisposition::Retryable
     );
     assert_eq!(transport.retry_after, Some(Duration::from_secs(5)));
+}
+
+#[test]
+fn http_400_context_overflow_normalizes_in_shared_status_classifier() {
+    use crate::provider::{
+        provider_error_code, provider_error_is_context_length_exceeded,
+        provider_error_is_http_context_length_exceeded,
+    };
+
+    for (body, expected_code) in [
+        (
+            r#"{"error":{"code":"context_length_exceeded","message":"request rejected"}}"#,
+            Some("context_length_exceeded"),
+        ),
+        (
+            r#"{"error":{"type":"context_length_exceeded","message":"request rejected"}}"#,
+            Some("context_length_exceeded"),
+        ),
+        (
+            r#"{"error":{"type":"exceed_context_size_error","code":400,"message":"request rejected"}}"#,
+            Some("context_length_exceeded"),
+        ),
+        (
+            r#"{"code":"exceed_context_size_error","message":"request rejected"}"#,
+            Some("context_length_exceeded"),
+        ),
+        (
+            r#"{"error":{"code":"invalid_request_error","message":"The request exceeds the available context size."}}"#,
+            Some("context_length_exceeded"),
+        ),
+        (
+            "Context window exceeded by the requested tokens.",
+            Some("context_length_exceeded"),
+        ),
+        (
+            r#"{"error":{"code":"invalid_parameter","message":"Invalid value for available context size."}}"#,
+            Some("invalid_parameter"),
+        ),
+        ("Too many tokens.", None),
+        (
+            r#"{"echoed_input":"The request exceeds the available context size."}"#,
+            None,
+        ),
+    ] {
+        let error = classify_status_error_with_trace(
+            "request failed",
+            "response_status",
+            None,
+            None,
+            None,
+            StatusCode::BAD_REQUEST,
+            body.into(),
+            None,
+            None,
+        );
+        assert_eq!(provider_error_code(&error), expected_code, "{body}");
+        assert_eq!(
+            provider_error_is_context_length_exceeded(&error),
+            expected_code == Some("context_length_exceeded"),
+            "{body}"
+        );
+        assert_eq!(
+            provider_error_is_http_context_length_exceeded(&error),
+            expected_code == Some("context_length_exceeded"),
+            "{body}"
+        );
+        let classification = classify_provider_error(&error);
+        assert_eq!(classification.kind, ProviderFailureKind::ContractError);
+        assert_eq!(
+            classification.disposition,
+            super::RetryDisposition::FailFast
+        );
+    }
+}
+
+#[test]
+fn http_400_auth_stays_terminal_even_if_context_overflow_is_mentioned() {
+    use crate::provider::{
+        provider_error_code, provider_error_is_context_length_exceeded,
+        provider_error_is_http_context_length_exceeded,
+    };
+
+    for (body, code) in [
+        (
+            r#"{"error":{"code":"invalid_api_key","message":"Request not authenticated; prompt is too long."}}"#,
+            "invalid_api_key",
+        ),
+        (
+            r#"{"error":{"type":"authentication_error","code":"context_length_exceeded"}}"#,
+            "context_length_exceeded",
+        ),
+    ] {
+        let error = classify_status_error_with_trace(
+            "request failed",
+            "response_status",
+            None,
+            None,
+            None,
+            StatusCode::BAD_REQUEST,
+            body.into(),
+            None,
+            None,
+        );
+        let classification = classify_provider_error(&error);
+        assert_eq!(
+            classification.kind,
+            ProviderFailureKind::AuthError,
+            "{body}"
+        );
+        assert_eq!(
+            classification.disposition,
+            super::RetryDisposition::FailFast
+        );
+        assert_eq!(provider_error_code(&error), Some(code));
+        assert_eq!(
+            provider_error_is_context_length_exceeded(&error),
+            code == "context_length_exceeded"
+        );
+        assert!(!provider_error_is_http_context_length_exceeded(&error));
+    }
+}
+
+#[test]
+fn http_400_quota_keeps_its_code_and_classification() {
+    for code in ["insufficient_quota", "quota_exceeded"] {
+        let error = classify_status_error_with_trace(
+            "request failed",
+            "response_status",
+            None,
+            None,
+            None,
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": {"code": code, "message": "prompt is too long"}})
+                .to_string(),
+            None,
+            None,
+        );
+        assert_eq!(crate::provider::provider_error_code(&error), Some(code));
+        assert_eq!(
+            classify_provider_error(&error).kind,
+            ProviderFailureKind::ContractError
+        );
+        assert!(!crate::provider::provider_error_is_http_context_length_exceeded(&error));
+    }
 }
 
 #[test]
