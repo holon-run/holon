@@ -2584,6 +2584,33 @@ mod tests {
             sync::{Arc, Mutex},
         };
 
+        // The subscriber must NOT cap its `max_level_hint` below DEBUG (for
+        // example via `with_max_level(WARN)` or a WARN `LevelFilter`). The
+        // tracing callsite interest cache is process-global and is seeded by
+        // whichever subscriber runs first; a WARN-capped hint would cache
+        // Interest::NEVER for DEBUG callsites and starve other in-process
+        // test subscribers (see the WriteLogProbe reader_reprepare tests in
+        // transitions/ and issue #5016). WARN-only *output* is enforced below
+        // in the event formatter instead of via a level filter.
+        struct WarnOnlyOutputFormat(tracing_subscriber::fmt::format::Format);
+        impl<S, N> tracing_subscriber::fmt::FormatEvent<S, N> for WarnOnlyOutputFormat
+        where
+            S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a> + 'static,
+            N: for<'a> tracing_subscriber::fmt::FormatFields<'a> + 'static,
+        {
+            fn format_event(
+                &self,
+                ctx: &tracing_subscriber::fmt::FmtContext<'_, S, N>,
+                writer: tracing_subscriber::fmt::format::Writer<'_>,
+                event: &tracing::Event<'_>,
+            ) -> std::fmt::Result {
+                if *event.metadata().level() > tracing::Level::WARN {
+                    return Ok(());
+                }
+                self.0.format_event(ctx, writer, event)
+            }
+        }
+
         #[derive(Clone, Default)]
         struct Log(Arc<Mutex<Vec<u8>>>);
         impl Write for Log {
@@ -2599,9 +2626,11 @@ mod tests {
         let output = Log::default();
         let writer = output.clone();
         let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
             .with_ansi(false)
             .with_writer(move || writer.clone())
+            .event_format(WarnOnlyOutputFormat(
+                tracing_subscriber::fmt::format::Format::default().with_ansi(false),
+            ))
             .finish();
         tracing::subscriber::with_default(subscriber, run);
         let bytes = output.0.lock().unwrap().clone();
