@@ -147,12 +147,7 @@ fn operator_delete(f: &Fixture, at: chrono::DateTime<Utc>) -> Result<()> {
 fn rows(f: &Fixture) -> Result<BTreeMap<String, Vec<String>>> {
     let mut all = super::super::namespace_rows(f)?;
     let connection = f.db.connection()?;
-    for table in [
-        "tasks",
-        "task_result_settlements",
-        "task_domain_current",
-        "task_domain_records",
-    ] {
+    for table in ["tasks", "task_result_settlements", "task_domain_current"] {
         let mut query = connection.prepare(&format!("SELECT * FROM {table}"))?;
         let columns = query.column_count();
         let mut values = query

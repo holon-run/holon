@@ -3066,6 +3066,11 @@ mod resource_read_tests {
         assert!(clone
             .rendered_system_prompt
             .contains("original bounded guidance"));
+        drop(runtime);
+        assert!(
+            observation.upgrade().is_some(),
+            "the cloned prompt keeps its shared observation alive after runtime drop"
+        );
         drop(clone);
         assert!(
             observation.upgrade().is_none(),

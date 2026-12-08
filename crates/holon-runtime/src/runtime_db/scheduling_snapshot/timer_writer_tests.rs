@@ -109,7 +109,6 @@ fn rows(db: &RuntimeDb) -> Result<Vec<(String, i64)>> {
             "audit_events",
             "input_mutation_receipts",
             "scheduling_domain_current",
-            "scheduling_domain_records",
             "work_domain_current",
             "work_prune_tombstones",
             "work_items",

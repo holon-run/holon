@@ -27,16 +27,16 @@ fn scheduling_state_nodes_exhaust_records_before_typed_corruption_and_write() ->
         ),
         "{error:#}"
     );
-    let (stored, captures, aliases): (String, usize, usize) = db.transaction(|tx| {
+    let (stored, captures): (String, usize) = db.transaction(|tx| {
         Ok(tx.query_row(
-            "SELECT payload_json,(SELECT COUNT(*) FROM scheduling_domain_current),
-            (SELECT COUNT(*) FROM scheduling_domain_records) FROM agent_states WHERE agent_id=?1",
+            "SELECT payload_json,(SELECT COUNT(*) FROM scheduling_domain_current)
+             FROM agent_states WHERE agent_id=?1",
             [&scope().agent_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
     })?;
     assert_eq!(stored, raw);
-    assert_eq!((captures, aliases), (0, 0));
+    assert_eq!(captures, 0);
     let mut adequate = request();
     adequate.record_limit = 65536;
     let error = db

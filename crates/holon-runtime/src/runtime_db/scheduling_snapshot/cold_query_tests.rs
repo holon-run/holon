@@ -93,7 +93,7 @@ fn original_fixed_empty_no_state_query_stays_metadata_and_does_not_adopt_later_r
         ),
         "{error:#}"
     );
-    let counts:(usize,usize,usize)=db.connection()?.query_row("SELECT (SELECT COUNT(*) FROM agent_states),(SELECT COUNT(*) FROM scheduling_domain_current),(SELECT COUNT(*) FROM scheduling_domain_records)",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
-    assert_eq!(counts, (0, 0, 0));
+    let counts:(usize,usize)=db.connection()?.query_row("SELECT (SELECT COUNT(*) FROM agent_states),(SELECT COUNT(*) FROM scheduling_domain_current)",[],|row|Ok((row.get(0)?,row.get(1)?)))?;
+    assert_eq!(counts, (0, 0));
     Ok(())
 }

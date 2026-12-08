@@ -221,11 +221,8 @@ fn append_newer_messages(tx: &Transaction<'_>) -> Result<()> {
     }
     Ok(())
 }
-type TaskAliasObservation = (u64, String, Option<String>, Option<String>);
-fn task_alias(tx: &Transaction<'_>) -> Result<Option<TaskAliasObservation>> {
-    tx.query_row("SELECT revision,availability,content_digest,projection_digest FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family='task' AND record_id=?3",
-        params![scope().agent_id,scope().identity_incarnation,TASK],
-        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(Into::into)
+fn task_publication(tx: &Transaction<'_>) -> Result<Option<TaskPublication>> {
+    publication(tx, &scope(), &TaskKey::new(TaskFamily::Task, TASK))
 }
 fn recall(
     tx: &Transaction<'_>,
@@ -243,7 +240,7 @@ fn recall(
         .unwrap();
     let source = capture.output_source(TASK)?.unwrap();
     assert_eq!(source.place, TaskOutputSourcePlace::HistoricalResult);
-    let original_alias = task_alias(tx)?;
+    let original_publication = task_publication(tx)?;
     let recall = prepare_task_output_input_recall_tx(
         tx,
         current.facts.state.as_ref().unwrap(),
@@ -254,9 +251,9 @@ fn recall(
         ledger,
     )?;
     assert_eq!(
-        task_alias(tx)?,
-        original_alias,
-        "read-only Input acquisition preserves the actual named Task alias exactly"
+        task_publication(tx)?,
+        original_publication,
+        "read-only Input acquisition preserves the actual named Task publication exactly"
     );
     Ok((current.resident, recall))
 }
@@ -1075,7 +1072,7 @@ fn original_read_only_fixed_task_preflight_authorizes_output_without_current_tas
         };
         prepare_task_domain_snapshot_with_budget_tx(tx, &scope(), &empty, &ledger)?
             .require_current()?;
-        assert!(task_alias(tx)?.is_none());
+        let original_publication = task_publication(tx)?;
         let load = request(&ledger)?;
         let preflight = loader::preflight_original_with_budget(
             tx,
@@ -1090,9 +1087,10 @@ fn original_read_only_fixed_task_preflight_authorizes_output_without_current_tas
             .lookup(&TaskKey::new(TaskFamily::Task, TASK))?
             .unwrap();
         assert_eq!(fact.locator.revision, 1);
-        assert!(
-            task_alias(tx)?.is_none(),
-            "original preflight creates no alias"
+        assert_eq!(
+            task_publication(tx)?,
+            original_publication,
+            "original preflight does not mutate canonical Task publication"
         );
         let recall = prepare_task_output_input_recall_tx(
             tx,
@@ -1103,9 +1101,10 @@ fn original_read_only_fixed_task_preflight_authorizes_output_without_current_tas
             &load.load,
             &ledger,
         )?;
-        assert!(
-            task_alias(tx)?.is_none(),
-            "private readcap grants no Task mutation alias"
+        assert_eq!(
+            task_publication(tx)?,
+            original_publication,
+            "private readcap does not mutate canonical Task publication"
         );
         assert_eq!(
             tx.query_row(

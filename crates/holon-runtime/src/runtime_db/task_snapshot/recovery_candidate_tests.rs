@@ -249,11 +249,14 @@ fn receipt_reader_candidate_commits_without_retired_fixed_capture_marker() -> Re
         )
     })?;
     db.transaction(|tx| {
+        let captures_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_domain_captures')",
+            [],
+            |row| row.get(0),
+        )?;
         assert!(
-            tx.execute(
-                "UPDATE task_domain_captures SET metadata_digest=?1",
-                ["0".repeat(64)],
-            )? > 0
+            !captures_exists,
+            "v133 retired task_domain_captures physically"
         );
         Ok(())
     })?;

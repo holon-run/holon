@@ -100,8 +100,12 @@ fn execute(
         )
 }
 fn aliases(f: &Fixture, id: &str) -> Result<usize> {
-    Ok(f.db.connection()?.query_row("SELECT COUNT(*) FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND record_id=?3",
-        params![f.scope.agent_id,f.scope.identity_incarnation,id],|r|r.get(0))?)
+    Ok(f.db.connection()?.query_row(
+        "SELECT (SELECT COUNT(*) FROM tasks WHERE owner_agent_id=?1 AND identity_incarnation=?2 AND task_id=?3)
+              + (SELECT COUNT(*) FROM task_result_settlements WHERE owner_agent_id=?1 AND identity_incarnation=?2 AND result_identity=?3)",
+        params![f.scope.agent_id, f.scope.identity_incarnation, id],
+        |r| r.get(0),
+    )?)
 }
 
 fn original_command_creation(f: &Fixture, id: &str) -> Result<PreparedInputTransition> {
@@ -682,7 +686,7 @@ fn original_task_raw_cleanup_and_new_incarnation_collision_never_adopt() -> Resu
     assert_eq!(namespace_rows(&f)?, namespace_before);
     assert_eq!(
         f.db.connection()?.query_row(
-            "SELECT COUNT(*) FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=2",
+            "SELECT COUNT(*) FROM tasks WHERE owner_agent_id=?1 AND identity_incarnation=2",
             [&f.scope.agent_id],
             |row| row.get::<_, usize>(0)
         )?,
@@ -729,7 +733,7 @@ fn original_task_raw_cleanup_and_new_incarnation_collision_never_adopt() -> Resu
         .coverage
         .task_metadata
         .is_empty());
-    assert_eq!(f.db.connection()?.query_row("SELECT COUNT(*) FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=2 AND record_id='task:old-inc'",[&f.scope.agent_id],|r|r.get::<_,usize>(0))?,0);
+    assert_eq!(f.db.connection()?.query_row("SELECT COUNT(*) FROM tasks WHERE owner_agent_id=?1 AND identity_incarnation=2 AND task_id='task:old-inc'",[&f.scope.agent_id],|r|r.get::<_,usize>(0))?,0);
     Ok(())
 }
 

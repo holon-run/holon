@@ -356,15 +356,16 @@ fn control_raw_cleanup_preserves_business_without_adopting_task_or_new_result() 
     assert!(facts.coverage.active_task_ids.is_empty());
     assert!(facts.coverage.unsettled_result_ids.is_empty());
     assert_eq!(delta.transition.effects.task_write_keys.len(), 2);
-    let aliases: usize = f.db.transaction(|tx| {
+    let published: usize = f.db.transaction(|tx| {
         Ok(tx.query_row(
-            "SELECT COUNT(*) FROM task_domain_records WHERE agent_id=?1 AND availability='present'",
+            "SELECT (SELECT COUNT(*) FROM tasks WHERE owner_agent_id=?1 AND identity_incarnation IS NOT NULL)
+                  + (SELECT COUNT(*) FROM task_result_settlements WHERE owner_agent_id=?1 AND identity_incarnation IS NOT NULL)",
             [&f.key.agent_id],
             |r| r.get(0),
         )?)
     })?;
     assert_eq!(
-        aliases, 0,
+        published, 0,
         "old raw Task/derived raw Result must not gain qualification"
     );
     drop((before, delta));

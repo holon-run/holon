@@ -261,31 +261,13 @@ async fn retired_destructive_fence_rewrite_reads_canonical_turn_and_v123_repairs
         )?;
         let bytes = i64::try_from(payload.len()).context("payload exceeds i64")?;
         let digest = payload_digest(&payload);
-        for (sql, bindings) in [
-            (
-                "UPDATE input_evidence_current
-                 SET content_digest = ?1,
-                     fingerprint_json = json_set(fingerprint_json, '$.payload_bytes', ?2)
-                 WHERE family = 'turn' AND record_id = ?3",
-                rusqlite::params![digest, bytes, turn_id],
-            ),
-            (
-                "UPDATE input_evidence_eligibility
-                 SET fingerprint_json = json_set(
-                   fingerprint_json, '$.payload_bytes', ?1, '$.frozen_payload_digest', ?2)
-                 WHERE family = 'turn' AND record_id = ?3",
-                rusqlite::params![bytes, digest, turn_id],
-            ),
-            (
-                "UPDATE input_evidence_seed_recovery_current
-                 SET fingerprint_json = json_set(
-                   fingerprint_json, '$.payload_bytes', ?1, '$.frozen_payload_digest', ?2)
-                 WHERE family = 'turn' AND record_id = ?3",
-                rusqlite::params![bytes, digest, turn_id],
-            ),
-        ] {
-            tx.execute(sql, bindings)?;
-        }
+        tx.execute(
+            "UPDATE input_evidence_current
+             SET content_digest = ?1,
+                 fingerprint_json = json_set(fingerprint_json, '$.payload_bytes', ?2)
+             WHERE family = 'turn' AND record_id = ?3",
+            rusqlite::params![digest, bytes, turn_id],
+        )?;
         Ok(())
     }
 

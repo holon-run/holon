@@ -66,20 +66,13 @@ impl Fixture {
 
     fn task_and_qualification_counts(&self) -> Result<Vec<u64>> {
         let connection = self.db.connection()?;
-        [
-            "tasks",
-            "task_domain_current",
-            "task_domain_records",
-            "task_domain_captures",
-            "task_domain_eligibility",
-            "task_domain_import_inventory",
-            "task_domain_seed_recovery_current",
-        ]
-        .iter()
-        .map(|table| {
-            Ok(connection.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?)
-        })
-        .collect()
+        ["tasks", "task_domain_current", "task_prune_tombstones"]
+            .iter()
+            .map(|table| {
+                Ok(connection
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?)
+            })
+            .collect()
     }
 }
 

@@ -290,7 +290,6 @@ fn stop_progress_no_state_and_successor_only_invalidate_original_metadata_withou
             "task_result_settlements",
             "agent_states",
             "agent_identities",
-            "task_domain_records",
         ] {
             assert_eq!(
                 before.get(table),

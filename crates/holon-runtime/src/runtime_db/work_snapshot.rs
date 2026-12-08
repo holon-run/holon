@@ -420,6 +420,21 @@ pub(crate) fn restore_legacy_work_alias_for_test(
         params![agent_id, work_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    // v133 physically dropped work_domain_records; recreate it when rewinding
+    // a disposable fixture back to pre-v125 schema for migration replay tests.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS work_domain_records (
+            agent_id TEXT NOT NULL,
+            identity_incarnation INTEGER NOT NULL,
+            family TEXT NOT NULL,
+            record_id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            availability TEXT NOT NULL,
+            content_digest TEXT,
+            fingerprint_json TEXT,
+            PRIMARY KEY (agent_id, identity_incarnation, family, record_id)
+        );",
+    )?;
     tx.execute(
         "INSERT INTO work_domain_records
          (agent_id,identity_incarnation,family,record_id,revision,availability,

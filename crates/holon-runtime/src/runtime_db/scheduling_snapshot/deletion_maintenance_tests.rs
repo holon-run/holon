@@ -32,7 +32,7 @@ fn seed(tx: &Transaction<'_>) -> Result<()> {
 }
 fn fingerprint(db: &RuntimeDb) -> Result<Vec<Vec<String>>> {
     let c = db.connection()?;
-    ["SELECT json_array(timer_id,agent_id,status,payload_json) FROM timers ORDER BY timer_id","SELECT json_array(timer_id,message_id,fire_count,status,created_at,updated_at,incorporated_at,cancelled_at) FROM timer_wakes ORDER BY timer_id,message_id","SELECT json_array(external_trigger_id,status,payload_json) FROM external_triggers ORDER BY external_trigger_id","SELECT json_array(message_id,status,payload_json) FROM queue_entries ORDER BY message_id","SELECT json_array(agent_id,identity_incarnation,revision,coverage_json) FROM scheduling_domain_current ORDER BY agent_id,identity_incarnation","SELECT json_array(agent_id,identity_incarnation,family,record_id,revision,availability,content_digest,projection_digest) FROM scheduling_domain_records ORDER BY agent_id,identity_incarnation,family,record_id","SELECT payload_json FROM agent_deletion_jobs ORDER BY deletion_id"].into_iter().map(|sql|{
+    ["SELECT json_array(timer_id,agent_id,status,payload_json) FROM timers ORDER BY timer_id","SELECT json_array(timer_id,message_id,fire_count,status,created_at,updated_at,incorporated_at,cancelled_at) FROM timer_wakes ORDER BY timer_id,message_id","SELECT json_array(external_trigger_id,status,payload_json) FROM external_triggers ORDER BY external_trigger_id","SELECT json_array(message_id,status,payload_json) FROM queue_entries ORDER BY message_id","SELECT json_array(agent_id,identity_incarnation,revision,coverage_json) FROM scheduling_domain_current ORDER BY agent_id,identity_incarnation","SELECT payload_json FROM agent_deletion_jobs ORDER BY deletion_id"].into_iter().map(|sql|{
         let mut q=c.prepare(sql)?;let values=q.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;Ok(values)
     }).collect()
 }
@@ -262,11 +262,14 @@ fn raw_late_deletion_timer_is_cleaned_without_new_alias_and_invalidates_old_cove
     );
     assert!(ack.invalidation.is_some());
     drop(ack);
-    assert!(!db.connection()?.query_row(
-        "SELECT EXISTS(SELECT 1 FROM scheduling_domain_records WHERE record_id='raw-late')",
-        [],
-        |r| r.get::<_, bool>(0)
-    )?);
+    assert_eq!(
+        db.connection()?.query_row(
+            "SELECT status FROM timers WHERE timer_id='raw-late'",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        "cancelled"
+    );
     Ok(())
 }
 #[test]

@@ -172,7 +172,6 @@ pub(super) fn rows(f: &Fixture) -> Result<BTreeMap<String, Vec<String>>> {
         "tasks",
         "task_result_settlements",
         "task_stop_effects",
-        "task_domain_records",
         "task_domain_current",
         "agent_deletion_jobs",
         "execution_protocol_attempts",

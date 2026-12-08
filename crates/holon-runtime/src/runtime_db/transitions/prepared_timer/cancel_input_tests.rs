@@ -198,7 +198,6 @@ fn saved(f: &Fixture) -> Result<BTreeMap<String, Vec<String>>> {
         "execution_protocol_command_results",
         "input_evidence_prune_tombstones",
         "scheduling_domain_current",
-        "scheduling_domain_records",
         "queue_entries",
         "audit_events",
         "current_read_prune_tombstones",

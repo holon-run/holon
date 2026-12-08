@@ -220,12 +220,12 @@ async fn ordinary_timer_wait_never_adopts_raw_late_or_decodes_a_foreign_body() -
     assert!(error
         .downcast_ref::<crate::runtime_db::scheduling_snapshot::SchedulingSnapshotError>()
         .is_some());
-    let aliases: usize = runtime.runtime_db().connection()?.query_row(
-        "SELECT COUNT(*) FROM scheduling_domain_records WHERE family='timer' AND record_id=?1",
+    let published: usize = runtime.runtime_db().connection()?.query_row(
+        "SELECT COUNT(*) FROM timers WHERE timer_id=?1 AND identity_incarnation IS NOT NULL",
         [&late.id],
         |row| row.get(0),
     )?;
-    assert_eq!(aliases, 0);
+    assert_eq!(published, 0);
     // Separate the foreign-owner refusal from the previous injected raw-live
     // frontier corruption; neither row ever acquired Scheduling membership.
     assert_eq!(

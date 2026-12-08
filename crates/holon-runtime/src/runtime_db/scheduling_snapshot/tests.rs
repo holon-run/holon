@@ -462,7 +462,7 @@ fn raw_late_live_cannot_enter_complete_coverage_or_partially_mint_aliases() -> R
     );
     let rows: u64 =
         db.connection()?
-            .query_row("SELECT COUNT(*) FROM scheduling_domain_records", [], |r| {
+            .query_row("SELECT COUNT(*) FROM scheduling_domain_current", [], |r| {
                 r.get(0)
             })?;
     assert_eq!(rows, 0);
@@ -545,7 +545,7 @@ fn malformed_oversized_normalized_material_fails_budget_before_decode_and_releas
     );
     assert_eq!(
         db.connection()?
-            .query_row("SELECT COUNT(*) FROM scheduling_domain_records", [], |r| {
+            .query_row("SELECT COUNT(*) FROM scheduling_domain_current", [], |r| {
                 r.get::<_, u64>(0)
             })?,
         0
@@ -708,7 +708,7 @@ fn no_state_and_preexisting_deleted_never_construct_ready_or_new_qualification()
     ));
     assert_eq!(
         db.connection()?
-            .query_row("SELECT COUNT(*) FROM scheduling_domain_records", [], |r| {
+            .query_row("SELECT COUNT(*) FROM scheduling_domain_current", [], |r| {
                 r.get::<_, u64>(0)
             })?,
         0

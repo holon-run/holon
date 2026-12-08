@@ -11,9 +11,9 @@ fn token_locator_keeps_material_and_never_grants_qualification_or_state() -> Res
         repositories::upsert_external_trigger_tx(tx, &row)
     })?;
     let budget = ledger()?;
-    let before:(usize,usize,usize)=db.connection()?.query_row(
-        "SELECT (SELECT COUNT(*) FROM scheduling_domain_current),(SELECT COUNT(*) FROM scheduling_domain_records),(SELECT COUNT(*) FROM queue_entries)",
-        [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let before:(usize,usize)=db.connection()?.query_row(
+        "SELECT (SELECT COUNT(*) FROM scheduling_domain_current),(SELECT COUNT(*) FROM queue_entries)",
+        [],|r|Ok((r.get(0)?,r.get(1)?)))?;
     let locator = db
         .transaction(|tx| {
             discover_external_trigger_token_tx(tx, &row.token_hash, &request(), &budget)
@@ -29,9 +29,9 @@ fn token_locator_keeps_material_and_never_grants_qualification_or_state() -> Res
         .context("legacy compatibility route missing")?;
     assert_eq!(compatible.record(), &row);
     drop((locator, compatible));
-    let after:(usize,usize,usize)=db.connection()?.query_row(
-        "SELECT (SELECT COUNT(*) FROM scheduling_domain_current),(SELECT COUNT(*) FROM scheduling_domain_records),(SELECT COUNT(*) FROM queue_entries)",
-        [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let after:(usize,usize)=db.connection()?.query_row(
+        "SELECT (SELECT COUNT(*) FROM scheduling_domain_current),(SELECT COUNT(*) FROM queue_entries)",
+        [],|r|Ok((r.get(0)?,r.get(1)?)))?;
     assert_eq!(before, after);
     Ok(())
 }

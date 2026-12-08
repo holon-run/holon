@@ -246,7 +246,7 @@ fn startup_wait_dependency_pool_does_not_decode_unreferenced_historical_task_bod
     );
     assert_eq!(
         db.connection()?
-            .query_row("SELECT COUNT(*) FROM task_domain_records", [], |r| r
+            .query_row("SELECT COUNT(*) FROM task_domain_current", [], |r| r
                 .get::<_, u64>(0))?,
         0
     );

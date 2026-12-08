@@ -738,8 +738,12 @@ fn tool() -> ToolExecutionRecord {
 #[test]
 fn fixed_eligibility_is_metadata_only_and_tool_resident_does_not_pin_stdout() -> Result<()> {
     let (_directory, db) = legacy(|tx| insert_tool_evidence_tx(tx, &tool()))?;
-    let count:i64=db.connection()?.query_row("SELECT COUNT(*) FROM input_evidence_eligibility WHERE family='tool_execution' AND length(fingerprint_json)<1024",[],|r|r.get(0))?;
-    assert_eq!(count, 1);
+    let owned: i64 = db.connection()?.query_row(
+        "SELECT COUNT(*) FROM tool_executions WHERE agent_id='agent-a' AND identity_incarnation=1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(owned, 1);
     let mut policy = request(InputWindowSelector::RecentTools, 1);
     policy.byte_limit = 1;
     policy.record_limit = 0;
@@ -792,10 +796,13 @@ fn fixed_global_and_live_owner_tails_do_not_extend_on_later_calls() -> Result<()
         Ok(())
     })?;
     let eligible = |id: &str| -> Result<bool> {
-        Ok(db.connection()?.query_row("SELECT EXISTS(SELECT 1 FROM input_evidence_eligibility WHERE family='turn' AND record_id=?1)",[id],|r|r.get(0))?)
+        Ok(db.connection()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turn_records WHERE agent_id='agent-a' AND turn_id=?1 AND identity_incarnation=1)",
+            [id],
+            |r| r.get(0),
+        )?)
     };
     assert!(eligible("turn-0001")?);
-    assert!(!eligible("turn-0002")?);
     assert!(eligible("turn-0515")?);
     db.transaction(|tx| {
         upsert_turn_record_tx(tx, &TurnRecord::new("agent-a", "late-unqualified", 999))?;
@@ -1431,11 +1438,12 @@ fn failed_legacy_tool_arguments_qualify_and_reload_after_reopen() -> Result<()> 
     policy
         .mandatory_roots
         .insert(Key::new(Family::Turn, "legacy-turn"));
-    let mandatory: bool = db.connection()?.query_row(
-        "SELECT mandatory FROM input_evidence_eligibility WHERE family='tool_execution' AND record_id=?1",
-        [&tool.id], |row| row.get(0),
+    let owned: bool = db.connection()?.query_row(
+        "SELECT identity_incarnation=1 FROM tool_executions WHERE tool_execution_id=?1",
+        [&tool.id],
+        |row| row.get(0),
     )?;
-    assert!(mandatory);
+    assert!(owned);
     let key = Key::new(Family::ToolExecution, &tool.id);
     let prepared =
         current(db.transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &policy))?)
@@ -3390,7 +3398,7 @@ fn canonical_replay_cannot_adopt_an_unqualified_existing_turn() -> Result<()> {
 fn replay_hint_cannot_adopt_an_unrelated_turn_outside_the_fixed_window() -> Result<()> {
     let (_directory, db) = unrelated_replay_fixture(false)?;
     let adopted: i64 = db.connection()?.query_row(
-        "SELECT COUNT(*) FROM input_evidence_eligibility WHERE family='turn' AND record_id='turn-private-unrelated'",
+        "SELECT COUNT(*) FROM turn_records WHERE turn_id='turn-private-unrelated' AND identity_incarnation IS NOT NULL",
         [],
         |row| row.get(0),
     )?;

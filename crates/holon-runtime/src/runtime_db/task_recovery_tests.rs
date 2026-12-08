@@ -163,7 +163,7 @@ fn joint_task_receipt_selectors_do_not_force_old_terminal_input_bodies_or_raw_ad
             .is_err());
         assert_eq!(
             tx.query_row(
-                "SELECT COUNT(*) FROM task_domain_records WHERE record_id='raw-cleanup-target'",
+                "SELECT COUNT(*) FROM tasks WHERE task_id='raw-cleanup-target' AND identity_incarnation IS NOT NULL",
                 [],
                 |row| row.get::<_, usize>(0)
             )?,
@@ -248,7 +248,7 @@ fn current_valid_task_source_is_strict_while_malformed_pair_reaches_authority() 
         // Message for authority; neither asserted raw Task becomes qualified.
         assert_eq!(malformed.task_id.as_deref(),Some("different-task"));
         assert!(matches!(&malformed.origin,MessageOrigin::Task{task_id} if task_id == "raw-current"));
-        assert_eq!(tx.query_row("SELECT COUNT(*) FROM task_domain_records WHERE record_id IN ('raw-current','different-task')",[],|row|row.get::<_,usize>(0))?,0);
+        assert_eq!(tx.query_row("SELECT COUNT(*) FROM tasks WHERE task_id IN ('raw-current','different-task') AND identity_incarnation IS NOT NULL",[],|row|row.get::<_,usize>(0))?,0);
         Ok(())
     })?;
 

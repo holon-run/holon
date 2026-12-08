@@ -244,14 +244,6 @@ impl StoredTask {
         Ok(fact)
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(test)]
-struct Alias {
-    revision: u64,
-    availability: TaskAvailability,
-    digest: Option<String>,
-    projection_digest: Option<String>,
-}
 fn digest(x: &[u8]) -> String {
     format!("{:x}", Sha256::digest(x))
 }
@@ -431,23 +423,6 @@ fn publish_pruned(
     )?;
     Ok(())
 }
-#[cfg(test)]
-fn availability_name(x: TaskAvailability) -> &'static str {
-    match x {
-        TaskAvailability::Present => "present",
-        TaskAvailability::Absent => "absent",
-        TaskAvailability::Pruned => "pruned",
-    }
-}
-#[cfg(test)]
-fn parse_availability(x: &str) -> Result<TaskAvailability> {
-    match x {
-        "present" => Ok(TaskAvailability::Present),
-        "absent" => Ok(TaskAvailability::Absent),
-        "pruned" => Ok(TaskAvailability::Pruned),
-        _ => anyhow::bail!("invalid Task availability"),
-    }
-}
 fn scope_facts(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
@@ -504,27 +479,12 @@ fn binding(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<Option<St
     Ok(seed)
 }
 #[cfg(test)]
-fn alias(tx: &Transaction<'_>, scope: &InputEvidenceScope, key: &TaskKey) -> Result<Option<Alias>> {
-    let row:Option<(u64,String,Option<String>,Option<String>)>=tx.query_row("SELECT revision,availability,content_digest,projection_digest FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",params![scope.agent_id,scope.identity_incarnation,family_name(key.family),key.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-    row.map(|(revision, availability, digest, projection_digest)| {
-        Ok(Alias {
-            revision,
-            availability: parse_availability(&availability)?,
-            digest,
-            projection_digest,
-        })
-    })
-    .transpose()
-}
-#[cfg(test)]
-fn upsert_alias(
+fn alias(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     key: &TaskKey,
-    value: &Alias,
-) -> Result<()> {
-    tx.execute("INSERT INTO task_domain_records(agent_id,identity_incarnation,family,record_id,revision,availability,content_digest,projection_digest) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(agent_id,identity_incarnation,family,record_id) DO UPDATE SET revision=excluded.revision,availability=excluded.availability,content_digest=excluded.content_digest,projection_digest=excluded.projection_digest",params![scope.agent_id,scope.identity_incarnation,family_name(key.family),key.id,value.revision,availability_name(value.availability),value.digest,value.projection_digest])?;
-    Ok(())
+) -> Result<Option<TaskPublication>> {
+    publication(tx, scope, key)
 }
 /// Task keeps its existing row revision. Results have no revision column:
 /// their dependency is the exact normalized lifecycle metadata, not a clock.
