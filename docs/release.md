@@ -351,16 +351,23 @@ and [PutObject](https://www.alibabacloud.com/help/en/oss/developer-reference/put
    `environment:aliyun-oss-rehearsal`. In the production default-subject
    example below, the two distinct subjects are `environment:aliyun-oss`
    and `environment:aliyun-oss-manual`; do not combine them with rehearsal.
-   Alibaba Cloud RAM's OIDC trust policy only exposes `oidc:iss`,
-   `oidc:aud`, and `oidc:sub`. With the default subject, RAM cannot tell
-   workflow files apart, even with GitHub deployment rules pinned to `main`.
+   [Alibaba Cloud RAM's OIDC role trust policy](https://www.alibabacloud.com/help/en/ram/user-guide/create-a-ram-role-for-a-trusted-idp)
+   exposes only `oidc:iss`, `oidc:aud`, and `oidc:sub` as OIDC condition
+   keys. Both `oidc:iss` and `oidc:aud` are required and accept only
+   `StringEquals`. RAM has no separate workflow, ref, or environment
+   condition keys, so the default environment subject cannot distinguish
+   workflow files, even when GitHub deployment rules are pinned to `main`.
    The job-level `main` gate and in-process checks (including
    `workflow_ref`) are defense in depth: a mismatch stops the exchange
    without falling back to another audience, credential, or trust policy.
-   A custom subject with `job_workflow_ref` would require a reusable
-   workflow and a repository-wide subject template change affecting other
-   OIDC consumers. This PR validates only the default subject; a custom
-   subject needs a separate, operator-approved change.
+   To pin the called workflow in RAM, the
+   [GitHub subject-template option](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-with-reusable-workflows)
+   would put `job_workflow_ref` into `sub` via the repository-wide
+   `include_claim_keys` setting. That requires converting the mirror job
+   to call a reusable workflow and changes the subject for every OIDC
+   consumer in the repository, including npm trusted publishing and the
+   Holonbot broker. This PR leaves the template and job shape unchanged;
+   any migration requires a separate operator decision.
 3. Use environment variables (GitHub Environment **Variables**, not secrets)
    from the following table. There is no long-lived key or fallback. Set
    `*_PROTECTED_READY=1` only after the three environments exist with their
@@ -388,10 +395,13 @@ and [PutObject](https://www.alibabacloud.com/help/en/oss/developer-reference/put
    authorized repository or environment administrator collects real
    redacted claims in rehearsal using the release team's checklist and
    records them in #5006: `iss`, `aud`, `sub`, `ref`, `environment`,
-   `workflow_ref`, `job_workflow_ref`, `repository`, and `event_name`.
-   Record `job_workflow_ref` as absent if the runner does not supply it;
-   do not substitute `workflow_ref`. Decode in memory and never print the
-   JWT, its signature, or the GitHub token-request credential.
+   `workflow_ref`, `job_workflow_ref`, `workflow`, `repository`,
+   `repository_id`, `repository_owner_id`, `ref_type`, and `event_name`.
+   These extra claims are evidence, not RAM condition keys. In a job that
+   does not use a reusable workflow, `job_workflow_ref` is expected to be
+   absent; record whether it was present and never substitute
+   `workflow_ref`. Decode in memory and never print the JWT, its
+   signature, or the GitHub token-request credential.
    Prove create-only conflict handling, byte-for-byte
    retries, pointer resolution after a lost receipt, and failure on denied
    STS or an unsupported target. Verify the role cannot delete objects,
