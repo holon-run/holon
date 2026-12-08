@@ -7,9 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Stable GitHub Release tag to mirror (vX.Y.Z)
+        description: Stable GitHub Release tag (vX.Y.Z; ignored in claims-only)
         type: string
         required: true
+      claims_only:
+        description: Rehearsal only; print allowlisted OIDC claims without mirroring
+        type: boolean
+        default: false
 
 permissions:
   actions: read
@@ -68,6 +72,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_PROMPT_DISABLED: '1'
           HOLON_RELEASE_MIRROR_TARGET: ${{ vars.HOLON_RELEASE_MIRROR_TARGET }}
+          HOLON_RELEASE_MIRROR_CLAIMS_ONLY: ${{ inputs.claims_only && '1' || '0' }}
           HOLON_OSS_PROTECTED_READY: ${{ vars.HOLON_OSS_PROTECTED_READY }}
           HOLON_OSS_BUCKET: ${{ vars.HOLON_OSS_BUCKET }}
           HOLON_OSS_REGION: ${{ vars.HOLON_OSS_REGION }}

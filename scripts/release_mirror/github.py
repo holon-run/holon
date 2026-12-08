@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -187,6 +188,22 @@ def open_target(target):
 
 def main():
     target = os.environ.get("HOLON_RELEASE_MIRROR_TARGET")
+    claims_only = os.environ.get("HOLON_RELEASE_MIRROR_CLAIMS_ONLY", "0")
+    if claims_only != "0":
+        from .oidc import collect_rehearsal_claims
+
+        # Return from the process entrypoint before resolving a release or opening OSS.
+        if claims_only != "1":
+            print("OIDC: invalid claims-only mode", file=sys.stderr)
+            return 1
+        try:
+            claims = collect_rehearsal_claims(os.environ, target)
+        except MirrorError as error:
+            print(error, file=sys.stderr)
+            return 1
+        print(json.dumps(claims))
+        return 0
+
     event_name = os.environ.get("GITHUB_EVENT_NAME")
     tag = None
     status = 0
