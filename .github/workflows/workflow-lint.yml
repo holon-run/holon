@@ -77,5 +77,19 @@ jobs:
           yq eval --exit-status
           '.jobs.sync.environment | (tag == "!!str" and length > 0 and (test("[\\r\\n]") | not))'
           .github/workflows/release-mirror.yml
+      - name: Verify mirror identifiers are masked before the script runs
+        run: |
+          workflow=.github/workflows/release-mirror.yml
+          for namespace in HOLON_OSS HOLON_OSS_REHEARSAL; do
+            for setting in BUCKET REGION OIDC_PROVIDER_ARN ROLE_ARN; do
+              key="${namespace}_${setting}"
+              binding=$(key="$key" yq eval '.jobs.sync.steps[] | select(.name == "Sync the selected Release") | .env[strenv(key)]' "$workflow")
+              expected='$'"{{ secrets.$key }}"
+              if [[ "$binding" != "$expected" ]] || grep -Fq "vars.$key" "$workflow"; then
+                echo "Expected a secret-only binding for $key" >&2
+                exit 1
+              fi
+            done
+          done
       - name: Verify the mirror without network or credentials
         run: python3 -m unittest discover -s tests -p release_mirror_test.py
