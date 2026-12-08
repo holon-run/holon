@@ -8,7 +8,10 @@ use crate::{
     model_discovery::{discovery_cache_path, load_discovery_cache_at, ModelDiscoveryCacheFile},
 };
 
+mod inbox_retention;
 mod x_search;
+
+pub(crate) use inbox_retention::InboxRetention;
 
 pub use holon_config::*;
 pub use x_search::XSearchRuntimeConfig;
@@ -408,6 +411,7 @@ impl AppConfig {
         let disable_provider_fallback = resolve_disable_provider_fallback(&stored_config)?;
         validate_retired_scheduler_selector(&stored_config)?;
         resolve_runtime_db_retention_policy(&stored_config)?;
+        InboxRetention::resolve(&stored_config.runtime)?;
         stored_config.runtime.state_memory.resolve()?;
         stored_config.runtime.db_readers.resolve()?;
         let validated_model_overrides = resolve_model_catalog(&stored_config)?;

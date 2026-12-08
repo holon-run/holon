@@ -1,4 +1,5 @@
 mod disk_monitor;
+mod inbox_prune;
 mod runtime_loop_exit;
 mod session_activity;
 pub(crate) use runtime_loop_exit::JoinedRuntimeLoopExit;
@@ -390,6 +391,7 @@ pub(crate) struct HostInner {
     registry: RuntimeRegistry,
     runtime_db: RuntimeDb,
     inbox: Arc<AsyncMutex<Option<holon_inbox::InboxStore>>>,
+    inbox_pruner: inbox_prune::InboxPruner,
     pub(crate) inbox_wake_notify: Arc<Notify>,
     pub(crate) inbox_wake_token: CancellationToken,
     pub(crate) inbox_wake_handle: Mutex<Option<JoinHandle<()>>>,
@@ -1462,6 +1464,7 @@ impl RuntimeHost {
                 registry,
                 runtime_db,
                 inbox: Arc::default(),
+                inbox_pruner: Default::default(),
                 inbox_wake_notify: Arc::new(Notify::new()),
                 inbox_wake_token: CancellationToken::new(),
                 inbox_wake_handle: Mutex::new(None),
@@ -1558,20 +1561,37 @@ impl RuntimeHost {
     /// callers that need an isolated policy, such as contract tests, can
     /// provide it before the ledger is mounted.
     pub async fn mount_inbox_with_config(&self, config: holon_inbox::InboxConfig) -> Result<()> {
+        self.mount_inbox_with_clock(config, chrono::Utc::now).await
+    }
+
+    async fn mount_inbox_with_clock(
+        &self,
+        config: holon_inbox::InboxConfig,
+        now: impl Fn() -> chrono::DateTime<chrono::Utc> + Send + 'static,
+    ) -> Result<()> {
+        let app_config = self.config();
+        let retention = crate::config::InboxRetention::resolve(&app_config.stored_config.runtime)?;
         let mut inbox = Arc::clone(&self.inner.inbox).lock_owned().await;
-        if inbox.is_some() {
-            return Ok(());
+        if inbox.is_none() {
+            let path = app_config.runtime_db_path().with_file_name("inbox.db");
+            // A cancelled mount must not release the guard while the blocking
+            // open is still initializing the ledger.
+            inbox = spawn_blocking(move || -> Result<_> {
+                *inbox = Some(
+                    holon_inbox::InboxStore::open(path, config)
+                        .context("failed to open the inbox ledger")?,
+                );
+                Ok(inbox)
+            })
+            .await
+            .context("inbox ledger worker failed")??;
         }
-        let path = self.config().runtime_db_path().with_file_name("inbox.db");
-        spawn_blocking(move || {
-            *inbox = Some(
-                holon_inbox::InboxStore::open(path, config)
-                    .context("failed to open the inbox ledger")?,
-            );
-            Ok(())
-        })
-        .await
-        .context("inbox ledger worker failed")?
+        let result = self
+            .inner
+            .inbox_pruner
+            .start(&self.inner.inbox, retention, now);
+        drop(inbox);
+        result
     }
 
     /// Run one ledger operation off the async executor. The async guard also
@@ -3537,6 +3557,7 @@ impl RuntimeHost {
         let _shutdown = self.inner.runtime_shutdown_lock.lock().await;
         self.inner.runtime_operations.lock().unwrap().closing = true;
         self.inner.runtime_operations_token.cancel();
+        self.inner.inbox_pruner.stop().await;
         self.shutdown_config_reload_coordinator().await;
         self.drain_runtime_operations().await;
         self.inner.context_resources.begin_close()?;
