@@ -368,27 +368,57 @@ and [PutObject](https://www.alibabacloud.com/help/en/oss/developer-reference/put
    consumer in the repository, including npm trusted publishing and the
    Holonbot broker. This PR leaves the template and job shape unchanged;
    any migration requires a separate operator decision.
-3. Use environment variables (GitHub Environment **Variables**, not secrets)
-   from the following table. There is no long-lived key or fallback. Set
-   `*_PROTECTED_READY=1` only after the three environments exist with their
-   branch rules and the corresponding RAM role matches the verified
-   subjects. Leave the production readiness variable unset until step 5
-   is satisfied.
-   GitHub repository
-   variables `HOLON_RELEASE_MIRROR_TARGET` and
+3. Configure the GitHub Environment named in step 1 using the following
+   table. Both production environments use the `HOLON_OSS_` prefix;
+   `aliyun-oss-rehearsal` uses `HOLON_OSS_REHEARSAL_`.
+
+   | Suffix | GitHub Environment setting | Value |
+   | --- | --- | --- |
+   | `BUCKET` | Secret | Private OSS bucket; use a separate rehearsal destination |
+   | `REGION` | Secret | OSS region for this destination |
+   | `OIDC_PROVIDER_ARN` | Secret | OIDC provider ARN for this destination |
+   | `ROLE_ARN` | Secret | RAM role ARN for this destination |
+   | `PREFIX` | Variable | Optional path without leading/trailing slash; set only if safe to show in public logs. Omit for the existing default (bucket root). |
+   | `OIDC_AUDIENCE` | Variable | Explicitly set the public, fixed audience `holon-cn-release-mirror`, identical to the provider and trust policy |
+   | `PROTECTED_READY` | Variable | `1` only after the checks below |
+
+   **Migration for an existing environment:** An authorized maintainer
+   performs these steps during that environment's approved maintenance
+   window, before the next mirror run:
+
+   1. Keep the affected mirror path paused. Check names and presence only;
+      do not share values. Do not define any of the four secret names at
+      repository or organization scope: GitHub can use a same-name secret
+      from one of those scopes if the Environment secret is absent. Treat
+      any such definition as a blocker to resolve before proceeding.
+   2. Add and verify the four same-name secrets in the specific GitHub
+      Environment before the workflow switches to `secrets`. Confirm that
+      the effective `PREFIX`, including the default if omitted, is safe to
+      show in public logs before running the mirror. If not confirmed, keep
+      that path paused.
+   3. Once the workflow uses `secrets`, verify the four Environment secrets
+      are present and remove the four obsolete Environment Variables in
+      that same window before resuming the path. Do not preconfigure the
+      automatic production path or reopen rehearsal for a manual production
+      migration. Apply the checklist to other environments only when their
+      own paths are separately authorized.
+
+   A full mirror run fails before STS or OSS if a required input is missing,
+   with no fallback to Environment Variables or long-lived keys. Rehearsal
+   `claims_only` does not need the four destination secrets; it does not
+   prove the destination is ready. This migration does not relax the exact
+   workflow, ref, and environment trust requirements in step 5.
+   Static and offline checks do not verify log redaction. On the next
+   separately authorized run, verify the step environment, errors, and
+   summary do not expose the four values. This change does not redact logs
+   from earlier runs.
+
+   Set `*_PROTECTED_READY=1` only after the three environments exist with
+   their branch rules and the corresponding RAM role matches the verified
+   subjects. Leave production readiness unset until step 5 is satisfied.
+   GitHub repository variables `HOLON_RELEASE_MIRROR_TARGET` and
    `HOLON_RELEASE_MIRROR_AUTOMATIC` are separate: the job gate is evaluated
    before environment variables are available.
-
-   | Suffix | Value |
-   | --- | --- |
-   | `BUCKET` / `REGION` | Private OSS bucket and region; separate rehearsal destination |
-   | `PREFIX` | Optional path without leading/trailing slash; empty means bucket root |
-   | `OIDC_AUDIENCE` | Explicitly set `holon-cn-release-mirror`, identical to the provider and trust policy |
-   | `OIDC_PROVIDER_ARN` / `ROLE_ARN` | Explicit provider and role ARNs for this destination |
-   | `PROTECTED_READY` | `1` only after the above checks |
-
-   Production names start with `HOLON_OSS_`; rehearsal names start with
-   `HOLON_OSS_REHEARSAL_`.
 4. With `HOLON_RELEASE_MIRROR_AUTOMATIC` unset, select `aliyun-oss-rehearsal`
    and dispatch from `main` only after authorization. The PR supplies
    **simulated** offline evidence only. Before production enablement, an
