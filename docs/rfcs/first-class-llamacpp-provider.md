@@ -66,21 +66,44 @@ cannot attribute a failure to `--jinja` or any other tool configuration.
 ## Discovery and Manual Supplementation
 
 Use the `DiscoveryOnly` catalog policy: no bundled static llama.cpp model
-catalog. Decode `GET /v1/models` per returned model ID. Use
-`meta.n_params` for parameter count, `meta.n_ctx_train` for training context,
-and `architecture.input_modalities` and `architecture.output_modalities` for
-advertised modalities when present. An absent field is unknown, not a negative
-capability assertion. A response containing only an ID still permits explicit
-selection for text without a manual catalog entry. Do not infer tool or vision
-support from an ID or fill one model's missing metadata with another model's
-metadata or template.
+catalog. Reuse `ModelDiscoveryRoute::OpenAiV1` for the URL and HTTP transport
+only. The generic `OpenAiCompatible` decoder drops the nested `meta` and
+`architecture` fields. The `llamacpp` registry entry selects a dedicated
+llama.cpp decoder in the [provider discovery layer](../../crates/holon-provider/src/model_discovery.rs),
+following [Magpie's route/decoder split](../../crates/holon-domain/src/provider_registry.rs).
+Other providers keep their existing decoders.
 
-Keep advertised metadata separate from runtime budgeting: neither a model's
-training context nor the server's total context establishes a single request's
-usable budget. Users may supply missing per-model budget or capability values
-through existing [model catalog configuration](extensible-model-provider-configuration.md).
-Those values must take effect through the normal catalog merge and budget
-paths; a field without evidence or explicit configuration remains unknown.
+For each returned model ID, the decoder reads `meta.n_params` (parameter
+count), `meta.n_ctx_train` (training context), and
+`architecture.input_modalities` and `architecture.output_modalities`. Store
+these values in a separate, optional `advertised_metadata` group on
+[`BuiltInModelMetadata`](../../crates/holon-domain/src/model_values.rs).
+All members are optional: `n_params` is a `u64`, `n_ctx_train` is a `usize`,
+and the modality fields are lists of strings. The group and its members use
+serde defaults and are omitted when `None`, so existing payloads remain valid.
+This group is read-only and populated only by discovery; it adds no user
+configuration or override keys.
+
+The [catalog merge](../../crates/holon-model-catalog/src/lib.rs) selects the
+discovered group for the full route identity: provider, endpoint, and model
+ID. It does not fill missing values from another model, endpoint, or template.
+Project the same optional group into
+[`ResolvedModelAvailability`](../../crates/holon-domain/src/model.rs) for
+the selected endpoint's `doctor` `model_availability` output. Missing fields
+are unknown: `doctor` may omit them or label them unknown, but must not
+display zero or guessed values. On connection failure, report the failure
+rather than guessing metadata. `ProviderModelEntry`, `holon models`, and SDK
+contracts remain unchanged.
+
+Advertised metadata never enters resolved policy. Do not derive
+`context_window_tokens`, `effective_context_window_percent`, auto-compaction
+thresholds, prompt budgets, or any single-request budget from training context
+or server-total context. Advertised modalities do not set tool-call, vision,
+reasoning, or media capabilities. An ID-only response leaves metadata
+unknown but still permits explicit selection for text without a manual
+catalog entry. Explicit per-model budgets and capabilities still use the
+existing [model catalog configuration](extensible-model-provider-configuration.md)
+and resolution paths.
 
 For schema reference, the [upstream server documentation at a pinned commit](https://github.com/ggml-org/llama.cpp/blob/1579b02545274244eb159d204218d8dfab37baf0/tools/server/README.md)
 shows `/v1/models` metadata and the Anthropic-compatible endpoint. It is not
@@ -97,9 +120,11 @@ for the real-server checks. Keep diagnostics and inference evidence separate.
 | Explicit selection | Run without selecting `llamacpp`. | Recording endpoints see zero requests from discovery, diagnostics, or inference. |
 | Address resolution | Select `llamacpp` with no override, then repeat with explicit `base_url` on `8080` and an existing custom configuration. | The default case contacts only `9931`; the override contacts only `8080`; the custom configuration still works. |
 | Address failures | Connection refusal and unexpected response at the selected address; explicitly selected unauthenticated, non-loopback HTTP. | The error identifies the attempted address and points to `--port` and `base_url`. No second address is attempted. The existing remote-cleartext diagnostic is preserved. |
-| Read-only doctor | Capture requests and server effects on an unloaded-model fixture, including any optional `/props` read. | Only `GET /v1/models` and, if safe, `GET /props` are used. No generation, tool calls, or model loads occur. Omit `/props` when its no-load behavior cannot be established. |
+| Read-only doctor | Inspect `model_availability` and capture requests and server effects on the selected endpoint with an unloaded-model fixture. | The output presents advertised values by model ID; absent fields are omitted or explicitly unknown. Only `GET /v1/models` and, if safe, `GET /props` are used. No generation, tool calls, or model loads occur. Omit `/props` when its no-load behavior cannot be established. |
 | Diagnostic evidence | The list works but Messages is unavailable; include a template that declares tool support without a successful tool call. Also exercise connection, interface, and tool failures at their respective boundaries. | `doctor` reports discovery success, not verified Messages or tool behavior. Where available, it labels the template declaration as such. Error categories stay distinct and are not uniformly attributed to `--jinja`. |
-| Catalog and request budgeting | Run complete metadata, empty metadata, ID-only, and multiple-model responses through catalog merge and budgeting, not just JSON decoding. | Actual per-ID values survive, unknowns remain visible, and models do not inherit one another's fields. An ID-only model remains selectable for text without assuming tool or vision support. Explicit per-model budget and capability supplements take effect; neither training nor server-total context becomes the request budget. |
+| Decoder | Unit-test complete metadata, partial metadata, an empty `meta` object without `architecture`, and an ID-only response. Include a multi-model response with different values and missing fields. | Each ID retains only the values advertised for it. Absent fields stay unknown; models do not inherit one another's metadata. |
+| Catalog and request budgeting | Run all four decoder fixtures and the multi-model response through catalog merge, resolved availability, and request budgeting. Also test the same model ID on two endpoints and repeat with explicit per-model budget and capability configuration. | The matching route's values survive; missing values stay unknown without cross-endpoint inheritance. With only `n_ctx_train` and no explicit budget, `policy.context_window_tokens` is `None` and no budget is inferred. Modalities enable no inference or media capability. Explicit overrides still take effect without changing advertised metadata. An ID-only model remains selectable for text. |
+| Discovery regression | Exercise existing providers that share the `OpenAiV1` route, including the generic OpenAI-compatible and Magpie decoders. | The route still selects each provider's established decoder and preserves its existing behavior. |
 | Inference | With the recorded official release, exercise ordinary text separately from `doctor` and use a tool-capable test configuration for a tool call and result. | Check `POST /v1/messages`, request headers with no default authentication, and a body with no explicit `cache_control`. Check the text response and tool round trip, rather than inferring either from discovery. |
 
 ## Non-Goals
