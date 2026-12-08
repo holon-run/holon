@@ -846,6 +846,9 @@ Agent 收件箱控制路由要求标准控制平面认证；Agent 子进程调�
 接收持 capability token 的 Webhook 请求（HTTP 请求体上限 `256 KB`），在不触发冷
 Agent 同步启动的前提下将事件写入收件箱，并触发异步唤醒桥。返回 `202 Accepted` 及
 `ok`、`binding_id`、`disposition`（`inserted`、`duplicate` 或 `coalesced_ping`）、
+`entry_id` 与 `position`。同一外部事件 ID 搭配相同载荷时返回 `202 Accepted`，
+其中 `disposition: duplicate`；搭配不同载荷时返回 `409`，其中
+`code: external_event_id_conflict` 和 `retryable: false`。两种响应都返回首次接收时的
 `entry_id` 与 `position`。载荷超限时返回 `413 payload_too_large`；达到未读上限
 （`10,000` 条或 `64 MiB`）时返回 `429 inbox_backpressure`。
 

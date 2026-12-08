@@ -948,9 +948,13 @@ Accepts capability-token webhook requests (`256 KB` HTTP body limit), commits
 the event to the agent's inbox without synchronously cold-starting the agent,
 and triggers the asynchronous wake bridge. Returns `202 Accepted` with `ok`,
 `binding_id`, `disposition` (`inserted`, `duplicate`, or `coalesced_ping`),
-`entry_id`, and `position`. Returns `413 payload_too_large` when payload limits
-are exceeded and `429 inbox_backpressure` when unread limits (`10,000` entries
-or `64 MiB`) are reached.
+`entry_id`, and `position`. Reusing the same external event ID with the same
+payload returns `202 Accepted` with `disposition: duplicate`; reusing it with a
+different payload returns `409` with `code: external_event_id_conflict` and
+`retryable: false`. Both responses return the original `entry_id` and `position`.
+Returns `413 payload_too_large` when payload limits are exceeded and
+`429 inbox_backpressure` when unread limits (`10,000` entries or `64 MiB`) are
+reached.
 
 The MCP subscription and host-proxied MCP tool routes below require standard
 control-plane authentication. When called from an agent subprocess
