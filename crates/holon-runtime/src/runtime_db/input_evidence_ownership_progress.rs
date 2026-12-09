@@ -24,7 +24,7 @@ pub(super) enum Phase {
 mod tests;
 
 #[cfg(all(test, holon_lib_test_shard = "b"))]
-pub(super) use tests::{capture_phase_finishes, run_tracing_test_in_child};
+pub(super) use tests::capture_phase_finishes;
 
 impl Phase {
     fn name(self) -> &'static str {

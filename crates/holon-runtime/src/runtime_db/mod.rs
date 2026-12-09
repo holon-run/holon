@@ -174,6 +174,8 @@ mod current_run_abort_tests;
 pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, holon_lib_test_shard = "b"))]
+mod tracing_test_support;
 #[cfg(test)]
 pub(crate) mod write_log_probe;
 

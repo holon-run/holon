@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime_db::tracing_test_support::run_tracing_test_in_child;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{Sender, TryRecvError};
@@ -8,29 +9,6 @@ use tracing_subscriber::prelude::*;
 
 type Fields = BTreeMap<String, String>;
 const WATCHDOG: Duration = Duration::from_secs(5);
-
-// A scoped subscriber routes events locally, but callsite interest is cached
-// process-wide. Other migration tests hit the same callsites without capture.
-pub(in super::super) fn run_tracing_test_in_child() -> Result<bool> {
-    const CHILD_TEST: &str = "HOLON_V130_TRACING_CHILD_TEST";
-    let thread = thread::current();
-    let test_name = thread.name().expect("named libtest thread");
-    if std::env::var(CHILD_TEST).as_deref() == Ok(test_name) {
-        return Ok(false);
-    }
-
-    let output = std::process::Command::new(std::env::current_exe()?)
-        .args([test_name, "--exact", "--nocapture", "--test-threads=1"])
-        .env(CHILD_TEST, test_name)
-        .output()?;
-    anyhow::ensure!(
-        output.status.success(),
-        "isolated {test_name} failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-    Ok(true)
-}
 
 #[derive(Clone)]
 struct Capture {
