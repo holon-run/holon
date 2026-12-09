@@ -74,13 +74,13 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
    `holon config credentials import <profile> --from gh` for an explicit
    GitHub CLI token import. Prefer stdin over command-line arguments for
    secrets. Profiles stay under `$HOLON_HOME`.
-2. Register a trusted plugin with `holon config mcp add <installation_id>
+2. Register a trusted plugin with `holon config mcp add <connector_id>
    --stdio <program>` or `--http <url>`. Use `--description <text>` for the
    catalog summary and `--credential <profile>` to bind credentials. For
    stdio, `--env 'KEY={{field}}'` references a profile field; never pass a
    secret as a literal command argument or environment template.
    `add` attempts to fetch schemas without rolling back if the plugin is
-   unavailable. Run `holon config mcp sync [<installation_id>]` to refresh
+   unavailable. Run `holon config mcp sync [<connector_id>]` to refresh
    the tool and event catalog for one enabled installation or all enabled
    installations. Both operations may connect briefly outside the runtime
    session pool. Ordinary tool calls can heal the local tool catalog;
