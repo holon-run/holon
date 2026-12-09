@@ -95,7 +95,8 @@ export async function showDownloadPage(document, configUrl = new URL("./config.j
     }
 
     const mirror = mirrorBase(config?.mirror_base);
-    const pointer = await (await get(`${mirror}/releases/latest.json`, "no-cache")).json();
+    const metadataBase = config.same_origin_metadata === true ? new URL(document.URL).origin : mirror;
+    const pointer = await (await get(`${metadataBase}/releases/latest.json`, "no-cache")).json();
     requireValid(pointer?.schema_version === 1 && typeof pointer.tag === "string" &&
       stableTag.test(pointer.tag) && typeof pointer.manifest_sha256 === "string" &&
       sha256.test(pointer.manifest_sha256));
@@ -103,7 +104,7 @@ export async function showDownloadPage(document, configUrl = new URL("./config.j
     const { tag } = pointer;
     const base = `${mirror}/releases/download`;
     const fixed = `${base}/${tag}`;
-    const bytes = await (await get(`${fixed}/manifest.json`)).arrayBuffer();
+    const bytes = await (await get(`${metadataBase}/releases/download/${tag}/manifest.json`)).arrayBuffer();
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
     const hex = Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
     requireValid(hex === pointer.manifest_sha256);
