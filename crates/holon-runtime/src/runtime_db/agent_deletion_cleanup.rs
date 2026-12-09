@@ -115,6 +115,7 @@ const PRIVATE_TABLES: &[(&str, &str)] = &[
     ("tool_executions", "agent_id"),
     ("model_requests", "agent_id"),
     ("model_responses", "agent_id"),
+    ("acp_model_requests", "agent_id"),
     ("delivery_summaries", "agent_id"),
     ("artifact_metadata", "agent_id"),
     ("briefs", "agent_id"),
