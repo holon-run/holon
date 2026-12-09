@@ -5,9 +5,9 @@ use anyhow::Result;
 use chrono::Utc;
 
 use super::turn_content_deletion::{
-    delete_turn_content, pending_artifact_deletion_exists, pending_artifact_deletions,
-    pending_artifact_unlink_is_current, preview_turn_content_deletion, TurnContentDeletionConflict,
-    TurnContentDeletionError,
+    delete_turn_content, pending_artifact_archive_exclusions, pending_artifact_deletion_exists,
+    pending_artifact_deletions, pending_artifact_unlink_is_current, preview_turn_content_deletion,
+    TurnContentDeletionConflict, TurnContentDeletionError,
 };
 use super::RuntimeDb;
 use crate::types::Priority;
@@ -864,6 +864,73 @@ fn pending_artifact_unlink_is_current_yields_only_to_open_deletion_jobs() -> Res
         [],
     )?;
     assert!(pending_artifact_unlink_is_current(&db, item)?);
+    Ok(())
+}
+
+#[test]
+fn archive_admission_preserves_turn_deletion_snapshot() -> Result<()> {
+    use super::evidence::upsert_agent_identity_tx;
+    use crate::types::{
+        AgentIdentityRecord, AgentKind, AgentOwnership, AgentProfilePreset, AgentVisibility,
+    };
+
+    for archive in [true, false] {
+        let (dir, db) = database()?;
+        let identity = AgentIdentityRecord::new(
+            "agent-a",
+            AgentKind::Named,
+            AgentVisibility::Public,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        );
+        db.transaction(|tx| upsert_agent_identity_tx(tx, &identity))?;
+        seed_agent_state(&db)?;
+        seed_turn(&db, "turn-before", 1)?;
+        seed_turn(&db, "turn-after", 2)?;
+
+        let now = Utc::now();
+        let before = delete_turn_content(&db, "agent-a", "turn-before", None, now)?
+            .expect("deletion before admission succeeds");
+        let (_, _, created) = db.agent_deletions().begin_with_archive(
+            "agent-a",
+            identity.revision,
+            "operator",
+            false,
+            archive.then_some(dir.path()),
+        )?;
+        assert!(created);
+
+        let retry = delete_turn_content(&db, "agent-a", "turn-before", None, now)?
+            .expect("retry of a committed deletion remains idempotent");
+        assert!(retry.already_deleted);
+        assert_eq!(retry.content_deleted_at, before.content_deleted_at);
+        assert_eq!(retry.revision, before.revision);
+
+        let exclusions = pending_artifact_archive_exclusions(&db, "agent-a")?;
+        assert!(exclusions.contains(std::path::Path::new("tool-artifacts/turn-before.log")));
+        let late = delete_turn_content(&db, "agent-a", "turn-after", None, now)?;
+        if archive {
+            assert!(matches!(
+                late,
+                Err(TurnContentDeletionError::Conflict(
+                    TurnContentDeletionConflict::AgentArchiveInProgress
+                ))
+            ));
+            assert!(turn_row(&db, "turn-after").0.is_none());
+            assert_eq!(
+                pending_artifact_archive_exclusions(&db, "agent-a")?,
+                exclusions
+            );
+        } else {
+            assert!(
+                !late
+                    .expect("purge-only job has no archive to fence")
+                    .already_deleted
+            );
+        }
+    }
     Ok(())
 }
 

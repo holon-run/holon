@@ -83,6 +83,8 @@ impl std::error::Error for TurnContentDeletionError {}
 pub enum TurnContentDeletionConflict {
     /// The turn is still executing or holds uncommitted results.
     ActiveExecution,
+    /// A nonterminal whole-agent deletion owns the explicit archive snapshot.
+    AgentArchiveInProgress,
     /// The confirmed scope changed before submission.
     RevisionConflict,
     /// Turn content is shared with another turn or a replay chain.
@@ -98,6 +100,9 @@ impl std::fmt::Display for TurnContentDeletionConflict {
                 f,
                 "turn is still executing or holds unsettled results; stop execution and retry after settlement"
             ),
+            Self::AgentArchiveInProgress => {
+                write!(f, "whole-agent deletion with archival already owns this agent's content")
+            }
             Self::RevisionConflict => {
                 write!(f, "turn revision changed; re-confirm the deletion scope")
             }
@@ -228,6 +233,21 @@ pub fn delete_turn_content(
                 removed_evidence: 0,
                 invalidated_episodes: 0,
             }));
+        }
+        // Archive admission records the job and archive path in one write
+        // transaction. Check here so a new deletion either commits before
+        // admission (and is excluded) or cannot change the archive inputs.
+        if exists(
+            tx,
+            "SELECT 1 FROM agent_deletion_jobs
+              WHERE agent_id = ?1
+                AND status NOT IN ('completed', 'abandoned')
+                AND json_extract(payload_json, '$.archive_path') IS NOT NULL",
+            &[agent_id],
+        )? {
+            return Ok(Err(TurnContentDeletionError::Conflict(
+                TurnContentDeletionConflict::AgentArchiveInProgress,
+            )));
         }
         if let Some(expected) = expected_revision {
             if expected != target.revision {

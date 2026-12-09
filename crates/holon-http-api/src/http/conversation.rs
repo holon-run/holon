@@ -832,6 +832,14 @@ fn deletion_control_error(
             )
             .retryable(true),
         ),
+        TurnContentDeletionError::Conflict(TurnContentDeletionConflict::AgentArchiveInProgress) => http_error(
+            StatusCode::CONFLICT,
+            HttpErrorEnvelope::new(
+                "agent_archive_in_progress",
+                "A whole-agent deletion with archival already owns this agent's content.",
+            )
+            .retryable(false),
+        ),
         TurnContentDeletionError::Conflict(TurnContentDeletionConflict::SharedContent) => http_error(
             StatusCode::CONFLICT,
             HttpErrorEnvelope::new(

@@ -477,7 +477,8 @@ fn checked_fixed_delete_guards_tx(tx: &Transaction<'_>) -> Result<Vec<(String, S
     Ok(guards)
 }
 
-/// Logical archive of exactly the rows purge owns, without changing the DB.
+/// Logical archive of exportable private history without changing the DB.
+/// Purge-only internal records are not exported.
 /// Text (including payload_json) is verbatim; BLOBs use a tagged byte array.
 pub(crate) fn export_private_history(
     db: &RuntimeDb,
