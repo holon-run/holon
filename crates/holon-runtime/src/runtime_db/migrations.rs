@@ -118,9 +118,25 @@ pub(crate) fn rewind_canonical_input_evidence_schema_for_test(
     Ok(())
 }
 
+/// Remove schema objects added after v134; the fixture owns the ledger rewind.
+#[cfg(test)]
+pub(crate) fn rewind_queue_disposition_schema_for_test(connection: &Connection) -> Result<()> {
+    connection.execute_batch(
+        "DROP TRIGGER queue_dispatch_order_insert;
+         DROP TRIGGER queue_dispatch_order_update;
+         DROP TRIGGER queue_dispatch_order_finish;
+         DROP TRIGGER queue_dispatch_order_delete;
+         DROP VIEW queue_dispatch_order_source;
+         DROP TABLE queue_dispatch_order;
+         DROP TABLE queue_message_dispositions;",
+    )?;
+    Ok(())
+}
+
 /// Undo the InputEvidence, CurrentRead, Scheduling and ACP request schema in legacy fixtures.
 #[cfg(test)]
 pub(crate) fn rewind_post_v126_schema_for_test(connection: &Connection) -> Result<()> {
+    rewind_queue_disposition_schema_for_test(connection)?;
     rewind_canonical_input_evidence_schema_for_test(connection)?;
     connection.execute_batch(
         "DROP INDEX idx_queue_entries_current_scope_status;

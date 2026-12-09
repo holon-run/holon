@@ -13,6 +13,7 @@ use crate::tool_error::ToolError;
 use crate::work_item::{WorkItemPlanStatus, WorkItemReadiness, WorkItemRecord, WorkItemState};
 use crate::{ContinuationTriggerKind, MessageKind};
 use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -346,6 +347,55 @@ pub struct SchedulerDiagnosticAuditEvent {
     pub task_id: Option<String>,
     #[serde(default)]
     pub evidence: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueDisposition {
+    Degraded,
+    DeadLettered,
+}
+
+impl QueueDisposition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Degraded => "degraded",
+            Self::DeadLettered => "dead_lettered",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueDispositionSeverity {
+    Warning,
+    Security,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueDispositionReason {
+    SourceMissing,
+    SourceInvalidPayload,
+    SourcePruned,
+    SourceOwnershipUnproven,
+    RequiredProtocolUnproven,
+    SourceAgentMismatch,
+    SourceIncarnationMismatch,
+    LinkedTargetMissing,
+    LinkedHistoryPruned,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct QueueDispositionAuditEvent {
+    pub agent_id: String,
+    pub identity_incarnation: u64,
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_kind: Option<MessageKind>,
+    pub disposition: QueueDisposition,
+    pub reason_code: QueueDispositionReason,
+    pub severity: QueueDispositionSeverity,
 }
 
 fn detail_string(detail: Option<&Value>, field: &str) -> Option<String> {

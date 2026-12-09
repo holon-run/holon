@@ -16,17 +16,14 @@ pub(super) fn context_budget_failure_settlement(
     terminal_turn: Option<&TurnRecord>,
     attempt: &ExecutionAttempt,
 ) -> Result<Option<ExecutionProtocolTransition>> {
-    let Some(work_item_id) = attempt.binding.work_item_id() else {
+    if attempt.binding.work_item_id().is_none() {
         return Ok(None);
-    };
+    }
     let Some(message) = storage.read_message_by_id(&record.message_id)? else {
         return Ok(None);
     };
-    let owner = crate::types::TurnOwner::WorkItem {
-        work_item_id: work_item_id.to_owned(),
-    };
     let Some(turn) =
-        canonical_matching_terminal_turn(runtime_db, record, &message, &owner, terminal_turn)?
+        canonical_matching_terminal_turn(runtime_db, record, &message, attempt, terminal_turn)?
     else {
         return Ok(None);
     };

@@ -20,7 +20,9 @@ use crate::http::{
     SessionResponse, TailscaleServeStatus, UpdateWorkItemRequest,
     CONVERSATION_SHADOW_DEFAULT_LIMIT,
 };
-use holon_client::wire::SetRuntimeCredentialRequest;
+use holon_client::wire::{
+    AckDeadLetterRequest, QueueDispositionsPage, SetRuntimeCredentialRequest,
+};
 use holon_server::openapi::{
     component_schema, component_schema_with_refs, error_response_schema, ConversationShadowLimits,
 };
@@ -113,6 +115,14 @@ fn component_schemas() -> Map<String, Value> {
     schemas.insert(
         "ControlPromptRequest".into(),
         component_schema_with_refs::<ControlPromptRequest>(),
+    );
+    schemas.insert(
+        "QueueDispositionsPage".into(),
+        component_schema::<QueueDispositionsPage>(),
+    );
+    schemas.insert(
+        "AckDeadLetterRequest".into(),
+        component_schema::<AckDeadLetterRequest>(),
     );
     schemas.insert(
         "EnqueueResponse".into(),

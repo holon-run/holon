@@ -1953,7 +1953,7 @@ async fn assert_restart_reuses_local_round_two(result_kind: Option<TaskKind>) {
                 max_tool_rounds: Some(2),
             },
             None,
-            Some(&scheduled.dispatch_plan.prior_closure),
+            Some(scheduled.dispatch_plan.interactive_context()),
         ),
     );
     let ready = workspace.path().join("p2-tool-ready");

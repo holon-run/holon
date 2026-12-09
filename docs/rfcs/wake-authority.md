@@ -61,6 +61,47 @@ wait evidence and applies canonical execution admission.
 - Observability may report a suspicious sleep posture, but Phase 0 does not
   change scheduling behavior.
 
+## Pending Queue Evidence (#4975)
+
+Pending queue membership alone is not wake or delivery evidence. Construction
+uses queue metadata; a pending row remains selectable even if its Message is
+unavailable. The scheduler proves the selected input before delivery. This
+does not remove evidence required by an already-started execution, an
+independently owned task or wait, or pending external side-effect recovery.
+
+Only an `OperatorPrompt`, `ChannelEvent`, or contentful `WebhookEvent` can
+be delivered without an optional structured link. A `CallbackEvent` with
+an unprovable required binding is quarantined: callback admission does
+not independently authorize plain delivery. Plain delivery
+requires proof of the original source, body, current owner and incarnation,
+and independent admission. Delivery preserves the original authority and
+body, drops the unusable continuation and reply route, and attaches a separate
+`structured_link_unavailable` annotation. It does not satisfy a wait, move
+focus, settle a task, or authorize a side-effect replay. A contentless
+timer/system signal only prompts a scheduler recheck; loss of a required
+binding is not grounds for plain delivery.
+
+An unclaimed legacy timer tick that has no independent recovery obligation
+is checked only when selected. The scheduler may reconstruct its first Wake
+from the canonical legacy source and current Timer state; modern fires must
+already have their exact Wake. A dead-lettered timer input cannot consume a
+Wake, but retiring that Wake must not settle an independent wait or execution.
+
+A proven unusable source or required binding quarantines the selected entry
+without model delivery. A proven ownership mismatch takes precedence and is
+audited at security severity without projecting the foreign identity, route,
+or body. Storage failures and ambiguous commits are not entry dispositions.
+The claim mode or quarantine and its typed audit are committed atomically.
+Operator acknowledgement only hides a current-incarnation dead letter from
+the unacknowledged view; it does not change delivery state or audit history.
+Use `holon queue dispositions --agent <id>` for counts and a metadata-only
+page, with optional `--disposition`, `--cursor`, and `--include-acknowledged`.
+`holon queue dead-letter ack --agent <id> --incarnation <n> <message-id>`
+acknowledges a dead letter in the incarnation returned by that query. The
+equivalent operator control endpoints are
+`GET /api/control/agents/{id}/queue/dispositions` and
+`POST /api/control/agents/{id}/queue/dead-letters/{message_id}/ack`.
+
 ## Task Result Handling Obligations (#3004)
 
 Keep four decisions separate:

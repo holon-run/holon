@@ -3804,20 +3804,20 @@ mod mutation_tests {
                 .fire_count,
             1
         );
-        let mutation = runtime.begin_mutation().await.unwrap();
+        let mut mutation = runtime.begin_mutation().await.unwrap();
         assert_eq!(mutation.state.pending, 1);
         assert_eq!(mutation.queue.len(), 1);
-        let message_id = mutation.queue.peek().unwrap().id.clone();
+        let message_id = mutation.queue.selections().next().unwrap().id.clone();
+        let message_key = crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+            crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
+            &message_id,
+        );
+        mutation
+            .prepare_owner_inputs([message_key.clone()].into(), Default::default())
+            .await
+            .unwrap();
         let inputs = mutation.capture_input_evidence().unwrap();
-        assert!(inputs
-            .lookup(
-                &crate::runtime::resident_input_evidence::InputEvidenceKey::new(
-                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
-                    &message_id,
-                ),
-            )
-            .unwrap()
-            .is_some());
+        assert!(inputs.lookup(&message_key).unwrap().is_some());
         drop(inputs);
         let work = mutation
             .capture_work(&super::super::resident_work::WorkCaptureRequest::current())

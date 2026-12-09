@@ -46,6 +46,7 @@ pub(crate) use task_output::{OutputRecallInvalidation, TaskOutputInputRecall};
 #[path = "input_evidence_attempt_turn.rs"]
 mod attempt_turn;
 use attempt_turn::AttemptTurnProof;
+pub(crate) use attempt_turn::PlainQueueSettlementTurn;
 
 #[path = "input_evidence_provider_replay.rs"]
 mod provider_replay;
@@ -3110,6 +3111,19 @@ fn qualified_window_keys(
     limit: usize,
 ) -> Result<Vec<Key>> {
     let (family, filter, order, extra) = window_query(selector);
+    // History is not an implicit claim. Do not evaluate envelope JSON for
+    // pending or rejected queue sources through the operator window. Exact
+    // selected input and independent recovery roots still load by ID.
+    let filter = if matches!(selector, InputWindowSelector::TrustedOperator) {
+        format!(
+            "CASE WHEN EXISTS(
+               SELECT 1 FROM queue_entries q WHERE q.message_id=r.evidence_id
+                 AND q.status IN ('queued','interrupted','quarantined','withdrawn')
+             ) THEN 0 ELSE ({filter}) END"
+        )
+    } else {
+        filter
+    };
     let (table, id) = table(family);
     let mut values = vec![
         rusqlite::types::Value::Text(scope.agent_id.clone()),

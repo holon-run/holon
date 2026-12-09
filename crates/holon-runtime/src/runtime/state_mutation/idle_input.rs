@@ -78,10 +78,14 @@ impl RuntimeMutation {
                     .current_run_abort
                     .as_ref()
                     .is_some_and(|abort| abort.token.is_cancelled())
-                || self.queue.peek().is_some_and(|message| {
-                    message.priority == Priority::Interject
-                        || message.effective_authority_class()
-                            == AuthorityClass::OperatorInstruction
+                || self.queue.select(|_| true).is_some_and(|head| {
+                    head.selection.priority == Priority::Interject
+                        || head
+                            .envelope()
+                            .map_or(head.selection.operator_label, |message| {
+                                message.effective_authority_class()
+                                    == AuthorityClass::OperatorInstruction
+                            })
                 })
             {
                 break;

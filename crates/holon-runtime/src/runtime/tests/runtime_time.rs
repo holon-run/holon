@@ -85,7 +85,7 @@ async fn process_time_probe_message(
                 max_tool_rounds: Some(max_tool_rounds),
             },
             None,
-            Some(&scheduled.dispatch_plan.prior_closure),
+            Some(scheduled.dispatch_plan.interactive_context()),
         ),
     )
     .await

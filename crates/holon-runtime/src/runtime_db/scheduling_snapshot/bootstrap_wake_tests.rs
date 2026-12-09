@@ -168,6 +168,16 @@ fn legacy_empty_invalidation_requires_same_scope_acknowledged_version() -> Resul
 }
 
 fn extra_message(tx: &Transaction<'_>, timer: &str, id: &str, count: u64) -> Result<()> {
+    legacy_timer_message(tx, timer, id, count, QueueEntryStatus::Queued)
+}
+
+fn legacy_timer_message(
+    tx: &Transaction<'_>,
+    timer: &str,
+    id: &str,
+    count: u64,
+    status: QueueEntryStatus,
+) -> Result<()> {
     let mut message = MessageEnvelope::new(
         &scope().agent_id,
         MessageKind::TimerTick,
@@ -190,7 +200,7 @@ fn extra_message(tx: &Transaction<'_>, timer: &str, id: &str, count: u64) -> Res
             message_id: id.into(),
             agent_id: scope().agent_id,
             priority: message.priority,
-            status: QueueEntryStatus::Queued,
+            status,
             created_at: message.created_at,
             updated_at: message.created_at,
         },
@@ -209,11 +219,17 @@ fn fingerprint(db: &crate::runtime_db::RuntimeDb) -> Result<Vec<Vec<String>>> {
     ["SELECT payload_json FROM timers ORDER BY timer_id","SELECT json_array(timer_id,message_id,fire_count,status,created_at,updated_at,incorporated_at,cancelled_at) FROM timer_wakes ORDER BY timer_id,message_id","SELECT payload_json FROM queue_entries ORDER BY message_id","SELECT payload_json FROM messages ORDER BY message_id","SELECT payload_json FROM agent_states ORDER BY agent_id","SELECT json_array(agent_id,identity_incarnation,revision,coverage_json) FROM scheduling_domain_current ORDER BY agent_id,identity_incarnation"].into_iter().map(|sql|{let mut q=c.prepare(sql)?;let rows=q.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;Ok(rows)}).collect()
 }
 #[test]
-fn bootstrap_first_wake_uses_real_fixed_timer_and_queued_message_and_one_sparse_ack() -> Result<()>
-{
+fn bootstrap_first_wake_uses_real_fixed_timer_and_interrupted_message_and_one_sparse_ack(
+) -> Result<()> {
     let (_home, db) = legacy(true, |tx| {
         repositories::upsert_timer_tx(tx, &timer("original", TimerStatus::Completed))?;
-        extra_message(tx, "original", "first-wake", 2)
+        legacy_timer_message(
+            tx,
+            "original",
+            "first-wake",
+            2,
+            QueueEntryStatus::Interrupted,
+        )
     })?;
     let budget = ledger()?;
     let ack = db
@@ -265,8 +281,7 @@ fn bootstrap_reactivation_preserves_original_fire_count_source_and_actual_exit()
     Ok(())
 }
 #[test]
-fn bootstrap_pending_merge_keeps_independent_old_wake_and_drops_duplicate_without_new_grant(
-) -> Result<()> {
+fn bootstrap_keeps_independent_old_wake_and_defers_unselected_duplicate() -> Result<()> {
     let (_home, db) = legacy(true, |tx| {
         repositories::upsert_timer_tx(tx, &timer("repeat", TimerStatus::Active))?;
         wake(tx, "repeat", "old-pending", 2)?;
@@ -279,8 +294,8 @@ fn bootstrap_pending_merge_keeps_independent_old_wake_and_drops_duplicate_withou
     assert_eq!(ack.result.retained_wakes, 1);
     assert_eq!(ack.result.created_wakes, 0);
     assert_eq!(ack.result.reactivated_wakes, 0);
-    assert_eq!(ack.result.dropped_message_ids, vec!["newer-duplicate"]);
-    assert_eq!(ack.queue_entries.len(), 1);
+    assert!(ack.result.dropped_message_ids.is_empty());
+    assert!(ack.queue_entries.is_empty());
     assert!(
         ack.scheduling_ack.qualified_actual_keys.is_empty()
             && ack.scheduling_ack.invalidation.is_none()
@@ -295,8 +310,8 @@ fn bootstrap_pending_merge_keeps_independent_old_wake_and_drops_duplicate_withou
             .latest(&scope().agent_id)?
             .unwrap()
             .pending,
-        1,
-        "State reads project the Queue after wake normalization"
+        2,
+        "the unselected duplicate remains pending after bootstrap"
     );
     assert_eq!(
         db.connection()?.query_row(
@@ -372,7 +387,13 @@ fn bootstrap_pruned_wake_restore_and_qualifier_fault_roll_back_all_original_busi
 {
     let (_home, db) = legacy(true, |tx| {
         repositories::upsert_timer_tx(tx, &timer("original", TimerStatus::Active))?;
-        extra_message(tx, "original", "first-wake", 2)
+        legacy_timer_message(
+            tx,
+            "original",
+            "first-wake",
+            2,
+            QueueEntryStatus::Interrupted,
+        )
     })?;
     let budget = ledger()?;
     db.connection()?.execute_batch(
@@ -423,10 +444,16 @@ fn bootstrap_pruned_wake_restore_and_qualifier_fault_roll_back_all_original_busi
     Ok(())
 }
 #[test]
-fn bootstrap_corrupt_message_is_budgeted_before_native_origin_decode() -> Result<()> {
+fn bootstrap_corrupt_interrupted_message_still_requires_exact_evidence() -> Result<()> {
     let (_home, db) = legacy(true, |tx| {
         repositories::upsert_timer_tx(tx, &timer("original", TimerStatus::Active))?;
-        extra_message(tx, "original", "bad-source", 2)
+        legacy_timer_message(
+            tx,
+            "original",
+            "bad-source",
+            2,
+            QueueEntryStatus::Interrupted,
+        )
     })?;
     db.connection()?
         .execute_batch("DROP INDEX idx_messages_agent_trusted_operator;")?;
@@ -457,10 +484,16 @@ fn bootstrap_corrupt_message_is_budgeted_before_native_origin_decode() -> Result
 }
 
 #[test]
-fn bootstrap_fixed_queued_source_cannot_adopt_a_late_raw_timer_as_new_wake_authority() -> Result<()>
-{
+fn bootstrap_fixed_interrupted_source_cannot_adopt_a_late_raw_timer_as_new_wake_authority(
+) -> Result<()> {
     let (_home, db) = legacy(true, |tx| {
-        extra_message(tx, "late-timer", "original-queued-source", 2)
+        legacy_timer_message(
+            tx,
+            "late-timer",
+            "original-interrupted-source",
+            2,
+            QueueEntryStatus::Interrupted,
+        )
     })?;
     // Conflicting restore after the true cutover: no accepted Timer writer ran.
     db.transaction(|tx| {
@@ -486,7 +519,13 @@ fn bootstrap_explicit_absence_can_receive_first_actual_wake_but_never_pruned_mem
 ) -> Result<()> {
     let (_home, db) = legacy(true, |tx| {
         repositories::upsert_timer_tx(tx, &timer("original", TimerStatus::Active))?;
-        extra_message(tx, "original", "first-wake", 2)
+        legacy_timer_message(
+            tx,
+            "original",
+            "first-wake",
+            2,
+            QueueEntryStatus::Interrupted,
+        )
     })?;
     let budget = ledger()?;
     let wake_observation = |db: &crate::runtime_db::RuntimeDb| -> Result<SchedulingAvailability> {

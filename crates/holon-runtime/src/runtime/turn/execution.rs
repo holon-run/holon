@@ -30,6 +30,7 @@ use crate::runtime::provider_turn::{
     build_continuation_request, build_initial_provider_turn_request, build_provider_prompt_frame,
 };
 use crate::runtime_db::provider_admission::ProviderRecoveryBudgetKind;
+use crate::runtime_db::queue_source::{PendingSourceRead, PreparedQueueClaimSource};
 use crate::runtime_event::RuntimeEventKind;
 use crate::storage::to_json_value;
 use crate::tool::{ToolCall, ToolError, ToolSpec};
@@ -1682,16 +1683,21 @@ impl RuntimeHandle {
         }
         let guard = self.begin_mutation().await?;
         let inputs = guard.capture_input_evidence()?;
-        while let Some(message) = guard.queue.peek_next_matching(|message| {
-            scheduler::is_operator_interjection_message(message) && !observed.contains(&message.id)
-        }) {
-            observed.insert(message.id.clone());
+        while let Some(item) = guard
+            .queue
+            .selections()
+            .find(|item| item.may_interject() && !observed.contains(&item.id))
+        {
+            observed.insert(item.id.clone());
+            let Some(source) = self.prepare_operator_interjection(&guard, &item.id)? else {
+                continue;
+            };
             if matches!(
                 self.operator_interjection_plan(
                     &guard.state.id,
                     &inputs,
                     &guard.state,
-                    message,
+                    &source.message,
                     round,
                     scheduler::InterjectionBoundary::BeforeProviderContinuation.as_str(),
                 )?,
@@ -1701,6 +1707,32 @@ impl RuntimeHandle {
             }
         }
         Ok(false)
+    }
+
+    fn prepare_operator_interjection(
+        &self,
+        guard: &crate::runtime::state_mutation::RuntimeMutation,
+        message_id: &str,
+    ) -> Result<Option<PreparedQueueClaimSource>> {
+        match self
+            .inner
+            .runtime_db
+            .selected_pending_source(&guard.input_evidence_scope(), message_id)?
+        {
+            PendingSourceRead::Verified(source)
+                if source.selection.plain_delivery_reason.is_none()
+                    && source.selection.prior_plain_delivery.is_none()
+                    && scheduler::is_operator_interjection_message(&source.message) =>
+            {
+                Ok(Some(source))
+            }
+            // A rejected or degraded source belongs to the scheduler's
+            // single-message disposition path, not to the running Turn.
+            PendingSourceRead::Verified(_) | PendingSourceRead::Rejected(..) => Ok(None),
+            PendingSourceRead::NotPending => {
+                anyhow::bail!("interjection settlement made no durable progress")
+            }
+        }
     }
 
     async fn operator_interjection_budget(
@@ -1761,33 +1793,35 @@ impl RuntimeHandle {
                         ));
                     }
                     let mut guard = self.begin_mutation().await?;
-                    let Some(message) = guard
+                    let Some(item) = guard
                         .queue
-                        .peek_next_matching(|message| {
-                            scheduler::is_operator_interjection_message(message)
-                                && !retained_sources.contains(&message.id)
-                        })
-                        .cloned()
+                        .selections()
+                        .find(|item| item.may_interject() && !retained_sources.contains(&item.id))
                     else {
                         break 'outer;
                     };
+                    let Some(source) = self.prepare_operator_interjection(&guard, &item.id)? else {
+                        retained_sources.insert(item.id.clone());
+                        continue 'outer;
+                    };
+                    let message = source.message.as_ref();
                     let expected_state = guard.state.clone();
                     let inputs = guard.capture_input_evidence()?;
                     match self.operator_interjection_plan(
                         agent_id,
                         &inputs,
                         &expected_state,
-                        &message,
+                        message,
                         round,
                         boundary_str,
                     )? {
                         OperatorInterjectionPlan::Admit => {}
                         OperatorInterjectionPlan::RetainSource => {
-                            retained_sources.insert(message.id);
+                            retained_sources.insert(message.id.clone());
                             continue 'outer;
                         }
                     }
-                    let text = render_operator_interjection_text(&message);
+                    let text = render_operator_interjection_text(message);
                     if text.len() > budget.bytes
                         || crate::context::estimate_text_tokens(&text) > budget.tokens
                     {
@@ -1893,14 +1927,10 @@ impl RuntimeHandle {
                         fault: self.take_transition_fault(),
                         brief_evidence: Vec::new(),
                     };
-                    let commit_result = guard
-                        .commit_prepared_queue(
-                            operation_id,
-                            crate::runtime_db::transitions::PreparedQueueTransition::new(
-                                Clone::clone(&command),
-                            ),
-                        )
-                        .await;
+                    let mut prepared =
+                        crate::runtime_db::transitions::PreparedQueueTransition::new(command);
+                    prepared.claim_source = Some(Box::new(source));
+                    let commit_result = guard.commit_prepared_queue(operation_id, prepared).await;
                     let commit = match commit_result {
                         Ok(commit) => commit,
                         Err(error) => {

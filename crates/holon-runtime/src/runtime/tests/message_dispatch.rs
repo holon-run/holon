@@ -784,5 +784,6 @@ fn message_dispatch_plan_public_fields_are_constructible_from_tests() {
         execution_admission_provenance: None,
         provider_admission: None,
         task_result_replay: None,
+        current_input_notice: None,
     };
 }

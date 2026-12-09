@@ -50,6 +50,21 @@ type OperatorInputLookup<'a> = dyn Fn(&str) -> CapturedRecords<'a, MessageEnvelo
 
 /// The renderer can only borrow captured data. The callbacks adapt already
 /// captured views or format values using the caller's existing policies.
+#[derive(Debug, Clone, Copy)]
+pub enum CurrentInputNotice {
+    StructuredLinkUnavailable,
+}
+
+impl CurrentInputNotice {
+    pub fn render(self) -> &'static str {
+        match self {
+            Self::StructuredLinkUnavailable => {
+                "Runtime notice: structured_link_unavailable (plain delivery; no linked action was authorized)"
+            }
+        }
+    }
+}
+
 pub struct ContextAssemblyInput<'a> {
     pub admission_planning: bool,
     pub config: &'a ContextConfig,
@@ -57,6 +72,7 @@ pub struct ContextAssemblyInput<'a> {
     pub execution: &'a ExecutionSnapshot,
     pub skills: &'a SkillsRuntimeView,
     pub current_message: &'a MessageEnvelope,
+    pub current_input_notice: Option<CurrentInputNotice>,
     pub continuation: Option<&'a ContinuationResolution>,
     pub recovery_source: Option<RecoveryContext<'a>>,
     pub continuation_anchor_messages: &'a [MessageEnvelope],
@@ -464,7 +480,7 @@ pub fn assemble_context(
     let batch = current_turn
         .and_then(|turn| turn.idle_input_batch.as_ref())
         .filter(|batch| batch.anchor_message_id == current_message.id);
-    let (current_input_full, current_input_compact) = if let Some(batch) = batch {
+    let (mut current_input_full, mut current_input_compact) = if let Some(batch) = batch {
         let mut visible = batch.clone();
         visible
             .items
@@ -491,6 +507,11 @@ pub fn assemble_context(
         )
     };
     if !input_admission {
+        if let Some(notice) = data.current_input_notice {
+            for section in [&mut current_input_full, &mut current_input_compact] {
+                section.content = format!("{}\n\n{}", notice.render(), section.content);
+            }
+        }
         candidates.push(context_candidate(
             current_input_full,
             Some(current_input_compact),

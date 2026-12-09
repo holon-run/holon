@@ -5,7 +5,8 @@ use holon_domain::runtime_event::*;
 use holon_domain::{
     AgentStateChangedEvent, AuditEvent, BriefCreatedAuditEvent, MessageLifecycleAuditEvent,
     ProviderRequestFinishedEvent, ProviderRequestStartedEvent, ProviderSwitchEvent,
-    SchedulerDiagnosticAuditEvent, TaskLifecycleAuditEvent, WorkItemLifecycleAuditEvent,
+    QueueDispositionAuditEvent, SchedulerDiagnosticAuditEvent, TaskLifecycleAuditEvent,
+    WorkItemLifecycleAuditEvent,
 };
 use serde::Serialize;
 use std::collections::HashSet;
@@ -52,6 +53,10 @@ fn registry_entries_have_unique_names_and_valid_fixtures() {
             RuntimeEventKind::SchedulerDiagnostic => {
                 serde_json::from_str::<SchedulerDiagnosticAuditEvent>(entry.fixture_json)
                     .expect("scheduler diagnostic fixture must match its payload type");
+            }
+            RuntimeEventKind::QueueMessageDegraded | RuntimeEventKind::QueueMessageDeadLettered => {
+                serde_json::from_str::<QueueDispositionAuditEvent>(entry.fixture_json)
+                    .expect("queue disposition fixture must match its payload type");
             }
             RuntimeEventKind::DecisionAdvisoryCompleted => {
                 serde_json::from_str::<DecisionAdvisoryCompletedEvent>(entry.fixture_json)
@@ -327,6 +332,7 @@ fn scheduler_diagnostics_are_projection_neutral_and_model_events_are_not() {
     // canonical display state rather than staying projection neutral.
     let neutral_kinds = [
         RuntimeEventKind::SchedulerDiagnostic,
+        RuntimeEventKind::QueueMessageDegraded,
         RuntimeEventKind::DecisionAdvisoryCompleted,
         RuntimeEventKind::DecisionOutcomeRecorded,
     ];

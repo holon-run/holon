@@ -9,8 +9,9 @@ pub(crate) use trigger_observation::ExternalTriggerWriterObservation;
 mod maintenance;
 pub(crate) use maintenance::{
     prepare_bootstrap_wake_normalization_tx, prepare_existing_scheduling_maintenance_tx,
-    register_existing_scheduling_cleanup_tx, register_existing_scheduling_maintenance_tx,
-    ExistingSchedulingMaintenanceProof, SchedulingMaintenanceAck, SchedulingScopeInvalidation,
+    prepare_selected_wake_normalization_tx, register_existing_scheduling_cleanup_tx,
+    register_existing_scheduling_maintenance_tx, ExistingSchedulingMaintenanceProof,
+    SchedulingMaintenanceAck, SchedulingScopeInvalidation,
 };
 
 pub(crate) struct SchedulingWriteProof<'tx, 'conn> {

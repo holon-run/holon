@@ -45,6 +45,20 @@ pub(super) fn is_message_wait_recovery_summary(message: &MessageEnvelope) -> boo
             if subsystem == MESSAGE_WAIT_RECOVERY_SUBSYSTEM)
 }
 
+pub(crate) fn queued_task_status_protocol_is_valid(message: &MessageEnvelope) -> bool {
+    if is_message_wait_recovery_summary(message) {
+        return true;
+    }
+    // A legacy status can establish its reducer input without a prior Task.
+    // Require its own typed record and origin, not unrelated Task history.
+    matches!(
+        (&message.origin, task_from_message(message, &message.agent_id)),
+        (MessageOrigin::Task { task_id }, Ok(task))
+            if !task_id.is_empty() && *task_id == task.id
+                && message.task_id.as_ref().is_none_or(|id| id == task_id)
+    )
+}
+
 pub(super) enum ReplyReconciliation {
     Ready,
     Changed,

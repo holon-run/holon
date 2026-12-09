@@ -25,6 +25,7 @@ struct RouteSpec {
 #[derive(Clone, Copy)]
 enum ResponseKind {
     Json,
+    NoContent,
     EventStream,
     OpenMetrics,
     Avatar,
@@ -186,6 +187,11 @@ const ROUTES: &[RouteSpec] = &[
     route("get", "/control/agents/{agent_id}/acp-interactions", "listAcpInteractions", "control", "List pending ACP interactions", "List pending ACP permission and elicitation requests for a loaded agent.", None, AuthKind::Control),
     route("post", "/control/agents/{agent_id}/acp-interactions/{interaction_id}", "resolveAcpInteraction", "control", "Resolve ACP interaction", "Answer one pending ACP permission or elicitation request with an operator decision or form content.", None, AuthKind::Control),
     route_with_response("post", "/control/agents/{agent_id}/prompt", "controlPrompt", "control", "Submit operator prompt", "Submit a trusted operator prompt through the control plane.", Some("ControlPromptRequest"), "EnqueueResponse", AuthKind::Control),
+    route_with_response("get", "/control/agents/{agent_id}/queue/dispositions", "queueDispositions", "control", "List queue dispositions", "Return metadata-only dispositions and counts for the current agent incarnation. Requires trusted local control or authenticated operator control.", None, "QueueDispositionsPage", AuthKind::Control),
+    RouteSpec {
+        response_kind: ResponseKind::NoContent,
+        ..route("post", "/control/agents/{agent_id}/queue/dead-letters/{message_id}/ack", "acknowledgeQueueDeadLetter", "control", "Acknowledge dead letter", "Idempotently hide a current-incarnation dead letter from the default view without changing delivery state or audit history. Requires trusted local control or authenticated operator control.", Some("AckDeadLetterRequest"), AuthKind::Control)
+    },
     route("post", "/control/agents/{agent_id}/operator-bindings", "createOperatorTransportBinding", "control", "Create operator binding", "Create or update a remote operator transport binding.", Some("OperatorTransportBindingRequest"), AuthKind::Control),
     route("post", "/control/agents/{agent_id}/operator-ingress", "operatorIngress", "control", "Operator ingress", "Deliver an authenticated remote operator prompt.", Some("OperatorIngressRequest"), AuthKind::Control),
     route("get", "/control/runtime/readiness", "runtimeReadiness", "runtime", "Runtime readiness", "Return daemon readiness metadata.", None, AuthKind::Control),
@@ -568,6 +574,14 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
             }
         }));
     }
+    if spec.operation_id == "queueDispositions" {
+        parameters.extend([
+            json!({"name":"disposition", "in":"query", "schema":{"type":"string","enum":["degraded","dead_lettered"]}}),
+            json!({"name":"include_acknowledged", "in":"query", "schema":{"type":"boolean","default":false}}),
+            json!({"name":"cursor", "in":"query", "description":"Use next_cursor from the previous page.", "schema":{"type":"string"}}),
+            json!({"name":"limit", "in":"query", "description":"Page size is clamped to 1–200.", "schema":{"type":"integer","minimum":0,"maximum":65535,"default":50}}),
+        ]);
+    }
     if spec.operation_id == "runtimeTraceSearch" {
         parameters.push(json!({
             "name": "query",
@@ -927,6 +941,17 @@ fn responses(kind: ResponseKind, response_schema: Option<&str>) -> Value {
             "5XX": {
                 "description":"Server error JSON response.",
                 "content":{"application/json":{"schema":{"$ref":"#/components/schemas/ErrorResponse"}}}
+            }
+        }),
+        ResponseKind::NoContent => json!({
+            "204": {"description": "Acknowledged; an identical retry is also successful."},
+            "4XX": {
+                "description": "Client error; a missing dead letter or stale incarnation returns 404.",
+                "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+            },
+            "5XX": {
+                "description": "Server error JSON response.",
+                "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
             }
         }),
         ResponseKind::Json => {

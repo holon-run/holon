@@ -1832,38 +1832,34 @@ impl RuntimeHandle {
     ) -> Result<Option<String>> {
         self.with_idle_read(None, |read| {
             let mut result_anchor = None;
-            for message in queue.shared_messages().take(INPUT_BATCH_SCAN) {
-                if message.priority == Priority::Interject
-                    || crate::wake_contract::has_operator_queue_authority(&message)
-                {
+            for entry in queue.selections().take(INPUT_BATCH_SCAN) {
+                if entry.priority == Priority::Interject || entry.operator_barrier {
                     break;
                 }
-                if message.delivery_surface == Some(MessageDeliverySurface::TaskRejoin) {
-                    let Some(anchor) = read.interrupted_result_anchor(&message.id, self.now())?
+                if entry.task_rejoin {
+                    let Some(anchor) = read.interrupted_result_anchor(&entry.id, self.now())?
                     else {
                         break;
                     };
                     if result_anchor.as_ref().is_some_and(|prior| prior != &anchor) {
                         break;
                     }
-                    if anchor == message.id {
+                    if anchor == entry.id {
                         return Ok(Some(anchor));
                     }
                     result_anchor = Some(anchor);
                     continue;
                 }
-                if read
-                    .queue(&message.id)?
-                    .is_some_and(|entry| entry.status == QueueEntryStatus::Interrupted)
-                    && read.source_turn(&message.id)?.is_some()
+                if read.queue_has_interrupted_hint(&entry.id)?
+                    && read.source_turn(&entry.id)?.is_some()
                 {
                     if result_anchor
                         .as_ref()
-                        .is_some_and(|anchor| anchor != &message.id)
+                        .is_some_and(|anchor| anchor != &entry.id)
                     {
                         break;
                     }
-                    return Ok(Some(message.id.clone()));
+                    return Ok(Some(entry.id.clone()));
                 }
             }
             Ok(None)

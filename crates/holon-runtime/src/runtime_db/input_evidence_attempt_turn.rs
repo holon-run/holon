@@ -5,6 +5,7 @@ use crate::domain::execution_protocol::{
     AdmittedFences, ExecutionAttemptState, ExecutionSource, ExecutionSourceIdentity,
     StoredExecutionBinding,
 };
+use crate::runtime_db::RuntimeDb;
 use crate::types::{
     AdmissionContext, AgentMessageDeliveryState, AgentState, AgentStatus, AuthorityClass,
     MessageDeliverySurface, MessageKind, MessageOrigin, QueueEntryRecord, QueueEntryStatus,
@@ -34,6 +35,141 @@ fn isolated_delivery_hint_tx(
         && delivery.activation_id.as_deref() == Some(attempt.attempt_id.as_str())
         && delivery.turn_id.is_none()
         && crate::runtime::legacy_cross_agent_caller_bindings_match(message, &delivery))
+}
+
+/// A durable plain-delivery Claim deliberately has no ingress Turn hint.
+/// Prove that omission without resolving the discarded hint or reclassifying the message.
+fn discarded_plain_delivery_hint_tx(
+    tx: &Transaction<'_>,
+    scope: Option<&InputEvidenceScope>,
+    attempt: &ExecutionAttempt,
+    message: &MessageEnvelope,
+) -> Result<bool> {
+    let Some(scope) = scope else { return Ok(false) };
+    if scope.agent_id != attempt.agent_id
+        || attempt.turn_id.is_some()
+        || !attempt.has_agent_lifecycle_binding()
+        || attempt.source_message_id.as_deref() != Some(message.id.as_str())
+        || !matches!(&attempt.source.identity, ExecutionSourceIdentity::QueueMessage { message_id }
+            if message_id == &message.id)
+    {
+        return Ok(false);
+    }
+    let Some(decision) =
+        crate::runtime_db::queue_source::prior_plain_delivery_tx(tx, scope, message)?
+    else {
+        return Ok(false);
+    };
+    plain_delivery_claim_matches_tx(tx, scope, attempt, &decision.activation_id)
+}
+
+fn plain_delivery_claim_matches_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    attempt: &ExecutionAttempt,
+    original_attempt_id: &str,
+) -> Result<bool> {
+    let mut id = attempt.attempt_id.clone();
+    let mut predecessor = attempt.recovery_of_attempt_id.clone();
+    let mut seen = BTreeSet::new();
+    while seen.insert(id.clone()) {
+        if id == original_attempt_id {
+            return Ok(predecessor.is_none());
+        }
+        let Some(prior_id) = predecessor else { break };
+        let key = Key::new(Family::Attempt, &prior_id);
+        if canonical_input::revision_on(tx, scope, &key)?.is_none() {
+            break;
+        }
+        let Some(payload) = payload_on(tx, &scope.agent_id, &key)? else {
+            break;
+        };
+        let prior: ExecutionAttempt = serde_json::from_str(&payload)?;
+        if prior.agent_id != scope.agent_id
+            || prior.attempt_id != prior_id
+            || prior.source != attempt.source
+            || prior.source_message_id != attempt.source_message_id
+            || prior.binding != attempt.binding
+            || prior.state != ExecutionAttemptState::Interrupted
+        {
+            break;
+        }
+        id = prior_id;
+        predecessor = prior.recovery_of_attempt_id;
+    }
+    Ok(false)
+}
+
+pub(crate) enum PlainQueueSettlementTurn {
+    NotPlain,
+    NoStart,
+    Started(String),
+}
+
+impl RuntimeDb {
+    /// A discarded ingress hint cannot identify the terminal Turn. Only the
+    /// actual Start of this exact plain Claim (or its replay) can do so.
+    pub(crate) fn plain_queue_settlement_turn(
+        &self,
+        attempt: &ExecutionAttempt,
+        message: &MessageEnvelope,
+    ) -> Result<PlainQueueSettlementTurn> {
+        use PlainQueueSettlementTurn::*;
+        if !attempt.has_agent_lifecycle_binding()
+            || !matches!(&attempt.source.identity, ExecutionSourceIdentity::QueueMessage { message_id }
+                if message_id == &message.id)
+        {
+            return Ok(NotPlain);
+        }
+        self.with_read(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+            let Some(scope) =
+                crate::runtime_db::input_evidence_writes::current_input_evidence_scopes_tx(
+                    &tx,
+                    &BTreeSet::from([attempt.agent_id.clone()]),
+                )?
+                .pop()
+            else {
+                return Ok(NotPlain);
+            };
+            let Some(decision) =
+                crate::runtime_db::queue_source::prior_plain_delivery_tx(&tx, &scope, message)?
+            else {
+                return Ok(NotPlain);
+            };
+            ensure!(
+                attempt.source_message_id.as_deref() == Some(message.id.as_str())
+                    && canonical_input::revision_on(
+                        &tx,
+                        &scope,
+                        &Key::new(Family::Attempt, &attempt.attempt_id)
+                    )?
+                    .is_some()
+                    && plain_delivery_claim_matches_tx(
+                        &tx,
+                        &scope,
+                        attempt,
+                        &decision.activation_id
+                    )?,
+                "plain queue settlement does not descend from its original Claim"
+            );
+            let Some(state) = state_on(&tx, &scope.agent_id)? else {
+                return Ok(NoStart);
+            };
+            let Some(binding) = state.current_execution_binding.as_ref().filter(|binding| {
+                binding.activation_id.as_deref() == Some(attempt.attempt_id.as_str())
+                    && binding.source_message_id == message.id
+                    && binding.owner.as_ref() == Some(&attempt.turn_owner())
+                    && state.current_turn_id.as_deref() == Some(binding.turn_id.as_str())
+            }) else {
+                return Ok(NoStart);
+            };
+            if !observed_turn(&tx, Some(&scope), &scope.agent_id, &binding.turn_id)? {
+                return Ok(NoStart);
+            }
+            Ok(Started(binding.turn_id.clone()))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -489,7 +625,8 @@ fn strict_unstarted(
         || message.message_seq != Some(attempt.source.generation)
         || message.message_seq != Some(attempt.admitted_fences.source_revision)
         || (message.turn_id != attempt.turn_id
-            && !isolated_delivery_hint_tx(tx, attempt, &message)?)
+            && !isolated_delivery_hint_tx(tx, attempt, &message)?
+            && !discarded_plain_delivery_hint_tx(tx, scope, attempt, &message)?)
     {
         return Ok(false);
     }

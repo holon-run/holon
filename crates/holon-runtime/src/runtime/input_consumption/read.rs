@@ -728,6 +728,18 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
         )?)
     }
 
+    /// Scheduling hint only. The caller must establish an independent Turn
+    /// obligation before qualifying the source for replay.
+    pub(super) fn queue_has_interrupted_hint(&self, id: &str) -> Result<bool> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM queue_entries
+             WHERE agent_id=?1 AND message_id=?2 AND status='interrupted'
+               AND (identity_incarnation IS NULL OR identity_incarnation=?3))",
+            params![self.scope.agent_id, id, self.scope.identity_incarnation],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(in crate::runtime) fn queue(&self, id: &str) -> Result<Option<QualifiedQueueRead>> {
         let selection = crate::runtime_db::current_query::CurrentSelection {
             queue_ids: BTreeSet::from([id.to_owned()]),
@@ -1390,10 +1402,26 @@ impl<'connection> IdleRead<'_, 'connection> {
         message: &str,
         at: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<String>> {
-        if let Some(record) = self.latest_for_message(message)? {
-            self.shared_message(&record.message_id)?;
-            self.prepare_result_sources(std::iter::once(record.result_identity.as_str()))?;
-        }
+        // Persisted-pending results are not recovery obligations; their
+        // presence in queue ordering must not force a Message proof.
+        let Some(result_identity) = self
+            .tx
+            .query_row(
+                "SELECT result_identity FROM task_result_settlements
+             WHERE agent_id=?1 AND message_id=?2 AND state='caller_admitted'
+               AND activation_id IS NOT NULL",
+                params![self.scope.agent_id, message],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let record = self
+            .record(&result_identity)?
+            .context("admitted result is unavailable")?;
+        self.shared_message(&record.message_id)?;
+        self.prepare_result_sources(std::iter::once(record.result_identity.as_str()))?;
         results::interrupted_admitted_result_anchor_tx(self.tx, &self.scope.agent_id, message, at)
     }
 

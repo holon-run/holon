@@ -6,6 +6,21 @@
         "description": "Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize.",
         "type": "object"
       },
+      "AckDeadLetterRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "identity_incarnation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "identity_incarnation"
+        ],
+        "title": "AckDeadLetterRequest",
+        "type": "object"
+      },
       "ActiveWorkspaceEntry": {
         "properties": {
           "access_mode": {
@@ -18184,6 +18199,145 @@
         ],
         "type": "string"
       },
+      "QueueDispositionsPage": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "counts": {
+            "properties": {
+              "dead_lettered": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "degraded": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "unacknowledged_dead_letters": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "degraded",
+              "dead_lettered",
+              "unacknowledged_dead_letters"
+            ],
+            "type": "object"
+          },
+          "entries": {
+            "items": {
+              "properties": {
+                "acknowledged_at": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "agent_id": {
+                  "type": "string"
+                },
+                "disposed_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "disposition": {
+                  "enum": [
+                    "degraded",
+                    "dead_lettered"
+                  ],
+                  "type": "string"
+                },
+                "identity_incarnation": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "message_id": {
+                  "type": "string"
+                },
+                "original_kind": {
+                  "enum": [
+                    "operator_prompt",
+                    "channel_event",
+                    "webhook_event",
+                    "callback_event",
+                    "timer_tick",
+                    "system_tick",
+                    "task_result",
+                    "task_status",
+                    "control",
+                    "brief_ack",
+                    "brief_result",
+                    "internal_followup",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "reason_code": {
+                  "enum": [
+                    "source_missing",
+                    "source_invalid_payload",
+                    "source_pruned",
+                    "source_ownership_unproven",
+                    "required_protocol_unproven",
+                    "source_agent_mismatch",
+                    "source_incarnation_mismatch",
+                    "linked_target_missing",
+                    "linked_history_pruned"
+                  ],
+                  "type": "string"
+                },
+                "severity": {
+                  "enum": [
+                    "warning",
+                    "security"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "agent_id",
+                "identity_incarnation",
+                "message_id",
+                "disposition",
+                "reason_code",
+                "severity",
+                "disposed_at"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "identity_incarnation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "agent_id",
+          "identity_incarnation",
+          "counts",
+          "entries"
+        ],
+        "title": "QueueDispositionsPage",
+        "type": "object"
+      },
       "RecentTrace": {
         "properties": {
           "completed_at": {
@@ -32102,6 +32256,172 @@
           }
         ],
         "summary": "Retry one agent constructor",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/queue/dead-letters/{message_id}/ack": {
+      "post": {
+        "description": "Idempotently hide a current-incarnation dead letter from the default view without changing delivery state or audit history. Requires trusted local control or authenticated operator control.",
+        "operationId": "acknowledgeQueueDeadLetter",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Message id.",
+            "in": "path",
+            "name": "message_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AckDeadLetterRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Acknowledged; an identical retry is also successful."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error; a missing dead letter or stale incarnation returns 404."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Acknowledge dead letter",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/queue/dispositions": {
+      "get": {
+        "description": "Return metadata-only dispositions and counts for the current agent incarnation. Requires trusted local control or authenticated operator control.",
+        "operationId": "queueDispositions",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "disposition",
+            "schema": {
+              "enum": [
+                "degraded",
+                "dead_lettered"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_acknowledged",
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Use next_cursor from the previous page.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Page size is clamped to 1–200.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 50,
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueDispositionsPage"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List queue dispositions",
         "tags": [
           "control"
         ]

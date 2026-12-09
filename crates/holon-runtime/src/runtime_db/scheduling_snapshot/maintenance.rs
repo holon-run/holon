@@ -2,7 +2,9 @@
 use super::*;
 #[path = "bootstrap_wakes.rs"]
 mod bootstrap_wakes;
-pub(crate) use bootstrap_wakes::prepare_bootstrap_wake_normalization_tx;
+pub(crate) use bootstrap_wakes::{
+    prepare_bootstrap_wake_normalization_tx, prepare_selected_wake_normalization_tx,
+};
 
 struct ExistingTarget {
     content: String,

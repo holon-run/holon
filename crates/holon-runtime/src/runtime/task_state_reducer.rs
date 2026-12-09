@@ -1217,7 +1217,12 @@ impl RuntimeHandle {
                         max_tool_rounds: None,
                     },
                     turn_context.clone(),
-                    dispatch_prior_closure,
+                    dispatch_prior_closure.map(|prior_closure| {
+                        super::message_dispatch::InteractiveDispatchContext {
+                            prior_closure,
+                            current_input_notice: None,
+                        }
+                    }),
                 )
                 .await;
             if let Some(context) = turn_context.as_ref() {
@@ -1773,14 +1778,19 @@ mod tests {
         task: TaskRecord,
         model_reentry: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        dispatch_task_result_with_source_id(runtime, task, model_reentry, None)
+    }
+
+    fn dispatch_task_result_with_source_id<'a>(
+        runtime: &'a RuntimeHandle,
+        task: TaskRecord,
+        model_reentry: bool,
+        source_id: Option<String>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
             let mut message = authentic_task_result_fixture_source(&task)?;
-            // A first Task still originates in the actual Source parser. Use a
-            // requested original parent-message address as that real Source ID.
-            if runtime.runtime_db().tasks().latest(&task.id)?.is_none() {
-                if let Some(id) = task.parent_message_id.as_ref() {
-                    message.id = id.clone();
-                }
+            if let Some(id) = source_id {
+                message.id = id;
             }
             let admitted = runtime.enqueue(message).await?;
             let scheduler_executor::RunLoopPoll::Message(scheduled) =
@@ -3161,6 +3171,10 @@ mod tests {
 
         let mut stale = task("task-1", TaskStatus::Completed, false);
         stale.detail = Some(json!({"parent_turn_id": "turn-parent"}));
+        runtime
+            .persist_task_transition(&task("task-1", TaskStatus::Running, false), "task_created")
+            .await
+            .unwrap();
         dispatch_task_result_message(&runtime, stale, true)
             .await
             .unwrap();
@@ -3381,9 +3395,21 @@ mod tests {
         let mut original = task("task-1", TaskStatus::Completed, false);
         original.parent_message_id = Some("parent-1".into());
         original.detail = Some(json!({"version": 1}));
-        dispatch_task_result_message(&runtime, original.clone(), false)
+        let mut running = original.clone();
+        running.status = TaskStatus::Running;
+        running.parent_message_id = None;
+        runtime
+            .persist_task_transition(&running, "task_created")
             .await
             .unwrap();
+        dispatch_task_result_with_source_id(
+            &runtime,
+            original.clone(),
+            false,
+            original.parent_message_id.clone(),
+        )
+        .await
+        .unwrap();
 
         // The original legacy writer's changed body is fixed before D5
         // qualification. Post-cutover raw corruption remains a strict error.

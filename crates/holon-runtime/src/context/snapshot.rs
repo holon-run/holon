@@ -112,6 +112,7 @@ pub struct ContextSourceDescriptor {
 pub struct ContextSnapshot {
     id: u64,
     pub(super) data: Arc<ContextSnapshotData>,
+    pub(crate) current_input_notice: Option<holon_context::assembly::CurrentInputNotice>,
     acquisition: ContextAcquisitionReport,
     descriptors: Arc<[ContextSourceDescriptor]>,
     resources: ContextResourceObservation,
@@ -930,6 +931,7 @@ fn observe_context_resource_views(
     Ok(ContextSnapshot {
         id: NEXT_SNAPSHOT.fetch_add(1, Ordering::Relaxed),
         data: Arc::new(data),
+        current_input_notice: None,
         acquisition: report,
         descriptors,
         resources: ContextResourceObservation {

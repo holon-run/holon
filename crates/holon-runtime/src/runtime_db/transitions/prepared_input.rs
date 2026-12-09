@@ -68,6 +68,9 @@ mod task_stop_result;
 pub(crate) struct PreparedQueueTransition {
     pub command: QueueTransitionCommand,
     #[serde(skip_serializing_if = "Option::is_none")]
+    // Keep the per-message proof out of the shared transition enum's stack footprint.
+    pub claim_source: Option<Box<crate::runtime_db::queue_source::PreparedQueueClaimSource>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supervised_invocation: Option<PreparedSupervisedInvocationAdmission>,
     pub execution_protocol: ExecutionProtocolTransition,
     pub wait_transition: Option<QueueWaitTransition>,
@@ -90,6 +93,7 @@ impl PreparedQueueTransition {
     pub(crate) fn new(command: QueueTransitionCommand) -> Self {
         Self {
             command,
+            claim_source: None,
             supervised_invocation: None,
             execution_protocol: Default::default(),
             wait_transition: None,
@@ -3141,6 +3145,947 @@ impl RuntimeTransitionRepository<'_> {
         })))
     }
 
+    // Keep business writes and finalization off the stack while Task preflight decodes State.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn commit_preflighted_transition_tx<'tx, 'connection, 'command: 'tx>(
+        &self,
+        tx: &'tx Transaction<'connection>,
+        prepared: &'command PreparedInputTransition,
+        scope: &'tx InputEvidenceScope,
+        mut preflight: Box<PreparedTransitionContext<'tx, 'connection, 'command>>,
+        work_request: &crate::runtime_db::work_snapshot::WorkDomainLoadRequest,
+        memory_ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
+        task_request: &crate::runtime_db::task_snapshot::TaskDomainLoadRequest,
+        scheduling_request: &crate::runtime_db::scheduling_snapshot::SchedulingDomainLoadRequest,
+        phases: Option<&WriteCallbackPhases>,
+        measure_defer: bool,
+        queue: Option<&PreparedQueueTransition>,
+    ) -> Result<InputMutationExecution<TransitionCommit>> {
+        let measure_queue = queue.is_some();
+        if let Some(lane) = &prepared.work_command_lane {
+            lane.validate(tx, &scope.agent_id)?;
+        }
+        let mark_write_upgrade = || {
+            if let Some(phases) = phases {
+                phases.mark_write_upgrade();
+            }
+        };
+        let facts = preflight.scope_read.facts();
+        let mut supervised_parent_applied = false;
+        let mut inserted_stop = None;
+        let child_source_phase = if prepared.original_child_terminal().is_some() {
+            mark_write_upgrade();
+            Some(
+                preflight
+                    .task_transaction
+                    .as_mut()
+                    .context("child Source omitted enclosing Task proof")?
+                    .apply_original_child_source_tx(tx, prepared)?,
+            )
+        } else {
+            None
+        };
+        let repository = RuntimeTransitionRepository {
+            db: self.db,
+            input_scope: Some(scope.clone()),
+            cleanup_input: preflight.cleanup.as_ref(),
+        };
+        let business_dispatch_stage =
+            measure_queue.then(|| attribution::QUEUE_INPUT_BUSINESS_DISPATCH.start());
+        let (mut value, mut result) = match prepared.command.as_ref() {
+            InputTransitionCommand::Audit {
+                agent_id,
+                events,
+                fault,
+            } => Self::commit_prepared_audit_tx(tx, agent_id, events, *fault)?,
+            InputTransitionCommand::ExternalTrigger(_)
+            | InputTransitionCommand::TaskStatusMetadata(_)
+            | InputTransitionCommand::TaskStopProgress(_)
+            | InputTransitionCommand::TaskStopContinuation(_) => {
+                unreachable!("focused metadata phase dispatched above")
+            }
+            InputTransitionCommand::Posture {
+                command,
+                started_turn,
+                abort_intent,
+            } => {
+                if let Some(intent) = abort_intent {
+                    super::super::current_run_abort::persist_intent_tx(
+                        tx,
+                        intent,
+                        &command.agent_state,
+                    )?;
+                }
+                (
+                    repository.commit_agent_posture_tx(tx, command, started_turn.as_ref())?,
+                    InputMutationResult::Transition,
+                )
+            }
+            InputTransitionCommand::Terminal(command) => (
+                repository.commit_prepared_terminal_tx(
+                    tx,
+                    command,
+                    prepared.ended_memory.is_some(),
+                )?,
+                InputMutationResult::Transition,
+            ),
+            InputTransitionCommand::Timer(timer) => timer.execute_tx(
+                tx,
+                self.db,
+                preflight
+                    .scheduling_transaction
+                    .as_ref()
+                    .context("Timer omitted its Scheduling transaction")?,
+                scope,
+                work_request,
+                task_request,
+                memory_ledger,
+                preflight.memory_budget.as_mut(),
+            )?,
+            InputTransitionCommand::LiveInputAttachment(command) => {
+                let allowed = preflight
+                    .task_transaction
+                    .as_ref()
+                    .map(|tasks| tasks.allowed_keys())
+                    .or_else(|| {
+                        preflight
+                            .unchanged_live_task
+                            .as_ref()
+                            .map(|proof| proof.allowed_keys())
+                    })
+                    .context("live attachment omitted Task proof")?;
+                (
+                    repository.commit_live_input_attachment_tx(
+                        tx,
+                        Some(scope),
+                        command,
+                        Some(allowed),
+                        Some(memory_ledger),
+                    )?,
+                    InputMutationResult::Transition,
+                )
+            }
+            InputTransitionCommand::LiveInputRecovery(command) => {
+                let allowed = preflight
+                    .task_transaction
+                    .as_ref()
+                    .map(|tasks| tasks.allowed_keys())
+                    .or_else(|| {
+                        preflight
+                            .unchanged_live_task
+                            .as_ref()
+                            .map(|proof| proof.allowed_keys())
+                    })
+                    .context("live recovery omitted Task proof")?;
+                (
+                    repository.commit_live_input_recovery_tx(
+                        tx,
+                        Some(scope),
+                        &command.expected_attempt,
+                        &command.expected_turn,
+                        &command.predecessor,
+                        &command.audit_event_id,
+                        command.fault,
+                        Some(allowed),
+                    )?,
+                    InputMutationResult::Transition,
+                )
+            }
+            InputTransitionCommand::ContextBudgetStopRecovery {
+                agent_id,
+                protocol,
+                audit_events,
+            } => {
+                let (value, outcome) = repository.commit_execution_protocol_recovery_plan_tx(
+                    tx,
+                    agent_id,
+                    Some(scope),
+                    &protocol.commands,
+                    audit_events,
+                    None,
+                )?;
+                (
+                    value,
+                    InputMutationResult::ContextBudgetStopRecovery { outcome },
+                )
+            }
+            InputTransitionCommand::ProviderResultHandoff(command) => {
+                let allowed = preflight
+                    .task_transaction
+                    .as_ref()
+                    .map(|tasks| tasks.allowed_keys())
+                    .or_else(|| {
+                        preflight
+                            .unchanged_live_task
+                            .as_ref()
+                            .map(|proof| proof.allowed_keys())
+                    })
+                    .context("provider handoff omitted Task proof")?;
+                (
+                    repository.commit_provider_result_handoff_tx(
+                        tx,
+                        Some(scope),
+                        &command.expected_attempt,
+                        &command.expected_turn,
+                        command.at,
+                        &command.audit_event_id,
+                        command.fault,
+                        Some(allowed),
+                    )?,
+                    InputMutationResult::Transition,
+                )
+            }
+            InputTransitionCommand::TaskResult(_) => {
+                let mut timer =
+                    measure_defer.then(|| attribution::TASK_RESULT_DEFER_RESULT.start());
+                let (value, result) = Self::commit_prepared_task_result_tx(
+                    preflight
+                        .task_transaction
+                        .as_mut()
+                        .context("TaskResult omitted its original proof")?,
+                )?;
+                if let Some(timer) = &mut timer {
+                    timer.rows(value.effects.task_write_keys.len());
+                }
+                (value, result)
+            }
+            InputTransitionCommand::Task(task) => {
+                let pending = preflight
+                    .task_transaction
+                    .as_mut()
+                    .and_then(|tasks| tasks.take_result());
+                if let Some(creation) = &task.original_command_creation {
+                    anyhow::ensure!(creation.scope() == scope, "Command creation scope changed");
+                    creation.write_tx(tx)?;
+                }
+                let existing_binding = prepared
+                    .original_child_monitor_binding()
+                    .map(|_| {
+                        child_binding::existing_write_proof_tx(
+                            tx,
+                            prepared,
+                            preflight
+                                .task_transaction
+                                .as_ref()
+                                .context("child binding omitted Task proof")?
+                                .task_write_proof(),
+                        )
+                    })
+                    .transpose()?;
+                let existing_running = prepared
+                    .original_child_running()
+                    .map(|_| {
+                        child_running::existing_write_proof_tx(
+                            tx,
+                            prepared,
+                            preflight
+                                .task_transaction
+                                .as_ref()
+                                .context("Running omitted Task proof")?
+                                .task_write_proof(),
+                        )
+                    })
+                    .transpose()?;
+                let child_write = match (&existing_binding, &existing_running) {
+                    (Some(proof), None) => Some(OriginalChildTaskWriteProof::Binding(proof)),
+                    (None, Some(proof)) => Some(OriginalChildTaskWriteProof::Running(proof)),
+                    (None, None) => None,
+                    _ => anyhow::bail!("Task combined independent original producer proofs"),
+                };
+                let (mut value, deletion) = repository.commit_task_at_with_task_results_tx(
+                    tx,
+                    &task.command,
+                    &task.execution_protocol,
+                    task.synchronize_execution_protocol,
+                    prepared.descriptor.prepared_at(),
+                    task.child.as_ref().map(|child| child.deletion_id.as_str()),
+                    pending,
+                    preflight
+                        .task_transaction
+                        .as_ref()
+                        .and_then(|tasks| tasks.cleanup()),
+                    preflight.stop_proof.as_ref(),
+                    child_write,
+                )?;
+                if let Some(deletion) = &deletion {
+                    let child = task
+                        .child
+                        .as_ref()
+                        .context("Task deletion omitted original scope")?;
+                    let actual_identity = task_child_identity_tx(tx, &child.scope)?;
+                    let payload: String = tx.query_row(
+                        "SELECT payload_json FROM agent_deletion_jobs WHERE agent_id=?1",
+                        [&child.scope.agent_id],
+                        |row| row.get(0),
+                    )?;
+                    let actual_job: crate::types::AgentDeletionJob =
+                        serde_json::from_str(&payload)?;
+                    anyhow::ensure!(
+                        actual_identity == deletion.identity && actual_job == deletion.job,
+                        "Task deletion ACK differs from actual canonical metadata"
+                    );
+                }
+                let stop = if let Some(proof) = &preflight.stop_proof {
+                    let (record, observation) =
+                        crate::runtime_db::task_stop::insert_task_stop_with_observation_ack_tx(
+                            proof,
+                            &task.command.task,
+                        )?;
+                    value.applied = true;
+                    inserted_stop = Some(observation);
+                    Some(record.receipt_binding())
+                } else {
+                    None
+                };
+                let result = if let Some(original) = &task.original_command_terminal {
+                    anyhow::ensure!(
+                        deletion.is_none() && stop.is_none(),
+                        "Command producer combined another lifecycle facet"
+                    );
+                    command_terminal::current_ack(original, &value)?
+                } else {
+                    InputMutationResult::Task {
+                        task_id: task.command.task.id.clone(),
+                        deletion: deletion.map(Box::new),
+                        stop,
+                    }
+                };
+                (value, result)
+            }
+            InputTransitionCommand::Work {
+                command,
+                execution_protocol,
+                synchronize_execution_protocol,
+            } => (
+                repository.commit_work_item_tx(
+                    tx,
+                    command,
+                    execution_protocol,
+                    *synchronize_execution_protocol,
+                )?,
+                InputMutationResult::Transition,
+            ),
+            InputTransitionCommand::Focus {
+                command,
+                execution_protocol,
+                synchronize_execution_protocol,
+                completion_tool_execution,
+            } => (
+                repository.commit_work_item_focus_tx(
+                    tx,
+                    command,
+                    execution_protocol,
+                    *synchronize_execution_protocol,
+                    completion_tool_execution.as_ref(),
+                )?,
+                InputMutationResult::Transition,
+            ),
+            InputTransitionCommand::Wait {
+                command,
+                execution_protocol,
+                task_expectation,
+            } => (
+                repository.commit_wait_tx(
+                    tx,
+                    command,
+                    execution_protocol,
+                    task_expectation.as_ref(),
+                )?,
+                InputMutationResult::Transition,
+            ),
+            InputTransitionCommand::Queue(queue) => {
+                if let Some(source) = &queue.claim_source {
+                    let QueueMutation::Consume(record) = &queue.command.mutation else {
+                        anyhow::bail!("prepared claim source requires queue consumption");
+                    };
+                    anyhow::ensure!(
+                        queue.command.operation == QueueOperation::Claim
+                            || (queue.command.operation == QueueOperation::Interject
+                                && source.selection.plain_delivery_reason.is_none()
+                                && source.selection.prior_plain_delivery.is_none()
+                                && holon_scheduler::activation::is_operator_interjection_message(
+                                    &source.message,
+                                )),
+                        "prepared source does not authorize this queue operation",
+                    );
+                    source.validate_tx(tx, scope, record)?;
+                }
+                let apply = if let Some(admission) = &queue.supervised_invocation {
+                    match super::supervised_invocation::prepare_admission_tx(
+                        tx,
+                        &queue.command,
+                        &admission.parent_task,
+                        admission.child_incarnation,
+                    )? {
+                        Some(task) => {
+                            mark_write_upgrade();
+                            let _business = WriteCallbackPhase::QueueBusiness.start(phases);
+                            upsert_task_tx(tx, &task)?;
+                            supervised_parent_applied = true;
+                            true
+                        }
+                        None => false,
+                    }
+                } else {
+                    true
+                };
+                let mut stopped_pause_ack = None;
+                if let Some(frozen) = &queue.stopped_provider_pause {
+                    frozen.require_original_ack_shape_tx(tx, queue)?;
+                    mark_write_upgrade();
+                    let _business = WriteCallbackPhase::QueueBusiness.start(phases);
+                    acknowledge_frozen_stopped_provider_pause_tx(tx, frozen)?;
+                    // The frozen ACK never enters the generic queue writer:
+                    // repeating the Stop-owned terminal Upsert is Idempotent
+                    // there and would drop the frozen Brief/Audit evidence.
+                    // Only that original Brief/Audit commits; the Stop-owned
+                    // Queue, Turn, attempt and AgentState stay untouched.
+                    stopped_pause_ack =
+                        Some(repository.commit_prepared_stopped_pause_tx(tx, scope, queue)?);
+                }
+                let value = if let Some(ack) = stopped_pause_ack {
+                    ack
+                } else if apply {
+                    let message_wait_budget = match queue.delivery.as_ref() {
+                        Some(_) => Some(
+                            crate::runtime_db::agent_message_delivery::MessageWaitTaskWriteBudget {
+                                owner_scope: queue.message_wait_scope.clone(),
+                                request: task_request,
+                                ledger: memory_ledger,
+                                memory: preflight.memory_budget.as_mut(),
+                            },
+                        ),
+                        None => None,
+                    };
+                    repository.commit_queue_transaction_full_with_task_results_tx(
+                        tx,
+                        &queue.command,
+                        &queue.execution_protocol,
+                        queue.wait_transition.as_ref(),
+                        queue.task_expectation.as_ref(),
+                        queue.completion.as_ref(),
+                        queue.wait_registration.as_ref(),
+                        &queue.terminal_tool_executions,
+                        &queue.extra_wait_conditions,
+                        queue.delivery.as_ref(),
+                        DeliverySynchronization::Required,
+                        queue.timer_wake_claim.as_ref(),
+                        queue.task_result_settlement.as_ref(),
+                        preflight
+                            .task_transaction
+                            .as_mut()
+                            .and_then(|tasks| tasks.take_result()),
+                        message_wait_budget,
+                        queue.claim_source.as_deref(),
+                        phases,
+                    )?
+                } else {
+                    TransitionCommit::default()
+                };
+                let result = if let Some(admission) = &queue.supervised_invocation {
+                    let [message] = queue.command.message_evidence.as_slice() else {
+                        anyhow::bail!("supervised invocation omitted its original source");
+                    };
+                    InputMutationResult::SupervisedInvocationAdmission {
+                        ack: Box::new(
+                            super::super::input_mutation_receipts::SupervisedInvocationAdmissionAck {
+                                parent_scope: admission.parent_scope.clone(),
+                                parent_task_id: admission.parent_task.id.clone(),
+                                child_scope: scope.clone(),
+                                source_message_id: message.id.clone(),
+                                source_turn_id: message.turn_id.clone(),
+                            },
+                        ),
+                    }
+                } else {
+                    InputMutationResult::Transition
+                };
+                (value, result)
+            }
+            InputTransitionCommand::QueueHeadNoProgress {
+                command,
+                prepared_at,
+                audit_event_id,
+            } => {
+                let original = repository.commit_queue_head_no_progress_tx(
+                    tx,
+                    command,
+                    *prepared_at,
+                    audit_event_id,
+                )?;
+                match original {
+                    Some(original) => (
+                        original.commit,
+                        InputMutationResult::QueueHeadNoProgress {
+                            outcome: Some(original.outcome),
+                        },
+                    ),
+                    None => (
+                        TransitionCommit::default(),
+                        InputMutationResult::QueueHeadNoProgress { outcome: None },
+                    ),
+                }
+            }
+        };
+        drop(business_dispatch_stage);
+        let _settle_finalization = WriteCallbackPhase::QueueFinalize.start(phases);
+        let _queue_finalization =
+            measure_queue.then(|| attribution::QUEUE_INPUT_FINALIZATION.start());
+        // A State candidate owns control changes. Project pending from the
+        // Queue after the complete business transition, before finalizers
+        // validate the result and the owner receives its ACK.
+        let queue_pending = (value.effects.changes_queue() || value.effects.agent_state.is_some())
+            .then(|| crate::runtime_db::current_query::pending_queue_count(tx, &scope.agent_id))
+            .transpose()?;
+        if let (Some(state), Some(pending)) = (&mut value.effects.agent_state, queue_pending) {
+            state.record.pending = pending;
+        }
+
+        // Business SQL and its exact count/State epilogue are complete.
+        // Qualify only the actual final Work/Wait/Frame footprint and actual
+        // D3 Result writes, once, before the whole-transaction receipt.
+        let actual_work = prepared.actual_work_keys(&value.effects);
+        if let Some(budget) = &mut preflight.memory_budget {
+            {
+                let _stage =
+                    measure_queue.then(|| attribution::QUEUE_FINALIZER_MEMORY_BUDGET.start());
+                budget.before_finalizer_tx(tx)?;
+            }
+        }
+        let final_request = preflight
+            .memory_budget
+            .as_ref()
+            .map(|budget| budget.work_request(work_request))
+            .transpose()?
+            .unwrap_or_else(|| work_request.clone());
+        let projected_work_state;
+        let mut final_memory_work = None;
+        if let Some(proof) = &preflight.work_proof {
+            let actual = &actual_work;
+            let result_briefs = value
+                .effects
+                .briefs
+                .iter()
+                .filter(|brief| brief.kind == crate::types::BriefKind::Result)
+                .map(|brief| brief.id.clone())
+                .collect();
+            // The Work finalizer checks this ACK against canonical SQL in
+            // the same transaction. Without a State write, reuse the
+            // original observation instead of decoding it a second time.
+            let final_state = value
+                .effects
+                .agent_state
+                .as_ref()
+                .map(|state| state.record.as_ref())
+                .or(facts.state.as_deref())
+                .context("Work finalizer requires actual final State")?;
+            projected_work_state = Self::project_final_work_pending(final_state, queue_pending)?;
+            let final_state = projected_work_state.as_deref().unwrap_or(final_state);
+            mark_write_upgrade();
+            let work = if preflight.finish_memory.is_some() {
+                let (facts, view) = {
+                    let _stage =
+                        measure_queue.then(|| attribution::WORK_FINALIZER_REGISTER.start());
+                    crate::runtime_db::work_snapshot::register_work_writes_with_view_tx(
+                        tx,
+                        proof,
+                        actual,
+                        &result_briefs,
+                        final_state,
+                        &final_request,
+                    )?
+                };
+                // The Work finalizer compared this exact State to canonical
+                // SQL. Neither memory membership branch writes State.
+                final_memory_work = Some((view, final_state));
+                facts
+            } else {
+                {
+                    let _stage =
+                        measure_queue.then(|| attribution::WORK_FINALIZER_REGISTER.start());
+                    crate::runtime_db::work_snapshot::register_work_writes_tx(
+                        tx,
+                        proof,
+                        actual,
+                        &result_briefs,
+                        final_state,
+                        &final_request,
+                    )?
+                }
+            };
+            value.effects.work_input_preparation = Some(WorkInputPreparation {
+                scope: scope.clone(),
+                work_revision: work.delta.revision,
+                owning_roots: work.owning_input_roots,
+                completion_heads: work
+                    .delta
+                    .coverage
+                    .latest_results
+                    .iter()
+                    .filter_map(|(id, head)| head.clone().map(|head| (id.clone(), head)))
+                    .collect(),
+            });
+            value.effects.work_delta = Some(work.delta);
+        }
+        let mut memory_refs = BTreeSet::new();
+        if let Some(crate::runtime_db::dispatch_memory::DispatchMemoryIntent::Started { start }) =
+            &prepared.memory
+        {
+            mark_write_upgrade();
+            crate::runtime_db::dispatch_memory::install_dispatch_memory_start_tx(
+                tx,
+                start,
+                &prepared.descriptor,
+            )?;
+            memory_refs.extend(start.input_roots());
+        }
+        if let Some(token) = preflight.detached_memory {
+            // A business no-op needs no new deferred responsibility, but its
+            // original whole receipt is still committed below.
+            if !actual_work.is_empty() {
+                let mut refs = prepared
+                    .memory
+                    .as_ref()
+                    .expect("prepared memory")
+                    .input_roots();
+                if let Some(p) = &value.effects.work_input_preparation {
+                    refs.extend(p.owning_roots.iter().cloned());
+                }
+                use crate::runtime::resident_input_evidence::{
+                    InputEvidenceFamily as Family, InputEvidenceKey as Key,
+                };
+                refs.extend(
+                    value
+                        .effects
+                        .messages
+                        .iter()
+                        .map(|v| Key::new(Family::Message, &v.id)),
+                );
+                refs.extend(
+                    value
+                        .effects
+                        .turns
+                        .iter()
+                        .map(|v| Key::new(Family::Turn, &v.turn_id)),
+                );
+                refs.extend(
+                    value
+                        .effects
+                        .tool_executions
+                        .iter()
+                        .map(|v| Key::new(Family::ToolExecution, &v.id)),
+                );
+                refs.extend(
+                    value
+                        .effects
+                        .briefs
+                        .iter()
+                        .map(|v| Key::new(Family::Brief, &v.id)),
+                );
+                refs.extend(
+                    value
+                        .effects
+                        .transcript_entries
+                        .iter()
+                        .map(|v| Key::new(Family::Transcript, &v.id)),
+                );
+                if let Some(budget) = &mut preflight.memory_budget {
+                    budget.detached_member(&actual_work, &refs, &prepared.descriptor)?;
+                }
+                mark_write_upgrade();
+                let record = crate::runtime_db::dispatch_memory::record_detached_memory_tx(
+                    token,
+                    actual_work,
+                    refs,
+                )?;
+                memory_refs.extend(record.input_roots());
+            }
+        }
+        if let Some(token) = preflight.finish_memory {
+            let (work, state) = final_memory_work
+                .context("memory finish omitted exact final Work view and State")?;
+            let final_work = preflight
+                .memory_budget
+                .as_mut()
+                .context("memory finish omitted original transaction budget")?
+                .capture_final_work(tx, &work, state)?;
+            mark_write_upgrade();
+            let memory = crate::runtime_db::dispatch_memory::finish_dispatch_memory_tx(
+                token,
+                state,
+                final_work,
+                work_request,
+                queue.and(value.effects.execution_protocol.as_ref()),
+            )?;
+            if let Some(final_state) = memory.effects.agent_state {
+                if let Some(outer_state) = &mut value.effects.agent_state {
+                    outer_state.record = final_state.record;
+                } else {
+                    value.effects.agent_state = Some(final_state);
+                }
+            }
+            value
+                .effects
+                .context_episodes
+                .extend(memory.effects.context_episodes);
+            value
+                .effects
+                .audit_events
+                .extend(memory.effects.audit_events);
+            value.effects.notify_memory_index |= memory.effects.notify_memory_index;
+            value.effects.notify_scheduler |= memory.effects.notify_scheduler;
+            value.applied |= memory.applied;
+        }
+        if preflight.task_transaction.is_none()
+            && preflight.unchanged_live_task.is_none()
+            && value.effects.task_delta.is_none()
+            && !matches!(prepared.command.as_ref(), InputTransitionCommand::Timer(_))
+        {
+            mark_write_upgrade();
+            if let Some(delta) = crate::runtime_db::task_snapshot::register_task_source_metadata_tx(
+                tx,
+                scope,
+                &value.effects.input_evidence_delta,
+                task_request,
+                memory_ledger,
+                preflight.memory_budget.as_mut(),
+            )? {
+                value.effects.task_delta = Some(delta);
+                value.effects.task_delta_requires_prepared_domain = true;
+            }
+        }
+        if let Some(unchanged) = preflight.unchanged_live_task.take() {
+            unchanged.finish(&mut value)?;
+        }
+        if let Some(tasks) = preflight.task_transaction {
+            mark_write_upgrade();
+            let _defer_finalization =
+                measure_defer.then(|| attribution::TASK_RESULT_DEFER_FINALIZATION.start());
+            if prepared.original_child_terminal().is_some() {
+                tasks.finish_original_child(tx, &mut value, memory_ledger)?;
+            } else {
+                match inserted_stop.as_ref() {
+                    Some(observation) => tasks.finish_with_stop_observation(
+                        tx,
+                        &mut value,
+                        memory_ledger,
+                        observation,
+                    )?,
+                    None => tasks.finish(tx, &mut value, memory_ledger)?,
+                }
+            }
+        }
+        if let Some(phase) = child_source_phase {
+            let deletion = match result {
+                InputMutationResult::Task { deletion, .. } => deletion,
+                _ => anyhow::bail!("child Task ACK placeholder changed"),
+            };
+            result = child_terminal::finish_related_tx(tx, prepared, phase, &mut value, deletion)?;
+            // The original Task may be a no-op while this compound phase
+            // still writes its source, related heads and mandatory receipt.
+            let InputTransitionCommand::Task(task) = prepared.command.as_ref() else {
+                unreachable!()
+            };
+            value.effects.fault = task.command.fault;
+        }
+        if let Some(scheduling) = preflight.scheduling_transaction {
+            mark_write_upgrade();
+            scheduling.finish(
+                tx,
+                &mut value,
+                queue_pending,
+                scheduling_request,
+                preflight.memory_budget.as_mut(),
+            )?;
+        }
+        if let Some(current) = preflight.original_current {
+            value.effects.current_read_writes = Some(
+                current
+                    .finish_with_audit_acks(&value.effects.audit_events, |visit| {
+                        crate::runtime_db::current_read_writes::visit_effects(
+                            &value.effects,
+                            visit,
+                        )?;
+                        // Source audits stay durable-only notifications, but
+                        // their Current facts belong to this original ACK.
+                        if prepared.original_child_terminal().is_some() {
+                            child_terminal::visit_source_audits(prepared, visit)?;
+                        }
+                        Ok(())
+                    })
+                    .with_context(|| {
+                        format!(
+                            "Current {:?} publication, original audit kinds={:?}",
+                            prepared.command.family(),
+                            value
+                                .effects
+                                .audit_events
+                                .iter()
+                                .map(|event| event.kind.as_str())
+                                .collect::<Vec<_>>()
+                        )
+                    })?,
+            );
+        }
+        if let Some(native) = preflight.native_input {
+            mark_write_upgrade();
+            native.finish_delta_tx(tx, &mut value.effects.input_evidence_delta)?;
+        }
+        if let Some(tasks) = preflight.supervised_parent_transaction {
+            if supervised_parent_applied {
+                anyhow::ensure!(
+                    value.applied,
+                    "supervised parent binding omitted child admission"
+                );
+                task_writes::finish_supervised_parent_tx(tx, tasks, &mut value, memory_ledger)?;
+            }
+        }
+
+        // The original body has already materialized SQL sequences, linked
+        // Brief events, persisted index intent, exact count and aliases.
+        let mut install_keys =
+            super::super::input_recovery_install::InputMutationInstallKeys::from_effects(
+                scope,
+                &value.effects,
+            )?;
+        install_keys
+            .wait_conditions
+            .extend(value.effects.wait_condition_writes.wait_ids.iter().cloned());
+        install_keys
+            .continuations
+            .extend(prepared.explicit_frame_ids());
+        if let Some(preparation) = &value.effects.work_input_preparation {
+            anyhow::ensure!(
+                preparation.scope == *scope
+                    && value
+                        .effects
+                        .work_delta
+                        .as_ref()
+                        .is_some_and(|delta| delta.scope == preparation.scope
+                            && delta.revision == preparation.work_revision),
+                "Work input preparation differs from its committed scope/revision"
+            );
+            install_keys
+                .input_roots
+                .extend(preparation.owning_roots.iter().cloned());
+            // Head selection is not an ordinary mandatory-body lookup.
+            // Fresh recovery follows the current Work head and proves its
+            // optional edges separately from independent owning roots.
+            install_keys.completion_brief_ids.extend(
+                preparation
+                    .completion_heads
+                    .values()
+                    .map(|head| head.brief_id.clone()),
+            );
+        }
+        install_keys.input_roots.extend(memory_refs);
+        install_keys.validate()?;
+        let mut receipt_events = super::AuditEventAck::clone_batch(&value.effects.audit_events)?;
+        let outcome = InputMutationOutcome {
+            result,
+            applied: value.applied,
+            delivery_receipt: value.delivery_receipt.clone(),
+            scopes: prepared
+                .descriptor
+                .scopes()
+                .iter()
+                .map(|reserved_scope| {
+                    let primary = reserved_scope == scope;
+                    InputMutationScopeOutcome {
+                        install_keys: if primary {
+                            install_keys.clone()
+                        } else if prepared.original_child_terminal().is_some() {
+                            child_terminal::related_install_keys(prepared,reserved_scope)
+                        } else if let InputTransitionCommand::Queue(queue) = prepared.command.as_ref() {
+                            let mut keys = super::super::input_recovery_install::InputMutationInstallKeys::default();
+                            // An idempotent no-op binding writes no parent Task,
+                            // so it must not publish a parent current receipt.
+                            if supervised_parent_applied {
+                                if let Some(admission) = &queue.supervised_invocation {
+                                    if &admission.parent_scope == reserved_scope {
+                                        keys.tasks.insert(admission.parent_task.id.clone());
+                                    }
+                                }
+                            }
+                            if queue.message_wait_scope.as_ref() == Some(reserved_scope)
+                                && value.effects.related_task_deltas.iter()
+                                    .any(|delta| &delta.scope == reserved_scope)
+                            {
+                                let task_id = queue.delivery.as_ref()
+                                    .and_then(|delivery| delivery.caller.current_task_id.as_ref())
+                                    .expect("validated message wait Task owner");
+                                keys.tasks.insert(task_id.clone());
+                            }
+                            keys
+                        } else {
+                            Default::default()
+                        },
+                        scope: reserved_scope.clone(),
+                        audit_events: if primary {
+                            std::mem::take(&mut receipt_events)
+                        } else {
+                            Vec::new()
+                        },
+                        notify_memory_index: primary && value.effects.notify_memory_index,
+                        notify_scheduler: primary && value.effects.notify_scheduler,
+                    }
+                })
+                .collect(),
+        };
+        if let Some(base) = &prepared.auto_base_descriptor {
+            mark_write_upgrade();
+            crate::runtime_db::dispatch_memory::insert_original_auto_memory_tx(
+                tx,
+                base,
+                &prepared.descriptor,
+                prepared
+                    .memory
+                    .as_ref()
+                    .context("automatic memory omitted intent")?,
+            )?;
+        }
+        let receipt = {
+            let _defer_receipt =
+                measure_defer.then(|| attribution::TASK_RESULT_DEFER_RECEIPT.start());
+            let _settle_receipt = WriteCallbackPhase::QueueReceiptPersist.start(phases);
+            mark_write_upgrade();
+            insert_input_mutation_receipt_tx(tx, &prepared.descriptor, &outcome, Utc::now())?
+        };
+        // A successful no-op still wrote its receipt in this transaction.
+        if let InputTransitionCommand::Audit { fault, .. } = prepared.command.as_ref() {
+            inject_fault(*fault, TransitionFaultPoint::BeforeCommit)?;
+        }
+        if prepared.original_child_terminal().is_some() {
+            let InputTransitionCommand::Task(task) = prepared.command.as_ref() else {
+                unreachable!()
+            };
+            #[cfg(test)]
+            child_terminal::inject_original_terminal_conflict_tx(tx, prepared)?;
+            inject_fault(task.command.fault, TransitionFaultPoint::BeforeCommit)?;
+        }
+        if prepared.original_child_running().is_some() {
+            let InputTransitionCommand::Task(task) = prepared.command.as_ref() else {
+                unreachable!()
+            };
+            inject_fault(task.command.fault, TransitionFaultPoint::BeforeCommit)?;
+        }
+        if let InputTransitionCommand::QueueHeadNoProgress { command, .. } =
+            prepared.command.as_ref()
+        {
+            inject_fault(command.fault, TransitionFaultPoint::BeforeCommit)?;
+        }
+        if let InputTransitionCommand::Terminal(command) = prepared.command.as_ref() {
+            if prepared.ended_memory.is_some() {
+                inject_fault(command.fault, TransitionFaultPoint::BeforeCommit)?;
+            }
+        }
+        if let InputTransitionCommand::Timer(timer) = prepared.command.as_ref() {
+            inject_fault(timer.fault(), TransitionFaultPoint::BeforeCommit)?;
+        }
+        Ok(InputMutationExecution::Committed { value, receipt })
+    }
+
     fn commit_prepared_transition_with_domains_and_input_query(
         &self,
         prepared: &PreparedInputTransition,
@@ -3296,926 +4241,25 @@ impl RuntimeTransitionRepository<'_> {
                 task_bases,
             );
             drop((settle_preflight, defer_preflight, queue_preflight));
-            let mut preflight = match preflight? {
+            let preflight = match preflight? {
                 PreparedTransitionPreflight::Ready(context) => context,
                 PreparedTransitionPreflight::Replayed { receipt } => {
                     return Ok(InputMutationExecution::Replayed { receipt: *receipt });
                 }
             };
-            if let Some(lane) = &prepared.work_command_lane {
-                lane.validate(tx, &scope.agent_id)?;
-            }
-            let mark_write_upgrade = || {
-                if let Some(phases) = phases {
-                    phases.mark_write_upgrade();
-                }
-            };
-            let facts = preflight.scope_read.facts();
-            let mut supervised_parent_applied = false;
-            let mut inserted_stop = None;
-            let child_source_phase = if prepared.original_child_terminal().is_some() {
-                mark_write_upgrade();
-                Some(
-                    preflight
-                        .task_transaction
-                        .as_mut()
-                        .context("child Source omitted enclosing Task proof")?
-                        .apply_original_child_source_tx(tx, prepared)?,
-                )
-            } else {
-                None
-            };
-            let repository = RuntimeTransitionRepository {
-                db: self.db,
-                input_scope: Some(scope.clone()),
-                cleanup_input: preflight.cleanup.as_ref(),
-            };
-            let business_dispatch_stage =
-                measure_queue.then(|| attribution::QUEUE_INPUT_BUSINESS_DISPATCH.start());
-            let (mut value, mut result) = match prepared.command.as_ref() {
-                InputTransitionCommand::Audit {
-                    agent_id,
-                    events,
-                    fault,
-                } => Self::commit_prepared_audit_tx(tx, agent_id, events, *fault)?,
-                InputTransitionCommand::ExternalTrigger(_)
-                | InputTransitionCommand::TaskStatusMetadata(_)
-                | InputTransitionCommand::TaskStopProgress(_)
-                | InputTransitionCommand::TaskStopContinuation(_) => {
-                    unreachable!("focused metadata phase dispatched above")
-                }
-                InputTransitionCommand::Posture {
-                    command,
-                    started_turn,
-                    abort_intent,
-                } => {
-                    if let Some(intent) = abort_intent {
-                        super::super::current_run_abort::persist_intent_tx(
-                            tx,
-                            intent,
-                            &command.agent_state,
-                        )?;
-                    }
-                    (
-                        repository.commit_agent_posture_tx(tx, command, started_turn.as_ref())?,
-                        InputMutationResult::Transition,
-                    )
-                }
-                InputTransitionCommand::Terminal(command) => (
-                    repository.commit_prepared_terminal_tx(
-                        tx,
-                        command,
-                        prepared.ended_memory.is_some(),
-                    )?,
-                    InputMutationResult::Transition,
-                ),
-                InputTransitionCommand::Timer(timer) => timer.execute_tx(
-                    tx,
-                    self.db,
-                    preflight
-                        .scheduling_transaction
-                        .as_ref()
-                        .context("Timer omitted its Scheduling transaction")?,
-                    scope,
-                    work_request,
-                    task_request,
-                    memory_ledger,
-                    preflight.memory_budget.as_mut(),
-                )?,
-                InputTransitionCommand::LiveInputAttachment(command) => {
-                    let allowed = preflight
-                        .task_transaction
-                        .as_ref()
-                        .map(|tasks| tasks.allowed_keys())
-                        .or_else(|| {
-                            preflight
-                                .unchanged_live_task
-                                .as_ref()
-                                .map(|proof| proof.allowed_keys())
-                        })
-                        .context("live attachment omitted Task proof")?;
-                    (
-                        repository.commit_live_input_attachment_tx(
-                            tx,
-                            Some(scope),
-                            command,
-                            Some(allowed),
-                            Some(memory_ledger),
-                        )?,
-                        InputMutationResult::Transition,
-                    )
-                }
-                InputTransitionCommand::LiveInputRecovery(command) => {
-                    let allowed = preflight
-                        .task_transaction
-                        .as_ref()
-                        .map(|tasks| tasks.allowed_keys())
-                        .or_else(|| {
-                            preflight
-                                .unchanged_live_task
-                                .as_ref()
-                                .map(|proof| proof.allowed_keys())
-                        })
-                        .context("live recovery omitted Task proof")?;
-                    (
-                        repository.commit_live_input_recovery_tx(
-                            tx,
-                            Some(scope),
-                            &command.expected_attempt,
-                            &command.expected_turn,
-                            &command.predecessor,
-                            &command.audit_event_id,
-                            command.fault,
-                            Some(allowed),
-                        )?,
-                        InputMutationResult::Transition,
-                    )
-                }
-                InputTransitionCommand::ContextBudgetStopRecovery {
-                    agent_id,
-                    protocol,
-                    audit_events,
-                } => {
-                    let (value, outcome) = repository.commit_execution_protocol_recovery_plan_tx(
-                        tx,
-                        agent_id,
-                        Some(scope),
-                        &protocol.commands,
-                        audit_events,
-                        None,
-                    )?;
-                    (
-                        value,
-                        InputMutationResult::ContextBudgetStopRecovery { outcome },
-                    )
-                }
-                InputTransitionCommand::ProviderResultHandoff(command) => {
-                    let allowed = preflight
-                        .task_transaction
-                        .as_ref()
-                        .map(|tasks| tasks.allowed_keys())
-                        .or_else(|| {
-                            preflight
-                                .unchanged_live_task
-                                .as_ref()
-                                .map(|proof| proof.allowed_keys())
-                        })
-                        .context("provider handoff omitted Task proof")?;
-                    (
-                        repository.commit_provider_result_handoff_tx(
-                            tx,
-                            Some(scope),
-                            &command.expected_attempt,
-                            &command.expected_turn,
-                            command.at,
-                            &command.audit_event_id,
-                            command.fault,
-                            Some(allowed),
-                        )?,
-                        InputMutationResult::Transition,
-                    )
-                }
-                InputTransitionCommand::TaskResult(_) => {
-                    let mut timer =
-                        measure_defer.then(|| attribution::TASK_RESULT_DEFER_RESULT.start());
-                    let (value, result) = Self::commit_prepared_task_result_tx(
-                        preflight
-                            .task_transaction
-                            .as_mut()
-                            .context("TaskResult omitted its original proof")?,
-                    )?;
-                    if let Some(timer) = &mut timer {
-                        timer.rows(value.effects.task_write_keys.len());
-                    }
-                    (value, result)
-                }
-                InputTransitionCommand::Task(task) => {
-                    let pending = preflight
-                        .task_transaction
-                        .as_mut()
-                        .and_then(|tasks| tasks.take_result());
-                    if let Some(creation) = &task.original_command_creation {
-                        anyhow::ensure!(
-                            creation.scope() == scope,
-                            "Command creation scope changed"
-                        );
-                        creation.write_tx(tx)?;
-                    }
-                    let existing_binding = prepared
-                        .original_child_monitor_binding()
-                        .map(|_| {
-                            child_binding::existing_write_proof_tx(
-                                tx,
-                                prepared,
-                                preflight
-                                    .task_transaction
-                                    .as_ref()
-                                    .context("child binding omitted Task proof")?
-                                    .task_write_proof(),
-                            )
-                        })
-                        .transpose()?;
-                    let existing_running = prepared
-                        .original_child_running()
-                        .map(|_| {
-                            child_running::existing_write_proof_tx(
-                                tx,
-                                prepared,
-                                preflight
-                                    .task_transaction
-                                    .as_ref()
-                                    .context("Running omitted Task proof")?
-                                    .task_write_proof(),
-                            )
-                        })
-                        .transpose()?;
-                    let child_write = match (&existing_binding, &existing_running) {
-                        (Some(proof), None) => Some(OriginalChildTaskWriteProof::Binding(proof)),
-                        (None, Some(proof)) => Some(OriginalChildTaskWriteProof::Running(proof)),
-                        (None, None) => None,
-                        _ => anyhow::bail!("Task combined independent original producer proofs"),
-                    };
-                    let (mut value, deletion) = repository.commit_task_at_with_task_results_tx(
-                        tx,
-                        &task.command,
-                        &task.execution_protocol,
-                        task.synchronize_execution_protocol,
-                        prepared.descriptor.prepared_at(),
-                        task.child.as_ref().map(|child| child.deletion_id.as_str()),
-                        pending,
-                        preflight
-                            .task_transaction
-                            .as_ref()
-                            .and_then(|tasks| tasks.cleanup()),
-                        preflight.stop_proof.as_ref(),
-                        child_write,
-                    )?;
-                    if let Some(deletion) = &deletion {
-                        let child = task
-                            .child
-                            .as_ref()
-                            .context("Task deletion omitted original scope")?;
-                        let actual_identity = task_child_identity_tx(tx, &child.scope)?;
-                        let payload: String = tx.query_row(
-                            "SELECT payload_json FROM agent_deletion_jobs WHERE agent_id=?1",
-                            [&child.scope.agent_id],
-                            |row| row.get(0),
-                        )?;
-                        let actual_job: crate::types::AgentDeletionJob =
-                            serde_json::from_str(&payload)?;
-                        anyhow::ensure!(
-                            actual_identity == deletion.identity && actual_job == deletion.job,
-                            "Task deletion ACK differs from actual canonical metadata"
-                        );
-                    }
-                    let stop = if let Some(proof) = &preflight.stop_proof {
-                        let (record, observation) =
-                            crate::runtime_db::task_stop::insert_task_stop_with_observation_ack_tx(
-                                proof,
-                                &task.command.task,
-                            )?;
-                        value.applied = true;
-                        inserted_stop = Some(observation);
-                        Some(record.receipt_binding())
-                    } else {
-                        None
-                    };
-                    let result = if let Some(original) = &task.original_command_terminal {
-                        anyhow::ensure!(
-                            deletion.is_none() && stop.is_none(),
-                            "Command producer combined another lifecycle facet"
-                        );
-                        command_terminal::current_ack(original, &value)?
-                    } else {
-                        InputMutationResult::Task {
-                            task_id: task.command.task.id.clone(),
-                            deletion: deletion.map(Box::new),
-                            stop,
-                        }
-                    };
-                    (value, result)
-                }
-                InputTransitionCommand::Work {
-                    command,
-                    execution_protocol,
-                    synchronize_execution_protocol,
-                } => (
-                    repository.commit_work_item_tx(
-                        tx,
-                        command,
-                        execution_protocol,
-                        *synchronize_execution_protocol,
-                    )?,
-                    InputMutationResult::Transition,
-                ),
-                InputTransitionCommand::Focus {
-                    command,
-                    execution_protocol,
-                    synchronize_execution_protocol,
-                    completion_tool_execution,
-                } => (
-                    repository.commit_work_item_focus_tx(
-                        tx,
-                        command,
-                        execution_protocol,
-                        *synchronize_execution_protocol,
-                        completion_tool_execution.as_ref(),
-                    )?,
-                    InputMutationResult::Transition,
-                ),
-                InputTransitionCommand::Wait {
-                    command,
-                    execution_protocol,
-                    task_expectation,
-                } => (
-                    repository.commit_wait_tx(
-                        tx,
-                        command,
-                        execution_protocol,
-                        task_expectation.as_ref(),
-                    )?,
-                    InputMutationResult::Transition,
-                ),
-                InputTransitionCommand::Queue(queue) => {
-                    let apply = if let Some(admission) = &queue.supervised_invocation {
-                        match super::supervised_invocation::prepare_admission_tx(
-                            tx,
-                            &queue.command,
-                            &admission.parent_task,
-                            admission.child_incarnation,
-                        )? {
-                            Some(task) => {
-                                mark_write_upgrade();
-                                let _business = WriteCallbackPhase::QueueBusiness.start(phases);
-                                upsert_task_tx(tx, &task)?;
-                                supervised_parent_applied = true;
-                                true
-                            }
-                            None => false,
-                        }
-                    } else {
-                        true
-                    };
-                    let mut stopped_pause_ack = None;
-                    if let Some(frozen) = &queue.stopped_provider_pause {
-                        frozen.require_original_ack_shape_tx(tx, queue)?;
-                        mark_write_upgrade();
-                        let _business = WriteCallbackPhase::QueueBusiness.start(phases);
-                        acknowledge_frozen_stopped_provider_pause_tx(tx, frozen)?;
-                        // The frozen ACK never enters the generic queue writer:
-                        // repeating the Stop-owned terminal Upsert is Idempotent
-                        // there and would drop the frozen Brief/Audit evidence.
-                        // Only that original Brief/Audit commits; the Stop-owned
-                        // Queue, Turn, attempt and AgentState stay untouched.
-                        stopped_pause_ack =
-                            Some(repository.commit_prepared_stopped_pause_tx(tx, scope, queue)?);
-                    }
-                    let value = if let Some(ack) = stopped_pause_ack {
-                        ack
-                    } else if apply {
-                        let message_wait_budget = match queue.delivery.as_ref() {
-                            Some(_) => Some(
-                                crate::runtime_db::agent_message_delivery::MessageWaitTaskWriteBudget {
-                                    owner_scope: queue.message_wait_scope.clone(),
-                                    request: task_request,
-                                    ledger: memory_ledger,
-                                    memory: preflight.memory_budget.as_mut(),
-                                },
-                            ),
-                            None => None,
-                        };
-                        repository.commit_queue_transaction_full_with_task_results_tx(
-                            tx,
-                            &queue.command,
-                            &queue.execution_protocol,
-                            queue.wait_transition.as_ref(),
-                            queue.task_expectation.as_ref(),
-                            queue.completion.as_ref(),
-                            queue.wait_registration.as_ref(),
-                            &queue.terminal_tool_executions,
-                            &queue.extra_wait_conditions,
-                            queue.delivery.as_ref(),
-                            DeliverySynchronization::Required,
-                            queue.timer_wake_claim.as_ref(),
-                            queue.task_result_settlement.as_ref(),
-                            preflight
-                                .task_transaction
-                                .as_mut()
-                                .and_then(|tasks| tasks.take_result()),
-                            message_wait_budget,
-                            phases,
-                        )?
-                    } else {
-                        TransitionCommit::default()
-                    };
-                    let result = if let Some(admission) = &queue.supervised_invocation {
-                        let [message] = queue.command.message_evidence.as_slice() else {
-                            anyhow::bail!("supervised invocation omitted its original source");
-                        };
-                        InputMutationResult::SupervisedInvocationAdmission {
-                            ack: Box::new(
-                                super::super::input_mutation_receipts::SupervisedInvocationAdmissionAck {
-                                    parent_scope: admission.parent_scope.clone(),
-                                    parent_task_id: admission.parent_task.id.clone(),
-                                    child_scope: scope.clone(),
-                                    source_message_id: message.id.clone(),
-                                    source_turn_id: message.turn_id.clone(),
-                                },
-                            ),
-                        }
-                    } else {
-                        InputMutationResult::Transition
-                    };
-                    (value, result)
-                }
-                InputTransitionCommand::QueueHeadNoProgress {
-                    command,
-                    prepared_at,
-                    audit_event_id,
-                } => {
-                    let original = repository.commit_queue_head_no_progress_tx(
-                        tx,
-                        command,
-                        *prepared_at,
-                        audit_event_id,
-                    )?;
-                    match original {
-                        Some(original) => (
-                            original.commit,
-                            InputMutationResult::QueueHeadNoProgress {
-                                outcome: Some(original.outcome),
-                            },
-                        ),
-                        None => (
-                            TransitionCommit::default(),
-                            InputMutationResult::QueueHeadNoProgress { outcome: None },
-                        ),
-                    }
-                }
-            };
-            drop(business_dispatch_stage);
-            let _settle_finalization = WriteCallbackPhase::QueueFinalize.start(phases);
-            let _queue_finalization =
-                measure_queue.then(|| attribution::QUEUE_INPUT_FINALIZATION.start());
-            // A State candidate owns control changes. Project pending from the
-            // Queue after the complete business transition, before finalizers
-            // validate the result and the owner receives its ACK.
-            let queue_pending = (value.effects.changes_queue()
-                || value.effects.agent_state.is_some())
-            .then(|| crate::runtime_db::current_query::pending_queue_count(tx, &scope.agent_id))
-            .transpose()?;
-            if let (Some(state), Some(pending)) = (&mut value.effects.agent_state, queue_pending) {
-                state.record.pending = pending;
-            }
-
-            // Business SQL and its exact count/State epilogue are complete.
-            // Qualify only the actual final Work/Wait/Frame footprint and actual
-            // D3 Result writes, once, before the whole-transaction receipt.
-            let actual_work = prepared.actual_work_keys(&value.effects);
-            if let Some(budget) = &mut preflight.memory_budget {
-                {
-                    let _stage =
-                        measure_queue.then(|| attribution::QUEUE_FINALIZER_MEMORY_BUDGET.start());
-                    budget.before_finalizer_tx(tx)?;
-                }
-            }
-            let final_request = preflight
-                .memory_budget
-                .as_ref()
-                .map(|budget| budget.work_request(work_request))
-                .transpose()?
-                .unwrap_or_else(|| work_request.clone());
-            let projected_work_state;
-            let mut final_memory_work = None;
-            if let Some(proof) = &preflight.work_proof {
-                let actual = &actual_work;
-                let result_briefs = value
-                    .effects
-                    .briefs
-                    .iter()
-                    .filter(|brief| brief.kind == crate::types::BriefKind::Result)
-                    .map(|brief| brief.id.clone())
-                    .collect();
-                // The Work finalizer checks this ACK against canonical SQL in
-                // the same transaction. Without a State write, reuse the
-                // original observation instead of decoding it a second time.
-                let final_state = value
-                    .effects
-                    .agent_state
-                    .as_ref()
-                    .map(|state| state.record.as_ref())
-                    .or(facts.state.as_deref())
-                    .context("Work finalizer requires actual final State")?;
-                projected_work_state =
-                    Self::project_final_work_pending(final_state, queue_pending)?;
-                let final_state = projected_work_state.as_deref().unwrap_or(final_state);
-                mark_write_upgrade();
-                let work = if preflight.finish_memory.is_some() {
-                    let (facts, view) = {
-                        let _stage =
-                            measure_queue.then(|| attribution::WORK_FINALIZER_REGISTER.start());
-                        crate::runtime_db::work_snapshot::register_work_writes_with_view_tx(
-                            tx,
-                            proof,
-                            actual,
-                            &result_briefs,
-                            final_state,
-                            &final_request,
-                        )?
-                    };
-                    // The Work finalizer compared this exact State to canonical
-                    // SQL. Neither memory membership branch writes State.
-                    final_memory_work = Some((view, final_state));
-                    facts
-                } else {
-                    {
-                        let _stage =
-                            measure_queue.then(|| attribution::WORK_FINALIZER_REGISTER.start());
-                        crate::runtime_db::work_snapshot::register_work_writes_tx(
-                            tx,
-                            proof,
-                            actual,
-                            &result_briefs,
-                            final_state,
-                            &final_request,
-                        )?
-                    }
-                };
-                value.effects.work_input_preparation = Some(WorkInputPreparation {
-                    scope: scope.clone(),
-                    work_revision: work.delta.revision,
-                    owning_roots: work.owning_input_roots,
-                    completion_heads: work
-                        .delta
-                        .coverage
-                        .latest_results
-                        .iter()
-                        .filter_map(|(id, head)| head.clone().map(|head| (id.clone(), head)))
-                        .collect(),
-                });
-                value.effects.work_delta = Some(work.delta);
-            }
-            let mut memory_refs = BTreeSet::new();
-            if let Some(crate::runtime_db::dispatch_memory::DispatchMemoryIntent::Started {
-                start,
-            }) = &prepared.memory
-            {
-                mark_write_upgrade();
-                crate::runtime_db::dispatch_memory::install_dispatch_memory_start_tx(
-                    tx,
-                    start,
-                    &prepared.descriptor,
-                )?;
-                memory_refs.extend(start.input_roots());
-            }
-            if let Some(token) = preflight.detached_memory {
-                // A business no-op needs no new deferred responsibility, but its
-                // original whole receipt is still committed below.
-                if !actual_work.is_empty() {
-                    let mut refs = prepared
-                        .memory
-                        .as_ref()
-                        .expect("prepared memory")
-                        .input_roots();
-                    if let Some(p) = &value.effects.work_input_preparation {
-                        refs.extend(p.owning_roots.iter().cloned());
-                    }
-                    use crate::runtime::resident_input_evidence::{
-                        InputEvidenceFamily as Family, InputEvidenceKey as Key,
-                    };
-                    refs.extend(
-                        value
-                            .effects
-                            .messages
-                            .iter()
-                            .map(|v| Key::new(Family::Message, &v.id)),
-                    );
-                    refs.extend(
-                        value
-                            .effects
-                            .turns
-                            .iter()
-                            .map(|v| Key::new(Family::Turn, &v.turn_id)),
-                    );
-                    refs.extend(
-                        value
-                            .effects
-                            .tool_executions
-                            .iter()
-                            .map(|v| Key::new(Family::ToolExecution, &v.id)),
-                    );
-                    refs.extend(
-                        value
-                            .effects
-                            .briefs
-                            .iter()
-                            .map(|v| Key::new(Family::Brief, &v.id)),
-                    );
-                    refs.extend(
-                        value
-                            .effects
-                            .transcript_entries
-                            .iter()
-                            .map(|v| Key::new(Family::Transcript, &v.id)),
-                    );
-                    if let Some(budget) = &mut preflight.memory_budget {
-                        budget.detached_member(&actual_work, &refs, &prepared.descriptor)?;
-                    }
-                    mark_write_upgrade();
-                    let record = crate::runtime_db::dispatch_memory::record_detached_memory_tx(
-                        token,
-                        actual_work,
-                        refs,
-                    )?;
-                    memory_refs.extend(record.input_roots());
-                }
-            }
-            if let Some(token) = preflight.finish_memory {
-                let (work, state) = final_memory_work
-                    .context("memory finish omitted exact final Work view and State")?;
-                let final_work = preflight
-                    .memory_budget
-                    .as_mut()
-                    .context("memory finish omitted original transaction budget")?
-                    .capture_final_work(tx, &work, state)?;
-                mark_write_upgrade();
-                let memory = crate::runtime_db::dispatch_memory::finish_dispatch_memory_tx(
-                    token,
-                    state,
-                    final_work,
-                    work_request,
-                    queue.and(value.effects.execution_protocol.as_ref()),
-                )?;
-                if let Some(final_state) = memory.effects.agent_state {
-                    if let Some(outer_state) = &mut value.effects.agent_state {
-                        outer_state.record = final_state.record;
-                    } else {
-                        value.effects.agent_state = Some(final_state);
-                    }
-                }
-                value
-                    .effects
-                    .context_episodes
-                    .extend(memory.effects.context_episodes);
-                value
-                    .effects
-                    .audit_events
-                    .extend(memory.effects.audit_events);
-                value.effects.notify_memory_index |= memory.effects.notify_memory_index;
-                value.effects.notify_scheduler |= memory.effects.notify_scheduler;
-                value.applied |= memory.applied;
-            }
-            if preflight.task_transaction.is_none()
-                && preflight.unchanged_live_task.is_none()
-                && value.effects.task_delta.is_none()
-                && !matches!(prepared.command.as_ref(), InputTransitionCommand::Timer(_))
-            {
-                mark_write_upgrade();
-                if let Some(delta) =
-                    crate::runtime_db::task_snapshot::register_task_source_metadata_tx(
-                        tx,
-                        scope,
-                        &value.effects.input_evidence_delta,
-                        task_request,
-                        memory_ledger,
-                        preflight.memory_budget.as_mut(),
-                    )?
-                {
-                    value.effects.task_delta = Some(delta);
-                    value.effects.task_delta_requires_prepared_domain = true;
-                }
-            }
-            if let Some(unchanged) = preflight.unchanged_live_task.take() {
-                unchanged.finish(&mut value)?;
-            }
-            if let Some(tasks) = preflight.task_transaction {
-                mark_write_upgrade();
-                let _defer_finalization =
-                    measure_defer.then(|| attribution::TASK_RESULT_DEFER_FINALIZATION.start());
-                if prepared.original_child_terminal().is_some() {
-                    tasks.finish_original_child(tx, &mut value, memory_ledger)?;
-                } else {
-                    match inserted_stop.as_ref() {
-                        Some(observation) => tasks.finish_with_stop_observation(
-                            tx,
-                            &mut value,
-                            memory_ledger,
-                            observation,
-                        )?,
-                        None => tasks.finish(tx, &mut value, memory_ledger)?,
-                    }
-                }
-            }
-            if let Some(phase) = child_source_phase {
-                let deletion = match result {
-                    InputMutationResult::Task { deletion, .. } => deletion,
-                    _ => anyhow::bail!("child Task ACK placeholder changed"),
-                };
-                result =
-                    child_terminal::finish_related_tx(tx, prepared, phase, &mut value, deletion)?;
-                // The original Task may be a no-op while this compound phase
-                // still writes its source, related heads and mandatory receipt.
-                let InputTransitionCommand::Task(task) = prepared.command.as_ref() else {
-                    unreachable!()
-                };
-                value.effects.fault = task.command.fault;
-            }
-            if let Some(scheduling) = preflight.scheduling_transaction {
-                mark_write_upgrade();
-                scheduling.finish(
-                    tx,
-                    &mut value,
-                    queue_pending,
-                    scheduling_request,
-                    preflight.memory_budget.as_mut(),
-                )?;
-            }
-            if let Some(current) = preflight.original_current {
-                value.effects.current_read_writes = Some(
-                    current
-                        .finish_with_audit_acks(&value.effects.audit_events, |visit| {
-                            crate::runtime_db::current_read_writes::visit_effects(
-                                &value.effects,
-                                visit,
-                            )?;
-                            // Source audits stay durable-only notifications, but
-                            // their Current facts belong to this original ACK.
-                            if prepared.original_child_terminal().is_some() {
-                                child_terminal::visit_source_audits(prepared, visit)?;
-                            }
-                            Ok(())
-                        })
-                        .with_context(|| {
-                            format!(
-                                "Current {:?} publication, original audit kinds={:?}",
-                                prepared.command.family(),
-                                value
-                                    .effects
-                                    .audit_events
-                                    .iter()
-                                    .map(|event| event.kind.as_str())
-                                    .collect::<Vec<_>>()
-                            )
-                        })?,
-                );
-            }
-            if let Some(native) = preflight.native_input {
-                mark_write_upgrade();
-                native.finish_delta_tx(tx, &mut value.effects.input_evidence_delta)?;
-            }
-            if let Some(tasks) = preflight.supervised_parent_transaction {
-                if supervised_parent_applied {
-                    anyhow::ensure!(
-                        value.applied,
-                        "supervised parent binding omitted child admission"
-                    );
-                    task_writes::finish_supervised_parent_tx(tx, tasks, &mut value, memory_ledger)?;
-                }
-            }
-
-            // The original body has already materialized SQL sequences, linked
-            // Brief events, persisted index intent, exact count and aliases.
-            let mut install_keys =
-                super::super::input_recovery_install::InputMutationInstallKeys::from_effects(
-                    scope,
-                    &value.effects,
-                )?;
-            install_keys
-                .wait_conditions
-                .extend(value.effects.wait_condition_writes.wait_ids.iter().cloned());
-            install_keys
-                .continuations
-                .extend(prepared.explicit_frame_ids());
-            if let Some(preparation) = &value.effects.work_input_preparation {
-                anyhow::ensure!(
-                    preparation.scope == *scope
-                        && value
-                            .effects
-                            .work_delta
-                            .as_ref()
-                            .is_some_and(|delta| delta.scope == preparation.scope
-                                && delta.revision == preparation.work_revision),
-                    "Work input preparation differs from its committed scope/revision"
-                );
-                install_keys
-                    .input_roots
-                    .extend(preparation.owning_roots.iter().cloned());
-                // Head selection is not an ordinary mandatory-body lookup.
-                // Fresh recovery follows the current Work head and proves its
-                // optional edges separately from independent owning roots.
-                install_keys.completion_brief_ids.extend(
-                    preparation
-                        .completion_heads
-                        .values()
-                        .map(|head| head.brief_id.clone()),
-                );
-            }
-            install_keys.input_roots.extend(memory_refs);
-            install_keys.validate()?;
-            let mut receipt_events =
-                super::AuditEventAck::clone_batch(&value.effects.audit_events)?;
-            let outcome = InputMutationOutcome {
-                result,
-                applied: value.applied,
-                delivery_receipt: value.delivery_receipt.clone(),
-                scopes: prepared
-                    .descriptor
-                    .scopes()
-                    .iter()
-                    .map(|reserved_scope| {
-                        let primary = reserved_scope == scope;
-                        InputMutationScopeOutcome {
-                            install_keys: if primary {
-                                install_keys.clone()
-                            } else if prepared.original_child_terminal().is_some() {
-                                child_terminal::related_install_keys(prepared,reserved_scope)
-                            } else if let InputTransitionCommand::Queue(queue) = prepared.command.as_ref() {
-                                let mut keys = super::super::input_recovery_install::InputMutationInstallKeys::default();
-                                // An idempotent no-op binding writes no parent Task,
-                                // so it must not publish a parent current receipt.
-                                if supervised_parent_applied {
-                                    if let Some(admission) = &queue.supervised_invocation {
-                                        if &admission.parent_scope == reserved_scope {
-                                            keys.tasks.insert(admission.parent_task.id.clone());
-                                        }
-                                    }
-                                }
-                                if queue.message_wait_scope.as_ref() == Some(reserved_scope)
-                                    && value.effects.related_task_deltas.iter()
-                                        .any(|delta| &delta.scope == reserved_scope)
-                                {
-                                    let task_id = queue.delivery.as_ref()
-                                        .and_then(|delivery| delivery.caller.current_task_id.as_ref())
-                                        .expect("validated message wait Task owner");
-                                    keys.tasks.insert(task_id.clone());
-                                }
-                                keys
-                            } else {
-                                Default::default()
-                            },
-                            scope: reserved_scope.clone(),
-                            audit_events: if primary {
-                                std::mem::take(&mut receipt_events)
-                            } else {
-                                Vec::new()
-                            },
-                            notify_memory_index: primary && value.effects.notify_memory_index,
-                            notify_scheduler: primary && value.effects.notify_scheduler,
-                        }
-                    })
-                    .collect(),
-            };
-            if let Some(base) = &prepared.auto_base_descriptor {
-                mark_write_upgrade();
-                crate::runtime_db::dispatch_memory::insert_original_auto_memory_tx(
-                    tx,
-                    base,
-                    &prepared.descriptor,
-                    prepared
-                        .memory
-                        .as_ref()
-                        .context("automatic memory omitted intent")?,
-                )?;
-            }
-            let receipt = {
-                let _defer_receipt =
-                    measure_defer.then(|| attribution::TASK_RESULT_DEFER_RECEIPT.start());
-                let _settle_receipt = WriteCallbackPhase::QueueReceiptPersist.start(phases);
-                mark_write_upgrade();
-                insert_input_mutation_receipt_tx(tx, &prepared.descriptor, &outcome, Utc::now())?
-            };
-            // A successful no-op still wrote its receipt in this transaction.
-            if let InputTransitionCommand::Audit { fault, .. } = prepared.command.as_ref() {
-                inject_fault(*fault, TransitionFaultPoint::BeforeCommit)?;
-            }
-            if prepared.original_child_terminal().is_some() {
-                let InputTransitionCommand::Task(task) = prepared.command.as_ref() else {
-                    unreachable!()
-                };
-                #[cfg(test)]
-                child_terminal::inject_original_terminal_conflict_tx(tx, prepared)?;
-                inject_fault(task.command.fault, TransitionFaultPoint::BeforeCommit)?;
-            }
-            if prepared.original_child_running().is_some() {
-                let InputTransitionCommand::Task(task) = prepared.command.as_ref() else {
-                    unreachable!()
-                };
-                inject_fault(task.command.fault, TransitionFaultPoint::BeforeCommit)?;
-            }
-            if let InputTransitionCommand::QueueHeadNoProgress { command, .. } =
-                prepared.command.as_ref()
-            {
-                inject_fault(command.fault, TransitionFaultPoint::BeforeCommit)?;
-            }
-            if let InputTransitionCommand::Terminal(command) = prepared.command.as_ref() {
-                if prepared.ended_memory.is_some() {
-                    inject_fault(command.fault, TransitionFaultPoint::BeforeCommit)?;
-                }
-            }
-            if let InputTransitionCommand::Timer(timer) = prepared.command.as_ref() {
-                inject_fault(timer.fault(), TransitionFaultPoint::BeforeCommit)?;
-            }
-            Ok(InputMutationExecution::Committed { value, receipt })
+            self.commit_preflighted_transition_tx(
+                tx,
+                prepared,
+                scope,
+                preflight,
+                work_request,
+                memory_ledger,
+                task_request,
+                scheduling_request,
+                phases,
+                measure_defer,
+                queue,
+            )
         };
         if prepared.original_child_terminal().is_some()
             || prepared.original_child_running().is_some()

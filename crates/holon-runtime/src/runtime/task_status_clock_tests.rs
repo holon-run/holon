@@ -84,13 +84,26 @@ fn clock_input_projection(path: &std::path::Path, id: &str) -> String {
         Err(error) => format!("projection observation failed: {error:#}"),
     }
 }
+async fn prepare_accepted_running_source(
+    owner: &mut crate::runtime::state_mutation::RuntimeMutation,
+    id: &str,
+) -> Result<()> {
+    owner
+        .prepare_owner_inputs(
+            [InputEvidenceKey::new(InputEvidenceFamily::Message, id)].into(),
+            Default::default(),
+        )
+        .await
+}
+
 // enqueue returns its normalized admission DTO; the writer allocates the
 // canonical sequence in the actual qualified Input fact.
 async fn actual_accepted_running_message(
     runtime: &RuntimeHandle,
     id: &str,
 ) -> Result<MessageEnvelope> {
-    let owner = runtime.begin_mutation().await?;
+    let mut owner = runtime.begin_mutation().await?;
+    prepare_accepted_running_source(&mut owner, id).await?;
     let inputs = owner.capture_input_evidence()?;
     let key = InputEvidenceKey::new(InputEvidenceFamily::Message, id);
     let qualified = inputs
@@ -651,7 +664,8 @@ fn wait_stop_birth(
         assert_eq!(original.work_item_id, work);
         assert_eq!(running.work_item_id, original.work_item_id, "the original producer must stamp typed Work ownership even with inherited operator authority");
         if work_scoped {
-            let owner = parent.begin_mutation().await?;
+            let mut owner = parent.begin_mutation().await?;
+            prepare_accepted_running_source(&mut owner, &running.id).await?;
             let tasks = owner.capture_tasks(&TaskCaptureRequest::current())?;
             let inputs = owner.capture_input_evidence()?;
             let accepted = inputs
@@ -773,7 +787,8 @@ async fn accepted_running_expected_birth_cannot_borrow_a_later_actual_task_gener
     let admitted = runtime.enqueue(message).await?;
     let accepted = actual_accepted_running_message(&runtime, &admitted.id).await?;
     {
-        let owner = runtime.begin_mutation().await?;
+        let mut owner = runtime.begin_mutation().await?;
+        prepare_accepted_running_source(&mut owner, &accepted.id).await?;
         let tasks = owner.capture_tasks(&TaskCaptureRequest::current())?;
         let inputs = owner.capture_input_evidence()?;
         let parsed = crate::runtime::tasks::task_from_message(&accepted, "default")?;
@@ -834,7 +849,8 @@ async fn accepted_running_expected_birth_cannot_borrow_a_later_actual_task_gener
         }
         let admitted = runtime.enqueue(bad).await?;
         let actual = actual_accepted_running_message(&runtime, &admitted.id).await?;
-        let owner = runtime.begin_mutation().await?;
+        let mut owner = runtime.begin_mutation().await?;
+        prepare_accepted_running_source(&mut owner, &actual.id).await?;
         let tasks = owner.capture_tasks(&TaskCaptureRequest::current())?;
         let inputs = owner.capture_input_evidence()?;
         let parsed = crate::runtime::tasks::task_from_message(&actual, "default")?;
@@ -870,7 +886,8 @@ async fn accepted_running_expected_birth_cannot_borrow_a_later_actual_task_gener
     runtime
         .persist_task_transition(&changed, "actual_new_task_birth_ack")
         .await?;
-    let owner = runtime.begin_mutation().await?;
+    let mut owner = runtime.begin_mutation().await?;
+    prepare_accepted_running_source(&mut owner, &accepted.id).await?;
     let tasks = owner.capture_tasks(&TaskCaptureRequest::current())?;
     let inputs = owner.capture_input_evidence()?;
     let parsed = crate::runtime::tasks::task_from_message(&accepted, "default")?;

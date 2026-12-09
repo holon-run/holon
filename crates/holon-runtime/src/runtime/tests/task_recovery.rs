@@ -302,17 +302,26 @@ async fn malformed_task_message_does_not_exit_runtime_loop() {
             .any(|brief| brief.text.contains("still running"))
         {
             let events = runtime.storage().read_recent_events(200).unwrap();
+            let page = runtime
+                .runtime_db()
+                .queue_dispositions("default", &Default::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(page.entries.len(), 1);
+            let decision = &page.entries[0].decision;
+            assert_eq!(decision.message_id, malformed.id);
+            assert_eq!(decision.original_kind, Some(MessageKind::TaskResult));
+            assert_eq!(
+                decision.disposition,
+                holon_domain::QueueDisposition::DeadLettered
+            );
+            assert_eq!(
+                decision.reason_code,
+                holon_domain::QueueDispositionReason::RequiredProtocolUnproven
+            );
             assert!(events.iter().any(|event| {
-                event.kind == "runtime_error"
+                event.kind == "queue.message_dead_lettered"
                     && event.data["message_id"] == malformed.id.as_str()
-                    && event.data["error"]
-                        .as_str()
-                        .is_some_and(|error| error.contains("metadata.task_id"))
-            }));
-            assert!(events.iter().any(|event| {
-                event.kind == "scheduler_decision"
-                    && event.data["message_id"] == malformed.id.as_str()
-                    && event.data["boundary"] == "run_loop"
             }));
             break;
         }

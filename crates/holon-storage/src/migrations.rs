@@ -4787,7 +4787,128 @@ CREATE TABLE acp_model_requests (
         name: RETIRE_STORAGE_DOMAINS_NAME,
         sql: "",
     },
+    Migration {
+        version: 135,
+        name: "pending_queue_dispatch_order",
+        sql: PENDING_QUEUE_DISPATCH_ORDER,
+    },
+    Migration {
+        version: 136,
+        name: "queue_message_dispositions",
+        sql: r#"
+CREATE TABLE queue_message_dispositions (
+    agent_id TEXT NOT NULL,
+    identity_incarnation INTEGER NOT NULL,
+    message_id TEXT NOT NULL,
+    disposition TEXT NOT NULL CHECK(disposition IN ('degraded','dead_lettered')),
+    event_seq INTEGER NOT NULL,
+    audit_event_id TEXT NOT NULL,
+    disposed_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    activation_id TEXT,
+    acknowledged_at TEXT CHECK (acknowledged_at IS NULL OR disposition='dead_lettered'),
+    CHECK ((disposition='degraded') = (activation_id IS NOT NULL)),
+    PRIMARY KEY (agent_id, identity_incarnation, message_id),
+    UNIQUE (agent_id, identity_incarnation, event_seq)
+) WITHOUT ROWID;
+"#,
+    },
 ];
+
+// Snapshot ordering hints at admission, while the Message is still available.
+// In particular, losing a Message later must not erase its TaskRejoin barrier.
+// This table cannot be used to prove an input's source or its authority.
+const PENDING_QUEUE_DISPATCH_ORDER: &str = r#"
+CREATE TABLE queue_dispatch_order (
+    agent_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    message_seq INTEGER,
+    created_at TEXT NOT NULL,
+    task_rejoin INTEGER NOT NULL,
+    operator_barrier INTEGER NOT NULL,
+    operator_label INTEGER NOT NULL,
+    recovery_owner TEXT,
+    result_scanner INTEGER NOT NULL,
+    lineage_root TEXT,
+    PRIMARY KEY (agent_id, message_id)
+) WITHOUT ROWID;
+
+CREATE VIEW queue_dispatch_order_source AS
+WITH sources AS (
+    SELECT agent_id, message_id, message_seq, created_at, kind,
+           CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END AS src
+    FROM messages WHERE message_id = evidence_id
+), roles AS (
+    SELECT *,
+           kind='internal_followup'
+             AND COALESCE(json_extract(src,'$.delivery_surface')='runtime_system',0)
+             AND COALESCE(json_extract(src,'$.admission_context')='runtime_owned',0)
+             AS runtime_followup,
+           COALESCE(COALESCE(json_extract(src,'$.authority_class'),
+                             json_extract(src,'$.trust'))
+                    IN ('operator_instruction','trusted_operator'),0)
+             AS operator_label,
+           CASE WHEN json_extract(src,'$.origin.kind')='system'
+                THEN json_extract(src,'$.origin.subsystem') END AS subsystem
+    FROM sources
+), hints AS (
+    SELECT *,
+           runtime_followup AND COALESCE(subsystem='task_result_recovery',0) AS result_scanner,
+           CASE WHEN runtime_followup AND subsystem='model_lineage_recovery'
+                  AND json_type(src,'$.metadata.provider_recovery.root_message_id')='text'
+                THEN json_extract(src,'$.metadata.provider_recovery.root_message_id') END AS lineage_root
+    FROM roles
+)
+SELECT agent_id, message_id, message_seq, created_at,
+       COALESCE(json_extract(src,'$.delivery_surface')='task_rejoin',0) AS task_rejoin,
+       operator_label AND NOT (
+           runtime_followup
+           AND COALESCE(json_type(src,'$.routing_context') <> 'null',0)
+           AND json_type(src,'$.metadata.agent_message_delivery') IS NOT NULL
+       ) AS operator_barrier,
+       operator_label,
+       CASE WHEN (result_scanner OR lineage_root IS NOT NULL)
+              AND json_type(src,'$.work_item_id')='text'
+            THEN json_extract(src,'$.work_item_id') END AS recovery_owner,
+       result_scanner, lineage_root
+FROM hints;
+
+INSERT INTO queue_dispatch_order
+SELECT m.*
+FROM queue_entries q JOIN queue_dispatch_order_source m
+  ON m.agent_id=q.agent_id AND m.message_id=q.message_id
+WHERE q.status IN ('queued','interrupted');
+
+CREATE TRIGGER queue_dispatch_order_insert AFTER INSERT ON queue_entries
+WHEN NEW.status IN ('queued','interrupted')
+BEGIN
+    INSERT OR IGNORE INTO queue_dispatch_order
+    SELECT *
+    FROM queue_dispatch_order_source
+    WHERE message_id=NEW.message_id AND agent_id=NEW.agent_id;
+END;
+
+CREATE TRIGGER queue_dispatch_order_update AFTER UPDATE OF status ON queue_entries
+WHEN OLD.status NOT IN ('queued','interrupted')
+ AND NEW.status IN ('queued','interrupted')
+BEGIN
+    INSERT OR IGNORE INTO queue_dispatch_order
+    SELECT *
+    FROM queue_dispatch_order_source
+    WHERE message_id=NEW.message_id AND agent_id=NEW.agent_id;
+END;
+
+CREATE TRIGGER queue_dispatch_order_finish AFTER UPDATE OF status ON queue_entries
+WHEN NEW.status NOT IN ('queued','interrupted')
+BEGIN
+    DELETE FROM queue_dispatch_order WHERE message_id=OLD.message_id AND agent_id=OLD.agent_id;
+END;
+
+CREATE TRIGGER queue_dispatch_order_delete AFTER DELETE ON queue_entries
+BEGIN
+    DELETE FROM queue_dispatch_order WHERE message_id=OLD.message_id AND agent_id=OLD.agent_id;
+END;
+"#;
 
 pub const SHADOW_QUALIFICATION_RETIREMENT_VERSION: i64 = 133;
 pub const RETIRE_SHADOW_QUALIFICATION_TABLES_NAME: &str = "retire_shadow_qualification_tables";

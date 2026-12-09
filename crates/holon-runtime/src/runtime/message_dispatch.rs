@@ -3,7 +3,14 @@ mod status_clock;
 
 use super::*;
 use crate::types::ExecutionAdmissionProvenance;
+use holon_context::assembly::CurrentInputNotice;
 use std::{future::Future, pin::Pin};
+
+#[derive(Clone, Copy)]
+pub(super) struct InteractiveDispatchContext<'a> {
+    pub(super) prior_closure: &'a ClosureDecision,
+    pub(super) current_input_notice: Option<CurrentInputNotice>,
+}
 
 pub(super) struct MessageDispatchPlan {
     pub(super) prior_closure: ClosureDecision,
@@ -14,9 +21,32 @@ pub(super) struct MessageDispatchPlan {
     pub(super) execution_admission_provenance: Option<ExecutionAdmissionProvenance>,
     pub(super) provider_admission: Option<Arc<super::provider_admission::ProviderTurnAdmission>>,
     pub(super) task_result_replay: Option<super::scheduler_executor::TaskResultReplayProjection>,
+    pub(super) current_input_notice: Option<CurrentInputNotice>,
 }
 
 impl MessageDispatchPlan {
+    pub(super) fn plain_queue_delivery(prior_closure: ClosureDecision) -> Self {
+        Self {
+            prior_closure,
+            task: Ok(None),
+            continuation_trigger: None,
+            continuation_resolution: None,
+            model_turn_allowed: true,
+            execution_admission_provenance: None,
+            provider_admission: None,
+            task_result_replay: None,
+            current_input_notice: Some(CurrentInputNotice::StructuredLinkUnavailable),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn interactive_context(&self) -> InteractiveDispatchContext<'_> {
+        InteractiveDispatchContext {
+            prior_closure: &self.prior_closure,
+            current_input_notice: self.current_input_notice,
+        }
+    }
+
     pub(super) fn task_status_rejection_reason(&self) -> Option<&'static str> {
         let error = self
             .task
@@ -263,6 +293,7 @@ impl RuntimeHandle {
             execution_admission_provenance: None,
             provider_admission: None,
             task_result_replay: None,
+            current_input_notice: None,
         })
     }
 
@@ -425,6 +456,7 @@ impl RuntimeHandle {
             continuation_resolution,
             execution_admission_provenance,
             task_result_replay,
+            current_input_notice,
             ..
         } = plan;
         let model_reentry = scheduler_decision.model_reentry;
@@ -490,7 +522,10 @@ impl RuntimeHandle {
                                 max_tool_rounds: None,
                             },
                             turn_trace_context,
-                            Some(&prior_closure),
+                            Some(InteractiveDispatchContext {
+                                prior_closure: &prior_closure,
+                                current_input_notice,
+                            }),
                         )
                         .await?,
                     );
@@ -524,11 +559,8 @@ impl RuntimeHandle {
                 );
             }
             MessageKind::Control => {
-                let action = match &message.body {
-                    MessageBody::Text { text } if text == "start" => ControlAction::Start,
-                    MessageBody::Text { text } if text == "stop" => ControlAction::Stop,
-                    _ => return Err(anyhow!("unknown control action")),
-                };
+                let action = queued_control_action(&message.body)
+                    .ok_or_else(|| anyhow!("unknown control action"))?;
                 self.control_message(&message, action).await?;
                 reducer_only_reason = Some("reducer_only/control");
             }

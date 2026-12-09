@@ -2129,6 +2129,67 @@ pub async fn retry_constructor_quarantine(
     })))
 }
 
+fn authorize_queue_disposition_operator(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if !state.uses_trusted_local_admission()
+        && !state.require_control_token
+        && state.host.config().auth.mode == crate::authentication::AuthenticationMode::Local
+    {
+        return Err(super::forbidden(
+            "queue dispositions require trusted local control or authenticated operator control",
+        ));
+    }
+    authorize_control(headers, state).map_err(authentication_error_response)
+}
+
+pub async fn queue_dispositions(
+    Path(agent_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<holon_client::wire::QueueDispositionsQuery>,
+) -> Result<Json<holon_client::wire::QueueDispositionsPage>, (StatusCode, Json<Value>)> {
+    authorize_queue_disposition_operator(&headers, &state)?;
+    query.cursor_position().map_err(bad_request)?;
+    let result = tokio::task::spawn_blocking(move || {
+        state
+            .host
+            .runtime_db()
+            .queue_dispositions(&agent_id, &query)
+    })
+    .await
+    .map_err(|err| error_response(err.into()))?
+    .map_err(error_response)?;
+    result
+        .map(Json)
+        .ok_or_else(|| not_found("queue disposition scope not found"))
+}
+
+pub async fn acknowledge_queue_dead_letter(
+    Path((agent_id, message_id)): Path<(String, String)>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<holon_client::wire::AckDeadLetterRequest>,
+) -> Result<StatusCode, (StatusCode, Json<Value>)> {
+    authorize_queue_disposition_operator(&headers, &state)?;
+    let found = tokio::task::spawn_blocking(move || {
+        state.host.runtime_db().acknowledge_queue_dead_letter(
+            &agent_id,
+            request.identity_incarnation,
+            &message_id,
+            chrono::Utc::now(),
+        )
+    })
+    .await
+    .map_err(|err| error_response(err.into()))?
+    .map_err(error_response)?;
+    if !found {
+        return Err(not_found("dead letter not found"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn control(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,

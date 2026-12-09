@@ -53,6 +53,7 @@ pub(crate) use holon_domain::task_generation;
 pub(crate) mod agent_list_projection;
 mod agent_summary_read;
 mod control_entry;
+pub(crate) use control_entry::queued_control_action;
 pub(crate) mod control_reconcile;
 pub(crate) mod control_recovery;
 #[doc(hidden)]
@@ -160,6 +161,7 @@ mod task_stop_intent;
 pub(crate) mod task_stop_join;
 mod task_supervisor;
 mod tasks;
+pub(crate) use tasks::queued_task_status_protocol_is_valid;
 pub(crate) use tasks::{RunOnceTaskOutputRetention, RunOnceTaskOutputs};
 #[cfg(test)]
 mod test_util;
@@ -1208,9 +1210,12 @@ fn canonical_matching_terminal_turn(
     runtime_db: &RuntimeDb,
     record: &QueueEntryRecord,
     message: &MessageEnvelope,
-    owner: &crate::types::TurnOwner,
+    attempt: &crate::domain::execution_protocol::ExecutionAttempt,
     terminal_turn: Option<&TurnRecord>,
 ) -> Result<Option<TurnRecord>> {
+    use crate::runtime_db::input_evidence_snapshot::PlainQueueSettlementTurn;
+    let owner = attempt.turn_owner();
+    let plain = runtime_db.plain_queue_settlement_turn(attempt, message)?;
     let matches_activation = |turn: &TurnRecord| -> Result<bool> {
         if turn.agent_id != record.agent_id
             || turn.terminal.is_none()
@@ -1219,9 +1224,17 @@ fn canonical_matching_terminal_turn(
                 .as_ref()
                 .and_then(|trigger| trigger.message_id.as_deref())
                 != Some(record.message_id.as_str())
-            || turn.effective_owner() != *owner
+            || turn.effective_owner() != owner
         {
             return Ok(false);
+        }
+        if let PlainQueueSettlementTurn::Started(turn_id) = &plain {
+            return Ok(turn.turn_id == *turn_id
+                && turn.input_message_ids.contains(&message.id)
+                && attempt
+                    .run_id
+                    .as_ref()
+                    .is_none_or(|run| turn.run_id.as_ref() == Some(run)));
         }
         let Some(ingress_turn_id) = message.turn_id.as_deref() else {
             return Ok(true);
@@ -1256,7 +1269,7 @@ fn canonical_matching_terminal_turn(
                     .as_ref()
                     .and_then(|trigger| trigger.message_id.as_deref())
                     != Some(record.message_id.as_str())
-                || prior.effective_owner() != *owner
+                || prior.effective_owner() != owner
             {
                 return Ok(false);
             }
@@ -1264,10 +1277,22 @@ fn canonical_matching_terminal_turn(
         }
         Ok(false)
     };
+    if matches!(plain, PlainQueueSettlementTurn::NoStart) {
+        return Ok(None);
+    }
     if let Some(turn) = terminal_turn {
         if matches_activation(turn)? {
             return Ok(Some(turn.clone()));
         }
+    }
+    if let PlainQueueSettlementTurn::Started(turn_id) = &plain {
+        return match runtime_db
+            .turn_records()
+            .by_id(Some(&record.agent_id), turn_id)?
+        {
+            Some(turn) if matches_activation(&turn)? => Ok(Some(turn)),
+            _ => Ok(None),
+        };
     }
     for turn in runtime_db
         .turn_records()
@@ -1398,7 +1423,7 @@ fn execution_protocol_settlement_transition_from_facts(
     };
     let owner = attempt.turn_owner();
     let matching_terminal_turn =
-        canonical_matching_terminal_turn(runtime_db, record, &message, &owner, terminal_turn)?;
+        canonical_matching_terminal_turn(runtime_db, record, &message, attempt, terminal_turn)?;
     let Some(terminal_turn) = matching_terminal_turn else {
         return Err(
             crate::domain::execution_protocol::ExecutionSettlementConflict::MissingTerminalTurn {
@@ -5469,7 +5494,7 @@ impl RuntimeHandle {
             }
             let queue_needs_push = guard
                 .queue
-                .peek_next_matching(|queued| queued.id == message.id)
+                .select(|queued| queued.id == message.id)
                 .is_none();
             let expected_persisted_state = guard.committed_state().clone();
             let mut committed_state = guard.state.clone();
@@ -6369,7 +6394,7 @@ impl RuntimeHandle {
                         + usize::from(
                             guard
                                 .queue
-                                .peek_next_matching(|message| message.id == settlement.source.id)
+                                .select(|message| message.id == settlement.source.id)
                                 .is_none(),
                         );
                 }
@@ -6381,7 +6406,7 @@ impl RuntimeHandle {
                         + usize::from(
                             guard
                                 .queue
-                                .peek_next_matching(|message| message.id == admission.message.id)
+                                .select(|message| message.id == admission.message.id)
                                 .is_none(),
                         );
                     state.last_wake_reason = Some("TaskResult".into());
@@ -6655,7 +6680,7 @@ impl RuntimeHandle {
             .context("parked provider agent state missing")?;
         if mutation
             .queue
-            .peek_next_matching(|queued| queued.id == source.id)
+            .select(|queued| queued.id == source.id)
             .is_none()
         {
             #[cfg(test)]
@@ -7127,7 +7152,7 @@ impl RuntimeHandle {
             let mut guard = self.begin_mutation().await?;
             if guard
                 .queue
-                .peek_next_matching(|message| message.id == recovery_message.id)
+                .select(|message| message.id == recovery_message.id)
                 .is_none()
             {
                 continue;

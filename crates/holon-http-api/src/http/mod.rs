@@ -673,6 +673,14 @@ pub fn router(state: AppState) -> Router {
             post(control::retry_constructor_quarantine),
         )
         .route(
+            "/control/agents/{agent_id}/queue/dispositions",
+            get(control::queue_dispositions).layer(map_response(prevent_agent_read_caching)),
+        )
+        .route(
+            "/control/agents/{agent_id}/queue/dead-letters/{message_id}/ack",
+            post(control::acknowledge_queue_dead_letter),
+        )
+        .route(
             "/control/agents/{agent_id}/name",
             patch(control::rename_agent),
         )
@@ -2717,6 +2725,60 @@ mod tests {
         let host =
             RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
         (home, host)
+    }
+
+    #[tokio::test]
+    async fn queue_disposition_routes_require_operator_control() {
+        let (_home, host) = control_token_test_host();
+        let id = "queue-disposition-test";
+        host.create_named_agent(id, None).await.unwrap();
+        let app = router(AppState::for_tcp(host));
+        for target in [id, "missing-agent"] {
+            let list = format!("/api/control/agents/{target}/queue/dispositions");
+            let ack = format!("/api/control/agents/{target}/queue/dead-letters/missing/ack");
+            let request = |uri: &str, body: Option<&str>, authorized: bool| {
+                let mut builder = Request::builder().uri(uri);
+                if authorized {
+                    builder = builder.header(header::AUTHORIZATION, "Bearer secret");
+                }
+                if body.is_some() {
+                    builder = builder
+                        .method("POST")
+                        .header(header::CONTENT_TYPE, "application/json");
+                }
+                builder
+                    .body(Body::from(body.unwrap_or("").to_owned()))
+                    .unwrap()
+            };
+            const ACK: &str = r#"{"identity_incarnation":1}"#;
+            for req in [request(&list, None, false), request(&ack, Some(ACK), false)] {
+                let response = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            }
+            let response = app
+                .clone()
+                .oneshot(request(&list, None, true))
+                .await
+                .unwrap();
+            if target == id {
+                assert_eq!(response.status(), StatusCode::OK);
+                let page: holon_client::wire::QueueDispositionsPage = serde_json::from_slice(
+                    &to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+                )
+                .unwrap();
+                assert_eq!(page.agent_id, id);
+                assert!(page.entries.is_empty());
+                assert_eq!(page.counts, Default::default());
+            } else {
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            }
+            let response = app
+                .clone()
+                .oneshot(request(&ack, Some(ACK), true))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
     }
 
     pub(super) fn control_token_test_host_with_origin_guard() -> (tempfile::TempDir, RuntimeHost) {

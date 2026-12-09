@@ -7,6 +7,69 @@ use serde_json::Value;
 
 use super::daemon::RuntimeConfigSurface;
 
+/// Filters the current incarnation only. Acknowledged dead letters are hidden
+/// by default but remain in the history and in the unfiltered counts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct QueueDispositionsQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<holon_domain::QueueDisposition>,
+    #[serde(default)]
+    pub include_acknowledged: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u16>,
+}
+
+impl QueueDispositionsQuery {
+    pub fn cursor_position(&self) -> Result<Option<(u64, i64)>, &'static str> {
+        self.cursor
+            .as_deref()
+            .map(|cursor| {
+                let invalid = "invalid queue dispositions cursor";
+                let (incarnation, seq) = cursor.split_once(':').ok_or(invalid)?;
+                let incarnation = incarnation.parse().map_err(|_| invalid)?;
+                let seq = seq.parse().map_err(|_| invalid)?;
+                if incarnation == 0 || seq <= 0 {
+                    return Err(invalid);
+                }
+                Ok((incarnation, seq))
+            })
+            .transpose()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct QueueDispositionCounts {
+    pub degraded: u64,
+    pub dead_lettered: u64,
+    pub unacknowledged_dead_letters: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct QueueDispositionEntry {
+    #[serde(flatten)]
+    pub decision: holon_domain::QueueDispositionAuditEvent,
+    pub disposed_at: chrono::DateTime<chrono::Utc>,
+    pub acknowledged_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct QueueDispositionsPage {
+    pub agent_id: String,
+    pub identity_incarnation: u64,
+    pub counts: QueueDispositionCounts,
+    pub entries: Vec<QueueDispositionEntry>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AckDeadLetterRequest {
+    pub identity_incarnation: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RenameAgentRequest {

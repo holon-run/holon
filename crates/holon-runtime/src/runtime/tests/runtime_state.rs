@@ -2359,7 +2359,7 @@ async fn execute_source_bound_round_inner(
                     max_tool_rounds: None,
                 },
                 None,
-                Some(&scheduled.dispatch_plan.prior_closure),
+                Some(scheduled.dispatch_plan.interactive_context()),
             )
             .await
             .unwrap();
@@ -22653,6 +22653,56 @@ async fn interjection_with_diverged_canonical_status(
         .upsert(&record)
         .unwrap();
     (dir, workspace, runtime, interjection)
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+#[tokio::test]
+async fn operator_interjection_uses_selected_source_without_resident_envelope() {
+    let (_dir, _workspace, runtime, interjection) =
+        interjection_with_diverged_canonical_status(QueueEntryStatus::Queued).await;
+    {
+        let mut agent = runtime.inner.agent.lock().await;
+        let selection = agent
+            .queue
+            .selections()
+            .find(|item| item.id == interjection.id)
+            .unwrap()
+            .clone();
+        assert!(agent.queue.remove_by_id(&interjection.id));
+        agent.queue.push_selection(selection);
+        assert!(agent.queue.peek().is_none());
+    }
+
+    let mut observed = std::collections::BTreeSet::new();
+    assert!(runtime
+        .has_unseen_cooling_interjection(2, &mut observed)
+        .await
+        .unwrap());
+    assert!(!runtime
+        .has_unseen_cooling_interjection(2, &mut observed)
+        .await
+        .unwrap());
+    let admitted = runtime
+        .drain_operator_interjections(
+            "default",
+            2,
+            crate::runtime::scheduler::InterjectionBoundary::BeforeProviderContinuation,
+        )
+        .await
+        .unwrap();
+    assert_eq!(admitted.len(), 1);
+    assert!(admitted[0].contains("queued interjection"));
+    assert_eq!(
+        runtime
+            .inner
+            .runtime_db
+            .queue_entries()
+            .latest(&interjection.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        QueueEntryStatus::Interjected
+    );
 }
 
 #[cfg(holon_lib_test_shard = "a")]
