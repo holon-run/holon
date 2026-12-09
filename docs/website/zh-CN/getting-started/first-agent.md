@@ -90,6 +90,8 @@ holon --help
 
 **升级大型运行时数据库：** 如果一次升级改变了运行时数据库的 schema，新版本首次启动会在守护进程开始处理请求之前，在单个事务内执行 schema 迁移及历史 input evidence（messages、turns、tool executions、briefs、transcripts 和 execution-protocol records）的一次性回填。无法证明的历史 evidence 会被标记为 degraded，而不是中止升级。数十 GB 的运行时数据库在首次启动时可能耗时数小时，请为升级预留维护窗口。升级前请停止守护进程并备份 `$HOLON_HOME`（默认 `~/.holon`）。启动新版本后，用 `holon daemon logs` 观察进度，不要中断首次启动；中断的迁移会回滚，并在下次启动时重新执行。
 
+在守护进程停止时，启动新版本前请先运行 `holon daemon validate-startup`。它会以只读方式打开现有运行时数据库，检查新二进制能否启动，并在需要 schema 迁移时以退出码 `22` 退出。如果希望在维护窗口内完成升级而非等到首次启动时执行，可在守护进程停止时运行 `holon daemon validate-startup --migrate`；它会先应用待处理的迁移与回填，完成后即可启动守护进程。其他离线 CLI 查询命令不会迁移已有 schema，而是直接失败并给出升级提示。
+
 <a id="step-5-configure-models"></a>
 <a id="recommended-quick-setup-with-holon-onboard"></a>
 <a id="7-set-up-api-credentials"></a>

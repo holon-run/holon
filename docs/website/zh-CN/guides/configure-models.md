@@ -303,6 +303,8 @@ holon config set providers.my-gateway.discovery.decoder magpie
 
 部分内置账号通过兄弟端点提供多种协议。这些条目仍可用于按模型选择协议路由，但不再作为独立服务商出现在一级列表：`github-copilot-chat-completions`、`opencode-go-messages`、`tencent-tokenhub-messages`、`tencent-tokenhub-responses`。拥有独立订阅 Key 与计费入口的变体（如 `dashscope-token-plan`、`volcengine-coding`、`xiaomi-token-plan`）仍是一级服务商。
 
+Holon 在运行时从官方 `/v1/models` 列表发现 OpenCode Go 的模型、限额与能力，而不维护静态成员列表。因此，[支持的模型](../reference/models.md)中的表格没有 OpenCode Go 行；这表示模型通过发现获得，而不是没有可用模型。OpenCode Go 遵循上文介绍的同一套运行时发现机制。
+
 通过父级条目覆盖内部端点即可，父级形式会继承 transport、base URL、凭据与请求头，只需写需要改动的字段：
 
 ```bash

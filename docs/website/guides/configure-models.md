@@ -321,6 +321,13 @@ listed as separate providers: `github-copilot-chat-completions`,
 entry point (for example `dashscope-token-plan`, `volcengine-coding`,
 `xiaomi-token-plan`) remain first-class providers.
 
+Holon discovers OpenCode Go's models, limits, and capabilities at runtime from
+the official `/v1/models` listing rather than from a static membership list.
+The table in [Supported Models](../reference/models.md) therefore has no
+OpenCode Go rows; that absence means the models are discovered, not that none
+are available. OpenCode Go follows the same runtime discovery model described
+above.
+
 Override an internal endpoint through its parent. The parent form inherits
 transport, base URL, credential, and headers, so only the changed fields are
 needed:

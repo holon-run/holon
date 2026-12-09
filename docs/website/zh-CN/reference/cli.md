@@ -401,6 +401,9 @@ JSON 模式会在 stdout 上只输出一个 `{ schema_version, command, status, 
 已退出而非仍在运行的守护进程，避免因操作系统进程回收延迟引发多余的 TERM+KILL 失败报警。
 `holon daemon status` 通过有界的诊断检查报告就绪状态，并避免等待繁忙的运行时数据库。
 daemon 会在启动恢复完成前先行绑定监听端口，因此 `holon daemon status` 会立即返回结构化的 `startup` 阶段进度，而不是拒绝连接。
+
+`last_failure` 是跨重启持久化的 daemon 本地摘要，只覆盖 daemon 自行记录的启动、关闭与运行时轮次失败；该字段为空并不保证没有公开 Agent 失败过。摘要可能来自更早一代 daemon：在外部 supervisor 下重启会保留该摘要，人类可读输出会追加 `(previous run)`，JSON 输出则报告 `last_failure_from_previous_run`。`holon daemon start` 成功启动新运行时后，会在新 daemon 就绪时清除保留的摘要；`holon daemon stop` 在停止运行中的 daemon 时，会连同其他 run 状态一并移除该摘要。
+
 `holon daemon quarantine` 直接从磁盘读取最近记录的启动隔离报告，无需连接运行中的
 daemon，即使 daemon 已离线也能查看被隔离的 Agent 启动故障。
 
