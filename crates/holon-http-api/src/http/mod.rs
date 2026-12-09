@@ -2119,7 +2119,7 @@ mod tests {
     use axum::{
         body::{to_bytes, Body},
         http::{header, HeaderMap, HeaderValue, Request, StatusCode},
-        response::IntoResponse,
+        response::{IntoResponse, Response},
         Json,
     };
     use holon_server::add_retry_after_to_service_unavailable;
@@ -3595,6 +3595,108 @@ mod tests {
         }
     }
 
+    const AUTHORIZED_READ_RETRY_LIMIT: usize = 20;
+    const AUTHORIZED_READ_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+    /// Bounded retry for authorized runtime reads that can transiently observe
+    /// a retryable 503 while the projection reassembles. Only
+    /// `503 + retryable=true` is retried; anything else is returned as-is so
+    /// auth and assertion semantics never relax.
+    async fn authorized_read_with_bounded_retry<F, Fut>(label: &str, mut send: F) -> Response
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Response>,
+    {
+        for attempt in 0..AUTHORIZED_READ_RETRY_LIMIT {
+            let response = send().await;
+            let status = response.status();
+            if status != StatusCode::SERVICE_UNAVAILABLE {
+                return response;
+            }
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            let retryable = body.get("retryable").and_then(serde_json::Value::as_bool);
+            if retryable != Some(true) {
+                eprintln!(
+                    "{label}: giving up after attempt {}: status={status} code={} retryable={:?}",
+                    attempt + 1,
+                    body.get("code")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("<none>"),
+                    retryable
+                );
+                return Response::builder()
+                    .status(status)
+                    .body(Body::from(bytes))
+                    .unwrap();
+            }
+            if attempt + 1 < AUTHORIZED_READ_RETRY_LIMIT {
+                tokio::time::sleep(AUTHORIZED_READ_RETRY_INTERVAL).await;
+            }
+        }
+        panic!("{label}: retryable 503 persisted after {AUTHORIZED_READ_RETRY_LIMIT} attempts");
+    }
+
+    #[tokio::test]
+    async fn authorized_read_retry_helper_does_not_retry_success() {
+        let mut calls = 0;
+        let response = authorized_read_with_bounded_retry("gating", || {
+            calls += 1;
+            std::future::ready(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        })
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn authorized_read_retry_helper_retries_retryable_503_until_success() {
+        let mut calls = 0;
+        let body = serde_json::json!({"code": "projection_busy", "retryable": true});
+        let response = authorized_read_with_bounded_retry("gating", || {
+            calls += 1;
+            let builder = Response::builder();
+            let out = if calls < 3 {
+                builder
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(Body::from(body.to_string()))
+                    .unwrap()
+            } else {
+                builder.status(StatusCode::OK).body(Body::empty()).unwrap()
+            };
+            std::future::ready(out)
+        })
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(calls, 3);
+    }
+
+    #[tokio::test]
+    async fn authorized_read_retry_helper_fails_fast_on_non_retryable_503() {
+        let mut calls = 0;
+        let body = serde_json::json!({"code": "typed_not_found", "retryable": false});
+        let response = authorized_read_with_bounded_retry("gating", || {
+            calls += 1;
+            std::future::ready(
+                Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        })
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(calls, 1);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["retryable"], false);
+    }
+
     #[tokio::test]
     async fn operator_agent_tree_requires_auth_and_does_not_expand_public_roster() {
         let (_home, host) = control_token_test_host();
@@ -3642,20 +3744,26 @@ mod tests {
                 .body(Body::empty())
                 .unwrap()
         };
-        let detail_response = app
-            .clone()
-            .oneshot(authorized(&format!(
-                "/api/control/agents/{child_agent_id}/detail"
-            )))
-            .await
-            .unwrap();
+        let detail_uri = format!("/api/control/agents/{child_agent_id}/detail");
+        let detail_app = app.clone();
+        let detail_response = authorized_read_with_bounded_retry("child detail", || {
+            let app = detail_app.clone();
+            let uri = detail_uri.clone();
+            async move { app.oneshot(authorized(&uri)).await.unwrap() }
+        })
+        .await;
         assert_eq!(detail_response.status(), StatusCode::OK);
 
-        let tree_response = app
-            .clone()
-            .oneshot(authorized("/api/control/agents/tree"))
-            .await
-            .unwrap();
+        let tree_app = app.clone();
+        let tree_response = authorized_read_with_bounded_retry("agent tree", || {
+            let app = tree_app.clone();
+            async move {
+                app.oneshot(authorized("/api/control/agents/tree"))
+                    .await
+                    .unwrap()
+            }
+        })
+        .await;
         assert_eq!(tree_response.status(), StatusCode::OK);
         let tree: AgentTreeProjection = serde_json::from_slice(
             &to_bytes(tree_response.into_body(), usize::MAX)
