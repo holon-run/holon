@@ -160,7 +160,7 @@ its active subscription workers.
 Common MCP subscription error codes:
 
 - `source_unavailable` (`404`): installation missing/disabled, event not granted, or event not advertised by the server
-- `ambiguous_source` (`409`): multiple granted installations offer the requested event and `installation_id` was omitted
+- `ambiguous_source` (`409`): multiple granted installations offer the requested event and `connector_id` was omitted
 - `mcp_grant_denied` (`403`): supplied arguments fall outside the operator grant
 - `mcp_unsupported_capability` (`422`): server lacks `io.modelcontextprotocol/events` or no delivery mode is mutually supported
 - `mcp_authentication_failed` (`502`): credential lookup, template expansion, OAuth refresh, or upstream authentication failed

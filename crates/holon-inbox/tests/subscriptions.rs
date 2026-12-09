@@ -3,6 +3,14 @@ use holon_inbox::*;
 use serde_json::json;
 
 #[test]
+fn subscription_binding_id_preserves_identity_across_connector_field_rename() {
+    assert_eq!(
+        mcp_subscription_binding_id("agent-1", "github-work", "github.ci.settled", r#"{"pr":1}"#),
+        "mcp:f948d66923863c921cfff0f739fe65e9"
+    );
+}
+
+#[test]
 fn mcp_subscription_ensure_activate_retire_and_reactivate_lifecycle() {
     let mut store = InboxStore::open_in_memory(InboxConfig::default()).expect("open");
     let t0 = Utc::now();
@@ -18,7 +26,7 @@ fn mcp_subscription_ensure_activate_retire_and_reactivate_lifecycle() {
         quiet_window_ms: 0,
         max_hold_ms: 0,
         config: json!({
-            "installation_id": "github-work",
+            "connector_id": "github-work",
             "event_name": "github.repo.events",
             "arguments": { "repo": "holon-run/holon" },
             "delivery_mode": "poll",
@@ -48,7 +56,7 @@ fn mcp_subscription_ensure_activate_retire_and_reactivate_lifecycle() {
         generation: 1,
     };
     let provenance =
-        json!({"authority_class": "integration_signal", "installation_id": "github-work"});
+        json!({"authority_class": "integration_signal", "connector_id": "github-work"});
     let receipts = store
         .activate_and_ingest_batch(
             scope,
@@ -144,7 +152,7 @@ fn wait_arm_matches_retained_entries_on_terminally_retired_binding_without_armin
         quiet_window_ms: 0,
         max_hold_ms: 0,
         config: json!({
-            "installation_id": "github-work",
+            "connector_id": "github-work",
             "event_name": "github.ci.settled",
             "arguments": { "pr": 1 },
             "delivery_mode": "poll",
@@ -162,7 +170,7 @@ fn wait_arm_matches_retained_entries_on_terminally_retired_binding_without_armin
     };
 
     let provenance =
-        json!({"authority_class": "integration_signal", "installation_id": "github-work"});
+        json!({"authority_class": "integration_signal", "connector_id": "github-work"});
     let _ = store
         .activate_and_ingest_batch(
             scope,

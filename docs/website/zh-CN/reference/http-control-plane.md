@@ -860,7 +860,7 @@ Agent 同步启动的前提下将事件写入收件箱，并触发异步唤醒�
 **`GET /api/control/agents/:id/inbox/subscriptions`** — 列出 MCP 收件箱订阅
 
 返回 `{ "ok": true, "agent_id": "...", "items": [...] }`，包含该 Agent 的 MCP 事件订阅
-绑定（`binding_id`、`installation_id`、`event_name`、`arguments`、`delivery_mode`、
+绑定（`binding_id`、`connector_id`、`event_name`、`arguments`、`delivery_mode`、
 `status`、`generation`、`notify_policy`、`quiet_window_ms`、`max_hold_ms`、
 `retire_on_terminal`、`expires_at`、`remote_checkpoint`、`gap_detected`、`last_error`、
 `created_at`、`updated_at`）。
@@ -873,7 +873,7 @@ Agent 同步启动的前提下将事件写入收件箱，并触发异步唤醒�
 ```json
 {
   "event_name": "example.events",
-  "installation_id": "team-events",
+  "connector_id": "team-events",
   "arguments": { "repo": "example/project" },
   "policy": "coalesced",
   "quiet_window_ms": 0,
@@ -884,10 +884,10 @@ Agent 同步启动的前提下将事件写入收件箱，并触发异步唤醒�
 }
 ```
 
-仅 `event_name` 为必填；`installation_id`、`arguments`、`policy`（`coalesced` 或
+仅 `event_name` 为必填；`connector_id`、`arguments`、`policy`（`coalesced` 或
 `quiet`）、`quiet_window_ms`、`max_hold_ms`、`delivery`（`auto`、`poll` 或 `stream`）、
 `retire_on_terminal`（默认 `true`）与 `ttl_ms`（正毫秒数）均为可选。返回 `ok`、
-`agent_id`、`binding_id`、`installation_id`、`event_name`、`delivery_mode`、`status`、
+`agent_id`、`binding_id`、`connector_id`、`event_name`、`delivery_mode`、`status`、
 `generation`、`start_position` 与 `created`。
 
 **`GET /api/control/agents/:id/inbox/subscriptions/:binding_id`** — 获取 MCP 订阅状态
@@ -904,16 +904,16 @@ worker。返回 `ok`、`binding_id`、`owner_agent_id`、`status` 与 `generatio
 **`GET /api/control/agents/:id/mcp/installations`** — 列出已授权的 MCP installation
 
 返回目标 Agent 至少拥有一项事件或工具 grant 的已启用 MCP installation（`ok`、`agent_id`
-及 `items`，每项包含 `installation_id`、`transport`、`has_credential_profile`、
+及 `items`，每项包含 `connector_id`、`transport`、`has_credential_profile`、
 `granted_events` 与 `granted_tools`）。绝不返回原始 URL 或凭据。
 
-**`GET /api/control/agents/:id/mcp/installations/:installation_id/tools`** — 列出已授权的 MCP 工具
+**`GET /api/control/agents/:id/mcp/connectors/:connector_id/tools`** — 列出已授权的 MCP 工具
 
 通过宿主连接已授权的 installation，发现可用工具，并只返回该 Agent 的 grant 所允许的工具
-（`ok`、`agent_id`、`installation_id` 及 `tools`，每项包含 `name`、`title`、
+（`ok`、`agent_id`、`connector_id` 及 `tools`，每项包含 `name`、`title`、
 `description`、`input_schema` 与 `output_schema`）。
 
-**`POST /api/control/agents/:id/mcp/installations/:installation_id/tools/call`** — 调用已授权的 MCP 工具
+**`POST /api/control/agents/:id/mcp/connectors/:connector_id/tools/call`** — 调用已授权的 MCP 工具
 
 使用该 installation 绑定的凭据 profile，通过宿主代理执行一次已授权的工具调用。请求体：
 
@@ -924,7 +924,7 @@ worker。返回 `ok`、`binding_id`、`owner_agent_id`、`status` 与 `generatio
 }
 ```
 
-`arguments` 为可选，提供时必须为 JSON 对象。返回 `ok`、`agent_id`、`installation_id`、
+`arguments` 为可选，提供时必须为 JSON 对象。返回 `ok`、`agent_id`、`connector_id`、
 `tool_name`、`is_error`、`content`，以及可选的 `structured_content` 与 `meta`。
 
 MCP 订阅与工具端点的常见错误响应：`400 mcp_invalid_arguments`（或

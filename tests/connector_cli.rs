@@ -766,8 +766,11 @@ fn check_catalog(home: &Path, transport: &str, names: &[&str]) -> Result<()> {
     let catalog = home.join("connectors/fixture");
     let manifest = read_catalog_file(&catalog.join("manifest.json"))?;
     let manifest: Value = serde_json::from_str(&manifest)?;
+    assert_eq!(manifest["connector_id"], "fixture");
+    assert!(manifest.get("installation_id").is_none());
     assert_eq!(manifest["transport"], transport);
     let index = read_catalog_file(&catalog.join("index.md"))?;
+    assert!(index.contains("holon connector call <connector_id> <tool_name> --args-stdin"));
     let entries = manifest["tools"]
         .as_array()
         .context("missing manifest tools")?;

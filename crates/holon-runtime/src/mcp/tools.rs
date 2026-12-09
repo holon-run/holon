@@ -274,7 +274,7 @@ pub(crate) async fn list_tools(
             tools.retain(|tool| allowed.contains(&tool.name));
         }
         return Ok(McpToolListResult {
-            installation_id: installation_id.to_string(),
+            connector_id: installation_id.to_string(),
             tools,
         });
     }
@@ -358,7 +358,7 @@ pub(crate) async fn list_tools(
         .collect();
 
     Ok(McpToolListResult {
-        installation_id: installation_id.to_string(),
+        connector_id: installation_id.to_string(),
         tools: filtered,
     })
 }
@@ -428,7 +428,7 @@ pub(crate) async fn call_tool(
             .await,
         );
         return Ok(McpToolCallOutcome {
-            installation_id: installation_id.to_string(),
+            connector_id: installation_id.to_string(),
             tool_name: tool_name.to_string(),
             is_error: false,
             content: Vec::new(),
@@ -494,7 +494,7 @@ pub(crate) async fn call_tool(
     };
 
     Ok(McpToolCallOutcome {
-        installation_id: installation_id.to_string(),
+        connector_id: installation_id.to_string(),
         tool_name: tool_name.to_string(),
         is_error: outcome.is_error,
         content: outcome.content,

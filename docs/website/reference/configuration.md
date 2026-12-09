@@ -1051,7 +1051,7 @@ rejected. When `allowed_delivery` is omitted or empty, both `poll` and `stream`
 are allowed. Access is fail-closed: without a matching binding, event
 subscriptions and tool calls are rejected without contacting the connector. If
 multiple bound MCP instances offer the same `event_name` and the caller omits
-`installation_id`, the host returns `ambiguous_source` with candidate instance
+`connector_id`, the host returns `ambiguous_source` with candidate instance
 IDs rather than choosing implicitly.
 
 ### Example

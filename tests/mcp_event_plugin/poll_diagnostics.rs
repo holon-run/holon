@@ -102,9 +102,7 @@ async fn assert_poll_diagnostics(cases: &[(&str, &str)]) -> Result<()> {
             client
                 .post(&subs_root)
                 .bearer_auth(CONTROL_TOKEN)
-                .json(
-                    &json!({"installation_id": mode, "event_name": event_name, "delivery": "poll"}),
-                )
+                .json(&json!({"connector_id": mode, "event_name": event_name, "delivery": "poll"}))
                 .send()
                 .await?,
             StatusCode::OK,

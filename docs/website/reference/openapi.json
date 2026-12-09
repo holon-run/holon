@@ -14414,6 +14414,9 @@
           "binding_id": {
             "type": "string"
           },
+          "connector_id": {
+            "type": "string"
+          },
           "created": {
             "type": "boolean"
           },
@@ -14427,9 +14430,6 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
-          },
-          "installation_id": {
-            "type": "string"
           },
           "ok": {
             "type": "boolean"
@@ -14454,7 +14454,7 @@
           "ok",
           "agent_id",
           "binding_id",
-          "installation_id",
+          "connector_id",
           "event_name",
           "delivery_mode",
           "status",
@@ -14478,6 +14478,9 @@
                   "type": "object"
                 },
                 "binding_id": {
+                  "type": "string"
+                },
+                "connector_id": {
                   "type": "string"
                 },
                 "created_at": {
@@ -14504,9 +14507,6 @@
                   "format": "uint64",
                   "minimum": 0,
                   "type": "integer"
-                },
-                "installation_id": {
-                  "type": "string"
                 },
                 "last_error": {
                   "type": [
@@ -14561,7 +14561,7 @@
               "required": [
                 "binding_id",
                 "owner_agent_id",
-                "installation_id",
+                "connector_id",
                 "event_name",
                 "arguments",
                 "delivery_mode",
@@ -14642,6 +14642,9 @@
               "binding_id": {
                 "type": "string"
               },
+              "connector_id": {
+                "type": "string"
+              },
               "created_at": {
                 "format": "date-time",
                 "type": "string"
@@ -14666,9 +14669,6 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
-              },
-              "installation_id": {
-                "type": "string"
               },
               "last_error": {
                 "type": [
@@ -14723,7 +14723,7 @@
             "required": [
               "binding_id",
               "owner_agent_id",
-              "installation_id",
+              "connector_id",
               "event_name",
               "arguments",
               "delivery_mode",
@@ -15417,6 +15417,9 @@
           "items": {
             "items": {
               "properties": {
+                "connector_id": {
+                  "type": "string"
+                },
                 "granted_events": {
                   "items": {
                     "type": "string"
@@ -15432,15 +15435,12 @@
                 "has_credential_profile": {
                   "type": "boolean"
                 },
-                "installation_id": {
-                  "type": "string"
-                },
                 "transport": {
                   "type": "string"
                 }
               },
               "required": [
-                "installation_id",
+                "connector_id",
                 "transport",
                 "has_credential_profile",
                 "granted_events",
@@ -15470,6 +15470,12 @@
             "default": {},
             "type": "object"
           },
+          "connector_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "delivery": {
             "enum": [
               "auto",
@@ -15485,12 +15491,6 @@
           "event_name": {
             "default": "",
             "type": "string"
-          },
-          "installation_id": {
-            "type": [
-              "string",
-              "null"
-            ]
           },
           "max_hold_ms": {
             "format": "uint64",
@@ -15558,12 +15558,12 @@
           "agent_id": {
             "type": "string"
           },
+          "connector_id": {
+            "type": "string"
+          },
           "content": {
             "items": true,
             "type": "array"
-          },
-          "installation_id": {
-            "type": "string"
           },
           "is_error": {
             "type": "boolean"
@@ -15580,7 +15580,7 @@
         "required": [
           "ok",
           "agent_id",
-          "installation_id",
+          "connector_id",
           "tool_name",
           "is_error",
           "content"
@@ -15593,7 +15593,7 @@
           "agent_id": {
             "type": "string"
           },
-          "installation_id": {
+          "connector_id": {
             "type": "string"
           },
           "ok": {
@@ -15631,7 +15631,7 @@
         "required": [
           "ok",
           "agent_id",
-          "installation_id",
+          "connector_id",
           "tools"
         ],
         "title": "McpToolListResponse",
@@ -31593,65 +31593,7 @@
         ]
       }
     },
-    "/api/control/agents/{agent_id}/mcp/installations": {
-      "get": {
-        "description": "List enabled MCP plugin installations granted to the target agent without exposing raw credentials or URLs.",
-        "operationId": "listAgentMcpInstallations",
-        "parameters": [
-          {
-            "description": "Agent id.",
-            "in": "path",
-            "name": "agent_id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/McpInstallationListResponse"
-                }
-              }
-            },
-            "description": "Successful JSON response using a stable DTO schema."
-          },
-          "4XX": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Client error JSON response."
-          },
-          "5XX": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Server error JSON response."
-          }
-        },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
-        "summary": "List granted MCP installations",
-        "tags": [
-          "control"
-        ]
-      }
-    },
-    "/api/control/agents/{agent_id}/mcp/installations/{installation_id}/tools": {
+    "/api/control/agents/{agent_id}/mcp/connectors/{connector_id}/tools": {
       "get": {
         "description": "Discover tools exposed by an operator-granted MCP installation and filter them to the target agent's granted tool set.",
         "operationId": "listAgentMcpTools",
@@ -31666,9 +31608,9 @@
             }
           },
           {
-            "description": "MCP installation id.",
+            "description": "Connector ID.",
             "in": "path",
-            "name": "installation_id",
+            "name": "connector_id",
             "required": true,
             "schema": {
               "type": "string"
@@ -31718,7 +31660,7 @@
         ]
       }
     },
-    "/api/control/agents/{agent_id}/mcp/installations/{installation_id}/tools/call": {
+    "/api/control/agents/{agent_id}/mcp/connectors/{connector_id}/tools/call": {
       "post": {
         "description": "Execute one MCP tools/call inside the runtime host using Holon-managed credentials after verifying the target agent's operator grant.",
         "operationId": "callAgentMcpTool",
@@ -31733,9 +31675,9 @@
             }
           },
           {
-            "description": "MCP installation id.",
+            "description": "Connector ID.",
             "in": "path",
-            "name": "installation_id",
+            "name": "connector_id",
             "required": true,
             "schema": {
               "type": "string"
@@ -31790,6 +31732,64 @@
           }
         ],
         "summary": "Invoke granted MCP tool",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/mcp/installations": {
+      "get": {
+        "description": "List enabled MCP plugin installations granted to the target agent without exposing raw credentials or URLs.",
+        "operationId": "listAgentMcpInstallations",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpInstallationListResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List granted MCP installations",
         "tags": [
           "control"
         ]

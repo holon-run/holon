@@ -116,7 +116,7 @@ daemon 启动时，宿主会自动恢复状态为 `opening`、`active` 或 `degr
 常见 MCP 订阅错误码：
 
 - `source_unavailable`（`404`）：installation 缺失或已禁用、事件未获授权，或服务器未声明该事件
-- `ambiguous_source`（`409`）：多个已授权 installation 提供所请求的事件且省略了 `installation_id`
+- `ambiguous_source`（`409`）：多个已授权 installation 提供所请求的事件且省略了 `connector_id`
 - `mcp_grant_denied`（`403`）：传入的参数超出操作者 grant 范围
 - `mcp_unsupported_capability`（`422`）：服务器不支持 `io.modelcontextprotocol/events`，或没有共同支持的投递模式
 - `mcp_authentication_failed`（`502`）：凭据查找、模板展开、OAuth 刷新或上游认证失败

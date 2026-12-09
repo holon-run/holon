@@ -1669,27 +1669,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/control/agents/{agent_id}/mcp/installations": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List granted MCP installations
-         * @description List enabled MCP plugin installations granted to the target agent without exposing raw credentials or URLs.
-         */
-        get: operations["listAgentMcpInstallations"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/control/agents/{agent_id}/mcp/installations/{installation_id}/tools": {
+    "/api/control/agents/{agent_id}/mcp/connectors/{connector_id}/tools": {
         parameters: {
             query?: never;
             header?: never;
@@ -1709,7 +1689,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/control/agents/{agent_id}/mcp/installations/{installation_id}/tools/call": {
+    "/api/control/agents/{agent_id}/mcp/connectors/{connector_id}/tools/call": {
         parameters: {
             query?: never;
             header?: never;
@@ -1723,6 +1703,26 @@ export interface paths {
          * @description Execute one MCP tools/call inside the runtime host using Holon-managed credentials after verifying the target agent's operator grant.
          */
         post: operations["callAgentMcpTool"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/mcp/installations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List granted MCP installations
+         * @description List enabled MCP plugin installations granted to the target agent without exposing raw credentials or URLs.
+         */
+        get: operations["listAgentMcpInstallations"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -7433,12 +7433,12 @@ export interface components {
         InboxMcpSubscriptionAddResponse: {
             agent_id: string;
             binding_id: string;
+            connector_id: string;
             created: boolean;
             delivery_mode: string;
             event_name: string;
             /** Format: uint64 */
             generation: number;
-            installation_id: string;
             ok: boolean;
             /** Format: uint64 */
             start_position: number;
@@ -7453,6 +7453,7 @@ export interface components {
                     [key: string]: unknown;
                 };
                 binding_id: string;
+                connector_id: string;
                 /** Format: date-time */
                 created_at: string;
                 delivery_mode: string;
@@ -7462,7 +7463,6 @@ export interface components {
                 gap_detected: boolean;
                 /** Format: uint64 */
                 generation: number;
-                installation_id: string;
                 last_error?: string | null;
                 /** Format: uint64 */
                 max_hold_ms: number;
@@ -7498,6 +7498,7 @@ export interface components {
                     [key: string]: unknown;
                 };
                 binding_id: string;
+                connector_id: string;
                 /** Format: date-time */
                 created_at: string;
                 delivery_mode: string;
@@ -7507,7 +7508,6 @@ export interface components {
                 gap_detected: boolean;
                 /** Format: uint64 */
                 generation: number;
-                installation_id: string;
                 last_error?: string | null;
                 /** Format: uint64 */
                 max_hold_ms: number;
@@ -7735,10 +7735,10 @@ export interface components {
         McpInstallationListResponse: {
             agent_id: string;
             items: {
+                connector_id: string;
                 granted_events: string[];
                 granted_tools: string[];
                 has_credential_profile: boolean;
-                installation_id: string;
                 transport: string;
             }[];
             ok: boolean;
@@ -7749,11 +7749,11 @@ export interface components {
             arguments: {
                 [key: string]: unknown;
             };
+            connector_id?: string | null;
             /** @enum {string|null} */
             delivery?: "auto" | "poll" | "stream" | null;
             /** @default  */
             event_name: string;
-            installation_id?: string | null;
             /** Format: uint64 */
             max_hold_ms?: number | null;
             /** @enum {string|null} */
@@ -7773,8 +7773,8 @@ export interface components {
         /** McpToolCallResponse */
         McpToolCallResponse: {
             agent_id: string;
+            connector_id: string;
             content: unknown[];
-            installation_id: string;
             is_error: boolean;
             meta?: unknown;
             ok: boolean;
@@ -7784,7 +7784,7 @@ export interface components {
         /** McpToolListResponse */
         McpToolListResponse: {
             agent_id: string;
-            installation_id: string;
+            connector_id: string;
             ok: boolean;
             tools: {
                 description?: string | null;
@@ -14603,47 +14603,6 @@ export interface operations {
             };
         };
     };
-    listAgentMcpInstallations: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Agent id. */
-                agent_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful JSON response using a stable DTO schema. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["McpInstallationListResponse"];
-                };
-            };
-            /** @description Client error JSON response. */
-            "4XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Server error JSON response. */
-            "5XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
     listAgentMcpTools: {
         parameters: {
             query?: never;
@@ -14651,8 +14610,8 @@ export interface operations {
             path: {
                 /** @description Agent id. */
                 agent_id: string;
-                /** @description MCP installation id. */
-                installation_id: string;
+                /** @description Connector ID. */
+                connector_id: string;
             };
             cookie?: never;
         };
@@ -14694,8 +14653,8 @@ export interface operations {
             path: {
                 /** @description Agent id. */
                 agent_id: string;
-                /** @description MCP installation id. */
-                installation_id: string;
+                /** @description Connector ID. */
+                connector_id: string;
             };
             cookie?: never;
         };
@@ -14712,6 +14671,47 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["McpToolCallResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listAgentMcpInstallations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpInstallationListResponse"];
                 };
             };
             /** @description Client error JSON response. */

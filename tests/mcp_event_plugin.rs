@@ -615,7 +615,7 @@ async fn operator_revoke_fences_already_running_poll_and_stream() -> Result<()> 
             .post(&subscriptions)
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({
-                "installation_id": "hot", "event_name": name, "delivery": delivery,
+                "connector_id": "hot", "event_name": name, "delivery": delivery,
                 "arguments": arguments,
             }));
         async move {
@@ -706,7 +706,7 @@ async fn operator_revoke_fences_already_running_poll_and_stream() -> Result<()> 
     .await?;
     assert_eq!(entries["entries"].as_array().unwrap().len(), 0);
 
-    let tools = format!("{root}/mcp/installations/hot/tools");
+    let tools = format!("{root}/mcp/connectors/hot/tools");
     for request in [
         client.get(&tools),
         client
@@ -857,14 +857,15 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
     )
     .await?;
     assert_eq!(listed["items"].as_array().unwrap().len(), 1);
-    assert_eq!(listed["items"][0]["installation_id"], "mock-http");
+    assert_eq!(listed["items"][0]["connector_id"], "mock-http");
+    assert!(listed["items"][0].get("installation_id").is_none());
     assert_eq!(listed["items"][0]["granted_tools"], json!(["echo"]));
 
     // Ungranted tool fails closed with ZERO upstream requests.
     let denied_tool = expect_json(
         client
             .post(format!(
-                "{base}/api/control/agents/default/mcp/installations/mock-http/tools/call"
+                "{base}/api/control/agents/default/mcp/connectors/mock-http/tools/call"
             ))
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({ "tool_name": "secret_tool" }))
@@ -881,7 +882,7 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
     let tools = expect_json(
         client
             .get(format!(
-                "{base}/api/control/agents/default/mcp/installations/mock-http/tools"
+                "{base}/api/control/agents/default/mcp/connectors/mock-http/tools"
             ))
             .bearer_auth(CONTROL_TOKEN)
             .send()
@@ -889,6 +890,8 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
         StatusCode::OK,
     )
     .await?;
+    assert_eq!(tools["connector_id"], "mock-http");
+    assert!(tools.get("installation_id").is_none());
     assert_eq!(tools["tools"].as_array().unwrap().len(), 1);
     assert_eq!(tools["tools"][0]["name"], "echo");
     assert_eq!(mock_state.oauth_refresh_count.load(Ordering::SeqCst), 1);
@@ -897,7 +900,7 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
     let called = expect_json(
         client
             .post(format!(
-                "{base}/api/control/agents/default/mcp/installations/mock-http/tools/call"
+                "{base}/api/control/agents/default/mcp/connectors/mock-http/tools/call"
             ))
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({ "tool_name": "echo", "arguments": { "hello": "world" } }))
@@ -906,6 +909,8 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
         StatusCode::OK,
     )
     .await?;
+    assert_eq!(called["connector_id"], "mock-http");
+    assert!(called.get("installation_id").is_none());
     assert_eq!(called["is_error"], false);
     assert_eq!(called["structured_content"]["tool"], "echo");
     assert_eq!(called["structured_content"]["args"]["hello"], "world");
@@ -1074,7 +1079,7 @@ async fn mcp_subscription_poll_grants_ambiguity_checkpoint_and_terminal_retire()
             .post(&subs_root)
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({
-                "installation_id": "github-work",
+                "connector_id": "github-work",
                 "event_name": "github.pr.checks",
                 "arguments": { "repo": "evil/repo" }
             }))
@@ -1092,7 +1097,7 @@ async fn mcp_subscription_poll_grants_ambiguity_checkpoint_and_terminal_retire()
             .post(&subs_root)
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({
-                "installation_id": "no-events",
+                "connector_id": "no-events",
                 "event_name": "github.pr.checks",
                 "arguments": { "repo": "holon-run/holon" }
             }))
@@ -1111,7 +1116,7 @@ async fn mcp_subscription_poll_grants_ambiguity_checkpoint_and_terminal_retire()
             .post(&subs_root)
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({
-                "installation_id": "github-work",
+                "connector_id": "github-work",
                 "event_name": "github.pr.checks",
                 "arguments": { "repo": "holon-run/holon" },
                 "retire_on_terminal": true
@@ -1124,6 +1129,8 @@ async fn mcp_subscription_poll_grants_ambiguity_checkpoint_and_terminal_retire()
     assert_eq!(added["created"], true);
     assert_eq!(added["start_position"], 0);
     assert_eq!(added["delivery_mode"], "poll");
+    assert_eq!(added["connector_id"], "github-work");
+    assert!(added.get("installation_id").is_none());
     let binding_id = added["binding_id"].as_str().unwrap().to_string();
 
     // Wait for both pages to commit and binding to auto-retire (`paused`).
@@ -1145,6 +1152,8 @@ async fn mcp_subscription_poll_grants_ambiguity_checkpoint_and_terminal_retire()
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(final_status["status"], "paused", "{final_status}");
+    assert_eq!(final_status["connector_id"], "github-work");
+    assert!(final_status.get("installation_id").is_none());
     assert_eq!(final_status["remote_checkpoint"], "c-2");
     assert_eq!(final_status["gap_detected"], true);
     assert_eq!(
@@ -1182,9 +1191,12 @@ async fn mcp_subscription_poll_grants_ambiguity_checkpoint_and_terminal_retire()
         "integration_signal"
     );
     assert_eq!(
-        items[0]["latest"]["provenance"]["installation_id"],
+        items[0]["latest"]["provenance"]["connector_id"],
         "github-work"
     );
+    assert!(items[0]["latest"]["provenance"]
+        .get("installation_id")
+        .is_none());
     assert_eq!(items[1]["latest"]["summary"], "PR #42 merged");
     assert_eq!(items[1]["latest"]["provenance"]["terminal"], true);
 
@@ -1262,7 +1274,7 @@ async fn mcp_subscription_stream_push_and_remove_fencing() -> Result<()> {
             .post(&subs_root)
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({
-                "installation_id": "feishu",
+                "connector_id": "feishu",
                 "event_name": "feishu.mentions",
                 "delivery": "stream"
             }))
@@ -1426,7 +1438,7 @@ for line in sys.stdin:
     let called = expect_json(
         client
             .post(format!(
-                "{base}/api/control/agents/default/mcp/installations/py-stdio/tools/call"
+                "{base}/api/control/agents/default/mcp/connectors/py-stdio/tools/call"
             ))
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({ "tool_name": "check_env" }))
@@ -1538,7 +1550,7 @@ for line in sys.stdin:
     let called = expect_json(
         client
             .post(format!(
-                "{base}/api/control/agents/default/mcp/installations/py-fields/tools/call"
+                "{base}/api/control/agents/default/mcp/connectors/py-fields/tools/call"
             ))
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({ "tool_name": "check_fields" }))
@@ -1615,7 +1627,7 @@ async fn persisted_empty_mcp_config_overrides_startup_grants() -> Result<()> {
 
     let denied = client
         .post(format!(
-            "{base}/api/control/agents/default/mcp/installations/github-work/tools/call"
+            "{base}/api/control/agents/default/mcp/connectors/github-work/tools/call"
         ))
         .bearer_auth(CONTROL_TOKEN)
         .json(&json!({ "tool_name": "list_issues" }))
@@ -1699,7 +1711,7 @@ async fn readding_active_subscription_with_updated_options_restarts_worker() -> 
             ))
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({
-                "installation_id": "github-work",
+                "connector_id": "github-work",
                 "event_name": "github.pr.checks",
                 "arguments": { "repo": "holon-run/holon" },
                 "retire_on_terminal": false
@@ -1743,7 +1755,7 @@ async fn readding_active_subscription_with_updated_options_restarts_worker() -> 
             ))
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({
-                "installation_id": "github-work",
+                "connector_id": "github-work",
                 "event_name": "github.pr.checks",
                 "arguments": { "repo": "holon-run/holon" },
                 "retire_on_terminal": true
@@ -1959,7 +1971,7 @@ async fn mcp_stdio_session_pool_reuses_state_enforces_scope_and_evicts_on_stop()
     let eph1 = expect_json(
         client
             .post(format!(
-                "{base}/api/control/agents/default/mcp/installations/ephemeral-stdio/tools/call"
+                "{base}/api/control/agents/default/mcp/connectors/ephemeral-stdio/tools/call"
             ))
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({ "tool_name": "bump" }))
@@ -1971,7 +1983,7 @@ async fn mcp_stdio_session_pool_reuses_state_enforces_scope_and_evicts_on_stop()
     let eph2 = expect_json(
         client
             .post(format!(
-                "{base}/api/control/agents/default/mcp/installations/ephemeral-stdio/tools/call"
+                "{base}/api/control/agents/default/mcp/connectors/ephemeral-stdio/tools/call"
             ))
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({ "tool_name": "bump" }))
@@ -2178,7 +2190,7 @@ async fn mcp_session_pool_evicts_on_credential_rotation_exclusive_key_and_disabl
 
     let denied = client
         .post(format!(
-            "{base}/api/control/agents/default/mcp/installations/pooled-b/tools/call"
+            "{base}/api/control/agents/default/mcp/connectors/pooled-b/tools/call"
         ))
         .bearer_auth(CONTROL_TOKEN)
         .json(&json!({ "tool_name": "bump" }))

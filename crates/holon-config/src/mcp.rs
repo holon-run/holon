@@ -267,7 +267,7 @@ impl ConnectorConfigFile {
             }
             let entry = by_id.entry(grant.connector_id.clone()).or_insert_with(|| {
                 BoundMcpInstanceSummary {
-                    installation_id: grant.connector_id.clone(),
+                    connector_id: grant.connector_id.clone(),
                     transport: installation.transport.kind_str().to_string(),
                     has_credential_profile: installation.credential_profile.is_some(),
                     granted_events: Vec::new(),
@@ -635,7 +635,7 @@ impl ResolvedMcpEventBinding<'_> {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct BoundMcpInstanceSummary {
-    pub installation_id: String,
+    pub connector_id: String,
     pub transport: String,
     pub has_credential_profile: bool,
     pub granted_events: Vec<String>,
