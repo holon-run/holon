@@ -45,6 +45,7 @@ async-trait = "0.1"
 flate2 = "1.0"
 fs2 = "0.4"
 futures-util = "0.3"
+holon-domain = { version = "0.1.0", path = "crates/holon-domain" }
 holon-inbox = { version = "0.1.0", path = "crates/holon-inbox" }
 holon-memory-index = { version = "0.1.0", path = "crates/holon-memory-index" }
 holon-tools = { version = "0.1.0", path = "crates/holon-tools" }

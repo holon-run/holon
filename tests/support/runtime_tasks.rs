@@ -42,6 +42,7 @@ use holon::{
 use serde_json::json;
 use tokio::sync::{Mutex, Notify};
 
+use holon_domain::WaitConditionStatus;
 use tokio::time::{sleep, timeout, Duration, Instant};
 
 use crate::support::runtime_helpers::{
@@ -86,8 +87,6 @@ pub(crate) struct TaskResultReentryProvider {
     delegate: Arc<dyn AgentProvider>,
     task_id: Mutex<Option<String>>,
     requests: Mutex<Vec<String>>,
-    interleave_running: std::sync::atomic::AtomicBool,
-    running_injected_done: std::sync::atomic::AtomicBool,
     child_release: Notify,
 }
 
@@ -97,8 +96,6 @@ impl TaskResultReentryProvider {
             delegate,
             task_id: Mutex::new(None),
             requests: Mutex::new(Vec::new()),
-            interleave_running: std::sync::atomic::AtomicBool::new(false),
-            running_injected_done: std::sync::atomic::AtomicBool::new(false),
             child_release: Notify::new(),
         }
     }
@@ -111,6 +108,21 @@ impl TaskResultReentryProvider {
     /// load, the exact-handle WaitFor record can become visible well past the
     /// old 30s budget (#3879); only slow paths pay for the larger window.
     const OBSERVE_RESULT_WINDOW: Duration = Duration::from_secs(60);
+
+    /// Budget for the interleaved-injection chain alone (#5063 review):
+    /// observing the committed wait registration, enqueueing the child
+    /// running update, and confirming that commit. It must not share a
+    /// window with the reentry wait — under 2-core shard load a slow
+    /// injection otherwise consumes the reentry budget and produces a false
+    /// red with `provider requests observed: Some(1)` (the Rust Test (misc)
+    /// failure on head 08eb53043).
+    const INJECTION_COMMIT_WINDOW: Duration = Duration::from_secs(60);
+    /// Budget for observing the parent reentry, counted only after the
+    /// injection chain (when present) has fully committed (#5063 review).
+    const REENTRY_WINDOW: Duration = Duration::from_secs(60);
+    /// One read → enqueue → confirm attempt inside the injection window;
+    /// a stale running-update projection is retried on a fresh snapshot.
+    const INJECTION_ATTEMPT_WINDOW: Duration = Duration::from_secs(10);
 
     pub(crate) async fn observe_result(
         self: &Arc<Self>,
@@ -169,11 +181,12 @@ impl TaskResultReentryProvider {
 
     /// Same observation flow as `observe_result`, but deterministically
     /// interleaves a committed child running update between the parent
-    /// provider's exact-handle WaitFor return and the parent wait
-    /// registration read (#5044): the update is enqueued as soon as the
-    /// provider has received the WaitFor request, before the wait is
-    /// registered, so the registration boundary observes the concurrent
-    /// committed update.
+    /// wait registration commit and the parent settlement read (#5044):
+    /// the update is enqueued only after the WaitFor registration has
+    /// committed inside the tool executor (observed as an Active wait
+    /// condition carrying the exact task resource), so the committed
+    /// running update always lands inside the boundary this regression
+    /// targets — never before the WaitFor tool call exists.
     pub(crate) async fn observe_result_with_interleaved_running_update(
         self: &Arc<Self>,
         runtime: &holon::runtime::RuntimeHandle,
@@ -192,8 +205,6 @@ impl TaskResultReentryProvider {
         inject_running_update: bool,
     ) -> Result<()> {
         *self.task_id.lock().await = Some(task_id.into());
-        self.interleave_running
-            .store(inject_running_update, std::sync::atomic::Ordering::SeqCst);
         runtime
             .enqueue(MessageEnvelope::new(
                 "default",
@@ -215,51 +226,133 @@ impl TaskResultReentryProvider {
             let runtime = runtime.clone();
             let task_id = task_id.to_string();
             injector = Some(tokio::spawn(async move {
-                // Deterministic #5044 sync point: fire as soon as the parent
-                // provider has received the WaitFor request, BEFORE the wait
-                // registration mutation commits (the receipt is persisted
-                // atomically with registration), so the committed child
-                // running update lands inside the boundary this regression
-                // targets.
-                wait_until_async_for(Self::OBSERVE_RESULT_WINDOW, {
-                    let provider = provider.clone();
-                    move || {
-                        let provider = provider.clone();
-                        async move { Ok(provider.requests.lock().await.len() >= 1) }
-                    }
-                })
-                .await?;
-                let task = runtime.task_record(&task_id).await?.ok_or_else(|| {
-                    anyhow::anyhow!("interleaved running update: task {task_id} not found")
-                })?;
-                // The runtime processes this concurrently with the parent's
-                // open WaitFor registration mutation.
-                runtime
-                    .enqueue(Self::running_update_envelope(&task))
-                    .await?;
-                // Await the committed child running update before releasing
-                // the held child result, so success cannot be claimed
-                // without a successful committed injection (#5044).
-                wait_until_async_for(Self::OBSERVE_RESULT_WINDOW, {
-                    let runtime = runtime.clone();
-                    let task_id = task_id.clone();
-                    move || {
+                // Deterministic #5044 sync point (#5063 review): fire only
+                // after the WaitFor registration has committed inside the
+                // tool executor — observed as an Active wait condition
+                // carrying the exact task resource — so the committed child
+                // running update lands strictly after registration and
+                // before the settlement read. The provider request count is
+                // NOT a tool-execution boundary: it is already true at the
+                // start of the parent's first provider call, before the
+                // model has returned the WaitFor tool call.
+                wait_until_async_for(
+                    Self::INJECTION_COMMIT_WINDOW,
+                    {
                         let runtime = runtime.clone();
                         let task_id = task_id.clone();
-                        async move {
-                            Ok(runtime.task_record(&task_id).await?.is_some_and(|task| {
-                                task.detail
-                                    .as_ref()
-                                    .and_then(|detail| detail.get("interleaved_running_note"))
-                                    .is_some()
-                            }))
+                        move || {
+                            let runtime = runtime.clone();
+                            let task_id = task_id.clone();
+                            async move {
+                                Ok(runtime.storage().read_recent_wait_conditions(50)?.iter().any(
+                                    |condition| {
+                                        condition.status == WaitConditionStatus::Active
+                                            && condition.subject_ref.as_deref()
+                                                == Some(task_id.as_str())
+                                    },
+                                ))
+                            }
+                        }
+                    },
+                )
+                .await
+                .map_err(|err| {
+                    let observed = runtime
+                        .storage()
+                        .read_recent_wait_conditions(50)
+                        .map(|conditions| {
+                            conditions
+                                .iter()
+                                .map(|condition| {
+                                    format!(
+                                        "{:?}[{:?}](subject={})",
+                                        condition.kind,
+                                        condition.status,
+                                        condition.subject_ref.as_deref().unwrap_or_default()
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_else(|read_err| {
+                            format!("<recent wait conditions unavailable: {read_err}>")
+                        });
+                    err.context(format!(
+                        "no committed WaitFor registration for task {task_id} observed within {:?}; recent wait conditions: [{observed}]",
+                        Self::INJECTION_COMMIT_WINDOW
+                    ))
+                })?;
+                // Inject after registration has committed; the child result
+                // stays held until the committed update is confirmed below,
+                // so the parent cannot settle before the interleaved update
+                // is durable.
+                //
+                // The running update carries a full task-record projection,
+                // so a concurrent writer that commits between the record
+                // read and the reducer apply can make the update stale and
+                // silently dropped (observed under 2-core contention as a
+                // record that never gains the note). Retry the
+                // read → enqueue → confirm cycle on a fresh record snapshot
+                // within the bounded injection window.
+                let injection_deadline = Instant::now() + Self::INJECTION_COMMIT_WINDOW;
+                let mut attempt = 0u32;
+                let committed = loop {
+                    attempt += 1;
+                    let task = runtime.task_record(&task_id).await?.ok_or_else(|| {
+                        anyhow::anyhow!("interleaved running update: task {task_id} not found")
+                    })?;
+                    runtime
+                        .enqueue(Self::running_update_envelope(&task))
+                        .await?;
+                    match wait_until_async_for(Self::INJECTION_ATTEMPT_WINDOW, {
+                        let runtime = runtime.clone();
+                        let task_id = task_id.clone();
+                        move || {
+                            let runtime = runtime.clone();
+                            let task_id = task_id.clone();
+                            async move {
+                                Ok(runtime.task_record(&task_id).await?.is_some_and(|task| {
+                                    task.detail
+                                        .as_ref()
+                                        .and_then(|detail| detail.get("interleaved_running_note"))
+                                        .is_some()
+                                }))
+                            }
+                        }
+                    })
+                    .await
+                    {
+                        Ok(()) => break Ok(true),
+                        Err(_) if Instant::now() < injection_deadline => continue,
+                        Err(err) => {
+                            let task_state = runtime
+                                .task_record(&task_id)
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|task| {
+                                    format!(
+                                        "status={:?} summary={:?} detail_keys={:?}",
+                                        task.status,
+                                        task.summary,
+                                        task.detail
+                                            .as_ref()
+                                            .and_then(|detail| detail.as_object())
+                                            .map(|object| object
+                                                .keys()
+                                                .cloned()
+                                                .collect::<Vec<_>>())
+                                    )
+                                })
+                                .unwrap_or_else(|| "<task record unavailable>".into());
+                            break Err(err.context(format!(
+                                "interleaved running update for task {task_id} did not commit within {:?} after {attempt} attempts; observed task state: {task_state}",
+                                Self::INJECTION_COMMIT_WINDOW
+                            )));
                         }
                     }
-                })
-                .await?;
-                provider
-                    .running_injected_done
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                };
+                committed?;
                 provider.child_release.notify_one();
                 Ok(())
             }));
@@ -304,14 +397,19 @@ impl TaskResultReentryProvider {
                 Self::OBSERVE_RESULT_WINDOW
             ))
         })?;
-        // Release the held child result for plain reentry tests only. The
-        // interleaving test (#5044) releases strictly after its committed
-        // injection above, so a release here can never pre-empt the
-        // injected running update and turn the acceptance false-green.
-        if !inject_running_update {
+        // The injection chain is a first-class participant with its own
+        // budget (#5063 review): await its full commit before starting the
+        // reentry window, so a slow injection can never consume the reentry
+        // budget and turn the acceptance false-red.
+        if let Some(injector) = injector.take() {
+            injector.await.map_err(|err| {
+                anyhow::anyhow!("interleaved running injector task panicked: {err}")
+            })??;
+        } else {
+            // Release the held child result for plain reentry tests only.
             self.child_release.notify_one();
         }
-        wait_until_async_for(Self::OBSERVE_RESULT_WINDOW, || {
+        wait_until_async_for(Self::REENTRY_WINDOW, || {
             let provider = self.clone();
             let runtime = runtime.clone();
             async move {
@@ -332,17 +430,9 @@ impl TaskResultReentryProvider {
                 .ok();
             err.context(format!(
                 "exact task result reentry not observed within {:?}; provider requests observed: {observed_requests:?}",
-                Self::OBSERVE_RESULT_WINDOW
+                Self::REENTRY_WINDOW
             ))
         })?;
-        // The injector is a first-class participant: propagate join and
-        // injection failures instead of letting the acceptance pass on an
-        // unsuccessful or unfinished interleaved update.
-        if let Some(injector) = injector.take() {
-            injector.await.map_err(|err| {
-                anyhow::anyhow!("interleaved running injector task panicked: {err}")
-            })??;
-        }
         let requests = self.requests.lock().await;
         let reentry = &requests[1];
         let results = runtime

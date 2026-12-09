@@ -1823,6 +1823,7 @@ dependencies = [
  "fs2",
  "futures-util",
  "holon-context",
+ "holon-domain",
  "holon-http-api",
  "holon-inbox",
  "holon-memory-index",
