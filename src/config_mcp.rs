@@ -57,7 +57,7 @@ pub(super) async fn handle(command: ConfigConnectorCommands) -> Result<()> {
                 Some(id) => {
                     let installation = get_installation(&mcp, id)?;
                     if !installation.enabled {
-                        bail!("MCP installation '{id}' is disabled");
+                        bail!("connector '{id}' is disabled");
                     }
                     vec![(id, installation)]
                 }
@@ -72,12 +72,12 @@ pub(super) async fn handle(command: ConfigConnectorCommands) -> Result<()> {
             for (id, installation) in chosen {
                 let row = match schema::sync_installation(home, id, installation).await {
                     Ok(skipped) if !skipped.is_empty() => {
-                        json!({ "installation_id": id, "synced": true, "skipped_operations": skipped })
+                        json!({ "connector_id": id, "synced": true, "skipped_operations": skipped })
                     }
-                    Ok(_) => json!({ "installation_id": id, "synced": true }),
+                    Ok(_) => json!({ "connector_id": id, "synced": true }),
                     Err(error) => {
-                        eprintln!("warning: MCP schema sync for {id:?} failed: {error}");
-                        json!({ "installation_id": id, "synced": false })
+                        eprintln!("warning: schema sync for connector {id:?} failed: {error}");
+                        json!({ "connector_id": id, "synced": false })
                     }
                 };
                 rows.push(row);
@@ -134,9 +134,7 @@ pub(super) async fn handle(command: ConfigConnectorCommands) -> Result<()> {
                 .filter(|(_, config)| config.enabled && config.transport.is_mcp())
             {
                 if let Err(error) = schema::sync_installation(home, id, installation).await {
-                    eprintln!(
-                        "warning: MCP installation saved; schema sync for {id:?} failed: {error}"
-                    );
+                    eprintln!("warning: connector {id:?} saved; schema sync failed: {error}");
                 }
             }
             response
@@ -189,7 +187,7 @@ fn edit(
             session_scope,
             exclusive_keys,
         } => {
-            super::mcp::validate_segment(&installation_id, "installation ID")?;
+            super::mcp::validate_segment(&installation_id, "connector ID")?;
             let transport = match (mcp_stdio, mcp_http, openapi, graphql, jsonrpc) {
                 (Some(program), None, None, None, None) => {
                     ConnectorTransportConfigFile::Stdio { program, args }
@@ -255,7 +253,7 @@ fn edit(
             mcp.bindings
                 .retain(|grant| grant.connector_id != installation_id);
             Ok(json!({
-                "installation_id": installation_id,
+                "connector_id": installation_id,
                 "removed": true,
                 "removed_bindings": before - mcp.bindings.len(),
             }))
@@ -295,7 +293,7 @@ fn edit(
                 .collect();
             validate_credential_binding(home, get_installation(mcp, installation_id)?)?;
             mcp.upsert_binding(agent_id, installation_id, &tools, &event_bindings)?;
-            Ok(json!({ "agent_id": agent_id, "installation_id": installation_id, "bound": true }))
+            Ok(json!({ "agent_id": agent_id, "connector_id": installation_id, "bound": true }))
         }
         ConfigConnectorCommands::Unbind {
             target,
@@ -305,7 +303,7 @@ fn edit(
             let (agent_id, installation_id) = binding_target(&target)?;
             validate_agent_selector(agent_id)?;
             mcp.remove_binding(agent_id, installation_id, &tools, &events)?;
-            Ok(json!({ "agent_id": agent_id, "installation_id": installation_id, "unbound": true }))
+            Ok(json!({ "agent_id": agent_id, "connector_id": installation_id, "unbound": true }))
         }
         ConfigConnectorCommands::List
         | ConfigConnectorCommands::Show { .. }
@@ -336,10 +334,10 @@ fn get_installation<'a>(
     mcp: &'a ConnectorConfigFile,
     id: &str,
 ) -> Result<&'a ConnectorInstanceConfigFile> {
-    super::mcp::validate_segment(id, "installation ID")?;
+    super::mcp::validate_segment(id, "connector ID")?;
     mcp.instances
         .get(id)
-        .ok_or_else(|| anyhow!("unknown MCP installation '{id}'"))
+        .ok_or_else(|| anyhow!("unknown connector '{id}'"))
 }
 
 fn set_enabled(mcp: &mut ConnectorConfigFile, id: &str, enabled: bool) -> Result<Value> {
@@ -354,7 +352,7 @@ fn set_enabled(mcp: &mut ConnectorConfigFile, id: &str, enabled: bool) -> Result
 
 fn installation_summary(id: &str, installation: &ConnectorInstanceConfigFile) -> Value {
     json!({
-        "installation_id": id,
+        "connector_id": id,
         "enabled": installation.enabled,
         "description": installation.description,
         "transport": installation.transport.kind_str(),

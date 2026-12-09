@@ -94,7 +94,7 @@ holon config connector list
 holon config connector show team-events
 ```
 
-`holon config connector list` 返回 `{instances: [...]}`，其中每条实例摘要包含 `installation_id`、`enabled`、`description`、`transport`、`credential_profile`、`env_keys` 和各项超时，不会输出凭据内容、参数或环境变量值。`holon config connector show <ID>` 返回 `{instance, bindings}`，将该实例摘要与其绑定行（`agent_id`、`tools` 以及 `events[{event_name, allowed_argument_keys, allowed_delivery}]`）一并返回。
+`holon config connector list` 返回 `{instances: [...]}`，其中每条实例摘要包含 `connector_id`、`enabled`、`description`、`transport`、`credential_profile`、`env_keys` 和各项超时，不会输出凭据内容、参数或环境变量值。`holon config connector show <ID>` 返回 `{instance, bindings}`，将该实例摘要与其绑定行（`agent_id`、`tools` 以及 `events[{event_name, allowed_argument_keys, allowed_delivery}]`）一并返回。
 
 两种传输方式的主要区别：
 

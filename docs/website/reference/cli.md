@@ -544,8 +544,11 @@ Stable script-facing JSON contracts currently cover `holon config schema`,
 Other configuration commands emit JSON too, including `holon config connector`
 (`list` returns `{instances}`, `show` returns `{instance, bindings}`, and
 `remove` reports `removed_bindings`), but remain experimental until their
-provider/runtime DTO ownership is fully stabilized. Human-readable help and
-prose output are separate from these JSON contracts.
+provider/runtime DTO ownership is fully stabilized. `config connector` JSON
+uses `connector_id` wherever it returns a connector identifier. For example,
+`holon config connector bind --agent demo-agent --connector demo-connector`
+returns `{"agent_id":"demo-agent","connector_id":"demo-connector","bound":true}`.
+Human-readable help and prose output are separate from these JSON contracts.
 
 When switching `auth.mode` (for example from `local` to `oidc`), sequential
 `holon config set auth.*` updates are rejected fail-closed so intermediate

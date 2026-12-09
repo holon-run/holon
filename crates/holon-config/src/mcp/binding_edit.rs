@@ -254,7 +254,7 @@ impl ConnectorConfigFile {
     fn check_edit_target(&self, agent_id: &str, installation_id: &str) -> Result<()> {
         check_name(agent_id, "agent id", true)?;
         if !self.instances.contains_key(installation_id) {
-            bail!("unknown MCP installation '{installation_id}'");
+            bail!("unknown connector '{installation_id}'");
         }
         Ok(())
     }
