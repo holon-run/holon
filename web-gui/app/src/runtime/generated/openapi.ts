@@ -1869,6 +1869,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/agents/{agent_id}/queue/dead-letters/{message_id}/ack": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Acknowledge dead letter
+         * @description Idempotently hide a current-incarnation dead letter from the default view without changing delivery state or audit history. Requires trusted local control or authenticated operator control.
+         */
+        post: operations["acknowledgeQueueDeadLetter"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/queue/dispositions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List queue dispositions
+         * @description Return metadata-only dispositions and counts for the current agent incarnation. Requires trusted local control or authenticated operator control.
+         */
+        get: operations["queueDispositions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/agents/{agent_id}/repair": {
         parameters: {
             query?: never;
@@ -3500,6 +3540,11 @@ export interface components {
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         AbortCurrentRunRequest: {
             [key: string]: unknown;
+        };
+        /** AckDeadLetterRequest */
+        AckDeadLetterRequest: {
+            /** Format: uint64 */
+            identity_incarnation: number;
         };
         ActiveWorkspaceEntry: {
             access_mode: components["schemas"]["WorkspaceAccessMode"];
@@ -8689,6 +8734,39 @@ export interface components {
          * @enum {string}
          */
         ProjectionEffect: "none" | "display_invalidation";
+        /** QueueDispositionsPage */
+        QueueDispositionsPage: {
+            agent_id: string;
+            counts: {
+                /** Format: uint64 */
+                dead_lettered: number;
+                /** Format: uint64 */
+                degraded: number;
+                /** Format: uint64 */
+                unacknowledged_dead_letters: number;
+            };
+            entries: {
+                /** Format: date-time */
+                acknowledged_at?: string | null;
+                agent_id: string;
+                /** Format: date-time */
+                disposed_at: string;
+                /** @enum {string} */
+                disposition: "degraded" | "dead_lettered";
+                /** Format: uint64 */
+                identity_incarnation: number;
+                message_id: string;
+                /** @enum {string|null} */
+                original_kind?: "operator_prompt" | "channel_event" | "webhook_event" | "callback_event" | "timer_tick" | "system_tick" | "task_result" | "task_status" | "control" | "brief_ack" | "brief_result" | "internal_followup" | null;
+                /** @enum {string} */
+                reason_code: "source_missing" | "source_invalid_payload" | "source_pruned" | "source_ownership_unproven" | "required_protocol_unproven" | "source_agent_mismatch" | "source_incarnation_mismatch" | "linked_target_missing" | "linked_history_pruned";
+                /** @enum {string} */
+                severity: "warning" | "security";
+            }[];
+            /** Format: uint64 */
+            identity_incarnation: number;
+            next_cursor?: string | null;
+        };
         /** RecentTrace */
         RecentTrace: {
             /** Format: date-time */
@@ -14945,6 +15023,99 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    acknowledgeQueueDeadLetter: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Message id. */
+                message_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AckDeadLetterRequest"];
+            };
+        };
+        responses: {
+            /** @description Acknowledged; an identical retry is also successful. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Client error; a missing dead letter or stale incarnation returns 404. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    queueDispositions: {
+        parameters: {
+            query?: {
+                disposition?: "degraded" | "dead_lettered";
+                include_acknowledged?: boolean;
+                /** @description Use next_cursor from the previous page. */
+                cursor?: string;
+                /** @description Page size is clamped to 1–200. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueueDispositionsPage"];
                 };
             };
             /** @description Client error JSON response. */
