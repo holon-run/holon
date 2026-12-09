@@ -2457,58 +2457,80 @@ impl RuntimeHost {
             }
         };
         for item in pending {
-            let home = match self.agent_storage(&item.agent_id) {
-                Ok(storage) => storage.data_dir().to_path_buf(),
-                Err(error) => {
-                    tracing::warn!(
-                        agent_id = %item.agent_id,
-                        error = %error,
-                        "pending artifact deletion skipped: agent storage unavailable"
-                    );
-                    continue;
-                }
-            };
-            // Paths are evidence, not authority: only managed prefixes under
-            // the agent home qualify and traversal is rejected outright.
-            if item.relative_path.contains("..") {
+            self.unlink_pending_artifact(&item).await;
+        }
+    }
+
+    async fn unlink_pending_artifact(
+        &self,
+        item: &crate::runtime_db::turn_content_deletion::PendingArtifactDeletion,
+    ) {
+        use crate::runtime_db::turn_content_deletion::{
+            pending_artifact_unlink_is_current, remove_pending_artifact_deletion,
+        };
+        // Admission, Archive, Home and Finalize share this fence. Revalidate
+        // a previously listed item before resolving its home or unlinking.
+        let _home_guard = self.inner.agent_home_cleanup_lock.lock().await;
+        let db = self.runtime_db();
+        match pending_artifact_unlink_is_current(db, item) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
                 tracing::warn!(
                     agent_id = %item.agent_id,
-                    relative_path = %item.relative_path,
-                    "pending artifact deletion rejected: path escapes the agent home"
+                    error = %error,
+                    "pending artifact deletion ownership check failed; will retry"
                 );
-                continue;
+                return;
             }
-            let target = home.join(&item.relative_path);
-            let outcome = if target.is_file() {
-                std::fs::remove_file(&target)
-            } else {
-                Ok(())
-            };
-            match outcome {
-                Ok(()) => {
-                    if let Err(error) =
-                        crate::runtime_db::turn_content_deletion::remove_pending_artifact_deletion(
-                            &db,
-                            &item.agent_id,
-                            &item.relative_path,
-                        )
-                    {
-                        tracing::warn!(
-                            agent_id = %item.agent_id,
-                            relative_path = %item.relative_path,
-                            error = %error,
-                            "pending artifact deletion row removal failed; will retry"
-                        );
-                    }
-                }
-                Err(error) => {
+        }
+        let home = match self.agent_storage(&item.agent_id) {
+            Ok(storage) => storage.data_dir().to_path_buf(),
+            Err(error) => {
+                tracing::warn!(
+                    agent_id = %item.agent_id,
+                    error = %error,
+                    "pending artifact deletion skipped: agent storage unavailable"
+                );
+                return;
+            }
+        };
+        // Paths are evidence, not authority: only managed prefixes under
+        // the agent home qualify and traversal is rejected outright.
+        if item.relative_path.contains("..") {
+            tracing::warn!(
+                agent_id = %item.agent_id,
+                relative_path = %item.relative_path,
+                "pending artifact deletion rejected: path escapes the agent home"
+            );
+            return;
+        }
+        let target = home.join(&item.relative_path);
+        let outcome = if target.is_file() {
+            std::fs::remove_file(&target)
+        } else {
+            Ok(())
+        };
+        match outcome {
+            Ok(()) => {
+                if let Err(error) =
+                    remove_pending_artifact_deletion(db, &item.agent_id, &item.relative_path)
+                {
                     tracing::warn!(
                         agent_id = %item.agent_id,
                         relative_path = %item.relative_path,
                         error = %error,
-                        "pending artifact deletion unlink failed; will retry"
+                        "pending artifact deletion row removal failed; will retry"
                     );
                 }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    agent_id = %item.agent_id,
+                    relative_path = %item.relative_path,
+                    error = %error,
+                    "pending artifact deletion unlink failed; will retry"
+                );
             }
         }
     }

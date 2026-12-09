@@ -5,7 +5,8 @@ use anyhow::Result;
 use chrono::Utc;
 
 use super::turn_content_deletion::{
-    delete_turn_content, pending_artifact_deletion_exists, preview_turn_content_deletion,
+    delete_turn_content, pending_artifact_archive_exclusions, pending_artifact_deletion_exists,
+    pending_artifact_deletions, pending_artifact_unlink_is_current, preview_turn_content_deletion,
     TurnContentDeletionConflict, TurnContentDeletionError,
 };
 use super::RuntimeDb;
@@ -811,6 +812,125 @@ fn pending_artifact_fence_is_agent_scoped() -> Result<()> {
         None,
         "tool-artifacts/shared.log"
     )?);
+    Ok(())
+}
+
+#[test]
+fn pending_artifact_unlink_is_current_yields_only_to_open_deletion_jobs() -> Result<()> {
+    let (_dir, db) = database()?;
+    seed_agent_identity(&db)?;
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO pending_artifact_deletions (agent_id, relative_path, created_at)
+             VALUES ('agent-a', 'task-output/x.log', ?1)",
+            rusqlite::params![TIME],
+        )?;
+        tx.execute(
+            "INSERT INTO agent_deletion_jobs
+               (deletion_id, agent_id, status, phase, created_at, updated_at, payload_json)
+             VALUES ('del-open', 'agent-a', 'running', 'index', ?1, ?1, '{}')",
+            rusqlite::params![TIME],
+        )?;
+        Ok(())
+    })?;
+    let listed = pending_artifact_deletions(&db)?;
+    let item = listed.first().expect("queued row");
+
+    // An open whole-agent deletion durably owns the queue row.
+    assert!(!pending_artifact_unlink_is_current(&db, item)?);
+
+    // A terminal abandoned job releases the row to the per-file worker.
+    db.connection()?.execute(
+        "UPDATE agent_deletion_jobs SET status = 'abandoned' WHERE deletion_id = 'del-open'",
+        [],
+    )?;
+    assert!(pending_artifact_unlink_is_current(&db, item)?);
+
+    // A generation bump makes the previously listed item stale, even
+    // without any deletion job.
+    db.connection()?.execute(
+        "UPDATE agent_identities SET payload_json = ?1 WHERE agent_id = 'agent-a'",
+        rusqlite::params![serde_json::json!({"incarnation": 2}).to_string()],
+    )?;
+    assert!(!pending_artifact_unlink_is_current(&db, item)?);
+
+    // Back on the current generation with no open job, the row is actionable.
+    db.connection()?.execute(
+        "UPDATE agent_identities SET payload_json = ?1 WHERE agent_id = 'agent-a'",
+        rusqlite::params![serde_json::json!({"incarnation": 1}).to_string()],
+    )?;
+    db.connection()?.execute(
+        "DELETE FROM agent_deletion_jobs WHERE deletion_id = 'del-open'",
+        [],
+    )?;
+    assert!(pending_artifact_unlink_is_current(&db, item)?);
+    Ok(())
+}
+
+#[test]
+fn archive_admission_preserves_turn_deletion_snapshot() -> Result<()> {
+    use super::evidence::upsert_agent_identity_tx;
+    use crate::types::{
+        AgentIdentityRecord, AgentKind, AgentOwnership, AgentProfilePreset, AgentVisibility,
+    };
+
+    for archive in [true, false] {
+        let (dir, db) = database()?;
+        let identity = AgentIdentityRecord::new(
+            "agent-a",
+            AgentKind::Named,
+            AgentVisibility::Public,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        );
+        db.transaction(|tx| upsert_agent_identity_tx(tx, &identity))?;
+        seed_agent_state(&db)?;
+        seed_turn(&db, "turn-before", 1)?;
+        seed_turn(&db, "turn-after", 2)?;
+
+        let now = Utc::now();
+        let before = delete_turn_content(&db, "agent-a", "turn-before", None, now)?
+            .expect("deletion before admission succeeds");
+        let (_, _, created) = db.agent_deletions().begin_with_archive(
+            "agent-a",
+            identity.revision,
+            "operator",
+            false,
+            archive.then_some(dir.path()),
+        )?;
+        assert!(created);
+
+        let retry = delete_turn_content(&db, "agent-a", "turn-before", None, now)?
+            .expect("retry of a committed deletion remains idempotent");
+        assert!(retry.already_deleted);
+        assert_eq!(retry.content_deleted_at, before.content_deleted_at);
+        assert_eq!(retry.revision, before.revision);
+
+        let exclusions = pending_artifact_archive_exclusions(&db, "agent-a")?;
+        assert!(exclusions.contains(std::path::Path::new("tool-artifacts/turn-before.log")));
+        let late = delete_turn_content(&db, "agent-a", "turn-after", None, now)?;
+        if archive {
+            assert!(matches!(
+                late,
+                Err(TurnContentDeletionError::Conflict(
+                    TurnContentDeletionConflict::AgentArchiveInProgress
+                ))
+            ));
+            assert!(turn_row(&db, "turn-after").0.is_none());
+            assert_eq!(
+                pending_artifact_archive_exclusions(&db, "agent-a")?,
+                exclusions
+            );
+        } else {
+            assert!(
+                !late
+                    .expect("purge-only job has no archive to fence")
+                    .already_deleted
+            );
+        }
+    }
     Ok(())
 }
 

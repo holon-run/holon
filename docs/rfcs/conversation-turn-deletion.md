@@ -279,6 +279,19 @@ Every consumption path must honor it:
   artifact recovery (`read_snapshot_stream_artifact`) block any path present
   in `pending_artifact_deletions` from commit time, before reading the disk.
   Late background results, restarts, and replays cannot resurrect content.
+  When a nonterminal whole-agent deletion owns the home, the per-file worker
+  leaves its rows alone. An explicit archive omits those paths. Purge-only
+  internal records, including the pending-artifact queue, are not exported.
+  To keep the archive inputs stable, a nonterminal
+  whole-agent deletion with archival rejects new turn deletions for that agent
+  with `409` (`agent_archive_in_progress`). This response carries
+  `retryable: false`: clients must not automatically replay the rejected request
+  and must refresh state and confirm the target before issuing a new request,
+  because the original agent is purged and the same ID may be reused after
+  archival; retries of already-committed turn deletions remain idempotent.
+  Purge-only jobs do not add this conflict. The rows
+  remain a read fence through Home cleanup and are removed atomically with
+  Finalize, before the same ID can be recreated.
 - **Rebuild-after-delete.** Index rebuilds and snapshot artifacts for a
   deleted turn produce nothing; rebuild never re-imports the removed rows.
 

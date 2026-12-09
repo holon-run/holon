@@ -7,6 +7,9 @@
 //! check aborts with a typed conflict before any row changes. See
 //! docs/rfcs/conversation-turn-deletion.md.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
+
 use anyhow::{ensure, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -80,6 +83,8 @@ impl std::error::Error for TurnContentDeletionError {}
 pub enum TurnContentDeletionConflict {
     /// The turn is still executing or holds uncommitted results.
     ActiveExecution,
+    /// A nonterminal whole-agent deletion owns the explicit archive snapshot.
+    AgentArchiveInProgress,
     /// The confirmed scope changed before submission.
     RevisionConflict,
     /// Turn content is shared with another turn or a replay chain.
@@ -95,6 +100,9 @@ impl std::fmt::Display for TurnContentDeletionConflict {
                 f,
                 "turn is still executing or holds unsettled results; stop execution and retry after settlement"
             ),
+            Self::AgentArchiveInProgress => {
+                write!(f, "whole-agent deletion with archival already owns this agent's content")
+            }
             Self::RevisionConflict => {
                 write!(f, "turn revision changed; re-confirm the deletion scope")
             }
@@ -225,6 +233,21 @@ pub fn delete_turn_content(
                 removed_evidence: 0,
                 invalidated_episodes: 0,
             }));
+        }
+        // Archive admission records the job and archive path in one write
+        // transaction. Check here so a new deletion either commits before
+        // admission (and is excluded) or cannot change the archive inputs.
+        if exists(
+            tx,
+            "SELECT 1 FROM agent_deletion_jobs
+              WHERE agent_id = ?1
+                AND status NOT IN ('completed', 'abandoned')
+                AND json_extract(payload_json, '$.archive_path') IS NOT NULL",
+            &[agent_id],
+        )? {
+            return Ok(Err(TurnContentDeletionError::Conflict(
+                TurnContentDeletionConflict::AgentArchiveInProgress,
+            )));
         }
         if let Some(expected) = expected_revision {
             if expected != target.revision {
@@ -817,23 +840,73 @@ fn update_agent_working_memory(
 pub struct PendingArtifactDeletion {
     pub agent_id: String,
     pub relative_path: String,
+    incarnation: Option<u64>,
 }
+
+// A legacy pending row can lack an identity; legacy identities without an
+// explicit incarnation are generation 1 (the identity decoder's default).
+const PENDING_ARTIFACT_INCARNATION: &str =
+    "CASE WHEN i.agent_id IS NOT NULL THEN COALESCE(json_extract(i.payload_json, '$.incarnation'), 1) END";
 
 /// Lists queued artifact deletions for the async unlink worker. Crashes and
 /// restarts resume from this queue.
 pub fn pending_artifact_deletions(db: &RuntimeDb) -> Result<Vec<PendingArtifactDeletion>> {
     db.with_read(|connection| {
-        let mut statement =
-            connection.prepare("SELECT agent_id, relative_path FROM pending_artifact_deletions")?;
+        let mut statement = connection.prepare(&format!(
+            "SELECT p.agent_id, p.relative_path, {PENDING_ARTIFACT_INCARNATION}
+               FROM pending_artifact_deletions p
+               LEFT JOIN agent_identities i ON i.agent_id = p.agent_id"
+        ))?;
         let rows = statement
             .query_map([], |row| {
                 Ok(PendingArtifactDeletion {
                     agent_id: row.get(0)?,
                     relative_path: row.get(1)?,
+                    incarnation: row.get(2)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    })
+}
+
+/// Recheck a listed row under the agent-home cleanup lock before touching disk.
+/// A durable whole-agent deletion owns the row until Finalize (or abandonment).
+pub(crate) fn pending_artifact_unlink_is_current(
+    db: &RuntimeDb,
+    item: &PendingArtifactDeletion,
+) -> Result<bool> {
+    db.with_read(|connection| {
+        Ok(connection.query_row(
+            &format!(
+                "SELECT EXISTS(
+                   SELECT 1 FROM pending_artifact_deletions p
+                   LEFT JOIN agent_identities i ON i.agent_id = p.agent_id
+                   WHERE p.agent_id = ?1 AND p.relative_path = ?2
+                     AND ({PENDING_ARTIFACT_INCARNATION}) IS ?3
+                     AND NOT EXISTS (
+                       SELECT 1 FROM agent_deletion_jobs j WHERE j.agent_id = p.agent_id
+                         AND j.status NOT IN ('completed', 'abandoned')
+                     )
+                 )"
+            ),
+            params![item.agent_id, item.relative_path, item.incarnation],
+            |row| row.get(0),
+        )?)
+    })
+}
+
+pub(crate) fn pending_artifact_archive_exclusions(
+    db: &RuntimeDb,
+    agent_id: &str,
+) -> Result<HashSet<PathBuf>> {
+    db.with_read(|connection| {
+        let mut stmt = connection
+            .prepare("SELECT relative_path FROM pending_artifact_deletions WHERE agent_id = ?1")?;
+        let paths = stmt
+            .query_map([agent_id], |row| row.get::<_, String>(0).map(PathBuf::from))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(paths)
     })
 }
 

@@ -8035,6 +8035,52 @@ CREATE TABLE storage_domains (
     }
 
     #[test]
+    fn agent_reincarnation_requires_empty_pending_artifact_queue() -> Result<()> {
+        let (_temp_dir, db_path, lock_path) = temp_paths()?;
+        let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
+        let (tombstone, _) = fully_delete_agent(&db, "reborn-pending")?;
+        // Residue the finalized generation must never leave behind: a
+        // pending artifact row still fences reads, so recreation fails
+        // closed instead of inheriting the fence.
+        db.connection()?.execute(
+            "INSERT INTO pending_artifact_deletions (agent_id, relative_path, created_at)
+             VALUES ('reborn-pending', 'task-output/stale.log', ?1)",
+            [Utc::now().to_rfc3339()],
+        )?;
+        let error = db
+            .agent_identities()
+            .reincarnate_with_bootstrap_and_relations(
+                "reborn-pending",
+                "operator:test",
+                &reincarnation_ledger()?,
+                fresh_incarnation,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("pending artifact deletions"));
+        assert_eq!(
+            db.agent_identities().latest("reborn-pending")?,
+            Some(tombstone.clone())
+        );
+
+        // Once the residue is cleared, the sanctioned recreation proceeds.
+        db.connection()?.execute(
+            "DELETE FROM pending_artifact_deletions WHERE agent_id = 'reborn-pending'",
+            [],
+        )?;
+        let identity = db
+            .agent_identities()
+            .reincarnate_with_bootstrap_and_relations(
+                "reborn-pending",
+                "operator:test",
+                &reincarnation_ledger()?,
+                fresh_incarnation,
+            )?;
+        assert_eq!(identity.status, AgentRegistryStatus::Active);
+        assert_eq!(identity.incarnation, tombstone.incarnation + 1);
+        Ok(())
+    }
+
+    #[test]
     fn observer_sync_self_heal_reverifies_stale_failing_verdict_within_throttle() -> Result<()> {
         let (_temp_dir, db_path, lock_path) = temp_paths()?;
         let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;

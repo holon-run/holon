@@ -1874,7 +1874,12 @@ impl RuntimeHost {
                 &binding.agent_id,
                 binding.incarnation,
             )?;
-            archive::write_archive(&destination, &home, binding, &history)
+            let excluded =
+                crate::runtime_db::turn_content_deletion::pending_artifact_archive_exclusions(
+                    &db,
+                    &binding.agent_id,
+                )?;
+            archive::write_archive(&destination, &home, binding, &history, &excluded)
         })
         .await??;
         Ok(())

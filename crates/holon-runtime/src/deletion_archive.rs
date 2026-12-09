@@ -1,8 +1,9 @@
 //! Explicit, sealed deletion exports. These files are never runtime inputs.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
@@ -29,6 +30,7 @@ pub(super) fn write_archive(
     home: &Path,
     binding: ArchiveBinding,
     history: &serde_json::Value,
+    excluded_paths: &HashSet<PathBuf>,
 ) -> Result<()> {
     if destination.try_exists()? {
         return validate_archive(destination, &binding);
@@ -70,7 +72,7 @@ pub(super) fn write_archive(
     )?;
     append_bytes(&mut builder, "runtime-history.json", &history)?;
     if home_metadata.is_some() {
-        builder.append_dir_all("agent-home", home)?;
+        append_agent_home(&mut builder, home, excluded_paths)?;
     }
     builder.into_inner()?.finish()?.sync_all()?;
     validate_archive(temporary.path(), &binding)?;
@@ -82,6 +84,33 @@ pub(super) fn write_archive(
         Err(error) => return Err(error.error.into()),
     }
     File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn append_agent_home<W: Write>(
+    builder: &mut tar::Builder<W>,
+    home: &Path,
+    excluded_paths: &HashSet<PathBuf>,
+) -> Result<()> {
+    let mut entries = vec![home.to_path_buf()];
+    while let Some(path) = entries.pop() {
+        let relative = path.strip_prefix(home)?;
+        if excluded_paths.contains(relative) {
+            continue;
+        }
+        let kind = std::fs::symlink_metadata(&path)?.file_type();
+        anyhow::ensure!(
+            kind.is_dir() || kind.is_file() || kind.is_symlink(),
+            "unsupported archive entry type"
+        );
+        builder.append_path_with_name(&path, Path::new("agent-home").join(relative))?;
+        // As with tar's unfiltered walk, a symlink is an entry, never a subtree.
+        if kind.is_dir() {
+            for entry in std::fs::read_dir(path)? {
+                entries.push(entry?.path());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -192,6 +221,7 @@ mod tests {
             &home,
             binding(),
             &serde_json::json!({"messages": [1]}),
+            &HashSet::new(),
         )?;
         let original = std::fs::read(&path)?;
         write_archive(
@@ -199,11 +229,19 @@ mod tests {
             &home,
             binding(),
             &serde_json::json!({"messages": [2]}),
+            &HashSet::new(),
         )?;
         assert_eq!(std::fs::read(&path)?, original);
         let mut replacement = binding();
         replacement.incarnation = 2;
-        assert!(write_archive(&path, &home, replacement, &serde_json::json!({})).is_err());
+        assert!(write_archive(
+            &path,
+            &home,
+            replacement,
+            &serde_json::json!({}),
+            &HashSet::new()
+        )
+        .is_err());
         Ok(())
     }
 
@@ -214,13 +252,72 @@ mod tests {
         std::fs::create_dir(&home)?;
         std::fs::write(home.join("memory.md"), "keep me")?;
         let path = dir.path().join("export.tar.gz");
-        write_archive(&path, &home, binding(), &serde_json::json!({}))?;
+        write_archive(
+            &path,
+            &home,
+            binding(),
+            &serde_json::json!({}),
+            &HashSet::new(),
+        )?;
         let mut bytes = std::fs::read(&path)?;
         bytes.truncate(bytes.len() - 6);
         std::fs::write(&path, &bytes)?;
-        assert!(write_archive(&path, &home, binding(), &serde_json::json!({})).is_err());
+        assert!(write_archive(
+            &path,
+            &home,
+            binding(),
+            &serde_json::json!({}),
+            &HashSet::new()
+        )
+        .is_err());
         assert_eq!(std::fs::read(&path)?, bytes);
         assert_eq!(std::fs::read_to_string(home.join("memory.md"))?, "keep me");
+        Ok(())
+    }
+
+    #[test]
+    fn archive_omits_excluded_pending_artifact_paths() -> Result<()> {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join("task-output"))?;
+        std::fs::write(home.join("work.txt"), "keep me")?;
+        std::fs::write(home.join("task-output/gone.log"), "logically deleted")?;
+        let path = dir.path().join("export.tar.gz");
+        let excluded: HashSet<_> = std::iter::once(PathBuf::from("task-output/gone.log")).collect();
+        write_archive(
+            &path,
+            &home,
+            binding(),
+            &serde_json::json!({"messages": []}),
+            &excluded,
+        )?;
+        validate_archive(&path, &binding())?;
+
+        let mut names = Vec::new();
+        let mut archive = tar::Archive::new(GzDecoder::new(std::fs::File::open(&path)?));
+        for entry in archive.entries()? {
+            let name = entry?.header().path()?.display().to_string();
+            if !name.ends_with('/') {
+                names.push(name);
+            }
+        }
+        assert!(
+            names.contains(&"agent-home/work.txt".to_string()),
+            "surviving file must be archived: {names:?}"
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|name| name == "agent-home/task-output/gone.log"),
+            "excluded path must be omitted: {names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name == "agent-home/task-output"),
+            "the excluded file's directory itself is not fenced: {names:?}"
+        );
         Ok(())
     }
 
@@ -232,7 +329,13 @@ mod tests {
         std::fs::create_dir(&home)?;
         std::os::unix::fs::symlink("/definitely-not-a-readable-source", home.join("link"))?;
         let path = dir.path().join("export.tar.gz");
-        write_archive(&path, &home, binding(), &serde_json::json!({}))?;
+        write_archive(
+            &path,
+            &home,
+            binding(),
+            &serde_json::json!({}),
+            &HashSet::new(),
+        )?;
         validate_archive(&path, &binding())?;
         Ok(())
     }
