@@ -18,4 +18,5 @@ http_async_tests!(
     generic_webhook_and_multi_agent_listing_work,
     public_enqueue_rejects_privileged_origin_and_trust_override,
     generic_webhook_requires_bearer_token_when_configured,
+    authenticated_webhook_disposition_keeps_low_authority_and_hides_isolated_source,
 );

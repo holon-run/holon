@@ -39,6 +39,47 @@ pub(crate) use crate::{
 
 use super::super::*;
 
+#[cfg(holon_lib_test_shard = "a")]
+pub(super) fn with_external_sqlite_writer<T: Send + 'static>(
+    path: &std::path::Path,
+    attempt: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let lock = rusqlite::Connection::open(path).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    // The writer uses synchronous SQLite calls; a Tokio timeout in the same
+    // thread cannot preempt a regression to the unbounded writer loop.
+    let worker = std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let _ = send.send(attempt());
+        })
+        .unwrap();
+    let result = receive.recv_timeout(
+        crate::runtime_db::RUNTIME_DB_BUSY_TIMEOUT + std::time::Duration::from_secs(10),
+    );
+    // Release even on a failed watchdog so a stalled worker can exit.
+    lock.execute_batch("ROLLBACK").unwrap();
+    let result = result.expect("disposition did not return under the external SQLite writer lock");
+    worker.join().unwrap();
+    result
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+pub(super) fn assert_sqlite_lock_error(error: &anyhow::Error) {
+    assert!(
+        matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(code, _))
+                if matches!(
+                    code.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        ),
+        "expected the original SQLite lock error, got {error:#}"
+    );
+}
+
 pub(crate) struct OriginalCommandPublicationProbe(
     Arc<OriginalCommandTaskProducer>,
     Arc<super::super::control_cancellation::ControlJoinLease>,

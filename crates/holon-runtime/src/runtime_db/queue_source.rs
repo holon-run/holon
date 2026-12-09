@@ -11,6 +11,7 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use super::{
     agent_message_delivery::delivery_by_message_id_tx, bootstrap_inputs::current_scope_facts_tx,
     input_evidence_snapshot::canonical_input::prune_revision_on, repositories, RuntimeDb,
+    RuntimeDbWriteContext,
 };
 use crate::{
     runtime::resident_input_evidence::{InputEvidenceFamily, InputEvidenceKey, InputEvidenceScope},
@@ -474,7 +475,7 @@ impl RuntimeDb {
         };
         // The writer repeats canonical source qualification before repairing a
         // legacy tick. Modern fires always require their atomically written Wake.
-        self.transaction_once(|tx| {
+        let write = |tx: &Transaction<'_>| {
             let PendingSourceRead::Verified(source) =
                 read_selected_source_tx(tx, scope, message_id, true)?
             else {
@@ -528,7 +529,12 @@ impl RuntimeDb {
             );
             proof.finish_tx(tx, &writes.wake_pairs)?;
             Ok(())
-        })?;
+        };
+        // A competing SQLite writer must not stall selection indefinitely.
+        self.transaction_deferred_once_with_context(
+            RuntimeDbWriteContext::sync("qualify_selected_pending_source", "queue_source"),
+            write,
+        )?;
         self.selected_pending_source(scope, message_id)
     }
 
@@ -575,7 +581,7 @@ impl RuntimeDb {
         reason: PendingSourceFailure,
         now: DateTime<Utc>,
     ) -> Result<bool> {
-        self.transaction(|tx| {
+        let write = |tx: &Transaction<'_>| {
             let PendingSourceRead::Rejected(actual, version) =
                 selected_pending_source_tx(tx, scope, message_id)?
             else {
@@ -657,7 +663,18 @@ impl RuntimeDb {
                 None,
             )?;
             Ok(true)
-        })
+        };
+        let context =
+            RuntimeDbWriteContext::sync("quarantine_rejected_pending_source", "queue_source");
+        #[cfg(all(test, holon_lib_test_shard = "a"))]
+        if let Some(fault) = super::rejected_source_fault_fixture::take(self.path(), message_id) {
+            return super::rejected_source_fault_fixture::run(
+                self, context, write, fault, message_id,
+            );
+        }
+        // Surface a failed read-to-write upgrade rather than retrying under
+        // the writer lock. The caller owns retry and commit reconciliation.
+        self.transaction_deferred_once_with_context(context, write)
     }
 }
 
