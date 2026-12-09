@@ -2,19 +2,25 @@ pub use holon_client::wire::DaemonLifecycleOwner;
 
 use std::{
     fs,
+    future::Future,
     io::{ErrorKind, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use holon_client::wire::RuntimeStartupQueueFailure;
 use holon_domain::{RuntimeFailurePhase, RuntimeFailureSummary};
 use serde::{Deserialize, Serialize};
 
 use crate::DaemonConfig;
 
+use super::lifecycle::{
+    pid_is_alive, probe_runtime_for_logs, runtime_status_matches_metadata, ProbeRuntime,
+};
 use super::{
-    DaemonServeProfile, RuntimeActivitySummary, RuntimeServiceMetadata, RuntimeStartupProgress,
+    DaemonLogTarget, DaemonServeProfile, RuntimeActivitySummary, RuntimeServiceMetadata,
+    RuntimeStartupProgress,
 };
 
 pub(crate) const DAEMON_LOG_TAIL_READ_BYTE_LIMIT: usize = 128 * 1024;
@@ -194,9 +200,22 @@ pub struct DaemonPaths {
     pub desired_state_path: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonLogSource {
+    Unmanaged,
+    Managed,
+    Stale,
+    #[default]
+    Unknown,
+    History,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DaemonLogsView {
     pub ok: bool,
+    #[serde(default)]
+    pub log_source: DaemonLogSource,
     pub log_path: PathBuf,
     pub metadata_path: PathBuf,
     pub last_failure_path: PathBuf,
@@ -547,23 +566,182 @@ fn truncate_tail_line(line: &str) -> String {
     format!("...{suffix}")
 }
 
-pub fn daemon_logs(config: &dyn DaemonConfig, tail_lines: usize) -> Result<DaemonLogsView> {
+#[derive(Debug, PartialEq, Eq)]
+struct LogObservation {
+    source: DaemonLogSource,
+    metadata: Option<RuntimeServiceMetadata>,
+}
+
+fn classify_log_source(
+    probe: &ProbeRuntime,
+    metadata: Option<&RuntimeServiceMetadata>,
+    offline_files_clear: bool,
+) -> DaemonLogSource {
+    match (probe, metadata) {
+        (ProbeRuntime::Running(status), Some(metadata))
+            if runtime_status_matches_metadata(status, metadata)
+                && status.started_at == metadata.started_at =>
+        {
+            match metadata.log_target {
+                Some(DaemonLogTarget::ManagedCanonical) => DaemonLogSource::Managed,
+                Some(DaemonLogTarget::InheritedStdio) => DaemonLogSource::Unmanaged,
+                None => DaemonLogSource::Unknown,
+            }
+        }
+        (
+            ProbeRuntime::Stopped {
+                occupied_socket: false,
+            },
+            _,
+        ) if offline_files_clear => DaemonLogSource::History,
+        _ => DaemonLogSource::Unknown,
+    }
+}
+
+fn pid_may_belong_to_live_daemon(pid: u32) -> bool {
+    // Match the lifecycle probe: this process cannot be another daemon,
+    // even if it reused the previous daemon's PID 1 after a restart (#4468).
+    pid != std::process::id() && pid_is_alive(pid)
+}
+
+fn no_live_pid_file(path: &Path) -> bool {
+    match fs::read_to_string(path) {
+        Ok(value) => value
+            .trim()
+            .parse::<u32>()
+            .is_ok_and(|pid| pid != 0 && !pid_may_belong_to_live_daemon(pid)),
+        Err(error) => error.kind() == ErrorKind::NotFound,
+    }
+}
+
+async fn observe_log_source(
+    config: &dyn DaemonConfig,
+    paths: &DaemonPaths,
+    probe: impl Future<Output = ProbeRuntime>,
+) -> LogObservation {
+    let metadata = load_daemon_metadata(config);
+    let probe = probe.await;
+    let offline_files_clear = matches!(
+        probe,
+        ProbeRuntime::Stopped {
+            occupied_socket: false
+        }
+    ) && metadata.as_ref().is_ok_and(|record| {
+        record
+            .as_ref()
+            .is_none_or(|record| !pid_may_belong_to_live_daemon(record.pid))
+    }) && no_live_pid_file(&paths.pid_path);
+    let metadata = metadata.ok().flatten();
+    let source = classify_log_source(&probe, metadata.as_ref(), offline_files_clear);
+    LogObservation { source, metadata }
+}
+
+pub async fn daemon_logs(config: &dyn DaemonConfig, tail_lines: usize) -> Result<DaemonLogsView> {
+    daemon_logs_with_probe(config, tail_lines, || probe_runtime_for_logs(config)).await
+}
+
+async fn daemon_logs_with_probe<F: Future<Output = ProbeRuntime>>(
+    config: &dyn DaemonConfig,
+    tail_lines: usize,
+    probe: impl Fn() -> F,
+) -> Result<DaemonLogsView> {
     let paths = daemon_paths(config);
-    let runtime_metadata = load_daemon_metadata(config).ok().flatten();
+    let before = observe_log_source(config, &paths, probe()).await;
+    let view = render_daemon_logs(config, tail_lines, &before);
+    if before.source == DaemonLogSource::Unknown {
+        return view;
+    }
+    // Both the run files and the readiness responder can change independently
+    // during replacement. Discard any tail / health read against the old run.
+    let after = observe_log_source(config, &paths, probe()).await;
+    if before == after {
+        view
+    } else {
+        render_daemon_logs(
+            config,
+            tail_lines,
+            &LogObservation {
+                source: DaemonLogSource::Unknown,
+                metadata: after.metadata,
+            },
+        )
+    }
+}
+
+fn render_daemon_logs(
+    config: &dyn DaemonConfig,
+    tail_lines: usize,
+    observation: &LogObservation,
+) -> Result<DaemonLogsView> {
+    let paths = daemon_paths(config);
     let last_failure = latest_known_runtime_failure(config).ok().flatten();
     let startup_failure = load_startup_failure(config).ok().flatten();
     let shutdown_failure = load_shutdown_failure(config).ok().flatten();
-    let (log_health, health_error) = match super::logging::read_log_health(&paths.log_path) {
-        Ok(health) => (health, None),
-        Err(error) => (None, Some(error)),
-    };
-    let tail = read_daemon_log_tail(config, tail_lines)?;
-    let mut message = if tail_lines == 0 {
-        "daemon log tail omitted (--tail 0)".into()
-    } else if tail.is_empty() {
-        "no daemon log lines are currently available".into()
+    let mut log_source = observation.source;
+    let current = observation
+        .metadata
+        .as_ref()
+        .filter(|_| log_source == DaemonLogSource::Managed)
+        .map(|record| (record.pid, record.started_at));
+    let mut log_file_note = None;
+    if let Some((_, started_at)) = current {
+        match fs::metadata(&paths.log_path) {
+            Ok(file) => {
+                if file.len() == 0 {
+                    log_file_note = Some("canonical log file is empty");
+                } else if file
+                    .modified()
+                    .is_ok_and(|modified| DateTime::<Utc>::from(modified) < started_at)
+                {
+                    log_source = DaemonLogSource::Stale;
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                log_file_note = Some("canonical log file is missing");
+            }
+            Err(_) => log_file_note = Some("canonical log file metadata is unavailable"),
+        }
+    }
+    let can_read_tail = matches!(
+        log_source,
+        DaemonLogSource::Managed | DaemonLogSource::History
+    );
+    let tail = if can_read_tail {
+        read_daemon_log_tail(config, tail_lines)?
     } else {
-        format!("showing the last {} daemon log lines", tail.len())
+        Vec::new()
+    };
+    let mut message: String = match log_source {
+        DaemonLogSource::Unmanaged => "current daemon logs are not managed by Holon; check the launcher's terminal, container, or service manager output".into(),
+        DaemonLogSource::Managed => "Holon-managed daemon log; rotated output may include lines from earlier runs".into(),
+        DaemonLogSource::Stale => "canonical daemon log predates the current daemon; no current log tail is available".into(),
+        DaemonLogSource::Unknown => "cannot verify the log source for the current daemon; canonical output was not read as current".into(),
+        DaemonLogSource::History => "no running daemon confirmed; canonical log output and log health are historical".into(),
+    };
+    if let Some(note) = log_file_note {
+        message.push_str("; ");
+        message.push_str(note);
+    }
+    if can_read_tail {
+        if tail_lines == 0 {
+            message.push_str("; daemon log tail omitted (--tail 0)");
+        } else if tail.is_empty() {
+            message.push_str("; no daemon log lines are available");
+        } else {
+            message.push_str(&format!(
+                "; showing the last {} daemon log lines",
+                tail.len()
+            ));
+        }
+    }
+    let (log_health, health_error) = if current.is_some() || log_source == DaemonLogSource::History
+    {
+        match super::logging::read_log_health(&paths.log_path, current) {
+            Ok(health) => (health, None),
+            Err(error) => (None, Some(error)),
+        }
+    } else {
+        (None, None)
     };
     if let Some(health) = log_health.as_ref().filter(|health| health.degraded) {
         message.push_str(&format!(
@@ -576,12 +754,13 @@ pub fn daemon_logs(config: &dyn DaemonConfig, tail_lines: usize) -> Result<Daemo
     }
     Ok(DaemonLogsView {
         ok: true,
+        log_source,
         log_path: paths.log_path,
         metadata_path: paths.metadata_path,
         last_failure_path: paths.last_failure_path,
         startup_failure_path: paths.startup_failure_path,
         shutdown_failure_path: paths.shutdown_failure_path,
-        runtime_metadata,
+        runtime_metadata: observation.metadata.clone(),
         last_failure,
         startup_failure,
         shutdown_failure,
@@ -590,6 +769,9 @@ pub fn daemon_logs(config: &dyn DaemonConfig, tail_lines: usize) -> Result<Daemo
         message,
     })
 }
+
+#[cfg(test)]
+mod log_tests;
 
 fn remove_path_if_exists(path: &Path) -> Result<()> {
     let metadata = match fs::symlink_metadata(path) {

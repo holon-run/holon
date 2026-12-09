@@ -114,7 +114,7 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    let result = run_main();
+    let result = run_main(logs.as_ref());
     let code = match &result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -133,7 +133,7 @@ fn main() -> std::process::ExitCode {
     code
 }
 
-fn run_main() -> Result<()> {
+fn run_main(logs: Option<&holon::daemon::logging::ManagedDaemonLog>) -> Result<()> {
     init_tracing();
     let policy = apply_startup_policy(allocator_label());
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
@@ -157,7 +157,7 @@ fn run_main() -> Result<()> {
         .worker_threads(policy.tokio_worker_threads)
         .enable_all()
         .build()?
-        .block_on(run(cli))
+        .block_on(run(cli, logs))
 }
 
 /// Parse failures are part of the daemon contract: render the envelope (or the
@@ -181,7 +181,7 @@ fn render_daemon_usage_error(
     Err(holon::daemon_cli::DaemonExitStatus(envelope.exit_code()).into())
 }
 
-async fn run(cli: Cli) -> Result<()> {
+async fn run(cli: Cli, logs: Option<&holon::daemon::logging::ManagedDaemonLog>) -> Result<()> {
     match cli.command {
         Commands::Docs {
             topic,
@@ -261,11 +261,14 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
-        command => run_runtime_command(command).await,
+        command => run_runtime_command(command, logs).await,
     }
 }
 
-async fn run_runtime_command(command: Commands) -> Result<()> {
+async fn run_runtime_command(
+    command: Commands,
+    logs: Option<&holon::daemon::logging::ManagedDaemonLog>,
+) -> Result<()> {
     if let Commands::Onboard { json } = &command {
         let config = AppConfig::load_for_config_inspection()?;
         let report = onboarding_report(&config);
@@ -323,7 +326,7 @@ async fn run_runtime_command(command: Commands) -> Result<()> {
             }))
         }
         Commands::Commands => print_json(&serde_json::to_value(holon::cli::collect_snapshot())?),
-        Commands::Serve { options } => serve(config, options).await,
+        Commands::Serve { options } => serve(config, options, logs).await,
         Commands::Daemon { json, command } => handle_daemon_command(config, json, command).await,
         Commands::Prompt { text, agent } => {
             let client = LocalClient::new(config)?;
@@ -1518,7 +1521,11 @@ fn resolve_recorded_daemon_serve_plan(
     )
 }
 
-async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
+async fn serve(
+    mut config: AppConfig,
+    options: ServeOptions,
+    logs: Option<&holon::daemon::logging::ManagedDaemonLog>,
+) -> Result<()> {
     warn_legacy_acp_config(&config.config_file_path);
     let (options, registration_lock) = if std::env::var_os(PRE_SERVER_PREPARED_ENV).is_some() {
         // The lifecycle parent holds the lock and already accepted this exact plan.
@@ -1628,7 +1635,7 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
             if let Some(exporter) = otlp_exporter.as_ref() {
                 exporter.install();
             }
-            let runtime_service = RuntimeServiceHandle::new_starting(&config)?;
+            let runtime_service = RuntimeServiceHandle::new_starting_with_logging(&config, logs)?;
             // #4713: recovery publishes phase and candidate counters to the
             // handle so the health and status surfaces can report structured
             // Starting information while startup is in flight.
@@ -4520,6 +4527,7 @@ mod tests {
             socket_path: config.socket_path.clone(),
             http_addr: config.http_addr.clone(),
             started_at: chrono::Utc::now(),
+            log_target: None,
             config_fingerprint: "test-fingerprint".into(),
             product_version: env!("HOLON_VERSION").into(),
             control_protocol_version: holon::daemon::DAEMON_CONTROL_PROTOCOL_VERSION,
@@ -7422,7 +7430,7 @@ async fn run_daemon_command(
             .await?,
         )?,
         DaemonCommands::Logs { tail } => {
-            DaemonCommandPayload::Data(serde_json::to_value(daemon_logs(&config, tail)?)?)
+            DaemonCommandPayload::Data(serde_json::to_value(daemon_logs(&config, tail).await?)?)
         }
     })
 }

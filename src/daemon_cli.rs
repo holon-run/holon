@@ -876,6 +876,7 @@ fn human_detail_lines(command: &str, data: &Value) -> Vec<String> {
             }
         }
         "daemon.logs" => {
+            push_scalar(&mut lines, data, "log_source");
             push_scalar(&mut lines, data, "log_path");
             push_scalar(&mut lines, data, "message");
             if let Some(tail) = data.get("tail").and_then(Value::as_array) {

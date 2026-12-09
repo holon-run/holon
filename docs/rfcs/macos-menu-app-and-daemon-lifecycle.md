@@ -100,6 +100,16 @@ On recovery buffered bytes are written before new bytes; shutdown makes one
 final retry and accounts for any remaining discarded bytes. Logging failure does not automatically kill
 the daemon or change runtime readiness.
 
+`daemon logs` uses the daemon's published log target and verifies the running
+instance against control readiness. `unmanaged` means stdout and stderr belong
+to the launcher and the command does not read them. `managed` tails the
+canonical segments, which can still contain lines from earlier runs; a
+nonempty canonical log older than the instance is `stale`. If ownership cannot
+be verified, including with older metadata or replacement during the read,
+the source is `unknown`. A confirmed offline daemon reports `history` and
+keeps bounded log and failure diagnostics available. The `log_path` always
+names the canonical candidate; it never points to a launcher's redirection.
+
 `daemon logs` exposes additive `log_health` diagnostics (degradation, buffered
 and dropped bytes, historical retention and last error). A fixed 4 KiB
 preallocated `daemon.log.status.json` block avoids unbounded failure reports
@@ -107,8 +117,10 @@ and permits ordinary disk-full diagnostics without new allocations on disk.
 If the filesystem itself cannot update this block, persisted diagnostics may
 be stale; this is not a guarantee of observability on a completely failed
 filesystem. These diagnostics are separate from runtime failure summaries.
-An unreadable or concurrently overwritten health block omits `log_health` and
-adds an explicit availability warning without suppressing the log tail.
+For a live instance, the health block must match its PID and start timestamp
+independently of log-file freshness. An unreadable, mismatched, or concurrently
+overwritten health block omits `log_health` and adds an availability warning
+without suppressing an otherwise available log tail.
 The tail reader spans the four segments with one shared 128 KiB read budget
 and the existing 8 Ki-character per-line limit, including during rotation.
 
