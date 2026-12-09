@@ -84,6 +84,26 @@ impl RuntimeMutation {
         Box::pin(self.prepare_owner_work_request_inner(request, false))
     }
 
+    /// Settlement read boundary: read the published Work domain for an
+    /// already-named request. A concurrent committed write may drop the
+    /// stale resident between this mutation's preparation and this read
+    /// (#5044); that state is an explicitly unprepared projection, not a
+    /// business failure, so re-run the same named preparation once and
+    /// re-read before any side effect. Never retried for other errors.
+    pub(in crate::runtime) async fn capture_owner_work_prepared_once(
+        &mut self,
+        request: &WorkCaptureRequest,
+    ) -> Result<crate::runtime::resident_work::CapturedWork> {
+        match self.capture_work(request) {
+            Ok(work) => Ok(work),
+            Err(error) if super::work_read_incomplete(&error) => {
+                self.reload_owner_work_request(request).await?;
+                self.capture_work(request)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn prepare_owner_work_request_inner(
         &mut self,
         request: &WorkCaptureRequest,

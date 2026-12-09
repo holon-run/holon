@@ -1495,7 +1495,17 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             guard.prepare_owner_task_query(role).await?;
             let request = guard.reply_work_owner_request(role, &persisted_message.id)?;
             guard.prepare_owner_work_request(&request).await?;
-            let owner = guard.capture_reply_work_owner(role, &persisted_message.id)?;
+            // A concurrent committed write can drop the Work resident between
+            // the named preparation above and this read (#5044); re-run the
+            // same named preparation once before treating it as a failure.
+            let owner = match guard.capture_reply_work_owner(role, &persisted_message.id) {
+                Ok(owner) => owner,
+                Err(error) if super::state_mutation::work_read_incomplete(&error) => {
+                    guard.prepare_owner_work_request(&request).await?;
+                    guard.capture_reply_work_owner(role, &persisted_message.id)?
+                }
+                Err(error) => return Err(error),
+            };
             persisted_message.work_item_id = owner;
         }
         let preparation_roots = self.planner_preparation_roots(&persisted_message)?;

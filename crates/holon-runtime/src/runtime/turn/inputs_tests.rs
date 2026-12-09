@@ -194,6 +194,91 @@ async fn qualified_terminal_refuses_raw_and_changed_members_without_partial_publ
     Ok(())
 }
 
+/// #5044 contract test at the WaitFor registration read boundary: after a
+/// committed concurrent work delta drops the published resident, the
+/// registration read must recover with exactly one bounded re-preparation of
+/// the same named request. capture_work_read reads the live published root,
+/// so committing the invalidating delta before the call is observationally
+/// identical to landing it between begin_mutation and the read, and keeps the
+/// test deterministic. Pre-fix (no boundary retry) this call fails with
+/// WorkReadError::IncompleteLive.
+#[tokio::test]
+async fn turn_record_read_boundary_republishes_after_committed_delta_drop() -> Result<()> {
+    use crate::runtime::resident_work::WorkCaptureRequest;
+    use crate::runtime::state_mutation::work_read_incomplete;
+    use std::collections::BTreeMap;
+
+    let (runtime, _home, terminal) = started().await?;
+
+    // Establish the published Work resident and take its committed revision.
+    let mut mutation = runtime.begin_mutation().await?;
+    mutation
+        .prepare_owner_work_request(&WorkCaptureRequest::current())
+        .await?;
+    let resident = mutation
+        .capture_published_root()?
+        .work
+        .clone()
+        .expect("published Work resident");
+    let sql_revision = resident.coverage().revision;
+    let mut concurrent_coverage = resident.coverage().clone();
+    concurrent_coverage.revision = sql_revision + 1;
+    let scope = mutation.input_evidence_scope();
+    let previous = mutation.committed_state().clone();
+    let mut next = previous.clone();
+    next.total_output_tokens += 17;
+    let event =
+        crate::types::AuditEvent::legacy("registration_boundary_delta_drop", serde_json::json!({}));
+    let command = crate::runtime_db::transitions::AgentPostureTransitionCommand {
+        agent_id: next.id.clone(),
+        expected_incarnation: Some(runtime.inner.identity_incarnation),
+        agent_state: crate::runtime_db::transitions::AgentStateMutation {
+            expected: Some(Box::new(previous)),
+            record: Box::new(next.clone()),
+        },
+        audit_events: vec![event.clone()],
+        fault: None,
+    };
+    mutation
+        .commit_transition(event.id.clone(), |delta_scope| {
+            let mut committed = runtime
+                .inner
+                .runtime_db
+                .transitions_in_scope(delta_scope)
+                .commit_agent_posture(&command)?;
+            committed.effects.work_delta =
+                Some(crate::runtime::resident_work::CommittedWorkDelta {
+                    scope: delta_scope.clone(),
+                    base_revision: sql_revision + 1,
+                    revision: sql_revision + 1,
+                    records: Vec::new(),
+                    removals: BTreeMap::new(),
+                    coverage: concurrent_coverage,
+                });
+            committed.effects.work_delta_requires_prepared_domain = true;
+            Ok(committed)
+        })
+        .await?;
+    let error = mutation
+        .capture_work(&WorkCaptureRequest::current())
+        .expect_err("the committed delta drop must leave an unprepared projection");
+    assert!(
+        work_read_incomplete(&error),
+        "the registration read boundary must observe IncompleteLive, got {error:#}"
+    );
+    drop(mutation);
+
+    // The registration read boundary recovers with one bounded re-preparation.
+    let inputs = runtime.prepare_turn_record_read(&terminal.turn_id).await?;
+    assert_eq!(inputs.work.work.scope, scope);
+    assert_eq!(
+        inputs.work.work.revision,
+        sql_revision + 1,
+        "the re-preparation must republish at the committed revision"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn finite_terminal_read_treats_deleted_turn_as_absent_member() -> Result<()> {
     use crate::runtime_db::input_evidence_snapshot::{

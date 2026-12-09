@@ -76,6 +76,7 @@ pub(super) fn select_due_results<'a>(
     Ok(selected.map(|entry| entry.map(|(_, row)| row)))
 }
 
+#[derive(Clone)]
 struct QueueObservation {
     /// Original Message SQL order reversed, restricted to still-active Queue IDs.
     ids: Vec<String>,
@@ -319,6 +320,35 @@ impl RuntimeMutation {
         })
     }
 
+    /// Same boundary discipline as `capture_owner_work_prepared_once`: a
+    /// concurrent committed write can drop the Work resident between this
+    /// mutation's named preparation and the recovery read (#5044). Re-run the
+    /// same named Work preparation once and re-read; never retry other
+    /// errors.
+    async fn capture_recovery_domains_prepared_once(
+        &mut self,
+        work_request: &WorkCaptureRequest,
+        task_request: &TaskCaptureRequest,
+        input_request: &InputEvidenceLoadRequest,
+        queue: QueueObservation,
+        due: Vec<String>,
+    ) -> Result<RecoveryRead> {
+        match self.capture_recovery_domains(
+            work_request,
+            task_request,
+            input_request,
+            queue.clone(),
+            due.clone(),
+        ) {
+            Ok(read) => Ok(read),
+            Err(error) if super::super::state_mutation::work_read_incomplete(&error) => {
+                self.reload_owner_work_request(work_request).await?;
+                self.capture_recovery_domains(work_request, task_request, input_request, queue, due)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     #[inline(never)]
     pub(super) fn prepare_task_recovery_read<'a>(
         &'a mut self,
@@ -447,7 +477,7 @@ impl RuntimeMutation {
         }
         drop(selected);
         self.prepare_owner_work_request(&work_request).await?;
-        let work = self.capture_work(&work_request)?;
+        let work = self.capture_owner_work_prepared_once(&work_request).await?;
         for record in &work.records {
             if let CanonicalWorkRecord::Work(row) = &record.record {
                 roots.insert(Key::new(Family::WorkExecution, &row.id));
@@ -476,13 +506,15 @@ impl RuntimeMutation {
             .await?;
         let mut capture_request = input_request.clone();
         capture_request.windows.clear();
-        let mut read = self.capture_recovery_domains(
-            &work_request,
-            &task_request,
-            &capture_request,
-            queue,
-            due_ids,
-        )?;
+        let mut read = self
+            .capture_recovery_domains_prepared_once(
+                &work_request,
+                &task_request,
+                &capture_request,
+                queue,
+                due_ids,
+            )
+            .await?;
         runtime.inner.runtime_db.read_for_preparation(|tx| {
             let verified=queue_observation_tx(tx,&read.tasks.scope,&read.state,Some(read.work.revision),Some(read.tasks.revision))?;
             anyhow::ensure!(verified.ids==read.queue.ids,"recovery Queue observation changed during named preparation");

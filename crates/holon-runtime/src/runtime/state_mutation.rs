@@ -6,6 +6,16 @@ use super::{
 };
 use crate::runtime_db::{persistence_certainty, PersistenceCertainty};
 
+/// A dropped Work resident is an explicitly unprepared projection, not a
+/// business failure. Only this error justifies the bounded re-preparation at
+/// settlement read boundaries (#5044); every other error is real.
+pub(in crate::runtime) fn work_read_incomplete(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<super::resident_work::WorkReadError>(),
+        Some(super::resident_work::WorkReadError::IncompleteLive)
+    )
+}
+
 #[path = "state_mutation/prepared_evidence.rs"]
 mod prepared_evidence;
 

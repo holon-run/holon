@@ -196,7 +196,7 @@ impl RuntimeHandle {
     }
 
     pub(super) async fn prepare_turn_record_read(&self, turn_id: &str) -> Result<TurnRecordInputs> {
-        let owner = self.begin_mutation().await?;
+        let mut owner = self.begin_mutation().await?;
         let scope = owner.input_evidence_scope();
         let source_message_id = owner
             .state
@@ -221,7 +221,19 @@ impl RuntimeHandle {
         work_request.include_live = false;
         work_request.nonopen_limit = 0;
         work_request.required_turn_ids.insert(turn_id.to_owned());
-        let work = owner.capture_work_read(&work_request)?;
+        // A concurrent committed write can drop the Work resident between
+        // begin_mutation and this read, before the WaitFor receipt is stored
+        // (#5044). That state is an explicitly unprepared projection, not a
+        // business failure: re-run the same named request once and re-read.
+        // Never retried for other errors.
+        let work = match owner.capture_work_read(&work_request) {
+            Ok(work) => work,
+            Err(error) if crate::runtime::state_mutation::work_read_incomplete(&error) => {
+                owner.reload_owner_work_request(&work_request).await?;
+                owner.capture_work_read(&work_request)?
+            }
+            Err(error) => return Err(error),
+        };
         let (members, inputs) = owner.prepare_terminal_inputs(
             &request,
             &TurnInputSelector {
