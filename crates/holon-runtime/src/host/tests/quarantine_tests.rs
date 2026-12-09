@@ -75,6 +75,9 @@ async fn provider_recovery_constructor_quarantine_retries_the_real_startup_path(
     for id in ["a-healthy", isolated] {
         seed_observed_startup_owner(&host, id).await;
     }
+    let runtime = host
+        .activate_agent(isolated, RuntimeActivationReason::AgentLifecycle)
+        .await?;
     let incarnation = host.active_agent_identity(isolated)?.incarnation;
     let scope = InputEvidenceScope {
         agent_id: isolated.into(),
@@ -122,7 +125,7 @@ async fn provider_recovery_constructor_quarantine_retries_the_real_startup_path(
         "source_message_id": source.id, "source_turn_id": turn_id,
         "source_terminal_kind": "deferred_to_fallback", "source_round": 1
     }}));
-    let source = host.runtime_db().transaction(|tx| {
+    let (source, recovery) = host.runtime_db().transaction(|tx| {
         let (source, _) = append_message_tx(tx, &source)?;
         let (recovery, _) = append_message_tx(tx, &recovery)?;
         register_committed_input_evidence_tx(
@@ -133,18 +136,44 @@ async fn provider_recovery_constructor_quarantine_retries_the_real_startup_path(
                 CanonicalInputEvidence::Message(recovery.clone()),
             ],
         )?;
+        Ok((source, recovery))
+    })?;
+    // Queue membership alone cannot cause a constructor quarantine. A
+    // current Task makes this recovery source an independent strong root.
+    let now = Utc::now();
+    crate::runtime::tests::support::persist_task_transition(
+        &runtime,
+        &TaskRecord {
+            id: "task-provider-recovery-owner".into(),
+            agent_id: isolated.into(),
+            kind: TaskKind::CommandTask,
+            status: TaskStatus::Running,
+            created_at: now,
+            updated_at: now,
+            parent_message_id: Some(recovery.id.clone()),
+            work_item_id: None,
+            summary: None,
+            detail: None,
+            recovery: None,
+        },
+        "startup_provider_recovery_owner_fixture",
+    )
+    .await?;
+    drop(runtime);
+    host.unload_runtime(isolated).await;
+    host.runtime_db().transaction(|tx| {
         upsert_queue_entry_tx(
             tx,
             &QueueEntryRecord {
-                message_id: recovery.id,
+                message_id: recovery.id.clone(),
                 agent_id: isolated.into(),
-                priority: recovery.priority,
+                priority: recovery.priority.clone(),
                 status: QueueEntryStatus::Queued,
                 created_at: recovery.created_at,
                 updated_at: recovery.created_at,
             },
         )?;
-        Ok(source)
+        Ok(())
     })?;
     let host = restart_fixture_host(host).await;
     let observation = StartupObservation::with_id("startup_provider_recovery_scope".into());
@@ -568,8 +597,12 @@ async fn work_projection_conflicts_outside_current_scope_are_fatal_not_quarantin
 
 #[tokio::test]
 async fn malformed_pending_message_is_not_a_constructor_quarantine() -> anyhow::Result<()> {
-    use crate::runtime::AgentRecoveryConstructorQuarantine;
-    use crate::runtime_db::{evidence::append_message_tx, repositories::upsert_queue_entry_tx};
+    use crate::runtime::resident_input_evidence::InputEvidenceScope;
+    use crate::runtime::tests::support::persist_native_queue_fixture;
+    use crate::runtime_db::{
+        evidence::append_message_tx,
+        input_evidence_snapshot::{register_committed_input_evidence_tx, CanonicalInputEvidence},
+    };
     use crate::types::{
         AuthorityClass, MessageBody, MessageEnvelope, MessageKind, MessageOrigin, Priority,
         QueueEntryRecord, QueueEntryStatus,
@@ -578,61 +611,128 @@ async fn malformed_pending_message_is_not_a_constructor_quarantine() -> anyhow::
     let (_home, host) = canonical_test_host();
     let owner = "pending-message-owner";
     seed_observed_startup_owner(&host, owner).await;
+    let scope = InputEvidenceScope {
+        agent_id: owner.into(),
+        identity_incarnation: host.active_agent_identity(owner)?.incarnation,
+    };
+    let runtime = host
+        .activate_agent(owner, RuntimeActivationReason::AgentLifecycle)
+        .await?;
     let config = host.config().as_ref().clone();
-    host.shutdown().await?;
-    drop(host);
-    {
+    let (malformed, following) = {
         let mut db = rusqlite::Connection::open(config.runtime_db_path())?;
         let tx = db.transaction()?;
-        let message = MessageEnvelope::new(
-            owner,
-            MessageKind::OperatorPrompt,
-            MessageOrigin::Operator {
-                actor_id: None,
-                actor_display_name: None,
-            },
-            AuthorityClass::OperatorInstruction,
-            Priority::Normal,
-            MessageBody::Text {
-                text: "pending input fixture".into(),
-            },
-        );
-        let (message, _) = append_message_tx(&tx, &message)?;
-        upsert_queue_entry_tx(
+        let make_prompt = |priority, text: &str| {
+            MessageEnvelope::new(
+                owner,
+                MessageKind::OperatorPrompt,
+                MessageOrigin::Operator {
+                    actor_id: None,
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                priority,
+                MessageBody::Text { text: text.into() },
+            )
+        };
+        let (malformed, _) =
+            append_message_tx(&tx, &make_prompt(Priority::Next, "pending input fixture"))?;
+        let (following, _) = append_message_tx(
             &tx,
-            &QueueEntryRecord {
+            &make_prompt(Priority::Normal, "healthy following input"),
+        )?;
+        register_committed_input_evidence_tx(
+            &tx,
+            &scope,
+            &[
+                CanonicalInputEvidence::Message(malformed.clone()),
+                CanonicalInputEvidence::Message(following.clone()),
+            ],
+        )?;
+        tx.commit()?;
+        (malformed, following)
+    };
+    for message in [&malformed, &following] {
+        persist_native_queue_fixture(
+            &runtime,
+            QueueEntryRecord {
                 message_id: message.id.clone(),
                 agent_id: owner.into(),
-                priority: message.priority,
+                priority: message.priority.clone(),
                 status: QueueEntryStatus::Queued,
                 created_at: message.created_at,
                 updated_at: message.created_at,
             },
-        )?;
+        )
+        .await;
+    }
+    host.shutdown().await?;
+    drop(runtime);
+    drop(host);
+    {
+        let db = rusqlite::Connection::open(config.runtime_db_path())?;
         assert_eq!(
-            tx.execute(
+            db.execute(
                 "UPDATE messages SET payload_json='{}' WHERE agent_id=?1 AND message_id=?2",
-                rusqlite::params![owner, message.id],
+                rusqlite::params![owner, malformed.id],
             )?,
             1
         );
-        tx.commit()?;
     }
+    let (malformed, following) = (malformed.id, following.id);
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
     let observation = StartupObservation::with_id("startup_bad_pending_message".into());
     host.begin_quarantine_report(&observation).await;
-    let error = host
-        .recover_startup_observed(&observation)
+    let (_, dispatch) = host.recover_startup_deferred_observed(&observation).await?;
+    let runtime = host
+        .try_get_loaded_runtime(owner)
         .await
-        .expect_err("malformed queued input must stay fatal");
-    assert!(
-        error.chain().any(|cause| cause.is::<serde_json::Error>()),
-        "{error:#}"
+        .expect("queued corruption must not prevent startup");
+    let db = host.runtime_db();
+    assert_eq!(
+        db.queue_entries().latest(&malformed)?.unwrap().status,
+        QueueEntryStatus::Queued
     );
-    assert!(AgentRecoveryConstructorQuarantine::from_error(&error).is_none());
+    assert!(db
+        .queue_dispositions(owner, &Default::default())?
+        .unwrap()
+        .entries
+        .is_empty());
     let (entries, omitted) = host.quarantined_agent_activity().await;
     assert!(entries.is_empty());
     assert_eq!(omitted, 0);
+    dispatch.release();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while db.queue_entries().latest(&following)?.unwrap().status != QueueEntryStatus::Processed
+        {
+            if let Some(failure) = runtime.agent_state().await?.last_runtime_failure {
+                anyhow::bail!("runtime stopped after release: {}", failure.summary);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "{error}; head={:?}, tail={:?}, recent events={:?}",
+            db.queue_entries().latest(&malformed),
+            db.queue_entries().latest(&following),
+            runtime.storage().read_recent_events(8),
+        )
+    })??;
+    assert_eq!(
+        db.queue_entries().latest(&malformed)?.unwrap().status,
+        QueueEntryStatus::Quarantined
+    );
+    let page = db.queue_dispositions(owner, &Default::default())?.unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].decision.message_id, malformed);
+    assert_eq!(
+        page.entries[0].decision.reason_code,
+        holon_domain::QueueDispositionReason::SourceInvalidPayload
+    );
+    assert!(page.entries[0].acknowledged_at.is_none());
     host.shutdown().await?;
     Ok(())
 }
@@ -901,11 +1001,12 @@ async fn provider_recovery_deep_legacy_history_survives_two_cold_starts() -> any
     use crate::runtime::resident_input_evidence::ExecutionSourceCoverage;
     use crate::runtime_db::{
         evidence::append_message_tx,
-        repositories::{upsert_queue_entry_tx, upsert_turn_record_tx},
+        repositories::{upsert_queue_entry_tx, upsert_turn_record_tx, upsert_wait_condition_tx},
     };
     use crate::types::{
         AdmissionContext, MessageDeliverySurface, QueueEntryRecord, QueueEntryStatus, TurnRecord,
-        TurnTerminalKind, TurnTerminalSummary, TurnTriggerSummary,
+        TurnTerminalKind, TurnTerminalSummary, TurnTriggerSummary, WaitConditionKind,
+        WaitConditionRecord, WaitConditionStatus, WakeSource,
     };
 
     struct LogWriter(Arc<Mutex<Vec<u8>>>);
@@ -924,8 +1025,19 @@ async fn provider_recovery_deep_legacy_history_survives_two_cold_starts() -> any
     let agent_id = "legacy-recovery";
     seed_observed_startup_owner(&host, agent_id).await;
     let incarnation = host.active_agent_identity(agent_id)?.incarnation;
+    let runtime = host
+        .activate_agent(agent_id, RuntimeActivationReason::AgentLifecycle)
+        .await?;
+    let mut branches = Vec::new();
+    for (prefix, hops, mismatches) in [("deep", 65, 8), ("gap-a", 2, 0), ("gap-b", 2, 0)] {
+        let work = runtime
+            .create_work_item(prefix.into(), None, None, Vec::new())
+            .await?;
+        branches.push((prefix, hops, mismatches, work));
+    }
     let config = host.config().as_ref().clone();
     host.shutdown().await?;
+    drop(runtime);
     drop(host);
 
     let mut connection = rusqlite::Connection::open(config.runtime_db_path())?;
@@ -936,7 +1048,7 @@ async fn provider_recovery_deep_legacy_history_survives_two_cold_starts() -> any
          PRAGMA user_version = 125;",
     )?;
     {
-        for (prefix, hops, mismatches) in [("deep", 65, 8), ("gap-a", 2, 0), ("gap-b", 2, 0)] {
+        for (prefix, hops, mismatches, work) in branches {
             let mut source: Option<(String, String)> = None;
             for hop in 0..=hops {
                 let mut message = if let Some((source_id, source_turn)) = &source {
@@ -995,6 +1107,43 @@ async fn provider_recovery_deep_legacy_history_survives_two_cold_starts() -> any
                 let (message, inserted) = append_message_tx(&tx, &message)?;
                 assert!(inserted);
                 if hop == hops {
+                    // Persistent, unresolved Work keeps each tail in the
+                    // strong bootstrap closure on both cold starts.
+                    let wait_id = format!("legacy-wait-{prefix}");
+                    upsert_wait_condition_tx(
+                        &tx,
+                        &WaitConditionRecord {
+                            id: wait_id.clone(),
+                            agent_id: agent_id.into(),
+                            work_item_id: Some(work.id.clone()),
+                            status: WaitConditionStatus::Triggered,
+                            kind: WaitConditionKind::External,
+                            source: None,
+                            subject_ref: None,
+                            waiting_for: "legacy wake".into(),
+                            wake_sources: vec![WakeSource::SystemTick],
+                            continuation: None,
+                            created_at: message.created_at,
+                            updated_at: message.created_at,
+                            expires_at: None,
+                            resolved_at: None,
+                            cancelled_at: None,
+                            turn_id: None,
+                            trigger_message_id: Some(message.id.clone()),
+                            triggered_at: Some(message.created_at),
+                        },
+                    )?;
+                    // This fixture writes pre-runtime rows directly. v125
+                    // already had the namespaced Work ownership columns.
+                    assert_eq!(
+                        tx.execute(
+                            "UPDATE wait_conditions
+                             SET identity_incarnation=?1, work_publication_revision=1
+                             WHERE wait_condition_id=?2",
+                            rusqlite::params![incarnation, wait_id],
+                        )?,
+                        1
+                    );
                     upsert_queue_entry_tx(
                         &tx,
                         &QueueEntryRecord {

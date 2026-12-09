@@ -179,7 +179,7 @@ async fn exact_request_keeps_accepted_and_existing_owner_roots_without_mutating_
             AuthorityClass::OperatorInstruction,
             Priority::Normal,
             MessageBody::Text {
-                text: "accepted body remains mandatory".into(),
+                text: "explicitly selected accepted body remains mandatory".into(),
             },
         ))
         .await?;
@@ -211,10 +211,11 @@ async fn exact_request_keeps_accepted_and_existing_owner_roots_without_mutating_
     let mut request = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
         query: None,
         windows: Vec::new(),
-        mandatory_roots: std::collections::BTreeSet::from([Key::new(
-            Family::Message,
-            &retained.id,
-        )]),
+        mandatory_roots: [
+            Key::new(Family::Message, &accepted.id),
+            Key::new(Family::Message, &retained.id),
+        ]
+        .into(),
         selected_completion_brief_ids: Default::default(),
         interrupted_sources: Default::default(),
         record_limit,

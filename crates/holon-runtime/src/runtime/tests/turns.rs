@@ -6142,6 +6142,8 @@ async fn fallback_turn_model_state_uses_fallback_model_policy() {
 
 #[tokio::test]
 async fn bootstrap_discards_legacy_fallback_slot_but_preserves_typed_recovery() {
+    use crate::runtime_db::queue_source::PendingSourceRead;
+
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let recovery_id = {
@@ -6150,45 +6152,33 @@ async fn bootstrap_discards_legacy_fallback_slot_but_preserves_typed_recovery() 
             dir.path().to_path_buf(),
             workspace.path().to_path_buf(),
             "http://127.0.0.1:7878".into(),
-            Arc::new(StubProvider::new("unused")),
+            Arc::new(DeferredFallbackProvider),
             "default".into(),
             context_config(),
         )
         .unwrap();
-        {
-            let mut guard = runtime.begin_mutation().await.unwrap();
-            guard.state.pending_fallback_model = Some(
-                crate::config::ModelRouteRef::parse_compatible("anthropic/claude-sonnet-4-6")
-                    .unwrap(),
-            );
-            guard.persist_state(&runtime.inner.storage).await.unwrap();
-        }
-        let mut recovery = MessageEnvelope::new(
-            "default",
-            MessageKind::InternalFollowup,
-            MessageOrigin::System {
-                subsystem: "model_lineage_recovery".into(),
-            },
-            AuthorityClass::RuntimeInstruction,
-            Priority::Next,
-            MessageBody::Text {
-                text: "continue recovery".into(),
-            },
-        )
-        .with_admission(
-            MessageDeliverySurface::RuntimeSystem,
-            crate::types::AdmissionContext::RuntimeOwned,
+        let outcome = runtime
+            .run_agent_loop(
+                "default",
+                AuthorityClass::OperatorInstruction,
+                test_effective_prompt(),
+                LoopControlOptions {
+                    max_tool_rounds: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.terminal_kind, TurnTerminalKind::DeferredToFallback);
+        // The real producer clears the legacy slot. Put that obsolete field
+        // back alongside the committed typed followup before the cold start.
+        let mut guard = runtime.begin_mutation().await.unwrap();
+        guard.state.pending_fallback_model = Some(
+            crate::config::ModelRouteRef::parse_compatible("anthropic/claude-sonnet-4-6").unwrap(),
         );
-        recovery.metadata = Some(serde_json::json!({
-            "provider_recovery": {
-                "fallback_model_ref": "anthropic/claude-sonnet-4-6",
-                "source_turn_id": "turn-source",
-                "source_message_id": "message-source",
-                "source_terminal_kind": "deferred_to_fallback",
-                "source_round": 1
-            }
-        }));
-        runtime.enqueue(recovery).await.unwrap().id
+        guard.persist_state(&runtime.inner.storage).await.unwrap();
+        assert_eq!(guard.queue.len(), 1);
+        let recovery_id = guard.queue.selections().next().unwrap().id.clone();
+        recovery_id
     };
 
     let reopened = RuntimeHandle::new(
@@ -6207,17 +6197,20 @@ async fn bootstrap_discards_legacy_fallback_slot_but_preserves_typed_recovery() 
         .unwrap()
         .pending_fallback_model
         .is_none());
-    let recovery = reopened
-        .inner
-        .agent
-        .lock()
-        .await
+    let guard = reopened.begin_mutation().await.unwrap();
+    assert!(guard
         .queue
-        .peek_next_matching(|message| message.id == recovery_id)
-        .cloned()
-        .expect("typed recovery should survive bootstrap");
+        .selections()
+        .any(|entry| entry.id == recovery_id));
+    let PendingSourceRead::Verified(recovery) = reopened
+        .runtime_db()
+        .selected_pending_source(&guard.input_evidence_scope(), &recovery_id)
+        .unwrap()
+    else {
+        panic!("typed recovery source should qualify after bootstrap");
+    };
     assert_eq!(
-        crate::runtime::turn::TurnModelSelection::from_message(&recovery)
+        crate::runtime::turn::TurnModelSelection::from_message(&recovery.message)
             .unwrap()
             .fallback_model()
             .map(|model| model.as_string())
