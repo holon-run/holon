@@ -5083,48 +5083,6 @@
       "source": "conservative_builtin"
     },
     {
-      "model_ref": "tencent-tokenhub/deepseek/deepseek-v4-flash",
-      "display_name": "deepseek/deepseek-v4-flash",
-      "description": "Official TokenHub language-model ID with Chat and Messages support; only independently reviewed Chat fields are populated.",
-      "context_window_tokens": null,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": null,
-      "default_max_output_tokens": null,
-      "max_output_tokens_upper_limit": null,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "source": "conservative_builtin"
-    },
-    {
-      "model_ref": "tencent-tokenhub/deepseek/deepseek-v4-flash-0731",
-      "display_name": "deepseek/deepseek-v4-flash-0731",
-      "description": "Official TokenHub language-model ID with Chat and Messages support; only independently reviewed Chat fields are populated.",
-      "context_window_tokens": null,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": null,
-      "default_max_output_tokens": null,
-      "max_output_tokens_upper_limit": null,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "source": "conservative_builtin"
-    },
-    {
       "model_ref": "tencent-tokenhub/deepseek/deepseek-v4-flash-vision-exp",
       "display_name": "deepseek/deepseek-v4-flash-vision-exp",
       "description": "Official TokenHub language-model ID with Chat and Messages support; only independently reviewed Chat fields are populated.",
@@ -11322,26 +11280,6 @@
       }
     },
     {
-      "route_ref": "tencent-tokenhub@default/deepseek/deepseek-v4-flash",
-      "policy": {
-        "display_name": null,
-        "description": null,
-        "effective_context_window_percent": null,
-        "capabilities": {},
-        "reasoning_effort_options": null
-      }
-    },
-    {
-      "route_ref": "tencent-tokenhub@default/deepseek/deepseek-v4-flash-0731",
-      "policy": {
-        "display_name": null,
-        "description": null,
-        "effective_context_window_percent": null,
-        "capabilities": {},
-        "reasoning_effort_options": null
-      }
-    },
-    {
       "route_ref": "tencent-tokenhub@default/deepseek/deepseek-v4-flash-vision-exp",
       "policy": {
         "display_name": null,
@@ -11800,26 +11738,6 @@
       }
     },
     {
-      "route_ref": "tencent-tokenhub@messages/deepseek/deepseek-v4-flash",
-      "policy": {
-        "display_name": null,
-        "description": "Tencent TokenHub Anthropic Messages route for deepseek/deepseek-v4-flash; reviewed per model on 2026-11-27.",
-        "effective_context_window_percent": null,
-        "capabilities": {},
-        "reasoning_effort_options": null
-      }
-    },
-    {
-      "route_ref": "tencent-tokenhub@messages/deepseek/deepseek-v4-flash-0731",
-      "policy": {
-        "display_name": null,
-        "description": "Tencent TokenHub Anthropic Messages route for deepseek/deepseek-v4-flash-0731; reviewed per model on 2026-11-27.",
-        "effective_context_window_percent": null,
-        "capabilities": {},
-        "reasoning_effort_options": null
-      }
-    },
-    {
       "route_ref": "tencent-tokenhub@messages/deepseek/deepseek-v4-flash-vision-exp",
       "policy": {
         "display_name": null,
@@ -12206,30 +12124,6 @@
     },
     {
       "route_ref": "tencent-tokenhub@responses/deepseek/deepseek-flash",
-      "policy": {
-        "display_name": null,
-        "description": null,
-        "effective_context_window_percent": null,
-        "capabilities": {
-          "supports_reasoning": false
-        },
-        "reasoning_effort_options": null
-      }
-    },
-    {
-      "route_ref": "tencent-tokenhub@responses/deepseek/deepseek-v4-flash",
-      "policy": {
-        "display_name": null,
-        "description": null,
-        "effective_context_window_percent": null,
-        "capabilities": {
-          "supports_reasoning": false
-        },
-        "reasoning_effort_options": null
-      }
-    },
-    {
-      "route_ref": "tencent-tokenhub@responses/deepseek/deepseek-v4-flash-0731",
       "policy": {
         "display_name": null,
         "description": null,
@@ -13728,14 +13622,6 @@
       "target": "tencent-tokenhub/deepseek/deepseek-flash"
     },
     {
-      "alias": "tencent-tokenhub-messages/deepseek/deepseek-v4-flash",
-      "target": "tencent-tokenhub/deepseek/deepseek-v4-flash"
-    },
-    {
-      "alias": "tencent-tokenhub-messages/deepseek/deepseek-v4-flash-0731",
-      "target": "tencent-tokenhub/deepseek/deepseek-v4-flash-0731"
-    },
-    {
       "alias": "tencent-tokenhub-messages/deepseek/deepseek-v4-flash-vision-exp",
       "target": "tencent-tokenhub/deepseek/deepseek-v4-flash-vision-exp"
     },
@@ -13866,14 +13752,6 @@
     {
       "alias": "tencent-tokenhub-responses/deepseek/deepseek-flash",
       "target": "tencent-tokenhub/deepseek/deepseek-flash"
-    },
-    {
-      "alias": "tencent-tokenhub-responses/deepseek/deepseek-v4-flash",
-      "target": "tencent-tokenhub/deepseek/deepseek-v4-flash"
-    },
-    {
-      "alias": "tencent-tokenhub-responses/deepseek/deepseek-v4-flash-0731",
-      "target": "tencent-tokenhub/deepseek/deepseek-v4-flash-0731"
     },
     {
       "alias": "tencent-tokenhub-responses/deepseek/deepseek-v4-flash-vision-exp",
@@ -15372,14 +15250,6 @@
     {
       "model_ref": "tencent-tokenhub/deepseek/deepseek-flash",
       "route_ref": "tencent-tokenhub@messages/deepseek/deepseek-flash"
-    },
-    {
-      "model_ref": "tencent-tokenhub/deepseek/deepseek-v4-flash",
-      "route_ref": "tencent-tokenhub@messages/deepseek/deepseek-v4-flash"
-    },
-    {
-      "model_ref": "tencent-tokenhub/deepseek/deepseek-v4-flash-0731",
-      "route_ref": "tencent-tokenhub@messages/deepseek/deepseek-v4-flash-0731"
     },
     {
       "model_ref": "tencent-tokenhub/deepseek/deepseek-v4-flash-vision-exp",

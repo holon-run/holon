@@ -3508,7 +3508,10 @@ fn tencent_tokenhub_catalog_tracks_current_language_and_image_understanding_mode
     // Chat-only models with Hy-MT2 kept as compatibility aliases.
     // 2026-12-07: hy4-preview retired from tencent-tokenhub per official
     // announcement 2559 (offline 2026-12-07, auto-migration to hy4).
-    assert_eq!(models.len(), 41);
+    // 2026-12-10: deepseek/deepseek-v4-flash-0731 (announcement 2496,
+    // offline 2026-10-31) and deepseek/deepseek-v4-flash (announced listing
+    // departure 2026-12-10) retired; deepseek/deepseek-v4-pro stays listed.
+    assert_eq!(models.len(), 39);
     for model in &models {
         assert_eq!(model.source, ModelMetadataSource::ConservativeBuiltin);
         assert!(model.reasoning_effort_options.is_empty());

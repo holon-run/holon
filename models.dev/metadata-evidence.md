@@ -5,6 +5,41 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-10
+
+Pinned payload: SHA-256
+`8134896cbe6226b484d0833b5b0de4313fcb1d2eb489368c4fcbd8570faabf89`,
+6,905,277 bytes, sampled December 9, 2026 20:31 UTC, against main
+`ad0919ff3`. Pinned refresh (with `--supplement-path`): 10 drafted / 60
+retained / 1 removed / 139 deferred.
+
+**Retired route metadata — DeepSeek V4-Flash TokenHub routes
+(`tencent-tokenhub@{default,messages,responses}/deepseek/deepseek-v4-flash-0731`
+and `.../deepseek/deepseek-v4-flash`).** Retirement evidence: Tencent
+announcement 2496 (archived 2026-12-09) takes `deepseek-v4-flash-0731`
+offline on TokenHub from 2026-10-31 Beijing with auto-switch to the
+successor `deepseek-v4.1-flash`; the CloudBase notice (archived) mirrors the
+same retirement on 2026-11-02; the 12-09 archived Token Plan page reading
+records `deepseek/deepseek-v4-flash` and `deepseek/deepseek-v4-pro` leaving
+the listing 2026-12-10; the pinned upstream payload now omits
+`deepseek/deepseek-v4-flash` from both tencent endpoints while the pro ids
+remain. Coverage routes 583→577 (−6 retired); `metadata-review.json` drops
+the six stale baseline entries; the builtin snapshot regenerates without
+the two models, six route policies, two aliases, and preferred-route
+references; docs tables drop two tencent rows (434→432); `coverage --check`
+passes against the updated ledger.
+
+Declined / deferred metadata signals: the ten repeat drafted candidates and
+the kimi description drift repeat the 12-08/12-09 declined classes; the
+`openai/gpt-realtime-2.1` MissingUpstream removal is rejected a third time
+(the OpenAI API model index, re-verified 2026-12-09, still lists it);
+`dashscope/qwen4-35b-a3b` keeps its reviewed values (official Alibaba model
+card re-archived this cycle: 1M context, December 2026 release — consistent
+with the in-book entry, no field change); the ids absent upstream without a
+specific announcement (`deepseek-v4-flash-202605`,
+`deepseek-v4-pro-202606`, `deepseek/deepseek-v4-flash-vision-exp`) stay
+retained per the index-absence boundary.
+
 ## Incremental review: 2026-12-09
 
 Pinned payload: SHA-256

@@ -9,6 +9,54 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-10 incremental review
+
+The December 10 Beijing cycle pinned the live `models.dev` payload
+(SHA-256 `8134896cbe6226b484d0833b5b0de4313fcb1d2eb489368c4fcbd8570faabf89`,
+6,905,277 bytes, sampled **December 9, 2026 20:31 UTC**) against main
+`ad0919ff3`. The pinned refresh (with `--supplement-path`) reported 10 drafted,
+60 retained, 1 removed, 139 deferred.
+
+Two Tencent TokenHub retirements were adopted, resolving the 12-09
+scheduled-retirement follow-ups. **Retired:
+`tencent-tokenhub@{default,messages,responses}/deepseek/deepseek-v4-flash-0731`
+(3 routes) and `tencent-tokenhub@{default,messages,responses}/
+deepseek/deepseek-v4-flash` (3 routes).** The 0731 id is covered by Tencent
+announcement 2496 (archived this cycle in English and Chinese: TokenHub, ADP
+and CloudBase take `deepseek-v4-flash-0731` offline with auto-switch, from
+2026-10-31 Beijing on TokenHub and 2026-11-02 on CloudBase, successor
+`deepseek-v4.1-flash`), plus the upstream payload removal. The plain slash id
+`deepseek/deepseek-v4-flash` left the TokenHub listing on its announced
+2026-12-10 date (12-09 archived Token Plan page reading: both `deepseek/
+deepseek-v4-flash` and `deepseek/deepseek-v4-pro` leave the listing
+2026-12-10); today's pinned payload confirms the flash id is gone from both
+tencent endpoints while `deepseek/deepseek-v4-pro` and
+`deepseek-v4-pro-0813` remain listed, so the pro routes are retained and
+rechecked next cycle. The retirements drop the two models, their six route
+policies, aliases and preferred-route references from the builtin snapshot
+(−130 snapshot lines), `metadata-review.json` drops the six stale baseline
+entries (583→577 routes), and the docs tables drop the two tencent rows
+(434→432).
+
+Other signals, all deferred or declined: the ten repeat drafted candidates
+(3 macaron v1.1, 4 openai healthcare, stepfun step-5, and the volcengine
+internal dated ids aliasing already-routed models) again carry no new
+official listing evidence; the MissingUpstream removal of
+`openai/gpt-realtime-2.1` is rejected for the third consecutive cycle — the
+OpenAI API model index (re-verified December 9, 2026) still lists
+GPT-Realtime-2.1 and GPT-Realtime-2.1 mini; the kimi description drift
+repeats the 12-08/12-09 declined class and stays at HEAD. The upstream
+`deepseek-v4-flash-202605`, `deepseek-v4-pro-202606`, and
+`deepseek/deepseek-v4-flash-vision-exp` ids remain absent from the current
+listing without a specific offline announcement; per the established
+boundary, index absence alone is not retirement evidence and their routes
+are retained.
+
+Forward schedule unchanged: `hy3` 2026-12-30; Kimi K2.7 Code 2027-01-07;
+Tencent-side MiniMax-M2.7 already removed 2026-11-17; Moonshot K2 series
+end of December; the OpenAI Codex gpt-5.6-sol/terra picker auto-switch lands
+2026-12-23 (API-key sessions unaffected; no in-book openai-codex change).
+
 ## 2026-12-09 incremental review
 
 The December 9 Beijing cycle pinned the live `models.dev` payload

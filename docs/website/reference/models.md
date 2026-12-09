@@ -7,7 +7,7 @@ generated: auto-generated from holon source — do not edit directly
 # Supported Models
 
 Holon includes built-in configuration for **40 provider accounts**
-across **54 endpoints** and **434 models**.
+across **54 endpoints** and **432 models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -356,8 +356,6 @@ and capabilities.
 | `tencent-tokenhub` | `deepseek-v4.1-flash` | `tencent-tokenhub/deepseek-v4.1-flash` | — | — | ✅ | — |
 | `tencent-tokenhub` | `deepseek-v4.1-flash-1017` | `tencent-tokenhub/deepseek-v4.1-flash-1017` | — | — | ✅ | — |
 | `tencent-tokenhub` | `deepseek/deepseek-flash` | `tencent-tokenhub/deepseek/deepseek-flash` | — | — | ✅ | — |
-| `tencent-tokenhub` | `deepseek/deepseek-v4-flash` | `tencent-tokenhub/deepseek/deepseek-v4-flash` | — | — | ✅ | — |
-| `tencent-tokenhub` | `deepseek/deepseek-v4-flash-0731` | `tencent-tokenhub/deepseek/deepseek-v4-flash-0731` | — | — | ✅ | — |
 | `tencent-tokenhub` | `deepseek/deepseek-v4-flash-vision-exp` | `tencent-tokenhub/deepseek/deepseek-v4-flash-vision-exp` | — | — | ✅ | — |
 | `tencent-tokenhub` | `deepseek/deepseek-v4-pro` | `tencent-tokenhub/deepseek/deepseek-v4-pro` | — | — | ✅ | — |
 | `tencent-tokenhub` | `deepseek/deepseek-v4-pro-0813` | `tencent-tokenhub/deepseek/deepseek-v4-pro-0813` | — | — | ✅ | — |
