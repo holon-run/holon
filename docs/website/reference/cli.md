@@ -802,7 +802,7 @@ and `--retire-on-terminal true`. `--ttl` accepts positive durations with
 `ms`, `s`, `m`, `h`, or `d` suffixes (for example `500ms`, `30s`, `15m`, `2h`,
 `1d`); bare numbers are interpreted as seconds. Repeating `sub add` for the
 same agent, installation, event name, and canonical arguments is idempotent and
-returns `binding_id`, `installation_id`, `event_name`, `delivery_mode`,
+returns `binding_id`, `connector_id`, `event_name`, `delivery_mode`,
 `status`, `generation`, `start_position`, and `created`. Incoming subscription
 events are written to the agent's inbox and consumed with `holon inbox read`
 and `holon inbox ack`. `sub remove <BINDING_ID>` fences the binding generation

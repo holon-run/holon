@@ -41,7 +41,7 @@ pub(super) fn render(
             }
             grant.granted_tools.sort();
             grant.granted_events.sort();
-            let id = &grant.installation_id;
+            let id = &grant.connector_id;
             let manifest = schema::read_manifest(home, id).ok().flatten();
             let description = config.instances[id].description.as_deref().or_else(|| {
                 manifest
@@ -353,7 +353,7 @@ mod tests {
         let dir = home.join(CATALOG_ROOT).join(ID);
         fs::create_dir_all(&dir).unwrap();
         let manifest = json!({
-            "installation_id": ID,
+            "connector_id": ID,
             "transport": "stdio",
             "server_info": { "name": "probe", "version": "1.0" },
             "tools": entries(tools),

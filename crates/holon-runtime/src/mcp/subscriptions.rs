@@ -43,19 +43,19 @@ pub(crate) async fn add_subscription(
     let cfg = load_effective_mcp_config(host)?;
     let resolved = cfg.resolve_event_binding(
         agent_id,
-        request.installation_id.as_deref(),
+        request.connector_id.as_deref(),
         &request.event_name,
         &request.arguments,
     )?;
 
-    let installation_id = resolved.installation_id.clone();
+    let connector_id = resolved.installation_id.clone();
     let installation = resolved.installation.clone();
 
     // Connect and verify server capability + EventDescriptor + inputSchema
     // before admitting or modifying any inbox binding.
     let options = build_connect_options(
         &host.config().home_dir,
-        &installation_id,
+        &connector_id,
         &installation,
         host.inner.mcp_host.credential_lock.clone(),
     )
@@ -65,7 +65,7 @@ pub(crate) async fn add_subscription(
         let discovery = client.discover().await?;
         if !discovery.capabilities.events {
             return Err(McpHostError::UnsupportedCapability(format!(
-                "MCP installation '{installation_id}' does not advertise io.modelcontextprotocol/events"
+                "MCP installation '{connector_id}' does not advertise io.modelcontextprotocol/events"
             )));
         }
         let descriptor = find_event_descriptor(&mut client, &request.event_name).await?;
@@ -86,7 +86,7 @@ pub(crate) async fn add_subscription(
     let canonical_args_json = canonical_json_object(&request.arguments);
     let binding_id = mcp_subscription_binding_id(
         agent_id,
-        &installation_id,
+        &connector_id,
         &request.event_name,
         &canonical_args_json,
     );
@@ -112,7 +112,7 @@ pub(crate) async fn add_subscription(
     };
 
     let persisted_cfg = PersistedMcpSubscriptionConfig {
-        installation_id: installation_id.clone(),
+        connector_id: connector_id.clone(),
         event_name: request.event_name.clone(),
         arguments: request.arguments.clone(),
         delivery_mode: delivery_mode.clone(),
@@ -142,7 +142,7 @@ pub(crate) async fn add_subscription(
 
     Ok(McpSubscriptionAddResult {
         binding_id: ensured.binding.spec.binding_id,
-        installation_id,
+        connector_id,
         event_name: request.event_name,
         delivery_mode,
         status: ensured.binding.spec.status,
@@ -444,7 +444,7 @@ async fn run_poll_worker(
         if client.is_none() {
             let options = match build_connect_options(
                 &host.config().home_dir,
-                &sub_cfg.installation_id,
+                &sub_cfg.connector_id,
                 &installation,
                 host.inner.mcp_host.credential_lock.clone(),
             )
@@ -729,7 +729,7 @@ async fn run_stream_worker(
 
         let options = match build_connect_options(
             &host.config().home_dir,
-            &sub_cfg.installation_id,
+            &sub_cfg.connector_id,
             &installation,
             host.inner.mcp_host.credential_lock.clone(),
         )
@@ -1023,7 +1023,7 @@ fn authorize_subscription(
     let resolved = cfg
         .resolve_event_binding(
             agent_id,
-            Some(&subscription.installation_id),
+            Some(&subscription.connector_id),
             &subscription.event_name,
             &subscription.arguments,
         )
@@ -1092,7 +1092,7 @@ async fn commit_mcp_items(
 ) -> Result<CommitOutcome, CommitError> {
     let normalized: Vec<NormalizedEvent> = items
         .iter()
-        .map(|item| normalize_event_item(item, &subscription.installation_id, transport_kind))
+        .map(|item| normalize_event_item(item, &subscription.connector_id, transport_kind))
         .collect();
     let saw_terminal = normalized.iter().any(|ev| ev.terminal);
 
@@ -1221,7 +1221,7 @@ struct NormalizedEvent {
 
 fn normalize_event_item(
     item: &EventItem,
-    installation_id: &str,
+    connector_id: &str,
     transport_kind: &str,
 ) -> NormalizedEvent {
     let inbox_meta = item
@@ -1282,7 +1282,7 @@ fn normalize_event_item(
     let provenance = json!({
         "authority_class": "integration_signal",
         "kind": "mcp_event",
-        "installation_id": installation_id,
+        "connector_id": connector_id,
         "transport": transport_kind,
         "event_name": item.name,
         "terminal": terminal,
@@ -1290,7 +1290,7 @@ fn normalize_event_item(
 
     NormalizedEvent {
         external_event_id: (!item.event_id.trim().is_empty()).then(|| item.event_id.clone()),
-        source: format!("mcp:{installation_id}"),
+        source: format!("mcp:{connector_id}"),
         event_name: item.name.clone(),
         subject,
         group_key,
@@ -1530,9 +1530,9 @@ fn summary_from_binding(binding: InboxBinding) -> McpSubscriptionSummary {
     McpSubscriptionSummary {
         binding_id: binding.spec.binding_id,
         owner_agent_id: binding.spec.owner_agent_id,
-        installation_id: parsed
+        connector_id: parsed
             .as_ref()
-            .map(|p| p.installation_id.clone())
+            .map(|p| p.connector_id.clone())
             .unwrap_or_default(),
         event_name: parsed
             .as_ref()

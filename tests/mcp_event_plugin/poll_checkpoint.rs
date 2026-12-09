@@ -105,7 +105,7 @@ async fn exercise_nullable_checkpoint(explicit_null: bool) -> Result<()> {
             ))
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({
-                "installation_id": "scripted",
+                "connector_id": "scripted",
                 "event_name": "github.pr.checks",
                 "arguments": { "repo": "holon-run/holon" },
             }))
@@ -234,6 +234,13 @@ async fn exercise_nullable_checkpoint(explicit_null: bool) -> Result<()> {
     drop(request);
     drop(host);
     let restarted = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused")))?;
+    assert_eq!(
+        restarted
+            .mcp_subscription_status("default", id)
+            .await?
+            .connector_id,
+        "scripted"
+    );
     restarted.spawn_mcp_subscriptions();
     let first_after_restart = next_poll(&mut requests, Value::Null).await?;
     restarted.shutdown().await?;

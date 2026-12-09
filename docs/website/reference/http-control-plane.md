@@ -965,7 +965,7 @@ restricted by operator grants in `$HOLON_HOME/config.json` (fail closed).
 **`GET /api/control/agents/:id/inbox/subscriptions`** — List MCP inbox subscriptions
 
 Returns `{ "ok": true, "agent_id": "...", "items": [...] }` containing the
-agent's MCP event subscription bindings (`binding_id`, `installation_id`,
+agent's MCP event subscription bindings (`binding_id`, `connector_id`,
 `event_name`, `arguments`, `delivery_mode`, `status`, `generation`,
 `notify_policy`, `quiet_window_ms`, `max_hold_ms`, `retire_on_terminal`,
 `expires_at`, `remote_checkpoint`, `gap_detected`, `last_error`, `created_at`,
@@ -981,7 +981,7 @@ opens or resumes the subscription binding. Request body fields mirror
 ```json
 {
   "event_name": "example.events",
-  "installation_id": "team-events",
+  "connector_id": "team-events",
   "arguments": { "repo": "example/project" },
   "policy": "coalesced",
   "quiet_window_ms": 0,
@@ -992,11 +992,11 @@ opens or resumes the subscription binding. Request body fields mirror
 }
 ```
 
-Only `event_name` is required; `installation_id`, `arguments`, `policy`
+Only `event_name` is required; `connector_id`, `arguments`, `policy`
 (`coalesced` or `quiet`), `quiet_window_ms`, `max_hold_ms`, `delivery` (`auto`,
 `poll`, or `stream`), `retire_on_terminal` (default `true`), and `ttl_ms`
 (positive milliseconds) are optional. Returns `ok`, `agent_id`, `binding_id`,
-`installation_id`, `event_name`, `delivery_mode`, `status`, `generation`,
+`connector_id`, `event_name`, `delivery_mode`, `status`, `generation`,
 `start_position`, and `created`.
 
 **`GET /api/control/agents/:id/inbox/subscriptions/:binding_id`** — Get MCP subscription status
@@ -1013,18 +1013,18 @@ Bumps the binding `generation`, cancels armed wait claims, marks the binding
 **`GET /api/control/agents/:id/mcp/installations`** — List granted MCP installations
 
 Returns enabled MCP installations for which the target agent holds at least one
-event or tool grant (`ok`, `agent_id`, and `items` with `installation_id`,
+event or tool grant (`ok`, `agent_id`, and `items` with `connector_id`,
 `transport`, `has_credential_profile`, `granted_events`, and `granted_tools`).
 Raw URLs and credentials are never returned.
 
-**`GET /api/control/agents/:id/mcp/installations/:installation_id/tools`** — List granted MCP tools
+**`GET /api/control/agents/:id/mcp/connectors/:connector_id/tools`** — List granted MCP tools
 
 Connects to the granted installation through the host, discovers available
 tools, and returns only tools allowed by the agent's grant (`ok`, `agent_id`,
-`installation_id`, and `tools` with `name`, `title`, `description`,
+`connector_id`, and `tools` with `name`, `title`, `description`,
 `input_schema`, and `output_schema`).
 
-**`POST /api/control/agents/:id/mcp/installations/:installation_id/tools/call`** — Invoke granted MCP tool
+**`POST /api/control/agents/:id/mcp/connectors/:connector_id/tools/call`** — Invoke granted MCP tool
 
 Proxies one granted tool call through the host using the installation's bound
 credential profile. Request body:
@@ -1037,7 +1037,7 @@ credential profile. Request body:
 ```
 
 `arguments` is optional and must be a JSON object when provided. Returns `ok`,
-`agent_id`, `installation_id`, `tool_name`, `is_error`, `content`, and optional
+`agent_id`, `connector_id`, `tool_name`, `is_error`, `content`, and optional
 `structured_content` and `meta`.
 
 Common error responses across the MCP subscription and tool endpoints:

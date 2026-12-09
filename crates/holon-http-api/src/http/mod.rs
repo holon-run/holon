@@ -735,11 +735,11 @@ pub fn router(state: AppState) -> Router {
             get(mcp::installations_list),
         )
         .route(
-            "/control/agents/{agent_id}/mcp/installations/{installation_id}/tools",
+            "/control/agents/{agent_id}/mcp/connectors/{connector_id}/tools",
             get(mcp::tools_list),
         )
         .route(
-            "/control/agents/{agent_id}/mcp/installations/{installation_id}/tools/call",
+            "/control/agents/{agent_id}/mcp/connectors/{connector_id}/tools/call",
             post(mcp::tools_call),
         )
         .route(

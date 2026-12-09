@@ -688,7 +688,7 @@ Agent。Agent 子进程只能访问自己的收件箱，且 `webhook` 子命令�
 `--delivery auto`（优先选择 `stream`，否则使用 `poll`）与 `--retire-on-terminal true`。
 `--ttl` 接受带 `ms`、`s`、`m`、`h` 或 `d` 后缀的正时长（例如 `500ms`、`30s`、
 `15m`、`2h`、`1d`）；不带后缀的数字按秒解释。对同一 Agent、installation、事件名与
-规范化参数重复执行 `sub add` 具有幂等性，返回 `binding_id`、`installation_id`、
+规范化参数重复执行 `sub add` 具有幂等性，返回 `binding_id`、`connector_id`、
 `event_name`、`delivery_mode`、`status`、`generation`、`start_position` 与 `created`。
 订阅收到的事件会写入 Agent 的收件箱，可通过 `holon inbox read` 与 `holon inbox ack`
 消费。`sub remove <BINDING_ID>` 会先围栏保护 binding 的 `generation` 并取消已就绪的

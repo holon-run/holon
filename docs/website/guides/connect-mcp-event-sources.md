@@ -291,7 +291,7 @@ holon connector tools team-events --agent main
 `holon config connector show` returns `{instance, bindings}` with the instance
 summary and each binding row (`agent_id`, `tools`, and
 `events[{event_name, allowed_argument_keys, allowed_delivery}]`).
-`holon connector list` returns bound connector metadata (`installation_id`,
+`holon connector list` returns bound connector metadata (`connector_id`,
 `transport`, `has_credential_profile`, `granted_events`, `granted_tools`)
 without exposing raw URLs or credentials. `holon connector tools` connects to
 `team-events` through the host and filters the discovered tool list to the

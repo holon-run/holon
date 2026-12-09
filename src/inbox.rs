@@ -162,8 +162,8 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
                 "event_name": event_name,
                 "arguments": Value::Object(arguments),
             });
-            if let Some(installation_id) = connector {
-                body["installation_id"] = json!(installation_id);
+            if let Some(connector_id) = connector {
+                body["connector_id"] = json!(connector_id);
             }
             if let Some(policy) = policy {
                 body["policy"] = match policy {

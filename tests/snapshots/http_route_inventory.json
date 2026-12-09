@@ -1395,13 +1395,18 @@
   },
   {
     "method": "get",
-    "path": "/api/control/agents/{agent_id}/mcp/installations",
-    "handler": "installations_list",
-    "operation_id": "listAgentMcpInstallations",
+    "path": "/api/control/agents/{agent_id}/mcp/connectors/{connector_id}/tools",
+    "handler": "tools_list",
+    "operation_id": "listAgentMcpTools",
     "tag": "control",
     "parameters": [
       {
         "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "connector_id",
         "location": "path",
         "required": true
       }
@@ -1417,18 +1422,13 @@
   },
   {
     "method": "get",
-    "path": "/api/control/agents/{agent_id}/mcp/installations/{installation_id}/tools",
-    "handler": "tools_list",
-    "operation_id": "listAgentMcpTools",
+    "path": "/api/control/agents/{agent_id}/mcp/installations",
+    "handler": "installations_list",
+    "operation_id": "listAgentMcpInstallations",
     "tag": "control",
     "parameters": [
       {
         "name": "agent_id",
-        "location": "path",
-        "required": true
-      },
-      {
-        "name": "installation_id",
         "location": "path",
         "required": true
       }
@@ -2751,7 +2751,7 @@
   },
   {
     "method": "post",
-    "path": "/api/control/agents/{agent_id}/mcp/installations/{installation_id}/tools/call",
+    "path": "/api/control/agents/{agent_id}/mcp/connectors/{connector_id}/tools/call",
     "handler": "tools_call",
     "operation_id": "callAgentMcpTool",
     "tag": "control",
@@ -2762,7 +2762,7 @@
         "required": true
       },
       {
-        "name": "installation_id",
+        "name": "connector_id",
         "location": "path",
         "required": true
       }

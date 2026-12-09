@@ -119,13 +119,13 @@ pub struct McpToolSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct McpToolListResult {
-    pub installation_id: String,
+    pub connector_id: String,
     pub tools: Vec<McpToolSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct McpToolCallOutcome {
-    pub installation_id: String,
+    pub connector_id: String,
     pub tool_name: String,
     pub is_error: bool,
     pub content: Vec<Value>,
@@ -155,7 +155,7 @@ pub enum McpDeliveryPreference {
 pub struct McpSubscriptionAddRequest {
     pub event_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub installation_id: Option<String>,
+    pub connector_id: Option<String>,
     #[serde(default)]
     pub arguments: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,7 +176,7 @@ pub struct McpSubscriptionAddRequest {
 pub struct McpSubscriptionSummary {
     pub binding_id: String,
     pub owner_agent_id: String,
-    pub installation_id: String,
+    pub connector_id: String,
     pub event_name: String,
     pub arguments: Map<String, Value>,
     pub delivery_mode: String,
@@ -200,7 +200,7 @@ pub struct McpSubscriptionSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct McpSubscriptionAddResult {
     pub binding_id: String,
-    pub installation_id: String,
+    pub connector_id: String,
     pub event_name: String,
     pub delivery_mode: String,
     pub status: BindingStatus,
@@ -219,7 +219,7 @@ pub struct McpSubscriptionRemoveResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PersistedMcpSubscriptionConfig {
-    pub installation_id: String,
+    pub connector_id: String,
     pub event_name: String,
     #[serde(default)]
     pub arguments: Map<String, Value>,
@@ -333,22 +333,22 @@ impl RuntimeHost {
     pub async fn mcp_list_tools(
         &self,
         agent_id: &str,
-        installation_id: &str,
+        connector_id: &str,
     ) -> Result<McpToolListResult, McpHostError> {
-        tools::list_tools(self, agent_id, installation_id).await
+        tools::list_tools(self, agent_id, connector_id).await
     }
 
     pub async fn mcp_call_tool(
         &self,
         agent_id: &str,
-        installation_id: &str,
+        connector_id: &str,
         tool_name: &str,
         arguments: Option<Value>,
     ) -> Result<McpToolCallOutcome, McpHostError> {
         crate::ids::validate_agent_id_format(agent_id)
             .map_err(|error| McpHostError::InvalidArguments(error.to_string()))?;
         let mut outcome =
-            tools::call_tool(self, agent_id, installation_id, tool_name, arguments).await?;
+            tools::call_tool(self, agent_id, connector_id, tool_name, arguments).await?;
         images::save_image_content(&self.agent_data_dir(agent_id), &mut outcome.content)?;
         Ok(outcome)
     }

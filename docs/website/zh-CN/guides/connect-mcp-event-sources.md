@@ -184,7 +184,7 @@ holon connector list --agent main
 holon connector tools team-events --agent main
 ```
 
-`holon config connector show` 返回 `{instance, bindings}`，包含实例摘要与每条绑定行（`agent_id`、`tools` 以及 `events[{event_name, allowed_argument_keys, allowed_delivery}]`）。`holon connector list` 返回已绑定连接器的元数据（`installation_id`、`transport`、`has_credential_profile`、`granted_events`、`granted_tools`），不暴露原始 URL 或凭据。`holon connector tools` 通过宿主连接 `team-events`，并将发现的工具列表过滤为该 Agent 已绑定的工具（`lookup_item`）。
+`holon config connector show` 返回 `{instance, bindings}`，包含实例摘要与每条绑定行（`agent_id`、`tools` 以及 `events[{event_name, allowed_argument_keys, allowed_delivery}]`）。`holon connector list` 返回已绑定连接器的元数据（`connector_id`、`transport`、`has_credential_profile`、`granted_events`、`granted_tools`），不暴露原始 URL 或凭据。`holon connector tools` 通过宿主连接 `team-events`，并将发现的工具列表过滤为该 Agent 已绑定的工具（`lookup_item`）。
 
 ## 4. 订阅事件
 

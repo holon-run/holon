@@ -36,7 +36,7 @@ struct ServerInfo {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Manifest {
-    pub(crate) installation_id: String,
+    pub(crate) connector_id: String,
     transport: String,
     server_info: Option<ServerInfo>,
     pub(crate) tools: Vec<Entry>,
@@ -97,7 +97,7 @@ pub(crate) fn read_manifest(home: &Path, id: &str) -> Result<Option<Manifest>> {
         Err(error) => return Err(error.into()),
     };
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
-    ensure!(manifest.installation_id == id, "MCP manifest ID mismatch");
+    ensure!(manifest.connector_id == id, "MCP manifest ID mismatch");
     ensure!(
         manifest
             .tools
@@ -190,7 +190,7 @@ pub(crate) fn render_index<'a>(
     if let Some(description) = description {
         let _ = writeln!(index, "\n{}", code(description));
     }
-    index.push_str("\nRead the schema before calling `holon mcp call <installation_id> <tool_name> --args-stdin`.\n");
+    index.push_str("\nRead the schema before calling `holon connector call <connector_id> <tool_name> --args-stdin`.\n");
     for (kind, entries) in [
         ("tools", tools.into_iter().collect::<Vec<_>>()),
         ("events", events.into_iter().collect()),
@@ -392,7 +392,7 @@ fn write_catalog(
         (Vec::new(), EventsState::NotEnumerated)
     };
     let manifest = Manifest {
-        installation_id: id.into(),
+        connector_id: id.into(),
         transport: transport.into(),
         server_info,
         tools,
@@ -548,7 +548,7 @@ mod tests {
         )
         .unwrap();
         let manifest = Manifest {
-            installation_id: id.into(),
+            connector_id: id.into(),
             transport: "stdio".into(),
             server_info: None,
             tools,

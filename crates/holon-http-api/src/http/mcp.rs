@@ -34,7 +34,7 @@ fn mcp_error(error: McpHostError) -> (StatusCode, Json<Value>) {
             StatusCode::CONFLICT,
             HttpErrorEnvelope::new(
                 "ambiguous_source",
-                format!("multiple granted MCP installations offer event '{event_name}'; specify installation_id"),
+                format!("multiple granted MCP installations offer event '{event_name}'; specify connector_id"),
             )
             .extension("event_name", event_name)
             .extension("candidates", candidates),
@@ -233,13 +233,13 @@ pub(super) async fn installations_list(
 
 pub(super) async fn tools_list(
     State(state): State<Arc<AppState>>,
-    Path((agent_id, installation_id)): Path<(String, String)>,
+    Path((agent_id, connector_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> HttpResult<Json<McpToolListResponse>> {
     authorize_inbox_target(&headers, &state, &agent_id)?;
     let result = state
         .host
-        .mcp_list_tools(&agent_id, &installation_id)
+        .mcp_list_tools(&agent_id, &connector_id)
         .await
         .map_err(mcp_error)?;
     Ok(Json(McpToolListResponse {
@@ -251,7 +251,7 @@ pub(super) async fn tools_list(
 
 pub(super) async fn tools_call(
     State(state): State<Arc<AppState>>,
-    Path((agent_id, installation_id)): Path<(String, String)>,
+    Path((agent_id, connector_id)): Path<(String, String)>,
     headers: HeaderMap,
     ApiJson(request): ApiJson<McpToolCallRequest>,
 ) -> HttpResult<Json<McpToolCallResponse>> {
@@ -260,7 +260,7 @@ pub(super) async fn tools_call(
         .host
         .mcp_call_tool(
             &agent_id,
-            &installation_id,
+            &connector_id,
             &request.tool_name,
             request.arguments,
         )

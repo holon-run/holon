@@ -56,7 +56,7 @@ without introducing a second asynchronous task scheduler into `holon-runtime`:
 | :--- | :--- | :--- |
 | **Inbound Event Stream** | `io.modelcontextprotocol/events` (`events/list`, `events/poll`, `events/stream`, optional signed `events/subscribe`) | Host-driven background intake through embedded `uxc::mcp` into `inbox.db` (`BindingKind::McpSubscription`). Zero LLM turns on intake; wakes are gated by `holon-inbox`. |
 | **Context Query & Outbound Reply** | Standard MCP `tools/list` & `tools/call` (e.g. `get_message_context`, `save_attachment`, `read_message_body`, `send_reply`) | Invoked on demand after an agent wakes via **`holon mcp <tools|call>`**, proxied by `RuntimeHost` through `uxc::mcp::McpClient::call_tool` (following [Prompt Single-Owner Architecture and Tool Surface Convergence](./prompt-ownership-and-tool-surface-convergence.md) so low-frequency adapter tools do not bloat standing `tools[]`, and requiring no standalone `uxc` binary on the host). |
-| **One-Shot Long RPC Jobs (`MCP Tasks`)** | `io.modelcontextprotocol/tasks` | **Out of scope for `holon-runtime` core.** Standing/ephemeral event watching (including PR CI rollup) uses `MCP Events` + `holon-inbox`; occasional slow `holon mcp call` invocations run inside Holon's existing background `ExecCommand` + `WaitFor(wake = "task_result")`. |
+| **One-Shot Long RPC Jobs (`MCP Tasks`)** | `io.modelcontextprotocol/tasks` | **Out of scope for `holon-runtime` core.** Standing/ephemeral event watching (including PR CI rollup) uses `MCP Events` + `holon-inbox`; occasional slow `holon connector call` invocations run inside Holon's existing background `ExecCommand` + `WaitFor(wake = "task_result")`. |
 
 ---
 
@@ -89,7 +89,7 @@ spawning a `uxc` CLI wrapper or requiring the `uxc` background daemon:
 | :--- | :--- | :--- |
 | **Credential storage & configuration UX** | **Holon (`$HOLON_HOME/credentials.json`, Holon CLI & Web GUI)** | Keeps `$HOLON_HOME` completely self-contained for Docker volumes, multi-instance isolation, and single-binary installs where `uxc` CLI is absent. Extends `holon-config` `credentials.json` to support multi-field secrets and OAuth2 token/refresh state alongside LLM and web-provider profiles. |
 | **Protocol signing & OAuth2 token refresh execution** | **Embedded `uxc` library (via host `CredentialProvider` callback)** | Reuses `uxc`'s battle-tested HTTP auth headers, request signers, child env template materialization, and OAuth2 refresh flow in memory; refreshed token state is persisted back to `$HOLON_HOME/credentials.json` through Holon's callback—never touching `~/.uxc/` and eliminating refresh-token split-brain across inbound `events/*` and outbound `tools/call`. |
-| **Plugin installation, credential binding & per-agent grants** | **Holon Control Plane** | Operators register trusted plugin installations, bind an installation to a named Holon credential profile, and grant concrete `(agent_id, installation_id, allowed_events, allowed_arguments, allowed_tools)` scopes. |
+| **Plugin installation, credential binding & per-agent grants** | **Holon Control Plane** | Operators register trusted plugin installations, bind an installation to a named Holon credential profile, and grant concrete `(agent_id, connector_id, allowed_events, allowed_arguments, allowed_tools)` scopes. |
 
 Agent subprocesses (`HOLON_CALLER_*`) interact only with `RuntimeHost` over
 local HTTP:
@@ -139,11 +139,11 @@ operator grant)** tuples:
 - **Zero matches**: return `source_unavailable`.
 - **Exactly one match**: bind automatically.
 - **Multiple matches** (e.g. `github-work` and `github-personal` both grant the
-  event): return `ambiguous_source` listing safe candidate `installation_id`
+  event): return `ambiguous_source` listing safe candidate `connector_id`
   handles without opening network delivery—never pick an implicit install-order
   winner, fail over silently, or fan out implicitly.
 
-Repeating the identical `(owner_agent_id, installation_id, event_name, canonical_arguments)`
+Repeating the identical `(owner_agent_id, connector_id, event_name, canonical_arguments)`
 subscription while active is idempotent and returns the existing `InboxBinding`
 and its `position`. Regrants or incompatible schema changes fence the previous
 `inbox_bindings.generation`.
@@ -247,8 +247,8 @@ only shifts its embedded doc char counts; the model tool inventory stays
 unchanged):
 
 - **Inbound event subscriptions (`holon inbox sub`)**:
-  - `holon inbox sub add <event_name> [--installation <id>] [--arg key=value]... [--args-json <json>] [--policy coalesced|quiet] [--quiet-window-ms <ms>] [--max-hold-ms <ms>] [--retire-on-terminal <true|false>] [--ttl <dur>] [--agent <id>]`
-    Validates grant + schema, opens intake, and returns `{ binding_id, installation_id, status: "opening" | "active", start_position }`.
+  - `holon inbox sub add <event_name> [--connector <connector_id>] [--arg key=value]... [--args-json <json>] [--policy coalesced|quiet] [--quiet-window-ms <ms>] [--max-hold-ms <ms>] [--retire-on-terminal <true|false>] [--ttl <dur>] [--agent <id>]`
+    Validates grant + schema, opens intake, and returns `{ binding_id, connector_id, status: "opening" | "active", start_position }`.
     The `start_position` captured before intake opens is an Inbox read cursor,
     not a `WaitFor` argument.
   - `holon inbox sub list [--agent <id>]`
@@ -257,9 +257,9 @@ unchanged):
     Fences `inbox_bindings.generation` **before** stopping the worker or
     calling remote unsubscribe so cleanup retries never re-admit late events.
 - **On-demand context & outbound reply tools (`holon mcp`)**:
-  - `holon mcp tools <installation_id> [--agent <id>]` — lists granted tools and
+  - `holon connector tools <connector_id> [--agent <id>]` — lists granted tools and
     input schemas on the plugin installation.
-  - `holon mcp call <installation_id> <tool_name> [--arg key=value]... [--args-json <json>] [--args-stdin] [--agent <id>]` —
+  - `holon connector call <connector_id> <tool_name> [--arg key=value]... [--args-json <json>] [--args-stdin] [--agent <id>]` —
     executes `McpClient::call_tool` inside `RuntimeHost` using the installation's
     bound `$HOLON_HOME/credentials.json` profile after verifying the caller's
     grant.
@@ -352,7 +352,7 @@ not_enumerated`:
   **outside the runtime session pool** and enumerates `events/list` when the
   server declares the capability. Existing installations can rebuild their
   catalogs by running `sync`; `holon config connector remove` deletes both
-  the current cache and any legacy `$HOLON_HOME/mcp/<installation_id>/` cache.
+  the current cache and any legacy `$HOLON_HOME/mcp/<connector_id>/` cache.
 - Runtime self-heal maintains **tools only** and never opens extra connections
   for events. Pooled sessions refresh through the pool (so `list_changed`
   invalidation applies, compared by digest); non-pooled calls materialize only
@@ -404,9 +404,9 @@ decoded into `$AGENT_HOME/tmp/mcp-<uuid>.<ext>` and replaced with
 
 | Case | Required Behavior |
 | :--- | :--- |
-| **Capability & grant enforcement** | Server without `io.modelcontextprotocol/events` is rejected on event ops without calling `events/*`; ungranted `repo`, ungranted tool, or ungranted `installation_id` fails closed with zero network traffic to upstream. |
-| **Self-contained `$HOLON_HOME` credentials** | Embedded `uxc::mcp` never reads or creates `~/.uxc/`; OAuth token refreshes persist atomically into `$HOLON_HOME/credentials.json` and are shared across `events/*` and `holon mcp call`; agent subprocess environments never contain raw plugin secrets. |
-| **Overlapping installations** | Two granted installations offering the same `event_name` return `ambiguous_source` with candidate handles when `--installation` is omitted; explicit `--installation` binds deterministically. |
+| **Capability & grant enforcement** | Server without `io.modelcontextprotocol/events` is rejected on event ops without calling `events/*`; ungranted `repo`, ungranted tool, or ungranted `connector_id` fails closed with zero network traffic to upstream. |
+| **Self-contained `$HOLON_HOME` credentials** | Embedded `uxc::mcp` never reads or creates `~/.uxc/`; OAuth token refreshes persist atomically into `$HOLON_HOME/credentials.json` and are shared across `events/*` and `holon connector call`; agent subprocess environments never contain raw plugin secrets. |
+| **Overlapping installations** | Two granted installations offering the same `event_name` return `ambiguous_source` with candidate handles when `--connector` is omitted; explicit `--connector` binds deterministically. |
 | **Atomic `poll` page + checkpoint** | The host commits all page entries, checkpoint changes, and successful health transitions in one `inbox.db` transaction after validating current binding generation, status, and authorization. A rejected page or failed commit preserves the checkpoint and cannot mark the binding healthy; `truncated = true` sets `gap_detected = 1`. |
 | **Wake-gate hints & terminal auto-retire** | `_meta` `record_only` / `windowed` / `immediate` drive `inbox_agent_state` watermarks without overriding `Quiet` policy or owner scope; `lifecycle.terminal == true` commits the final event, wakes/matches once, and stops further polling. |
 | **Clean child lifecycle & credential safety** | Removing a `Stdio` subscription or shutting down `RuntimeHost` closes and reaps child processes within `McpTimeouts::close`; `McpError` and binding `last_error` never leak credential secrets or raw auth headers. |

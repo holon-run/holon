@@ -184,7 +184,7 @@ async fn subscription_wakes_waiting_work_items(reasons: &'static [&'static str])
             .post(format!("{inbox}/subscriptions"))
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({
-                "installation_id": "github-work",
+                "connector_id": "github-work",
                 "event_name": "github.pr.checks",
                 "arguments": { "repo": "holon-run/holon" },
                 "retire_on_terminal": true
