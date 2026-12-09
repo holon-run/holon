@@ -598,12 +598,18 @@ fn classify_log_source(
     }
 }
 
+fn pid_may_belong_to_live_daemon(pid: u32) -> bool {
+    // Match the lifecycle probe: this process cannot be another daemon,
+    // even if it reused the previous daemon's PID 1 after a restart (#4468).
+    pid != std::process::id() && pid_is_alive(pid)
+}
+
 fn no_live_pid_file(path: &Path) -> bool {
     match fs::read_to_string(path) {
         Ok(value) => value
             .trim()
             .parse::<u32>()
-            .is_ok_and(|pid| pid != 0 && !pid_is_alive(pid)),
+            .is_ok_and(|pid| pid != 0 && !pid_may_belong_to_live_daemon(pid)),
         Err(error) => error.kind() == ErrorKind::NotFound,
     }
 }
@@ -623,7 +629,7 @@ async fn observe_log_source(
     ) && metadata.as_ref().is_ok_and(|record| {
         record
             .as_ref()
-            .is_none_or(|record| !pid_is_alive(record.pid))
+            .is_none_or(|record| !pid_may_belong_to_live_daemon(record.pid))
     }) && no_live_pid_file(&paths.pid_path);
     let metadata = metadata.ok().flatten();
     let source = classify_log_source(&probe, metadata.as_ref(), offline_files_clear);

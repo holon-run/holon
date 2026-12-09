@@ -190,10 +190,20 @@ cargo run -- daemon logs
 
 `daemon logs` is the stable local inspection surface for:
 
-- `run/daemon.log`
+- the source of daemon logs and, when available, a bounded tail of `run/daemon.log`
 - recent startup failure summary
 - recent shutdown failure summary
 - persisted runtime metadata and last-failure paths
+
+The log source is also available as `log_source` in JSON output:
+
+| Source | Meaning |
+| --- | --- |
+| `managed` | The current daemon uses the canonical log sink. |
+| `unmanaged` | The current daemon inherits stdout/stderr. Read output from the launcher (for example, `docker logs` or `journalctl`), not `run/daemon.log`. |
+| `stale` | The current daemon uses the canonical sink, but the canonical log predates it. The old tail is not shown. |
+| `unknown` | The current log source or daemon state could not be verified. No tail is shown. |
+| `history` | No daemon was running at inspection time. Any canonical tail and log health shown are historical. |
 
 Use it when:
 

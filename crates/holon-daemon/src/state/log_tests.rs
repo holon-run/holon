@@ -184,3 +184,34 @@ async fn daemon_logs_do_not_promote_legacy_missing_corrupt_or_replaced_metadata(
     assert_eq!(history.log_source, DaemonLogSource::History);
     assert_eq!(history.tail, ["previous run"]);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn logs_show_history_when_run_files_record_the_caller_pid() {
+    // After a container restart the CLI may now occupy the previous daemon's PID 1.
+    // Test each run file independently as well as the usual case with both files.
+    let pid = std::process::id();
+    for (has_metadata, has_pid_file) in [(true, false), (false, true), (true, true)] {
+        let config = test_config();
+        let paths = daemon_paths(&config);
+        fs::create_dir_all(config.run_dir()).unwrap();
+        let previous = service_metadata(&config, pid);
+        if has_metadata {
+            publish(&paths, &previous);
+        }
+        if has_pid_file {
+            fs::write(&paths.pid_path, format!("{pid}\n")).unwrap();
+        }
+        fs::write(&paths.log_path, "older line\nprevious run\n").unwrap();
+        health(&paths, &previous);
+
+        let view = daemon_logs(&config, 1).await.unwrap();
+        assert_eq!(
+            view.log_source,
+            DaemonLogSource::History,
+            "metadata={has_metadata}, pid_file={has_pid_file}"
+        );
+        assert_eq!(view.tail, ["previous run"]);
+        assert_eq!(view.log_health.unwrap().dropped_bytes, 17);
+    }
+}
