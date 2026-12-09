@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::diagnostics::{ReaderPoolEvent, ReaderPoolOutcome, ReaderPoolRole, StorageDiagnostics};
+use crate::read_block::{record_checkout_failure, ReadOrigin};
 
 /// Waiting time for one read entry to acquire a lease.
 ///
@@ -24,17 +25,23 @@ pub(super) struct CheckoutObservation {
 struct CheckoutState {
     diagnostics: &'static StorageDiagnostics,
     role: ReaderPoolRole,
+    origin: ReadOrigin,
     started: Instant,
     finished: AtomicBool,
 }
 
 impl CheckoutObservation {
-    pub(super) fn start(diagnostics: &'static StorageDiagnostics, role: ReaderPoolRole) -> Self {
+    pub(super) fn start(
+        diagnostics: &'static StorageDiagnostics,
+        role: ReaderPoolRole,
+        origin: ReadOrigin,
+    ) -> Self {
         (diagnostics.reader_pool)(role, ReaderPoolEvent::CheckoutStarted);
         Self {
             state: Arc::new(CheckoutState {
                 diagnostics,
                 role,
+                origin,
                 started: Instant::now(),
                 finished: AtomicBool::new(false),
             }),
@@ -59,13 +66,12 @@ impl CheckoutState {
         {
             return;
         }
+        let elapsed = self.started.elapsed();
         (self.diagnostics.reader_pool)(
             self.role,
-            ReaderPoolEvent::CheckoutFinished {
-                elapsed: self.started.elapsed(),
-                outcome,
-            },
+            ReaderPoolEvent::CheckoutFinished { elapsed, outcome },
         );
+        record_checkout_failure(self.origin, self.role, outcome, elapsed);
     }
 }
 

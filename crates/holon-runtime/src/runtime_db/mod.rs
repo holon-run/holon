@@ -727,28 +727,39 @@ impl RuntimeDb {
     /// synchronous storage read on an async worker. The block runs on the
     /// blocking pool under one absolute read deadline; SQL execution is
     /// cancelled at the deadline through the scoped-read progress hook.
-    pub async fn read_block<T, F>(
+    #[track_caller]
+    pub fn read_block<T, F>(
         &self,
         label: &'static str,
         budget: Duration,
         read: F,
-    ) -> Result<T>
+    ) -> impl std::future::Future<Output = Result<T>> + Send
     where
         T: Send + 'static,
         F: FnOnce() -> Result<T> + Send + 'static,
     {
-        read_block::run_blocking(label, budget, read).await
+        read_block::run_blocking(label, budget, read)
     }
 
     pub(crate) async fn with_read_async<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        // `#[track_caller]` is a no-op on async functions, so async reads carry
-        // no call site; slow blocks still report elapsed time and SQL text.
         self.readers
             .with_read_async_at(read_block::ReadOrigin::UNKNOWN, f)
             .await
+    }
+
+    // Capture the call site before crossing the async and blocking boundaries.
+    #[track_caller]
+    pub(crate) fn with_read_async_labeled<T: Send + 'static>(
+        &self,
+        label: &'static str,
+        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> impl std::future::Future<Output = Result<T>> + Send + '_ {
+        let origin =
+            read_block::ReadOrigin::from_location(std::panic::Location::caller()).with_label(label);
+        self.readers.with_read_async_at(origin, f)
     }
 
     #[cfg(any(test, feature = "http-test-support"))]

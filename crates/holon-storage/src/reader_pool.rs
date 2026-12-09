@@ -244,6 +244,7 @@ impl RuntimeDbReaderPool {
         let checkout = CheckoutObservation::start(
             self.shared.control.writer.diagnostics,
             self.shared.control.role(),
+            read_block::ReadOrigin::UNKNOWN,
         );
         let scope = self.effective_scope();
         for _ in 0..capacity {
@@ -441,9 +442,11 @@ impl RuntimeDbReaderPool {
         origin: read_block::ReadOrigin,
         f: impl FnOnce(&mut Connection) -> Result<T>,
     ) -> Result<T> {
+        let origin = origin.inherit_label();
         let checkout = CheckoutObservation::start(
             self.shared.control.writer.diagnostics,
             self.shared.control.role(),
+            origin,
         );
         self.read_until_observed(deadline, scope, origin, f, &checkout)
     }
@@ -506,10 +509,15 @@ impl RuntimeDbReaderPool {
                 .writer
                 .diagnostics
                 .start(StorageStage::ReaderOperation);
-            let _origin = read_block::ReadContextGuard::enter_origin(origin);
+            let _context = read_block::ReadContextGuard::enter(origin, Some(control.role()));
             f(lease.connection.connection.as_mut().expect("live reader"))
         };
-        read_block::record_read_block(origin, checkout_elapsed, operation_started.elapsed());
+        read_block::record_read_block(
+            origin,
+            control.role(),
+            checkout_elapsed,
+            operation_started.elapsed(),
+        );
         // Cleanup SQL must not inherit the operation's expired/cancelled hook.
         lease.clear_progress_handler();
         if result.as_ref().err().is_some_and(is_broken_error) {
@@ -552,6 +560,7 @@ impl RuntimeDbReaderPool {
         origin: read_block::ReadOrigin,
         f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        let origin = origin.inherit_label();
         let admission = self
             .shared
             .control
@@ -568,6 +577,7 @@ impl RuntimeDbReaderPool {
         let checkout = CheckoutObservation::start(
             self.shared.control.writer.diagnostics,
             self.shared.control.role(),
+            origin,
         );
         self.shared.control.ensure_protected()?;
         self.check_scope_observed(&scope, &checkout)?;

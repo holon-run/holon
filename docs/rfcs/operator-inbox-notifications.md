@@ -28,3 +28,9 @@ Both reads use control-plane authentication, return `Cache-Control: no-store`,
 and sort newest first with a stable ID tiebreaker. Viewing a target or
 admitting an unrelated prompt does not count as acting on a wait. The inbox
 does not add an intervention endpoint or change the rules for matching input.
+
+Wait notifications use the trusted operator principal of the turn's triggering
+message, then the recorded WorkItem owner. If neither is known, the wait falls
+back to local control, not to remote users. Other prompts admitted in the same
+turn do not hide the wait or change its recipient. Existing wait validity,
+visibility and notification deduplication rules still apply.
