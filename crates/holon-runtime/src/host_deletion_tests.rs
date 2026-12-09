@@ -1635,3 +1635,811 @@ async fn operator_delete_status_reads_private_agent_job_after_supervision_ends()
         Err(PublicAgentError::Private { .. })
     ));
 }
+
+fn queue_pending_artifact(
+    host: &RuntimeHost,
+    agent_id: &str,
+    relative_path: &str,
+) -> Result<()> {
+    host.runtime_db().connection()?.execute(
+        "INSERT INTO pending_artifact_deletions (agent_id, relative_path, created_at)
+         VALUES (?1, ?2, ?3)",
+        rusqlite::params![agent_id, relative_path, Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+fn write_agent_home_file(
+    host: &RuntimeHost,
+    agent_id: &str,
+    relative_path: &str,
+    contents: &str,
+) -> Result<()> {
+    let target = host
+        .agent_storage(agent_id)?
+        .data_dir()
+        .to_path_buf()
+        .join(relative_path);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(target, contents)?;
+    Ok(())
+}
+
+fn pending_artifact_count(db: &crate::runtime_db::RuntimeDb, agent_id: &str) -> i64 {
+    db.connection()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM pending_artifact_deletions WHERE agent_id = ?1",
+            [agent_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn owned_deletion_test_agent(host: &RuntimeHost, agent_id: &str) -> Result<()> {
+    let agent = AgentIdentityRecord::new(
+        agent_id,
+        AgentKind::Default,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    host.append_agent_identity(&agent)?;
+    host.runtime_db().agent_identities().upsert(&agent)?;
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+fn seed_stale_dispatch_order(tx: &rusqlite::Transaction<'_>, agent_id: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO queue_dispatch_order (
+            agent_id, message_id, created_at, task_rejoin, operator_barrier,
+            operator_label, result_scanner
+         ) VALUES (?1, 'stale-order', ?2, 0, 0, 0, 0)",
+        rusqlite::params![agent_id, Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+fn seed_queue_dispositions(
+    tx: &rusqlite::Transaction<'_>,
+    agent_id: &str,
+    incarnation: u64,
+) -> Result<()> {
+    use holon_domain::{
+        runtime_event::RuntimeEventKind, AuditEvent, QueueDisposition, QueueDispositionAuditEvent,
+        QueueDispositionReason, QueueDispositionSeverity,
+    };
+
+    for (kind, disposition, message_id, activation_id) in [
+        (
+            RuntimeEventKind::QueueMessageDegraded,
+            QueueDisposition::Degraded,
+            "degraded-dispatch",
+            Some("former-activation"),
+        ),
+        (
+            RuntimeEventKind::QueueMessageDeadLettered,
+            QueueDisposition::DeadLettered,
+            "acknowledged-dispatch",
+            None,
+        ),
+    ] {
+        let decision = QueueDispositionAuditEvent {
+            agent_id: agent_id.into(),
+            identity_incarnation: incarnation,
+            message_id: message_id.into(),
+            original_kind: None,
+            disposition,
+            reason_code: QueueDispositionReason::SourceMissing,
+            severity: QueueDispositionSeverity::Warning,
+        };
+        let (event, _) = crate::runtime_db::evidence::append_audit_event_tx(
+            tx,
+            Some(agent_id),
+            &AuditEvent::typed(kind, &decision)?,
+        )?;
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO queue_message_dispositions (
+                agent_id, identity_incarnation, message_id, disposition, event_seq,
+                audit_event_id, disposed_at, payload_json, activation_id, acknowledged_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![
+                agent_id,
+                incarnation,
+                message_id,
+                disposition.as_str(),
+                event.event_seq,
+                event.id,
+                now,
+                serde_json::to_string(&decision)?,
+                activation_id,
+                activation_id.is_none().then_some(&now)
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn agent_deletion_purges_queue_projections_without_inheriting_old_incarnation() -> Result<()> {
+    use crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared;
+
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let owner = "delete-queue-projections";
+    let empty = "delete-empty-queue-projections";
+    let other = "keep-queue-projections";
+    for agent_id in [owner, empty, other] {
+        owned_deletion_test_agent(&host, agent_id)?;
+    }
+    let old_incarnation = host.active_agent_identity(owner)?.incarnation;
+    let other_incarnation = host.active_agent_identity(other)?.incarnation;
+    db.transaction(|tx| {
+        // Simulate an already-removed queue entry with a stale projection. The
+        // normal queue_entries DELETE trigger must not be needed to clean it.
+        tx.execute_batch("DROP TRIGGER queue_dispatch_order_delete")?;
+        seed_stale_dispatch_order(tx, owner)?;
+        seed_stale_dispatch_order(tx, other)?;
+        seed_queue_dispositions(tx, owner, old_incarnation)?;
+        seed_queue_dispositions(tx, other, other_incarnation)
+    })?;
+    let projections = [("queue_dispatch_order", 1), ("queue_message_dispositions", 2)];
+    let count = |table, agent_id| -> Result<i64> {
+        Ok(db.connection()?.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE agent_id = ?1"),
+            [agent_id],
+            |row| row.get(0),
+        )?)
+    };
+    for agent_id in [owner, empty] {
+        for (table, seeded) in projections {
+            assert_eq!(count(table, agent_id)?, if agent_id == owner { seeded } else { 0 });
+        }
+        let (_, job, created) = host
+            .begin_public_agent_deletion(agent_id, false, "operator")
+            .await?;
+        assert!(created);
+        let outcome = host.execute_deletion_job(job).await;
+        let completed = db.agent_deletions().latest_for_agent(agent_id)?.expect("job");
+        let remaining = projections
+            .iter()
+            .map(|&(table, _)| Ok((table, count(table, agent_id)?)))
+            .collect::<Result<Vec<_>>>()?;
+        assert!(
+            remaining.iter().all(|&(_, rows)| rows == 0),
+            "queue projection residue for {agent_id}: {remaining:?}; job: {completed:?}; result: {outcome:?}"
+        );
+        for (table, seeded) in projections {
+            assert_eq!(count(table, other)?, seeded, "{table} changed for {other}");
+        }
+        outcome?;
+        assert_eq!(completed.status, AgentDeletionStatus::Completed);
+        assert_private_history_cleared(db, agent_id)?;
+        assert_eq!(count("audit_events", agent_id)?, 0);
+    }
+
+    // Test the same-ID gate for each table independently, then recreate after
+    // removing both fault fixtures. No prior generation survives.
+    for (table, _) in projections {
+        db.transaction(|tx| match table {
+            "queue_dispatch_order" => seed_stale_dispatch_order(tx, owner),
+            _ => {
+                tx.execute(
+                    "INSERT INTO queue_message_dispositions (
+                        agent_id, identity_incarnation, message_id, disposition, event_seq,
+                        audit_event_id, disposed_at, payload_json
+                     ) VALUES (?1, ?2, 'old', 'dead_lettered', 1, 'old-audit', ?3, '{}')",
+                    rusqlite::params![owner, old_incarnation, Utc::now().to_rfc3339()],
+                )?;
+                Ok(())
+            }
+        })?;
+        let error = assert_private_history_cleared(db, owner)
+            .expect_err("old projection must fail the zero-residual check");
+        assert!(format!("{error:#}").contains(table), "{error:#}");
+        let recreate = host
+            .create_public_named_agent_with_name(
+                owner, None, None, None, None, AgentBootstrapExecution::Inline, false,
+            )
+            .await;
+        assert!(recreate.is_err(), "{table} must block same-ID recreation");
+        db.connection()?.execute(&format!("DELETE FROM {table} WHERE agent_id = ?1"), [owner])?;
+    }
+    host.create_public_named_agent_with_name(
+        owner, None, None, None, None, AgentBootstrapExecution::Inline, false,
+    )
+    .await?;
+    assert!(host.active_agent_identity(owner)?.incarnation > old_incarnation);
+    for (table, seeded) in projections {
+        assert_eq!(count(table, owner)?, 0, "{table} must not cross incarnations");
+        assert_eq!(count(table, other)?, seeded);
+    }
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn agent_deletion_purges_owned_provider_recovery_records() -> Result<()> {
+    use rusqlite::params;
+
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let other_id = host.config().default_agent_id.clone();
+    let other_incarnation = host.active_agent_identity(&other_id)?.incarnation;
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO provider_recovery_budget_baselines
+               (agent_id, root_message_id, legacy_used)
+             VALUES (?1, 'root-other', 2)",
+            params![other_id],
+        )?;
+        tx.execute(
+            "INSERT INTO provider_recovery_successors
+               (agent_id, root_message_id, source_turn_id, successor_message_id)
+             VALUES (?1, 'root-other', 'turn-other', 'successor-other')",
+            params![other_id],
+        )?;
+        Ok(())
+    })?;
+
+    for (agent_id, with_rows) in [
+        ("delete-provider-recovery", true),
+        ("delete-provider-recovery-empty", false),
+    ] {
+        owned_deletion_test_agent(&host, agent_id)?;
+        if with_rows {
+            db.transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO provider_recovery_budget_baselines
+                       (agent_id, root_message_id, legacy_used)
+                     VALUES (?1, 'root-a', 3)",
+                    params![agent_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO provider_recovery_successors
+                       (agent_id, root_message_id, source_turn_id, successor_message_id)
+                     VALUES (?1, 'root-a', 'turn-a', 'successor-a')",
+                    params![agent_id],
+                )?;
+                Ok(())
+            })?;
+        }
+
+        let (_, job, created) = host
+            .begin_public_agent_deletion(agent_id, false, "operator")
+            .await?;
+        assert!(created);
+        host.execute_deletion_job(job).await?;
+        let completed = db
+            .agent_deletions()
+            .latest_for_agent(agent_id)?
+            .expect("deletion job");
+        assert_eq!(completed.status, AgentDeletionStatus::Completed, "{agent_id}");
+        crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared(db, agent_id)?;
+
+        let (budgets, successors): (i64, i64) = db.connection()?.query_row(
+            "SELECT
+               (SELECT COUNT(*) FROM provider_recovery_budget_baselines WHERE agent_id = ?1),
+               (SELECT COUNT(*) FROM provider_recovery_successors WHERE agent_id = ?1)",
+            [agent_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!((budgets, successors), (0, 0), "{agent_id} rows must not survive");
+    }
+
+    // Same-ID reincarnation starts fresh: the purged generation's records
+    // are not inherited.
+    host.create_public_named_agent_with_name(
+        "delete-provider-recovery",
+        None,
+        None,
+        None,
+        None,
+        AgentBootstrapExecution::Inline,
+        false,
+    )
+    .await?;
+    let identity = db
+        .agent_identities()
+        .latest("delete-provider-recovery")?
+        .expect("recreated identity");
+    assert_eq!(identity.status, AgentRegistryStatus::Active);
+    let (budgets, successors): (i64, i64) = db.connection()?.query_row(
+        "SELECT
+           (SELECT COUNT(*) FROM provider_recovery_budget_baselines
+             WHERE agent_id = 'delete-provider-recovery'),
+           (SELECT COUNT(*) FROM provider_recovery_successors
+             WHERE agent_id = 'delete-provider-recovery')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!((budgets, successors), (0, 0));
+    // Another agent's records survive every deletion above.
+    let (budgets, successors): (i64, i64) = db.connection()?.query_row(
+        "SELECT
+           (SELECT COUNT(*) FROM provider_recovery_budget_baselines WHERE agent_id = ?1),
+           (SELECT COUNT(*) FROM provider_recovery_successors WHERE agent_id = ?1)",
+        [&other_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(
+        (budgets, successors),
+        (1, 1),
+        "other agent records must survive; incarnation {other_incarnation}"
+    );
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn agent_deletion_purges_owned_source_revision_repair_children() -> Result<()> {
+    use rusqlite::params;
+
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let other_id = host.config().default_agent_id.clone();
+    let other_incarnation = host.active_agent_identity(&other_id)?.incarnation;
+    let now = Utc::now().to_rfc3339();
+
+    for (agent_id, with_rows) in [
+        ("delete-repair-children", true),
+        ("delete-repair-children-empty", false),
+    ] {
+        owned_deletion_test_agent(&host, agent_id)?;
+        let incarnation = db
+            .agent_identities()
+            .latest(agent_id)?
+            .expect("identity")
+            .incarnation;
+        if with_rows {
+            db.transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO source_revision_repair_blocks
+                       (episode_id, agent_id, incarnation, signature, work_item_id,
+                        generation, source_revision, durable_revision, first_message_id,
+                        first_attempt_id, first_source_json, rejection, opened_at,
+                        last_observed_at, resolved_at)
+                     VALUES ('ep-a', ?1, ?2, 'sig-a', 'wi-a', 1, 1, 1, 'first-a',
+                        NULL, NULL, 'rejected', ?3, ?3, NULL)",
+                    params![agent_id, incarnation, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO source_revision_repair_block_sources
+                       (agent_id, incarnation, message_id, episode_id)
+                     VALUES (?1, ?2, 'msg-a', 'ep-a')",
+                    params![agent_id, incarnation],
+                )?;
+                // Another agent's pair must survive this agent's deletion.
+                tx.execute(
+                    "INSERT INTO source_revision_repair_blocks
+                       (episode_id, agent_id, incarnation, signature, work_item_id,
+                        generation, source_revision, durable_revision, first_message_id,
+                        first_attempt_id, first_source_json, rejection, opened_at,
+                        last_observed_at, resolved_at)
+                     VALUES ('ep-other', ?1, ?2, 'sig-other', 'wi-other', 1, 1, 1,
+                        'first-other', NULL, NULL, 'rejected', ?3, ?3, NULL)",
+                    params![other_id, other_incarnation, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO source_revision_repair_block_sources
+                       (agent_id, incarnation, message_id, episode_id)
+                     VALUES (?1, ?2, 'msg-other', 'ep-other')",
+                    params![other_id, other_incarnation],
+                )?;
+                Ok(())
+            })?;
+        }
+
+        let (_, job, created) = host
+            .begin_public_agent_deletion(agent_id, false, "operator")
+            .await?;
+        assert!(created);
+        host.execute_deletion_job(job).await?;
+        let completed = db
+            .agent_deletions()
+            .latest_for_agent(agent_id)?
+            .expect("deletion job");
+        assert_eq!(completed.status, AgentDeletionStatus::Completed, "{agent_id}");
+        crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared(db, agent_id)?;
+
+        let (blocks, sources): (i64, i64) = db.connection()?.query_row(
+            "SELECT
+               (SELECT COUNT(*) FROM source_revision_repair_blocks WHERE agent_id = ?1),
+               (SELECT COUNT(*) FROM source_revision_repair_block_sources WHERE agent_id = ?1)",
+            [agent_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!((blocks, sources), (0, 0), "{agent_id} rows must not survive");
+    }
+
+    let (blocks, sources): (i64, i64) = db.connection()?.query_row(
+        "SELECT
+           (SELECT COUNT(*) FROM source_revision_repair_blocks WHERE agent_id = ?1),
+           (SELECT COUNT(*) FROM source_revision_repair_block_sources WHERE agent_id = ?1)",
+        [&other_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!((blocks, sources), (1, 1), "other agent rows must survive");
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn contradictory_repair_ownership_needs_attention_and_abandon_restores_worker() -> Result<()> {
+    use rusqlite::params;
+
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let other_id = host.config().default_agent_id.clone();
+    let other_incarnation = host.active_agent_identity(&other_id)?.incarnation;
+    let agent_id = "delete-repair-contradiction";
+    owned_deletion_test_agent(&host, agent_id)?;
+    let incarnation = db
+        .agent_identities()
+        .latest(agent_id)?
+        .expect("identity")
+        .incarnation;
+    let now = Utc::now().to_rfc3339();
+    let relative = "task-output/contradiction.log";
+    write_agent_home_file(&host, agent_id, relative, "fenced")?;
+    queue_pending_artifact(&host, agent_id, relative)?;
+    db.transaction(|tx| {
+        // The child row follows this agent's episode but is claimed by
+        // another agent: the purge must fail closed instead of deleting it.
+        tx.execute(
+            "INSERT INTO source_revision_repair_blocks
+               (episode_id, agent_id, incarnation, signature, work_item_id,
+                generation, source_revision, durable_revision, first_message_id,
+                first_attempt_id, first_source_json, rejection, opened_at,
+                last_observed_at, resolved_at)
+             VALUES ('ep-x', ?1, ?2, 'sig-x', 'wi-x', 1, 1, 1, 'first-x',
+                NULL, NULL, 'rejected', ?3, ?3, NULL)",
+            params![agent_id, incarnation, now],
+        )?;
+        tx.execute(
+            "INSERT INTO source_revision_repair_block_sources
+               (agent_id, incarnation, message_id, episode_id)
+             VALUES (?1, ?2, 'msg-x', 'ep-x')",
+            params![other_id, other_incarnation],
+        )?;
+        Ok(())
+    })?;
+
+    let (_, job, created) = host
+        .begin_public_agent_deletion(agent_id, false, "operator")
+        .await?;
+    assert!(created);
+    let error = host.execute_deletion_job(job).await.unwrap_err();
+    assert!(
+        error.to_string().contains("contradictory deletion ownership"),
+        "{error}"
+    );
+    let parked = db
+        .agent_deletions()
+        .latest_for_agent(agent_id)?
+        .expect("parked job");
+    assert_eq!(parked.status, AgentDeletionStatus::NeedsAttention);
+    // Fail-closed means no partial commit: every row is still in place.
+    assert_eq!(
+        db.connection()?.query_row(
+            "SELECT COUNT(*) FROM source_revision_repair_blocks WHERE agent_id = ?1",
+            [agent_id],
+            |row| row.get::<_, i64>(0),
+        )?,
+        1
+    );
+    assert_eq!(
+        db.connection()?.query_row(
+            "SELECT COUNT(*) FROM source_revision_repair_block_sources
+             WHERE episode_id = 'ep-x'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?,
+        1
+    );
+    let identity = db.agent_identities().latest(agent_id)?.expect("identity");
+    assert_eq!(identity.status, AgentRegistryStatus::Deleting);
+
+    // The per-file worker yields while the whole deletion stays open.
+    host.drain_pending_artifact_deletions().await;
+    assert_eq!(
+        pending_artifact_count(db, agent_id),
+        1,
+        "an open deletion job owns the queue"
+    );
+    assert!(host.agent_storage(agent_id)?.data_dir().join(relative).exists());
+
+    // Abandonment is terminal: the identity returns to Active and the
+    // per-file queue resumes with its existing semantics.
+    let (_, abandoned, _) = db.agent_deletions().abandon(agent_id, "operator")?;
+    assert_eq!(abandoned.status, AgentDeletionStatus::Abandoned);
+    let identity = db.agent_identities().latest(agent_id)?.expect("identity");
+    assert_eq!(identity.status, AgentRegistryStatus::Active);
+    host.drain_pending_artifact_deletions().await;
+    assert_eq!(pending_artifact_count(db, agent_id), 0);
+    assert!(!host.agent_storage(agent_id)?.data_dir().join(relative).exists());
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn pending_artifact_rows_fence_reads_until_home_finalizes_and_clear() -> Result<()> {
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let agent_id = "delete-pending-fence";
+    owned_deletion_test_agent(&host, agent_id)?;
+    let relative = "task-output/gone.log";
+    write_agent_home_file(&host, agent_id, relative, "old generation")?;
+    queue_pending_artifact(&host, agent_id, relative)?;
+    let other_id = host.config().default_agent_id.clone();
+    write_agent_home_file(&host, &other_id, relative, "other agent")?;
+
+    let (_, job, created) = host
+        .begin_public_agent_deletion(agent_id, false, "operator")
+        .await?;
+    assert!(created);
+    // A non-directory trash path makes Home fail after Index, leaving the
+    // home and its commit-time read fence in place while the job stays open.
+    let trash = host
+        .config()
+        .data_dir
+        .join("agents")
+        .join(format!("{agent_id}.deleting_trash"));
+    fs::write(&trash, "")?;
+    let error = host.execute_deletion_job(job.clone()).await.unwrap_err();
+    assert!(error.to_string().contains("refusing deletion"), "{error}");
+    let mut open = db
+        .agent_deletions()
+        .latest_for_agent(agent_id)?
+        .expect("open job");
+    assert_eq!(open.status, AgentDeletionStatus::RetryableFailed);
+    assert_eq!(open.phase, AgentDeletionPhase::Home);
+
+    // Index must not clear the rows early: they stay the read fence for the
+    // still-present home until Finalize clears them with the tombstone.
+    assert_eq!(pending_artifact_count(db, agent_id), 1);
+    assert!(crate::runtime_db::turn_content_deletion::pending_artifact_deletion_exists(
+        db,
+        Some(agent_id),
+        relative,
+    )?);
+    assert!(!crate::runtime_db::turn_content_deletion::pending_artifact_deletion_exists(
+        db,
+        Some(&other_id),
+        relative,
+    )?);
+    // Same-ID recreation is rejected while the generation is still fenced.
+    assert!(
+        host.create_public_named_agent_with_name(
+            agent_id,
+            None,
+            None,
+            None,
+            None,
+            AgentBootstrapExecution::Inline,
+            false,
+        )
+        .await
+        .is_err()
+    );
+
+    // Retry after the obstacle clears: Home reclaims the directories and
+    // Finalize clears the queue in the same transaction as the tombstone.
+    fs::remove_file(&trash)?;
+    open.next_attempt_at = Some(Utc::now());
+    db.agent_deletions().update(&open)?;
+    host.execute_deletion_job(open).await?;
+    let completed = db
+        .agent_deletions()
+        .latest_for_agent(agent_id)?
+        .expect("deletion job");
+    assert_eq!(completed.status, AgentDeletionStatus::Completed);
+    assert_eq!(
+        pending_artifact_count(db, agent_id),
+        0,
+        "Finalize must clear the queue with the tombstone"
+    );
+    assert!(!crate::runtime_db::turn_content_deletion::pending_artifact_deletion_exists(
+        db,
+        Some(agent_id),
+        relative,
+    )?);
+    assert!(!host.agent_storage(agent_id)?.data_dir().join(relative).exists());
+    assert!(
+        fs::read(host.agent_storage(&other_id)?.data_dir().join(relative)).is_ok(),
+        "another agent's same-name file must be untouched"
+    );
+
+    // The rebuilt generation starts readable: no stale row fences it and
+    // the per-file worker does not touch the new generation's file.
+    host.create_public_named_agent_with_name(
+        agent_id,
+        None,
+        None,
+        None,
+        None,
+        AgentBootstrapExecution::Inline,
+        false,
+    )
+    .await?;
+    write_agent_home_file(&host, agent_id, relative, "new generation")?;
+    let rebuilt = host.agent_storage(agent_id)?.data_dir().join(relative);
+    assert_eq!(fs::read_to_string(&rebuilt)?, "new generation");
+    host.drain_pending_artifact_deletions().await;
+    assert_eq!(fs::read_to_string(&rebuilt)?, "new generation");
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn per_file_worker_yields_to_open_whole_agent_deletion_only() -> Result<()> {
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let agent_id = "worker-yield-agent";
+    owned_deletion_test_agent(&host, agent_id)?;
+    write_agent_home_file(&host, agent_id, "task-output/a.log", "a")?;
+    queue_pending_artifact(&host, agent_id, "task-output/a.log")?;
+    // An agent with no whole-deletion job keeps its queue serviced, whatever
+    // its runtime state: the yield is scoped to deletion-job takeover.
+    let plain_id = "worker-yield-plain";
+    owned_deletion_test_agent(&host, plain_id)?;
+    write_agent_home_file(&host, plain_id, "task-output/b.log", "b")?;
+    queue_pending_artifact(&host, plain_id, "task-output/b.log")?;
+
+    // The whole-agent deletion stays open (paused at Archive) so its rows
+    // are durably owned by the deletion takeover.
+    let (_, job, created) = host
+        .begin_public_agent_deletion(agent_id, false, "operator")
+        .await?;
+    assert!(created);
+    pause_deletion_before_private_purge(&host, job).await;
+
+    host.drain_pending_artifact_deletions().await;
+    assert_eq!(
+        pending_artifact_count(db, agent_id),
+        1,
+        "an open whole deletion owns the row; the per-file worker must yield"
+    );
+    assert!(host.agent_storage(agent_id)?.data_dir().join("task-output/a.log").exists());
+    assert_eq!(
+        pending_artifact_count(db, plain_id),
+        0,
+        "without a deletion job the queue must keep draining"
+    );
+    assert!(!host.agent_storage(plain_id)?.data_dir().join("task-output/b.log").exists());
+
+    // Completing the whole deletion leaves no stale row behind.
+    resume_deletion_after_archive_failure(&host, agent_id).await;
+    assert_eq!(pending_artifact_count(db, agent_id), 0);
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn stale_pending_artifact_item_cannot_touch_the_rebuilt_generation() -> Result<()> {
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let agent_id = "stale-pending-item";
+    owned_deletion_test_agent(&host, agent_id)?;
+    let relative = "task-output/gone.log";
+    write_agent_home_file(&host, agent_id, relative, "old generation")?;
+    queue_pending_artifact(&host, agent_id, relative)?;
+    // Simulate the worker listing the queue before the whole deletion runs.
+    let listed = crate::runtime_db::turn_content_deletion::pending_artifact_deletions(db)?;
+    let stale = listed.into_iter().next().expect("queued row");
+
+    let (_, job, _) = host
+        .begin_public_agent_deletion(agent_id, false, "operator")
+        .await?;
+    host.execute_deletion_job(job).await?;
+    assert_eq!(
+        pending_artifact_count(db, agent_id),
+        0,
+        "Finalize clears the queue with the tombstone"
+    );
+
+    host.create_public_named_agent_with_name(
+        agent_id,
+        None,
+        None,
+        None,
+        None,
+        AgentBootstrapExecution::Inline,
+        false,
+    )
+    .await?;
+    write_agent_home_file(&host, agent_id, relative, "new generation")?;
+    let rebuilt = host.agent_storage(agent_id)?.data_dir().join(relative);
+    // The previously listed item is stale: processing it must not unlink or
+    // re-fence the rebuilt generation's file.
+    host.unlink_pending_artifact(&stale).await;
+    assert_eq!(fs::read_to_string(&rebuilt)?, "new generation");
+    assert_eq!(pending_artifact_count(db, agent_id), 0);
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn explicit_archive_omits_pending_artifacts_and_queue_rows() -> Result<()> {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+    use tar::Archive as TarArchive;
+
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let agent_id = "archive-pending-agent";
+    owned_deletion_test_agent(&host, agent_id)?;
+    write_agent_home_file(&host, agent_id, "work/keep.txt", "kept")?;
+    let relative = "task-output/gone.log";
+    write_agent_home_file(&host, agent_id, relative, "logically deleted")?;
+    queue_pending_artifact(&host, agent_id, relative)?;
+    let other_id = host.config().default_agent_id.clone();
+    write_agent_home_file(&host, &other_id, relative, "other agent")?;
+    let incarnation = host.active_agent_identity(agent_id)?.incarnation;
+    db.transaction(|tx| {
+        seed_stale_dispatch_order(tx, agent_id)?;
+        seed_queue_dispositions(tx, agent_id, incarnation)
+    })?;
+
+    let (_, job, created) = host
+        .begin_public_agent_deletion_with_archive(agent_id, false, "operator", true)
+        .await?;
+    assert!(created);
+    host.execute_deletion_job(job).await?;
+    let completed = db
+        .agent_deletions()
+        .latest_for_agent(agent_id)?
+        .expect("deletion job");
+    assert_eq!(completed.status, AgentDeletionStatus::Completed);
+
+    let archive_path = completed.archive_path.clone().expect("explicit archive path");
+    let mut names = Vec::new();
+    let mut history = String::new();
+    let mut archive = TarArchive::new(GzDecoder::new(fs::File::open(&archive_path)?));
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let name = entry.header().path()?.display().to_string();
+        if name == "runtime-history.json" {
+            entry.read_to_string(&mut history)?;
+        }
+        names.push(name);
+    }
+    assert!(
+        names.iter().any(|name| name == "agent-home/work/keep.txt"),
+        "surviving file must be archived: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name.contains(relative)),
+        "pending-marked path must be omitted from agent-home: {names:?}"
+    );
+    let history: serde_json::Value = serde_json::from_str(&history)?;
+    let tables = history["tables"].as_object().expect("runtime history tables");
+    for table in [
+        "pending_artifact_deletions",
+        "queue_dispatch_order",
+        "queue_message_dispositions",
+    ] {
+        assert!(!tables.contains_key(table), "archive must not export {table}");
+    }
+    let audit = tables.get("audit_events").expect("audit stays exportable").to_string();
+    assert!(audit.contains("queue.message_degraded"), "{audit}");
+    assert!(audit.contains("queue.message_dead_lettered"), "{audit}");
+    assert_eq!(
+        pending_artifact_count(db, agent_id),
+        0,
+        "Finalize clears the queue with the tombstone"
+    );
+    assert!(
+        fs::read(host.agent_storage(&other_id)?.data_dir().join(relative)).is_ok(),
+        "another agent's same-name file must be untouched"
+    );
+    Ok(())
+}

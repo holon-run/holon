@@ -232,6 +232,21 @@ const COMMAND_DEPENDENT_TABLES: &[(&str, &str)] = &[
     ("input_mutation_receipts", RECEIPT_OWNER),
 ];
 
+// Internal records and derived projections are purged at Index, not exported.
+// Children precede their sources, including queue_entries and repair blocks.
+const PURGE_ONLY_TABLES: &[(&str, &str)] = &[
+    (
+        "source_revision_repair_block_sources",
+        "episode_id IN (SELECT episode_id FROM source_revision_repair_blocks WHERE agent_id = ?1)",
+    ),
+    ("provider_recovery_budget_baselines", "agent_id = ?1"),
+    ("provider_recovery_successors", "agent_id = ?1"),
+    ("queue_dispatch_order", "agent_id = ?1"),
+    ("queue_message_dispositions", "agent_id = ?1"),
+];
+
+pub(super) const FINALIZE_ARTIFACT_TABLE: &str = "pending_artifact_deletions";
+
 #[derive(Debug, Deserialize, Serialize)]
 struct CleanupProof {
     incarnation: u64,
@@ -392,7 +407,14 @@ pub(crate) fn purge_private_history(
         for (name, _) in &guards {
             tx.execute_batch(&format!("DROP TRIGGER {}", quoted(name)))?;
         }
-        for (table, predicate) in private_history_selections_tx(tx)? {
+        let mut selections = Vec::new();
+        for &(table, predicate) in PURGE_ONLY_TABLES {
+            if table_exists(tx, table)? {
+                selections.push((table, predicate.to_owned()));
+            }
+        }
+        selections.extend(private_history_selections_tx(tx)?);
+        for (table, predicate) in selections {
             tx.execute(
                 &format!("DELETE FROM {} WHERE {predicate}", quoted(table)),
                 [agent_id],
@@ -599,6 +621,7 @@ pub(crate) fn assert_private_history_cleared_tx(
     for &(table, predicate) in DOMAIN_DEPENDENT_TABLES
         .iter()
         .chain(COMMAND_DEPENDENT_TABLES)
+        .chain(PURGE_ONLY_TABLES)
     {
         if table_exists(tx, table)? {
             ensure!(
@@ -764,6 +787,59 @@ fn quoted(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
+fn has_deletion_ownership_rule(table: &str) -> bool {
+    table == FINALIZE_ARTIFACT_TABLE
+        || PRIVATE_TABLES.iter().any(|(name, _)| *name == table)
+        || DEPENDENT_TABLES
+            .iter()
+            .chain(DOMAIN_DEPENDENT_TABLES)
+            .chain(COMMAND_DEPENDENT_TABLES)
+            .chain(PURGE_ONLY_TABLES)
+            .any(|(name, _)| *name == table)
+        || RETAINED_TABLES.contains(&table)
+        || matches!(
+            table,
+            "subagent_cleanup_observations"
+                | "subagent_cleanup_outbox"
+                | "workspace_occupancies"
+                | "content_reports"
+                | "work_item_delegations"
+                // Retired history ACK storage is inert, even when old rows remain.
+                | "event_history_acks"
+        )
+}
+
+fn is_deletion_owner_column(column: &str) -> bool {
+    matches!(
+        column,
+        "agent_id"
+            | "owner_agent_id"
+            | "target_agent_id"
+            | "holder_agent_id"
+            | "parent_agent_id"
+            | "child_agent_id"
+            | "supervisor_agent_id"
+    )
+}
+
+fn unclassified_ownership_schema(tx: &Transaction<'_>) -> Result<Vec<(String, Vec<String>)>> {
+    let mut unclassified = Vec::new();
+    for table in tables(tx)? {
+        if has_deletion_ownership_rule(&table) {
+            continue;
+        }
+        let owners: Vec<_> = columns(tx, &table)?
+            .into_iter()
+            // A future ownerless capture must not bypass classification.
+            .filter(|column| is_deletion_owner_column(column) || column == "seed_id")
+            .collect();
+        if !owners.is_empty() {
+            unclassified.push((table, owners));
+        }
+    }
+    Ok(unclassified)
+}
+
 fn assert_safe_ownership_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
     assert_safe_ownership_inner(tx, agent_id).map_err(mark_ownership_assert)
 }
@@ -784,6 +860,21 @@ fn mark_ownership_assert(error: anyhow::Error) -> anyhow::Error {
 
 fn assert_safe_ownership_inner(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
     assert_command_ownership_tx(tx, agent_id)?;
+    if table_exists(tx, "source_revision_repair_block_sources")? {
+        ensure!(
+            !exists(
+                tx,
+                "SELECT EXISTS(SELECT 1
+                 FROM source_revision_repair_block_sources s
+                 LEFT JOIN source_revision_repair_blocks p ON p.episode_id = s.episode_id
+                 WHERE (s.agent_id = ?1 OR p.agent_id = ?1)
+                   AND (p.episode_id IS NULL OR s.agent_id != p.agent_id
+                        OR s.incarnation != p.incarnation))",
+                agent_id,
+            )?,
+            "contradictory deletion ownership in source_revision_repair_block_sources"
+        );
+    }
     // These records belong jointly to another principal, not just to this agent.
     for sql in [
         "SELECT EXISTS(SELECT 1 FROM content_reports WHERE agent_id = ?1)",
@@ -795,70 +886,24 @@ fn assert_safe_ownership_inner(tx: &Transaction<'_>, agent_id: &str) -> Result<(
     ] {
         ensure!(!exists(tx, sql, agent_id)?, "shared history requires explicit ownership resolution");
     }
-    for table in tables(tx)? {
-        // Retired history ACK storage is inert, even when old rows remain.
-        if table == "event_history_acks" {
-            continue;
-        }
-        if PRIVATE_TABLES.iter().any(|(name, _)| *name == table)
-            || DEPENDENT_TABLES
-                .iter()
-                .chain(DOMAIN_DEPENDENT_TABLES)
-                .chain(COMMAND_DEPENDENT_TABLES)
-                .any(|(name, _)| *name == table)
-            || RETAINED_TABLES.contains(&table.as_str())
-            || matches!(
-                table.as_str(),
-                "subagent_cleanup_observations"
-                    | "subagent_cleanup_outbox"
-                    | "workspace_occupancies"
-                    | "content_reports"
-                    | "work_item_delegations"
-            )
-        {
-            continue;
-        }
-        let table_columns = columns(tx, &table)?;
-        for owner in table_columns.iter().filter(|column| {
-            matches!(
-                column.as_str(),
-                "agent_id"
-                    | "owner_agent_id"
-                    | "target_agent_id"
-                    | "holder_agent_id"
-                    | "parent_agent_id"
-                    | "child_agent_id"
-                    | "supervisor_agent_id"
-            )
-        }) {
+    for (table, owners) in unclassified_ownership_schema(tx)? {
+        for owner in owners {
+            let predicate = if owner == "seed_id" {
+                SEED_OWNER.to_owned()
+            } else {
+                format!("{} = ?1", quoted(&owner))
+            };
             ensure!(
                 !exists(
                     tx,
                     &format!(
-                        "SELECT EXISTS(SELECT 1 FROM {} WHERE {} = ?1)",
-                        quoted(&table),
-                        quoted(owner)
+                        "SELECT EXISTS(SELECT 1 FROM {} WHERE {predicate})",
+                        quoted(&table)
                     ),
                     agent_id
                 )?,
                 "unclassified deletion ownership in {table}"
             );
-        }
-        // A future ownerless capture must not bypass classification.
-        for (column, predicate) in [("seed_id", SEED_OWNER)] {
-            if table_columns.iter().any(|name| name == column) {
-                ensure!(
-                    !exists(
-                        tx,
-                        &format!(
-                            "SELECT EXISTS(SELECT 1 FROM {} WHERE {predicate})",
-                            quoted(&table)
-                        ),
-                        agent_id,
-                    )?,
-                    "unclassified deletion ownership in {table}"
-                );
-            }
         }
     }
     Ok(())
@@ -1298,23 +1343,30 @@ fn assert_payload_ownership_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<(
 }
 
 fn assert_payload_ownership_inner(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
-    for (table, owner) in PRIVATE_TABLES {
-        if !table_exists(tx, table)? || !columns(tx, table)?.iter().any(|c| c == "payload_json") {
-            continue;
-        }
-        let key = match (*table, *owner) {
+    let private = PRIVATE_TABLES.iter().map(|&(table, owner)| {
+        let key = match (table, owner) {
             ("agent_states", _) => "id",
             (_, "owner_agent_id") => "agent_id",
             (_, owner) => owner,
         };
+        (table, format!("{owner} = ?1"), key)
+    });
+    let purge_only = PURGE_ONLY_TABLES
+        .iter()
+        .map(|&(table, predicate)| (table, predicate.to_owned(), "agent_id"));
+    for (table, predicate, key) in private.chain(purge_only) {
+        if !table_exists(tx, table)? || !columns(tx, table)?.iter().any(|c| c == "payload_json") {
+            continue;
+        }
         ensure!(
             !exists(
                 tx,
                 &format!(
-                    "SELECT EXISTS(SELECT 1 FROM {table} WHERE {owner} = ?1
+                    "SELECT EXISTS(SELECT 1 FROM {} WHERE ({predicate})
                  AND json_type(payload_json,'$.{key}') IS NOT NULL
                  AND (json_type(payload_json,'$.{key}') != 'text'
-                      OR json_extract(payload_json,'$.{key}') != ?1))"
+                      OR json_extract(payload_json,'$.{key}') != ?1))",
+                    quoted(table)
                 ),
                 agent_id
             )?,
@@ -1918,6 +1970,21 @@ mod tests {
             }
             Ok(())
         })
+    }
+
+    #[test]
+    fn migrated_schema_has_explicit_deletion_ownership() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = RuntimeDb::open_and_migrate(
+            dir.path().join("runtime.sqlite"),
+            dir.path().join("runtime.lock"),
+        )?;
+        let unclassified = db.transaction(unclassified_ownership_schema)?;
+        assert!(
+            unclassified.is_empty(),
+            "unclassified deletion ownership in final schema: {unclassified:?}"
+        );
+        Ok(())
     }
 
     #[test]

@@ -1167,6 +1167,14 @@ impl AgentIdentityRepository<'_> {
                 ));
             }
             super::agent_deletion_cleanup::assert_private_history_cleared_tx(tx, agent_id)?;
+            anyhow::ensure!(
+                !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pending_artifact_deletions WHERE agent_id = ?1)",
+                    [agent_id],
+                    |row| row.get::<_, bool>(0),
+                )?,
+                "agent_reincarnation_rejected: agent {agent_id} has pending artifact deletions"
+            );
             let (identity, bootstrap, relations) = build(&tombstone);
             anyhow::ensure!(
                 identity.agent_id == tombstone.agent_id,
@@ -2308,6 +2316,15 @@ impl AgentDeletionRepository<'_> {
             super::agent_deletion_cleanup::assert_private_history_cleared_tx(
                 tx,
                 &completed_job.agent_id,
+            )?;
+            // Home has reclaimed this generation's directories. Until now
+            // these rows have been the commit-time read fence for its files.
+            tx.execute(
+                &format!(
+                    "DELETE FROM {} WHERE agent_id = ?1",
+                    super::agent_deletion_cleanup::FINALIZE_ARTIFACT_TABLE,
+                ),
+                [&completed_job.agent_id],
             )?;
             let now = std::cmp::max(
                 Utc::now(),

@@ -5,8 +5,9 @@ use anyhow::Result;
 use chrono::Utc;
 
 use super::turn_content_deletion::{
-    delete_turn_content, pending_artifact_deletion_exists, preview_turn_content_deletion,
-    TurnContentDeletionConflict, TurnContentDeletionError,
+    delete_turn_content, pending_artifact_deletion_exists, pending_artifact_deletions,
+    pending_artifact_unlink_is_current, preview_turn_content_deletion, TurnContentDeletionConflict,
+    TurnContentDeletionError,
 };
 use super::RuntimeDb;
 use crate::types::Priority;
@@ -811,6 +812,58 @@ fn pending_artifact_fence_is_agent_scoped() -> Result<()> {
         None,
         "tool-artifacts/shared.log"
     )?);
+    Ok(())
+}
+
+#[test]
+fn pending_artifact_unlink_is_current_yields_only_to_open_deletion_jobs() -> Result<()> {
+    let (_dir, db) = database()?;
+    seed_agent_identity(&db)?;
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO pending_artifact_deletions (agent_id, relative_path, created_at)
+             VALUES ('agent-a', 'task-output/x.log', ?1)",
+            rusqlite::params![TIME],
+        )?;
+        tx.execute(
+            "INSERT INTO agent_deletion_jobs
+               (deletion_id, agent_id, status, phase, created_at, updated_at, payload_json)
+             VALUES ('del-open', 'agent-a', 'running', 'index', ?1, ?1, '{}')",
+            rusqlite::params![TIME],
+        )?;
+        Ok(())
+    })?;
+    let listed = pending_artifact_deletions(&db)?;
+    let item = listed.first().expect("queued row");
+
+    // An open whole-agent deletion durably owns the queue row.
+    assert!(!pending_artifact_unlink_is_current(&db, item)?);
+
+    // A terminal abandoned job releases the row to the per-file worker.
+    db.connection()?.execute(
+        "UPDATE agent_deletion_jobs SET status = 'abandoned' WHERE deletion_id = 'del-open'",
+        [],
+    )?;
+    assert!(pending_artifact_unlink_is_current(&db, item)?);
+
+    // A generation bump makes the previously listed item stale, even
+    // without any deletion job.
+    db.connection()?.execute(
+        "UPDATE agent_identities SET payload_json = ?1 WHERE agent_id = 'agent-a'",
+        rusqlite::params![serde_json::json!({"incarnation": 2}).to_string()],
+    )?;
+    assert!(!pending_artifact_unlink_is_current(&db, item)?);
+
+    // Back on the current generation with no open job, the row is actionable.
+    db.connection()?.execute(
+        "UPDATE agent_identities SET payload_json = ?1 WHERE agent_id = 'agent-a'",
+        rusqlite::params![serde_json::json!({"incarnation": 1}).to_string()],
+    )?;
+    db.connection()?.execute(
+        "DELETE FROM agent_deletion_jobs WHERE deletion_id = 'del-open'",
+        [],
+    )?;
+    assert!(pending_artifact_unlink_is_current(&db, item)?);
     Ok(())
 }
 
