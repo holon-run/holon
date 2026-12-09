@@ -66,6 +66,118 @@ async fn edit(home: &Path, args: &[&str]) -> Result<Value> {
 }
 
 #[tokio::test]
+async fn config_connector_json_uses_connector_id() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let schema = home.join("fixture.openapi.json");
+    let schema_path = schema.to_str().context("test schema path must be UTF-8")?;
+    let connector_id = "demo-connector";
+    let added = edit(
+        home,
+        &[
+            "add",
+            connector_id,
+            "--openapi",
+            "https://example.test",
+            "--schema-url",
+            schema_path,
+        ],
+    )
+    .await?;
+    assert_eq!(added["connector_id"], connector_id);
+    assert!(added.get("installation_id").is_none());
+    assert_eq!(
+        edit(home, &["list"]).await?,
+        json!({ "instances": [added] })
+    );
+
+    let target = ["--agent", "demo-agent", "--connector", connector_id];
+    let bound = edit(home, &[&["bind"], target.as_slice()].concat()).await?;
+    assert_eq!(
+        bound,
+        json!({ "agent_id": "demo-agent", "connector_id": connector_id, "bound": true })
+    );
+    assert_eq!(
+        edit(home, &["show", connector_id]).await?,
+        json!({
+            "instance": added,
+            "bindings": [{ "agent_id": "demo-agent", "tools": ["*"], "events": [] }],
+        })
+    );
+
+    let disabled = edit(home, &["disable", connector_id]).await?;
+    assert_eq!(disabled["connector_id"], connector_id);
+    assert_eq!(disabled["enabled"], false);
+    assert!(disabled.get("installation_id").is_none());
+    assert_eq!(edit(home, &["sync"]).await?, json!({ "instances": [] }));
+    let enabled = edit(home, &["enable", connector_id]).await?;
+    assert_eq!(enabled, added);
+
+    // Both sync outcomes identify the connector, without contacting any server.
+    assert_eq!(
+        edit(home, &["sync", connector_id]).await?,
+        json!({ "instances": [{ "connector_id": connector_id, "synced": false }] })
+    );
+    fs::write(
+        schema,
+        serde_json::to_vec(&json!({
+            "openapi": "3.0.3",
+            "info": { "title": "Config connector fixture", "version": "1.0.0" },
+            "paths": { "/ping": { "get": { "responses": { "200": { "description": "OK" } } } } },
+        }))?,
+    )?;
+    assert_eq!(
+        edit(home, &["sync", connector_id]).await?,
+        json!({ "instances": [{ "connector_id": connector_id, "synced": true }] })
+    );
+
+    assert_eq!(
+        edit(home, &[&["unbind"], target.as_slice()].concat()).await?,
+        json!({ "agent_id": "demo-agent", "connector_id": connector_id, "unbound": true })
+    );
+    assert_eq!(
+        edit(home, &["remove", connector_id]).await?,
+        json!({ "connector_id": connector_id, "removed": true, "removed_bindings": 0 })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn config_connector_diagnostics_name_connectors() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let prefix = ["config", "connector"];
+    for (args, diagnostic) in [
+        (vec!["show", "bad id"], "invalid connector ID"),
+        (vec!["show", "missing"], "unknown connector 'missing'"),
+        (
+            vec!["unbind", "--agent", "demo-agent", "--connector", "missing"],
+            "unknown connector 'missing'",
+        ),
+        (
+            vec![
+                "add",
+                "demo-connector",
+                "--mcp-stdio",
+                "fixture",
+                "--exclusive-key",
+                " ",
+            ],
+            "connector 'demo-connector' contains invalid exclusive_key",
+        ),
+    ] {
+        let output = cli(home, &[prefix.as_slice(), args.as_slice()].concat(), None).await?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
+    }
+
+    let output = cli(home, &["config", "connector", "--help"], None).await?;
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("`connector_id`"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn bind_migrates_config_and_unbind_invalidates_only_affected_indexes() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = temp.path();

@@ -469,6 +469,9 @@ holon config connector list      # 已配置的连接器实例
 其他配置命令也会输出 JSON，包括 `holon config connector`（`list` 返回
 `{instances}`，`show` 返回 `{instance, bindings}`，`remove` 报告
 `removed_bindings`），但在其提供商/runtime DTO 归属完全稳定之前仍属实验性。
+`config connector` 的 JSON 统一使用 `connector_id` 表示连接器标识。例如，
+`holon config connector bind --agent demo-agent --connector demo-connector`
+返回 `{"agent_id":"demo-agent","connector_id":"demo-connector","bound":true}`。
 人类可读的帮助和文本输出与这些 JSON 契约相互独立。
 
 切换 `auth.mode`（例如从 `local` 切到 `oidc`）时，连续执行单键 `holon config set auth.*`

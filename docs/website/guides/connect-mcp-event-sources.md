@@ -141,7 +141,7 @@ holon config connector show team-events
 ```
 
 `holon config connector list` returns `{instances: [...]}` where each instance
-summary includes `installation_id`, `enabled`, `description`, `transport`,
+summary includes `connector_id`, `enabled`, `description`, `transport`,
 `credential_profile`, `env_keys`, and timeouts without printing credential
 material, arguments, or environment values. `holon config connector show <ID>`
 returns `{instance, bindings}`, pairing that instance summary with its binding

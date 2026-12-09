@@ -871,6 +871,8 @@ pub enum ConfigCommands {
         command: ConfigCredentialCommands,
     },
     /// Manage connector instances and bindings (local operator only).
+    ///
+    /// JSON responses identify connectors by `connector_id`.
     #[command(visible_alias = "mcp")]
     Connector {
         #[command(subcommand)]

@@ -360,42 +360,42 @@ pub struct ConnectorInstanceConfigFile {
 }
 
 impl ConnectorInstanceConfigFile {
-    pub fn validate(&self, installation_id: &str) -> Result<()> {
-        let trimmed = installation_id.trim();
+    pub fn validate(&self, connector_id: &str) -> Result<()> {
+        let trimmed = connector_id.trim();
         if trimmed.is_empty()
             || trimmed.len() > 128
             || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
             || matches!(trimmed, "." | "..")
         {
-            return Err(anyhow!("invalid MCP installation id '{installation_id}'"));
+            return Err(anyhow!("invalid connector ID '{connector_id}'"));
         }
         match &self.transport {
             ConnectorTransportConfigFile::Stdio { program, .. } => {
                 if program.trim().is_empty() {
                     return Err(anyhow!(
-                        "MCP stdio installation '{installation_id}' requires non-empty program"
+                        "MCP stdio installation '{connector_id}' requires non-empty program"
                     ));
                 }
             }
             ConnectorTransportConfigFile::StreamableHttp { url }
             | ConnectorTransportConfigFile::Graphql { url } => {
-                validate_connector_http_url(url, installation_id, "url")?;
+                validate_connector_http_url(url, connector_id, "url")?;
             }
             ConnectorTransportConfigFile::Jsonrpc { url, schema_url } => {
-                validate_connector_http_url(url, installation_id, "url")?;
-                validate_connector_schema_url(schema_url.as_deref(), installation_id)?;
+                validate_connector_http_url(url, connector_id, "url")?;
+                validate_connector_schema_url(schema_url.as_deref(), connector_id)?;
             }
             ConnectorTransportConfigFile::Openapi {
                 url,
                 schema_url,
                 headers,
             } => {
-                validate_connector_http_url(url, installation_id, "url")?;
-                validate_connector_schema_url(schema_url.as_deref(), installation_id)?;
+                validate_connector_http_url(url, connector_id, "url")?;
+                validate_connector_schema_url(schema_url.as_deref(), connector_id)?;
                 for (name, value) in headers {
                     validate_connector_request_header_name(name)?;
                     if http::header::HeaderValue::from_str(value).is_err() {
-                        bail!("connector '{installation_id}' contains an invalid static header");
+                        bail!("connector '{connector_id}' contains an invalid static header");
                     }
                 }
             }
@@ -408,7 +408,7 @@ impl ConnectorInstanceConfigFile {
                 (self.session_scope.is_some(), "session_scope"),
             ] {
                 if present {
-                    bail!("connector '{installation_id}' does not support {field} (MCP only)");
+                    bail!("connector '{connector_id}' does not support {field} (MCP only)");
                 }
             }
         }
@@ -419,7 +419,7 @@ impl ConnectorInstanceConfigFile {
             let trimmed = key.trim();
             if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
                 return Err(anyhow!(
-                    "MCP installation '{installation_id}' contains invalid exclusive_key"
+                    "connector '{connector_id}' contains invalid exclusive_key"
                 ));
             }
         }
