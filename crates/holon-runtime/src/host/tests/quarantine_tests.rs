@@ -1023,7 +1023,9 @@ async fn provider_recovery_deep_legacy_history_survives_two_cold_starts() -> any
 
     let (_home, host) = canonical_test_host();
     let agent_id = "legacy-recovery";
-    seed_observed_startup_owner(&host, agent_id).await;
+    // The restart task seeded by the shared fixture can bind to the current
+    // execution before shutdown; the schema rewind does not recreate its evidence.
+    host.create_named_agent(agent_id, None).await?;
     let incarnation = host.active_agent_identity(agent_id)?.incarnation;
     let runtime = host
         .activate_agent(agent_id, RuntimeActivationReason::AgentLifecycle)
@@ -1042,6 +1044,15 @@ async fn provider_recovery_deep_legacy_history_survives_two_cold_starts() -> any
 
     let mut connection = rusqlite::Connection::open(config.runtime_db_path())?;
     let tx = connection.transaction()?;
+    assert_eq!(
+        tx.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE owner_agent_id = ?1",
+            [agent_id],
+            |row| row.get::<_, i64>(0),
+        )?,
+        0,
+        "provider history fixture must not seed tasks before rewinding to v125"
+    );
     crate::runtime_db::migrations::rewind_to_v125_schema_for_test(&tx)?;
     tx.execute_batch(
         "DELETE FROM schema_migrations WHERE version > 125;
