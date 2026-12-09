@@ -2589,6 +2589,7 @@ fn discovery_cache_key_separates_sibling_endpoints() {
                 ),
                 response_hash: None,
                 models: vec![BuiltInModelMetadata {
+                    advertised_metadata: None,
                     model_ref: ModelRef::new(
                         ProviderId::parse("local-custom").unwrap(),
                         "shared-model",
@@ -2862,6 +2863,112 @@ fn configured_decoder_drives_magpie_payload_via_effective_discovery() {
     assert_eq!(models[0].model_ref.model, "magpie-chat");
     assert_eq!(models[0].display_name, "Magpie Chat");
     assert_eq!(models[0].context_window_tokens, Some(131072));
+}
+
+fn llamacpp_provider(base_url: &str) -> ProviderRuntimeConfig {
+    let mut provider = custom_openai_provider(base_url.into());
+    provider.id = ProviderId::parse("llamacpp").unwrap();
+    provider.route_provider = provider.id.clone();
+    provider.transport = ProviderTransportKind::AnthropicMessages;
+    provider
+}
+
+#[test]
+fn llamacpp_v1_decoder_preserves_only_per_model_advertisements() {
+    let provider = llamacpp_provider("http://127.0.0.1:9931");
+    let discovery = effective_discovery(&provider, None).unwrap();
+    assert_eq!(discovery.decoder, ModelDiscoveryDecoder::LlamaCpp);
+    assert_eq!(
+        provider_models_url(&provider, None).unwrap(),
+        "http://127.0.0.1:9931/v1/models"
+    );
+    let payload = include_bytes!("fixtures/llamacpp_models.json");
+    let models = decode_discovered_models(&provider, discovery.decoder, payload, Utc::now())
+        .unwrap()
+        .into_iter()
+        .map(|model| (model.model_ref.model.clone(), model))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(models.len(), 4);
+    assert_eq!(
+        models["full"].advertised_metadata,
+        Some(AdvertisedModelMetadata {
+            n_params: Some(4_000_000_001),
+            n_ctx_train: Some(131_072),
+            input_modalities: Some(vec!["text".into(), "image".into()]),
+            output_modalities: Some(vec!["text".into(), "audio".into()]),
+        })
+    );
+    assert_eq!(
+        models["partial"].advertised_metadata,
+        Some(AdvertisedModelMetadata {
+            n_ctx_train: Some(32_768),
+            ..Default::default()
+        })
+    );
+    assert_eq!(models["empty"].advertised_metadata, None);
+    assert_eq!(models["id-only"].advertised_metadata, None);
+    for model in models.values() {
+        assert_eq!(model.context_window_tokens, None);
+        assert_eq!(model.auto_compact_token_limit, None);
+        assert_eq!(model.capabilities, ModelCapabilityFlags::default());
+    }
+
+    // Sharing the URL route does not change the generic decoder.
+    let generic = decode_discovered_models(
+        &custom_openai_provider("http://127.0.0.1:8080".into()),
+        ModelDiscoveryDecoder::OpenAiCompatible,
+        payload,
+        Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(generic.len(), 4);
+    assert!(generic
+        .iter()
+        .all(|model| model.advertised_metadata.is_none()));
+}
+
+#[tokio::test]
+async fn llamacpp_probe_rejects_queries_and_does_not_follow_even_local_redirects() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let provider_with_query = llamacpp_provider(&format!("{base_url}?reload=1"));
+    assert!(matches!(
+        probe_llamacpp_models(&provider_with_query).await,
+        Err(LlamaCppProbeFailure::InvalidAddress)
+    ));
+
+    let server = async {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut request = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            assert!(!line.is_empty(), "unexpected EOF in model-list request");
+            request.push_str(&line);
+        }
+        assert!(
+            request.starts_with("GET /v1/models HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(!request.to_ascii_lowercase().contains("authorization:"));
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 302 Found\r\nlocation: /props\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let provider = llamacpp_provider(&base_url);
+    let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(server, probe_llamacpp_models(&provider))
+    })
+    .await
+    .expect("one model-list request and response");
+    assert!(matches!(result, Err(LlamaCppProbeFailure::HttpStatus(302))));
 }
 
 #[test]

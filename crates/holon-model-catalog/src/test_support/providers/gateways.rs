@@ -42,6 +42,7 @@ pub(crate) const OPENCODE_GO_TRANSLATION_OPT_IN: &[(&str, &str)] = &[
 
 fn opencode_go_translation_shell(model: &str, preferred: &str) -> BuiltInModelMetadata {
     BuiltInModelMetadata {
+        advertised_metadata: None,
         model_ref: ModelRef::new(provider_id("opencode-go"), model),
         display_name: model.into(),
         description: format!(
@@ -74,6 +75,7 @@ pub(super) fn kilocode_auto_model(
 ) -> BuiltInModelMetadata {
     let model_ref = ModelRef::new(provider_id("kilocode"), model);
     BuiltInModelMetadata {
+        advertised_metadata: None,
         default_verbosity: default_verbosity_for_model(&model_ref),
         model_ref,
         display_name: display_name.into(),
@@ -130,6 +132,7 @@ pub(super) fn kilocode_entries() -> Vec<BuiltInModelMetadata> {
 pub(super) fn opencode_entries() -> Vec<BuiltInModelMetadata> {
     let mut entries = vec![
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider_id("openrouter"), "auto"),
             display_name: "OpenRouter Auto".into(),
             description: "OpenRouter Auto Router metadata aligned with the official Models API; the selected upstream model and provider are dynamic.".into(),

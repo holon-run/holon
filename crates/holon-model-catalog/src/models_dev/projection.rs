@@ -244,6 +244,7 @@ pub(super) fn project_model(model_ref: &ModelRef, model: &ModelsDevModel) -> Bui
     let reasoning_effort_options = project_reasoning_effort_options(model_ref, model);
 
     BuiltInModelMetadata {
+        advertised_metadata: None,
         model_ref: model_ref.clone(),
         display_name,
         description,

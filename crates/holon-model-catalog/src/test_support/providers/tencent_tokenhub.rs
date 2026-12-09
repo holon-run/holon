@@ -13,6 +13,7 @@ fn tencent_tokenhub_model(
     let model_ref = ModelRef::new(provider_id("tencent-tokenhub"), model);
     let (chat_reasoning, chat_image) = reviewed_chat_capabilities(model);
     BuiltInModelMetadata {
+        advertised_metadata: None,
         default_verbosity: default_verbosity_for_model(&model_ref),
         model_ref,
         display_name: display_name.into(),

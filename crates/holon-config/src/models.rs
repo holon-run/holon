@@ -341,6 +341,13 @@ impl ModelCatalogConfig<'_> {
         self.provider_explicitly_opted_in(provider)
     }
 
+    /// Startup discovery must not contact a local llama-server just because a
+    /// route was configured. Discovery for it is an explicitly targeted operation.
+    pub fn provider_background_discovery_allowed(&self, provider: &ProviderRuntimeConfig) -> bool {
+        provider.route_provider.as_str() != "llamacpp"
+            && self.provider_auto_discovery_allowed(provider)
+    }
+
     /// Why an explicit operator-initiated model refresh must skip one provider.
     ///
     /// The manual sweep names no provider (unlike
@@ -357,6 +364,9 @@ impl ModelCatalogConfig<'_> {
         provider: &ProviderRuntimeConfig,
         configured: Option<&ProviderDiscoveryConfig>,
     ) -> Option<&'static str> {
+        if provider.route_provider.as_str() == "llamacpp" {
+            return Some("discovery_not_allowed");
+        }
         holon_provider::model_discovery::explicit_refresh_exclusion(
             provider,
             configured,
@@ -634,14 +644,34 @@ impl RuntimeModelCatalog {
                     .get(&endpoint.provider)
                     .copied()
                     .unwrap_or(&endpoint.runtime_config);
-                let configured = resolved_provider_discovery(config.stored_config, authority);
+                let discovery_authority = if endpoint.provider.as_str() == "llamacpp" {
+                    &endpoint.runtime_config
+                } else {
+                    authority
+                };
+                let configured =
+                    resolved_provider_discovery(config.stored_config, discovery_authority);
                 !holon_provider::model_discovery::provider_supports_model_discovery(
-                    authority,
+                    discovery_authority,
                     configured.as_ref(),
                 ) || !config.provider_auto_discovery_allowed(authority)
             })
             .map(|endpoint| (endpoint.provider.clone(), endpoint.endpoint.clone()))
             .collect::<HashSet<_>>();
+        let llamacpp_sources = provider_endpoints
+            .iter()
+            .filter(|endpoint| endpoint.provider.as_str() == "llamacpp")
+            .filter_map(|endpoint| {
+                let provider = &endpoint.runtime_config;
+                let configured = resolved_provider_discovery(config.stored_config, provider);
+                let url = holon_provider::model_discovery::provider_models_url(
+                    provider,
+                    configured.as_ref(),
+                )
+                .ok()?;
+                Some((endpoint.endpoint.clone(), url))
+            })
+            .collect::<HashMap<_, _>>();
         Self {
             route_options: config.stored_config.model.route_options.clone(),
             default_model: config.default_model.clone(),
@@ -654,7 +684,15 @@ impl RuntimeModelCatalog {
             built_in_catalog: BuiltInModelCatalog::default(),
             discovered_models: config
                 .model_discovery_cache
-                .models()
+                .models_from_entries(|key, entry| {
+                    // A reused endpoint name does not authorize stale metadata
+                    // after the selected llama-server address changes.
+                    key.provider().as_str() != "llamacpp"
+                        || llamacpp_sources
+                            .get(key.endpoint())
+                            .map(String::as_str)
+                            .is_some_and(|url| entry.source_url.as_deref() == Some(url))
+                })
                 .into_iter()
                 .filter(|(route, _)| {
                     !discovery_blocked_endpoints

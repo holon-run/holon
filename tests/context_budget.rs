@@ -162,6 +162,7 @@ async fn exercise_budget_lifecycle() -> Result<()> {
 
     // Synthetic metadata keeps this regression independent of catalog updates.
     let discovered = BuiltInModelMetadata {
+        advertised_metadata: None,
         model_ref: ModelRef::parse("opencode-go/budget-discovered")?,
         display_name: "Partial discovery budget fixture".into(),
         description: "Discovered output limit without a context window".into(),

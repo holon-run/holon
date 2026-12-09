@@ -106,6 +106,8 @@ pub struct ResolvedModelAvailability {
     pub failure_disposition: Option<String>,
     pub policy: ResolvedRuntimeModelPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertised_metadata: Option<crate::model_values::AdvertisedModelMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_capabilities: Option<crate::model_values::ResolvedModelCapabilities>,
     #[serde(default)]
     pub media: crate::media::MediaModelCapabilities,

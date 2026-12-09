@@ -103,6 +103,7 @@ fn opencode_go_responses_only_models_stay_members_without_native_routes() {
             models: responses_only
                 .iter()
                 .map(|id| BuiltInModelMetadata {
+                    advertised_metadata: None,
                     model_ref: ModelRef::parse(&format!("opencode-go/{id}")).unwrap(),
                     display_name: (*id).into(),
                     description: "Remote discovered OpenCode Go model.".into(),
@@ -238,6 +239,7 @@ fn resolved_route_availability_skips_routes_outside_the_sweep() {
 fn add_discovered_models(config: &mut TestConfig, count: usize) {
     let models = (0..count)
         .map(|index| BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(ProviderId::openai(), format!("bench-model-{index:04}")),
             display_name: format!("Bench Model {index:04}"),
             description: "synthetic discovery entry for #3776 attribution".into(),
@@ -807,6 +809,7 @@ fn opencode_go_messages_view_serves_route_provider_discovered_models() {
     ]
     .into_iter()
     .map(|(id, context, output)| BuiltInModelMetadata {
+        advertised_metadata: None,
         model_ref: ModelRef::new(opencode.clone(), id.to_string()),
         display_name: id.to_string(),
         description: "Remote discovered OpenCode Go model.".into(),

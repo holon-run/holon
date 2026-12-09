@@ -16,6 +16,7 @@ pub(super) fn venice_model(
         ..ModelCapabilityFlags::default()
     };
     BuiltInModelMetadata {
+        advertised_metadata: None,
         default_verbosity: default_verbosity_for_model(&model_ref),
         model_ref: model_ref.clone(),
         display_name: display_name.into(),
@@ -43,6 +44,7 @@ pub(super) fn chutes_model_without_published_capabilities(
 ) -> BuiltInModelMetadata {
     let model_ref = ModelRef::new(provider_id("chutes"), model);
     BuiltInModelMetadata {
+        advertised_metadata: None,
         default_verbosity: default_verbosity_for_model(&model_ref),
         model_ref,
         display_name: model.into(),
@@ -67,6 +69,7 @@ pub(super) fn chutes_model_without_published_capabilities(
 pub(super) fn arcee_model(model: &str, display_name: &str) -> BuiltInModelMetadata {
     let model_ref = ModelRef::new(provider_id("arcee"), model);
     BuiltInModelMetadata {
+        advertised_metadata: None,
         default_verbosity: default_verbosity_for_model(&model_ref),
         model_ref,
         display_name: display_name.into(),
@@ -91,6 +94,7 @@ pub(super) fn arcee_model(model: &str, display_name: &str) -> BuiltInModelMetada
 pub(super) fn huggingface_gpt_oss_model() -> BuiltInModelMetadata {
     let model_ref = ModelRef::new(provider_id("huggingface"), "openai/gpt-oss-120b");
     BuiltInModelMetadata {
+        advertised_metadata: None,
         default_verbosity: default_verbosity_for_model(&model_ref),
         model_ref,
         display_name: "OpenAI GPT OSS 120B".into(),
@@ -124,6 +128,7 @@ pub(super) fn fireworks_model(
 ) -> BuiltInModelMetadata {
     let model_ref = ModelRef::new(provider_id("fireworks"), model);
     BuiltInModelMetadata {
+        advertised_metadata: None,
         default_verbosity: default_verbosity_for_model(&model_ref),
         model_ref,
         display_name: display_name.into(),
@@ -158,6 +163,7 @@ pub(super) fn nvidia_model(
 ) -> BuiltInModelMetadata {
     let model_ref = ModelRef::new(provider_id("nvidia"), model);
     BuiltInModelMetadata {
+        advertised_metadata: None,
         default_verbosity: default_verbosity_for_model(&model_ref),
         model_ref,
         display_name: display_name.into(),
@@ -192,6 +198,7 @@ pub(super) fn together_model(
 ) -> BuiltInModelMetadata {
     let model_ref = ModelRef::new(provider_id("together"), model);
     BuiltInModelMetadata {
+        advertised_metadata: None,
         default_verbosity: default_verbosity_for_model(&model_ref),
         model_ref,
         display_name: display_name.into(),
@@ -223,6 +230,7 @@ fn reviewed_together_model(
     effort_options: &[&str],
 ) -> BuiltInModelMetadata {
     BuiltInModelMetadata {
+        advertised_metadata: None,
         model_ref: ModelRef::new(provider_id("together"), model),
         display_name: display_name.into(),
         description: format!(
@@ -472,6 +480,7 @@ pub(super) fn early_entries() -> Vec<BuiltInModelMetadata> {
             false,
         ),
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider_id("deepseek"), "deepseek-flash"),
             display_name: "DeepSeek Flash".into(),
             description: "DeepSeek Flash with image input through the Responses API; \
@@ -498,6 +507,7 @@ pub(super) fn early_entries() -> Vec<BuiltInModelMetadata> {
         // The former preferred K2.6 serverless ID retired on 2026-09-25.
         // Prefer a confirmed serverless model, not a deployment-only successor.
         BuiltInModelMetadata {
+            advertised_metadata: None,
             max_output_tokens_upper_limit: Some(512_000),
             ..fireworks_model(
                 "accounts/fireworks/models/minimax-m3",
@@ -607,6 +617,7 @@ fn minimax_m3_model(provider: &str) -> BuiltInModelMetadata {
 
 fn minimax_m_plan_model(provider: &str) -> BuiltInModelMetadata {
     BuiltInModelMetadata {
+        advertised_metadata: None,
         model_ref: ModelRef::new(provider_id(provider), "MiniMax-M3.1-Flash-Preview"),
         display_name: "MiniMax M3.1 Flash Preview".into(),
         description: "Legacy MiniMax M3.1 Flash Preview subscription ID is now served by MiniMax-M3.1-Flash; requires M Plan, an existing Token Plan, or MiniMax Code, not general API access.".into(),
@@ -788,6 +799,7 @@ pub(super) fn middle_entries() -> Vec<BuiltInModelMetadata> {
             true,
         ),
         BuiltInModelMetadata {
+            advertised_metadata: None,
             default_max_output_tokens: Some(16_384),
             max_output_tokens_upper_limit: Some(32_768),
             reasoning_effort_options: ["none", "low", "high"]
@@ -803,6 +815,7 @@ pub(super) fn middle_entries() -> Vec<BuiltInModelMetadata> {
             )
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             default_max_output_tokens: Some(16_384),
             max_output_tokens_upper_limit: Some(65_536),
             ..nvidia_model(
@@ -814,6 +827,7 @@ pub(super) fn middle_entries() -> Vec<BuiltInModelMetadata> {
             )
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             default_max_output_tokens: Some(8_192),
             max_output_tokens_upper_limit: Some(16_384),
             ..nvidia_model(
@@ -825,6 +839,7 @@ pub(super) fn middle_entries() -> Vec<BuiltInModelMetadata> {
             )
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             default_max_output_tokens: Some(8_192),
             max_output_tokens_upper_limit: Some(16_384),
             ..nvidia_model(
@@ -836,11 +851,13 @@ pub(super) fn middle_entries() -> Vec<BuiltInModelMetadata> {
             )
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             default_max_output_tokens: Some(16_384),
             max_output_tokens_upper_limit: Some(32_768),
             ..nvidia_model("z-ai/glm-5.2", "GLM-5.2", Some(1_000_000), true, false)
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             default_max_output_tokens: Some(16_384),
             max_output_tokens_upper_limit: Some(65_536),
             ..nvidia_model(

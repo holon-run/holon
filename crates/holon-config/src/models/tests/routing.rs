@@ -614,6 +614,7 @@ fn runtime_model_catalog_uses_discovery_cache_between_overrides_and_builtins() {
             source_url: Some("https://openrouter.ai/api/v1/models".into()),
             response_hash: Some("sha256:test".into()),
             models: vec![BuiltInModelMetadata {
+                advertised_metadata: None,
                 model_ref: remote_model_ref.clone(),
                 display_name: "Remote Claude".into(),
                 description: "Remote discovered model.".into(),
@@ -735,6 +736,7 @@ fn discovery_cache_keeps_sibling_endpoint_models_separate() {
                 source_url: Some(format!("https://opencode.example/{endpoint}/models")),
                 response_hash: Some("sha256:test".into()),
                 models: vec![BuiltInModelMetadata {
+                    advertised_metadata: None,
                     model_ref: model_ref.clone(),
                     display_name: format!("Remote {endpoint}"),
                     description: "Remote discovered model.".into(),
@@ -801,6 +803,7 @@ fn route_provider_discovery_covers_and_disables_default_and_sub_endpoint_cache_e
     ]
     .into_iter()
     .map(|(id, context, output)| BuiltInModelMetadata {
+        advertised_metadata: None,
         model_ref: ModelRef::new(opencode.clone(), id.to_string()),
         display_name: id.to_string(),
         description: "Remote discovered OpenCode Go model.".into(),
@@ -818,6 +821,7 @@ fn route_provider_discovery_covers_and_disables_default_and_sub_endpoint_cache_e
     })
     .collect();
     models.push(BuiltInModelMetadata {
+        advertised_metadata: None,
         model_ref: ModelRef::new(opencode.clone(), "kimi-k3.1-pro"),
         display_name: "Remote".into(),
         description: "Remote discovered default-endpoint model.".into(),
@@ -933,6 +937,7 @@ fn fixture_with_polluted_cache(provider: &str, source_url: &str, model: &str) ->
             source_url: Some(source_url.into()),
             response_hash: Some("sha256:test".into()),
             models: vec![BuiltInModelMetadata {
+                advertised_metadata: None,
                 model_ref: ModelRef::parse(&format!("{provider}/{model}")).unwrap(),
                 display_name: "Edge0".into(),
                 description: format!("Recorded from a non-{provider} service on the same port."),
@@ -951,6 +956,40 @@ fn fixture_with_polluted_cache(provider: &str, source_url: &str, model: &str) ->
         },
     );
     fixture
+}
+
+#[test]
+fn llamacpp_discovery_cache_is_invalid_when_the_endpoint_address_changes() {
+    let id = ProviderId::parse("llamacpp").unwrap();
+    let route = route_ref("llamacpp@default/test-model");
+    let mut fixture =
+        fixture_with_polluted_cache("llamacpp", "http://127.0.0.1:9931/v1/models", "test-model");
+    let metadata = &mut fixture
+        .model_discovery_cache
+        .providers
+        .values_mut()
+        .next()
+        .unwrap()
+        .models[0];
+    metadata.context_window_tokens = None;
+    metadata.advertised_metadata = Some(holon_domain::model_values::AdvertisedModelMetadata {
+        n_ctx_train: Some(32_768),
+        ..Default::default()
+    });
+    let refreshes = HashSet::from([id.clone()]);
+    let original = RuntimeModelCatalog::from_config_with_explicit_refreshes(&fixture, &refreshes);
+    assert_eq!(
+        original.discovered_models[&route]
+            .advertised_metadata
+            .as_ref()
+            .unwrap()
+            .n_ctx_train,
+        Some(32_768)
+    );
+
+    fixture.providers.get_mut(&id).unwrap().base_url = "http://127.0.0.1:8080".into();
+    let moved = RuntimeModelCatalog::from_config_with_explicit_refreshes(&fixture, &refreshes);
+    assert!(!moved.discovered_models.contains_key(&route));
 }
 
 #[test]

@@ -58,8 +58,8 @@ use holon::{
     onboarding_tui::run_onboarding_tui,
     otlp_exporter::OtlpExporter,
     provider::{
-        model_query, provider_doctor, resolved_model_providers, resolved_models,
-        resolved_provider_models,
+        llamacpp_discovery_doctor, model_query, provider_doctor, resolved_model_providers,
+        resolved_models, resolved_provider_models,
     },
     resource_policy::{apply_startup_policy, startup_report},
     run_once::{run_once, RunOnceRequest},
@@ -9427,10 +9427,18 @@ async fn handle_config_providers_command(command: ConfigProviderCommands) -> Res
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            print_json(&serde_json::json!({
-                "provider": provider_config_view(&config, provider_cfg),
-                "model_chain_diagnostics": chain_entries,
-            }))
+            let is_llamacpp = provider_cfg.route_provider.as_str() == "llamacpp";
+            let mut report = if is_llamacpp {
+                llamacpp_discovery_doctor(&config, provider_cfg).await
+            } else {
+                serde_json::json!({})
+            };
+            report["provider"] = serde_json::to_value(provider_config_view(&config, provider_cfg))?;
+            if is_llamacpp {
+                report["provider"]["base_url"] = report["discovery"]["base_url"].clone();
+            }
+            report["model_chain_diagnostics"] = serde_json::json!(chain_entries);
+            print_json(&report)
         }
     }
 }

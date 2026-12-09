@@ -63,6 +63,13 @@ unavailable or incompatible Messages endpoint), and tool failures when the
 corresponding operation produces evidence. A successful list response alone
 cannot attribute a failure to `--jinja` or any other tool configuration.
 
+Use `holon config providers doctor llamacpp` (or the configured provider plan
+alias) to probe one endpoint. General `holon config doctor`, startup discovery
+and untargeted refreshes do not probe llama-server. The named doctor does not
+follow redirects, send query parameters, refresh credentials, or write the
+discovery cache. It skips discovery when explicitly disabled. It leaves
+template tool support unknown because it does not call `/props`.
+
 ## Discovery and Manual Supplementation
 
 Use the `DiscoveryOnly` catalog policy: no bundled static llama.cpp model

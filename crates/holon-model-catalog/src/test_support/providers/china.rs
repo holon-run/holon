@@ -9,6 +9,7 @@ pub(super) fn stepfun_model(
 ) -> BuiltInModelMetadata {
     let model_ref = ModelRef::new(provider_id(provider), model);
     BuiltInModelMetadata {
+        advertised_metadata: None,
         default_verbosity: default_verbosity_for_model(&model_ref),
         model_ref,
         display_name: display_name.into(),
@@ -86,6 +87,7 @@ fn reviewed_subscription_model(
     image_input: bool,
 ) -> BuiltInModelMetadata {
     BuiltInModelMetadata {
+        advertised_metadata: None,
         model_ref: ModelRef::new(provider_id(provider), model),
         display_name: display_name.into(),
         description: format!(
@@ -365,6 +367,7 @@ fn reviewed_qianfan_model(
 ) -> BuiltInModelMetadata {
     let model_ref = ModelRef::new(provider_id("qianfan"), model);
     BuiltInModelMetadata {
+        advertised_metadata: None,
         default_verbosity: default_verbosity_for_model(&model_ref),
         model_ref,
         display_name: display_name.into(),
@@ -581,6 +584,7 @@ pub(super) fn early_entries() -> Vec<BuiltInModelMetadata> {
             }),
     );
     entries.push(BuiltInModelMetadata {
+        advertised_metadata: None,
         description: "Qianfan ERNIE Light DT 1.0 Chat; exact output default and ceiling are documented, while the abbreviated context remains unconfirmed.".into(),
         default_max_output_tokens: Some(65_536),
         capabilities: ModelCapabilityFlags {
@@ -660,6 +664,7 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
             false,
         ),
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(
                 provider_id("volcengine"),
                 "doubao-seedream-5.0-lite",
@@ -684,6 +689,7 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
             endpoint: Some(ProviderEndpointId::default_endpoint()),
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider_id("xiaomi"), "mimo-v2.6-pro"),
             display_name: "MiMo-V2.6-Pro".into(),
             description: "Xiaomi MiMo V2.6 Pro; context follows advisory client examples, while output default and ceiling follow the Responses contract.".into(),
@@ -706,6 +712,7 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
             endpoint: Some(ProviderEndpointId::default_endpoint()),
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider_id("xiaomi"), "mimo-v2.6-flash"),
             display_name: "MiMo-V2.6-Flash".into(),
             description: "Xiaomi MiMo V2.6 Flash Responses; exact output default and ceiling are documented, while context and custom reasoning efforts remain unconfirmed.".into(),
@@ -726,6 +733,7 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
             endpoint: Some(ProviderEndpointId::default_endpoint()),
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider_id("xai"), "grok-4.3"),
             display_name: "Grok 4.3".into(),
             description:
@@ -747,6 +755,7 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
             endpoint: None,
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider_id("xai"), "grok-4.5"),
             display_name: "Grok 4.5".into(),
             description:
@@ -768,6 +777,7 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
             endpoint: None,
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider_id("xai"), "grok-imagine-image-2.0"),
             display_name: "Grok Imagine Image 2.0".into(),
             description: "xAI Grok Imagine image generation model exposed through the OpenAI Images-compatible endpoint.".into(),
@@ -789,6 +799,7 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
             endpoint: Some(ProviderEndpointId::default_endpoint()),
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider_id("xai"), "grok-imagine-image"),
             display_name: "Grok Imagine Image".into(),
             description: "xAI Grok Imagine image generation model exposed through the OpenAI Images-compatible endpoint.".into(),
@@ -810,6 +821,7 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
             endpoint: Some(ProviderEndpointId::default_endpoint()),
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider_id("xai"), "grok-imagine-image-quality"),
             display_name: "Grok Imagine Image Quality".into(),
             description: "xAI Grok Imagine image generation model exposed through the OpenAI Images-compatible endpoint.".into(),
@@ -1322,6 +1334,7 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
             false,
         ),
         BuiltInModelMetadata {
+            advertised_metadata: None,
             context_window_tokens: Some(1_000_000),
             max_output_tokens_upper_limit: Some(384_000),
             description: "DashScope Beijing Token Plan DeepSeek V4.1 Flash 1017; \
@@ -1389,6 +1402,7 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
         }),
     );
     entries.push(BuiltInModelMetadata {
+        advertised_metadata: None,
         description: "DashScope Beijing Anthropic-compatible API Kimi K3.1 Pro; vision and output_config.effort are reviewed independently of subscription plans; exact token limits remain unconfirmed.".into(),
         reasoning_effort_options: ["low", "medium", "high", "max"]
             .into_iter()
@@ -1454,6 +1468,7 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
         ]
         .into_iter()
         .map(|(model, name)| BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider_id("volcengine"), model),
             display_name: name.into(),
             description: format!(

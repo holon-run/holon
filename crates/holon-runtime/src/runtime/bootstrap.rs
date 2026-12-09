@@ -1476,7 +1476,7 @@ impl RuntimeHandle {
             .filter_map(|provider| {
                 let discovery = config.provider_discovery(provider);
                 (provider_discovers_model_capabilities(provider, discovery.as_ref())
-                    && catalog_config.provider_auto_discovery_allowed(provider)
+                    && catalog_config.provider_background_discovery_allowed(provider)
                     && (candidate_providers.contains(&provider.id)
                         || crate::provider::provider_definition(provider.id.as_str()).is_some_and(
                             |definition| {
@@ -1971,7 +1971,7 @@ impl RuntimeHandle {
             .values()
             .filter_map(|provider| {
                 let discovery = config.provider_discovery(provider);
-                (catalog_config.provider_auto_discovery_allowed(provider)
+                (catalog_config.provider_background_discovery_allowed(provider)
                     && discovery_cache_needs_refresh(
                         provider,
                         discovery.as_ref(),

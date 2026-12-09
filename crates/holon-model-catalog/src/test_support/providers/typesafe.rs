@@ -7,6 +7,7 @@ use super::super::*;
 #[cfg(test)]
 pub(super) fn entries() -> Vec<BuiltInModelMetadata> {
     vec![BuiltInModelMetadata {
+        advertised_metadata: None,
         model_ref: ModelRef::new(provider_id("typesafe"), "jev-latest"),
         display_name: "JEV Latest".into(),
         description:
