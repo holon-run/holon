@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(holon_lib_test_shard = "b")]
+use crate::runtime_db::tracing_test_support::run_tracing_test_in_child;
 use crate::{
     runtime::resident_input_evidence::{InputEvidenceFamily as Family, InputEvidenceKey as Key},
     runtime_db::{
@@ -145,6 +147,10 @@ fn repository_writes_submit_explicit_queue_context() -> Result<()> {
         },
     };
 
+    if run_tracing_test_in_child()? {
+        return Ok(());
+    }
+
     let f = Fixture::new()?;
     let db = &f.db;
     let agent_id = &f.scope.agent_id;
@@ -268,6 +274,10 @@ fn evidence_and_scheduling_repository_writes_submit_explicit_queue_context() -> 
     use crate::types::{
         brief_created_event_for, BriefKind, BriefRecord, QueueEntryRecord, QueueEntryStatus,
     };
+
+    if run_tracing_test_in_child()? {
+        return Ok(());
+    }
 
     let f = Fixture::new()?;
     let db = &f.db;

@@ -4,6 +4,7 @@ use crate::{
         evidence::upsert_agent_identity_tx,
         input_evidence_snapshot::capture_input_evidence_seed_tx,
         migrations::{apply_migration, current_schema_version, ensure_migration_table, MIGRATIONS},
+        tracing_test_support::run_tracing_test_in_child,
     },
     types::{AgentKind, AgentOwnership, AgentProfilePreset, AgentVisibility},
 };
@@ -660,7 +661,7 @@ fn v130_rebinds_drifted_committed_writer_for_bootstrap() -> Result<()> {
 /// the old schema had no place to publish Outcome evidence.
 #[test]
 fn v130_binds_offline_recovery_outcome_without_legacy_evidence() -> Result<()> {
-    if progress::run_tracing_test_in_child()? {
+    if run_tracing_test_in_child()? {
         return Ok(());
     }
     let mut db = v129()?;
