@@ -130,9 +130,9 @@ fn collector_disk_full_is_bounded_visible_and_recovers() {
         bytes: Vec::new(),
         fail: true,
     };
-    let mut collector = LogCollector::new(writer, &path, 0).unwrap();
+    let mut collector = LogCollector::new(writer, &path, 0, Utc::now()).unwrap();
     collector.ingest(b"first\n");
-    let health = read_log_health(&path).unwrap().unwrap();
+    let health = read_log_health(&path, None).unwrap().unwrap();
     assert!(health.degraded);
     assert_eq!(health.buffered_bytes, 6);
     let input = vec![b'x'; BUFFER_BYTES * 3];
@@ -145,7 +145,7 @@ fn collector_disk_full_is_bounded_visible_and_recovers() {
     collector.writer.fail = false;
     collector.retry_at = None;
     collector.ingest(b"recovered\n");
-    let health = read_log_health(&path).unwrap().unwrap();
+    let health = read_log_health(&path, None).unwrap().unwrap();
     assert!(!health.degraded);
     assert_eq!(health.buffered_bytes, 0);
     assert!(health.last_error.is_some());
@@ -177,7 +177,7 @@ fn collector_publishes_burst_loss_without_new_output() {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             // No new output or shutdown has triggered this publication.
-            let health = read_log_health(&self.path).unwrap().unwrap();
+            let health = read_log_health(&self.path, None).unwrap().unwrap();
             assert!(health.degraded);
             assert_eq!(health.buffered_bytes, BUFFER_BYTES);
             assert_eq!(health.dropped_bytes, (BUFFER_BYTES * 2) as u64);
@@ -191,7 +191,7 @@ fn collector_publishes_burst_loss_without_new_output() {
         bytes: Vec::new(),
         fail: true,
     };
-    let mut collector = LogCollector::new(writer, &path, 0).unwrap();
+    let mut collector = LogCollector::new(writer, &path, 0, Utc::now()).unwrap();
     let mut reader = BurstThenQuiet {
         input: io::Cursor::new(vec![b'x'; BUFFER_BYTES * 3]),
         path,
@@ -205,14 +205,14 @@ fn collector_rotation_failure_never_appends_past_limit_and_accounts_shutdown_los
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("daemon.log");
     let (writer, _) = RollingLog::open(&path, 32, 4).unwrap();
-    let mut collector = LogCollector::new(writer, &path, 0).unwrap();
+    let mut collector = LogCollector::new(writer, &path, 0, Utc::now()).unwrap();
     collector.ingest(&[b'a'; 32]);
     fs::create_dir(segment_path(&path, 3)).unwrap();
     collector.ingest(b"not-written");
     assert_eq!(fs::metadata(&path).unwrap().len(), 32);
-    assert!(read_log_health(&path).unwrap().unwrap().degraded);
+    assert!(read_log_health(&path, None).unwrap().unwrap().degraded);
     collector.finish();
-    let health = read_log_health(&path).unwrap().unwrap();
+    let health = read_log_health(&path, None).unwrap().unwrap();
     assert_eq!(health.dropped_bytes, 11);
     assert_eq!(health.buffered_bytes, 0);
     fs::remove_dir(segment_path(&path, 3)).unwrap();
@@ -281,5 +281,5 @@ fn managed_stdio_captures_native_output_and_drains_without_helper_process() {
     assert_eq!(text.matches("err\n").count(), 100);
     assert!(text.contains("tracing captured"));
     assert!(!text.contains('\u{1b}'));
-    assert!(!read_log_health(&path).unwrap().unwrap().degraded);
+    assert!(!read_log_health(&path, None).unwrap().unwrap().degraded);
 }

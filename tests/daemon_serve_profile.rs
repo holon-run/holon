@@ -105,12 +105,10 @@ impl Fixture {
         serde_json::from_slice(&self.profile_bytes()).expect("valid serve profile JSON")
     }
 
-    fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
-        // Every daemon invocation asserts the machine contract: `--json` is
-        // injected so the shared envelope (not bare command JSON) is exercised
-        // throughout this compiled-binary suite.
+    fn command(&self, args: &[&str], env: &[(&str, &str)], json: bool) -> Command {
+        // Daemon invocations check the shared envelope by default.
         let mut command_args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-        if command_args.first().map(String::as_str) == Some("daemon") {
+        if json && command_args.first().map(String::as_str) == Some("daemon") {
             command_args.insert(1, "--json".to_string());
         }
         let mut command = Command::new(holon_bin());
@@ -140,7 +138,7 @@ impl Fixture {
         let stdout = self.path(&format!("command-{index}.stdout"));
         let stderr = self.path(&format!("command-{index}.stderr"));
         let child = self
-            .command(args, env)
+            .command(args, env, true)
             .stdout(Stdio::from(File::create(&stdout).unwrap()))
             .stderr(Stdio::from(File::create(&stderr).unwrap()))
             .spawn()
@@ -586,6 +584,88 @@ fn free_address() -> String {
         .local_addr()
         .unwrap()
         .to_string()
+}
+
+#[test]
+fn daemon_logs_distinguish_inherited_stdio_from_managed_and_history() {
+    let _lock = server_lock();
+    let mut fixture = Fixture::new();
+    fs::create_dir_all(fixture.path("run")).unwrap();
+    let old_marker = "previous instance shutdown marker\n";
+    let log_path = fixture.path("run/daemon.log");
+    let segment_path = fixture.path("run/daemon.log.1");
+    let health_path = fixture.path("run/daemon.log.status.json");
+    fs::write(&log_path, old_marker).unwrap();
+    fs::write(&segment_path, old_marker).unwrap();
+    fs::write(&health_path, br#"{"degraded":true,"buffered_bytes":1,"dropped_bytes":98765,"discarded_history_bytes":0,"last_error":"old logging error"}"#).unwrap();
+
+    let foreground = fixture.foreground(&[
+        "serve",
+        "--listen",
+        "127.0.0.1:0",
+        "--token-file",
+        "control.token",
+    ]);
+    let check_unmanaged = |fixture: &mut Fixture| {
+        let json = fixture.success(&["daemon", "logs", "--tail", "20"]);
+        assert_eq!(json["ok"], true, "{json}");
+        assert_eq!(json["log_source"], "unmanaged", "{json}");
+        assert_eq!(json["runtime_metadata"]["log_target"], "inherited_stdio");
+        assert!(json.get("tail").is_none(), "{json}");
+        assert!(json.get("log_health").is_none(), "{json}");
+        let output = fixture
+            .command(&["daemon", "logs", "--tail", "20"], &[], false)
+            .output()
+            .unwrap();
+        assert_success(&output);
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("unmanaged"), "{text}");
+        assert!(!text.contains(old_marker.trim_end()), "{text}");
+        assert!(!text.contains("98765"), "{text}");
+    };
+    check_unmanaged(&mut fixture);
+    for path in [&log_path, &segment_path, &health_path] {
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now())
+            .unwrap();
+    }
+    check_unmanaged(&mut fixture);
+    let capture = fs::read_to_string(&fixture.processes[foreground].stderr).unwrap();
+    assert!(capture.contains("phase=\"host_init\""), "{capture}");
+
+    fixture.stop();
+    let history = fixture.success(&["daemon", "logs", "--tail", "1"]);
+    assert_eq!(history["log_source"], "history", "{history}");
+    assert_eq!(history["tail"], json!([old_marker.trim_end()]));
+
+    fixture.start(&free_address());
+    let managed = fixture.success(&["daemon", "logs", "--tail", "100"]);
+    assert_eq!(managed["log_source"], "managed", "{managed}");
+    assert_eq!(
+        managed["runtime_metadata"]["log_target"],
+        "managed_canonical"
+    );
+    assert_eq!(managed["log_health"]["degraded"], false, "{managed}");
+    assert_eq!(managed["log_health"]["dropped_bytes"], 0, "{managed}");
+    let lines = managed["tail"].as_array().unwrap();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(
+                |line| line.as_str().unwrap().contains("phase=\"host_init\"")
+                    && line.as_str().unwrap().contains("state=\"finished\"")
+            )
+            .count(),
+        1,
+        "{managed}",
+    );
+    let zero = fixture.success(&["daemon", "logs", "--tail", "0"]);
+    assert_eq!(zero["log_source"], "managed", "{zero}");
+    assert!(zero.get("tail").is_none(), "{zero}");
+    fixture.stop();
 }
 
 #[test]

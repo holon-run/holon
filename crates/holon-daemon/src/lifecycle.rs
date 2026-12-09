@@ -89,7 +89,8 @@ pub(crate) async fn daemon_status_with_probe_timeout(
 ) -> Result<DaemonStatusView> {
     let desired_serve = desired_serve_status(config)?;
     let mut invalid_count = false;
-    let probe = probe_runtime_with_detail(config, probe_timeout, Some(&mut invalid_count)).await;
+    let probe =
+        probe_runtime_with_detail(config, probe_timeout, Some(&mut invalid_count), false).await;
     let mut view = daemon_status_from_probe(config, &probe, desired_serve)?;
     if invalid_count {
         view.activity = Some(DaemonStatusActivity::InvalidQuarantineCount {});
@@ -1512,13 +1513,18 @@ pub(crate) async fn probe_runtime_with_timeout(
     config: &dyn DaemonConfig,
     probe_timeout: Duration,
 ) -> ProbeRuntime {
-    probe_runtime_with_detail(config, probe_timeout, None).await
+    probe_runtime_with_detail(config, probe_timeout, None, false).await
+}
+
+pub(crate) async fn probe_runtime_for_logs(config: &dyn DaemonConfig) -> ProbeRuntime {
+    probe_runtime_with_detail(config, UNIX_PROBE_TIMEOUT, None, true).await
 }
 
 async fn probe_runtime_with_detail(
     config: &dyn DaemonConfig,
     probe_timeout: Duration,
     invalid_count: Option<&mut bool>,
+    require_live_identity: bool,
 ) -> ProbeRuntime {
     // One absolute deadline shared by every probe step, including optional
     // unix activity enrichment, the metadata identity check and TCP fallback.
@@ -1572,10 +1578,11 @@ async fn probe_runtime_with_detail(
                 return match unix_probe_stopped_socket_occupancy(err.root_cause()) {
                     Some(occupied_socket) => {
                         if !occupied_socket {
-                            if let Some(status) =
-                                metadata_status_if_pid_alive(config, deadline).await
+                            if let Some(probe) =
+                                probe_if_metadata_pid_alive(config, deadline, require_live_identity)
+                                    .await
                             {
-                                return compatible_runtime(status);
+                                return probe;
                             }
                         }
                         ProbeRuntime::Stopped { occupied_socket }
@@ -1598,8 +1605,9 @@ async fn probe_runtime_with_detail(
     // Fallback: when the unix socket is missing but the PID file records a
     // live process, the daemon is still running (the socket may have been
     // removed externally — see https://github.com/holon-run/holon/issues/1448).
-    if let Some(status) = metadata_status_if_pid_alive(config, deadline).await {
-        return compatible_runtime(status);
+    if let Some(probe) = probe_if_metadata_pid_alive(config, deadline, require_live_identity).await
+    {
+        return probe;
     }
 
     let client = match LocalClient::new(config.connection_config()) {
@@ -1649,10 +1657,11 @@ async fn read_unix_status_activity(
         .map(DaemonStatusActivity::Summary)
 }
 
-async fn metadata_status_if_pid_alive(
+async fn probe_if_metadata_pid_alive(
     config: &dyn DaemonConfig,
     deadline: tokio::time::Instant,
-) -> Option<RuntimeStatusResponse> {
+    require_live_identity: bool,
+) -> Option<ProbeRuntime> {
     let Ok(Some(metadata)) = load_daemon_metadata(config) else {
         return None;
     };
@@ -1670,22 +1679,27 @@ async fn metadata_status_if_pid_alive(
     }
     // Try TCP as a secondary probe, but only trust a response that identifies
     // the daemon recorded in metadata.
-    let client = match LocalClient::new(config.connection_config()) {
-        Ok(client) => client,
-        Err(_) => return Some(status_from_metadata(metadata)),
-    };
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if !remaining.is_zero() {
-        if let Ok(Ok(status)) = tokio::time::timeout(remaining, client.runtime_readiness()).await {
-            if runtime_status_matches_metadata(&status, &metadata) {
-                return Some(status);
+    if let Ok(client) = LocalClient::new(config.connection_config()) {
+        if !remaining.is_zero() {
+            if let Ok(Ok(status)) =
+                tokio::time::timeout(remaining, client.runtime_readiness()).await
+            {
+                if runtime_status_matches_metadata(&status, &metadata) {
+                    return Some(compatible_runtime(status));
+                }
             }
         }
+    }
+    if require_live_identity {
+        return Some(ProbeRuntime::Unresponsive {
+            details: "live PID has no independently verified daemon identity".into(),
+        });
     }
     // TCP readiness failed or reached a different runtime; report Running with
     // metadata so callers keep the recorded daemon process as the lifecycle
     // anchor.
-    Some(status_from_metadata(metadata))
+    Some(compatible_runtime(status_from_metadata(metadata)))
 }
 
 fn compatible_runtime(status: RuntimeStatusResponse) -> ProbeRuntime {

@@ -29,7 +29,7 @@ enum RuntimeDbFailureAccess {
 }
 
 #[derive(Clone)]
-struct TestConfig {
+pub(super) struct TestConfig {
     home_dir: PathBuf,
     socket_path: PathBuf,
     http_addr: String,
@@ -37,7 +37,7 @@ struct TestConfig {
     _home: Arc<tempfile::TempDir>,
 }
 
-fn test_config() -> TestConfig {
+pub(super) fn test_config() -> TestConfig {
     let home = tempdir().unwrap();
     let home_dir = home.path().to_owned();
     TestConfig {
@@ -559,13 +559,14 @@ fn daemon_paths_use_run_dir_convention() {
     );
 }
 
-fn service_metadata(config: &TestConfig, pid: u32) -> RuntimeServiceMetadata {
+pub(super) fn service_metadata(config: &TestConfig, pid: u32) -> RuntimeServiceMetadata {
     RuntimeServiceMetadata {
         pid,
         home_dir: config.home_dir.clone(),
         socket_path: config.socket_path.clone(),
         http_addr: config.http_addr.clone(),
         started_at: Utc::now(),
+        log_target: None,
         config_fingerprint: config.config_fingerprint().unwrap(),
         product_version: TEST_PRODUCT_VERSION.into(),
         control_protocol_version: crate::DAEMON_CONTROL_PROTOCOL_VERSION,
@@ -838,8 +839,8 @@ fn persisted_daemon_lifecycle_failures_clear_after_success() {
     assert!(!daemon_paths(&config).shutdown_failure_path.exists());
 }
 
-#[test]
-fn daemon_logs_surface_paths_failures_and_tail() {
+#[tokio::test]
+async fn daemon_logs_surface_paths_failures_and_tail() {
     let config = test_config();
     let failure = RuntimeFailureSummary {
         occurred_at: Utc::now(),
@@ -858,7 +859,7 @@ fn daemon_logs_surface_paths_failures_and_tail() {
     )
     .unwrap();
 
-    let view = daemon_logs(&config, 2).unwrap();
+    let view = daemon_logs(&config, 2).await.unwrap();
     assert_eq!(view.log_path, paths.log_path);
     assert_eq!(view.metadata_path, paths.metadata_path);
     assert_eq!(view.last_failure_path, paths.last_failure_path);
@@ -878,8 +879,8 @@ fn daemon_logs_surface_paths_failures_and_tail() {
     assert_eq!(decoded, view);
 }
 
-#[test]
-fn daemon_logs_surface_degraded_log_health_even_when_tail_is_omitted() {
+#[tokio::test]
+async fn daemon_logs_surface_degraded_log_health_even_when_tail_is_omitted() {
     let config = test_config();
     let paths = daemon_paths(&config);
     fs::create_dir_all(config.run_dir()).unwrap();
@@ -898,7 +899,7 @@ fn daemon_logs_surface_degraded_log_health_even_when_tail_is_omitted() {
     .unwrap();
 
     for tail_lines in [0, 1] {
-        let view = daemon_logs(&config, tail_lines).unwrap();
+        let view = daemon_logs(&config, tail_lines).await.unwrap();
         assert!(view.ok);
         assert_eq!(view.log_health, Some(health.clone()));
         assert!(view.message.contains("daemon logging degraded"));
@@ -910,8 +911,8 @@ fn daemon_logs_surface_degraded_log_health_even_when_tail_is_omitted() {
     }
 }
 
-#[test]
-fn daemon_logs_surface_healthy_log_health_without_degraded_message() {
+#[tokio::test]
+async fn daemon_logs_surface_healthy_log_health_without_degraded_message() {
     let config = test_config();
     let paths = daemon_paths(&config);
     fs::create_dir_all(config.run_dir()).unwrap();
@@ -925,14 +926,14 @@ fn daemon_logs_surface_healthy_log_health_without_degraded_message() {
     )
     .unwrap();
 
-    let view = daemon_logs(&config, 0).unwrap();
+    let view = daemon_logs(&config, 0).await.unwrap();
     assert!(view.ok);
     assert_eq!(view.log_health, Some(health));
-    assert_eq!(view.message, "daemon log tail omitted (--tail 0)");
+    assert!(view.message.contains("daemon log tail omitted (--tail 0)"));
 }
 
-#[test]
-fn daemon_logs_preserve_tail_when_log_health_is_unavailable() {
+#[tokio::test]
+async fn daemon_logs_preserve_tail_when_log_health_is_unavailable() {
     let config = test_config();
     let paths = daemon_paths(&config);
     fs::create_dir_all(config.run_dir()).unwrap();
@@ -946,7 +947,7 @@ fn daemon_logs_preserve_tail_when_log_health_is_unavailable() {
             fs::create_dir(&health_path).unwrap();
         }
         for tail_lines in [0, 1] {
-            let view = daemon_logs(&config, tail_lines).unwrap();
+            let view = daemon_logs(&config, tail_lines).await.unwrap();
             assert!(view.ok);
             assert_eq!(view.log_health, None);
             assert!(view.message.contains("daemon log health unavailable"));
@@ -962,21 +963,21 @@ fn daemon_logs_preserve_tail_when_log_health_is_unavailable() {
     }
 }
 
-#[test]
-fn daemon_logs_tail_zero_omits_log_tail() {
+#[tokio::test]
+async fn daemon_logs_tail_zero_omits_log_tail() {
     let config = test_config();
     let paths = daemon_paths(&config);
     fs::create_dir_all(config.run_dir()).unwrap();
     fs::write(&paths.log_path, "first line\nsecond line\n").unwrap();
     fs::create_dir(paths.log_path.with_file_name("daemon.log.1")).unwrap();
 
-    let view = daemon_logs(&config, 0).unwrap();
+    let view = daemon_logs(&config, 0).await.unwrap();
     assert!(view.tail.is_empty());
-    assert_eq!(view.message, "daemon log tail omitted (--tail 0)");
+    assert!(view.message.contains("daemon log tail omitted (--tail 0)"));
 }
 
-#[test]
-fn daemon_logs_tail_stays_bounded_for_large_log_lines() {
+#[tokio::test]
+async fn daemon_logs_tail_stays_bounded_for_large_log_lines() {
     let config = test_config();
     let paths = daemon_paths(&config);
     fs::create_dir_all(config.run_dir()).unwrap();
@@ -986,15 +987,15 @@ fn daemon_logs_tail_stays_bounded_for_large_log_lines() {
     );
     fs::write(&paths.log_path, format!("old line\n{huge_line}\n")).unwrap();
 
-    let view = daemon_logs(&config, 1).unwrap();
+    let view = daemon_logs(&config, 1).await.unwrap();
     assert_eq!(view.tail.len(), 1);
     assert!(view.tail[0].starts_with("..."));
     assert!(view.tail[0].ends_with("tail-marker"));
     assert!(view.tail[0].chars().count() <= DAEMON_LOG_TAIL_LINE_CHAR_LIMIT);
 }
 
-#[test]
-fn daemon_logs_tail_reads_rotated_segments_in_order() {
+#[tokio::test]
+async fn daemon_logs_tail_reads_rotated_segments_in_order() {
     let config = test_config();
     let paths = daemon_paths(&config);
     fs::create_dir_all(config.run_dir()).unwrap();
@@ -1009,17 +1010,17 @@ fn daemon_logs_tail_reads_rotated_segments_in_order() {
     }
 
     assert_eq!(
-        daemon_logs(&config, 20).unwrap().tail,
+        daemon_logs(&config, 20).await.unwrap().tail,
         ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth"]
     );
     assert_eq!(
-        daemon_logs(&config, 5).unwrap().tail,
+        daemon_logs(&config, 5).await.unwrap().tail,
         ["fourth", "fifth", "sixth", "seventh", "eighth"]
     );
 }
 
-#[test]
-fn daemon_logs_tail_joins_lines_and_crlf_across_segments() {
+#[tokio::test]
+async fn daemon_logs_tail_joins_lines_and_crlf_across_segments() {
     let config = test_config();
     let paths = daemon_paths(&config);
     fs::create_dir_all(config.run_dir()).unwrap();
@@ -1033,28 +1034,34 @@ fn daemon_logs_tail_joins_lines_and_crlf_across_segments() {
     }
 
     assert_eq!(
-        daemon_logs(&config, 3).unwrap().tail,
+        daemon_logs(&config, 3).await.unwrap().tail,
         ["older", "joined across segments", "last"]
     );
-    assert_eq!(daemon_logs(&config, 1).unwrap().tail, ["last"]);
+    assert_eq!(daemon_logs(&config, 1).await.unwrap().tail, ["last"]);
 }
 
-#[test]
-fn daemon_logs_tail_reads_old_segments_without_current_or_intermediate_files() {
+#[tokio::test]
+async fn daemon_logs_tail_reads_old_segments_without_current_or_intermediate_files() {
     let config = test_config();
     let paths = daemon_paths(&config);
     fs::create_dir_all(config.run_dir()).unwrap();
     fs::write(paths.log_path.with_file_name("daemon.log.3"), "oldest\n").unwrap();
     fs::write(paths.log_path.with_file_name("daemon.log.1"), "newest\n").unwrap();
 
-    assert_eq!(daemon_logs(&config, 10).unwrap().tail, ["oldest", "newest"]);
+    assert_eq!(
+        daemon_logs(&config, 10).await.unwrap().tail,
+        ["oldest", "newest"]
+    );
     fs::write(&paths.log_path, "").unwrap();
     fs::write(paths.log_path.with_file_name("daemon.log.2"), "").unwrap();
-    assert_eq!(daemon_logs(&config, 10).unwrap().tail, ["oldest", "newest"]);
+    assert_eq!(
+        daemon_logs(&config, 10).await.unwrap().tail,
+        ["oldest", "newest"]
+    );
 }
 
-#[test]
-fn daemon_logs_tail_shares_byte_budget_across_segments() {
+#[tokio::test]
+async fn daemon_logs_tail_shares_byte_budget_across_segments() {
     let config = test_config();
     let paths = daemon_paths(&config);
     fs::create_dir_all(config.run_dir()).unwrap();
@@ -1081,7 +1088,7 @@ fn daemon_logs_tail_shares_byte_budget_across_segments() {
     )
     .unwrap();
 
-    let view = daemon_logs(&config, 100).unwrap();
+    let view = daemon_logs(&config, 100).await.unwrap();
     assert_eq!(view.tail.len(), 1);
     assert_eq!(
         view.tail[0].chars().count(),
@@ -1092,8 +1099,8 @@ fn daemon_logs_tail_shares_byte_budget_across_segments() {
     assert!(!view.tail[0].contains("outside-budget"));
 }
 
-#[test]
-fn daemon_logs_tail_decodes_utf8_after_joining_segments() {
+#[tokio::test]
+async fn daemon_logs_tail_decodes_utf8_after_joining_segments() {
     let config = test_config();
     let paths = daemon_paths(&config);
     fs::create_dir_all(config.run_dir()).unwrap();
@@ -1107,24 +1114,24 @@ fn daemon_logs_tail_decodes_utf8_after_joining_segments() {
     }
 
     assert_eq!(
-        daemon_logs(&config, 3).unwrap().tail,
+        daemon_logs(&config, 3).await.unwrap().tail,
         ["older", "中文😀 tail", "last"]
     );
 }
 
-#[test]
-fn daemon_logs_tail_preserves_utf8_across_read_chunks() {
+#[tokio::test]
+async fn daemon_logs_tail_preserves_utf8_across_read_chunks() {
     let config = test_config();
     let paths = daemon_paths(&config);
     fs::create_dir_all(config.run_dir()).unwrap();
     let line = format!("{} tail", "界".repeat(5_000));
     fs::write(&paths.log_path, format!("older\n{line}\n")).unwrap();
 
-    assert_eq!(daemon_logs(&config, 1).unwrap().tail, [line]);
+    assert_eq!(daemon_logs(&config, 1).await.unwrap().tail, [line]);
 }
 
-#[test]
-fn daemon_logs_tail_truncates_multibyte_lines_at_character_boundaries() {
+#[tokio::test]
+async fn daemon_logs_tail_truncates_multibyte_lines_at_character_boundaries() {
     let config = test_config();
     let paths = daemon_paths(&config);
     fs::create_dir_all(config.run_dir()).unwrap();
@@ -1138,7 +1145,7 @@ fn daemon_logs_tail_truncates_multibyte_lines_at_character_boundaries() {
     .unwrap();
     fs::write(&paths.log_path, "😀 tail\n").unwrap();
 
-    let tail = daemon_logs(&config, 100).unwrap().tail;
+    let tail = daemon_logs(&config, 100).await.unwrap().tail;
     assert_eq!(tail.len(), 1);
     assert_eq!(tail[0].chars().count(), DAEMON_LOG_TAIL_LINE_CHAR_LIMIT);
     assert!(!tail[0].contains('\u{fffd}'));
@@ -1152,8 +1159,8 @@ fn daemon_logs_tail_truncates_multibyte_lines_at_character_boundaries() {
 }
 
 #[cfg(unix)]
-#[test]
-fn daemon_logs_tail_does_not_read_a_rotated_inode_twice() {
+#[tokio::test]
+async fn daemon_logs_tail_does_not_read_a_rotated_inode_twice() {
     let config = test_config();
     let paths = daemon_paths(&config);
     fs::create_dir_all(config.run_dir()).unwrap();
@@ -1165,7 +1172,10 @@ fn daemon_logs_tail_does_not_read_a_rotated_inode_twice() {
     .unwrap();
     fs::write(paths.log_path.with_file_name("daemon.log.2"), "older\n").unwrap();
 
-    assert_eq!(daemon_logs(&config, 10).unwrap().tail, ["older", "newest"]);
+    assert_eq!(
+        daemon_logs(&config, 10).await.unwrap().tail,
+        ["older", "newest"]
+    );
 }
 
 fn available_persisted_daemon_diagnostics() -> DaemonFailureDiagnostics {

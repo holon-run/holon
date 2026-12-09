@@ -31,6 +31,13 @@ use super::{daemon_paths, DaemonLifecycleOwner};
 
 pub const DAEMON_CONTROL_PROTOCOL_VERSION: u32 = 1;
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonLogTarget {
+    ManagedCanonical,
+    InheritedStdio,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimeServiceMetadata {
     pub pid: u32,
@@ -38,6 +45,8 @@ pub struct RuntimeServiceMetadata {
     pub socket_path: PathBuf,
     pub http_addr: String,
     pub started_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_target: Option<DaemonLogTarget>,
     pub config_fingerprint: String,
     #[serde(default)]
     pub product_version: String,
@@ -184,14 +193,33 @@ struct RuntimeServiceInner {
 
 impl RuntimeServiceHandle {
     pub fn new(config: &dyn DaemonConfig) -> Result<Self> {
-        Self::new_with_health(config, true)
+        Self::new_with_health(config, true, Utc::now(), None)
     }
 
     pub fn new_starting(config: &dyn DaemonConfig) -> Result<Self> {
-        Self::new_with_health(config, false)
+        Self::new_with_health(config, false, Utc::now(), None)
     }
 
-    fn new_with_health(config: &dyn DaemonConfig, healthy: bool) -> Result<Self> {
+    pub fn new_starting_with_logging(
+        config: &dyn DaemonConfig,
+        logs: Option<&super::logging::ManagedDaemonLog>,
+    ) -> Result<Self> {
+        let (started_at, log_target) = match logs {
+            None => (Utc::now(), Some(DaemonLogTarget::InheritedStdio)),
+            Some(logs) => match logs.canonical_started_at(&daemon_paths(config).log_path) {
+                Some(started_at) => (started_at, Some(DaemonLogTarget::ManagedCanonical)),
+                None => (Utc::now(), None),
+            },
+        };
+        Self::new_with_health(config, false, started_at, log_target)
+    }
+
+    fn new_with_health(
+        config: &dyn DaemonConfig,
+        healthy: bool,
+        started_at: DateTime<Utc>,
+        log_target: Option<DaemonLogTarget>,
+    ) -> Result<Self> {
         let (shutdown_tx, _) = watch::channel(false);
         Ok(Self {
             inner: Arc::new(RuntimeServiceInner {
@@ -200,7 +228,8 @@ impl RuntimeServiceHandle {
                     home_dir: config.home_dir().to_owned(),
                     socket_path: config.socket_path().to_owned(),
                     http_addr: config.http_addr().to_owned(),
-                    started_at: Utc::now(),
+                    started_at,
+                    log_target,
                     config_fingerprint: config.config_fingerprint()?,
                     product_version: config.product_version().into(),
                     control_protocol_version: DAEMON_CONTROL_PROTOCOL_VERSION,

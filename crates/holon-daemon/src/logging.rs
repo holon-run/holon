@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const DAEMON_LOG_PATH_ENV: &str = "HOLON_INTERNAL_DAEMON_LOG_PATH";
@@ -28,6 +29,16 @@ pub struct DaemonLogHealth {
     pub last_error: Option<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct LogHealthRecord {
+    #[serde(flatten)]
+    health: DaemonLogHealth,
+    #[serde(default)]
+    daemon_pid: Option<u32>,
+    #[serde(default)]
+    daemon_started_at: Option<DateTime<Utc>>,
+}
+
 pub(crate) fn segment_path(path: &Path, index: usize) -> PathBuf {
     if index == 0 {
         return path.to_path_buf();
@@ -43,7 +54,10 @@ fn status_path(path: &Path) -> PathBuf {
     name.into()
 }
 
-pub(crate) fn read_log_health(path: &Path) -> Result<Option<DaemonLogHealth>> {
+pub(crate) fn read_log_health(
+    path: &Path,
+    current: Option<(u32, DateTime<Utc>)>,
+) -> Result<Option<DaemonLogHealth>> {
     let path = status_path(path);
     // The single writer overwrites a fixed, preallocated diagnostic block.
     // Retry a concurrent overwrite, never scan an arbitrarily large sidecar.
@@ -55,8 +69,17 @@ pub(crate) fn read_log_health(path: &Path) -> Result<Option<DaemonLogHealth>> {
         };
         let mut bytes = Vec::new();
         file.take(STATUS_BYTES as u64).read_to_end(&mut bytes)?;
-        match serde_json::from_slice(&bytes) {
-            Ok(health) => return Ok(Some(health)),
+        match serde_json::from_slice::<LogHealthRecord>(&bytes) {
+            Ok(record) => {
+                if let Some((pid, started_at)) = current {
+                    anyhow::ensure!(
+                        record.daemon_pid == Some(pid)
+                            && record.daemon_started_at == Some(started_at),
+                        "health record is not from the current daemon instance"
+                    );
+                }
+                return Ok(Some(record.health));
+            }
             Err(error) if attempt == 2 => {
                 return Err(error).context("daemon log health is unavailable")
             }
@@ -233,13 +256,19 @@ struct LogCollector<W> {
     writer: W,
     status: File,
     health: DaemonLogHealth,
+    daemon_started_at: DateTime<Utc>,
     pending: Vec<u8>,
     retry_at: Option<Instant>,
     last_status: Instant,
 }
 
 impl<W: Write> LogCollector<W> {
-    fn new(writer: W, path: &Path, discarded_history_bytes: u64) -> io::Result<Self> {
+    fn new(
+        writer: W,
+        path: &Path,
+        discarded_history_bytes: u64,
+        daemon_started_at: DateTime<Utc>,
+    ) -> io::Result<Self> {
         let status = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -255,6 +284,7 @@ impl<W: Write> LogCollector<W> {
                 discarded_history_bytes,
                 ..Default::default()
             },
+            daemon_started_at,
             pending: Vec::new(),
             retry_at: None,
             last_status: Instant::now(),
@@ -265,7 +295,11 @@ impl<W: Write> LogCollector<W> {
 
     fn publish(&mut self) -> io::Result<()> {
         self.health.buffered_bytes = self.pending.len();
-        let bytes = serde_json::to_vec(&self.health)?;
+        let bytes = serde_json::to_vec(&LogHealthRecord {
+            health: self.health.clone(),
+            daemon_pid: Some(std::process::id()),
+            daemon_started_at: Some(self.daemon_started_at),
+        })?;
         if bytes.len() > STATUS_BYTES {
             return Err(io::Error::other("daemon log status exceeds fixed budget"));
         }
@@ -390,6 +424,8 @@ mod stdio {
     };
 
     pub struct ManagedDaemonLog {
+        path: PathBuf,
+        daemon_started_at: DateTime<Utc>,
         writer: UnixStream,
         drain: Option<JoinHandle<()>>,
         null: File,
@@ -415,9 +451,10 @@ mod stdio {
         }
 
         pub(super) fn install(path: &Path, limit: u64, segments: usize) -> Result<Self> {
+            let daemon_started_at = Utc::now();
             let (log, discarded) = RollingLog::open(path, limit, segments)
                 .with_context(|| format!("failed to initialize bounded log {}", path.display()))?;
-            let mut collector = LogCollector::new(log, path, discarded)?;
+            let mut collector = LogCollector::new(log, path, discarded, daemon_started_at)?;
             if discarded > 0 {
                 collector.ingest(
                     format!("daemon log retention: discarded {discarded} historical bytes\n")
@@ -442,10 +479,16 @@ mod stdio {
                 return Err(error).context("failed to capture daemon stdout/stderr");
             }
             Ok(Self {
+                path: path.to_owned(),
+                daemon_started_at,
                 writer,
                 drain: Some(drain),
                 null,
             })
+        }
+
+        pub fn canonical_started_at(&self, canonical_path: &Path) -> Option<DateTime<Utc>> {
+            (self.path == canonical_path).then_some(self.daemon_started_at)
         }
     }
 
@@ -479,5 +522,9 @@ impl ManagedDaemonLog {
             "managed daemon stdio logging is supported only on Unix"
         );
         Ok(None)
+    }
+
+    pub fn canonical_started_at(&self, _canonical_path: &Path) -> Option<DateTime<Utc>> {
+        None
     }
 }
