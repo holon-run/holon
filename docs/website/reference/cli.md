@@ -427,6 +427,17 @@ termination. `holon daemon status` reports readiness with bounded diagnostic
 checks and avoids waiting on a busy runtime database.
 The daemon binds its listeners before startup recovery completes, so `holon daemon status`
 responds immediately with structured `startup` progress instead of refusing connections.
+
+`last_failure` is a daemon-local summary persisted across restarts. It covers
+only startup, shutdown, and runtime-turn failures that the daemon recorded
+itself; an empty field does not establish that no public agent failed. The
+summary may come from an earlier daemon generation: a restart under an
+external supervisor retains it, human output appends `(previous run)`, and
+JSON reports `last_failure_from_previous_run`. A successful
+`holon daemon start` clears the retained summary once the new runtime is up,
+and `holon daemon stop` removes it with the other run state when it stops a
+running daemon.
+
 `holon daemon quarantine` reads the last recorded startup quarantine report
 directly from disk without contacting a running daemon, so operators can inspect
 isolated agent startup faults even when the daemon is offline.

@@ -110,6 +110,15 @@ window for the upgrade. Before upgrading, stop the daemon and back up
 progress with `holon daemon logs` and do not interrupt the first start, because
 an interrupted migration rolls back and repeats on the next start.
 
+With the daemon stopped, run `holon daemon validate-startup` before starting the
+new version. It opens the existing runtime database in read-only mode and checks
+whether the new binary can start, exiting with code `22` when a schema
+migration is required. To apply the upgrade during the maintenance window
+instead of on first start, run `holon daemon validate-startup --migrate` while
+the daemon is stopped; it applies the pending migrations and backfills, after
+which you can start the daemon. Other offline CLI inspection commands do not
+migrate an existing schema; they fail with an upgrade hint instead.
+
 <a id="step-5-configure-models"></a>
 <a id="recommended-quick-setup-with-holon-onboard"></a>
 <a id="7-set-up-api-credentials"></a>
