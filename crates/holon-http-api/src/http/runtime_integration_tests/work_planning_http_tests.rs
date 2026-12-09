@@ -19,8 +19,12 @@ const LEASE_RELEASE_FALLBACK: Duration = Duration::from_secs(20);
 /// lease acquisitions, checkout observation, HTTP responses, four lease joins,
 /// tick, shutdown = 13 steps), and 13 x 15s would otherwise be the ceiling.
 /// 60s is ~100x the normal runtime of this scenario while still failing a wedged
-/// run quickly.
-const SCENARIO_GUARD: Duration = Duration::from_secs(60);
+/// run quickly. 60s still tripped under heavy CI load (#4730 recurrence on a
+/// `Rust build` host already running 300+ parallel cases), so the ceiling is
+/// 120s: ~200x the normal runtime of this scenario while still failing a wedged
+/// run quickly (worst case: one full guard window per sequential step, capped
+/// at 120s).
+const SCENARIO_GUARD: Duration = Duration::from_secs(120);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_work_items_progress_while_system_tick_waits_for_preparation() -> Result<()> {
