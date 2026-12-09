@@ -132,6 +132,7 @@ order: 1
 <div class="home-actions">
 <a class="home-button home-button--primary" href="/zh-CN/getting-started/">完整安装指南 · 各平台</a>
 <a class="home-button home-button--quiet" href="https://github.com/holon-run/holon/releases">下载二进制 ↗</a>
+<a class="home-button home-button--quiet" href="https://getholon.cn/download/">中国大陆镜像 ↗</a>
 </div>
 
 </div>
