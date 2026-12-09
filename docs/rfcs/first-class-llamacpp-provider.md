@@ -2,11 +2,11 @@
 
 ## Status
 
-Proposed for maintainer review. This RFC is the first step of [#5010](https://github.com/holon-run/holon/issues/5010).
+Accepted for [#5010](https://github.com/holon-run/holon/issues/5010).
+The implementation follow-up is [PR #5059](https://github.com/holon-run/holon/pull/5059).
 The [maintainer's ready specification](https://github.com/holon-run/holon/issues/5010#issuecomment-7505691655)
 supersedes the original issue's assumptions about port `8080`, a mandatory
-manual catalog entry, and active capability probes. This RFC changes no runtime
-behavior. Implementation requires a separate follow-up after maintainer review.
+manual catalog entry, and active capability probes.
 
 ## Provider Selection and Inference
 

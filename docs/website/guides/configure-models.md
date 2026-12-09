@@ -339,6 +339,31 @@ OpenAI Chat Completions: `tencent-tokenhub/<model>` resolves to the `messages`
 endpoint whenever the model has a Messages route, while
 `tencent-tokenhub@default/<model>` still addresses Chat explicitly.
 
+### Scenario 7: Run llama.cpp Locally
+
+The built-in `llamacpp` provider uses `http://127.0.0.1:9931` by default. Start
+your own `llama-server` with `--port 9931`, or set `providers.llamacpp.base_url`
+to the address it already listens on. By default Holon sends inference requests
+to `POST /v1/messages` without an API key.
+
+Holon does not probe llama.cpp at startup, even if you configure the provider.
+The named doctor reads `GET /v1/models` without updating the discovery cache.
+It does not test inference or tool calls. Run a refresh targeted at `llamacpp`
+to update the cache, then choose a route using an ID returned by the server:
+
+```bash
+# Only needed if llama-server uses a different address, such as port 8080.
+holon config set providers.llamacpp.base_url http://127.0.0.1:8080
+holon config providers doctor llamacpp
+holon config models refresh --provider llamacpp
+holon config set model.default 'llamacpp@default/<model-id>'
+```
+
+If you already use `llamacpp` as a custom provider name, Holon keeps your
+explicit transport and base URL, but no longer discovers its models in the
+background. For the built-in discovery route and named doctor, use a direct
+base URL without a query string or fragment; they do not follow redirects.
+
 ## Troubleshooting
 
 - **Local Ollama Connection Refused**:

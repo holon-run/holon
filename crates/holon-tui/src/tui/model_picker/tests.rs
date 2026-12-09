@@ -62,6 +62,7 @@ fn availability(
         route_provider: model_ref.provider.as_str().into(),
         display_name: display_name.into(),
         metadata_source: "built_in_catalog".into(),
+        advertised_metadata: None,
         provider_configured: true,
         provider_source: Some("built_in".into()),
         transport: Some("chat_completions".into()),
