@@ -119,6 +119,72 @@ pub async fn task_output_returns_subagent_result_text() -> Result<()> {
     Ok(())
 }
 
+/// #5044 acceptance: a committed child running update interleaved between
+/// the parent provider's exact-handle WaitFor and the parent settlement must
+/// not abort the valid parent wait. The parent input is processed, exactly
+/// one wait is observed with one success receipt, and the exact result is
+/// consumed exactly once.
+pub async fn parent_waitfor_survives_child_running_update_interleave() -> Result<()> {
+    let provider = Arc::new(TaskResultReentryProvider::new(Arc::new(StubProvider::new(
+        "subagent final result",
+    ))));
+    let host = RuntimeHost::new_with_provider(test_config(), provider.clone())?;
+    let runtime = host.default_runtime().await?;
+
+    let task = runtime
+        .schedule_child_agent_task(
+            "delegate bounded work".into(),
+            "return a bounded result".into(),
+            AuthorityClass::OperatorInstruction,
+            holon::types::ChildAgentWorkspaceMode::Inherit,
+        )
+        .await?;
+
+    provider
+        .observe_result_with_interleaved_running_update(&runtime, &task.id, "subagent final result")
+        .await?;
+
+    // Exactly one original result for the exact task.
+    let results = runtime
+        .storage()
+        .read_recent_messages(50)?
+        .into_iter()
+        .filter(|message| {
+            message.kind == MessageKind::TaskResult
+                && message.task_id.as_deref() == Some(task.id.as_str())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 1, "the exact task must have one result");
+
+    // Exactly one WaitFor settlement, and it must be a success receipt.
+    let wait_records = runtime
+        .storage()
+        .read_recent_tool_executions(50)?
+        .into_iter()
+        .filter(|record| record.tool_name == "WaitFor" && record.input["resource"] == task.id)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        wait_records.len(),
+        1,
+        "the exact-handle WaitFor must settle exactly once"
+    );
+    assert_eq!(
+        wait_records[0].status,
+        holon::types::ToolExecutionStatus::Success,
+        "the WaitFor must succeed, not abort: {:?}",
+        wait_records[0].status
+    );
+
+    // The parent settlement input was processed with the exact result.
+    let requests = provider.captured_requests().await;
+    assert!(
+        requests[1].contains(task.id.as_str()) && requests[1].contains("subagent final result"),
+        "the parent reentry must carry the exact result: {}",
+        requests[1]
+    );
+    Ok(())
+}
+
 pub async fn invoke_agent_receipt_projects_child_supervision_boundary() -> Result<()> {
     let host = RuntimeHost::new_with_provider(
         test_config(),

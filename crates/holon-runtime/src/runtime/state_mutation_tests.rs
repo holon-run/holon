@@ -1090,3 +1090,149 @@ async fn acknowledged_work_delta_based_on_newer_revision_defers_to_named_prepara
         sql_revision
     );
 }
+
+/// #5044 deterministic red signature: after a concurrent committed write
+/// drops the stale Work resident, a settlement-shaped Work read at the
+/// published root must report the typed unprepared projection instead of a
+/// string-only error, so the bounded re-preparation boundary can detect it.
+#[tokio::test]
+async fn settlement_work_read_reports_incomplete_live_after_committed_delta_drop() {
+    use crate::runtime::resident_work::{CommittedWorkDelta, WorkCaptureRequest};
+    use std::collections::BTreeMap;
+
+    let (runtime, _data, _workspace) = stale_runtime().await;
+    let mut mutation = runtime.begin_mutation().await.unwrap();
+    mutation
+        .prepare_owner_work_request(&WorkCaptureRequest::current())
+        .await
+        .unwrap();
+    let sql_revision = mutation
+        .work
+        .as_ref()
+        .expect("prepared Work domain")
+        .coverage()
+        .revision;
+    let mut concurrent_coverage = mutation
+        .work
+        .as_ref()
+        .expect("prepared Work domain")
+        .coverage()
+        .clone();
+    concurrent_coverage.revision = sql_revision + 1;
+    let previous = mutation.committed_state().clone();
+    let mut next = previous.clone();
+    next.total_output_tokens += 13;
+    let event = AuditEvent::legacy("concurrent_work_revision_drop", serde_json::json!({}));
+    let command = crate::runtime_db::transitions::AgentPostureTransitionCommand {
+        agent_id: next.id.clone(),
+        expected_incarnation: Some(runtime.inner.identity_incarnation),
+        agent_state: crate::runtime_db::transitions::AgentStateMutation {
+            expected: Some(Box::new(previous)),
+            record: Box::new(next.clone()),
+        },
+        audit_events: vec![event.clone()],
+        fault: None,
+    };
+    mutation
+        .commit_transition(event.id.clone(), |scope| {
+            let mut committed = runtime
+                .inner
+                .runtime_db
+                .transitions_in_scope(scope)
+                .commit_agent_posture(&command)?;
+            committed.effects.work_delta = Some(CommittedWorkDelta {
+                scope: scope.clone(),
+                base_revision: sql_revision + 1,
+                revision: sql_revision + 1,
+                records: Vec::new(),
+                removals: BTreeMap::new(),
+                coverage: concurrent_coverage,
+            });
+            committed.effects.work_delta_requires_prepared_domain = true;
+            Ok(committed)
+        })
+        .await
+        .unwrap();
+    assert!(
+        mutation.work.is_none(),
+        "the stale Work resident is explicitly dropped"
+    );
+    let error = mutation
+        .capture_work(&WorkCaptureRequest::current())
+        .expect_err("an unprepared Work projection must not read as complete");
+    let is_incomplete_live = crate::runtime::state_mutation::work_read_incomplete(&error);
+    assert!(
+        is_incomplete_live,
+        "the settlement read boundary must observe IncompleteLive, got {error:#}"
+    );
+}
+
+/// #5044 green side: the settlement read boundary recovers the same dropped
+/// resident with one bounded named re-preparation of the same request, never
+/// from the acknowledged stale-base delta.
+#[tokio::test]
+async fn settlement_work_read_boundary_republishes_after_committed_delta_drop() {
+    use crate::runtime::resident_work::{CommittedWorkDelta, WorkCaptureRequest};
+    use std::collections::BTreeMap;
+
+    let (runtime, _data, _workspace) = stale_runtime().await;
+    let mut mutation = runtime.begin_mutation().await.unwrap();
+    mutation
+        .prepare_owner_work_request(&WorkCaptureRequest::current())
+        .await
+        .unwrap();
+    let sql_revision = mutation
+        .work
+        .as_ref()
+        .expect("prepared Work domain")
+        .coverage()
+        .revision;
+    let mut concurrent_coverage = mutation
+        .work
+        .as_ref()
+        .expect("prepared Work domain")
+        .coverage()
+        .clone();
+    concurrent_coverage.revision = sql_revision + 1;
+    let previous = mutation.committed_state().clone();
+    let mut next = previous.clone();
+    next.total_output_tokens += 17;
+    let event = AuditEvent::legacy("concurrent_work_revision_boundary", serde_json::json!({}));
+    let command = crate::runtime_db::transitions::AgentPostureTransitionCommand {
+        agent_id: next.id.clone(),
+        expected_incarnation: Some(runtime.inner.identity_incarnation),
+        agent_state: crate::runtime_db::transitions::AgentStateMutation {
+            expected: Some(Box::new(previous)),
+            record: Box::new(next.clone()),
+        },
+        audit_events: vec![event.clone()],
+        fault: None,
+    };
+    mutation
+        .commit_transition(event.id.clone(), |scope| {
+            let mut committed = runtime
+                .inner
+                .runtime_db
+                .transitions_in_scope(scope)
+                .commit_agent_posture(&command)?;
+            committed.effects.work_delta = Some(CommittedWorkDelta {
+                scope: scope.clone(),
+                base_revision: sql_revision + 1,
+                revision: sql_revision + 1,
+                records: Vec::new(),
+                removals: BTreeMap::new(),
+                coverage: concurrent_coverage,
+            });
+            committed.effects.work_delta_requires_prepared_domain = true;
+            Ok(committed)
+        })
+        .await
+        .unwrap();
+    assert!(mutation.work.is_none());
+    let work = mutation
+        .capture_owner_work_prepared_once(&WorkCaptureRequest::current())
+        .await
+        .expect("the settlement boundary must re-prepare the dropped resident once");
+    assert_eq!(work.scope, mutation.input_evidence_scope());
+    assert_eq!(work.revision, sql_revision);
+}

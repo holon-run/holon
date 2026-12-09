@@ -86,6 +86,8 @@ pub(crate) struct TaskResultReentryProvider {
     delegate: Arc<dyn AgentProvider>,
     task_id: Mutex<Option<String>>,
     requests: Mutex<Vec<String>>,
+    interleave_running: std::sync::atomic::AtomicBool,
+    running_injected_done: std::sync::atomic::AtomicBool,
     child_release: Notify,
 }
 
@@ -95,8 +97,14 @@ impl TaskResultReentryProvider {
             delegate,
             task_id: Mutex::new(None),
             requests: Mutex::new(Vec::new()),
+            interleave_running: std::sync::atomic::AtomicBool::new(false),
+            running_injected_done: std::sync::atomic::AtomicBool::new(false),
             child_release: Notify::new(),
         }
+    }
+
+    pub(crate) async fn captured_requests(&self) -> Vec<String> {
+        self.requests.lock().await.clone()
     }
 
     /// Observation budget for this helper. On 2-core CI runners under shard
@@ -110,7 +118,82 @@ impl TaskResultReentryProvider {
         task_id: &str,
         expected: &str,
     ) -> Result<()> {
+        self.observe_result_inner(runtime, task_id, expected, false)
+            .await
+    }
+
+    fn running_update_envelope(task: &holon::types::TaskRecord) -> MessageEnvelope {
+        // A duplicate identical running record is a no-op at the reducer; the
+        // interleaved update must be a real committed change to the child
+        // task record so it publishes a Work delta while the parent's WaitFor
+        // registration mutation is open (#5044).
+        let mut task = task.clone();
+        let mut detail = task.detail.clone().unwrap_or_else(|| json!({}));
+        if let Some(object) = detail.as_object_mut() {
+            object.insert(
+                "interleaved_running_note".to_string(),
+                json!("child progress update interleaved with parent settlement"),
+            );
+        }
+        task.detail = Some(detail);
+        task.summary = Some("child running: interleaved #5044 update".into());
+        MessageEnvelope {
+            work_item_id: task.work_item_id.clone(),
+            metadata: Some(json!({
+                "task_id": task.id,
+                "task_created_at": task.created_at.to_rfc3339(),
+                "task_kind": "child_agent_task",
+                "task_status": "running",
+                "task_summary": task.summary,
+                "task_detail": task.detail,
+                "task_recovery": task.recovery,
+            })),
+            ..MessageEnvelope::new(
+                "default",
+                MessageKind::TaskStatus,
+                MessageOrigin::Task {
+                    task_id: task.id.clone(),
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Background,
+                MessageBody::Text {
+                    text: "child agent task started: interleaved running update".to_string(),
+                },
+            )
+            .with_admission(
+                MessageDeliverySurface::TaskRejoin,
+                AdmissionContext::RuntimeOwned,
+            )
+        }
+    }
+
+    /// Same observation flow as `observe_result`, but deterministically
+    /// interleaves a committed child running update between the parent
+    /// provider's exact-handle WaitFor return and the parent wait
+    /// registration read (#5044): the update is enqueued as soon as the
+    /// provider has received the WaitFor request, before the wait is
+    /// registered, so the registration boundary observes the concurrent
+    /// committed update.
+    pub(crate) async fn observe_result_with_interleaved_running_update(
+        self: &Arc<Self>,
+        runtime: &holon::runtime::RuntimeHandle,
+        task_id: &str,
+        expected: &str,
+    ) -> Result<()> {
+        self.observe_result_inner(runtime, task_id, expected, true)
+            .await
+    }
+
+    async fn observe_result_inner(
+        self: &Arc<Self>,
+        runtime: &holon::runtime::RuntimeHandle,
+        task_id: &str,
+        expected: &str,
+        inject_running_update: bool,
+    ) -> Result<()> {
         *self.task_id.lock().await = Some(task_id.into());
+        self.interleave_running
+            .store(inject_running_update, std::sync::atomic::Ordering::SeqCst);
         runtime
             .enqueue(MessageEnvelope::new(
                 "default",
@@ -126,6 +209,54 @@ impl TaskResultReentryProvider {
                 },
             ))
             .await?;
+        if inject_running_update {
+            let provider = self.clone();
+            let runtime = runtime.clone();
+            let task_id = task_id.to_string();
+            tokio::spawn(async move {
+                // Deterministic #5044 sync point: fire once the parent's
+                // exact-handle WaitFor tool execution is recorded, so the
+                // committed child running update lands while the wait
+                // registration mutation is in flight, reproducing the
+                // "child running update -> parent settlement read"
+                // interleaving without preempting the parent turn.
+                wait_until_async_for(Self::OBSERVE_RESULT_WINDOW, {
+                    let gate_runtime = runtime.clone();
+                    let gate_task_id = task_id.clone();
+                    move || {
+                        let runtime = gate_runtime.clone();
+                        let task_id = gate_task_id.clone();
+                        async move {
+                            Ok(runtime
+                                .storage()
+                                .read_recent_tool_executions(20)?
+                                .iter()
+                                .any(|record| {
+                                    record.tool_name == "WaitFor"
+                                        && record.input["resource"] == task_id
+                                }))
+                        }
+                    }
+                })
+                .await?;
+                let task = runtime.task_record(&task_id).await?.ok_or_else(|| {
+                    anyhow::anyhow!("interleaved running update: task {task_id} not found")
+                })?;
+                // The runtime processes this concurrently with the parent's
+                // open WaitFor registration mutation.
+                let result = runtime.enqueue(Self::running_update_envelope(&task)).await;
+                if result.is_ok() {
+                    // Release the held child result after the interleaved
+                    // running update is enqueued, so its committed delta
+                    // races the parent's wait settlement read window (#5044).
+                    provider.child_release.notify_one();
+                    provider
+                        .running_injected_done
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                result
+            });
+        }
         eventually_for(Self::OBSERVE_RESULT_WINDOW, || {
             Ok(runtime
                 .storage()

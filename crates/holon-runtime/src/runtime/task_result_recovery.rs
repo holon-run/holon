@@ -390,20 +390,39 @@ impl RuntimeHandle {
             .await?;
         let (tasks, work, inputs) = {
             let root = mutation.capture_published_root()?;
-            (
-                root.tasks
-                    .as_ref()
-                    .context("exact recovery Task domain missing")?
-                    .capture(&task_request)?,
-                root.work
-                    .as_ref()
-                    .context("exact recovery Work domain missing")?
-                    .capture(&work_request)?,
-                root.input_evidence
-                    .as_ref()
-                    .context("exact recovery Input domain missing")?
-                    .capture_for_request(&input_request)?,
-            )
+            let tasks = root
+                .tasks
+                .as_ref()
+                .context("exact recovery Task domain missing")?
+                .capture(&task_request)?;
+            let inputs = root
+                .input_evidence
+                .as_ref()
+                .context("exact recovery Input domain missing")?
+                .capture_for_request(&input_request)?;
+            // A concurrent committed write can drop the Work resident between
+            // the named preparation and this read (#5044); re-run the same
+            // named preparation once instead of failing the parent settlement.
+            let work = match match root.work.as_ref() {
+                Some(work) => work.capture(&work_request),
+                None => Err(super::resident_work::WorkReadError::IncompleteLive.into()),
+            } {
+                Ok(work) => work,
+                Err(error) if super::state_mutation::work_read_incomplete(&error) => {
+                    mutation.reload_owner_work_request(&work_request).await?;
+                    let root = mutation.capture_published_root()?;
+                    match root.work.as_ref() {
+                        Some(work) => work.capture(&work_request)?,
+                        None => {
+                            return Err(anyhow::Error::new(
+                                super::resident_work::WorkReadError::IncompleteLive,
+                            ))
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            (tasks, work, inputs)
         };
         if work.wait_condition(&predecessor.id)? != Some(predecessor)
             || !matches!(

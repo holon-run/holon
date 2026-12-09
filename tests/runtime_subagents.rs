@@ -16,6 +16,7 @@ macro_rules! runtime_async_tests {
 
 runtime_async_tests!(
     task_output_returns_subagent_result_text,
+    parent_waitfor_survives_child_running_update_interleave,
     invoke_agent_receipt_projects_child_supervision_boundary,
     subagent_task_updates_parent_state_and_child_summary_during_lifecycle,
     parent_continues_processing_while_private_child_runs,
