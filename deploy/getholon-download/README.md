@@ -15,13 +15,23 @@
    `index.html`、`config.json` 及未带版本的静态资源，以便更新或停用。
 2. 真实镜像验收通过后，由负责部署的一方在**部署副本**内将
    `mirror_base` 设成镜像 HTTPS 基址，可带路径前缀，例如
-   `https://mirror.example.invalid/holon`，不要附加 `/releases`。页面与镜像
-   可不同源：给镜像的 `latest.json` 与 `manifest.json` 响应配置对页面源的
-   `Access-Control-Allow-Origin`（页面不发送凭据）。如配置 CSP，限定
-   `connect-src` 为页面源和批准的镜像源。HTTP 仅允许回环地址用于本地夹具。
-3. 停用时将部署副本的 `mirror_base` 改回 `null`，让页面与配置缓存重新
-   验证，在新浏览器会话确认镜像请求、下载链接和安装命令消失。停用页面
-   不会撤销已复制的命令；不要以覆盖固定版文件的方式停用。
+   `https://mirror.example.invalid/holon`，不要附加 `/releases`。HTTP 仅允许
+   回环地址用于本地夹具。元数据可用以下两种方式提供：
+   - 默认从镜像读取。若页面与镜像不同源，为镜像的 `latest.json` 与
+     `manifest.json` 响应配置对页面源的 `Access-Control-Allow-Origin`
+     （页面不发送凭据）。如配置 CSP，`connect-src` 需允许页面源和镜像源。
+   - 仅当部署副本设置布尔值 `"same_origin_metadata": true` 时，页面才向
+     自身源的根路径 `/releases/latest.json` 与
+     `/releases/download/<tag>/manifest.json` 请求元数据，即使页面部署在
+     子路径。两个路由必须直接返回与镜像一致的原始 JSON 字节，不可重定向
+     或重新序列化。此模式下 `connect-src 'self'` 即可满足下载页的请求；
+     固定版本安装命令和 DMG、APK 及各自校验文件的四条直链仍使用 `mirror_base`。
+     元数据读取或校验失败时不回退到镜像。删除该项或将其设为 `false`
+     即恢复从镜像读取元数据。
+3. 停用时将部署副本的 `mirror_base` 改回 `null`（即使仍设置同源元数据），
+   让页面与配置缓存重新验证。在新浏览器会话确认不再请求元数据，也不再显示
+   下载链接和安装命令。停用页面不会撤销已复制的命令；不要以覆盖固定版文件
+   的方式停用。
 
 ## 版本和摘要
 
@@ -58,7 +68,7 @@ node --test tests/download_page_test.mjs
 ```
 
 夹具用临时 HOME 和可执行的模拟发行包运行未修改的安装脚本。页面逻辑通过
-分离的回环源获取静态文件和元数据；安装请求经过只响应固定夹具路由、
+回环源验证镜像和页面同源两种元数据路径；安装请求经过只响应固定夹具路由、
 从不转发的回环代理。测试记录重定向及拒绝的目的地址。默认 GitHub 路由也
 只重映射到回环夹具，不访问 GitHub。真实发行资产、签名和生产部署不在
 此夹具覆盖范围内。

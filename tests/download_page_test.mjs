@@ -112,7 +112,8 @@ async function fixture(t) {
   const page = await listen((req, res) => serve(req, res, page + req.url));
   const mirror = await listen((req, res) => serve(req, res, mirror + req.url));
   const proxy = await listen((req, res) => serve(req, res, req.url));
-  const config = `${page}/config.json`;
+  const pagePath = `${page}/download/`;
+  const config = `${pagePath}config.json`;
   const pointer = `${mirror}/cn/releases/latest.json`;
   const fixed = tag => `${mirror}/cn/releases/download/${tag}`;
   const manifestUrl = tag => `${fixed(tag)}/manifest.json`;
@@ -122,7 +123,7 @@ async function fixture(t) {
     "style.css": "text/css",
     "download.mjs": "text/javascript",
   })) {
-    routes.set(`${page}/${file}`, { body: await readFile(new URL(file, pageFiles)), type });
+    routes.set(`${pagePath}${file}`, { body: await readFile(new URL(file, pageFiles)), type });
   }
   for (const [tag, { manifest, files }] of fixtures) {
     routes.set(manifestUrl(tag), { body: json(manifest) });
@@ -131,8 +132,8 @@ async function fixture(t) {
   const setPointer = (tag, overrides = {}) => routes.set(pointer, { body: json({
     schema_version: 1, tag, manifest_sha256: digest(routes.get(manifestUrl(tag)).body), ...overrides,
   }) });
-  const enable = (tag = tags[0]) => {
-    routes.set(config, { body: json({ mirror_base: `${mirror}/cn/` }) });
+  const enable = (tag = tags[0], options = {}) => {
+    routes.set(config, { body: json({ mirror_base: `${mirror}/cn/`, ...options }) });
     setPointer(tag);
   };
 
@@ -169,15 +170,16 @@ async function fixture(t) {
       return realFetch(url, options);
     };
     try {
-      const html = await (await fetch(`${page}/index.html`, { redirect: "error" })).text();
+      const pageUrl = `${pagePath}index.html`;
+      const html = await (await fetch(pageUrl, { redirect: "error" })).text();
       assert.match(html, /<section id="release" hidden\b/u);
       assert.match(html, /href="https:\/\/github\.com\/holon-run\/holon\/releases"/u);
       const elements = new Map([...html.matchAll(/<[^<>]+ id="([^"]+)"([^<>]*)>/gu)].map(([, id, attrs]) =>
         [id, { hidden: /\bhidden\b/u.test(attrs), textContent: "", addEventListener() {} }]));
       for (const [, path] of html.matchAll(/(?:src|href)="(\.\/[^"]+)"/gu)) {
-        assert.ok((await fetch(new URL(path, page + "/"), { redirect: "error" })).ok);
+        assert.ok((await fetch(new URL(path, pageUrl), { redirect: "error" })).ok);
       }
-      await showDownloadPage({ getElementById: id => elements.get(id) }, config);
+      await showDownloadPage({ URL: pageUrl, getElementById: id => elements.get(id) }, config);
       const get = id => elements.get(id);
       return { hidden: get("release").hidden, command: get("command").textContent, get };
     } finally {
@@ -185,8 +187,8 @@ async function fixture(t) {
     }
   };
   const urls = () => trace.splice(0).map(entry => entry.url);
-  const pageRequests = [`${page}/index.html`, `${page}/style.css`, `${page}/download.mjs`, config];
-  return { mirror, pointer, fixed, manifestUrl, fixtures, routes, trace, urls, pageRequests,
+  const pageRequests = [`${pagePath}index.html`, `${pagePath}style.css`, `${pagePath}download.mjs`, config];
+  return { page, mirror, pointer, fixed, manifestUrl, fixtures, routes, trace, urls, pageRequests,
     setPointer, enable, dirs, run, view };
 }
 
@@ -194,6 +196,74 @@ async function version({ binary }, tag) {
   const { stdout } = await execFile(binary, ["--version"]);
   assert.equal(stdout.trim(), `holon ${tag.slice(1)}`);
 }
+
+test("same-origin metadata is opt-in and leaves install and asset URLs on the CDN", async t => {
+  const f = await fixture(t);
+  const tag = tags[0];
+  const pointer = `${f.page}/releases/latest.json`;
+  const manifestUrl = `${f.page}/releases/download/${tag}/manifest.json`;
+  const cdn = "https://cdn.example.invalid/holon";
+
+  f.enable(tag);
+  f.routes.set(pointer, f.routes.get(f.pointer));
+  f.routes.set(manifestUrl, f.routes.get(f.manifestUrl(tag)));
+  for (const options of [{}, { same_origin_metadata: false }, { same_origin_metadata: "true" }]) {
+    f.enable(tag, options);
+    assert.equal((await f.view()).hidden, false);
+    assert.deepEqual(f.urls(), [...f.pageRequests, f.pointer, f.manifestUrl(tag)]);
+  }
+
+  f.enable(tag, { mirror_base: `${cdn}/`, same_origin_metadata: true });
+  const view = await f.view();
+  assert.equal(view.hidden, false);
+  assert.equal(view.get("release-title").textContent, `稳定版 ${tag}`);
+  const base = `${cdn}/releases/download`;
+  assert.ok(view.command.includes(`'${base}/${tag}/install.sh'`));
+  assert.ok(view.command.includes(`HOLON_DOWNLOAD_BASE='${base}'`));
+  assert.ok(view.command.includes(`--version '${tag}' --no-app`));
+  for (const [id, file] of Object.entries({
+    dmg: "Holon-1.9.0.dmg",
+    "dmg-checksum": "Holon-1.9.0.dmg.sha256",
+    apk: "holon-android-v1.9.0.apk",
+    "apk-checksum": "holon-android-v1.9.0.sha256",
+  })) {
+    assert.equal(view.get(id).href, `${base}/${tag}/${file}`);
+  }
+  assert.deepEqual(f.urls(), [...f.pageRequests, pointer, manifestUrl]);
+});
+
+test("same-origin metadata errors hide every install/download option without CDN fallback", async t => {
+  const f = await fixture(t);
+  const tag = tags[0];
+  const pointer = `${f.page}/releases/latest.json`;
+  const manifestUrl = `${f.page}/releases/download/${tag}/manifest.json`;
+  const cdnManifest = f.manifestUrl(tag);
+  // Keep the mirror routes valid so an unintended fallback would be observable.
+  f.enable(tag, { same_origin_metadata: true });
+
+  async function hidden(expected) {
+    const view = await f.view();
+    assert.equal(view.hidden, true);
+    assert.equal(view.command, "");
+    for (const id of ["dmg", "dmg-checksum", "apk", "apk-checksum"]) {
+      assert.equal(view.get(id).href, undefined);
+    }
+    assert.deepEqual(f.urls(), [...f.pageRequests, ...expected]);
+  }
+
+  await hidden([pointer]); // Missing pointer.
+  f.routes.set(pointer, { location: f.pointer });
+  await hidden([pointer]);
+  f.routes.set(pointer, f.routes.get(f.pointer));
+  await hidden([pointer, manifestUrl]); // Missing manifest.
+  f.routes.set(manifestUrl, { location: cdnManifest });
+  await hidden([pointer, manifestUrl]);
+  f.routes.set(manifestUrl, { body: `${f.routes.get(cdnManifest).body}\n` });
+  await hidden([pointer, manifestUrl]); // Valid JSON, different bytes.
+
+  f.enable(tag, { mirror_base: null, same_origin_metadata: true });
+  await hidden([]);
+});
 
 test("disabled by default; corrupt pointer/manifest and cross-origin metadata redirects fail closed", async t => {
   const f = await fixture(t);

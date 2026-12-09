@@ -1,3 +1,4 @@
 {
-  "mirror_base": null
+  "mirror_base": null,
+  "same_origin_metadata": false
 }
