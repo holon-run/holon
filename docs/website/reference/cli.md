@@ -775,7 +775,7 @@ holon inbox webhook url --policy coalesced --quiet-window-ms 5000 --max-hold-ms 
 holon inbox webhook list
 holon inbox webhook rotate
 holon inbox webhook revoke
-holon inbox sub [--agent ID] add <EVENT_NAME> [--installation ID] [--arg KEY=VALUE]... [--args-json JSON] [--policy coalesced|quiet] [--quiet-window-ms MS] [--max-hold-ms MS] [--delivery auto|poll|stream] [--retire-on-terminal true|false] [--ttl DURATION]
+holon inbox sub [--agent ID] add <EVENT_NAME> [--connector ID] [--arg KEY=VALUE]... [--args-json JSON] [--policy coalesced|quiet] [--quiet-window-ms MS] [--max-hold-ms MS] [--delivery auto|poll|stream] [--retire-on-terminal true|false] [--ttl DURATION]
 holon inbox sub [--agent ID] list
 holon inbox sub [--agent ID] status <BINDING_ID>
 holon inbox sub [--agent ID] remove <BINDING_ID>
