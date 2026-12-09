@@ -45,6 +45,7 @@ fn legacy() -> BuiltInModelCatalog {
 
 fn supplement_metadata(model_ref: &str, display_name: &str) -> BuiltInModelMetadata {
     BuiltInModelMetadata {
+        advertised_metadata: None,
         model_ref: ModelRef::parse(model_ref).unwrap(),
         display_name: display_name.to_string(),
         description: "supplement test entry".to_string(),

@@ -2,6 +2,7 @@ use super::super::*;
 
 fn codex_reviewed_model(model: &str, name: &str, context: usize) -> BuiltInModelMetadata {
     BuiltInModelMetadata {
+        advertised_metadata: None,
         model_ref: ModelRef::new(ProviderId::openai_codex(), model),
         display_name: name.into(),
         description: "Codex default context reviewed independently of the API and experimental maximum context.".into(),
@@ -104,6 +105,7 @@ fn codex_daybreak_defaults_are_not_general_api_or_experimental_limits() {
 pub(super) fn entries() -> Vec<BuiltInModelMetadata> {
     vec![
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(ProviderId::anthropic(), "claude-fable-5"),
             display_name: "Claude Fable 5".into(),
             description: "Anthropic Claude Fable 5 runtime defaults aligned with the official model overview.".into(),
@@ -124,6 +126,7 @@ pub(super) fn entries() -> Vec<BuiltInModelMetadata> {
             endpoint: None,
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(ProviderId::anthropic(), "claude-opus-4-8"),
             display_name: "Claude Opus 4.8".into(),
             description: "Anthropic Claude Opus 4.8 runtime defaults aligned with the official model overview.".into(),
@@ -144,6 +147,7 @@ pub(super) fn entries() -> Vec<BuiltInModelMetadata> {
             endpoint: None,
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(ProviderId::anthropic(), "claude-sonnet-5"),
             display_name: "Claude Sonnet 5".into(),
             description: "Anthropic Claude Sonnet 5 runtime defaults aligned with the official model overview.".into(),
@@ -164,6 +168,7 @@ pub(super) fn entries() -> Vec<BuiltInModelMetadata> {
             endpoint: None,
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(ProviderId::anthropic(), "claude-haiku-4-5"),
             display_name: "Claude Haiku 4.5".into(),
             description: "Anthropic Claude Haiku 4.5 runtime defaults aligned with the official model overview.".into(),
@@ -184,6 +189,7 @@ pub(super) fn entries() -> Vec<BuiltInModelMetadata> {
             endpoint: None,
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(ProviderId::openai_codex(), "gpt-6-astra"),
             display_name: "GPT-6-Astra (Codex)".into(),
             description: "Codex runtime defaults mirrored from the local OpenAI Codex model metadata contract.".into(),
@@ -207,6 +213,7 @@ pub(super) fn entries() -> Vec<BuiltInModelMetadata> {
             endpoint: None,
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(ProviderId::openai_codex(), "gpt-6.1-sol"),
             display_name: "GPT-6.1-Sol (Codex)".into(),
             description: "Codex default context from OpenAI codex-rs/models-manager/models.json; account-specific or opt-in larger windows are not global defaults.".into(),
@@ -230,6 +237,7 @@ pub(super) fn entries() -> Vec<BuiltInModelMetadata> {
             endpoint: None,
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(ProviderId::openai_codex(), "gpt-6.1-terra"),
             display_name: "GPT-6.1-Terra (Codex)".into(),
             description: "Reviewed Codex context from OpenAI codex-rs/models-manager/models.json; not the general API context or opt-in maximum.".into(),
@@ -253,6 +261,7 @@ pub(super) fn entries() -> Vec<BuiltInModelMetadata> {
             endpoint: None,
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(ProviderId::openai_codex(), "gpt-6-luna"),
             display_name: "GPT-6-Luna (Codex)".into(),
             description: "Codex default context from OpenAI codex-rs/models-manager/models.json, not the general API context or output limit.".into(),
@@ -276,6 +285,7 @@ pub(super) fn entries() -> Vec<BuiltInModelMetadata> {
             endpoint: None,
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(ProviderId::openai_codex(), "gpt-6-sol"),
             display_name: "GPT-6-Sol (Codex)".into(),
             description: "Codex runtime defaults mirrored from the local OpenAI Codex model metadata contract.".into(),
@@ -299,6 +309,7 @@ pub(super) fn entries() -> Vec<BuiltInModelMetadata> {
             endpoint: None,
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(ProviderId::openai_codex(), "gpt-5.6-sol"),
             display_name: "GPT-5.6-Sol (Codex)".into(),
             description: "Codex runtime defaults mirrored from the local OpenAI Codex model metadata contract.".into(),
@@ -321,6 +332,7 @@ pub(super) fn entries() -> Vec<BuiltInModelMetadata> {
             endpoint: None,
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(ProviderId::openai_codex(), "gpt-5.6-terra"),
             display_name: "GPT-5.6-Terra (Codex)".into(),
             description: "Codex runtime defaults mirrored from the local OpenAI Codex model metadata contract.".into(),
@@ -343,6 +355,7 @@ pub(super) fn entries() -> Vec<BuiltInModelMetadata> {
             endpoint: None,
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(ProviderId::openai_codex(), "gpt-5.6-luna"),
             display_name: "GPT-5.6-Luna (Codex)".into(),
             description: "Codex runtime defaults mirrored from the local OpenAI Codex model metadata contract.".into(),
@@ -369,6 +382,7 @@ pub(super) fn entries() -> Vec<BuiltInModelMetadata> {
         codex_reviewed_model("gpt-6.2-sol", "GPT-6.2-Sol (Codex)", 500_000),
         codex_reviewed_model("gpt-6.2-astra", "GPT-6.2-Astra (Codex)", 272_000),
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(ProviderId::openai(), "gpt-image-2"),
             display_name: "GPT Image 2".into(),
             description: "OpenAI image generation model for the Images API.".into(),
@@ -388,6 +402,7 @@ pub(super) fn entries() -> Vec<BuiltInModelMetadata> {
             endpoint: None,
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(ProviderId::openai(), "gpt-5.4"),
             display_name: "GPT-5.4".into(),
             description: "Conservative GPT-5.4 runtime defaults aligned with local Codex model behavior.".into(),
@@ -408,6 +423,7 @@ pub(super) fn entries() -> Vec<BuiltInModelMetadata> {
             endpoint: None,
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(ProviderId::openai(), "gpt-5.3"),
             display_name: "GPT-5.3".into(),
             description: "Conservative GPT-5.3 runtime defaults used when explicit model metadata is not available locally.".into(),
@@ -428,6 +444,7 @@ pub(super) fn entries() -> Vec<BuiltInModelMetadata> {
             endpoint: None,
         },
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(ProviderId::openai(), "gpt-5.4-mini"),
             display_name: "GPT-5.4 Mini".into(),
             description: "Conservative GPT-5.4 Mini runtime defaults used when explicit model metadata is not available locally.".into(),

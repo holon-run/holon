@@ -1,10 +1,16 @@
 use std::collections::HashSet;
 
 use holon_model_routing::diagnostics as routing;
+use holon_provider::{
+    model_discovery::{probe_llamacpp_models, provider_models_url},
+    provider::sanitize_transport_url,
+};
 use serde_json::{json, Value};
 
 use crate::{
-    config::{AppConfig, ModelRouteRef, ProviderId},
+    config::{
+        resolved_provider_discovery, AppConfig, ModelRouteRef, ProviderId, ProviderRuntimeConfig,
+    },
     onboarding::{onboarding_report, search_diagnostics},
     types::{ModelProviderEntry, ProviderModelEntry, ResolvedModelAvailability},
 };
@@ -17,6 +23,60 @@ pub fn provider_doctor(config: &AppConfig) -> Value {
         || json!(onboarding_report(config)),
         || json!(search_diagnostics(config)),
     )
+}
+
+pub async fn llamacpp_discovery_doctor(
+    config: &AppConfig,
+    provider: &ProviderRuntimeConfig,
+) -> Value {
+    let source_url = provider_models_url(provider, None)
+        .ok()
+        .map(|url| sanitize_transport_url(&url));
+    let base_url = reqwest::Url::parse(&provider.base_url)
+        .ok()
+        .map(|url| sanitize_transport_url(url.as_str()));
+    let mut discovery = json!({
+        "endpoint": provider.route_endpoint.as_str(),
+        "base_url": base_url,
+        "method": "GET",
+        "url": source_url,
+        "messages": "not_verified",
+        "tool_calls": "not_verified",
+        "template_tool_support": "unknown",
+    });
+    if let Some(warning) = provider.unauthenticated_cleartext_remote_warning() {
+        discovery["warning"] = json!(warning);
+    }
+
+    let models = if resolved_provider_discovery(&config.stored_config, provider)
+        .is_some_and(|discovery| discovery.is_disabled())
+    {
+        discovery["status"] = json!("disabled");
+        Vec::new()
+    } else {
+        match probe_llamacpp_models(provider).await {
+            Ok(models) => {
+                discovery["status"] = json!("verified");
+                routing::probed_model_availability(&config.into(), provider, models)
+            }
+            Err(error) => {
+                discovery["status"] = json!("failed");
+                discovery["failure_kind"] = json!(error.kind());
+                discovery["error"] = json!(format!(
+                    "{error} at {}; check llama-server --port and Holon's base_url",
+                    source_url
+                        .as_deref()
+                        .or(base_url.as_deref())
+                        .unwrap_or("the configured endpoint")
+                ));
+                Vec::new()
+            }
+        }
+    };
+    json!({
+        "discovery": discovery,
+        "model_availability": models,
+    })
 }
 
 pub fn resolved_model_availability(config: &AppConfig) -> Vec<ResolvedModelAvailability> {

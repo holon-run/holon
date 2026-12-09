@@ -156,6 +156,7 @@ impl ModelMetadataSelection<'_> {
 
     pub fn into_catalog_entry(self) -> BuiltInModelMetadata {
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: self.model_ref.clone(),
             display_name: self
                 .display_name

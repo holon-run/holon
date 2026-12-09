@@ -2,11 +2,11 @@
 
 ## Status
 
-Proposed for maintainer review. This RFC is the first step of [#5010](https://github.com/holon-run/holon/issues/5010).
+Accepted for [#5010](https://github.com/holon-run/holon/issues/5010).
+The implementation follow-up is [PR #5059](https://github.com/holon-run/holon/pull/5059).
 The [maintainer's ready specification](https://github.com/holon-run/holon/issues/5010#issuecomment-7505691655)
 supersedes the original issue's assumptions about port `8080`, a mandatory
-manual catalog entry, and active capability probes. This RFC changes no runtime
-behavior. Implementation requires a separate follow-up after maintainer review.
+manual catalog entry, and active capability probes.
 
 ## Provider Selection and Inference
 
@@ -62,6 +62,13 @@ requests. Distinguish connection failures, interface failures (including an
 unavailable or incompatible Messages endpoint), and tool failures when the
 corresponding operation produces evidence. A successful list response alone
 cannot attribute a failure to `--jinja` or any other tool configuration.
+
+Use `holon config providers doctor llamacpp` (or the configured provider plan
+alias) to probe one endpoint. General `holon config doctor`, startup discovery
+and untargeted refreshes do not probe llama-server. The named doctor does not
+follow redirects, send query parameters, refresh credentials, or write the
+discovery cache. It skips discovery when explicitly disabled. It leaves
+template tool support unknown because it does not call `/props`.
 
 ## Discovery and Manual Supplementation
 

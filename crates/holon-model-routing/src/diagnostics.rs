@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{json, Value};
 
-use holon_config::{CredentialSource, ModelRouteRef, ProviderId, RuntimeModelCatalog};
+use holon_config::{
+    CredentialSource, ModelRouteRef, ProviderId, ProviderRuntimeConfig, RuntimeModelCatalog,
+};
+use holon_domain::model_values::BuiltInModelMetadata;
 use holon_domain::{
     ContextConfig, ModelAvailability, ModelProviderAvailability, ModelProviderEntry,
     ProviderModelEntry, ResolvedModelAvailability,
@@ -97,6 +100,42 @@ pub fn provider_doctor(
 pub fn resolved_model_availability(config: &RoutingConfig<'_>) -> Vec<ResolvedModelAvailability> {
     let catalog = RuntimeModelCatalog::from_config(config);
     resolved_model_availability_with_catalog(config, &catalog)
+}
+
+/// Project the models from a successful read-only probe. The snapshot takes
+/// precedence over any cached list for this endpoint and is never persisted.
+pub fn probed_model_availability(
+    config: &RoutingConfig<'_>,
+    provider: &ProviderRuntimeConfig,
+    models: Vec<BuiltInModelMetadata>,
+) -> Vec<ResolvedModelAvailability> {
+    let mut catalog = RuntimeModelCatalog::from_config(config);
+    catalog.discovered_models.retain(|route, _| {
+        route.provider != provider.route_provider || route.endpoint != provider.route_endpoint
+    });
+    let routes = models
+        .into_iter()
+        .map(|model| {
+            let route = ModelRouteRef::new(
+                provider.route_provider.clone(),
+                provider.route_endpoint.clone(),
+                model.model_ref.model.clone(),
+            );
+            catalog.discovered_models.insert(route.clone(), model);
+            (route.as_string(), route)
+        })
+        .collect::<BTreeMap<_, _>>();
+    routes
+        .into_values()
+        .map(|route| {
+            let mut availability = resolved_model_availability_for_route(config, &catalog, &route);
+            availability.advertised_metadata = catalog
+                .discovered_models
+                .get(&route)
+                .and_then(|metadata| metadata.advertised_metadata.clone());
+            availability
+        })
+        .collect()
 }
 
 /// Availability for a session that explicitly refreshed some providers.
@@ -544,6 +583,7 @@ fn resolved_model_availability_entry(
         failure_kind,
         failure_disposition,
         policy,
+        advertised_metadata: None,
         resolved_capabilities,
         media,
     }

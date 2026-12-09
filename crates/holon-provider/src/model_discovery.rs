@@ -15,10 +15,10 @@ use crate::config::{
 };
 use crate::provider::{transports::build_oauth_http_client, OpenAiBearerAuth};
 use holon_domain::model_values::{
-    provider_definition, tencent_tokenhub::is_tencent_tokenhub_model_id, BuiltInModelMetadata,
-    ModelCapabilityFlags, ModelDiscoveryAuth, ModelDiscoveryDecoder, ModelDiscoveryDefinition,
-    ModelDiscoveryRoute, ModelMetadataSource, ModelRef, ModelRouteRef, ProviderCatalogPolicy,
-    ProviderDiscoveryConfig, ProviderDiscoveryKind,
+    provider_definition, tencent_tokenhub::is_tencent_tokenhub_model_id, AdvertisedModelMetadata,
+    BuiltInModelMetadata, ModelCapabilityFlags, ModelDiscoveryAuth, ModelDiscoveryDecoder,
+    ModelDiscoveryDefinition, ModelDiscoveryRoute, ModelMetadataSource, ModelRef, ModelRouteRef,
+    ProviderCatalogPolicy, ProviderDiscoveryConfig, ProviderDiscoveryKind,
 };
 
 const OPENAI_COMPATIBLE_MODELS_PATH: &str = "/models";
@@ -145,22 +145,38 @@ impl ModelDiscoveryCacheFile {
     /// Discovered models keyed by their full route identity. A model that two
     /// endpoints of the same provider both expose keeps two distinct entries.
     pub fn models(&self) -> HashMap<ModelRouteRef, BuiltInModelMetadata> {
+        self.models_from_entries(|_, _| true)
+    }
+
+    pub fn models_from_entries(
+        &self,
+        mut include: impl FnMut(&ModelDiscoveryCacheKey, &ProviderModelDiscoveryCache) -> bool,
+    ) -> HashMap<ModelRouteRef, BuiltInModelMetadata> {
         self.providers
             .iter()
+            .filter(|(key, entry)| include(key, entry))
             .flat_map(|(key, entry)| {
-                entry.models.iter().map(move |model| {
+                entry.models.iter().filter_map(move |model| {
                     let endpoint = model
                         .endpoint
                         .clone()
                         .unwrap_or_else(|| key.endpoint().clone());
-                    (
+                    // The llama-server decoder never attributes a list to a
+                    // different route from the one that answered it.
+                    if key.provider().as_str() == "llamacpp"
+                        && (&model.model_ref.provider != key.provider()
+                            || &endpoint != key.endpoint())
+                    {
+                        return None;
+                    }
+                    Some((
                         ModelRouteRef::new(
                             model.model_ref.provider.clone(),
                             endpoint,
                             model.model_ref.model.clone(),
                         ),
                         model.clone(),
-                    )
+                    ))
                 })
             })
             .collect()
@@ -337,7 +353,12 @@ fn provider_discovery_definition(
     // Built-in providers win: their explicit discovery definitions (when any)
     // govern response parsing and endpoint construction, so existing behavior
     // is unchanged.
-    if let Some(definition) = provider_definition(provider.id.as_str()) {
+    let definition_id = if provider.route_provider.as_str() == "llamacpp" {
+        provider.route_provider.as_str()
+    } else {
+        provider.id.as_str()
+    };
+    if let Some(definition) = provider_definition(definition_id) {
         let discovery = definition.discovery.as_ref()?;
         debug_assert_ne!(
             definition.catalog_policy,
@@ -504,7 +525,7 @@ pub async fn refresh_provider_models(
                 provider,
                 &source_url,
                 Some(authorization),
-                restrict_redirects_to_endpoint(&discovery),
+                discovery_redirects(&discovery),
             )?
             .send()
             .await
@@ -573,6 +594,9 @@ fn decode_discovered_models(
         }
         ModelDiscoveryDecoder::Kilo => serde_json::from_slice::<KiloModelsResponse>(raw)
             .context("failed to parse Kilo Gateway model discovery response")?
+            .into_model_metadata(&provider.id),
+        ModelDiscoveryDecoder::LlamaCpp => serde_json::from_slice::<LlamaCppModelsResponse>(raw)
+            .context("failed to parse llama.cpp model discovery response")?
             .into_model_metadata(&provider.id),
         ModelDiscoveryDecoder::Magpie => serde_json::from_slice::<MagpieModelsResponse>(raw)
             .context("failed to parse Magpie model discovery response")?
@@ -652,7 +676,7 @@ async fn provider_models_request(
         provider,
         source_url,
         authorization,
-        restrict_redirects_to_endpoint(discovery),
+        discovery_redirects(discovery),
     )
 }
 
@@ -660,7 +684,7 @@ fn provider_models_request_with_authorization(
     provider: &ProviderRuntimeConfig,
     source_url: &str,
     authorization: Option<String>,
-    same_origin_redirects_only: bool,
+    redirects: DiscoveryRedirects,
 ) -> Result<reqwest::RequestBuilder> {
     // Discovery is a small metadata GET. Both a hop cap and a request timeout
     // are required: a custom redirect policy does not inherit reqwest's
@@ -669,7 +693,9 @@ fn provider_models_request_with_authorization(
     let mut client = reqwest::Client::builder()
         .user_agent("holon-model-discovery")
         .timeout(DISCOVERY_REQUEST_TIMEOUT);
-    if same_origin_redirects_only {
+    if redirects == DiscoveryRedirects::None {
+        client = client.redirect(reqwest::redirect::Policy::none());
+    } else if redirects == DiscoveryRedirects::SameOrigin {
         // A configured discovery request must never follow a redirect onto a
         // different host: the endpoint base URL owns the request target.
         let endpoint_origin = reqwest::Url::parse(source_url).ok().map(|url| url.origin());
@@ -703,18 +729,114 @@ fn provider_models_request_with_authorization(
     Ok(request)
 }
 
-fn restrict_redirects_to_endpoint(discovery: &EffectiveDiscovery) -> bool {
-    matches!(discovery.route, EffectiveDiscoveryRoute::EndpointPath(_))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiscoveryRedirects {
+    Standard,
+    SameOrigin,
+    None,
+}
+
+fn discovery_redirects(discovery: &EffectiveDiscovery) -> DiscoveryRedirects {
+    if discovery.decoder == ModelDiscoveryDecoder::LlamaCpp {
+        DiscoveryRedirects::None
+    } else if matches!(discovery.route, EffectiveDiscoveryRoute::EndpointPath(_)) {
+        DiscoveryRedirects::SameOrigin
+    } else {
+        DiscoveryRedirects::Standard
+    }
 }
 
 /// A stopped redirect must surface as a discovery failure instead of a 3xx body.
 fn ensure_discovery_response(response: reqwest::Response) -> Result<reqwest::Response> {
     if response.status().is_redirection() {
-        return Err(anyhow!(
-            "model discovery redirect was not followed; cross-origin redirects are not allowed"
-        ));
+        return Err(anyhow!("model discovery redirect was not followed"));
     }
     Ok(response)
+}
+
+/// Inspect only the model list at the selected llama-server. No redirect,
+/// credential refresh, secondary request, or cache write is permitted.
+pub async fn probe_llamacpp_models(
+    provider: &ProviderRuntimeConfig,
+) -> Result<Vec<BuiltInModelMetadata>, LlamaCppProbeFailure> {
+    use LlamaCppProbeFailure as Failure;
+
+    let url = llamacpp_models_url(&provider.base_url).map_err(|_| Failure::InvalidAddress)?;
+    let authorization = match provider.credential.as_deref() {
+        Some(value) => {
+            // Read only the current access token; never refresh or send the
+            // structured OAuth document as a bearer credential.
+            let current = if matches!(
+                (provider.auth.source, provider.auth.kind),
+                (CredentialSource::AuthProfile, CredentialKind::OAuth)
+            ) {
+                let profile = provider
+                    .auth
+                    .profile
+                    .as_deref()
+                    .unwrap_or(provider.id.as_str());
+                crate::auth::oauth_profile_material_credential(value, profile)
+                    .map_err(|_| Failure::Request)?
+            } else {
+                None
+            };
+            let token = current
+                .as_ref()
+                .map_or(value, |credential| credential.access_token.as_str());
+            Some(format!("Bearer {token}"))
+        }
+        None => None,
+    };
+    let request = provider_models_request_with_authorization(
+        provider,
+        &url,
+        authorization,
+        DiscoveryRedirects::None,
+    )
+    .map_err(|_| Failure::Request)?;
+    let response = request.send().await.map_err(|error| {
+        if error.is_connect() || error.is_timeout() {
+            Failure::Connection
+        } else if error.is_builder() {
+            Failure::Request
+        } else {
+            Failure::Interface
+        }
+    })?;
+    if !response.status().is_success() {
+        return Err(Failure::HttpStatus(response.status().as_u16()));
+    }
+    let raw = response.bytes().await.map_err(|_| Failure::Interface)?;
+    let models =
+        decode_discovered_models(provider, ModelDiscoveryDecoder::LlamaCpp, &raw, Utc::now())
+            .map_err(|_| Failure::Interface)?;
+    Ok(attribute_discovered_models(models, provider))
+}
+
+/// Safe diagnostic detail: never include upstream response bodies, configured
+/// headers, or the URL from a nested transport error.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+pub enum LlamaCppProbeFailure {
+    #[error("expected an HTTP(S) llama-server base_url without a query or fragment")]
+    InvalidAddress,
+    #[error("could not construct the model-list request")]
+    Request,
+    #[error("could not connect to llama-server or the request timed out")]
+    Connection,
+    #[error("unexpected llama-server model-list response")]
+    Interface,
+    #[error("model-list request returned HTTP {0}")]
+    HttpStatus(u16),
+}
+
+impl LlamaCppProbeFailure {
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::InvalidAddress | Self::Request => "configuration",
+            Self::Connection => "connection",
+            Self::Interface | Self::HttpStatus(_) => "interface",
+        }
+    }
 }
 
 /// Discovery shares chat's refresh-and-persist lifecycle for managed OAuth
@@ -767,6 +889,11 @@ fn discovery_models_url(
                 openai_compatible_models_url(&provider.base_url)
             }
             ModelDiscoveryRoute::Ollama => ollama_tags_url(&provider.base_url),
+            ModelDiscoveryRoute::OpenAiV1
+                if discovery.decoder == ModelDiscoveryDecoder::LlamaCpp =>
+            {
+                llamacpp_models_url(&provider.base_url)
+            }
             ModelDiscoveryRoute::OpenAiV1 => openai_v1_models_url(&provider.base_url),
             ModelDiscoveryRoute::Venice => venice_models_url(&provider.base_url),
             ModelDiscoveryRoute::VercelAiGateway => vercel_models_url(&provider.base_url),
@@ -1013,6 +1140,7 @@ impl OllamaShowResponse {
             })
             .max();
         BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider.clone(), model.to_string()),
             display_name: model.to_string(),
             description: "Remote discovered Ollama model.".to_string(),
@@ -1036,9 +1164,27 @@ impl OllamaShowResponse {
     }
 }
 
+fn llamacpp_models_url(base_url: &str) -> Result<String> {
+    let url = reqwest::Url::parse(base_url).map_err(|_| LlamaCppProbeFailure::InvalidAddress)?;
+    // llama-server's router recognizes `?reload=1` on GET /v1/models.
+    // Never let a query on base_url turn a read into an update or unload.
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(LlamaCppProbeFailure::InvalidAddress.into());
+    }
+    Ok(append_openai_v1_models_path(url))
+}
+
 fn openai_v1_models_url(base_url: &str) -> Result<String> {
-    let mut url = reqwest::Url::parse(base_url)
+    let url = reqwest::Url::parse(base_url)
         .with_context(|| format!("invalid OpenAI-compatible base_url {base_url:?}"))?;
+    Ok(append_openai_v1_models_path(url))
+}
+
+fn append_openai_v1_models_path(mut url: reqwest::Url) -> String {
     let path = url.path().trim_end_matches('/');
     // LiteLLM commonly omits `/v1`; avoid duplicating it for providers that include it.
     if path.ends_with("/v1") {
@@ -1046,7 +1192,7 @@ fn openai_v1_models_url(base_url: &str) -> Result<String> {
     } else {
         url.set_path(&format!("{path}/v1/models"));
     }
-    Ok(url.to_string())
+    url.to_string()
 }
 
 fn venice_models_url(base_url: &str) -> Result<String> {
@@ -1146,6 +1292,7 @@ impl MagpieModel {
         };
 
         Some(BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider.clone(), id.to_string()),
             display_name,
             description,
@@ -1225,6 +1372,73 @@ fn magpie_string_list(value: &serde_json::Value) -> Option<Vec<String>> {
 }
 
 #[derive(Debug, Deserialize)]
+struct LlamaCppModelsResponse {
+    data: Vec<LlamaCppModel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlamaCppModel {
+    id: String,
+    meta: Option<LlamaCppModelMeta>,
+    architecture: Option<LlamaCppModelArchitecture>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LlamaCppModelMeta {
+    n_params: Option<u64>,
+    n_ctx_train: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LlamaCppModelArchitecture {
+    input_modalities: Option<Vec<String>>,
+    output_modalities: Option<Vec<String>>,
+}
+
+impl LlamaCppModelsResponse {
+    fn into_model_metadata(self, provider: &ProviderId) -> Vec<BuiltInModelMetadata> {
+        let mut models: Vec<_> = self
+            .data
+            .into_iter()
+            .filter_map(|model| {
+                let id = model.id.trim();
+                if id.is_empty() {
+                    return None;
+                }
+                let meta = model.meta.unwrap_or_default();
+                let architecture = model.architecture.unwrap_or_default();
+                let advertised = AdvertisedModelMetadata {
+                    n_params: meta.n_params,
+                    n_ctx_train: meta.n_ctx_train,
+                    input_modalities: architecture.input_modalities,
+                    output_modalities: architecture.output_modalities,
+                };
+                Some(BuiltInModelMetadata {
+                    advertised_metadata: (advertised != AdvertisedModelMetadata::default())
+                        .then_some(advertised),
+                    model_ref: ModelRef::new(provider.clone(), id),
+                    display_name: id.to_string(),
+                    description: "Model discovered from llama-server.".to_string(),
+                    context_window_tokens: None,
+                    effective_context_window_percent: 95,
+                    auto_compact_token_limit: None,
+                    default_max_output_tokens: None,
+                    max_output_tokens_upper_limit: None,
+                    default_verbosity: None,
+                    tool_output_truncation_estimated_tokens: None,
+                    capabilities: ModelCapabilityFlags::default(),
+                    reasoning_effort_options: Vec::new(),
+                    source: ModelMetadataSource::RemoteDiscovered,
+                    endpoint: None,
+                })
+            })
+            .collect();
+        models.sort_by(|left, right| left.model_ref.model.cmp(&right.model_ref.model));
+        models
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct OpenAiCompatibleModelsResponse {
     #[serde(default)]
     data: Vec<OpenAiCompatibleModel>,
@@ -1270,6 +1484,7 @@ impl OpenAiCompatibleModel {
             }
         });
         Some(BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider.clone(), id.to_string()),
             display_name: id.to_string(),
             description: "Remote discovered OpenAI-compatible model.".to_string(),
@@ -1318,6 +1533,7 @@ impl TencentTokenHubModel {
             return None;
         }
         Some(BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider.clone(), id.to_string()),
             display_name: id.to_string(),
             description:
@@ -1454,6 +1670,7 @@ impl VeniceModel {
             .then_some(self.model_spec.capabilities.reasoning_effort_options)
             .unwrap_or_default();
         Some(BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider.clone(), id.to_string()),
             display_name,
             description,
@@ -1584,6 +1801,7 @@ impl OpenCodeGoModel {
         // text routes use their own conservative catalog policy.
         let supports_reasoning = native && self.capabilities.reasoning.supported;
         Some(BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider.clone(), id.to_string()),
             display_name: id.to_string(),
             description:
@@ -1653,6 +1871,7 @@ impl ArceeModel {
             _ => (id, None),
         };
         Some(BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider.clone(), id.to_string()),
             display_name: display_name.to_string(),
             description: "Remote discovered Arcee hosted model metadata.".to_string(),
@@ -1738,6 +1957,7 @@ impl HuggingFaceModel {
         });
         let gpt_oss = matches!(id, "openai/gpt-oss-120b" | "openai/gpt-oss-20b");
         Some(BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider.clone(), id.to_string()),
             display_name: id.to_string(),
             description: "Remote discovered Hugging Face Inference Providers chat model metadata."
@@ -1873,6 +2093,7 @@ impl OpenRouterModel {
             .map(|reasoning| reasoning.supported_efforts.clone())
             .unwrap_or_default();
         Some(BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider.clone(), id.to_string()),
             display_name,
             description,
@@ -2015,6 +2236,7 @@ impl TrustedRouterModel {
             .map(|reasoning| reasoning.supported_efforts.clone())
             .unwrap_or_default();
         Some(BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider.clone(), id.to_string()),
             display_name,
             description,
@@ -2112,6 +2334,7 @@ impl NearAiModel {
                 .any(|feature| feature.eq_ignore_ascii_case(expected))
         };
         Some(BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider.clone(), id.to_string()),
             display_name,
             description,
@@ -2200,6 +2423,7 @@ impl SyntheticModel {
                 .any(|feature| feature.eq_ignore_ascii_case(expected))
         };
         Some(BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider.clone(), id.to_string()),
             display_name,
             description: "Remote discovered Synthetic always-on model metadata.".to_string(),
@@ -2333,6 +2557,7 @@ impl KiloModel {
             Vec::new()
         };
         Some(BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider.clone(), id.to_string()),
             display_name,
             description,
@@ -2427,6 +2652,7 @@ impl VercelModel {
                 .any(|tag| tag.eq_ignore_ascii_case(expected))
         };
         Some(BuiltInModelMetadata {
+            advertised_metadata: None,
             model_ref: ModelRef::new(provider.clone(), id.to_string()),
             display_name,
             description,

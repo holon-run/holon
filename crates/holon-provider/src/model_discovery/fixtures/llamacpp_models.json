@@ -1,0 +1,16 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "full",
+      "meta": { "n_params": 4000000001, "n_ctx_train": 131072, "n_ctx": 262144 },
+      "architecture": {
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["text", "audio"]
+      }
+    },
+    { "id": "partial", "meta": { "n_ctx_train": 32768 } },
+    { "id": "empty", "meta": {} },
+    { "id": "id-only" }
+  ]
+}

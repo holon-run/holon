@@ -1029,6 +1029,19 @@ pub fn default_compaction_keep_recent_estimated_tokens(trigger_budget: usize) ->
     trigger_budget.saturating_mul(38) / 100
 }
 
+/// Facts advertised by the selected discovery endpoint, not runtime policy.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdvertisedModelMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_params: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_ctx_train: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_modalities: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_modalities: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BuiltInModelMetadata {
     pub model_ref: ModelRef,
@@ -1057,6 +1070,8 @@ pub struct BuiltInModelMetadata {
     /// When `None`, the model uses the provider's default endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<ProviderEndpointId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertised_metadata: Option<AdvertisedModelMetadata>,
 }
 
 fn default_effective_context_window_percent() -> u8 {

@@ -324,6 +324,7 @@ fn sample_model_availability(
         route_provider: model_ref.provider.as_str().into(),
         display_name: display_name.into(),
         metadata_source: "remote_discovered".into(),
+        advertised_metadata: None,
         provider_configured: true,
         provider_source: Some("config".into()),
         transport: Some(if model_ref.provider.as_str() == "openai_codex" {

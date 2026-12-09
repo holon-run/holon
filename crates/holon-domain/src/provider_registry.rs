@@ -75,6 +75,7 @@ pub enum ModelDiscoveryDecoder {
     Arcee,
     HuggingFace,
     Kilo,
+    LlamaCpp,
     Magpie,
     Ollama,
     OpenAiCompatible,
@@ -92,10 +93,11 @@ impl ModelDiscoveryDecoder {
     /// Every decoder the runtime knows how to decode, including `Ollama` whose
     /// response shape is handled by the dedicated Ollama refresh path rather
     /// than the generic payload decoder.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Arcee,
         Self::HuggingFace,
         Self::Kilo,
+        Self::LlamaCpp,
         Self::Magpie,
         Self::Ollama,
         Self::OpenAiCompatible,
@@ -113,6 +115,7 @@ impl ModelDiscoveryDecoder {
     /// excluded: its payload decoder branch is `unreachable!()` because the
     /// dedicated Ollama refresh path owns that shape, so allowing it in config
     /// would let an operator select a decoder that panics the runtime.
+    /// `LlamaCpp` is also reserved for its built-in, explicitly selected endpoint.
     pub const CONFIG_ALLOWED: [Self; 13] = [
         Self::Arcee,
         Self::HuggingFace,
@@ -134,6 +137,7 @@ impl ModelDiscoveryDecoder {
             Self::Arcee => "arcee",
             Self::HuggingFace => "hugging_face",
             Self::Kilo => "kilo",
+            Self::LlamaCpp => "llamacpp",
             Self::Magpie => "magpie",
             Self::Ollama => "ollama",
             Self::OpenAiCompatible => "openai_compatible",
@@ -149,7 +153,7 @@ impl ModelDiscoveryDecoder {
     }
 
     /// Parse an operator-configured decoder value. Only [`Self::CONFIG_ALLOWED`]
-    /// values are accepted; `ollama` and unknown strings are rejected.
+    /// values are accepted; built-in-only and unknown strings are rejected.
     pub fn parse(value: &str) -> anyhow::Result<Self> {
         let normalized = value.trim().to_ascii_lowercase();
         Self::CONFIG_ALLOWED
@@ -403,6 +407,13 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
         OpenAiChatCompletions, "http://localhost:4000", ["LITELLM_API_KEY"],
         Generic, Default, None, None,
         discovery!(Required, ModelDiscoveryRoute::OpenAiV1, OpenAiCompatible),
+        DiscoveryOnly
+    ),
+    provider!(
+        "llamacpp" => "llamacpp" @ "default",
+        AnthropicMessages, "http://127.0.0.1:9931", [],
+        Generic, AnthropicCompatibleImplicitCache, None, None,
+        discovery!(Optional, ModelDiscoveryRoute::OpenAiV1, LlamaCpp),
         DiscoveryOnly
     ),
     provider!(

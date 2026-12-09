@@ -11,6 +11,7 @@ pub(crate) fn catalog_model(
 ) -> BuiltInModelMetadata {
     let model_ref = ModelRef::new(provider_id(provider), model);
     BuiltInModelMetadata {
+        advertised_metadata: None,
         default_verbosity: default_verbosity_for_model(&model_ref),
         model_ref,
         display_name: display_name.into(),
