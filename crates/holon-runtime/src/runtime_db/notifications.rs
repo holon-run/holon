@@ -78,7 +78,7 @@ impl super::RuntimeDb {
         &self,
         recipient: NotificationRecipient,
     ) -> Result<(InboxNotificationList, InboxNotificationList)> {
-        self.with_read_async(move |conn| {
+        self.with_read_async_labeled("notifications.snapshot", move |conn| {
             let now = Utc::now();
             let view = conn.transaction()?;
             let pending = InboxNotificationList {
@@ -97,7 +97,7 @@ impl super::RuntimeDb {
         &self,
         recipient: NotificationRecipient,
     ) -> Result<InboxNotificationList> {
-        self.with_read_async(move |conn| {
+        self.with_read_async_labeled("notifications.pending", move |conn| {
             Ok(InboxNotificationList {
                 items: pending(conn, &recipient, Utc::now())?,
             })
@@ -109,7 +109,7 @@ impl super::RuntimeDb {
         &self,
         recipient: NotificationRecipient,
     ) -> Result<InboxNotificationList> {
-        self.with_read_async(move |conn| {
+        self.with_read_async_labeled("notifications.recent", move |conn| {
             Ok(InboxNotificationList {
                 items: recent(conn, &recipient, Utc::now())?,
             })
@@ -157,7 +157,6 @@ fn wait_recipient(
         work_item_id,
         input,
         owner,
-        ambiguous,
     }) = storage::load_wait_origin(conn, wait_id, agent_id, turn_id)?
     else {
         return Ok(None);
@@ -167,9 +166,6 @@ fn wait_recipient(
         .and_then(trusted_operator_principal)
         .or(owner.as_deref())
         .unwrap_or("control");
-    if ambiguous && principal != "control" {
-        return Ok(None);
-    }
     Ok(Some((principal.to_owned(), work_item_id)))
 }
 
@@ -178,16 +174,10 @@ pub(crate) fn pending(
     recipient: &NotificationRecipient,
     now: DateTime<Utc>,
 ) -> Result<Vec<InboxNotification>> {
-    storage::pending(
-        conn,
-        recipient.local_control,
-        now,
-        |input, owner, has_other_operator_input| {
-            let assigned_principal = input.and_then(trusted_operator_principal).or(owner);
-            (recipient.local_control || !has_other_operator_input)
-                && recipient.can_handle_operator_wait(assigned_principal)
-        },
-    )
+    storage::pending(conn, recipient.local_control, now, |input, owner| {
+        let assigned_principal = input.and_then(trusted_operator_principal).or(owner);
+        recipient.can_handle_operator_wait(assigned_principal)
+    })
 }
 
 pub(crate) fn recent(
@@ -529,21 +519,27 @@ mod tests {
             .with_read(|conn| recent(conn, &bob_recipient, now))?
             .is_empty());
 
-        let bob = message("user-bob");
-        db.messages().upsert(&bob)?;
-        turn.input_message_ids.push(bob.id);
-        db.turn_records().upsert(&turn)?;
-        assert!(
-            read(&alice_recipient)?.is_empty(),
-            "ambiguous operator turn"
-        );
-        assert!(read(&bob_recipient)?.is_empty());
+        for extra_principal in ["user-bob", "user-alice"] {
+            turn.input_message_ids.truncate(1);
+            let extra = message(extra_principal);
+            db.messages().upsert(&extra)?;
+            turn.input_message_ids.push(extra.id);
+            db.turn_records().upsert(&turn)?;
+            assert_eq!(read(&alice_recipient)?, items);
+            assert!(read(&bob_recipient)?.is_empty());
+            assert!(read(&local)?.is_empty());
+            assert_eq!(
+                db.with_read(|conn| wait_recipient(conn, &wait.id, agent, &turn.turn_id))?,
+                Some(("user-alice".to_owned(), None))
+            );
+        }
 
         // An unassigned background wait is still actionable in local control.
         wait.id = "background-wait".into();
         wait.turn_id = None;
         db.wait_conditions().upsert(&wait)?;
         assert_eq!(read(&local)?[0].id, wait.id);
+        assert!(read(&bob_recipient)?.is_empty());
         wait.status = WaitConditionStatus::Cancelled;
         wait.cancelled_at = Some(now);
         db.wait_conditions().upsert(&wait)?;

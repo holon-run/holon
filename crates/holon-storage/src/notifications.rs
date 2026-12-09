@@ -191,7 +191,6 @@ pub struct WaitOrigin {
     pub work_item_id: Option<String>,
     pub input: Option<MessageEnvelope>,
     pub owner: Option<String>,
-    pub ambiguous: bool,
 }
 
 pub fn load_wait_origin(
@@ -202,11 +201,7 @@ pub fn load_wait_origin(
 ) -> Result<Option<WaitOrigin>> {
     let row = conn
         .query_row(
-            "SELECT w.work_item_id, w.wake_sources_json, m.payload_json, o.principal_id, EXISTS (
-             SELECT 1 FROM json_each(t.payload_json, '$.input_message_ids') inputs
-             JOIN messages other ON other.evidence_id = inputs.value AND other.agent_id = w.agent_id
-             WHERE other.kind = 'operator_prompt' AND other.evidence_id IS NOT t.trigger_message_id
-         )
+            "SELECT w.work_item_id, w.wake_sources_json, m.payload_json, o.principal_id
          FROM wait_conditions w
          JOIN agent_identities i ON i.agent_id = w.agent_id AND i.status = 'active'
          JOIN turn_records t ON t.turn_id = w.last_turn_id AND t.agent_id = w.agent_id
@@ -225,12 +220,11 @@ pub fn load_wait_origin(
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
-                    row.get::<_, bool>(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((work_id, wake_json, input, owner, ambiguous)) = row else {
+    let Some((work_id, wake_json, input, owner)) = row else {
         return Ok(None);
     };
     if !serde_json::from_str::<Vec<WakeSource>>(&wake_json)?.contains(&WakeSource::OperatorInput) {
@@ -241,7 +235,6 @@ pub fn load_wait_origin(
         work_item_id: work_id,
         input,
         owner,
-        ambiguous,
     }))
 }
 
@@ -252,20 +245,13 @@ pub fn pending(
     conn: &Connection,
     local_control: bool,
     now: DateTime<Utc>,
-    can_handle: impl Fn(Option<&MessageEnvelope>, Option<&str>, bool) -> bool,
+    can_handle: impl Fn(Option<&MessageEnvelope>, Option<&str>) -> bool,
 ) -> Result<Vec<InboxNotification>> {
     let mut stmt = conn.prepare_cached(
         "SELECT w.wait_condition_id, w.agent_id, w.work_item_id, w.status, w.kind, w.source,
                 w.subject_ref, w.waiting_for, w.created_at, w.updated_at, w.expires_at,
                 w.resolved_at, w.cancelled_at, w.last_turn_id, w.trigger_message_id, w.triggered_at,
                 w.wake_sources_json, w.continuation_json, m.payload_json, o.principal_id,
-                EXISTS (
-                    SELECT 1 FROM json_each(t.payload_json, '$.input_message_ids') inputs
-                    JOIN messages other ON other.evidence_id = inputs.value
-                     AND other.agent_id = w.agent_id
-                    WHERE other.kind = 'operator_prompt'
-                      AND other.evidence_id IS NOT t.trigger_message_id
-                ),
                 k.objective
          FROM wait_conditions w
          JOIN agent_identities i ON i.agent_id = w.agent_id AND i.status = 'active'
@@ -297,9 +283,8 @@ pub fn pending(
         let input: Option<MessageEnvelope> =
             input.as_deref().map(serde_json::from_str).transpose()?;
         let owner: Option<String> = row.get(19)?;
-        let has_other_operator_input: bool = row.get(20)?;
-        let work_objective: Option<String> = row.get(21)?;
-        if !can_handle(input.as_ref(), owner.as_deref(), has_other_operator_input) {
+        let work_objective: Option<String> = row.get(20)?;
+        if !can_handle(input.as_ref(), owner.as_deref()) {
             continue;
         }
         let title = compact_notification_text(work_objective.as_deref(), 160);

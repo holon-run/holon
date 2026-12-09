@@ -79,11 +79,13 @@ fn slow_read_logging_reports_over_threshold_and_silences_fast_reads() {
     let origin = ReadOrigin {
         file: "src/runtime_db/repositories.rs",
         line: 5085,
+        label: Some("http.events.page"),
     };
     let (_lock, _threshold) = override_threshold(100);
     let block_logs = capture_logs(|| {
         record_read_block(
             origin,
+            ReaderPoolRole::Ordinary,
             Duration::from_millis(20),
             Duration::from_millis(1_500),
         );
@@ -102,8 +104,7 @@ fn slow_read_logging_reports_over_threshold_and_silences_fast_reads() {
     }
 
     let sql_logs = capture_logs(|| {
-        let _label = ReadContextGuard::enter_label("http.events.page");
-        let _origin = ReadContextGuard::enter_origin(origin);
+        let _context = ReadContextGuard::enter(origin, Some(ReaderPoolRole::Ordinary));
         profile_statement(
             "SELECT   data_json\nFROM audit_events",
             Duration::from_millis(1_500),
@@ -113,6 +114,7 @@ fn slow_read_logging_reports_over_threshold_and_silences_fast_reads() {
         "slow sqlite statement",
         "sql=SELECT data_json FROM audit_events",
         r#"read="http.events.page""#,
+        r#"pool_role="ordinary""#,
         "origin_line=5085",
         "elapsed_ms=1500",
     ] {
@@ -127,6 +129,7 @@ fn slow_read_logging_reports_over_threshold_and_silences_fast_reads() {
         profile_statement("SELECT 1", Duration::from_millis(10));
         record_read_block(
             ReadOrigin::UNKNOWN,
+            ReaderPoolRole::Ordinary,
             Duration::from_millis(1),
             Duration::from_millis(10),
         );
@@ -143,26 +146,59 @@ fn slow_read_logging_reports_over_threshold_and_silences_fast_reads() {
 
 #[test]
 fn read_context_nests_label_and_origin() {
-    let _label = ReadContextGuard::enter_label("http.tasks.list");
+    let _label = ReadContextGuard::enter(ReadOrigin::UNKNOWN.with_label("http.tasks.list"), None);
     assert_eq!(current_label(), Some("http.tasks.list"));
     {
-        let _origin = ReadContextGuard::enter_origin(ReadOrigin {
+        let origin = ReadOrigin {
             file: "src/a.rs",
             line: 7,
-        });
+            label: None,
+        }
+        .inherit_label();
+        let _reader = ReadContextGuard::enter(origin, Some(ReaderPoolRole::Ordinary));
         let context = current_context().expect("context");
-        assert_eq!(context.label, Some("http.tasks.list"));
-        assert_eq!(context.origin.map(|origin| origin.line), Some(7));
+        assert_eq!(context.origin.label, Some("http.tasks.list"));
+        assert_eq!(context.origin.line, 7);
+        assert_eq!(context.role, Some(ReaderPoolRole::Ordinary));
     }
     let context = current_context().expect("context");
-    assert_eq!(context.label, Some("http.tasks.list"));
-    assert!(context.origin.is_none());
+    assert_eq!(context.origin.label, Some("http.tasks.list"));
+    assert_eq!(context.origin.line, 0);
+    assert_eq!(context.role, None);
+}
+
+#[test]
+fn failed_checkout_reports_entry_and_role_without_operation_time() {
+    let (_lock, _threshold) = override_threshold(100);
+    let origin = ReadOrigin::from_location(Location::caller()).with_label("notifications.pending");
+    let logs = capture_logs(|| {
+        record_checkout_failure(
+            origin,
+            ReaderPoolRole::Ordinary,
+            ReaderPoolOutcome::Timeout,
+            Duration::from_millis(30),
+        );
+    });
+    for expected in [
+        "runtime db read checkout failed",
+        r#"read="notifications.pending""#,
+        r#"pool_role="ordinary""#,
+        "outcome=Timeout",
+        "checkout_ms=30",
+    ] {
+        assert!(logs.contains(expected), "{logs}");
+    }
+    assert!(!logs.contains("operation_ms"), "{logs}");
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn blocking_read_runs_off_async_worker_with_thread_local_scope() {
     let started = Instant::now();
     let read = run_blocking("test.off_worker", Duration::from_secs(30), || {
+        let origin = current_context().expect("worker read context").origin;
+        assert_eq!(origin.label, Some("test.off_worker"));
+        assert_eq!(origin.file, file!());
+        assert_ne!(origin.line, 0);
         let deadline = current_scope().map(|scope| scope.deadline());
         std::thread::sleep(Duration::from_millis(150));
         Ok(deadline)

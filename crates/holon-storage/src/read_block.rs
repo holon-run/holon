@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use rusqlite::Connection;
 
+use crate::diagnostics::{ReaderPoolOutcome, ReaderPoolRole};
+
 use super::RuntimeDbReadScope;
 
 /// Slow read reporting is off for `0` and defaults to one second.
@@ -40,26 +42,44 @@ static SLOW_READ_MS: AtomicU64 = AtomicU64::new(UNINITIALIZED_MS);
 pub struct ReadOrigin {
     file: &'static str,
     line: u32,
+    label: Option<&'static str>,
 }
 
 impl ReadOrigin {
     pub const UNKNOWN: Self = Self {
         file: "unknown",
         line: 0,
+        label: None,
     };
 
     pub fn from_location(location: &'static Location<'static>) -> Self {
         Self {
             file: location.file(),
             line: location.line(),
+            label: None,
+        }
+    }
+
+    pub fn with_label(self, label: &'static str) -> Self {
+        Self {
+            label: Some(label),
+            ..self
+        }
+    }
+
+    /// Capture the enclosing read label before sending work to another thread.
+    pub(crate) fn inherit_label(self) -> Self {
+        Self {
+            label: self.label.or_else(current_label),
+            ..self
         }
     }
 }
 
 #[derive(Clone, Copy)]
 struct ReadContext {
-    label: Option<&'static str>,
-    origin: Option<ReadOrigin>,
+    origin: ReadOrigin,
+    role: Option<ReaderPoolRole>,
 }
 
 thread_local! {
@@ -73,35 +93,10 @@ pub(crate) struct ReadContextGuard {
 }
 
 impl ReadContextGuard {
-    /// Label the enclosing blocking read block, for example `http.events.page`.
-    fn enter_label(label: &'static str) -> Self {
-        Self::enter(ReadContext {
-            label: Some(label),
-            origin: None,
-        })
-    }
-
-    /// Attribute nested reads to their own call site while keeping the label of
-    /// the enclosing block.
-    pub(crate) fn enter_origin(origin: ReadOrigin) -> Self {
-        Self::enter(ReadContext {
-            label: None,
-            origin: Some(origin),
-        })
-    }
-
-    fn enter(context: ReadContext) -> Self {
+    pub(crate) fn enter(origin: ReadOrigin, role: Option<ReaderPoolRole>) -> Self {
         READ_CONTEXT.with(|slot| {
             let previous = *slot.borrow();
-            let merged = ReadContext {
-                label: context
-                    .label
-                    .or_else(|| previous.and_then(|value| value.label)),
-                origin: context
-                    .origin
-                    .or_else(|| previous.and_then(|value| value.origin)),
-            };
-            *slot.borrow_mut() = Some(merged);
+            *slot.borrow_mut() = Some(ReadContext { origin, role });
             Self { previous }
         })
     }
@@ -153,23 +148,36 @@ fn current_context() -> Option<ReadContext> {
 /// deadline. SQL execution is cancelled at the deadline through the existing
 /// scoped-read progress hook; the block itself still finishes so its reader
 /// connection is released before the caller sees the result.
-pub async fn run_blocking<T, F>(label: &'static str, budget: Duration, work: F) -> Result<T>
+#[track_caller]
+pub fn run_blocking<T, F>(
+    label: &'static str,
+    budget: Duration,
+    work: F,
+) -> impl std::future::Future<Output = Result<T>> + Send
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
-    tokio::task::spawn_blocking(move || {
-        let deadline = Instant::now() + budget;
-        let _context = ReadContextGuard::enter_label(label);
-        let _scope = ReadScopeGuard::enter(RuntimeDbReadScope::new(deadline));
-        work()
-    })
-    .await?
+    let origin = ReadOrigin::from_location(Location::caller()).with_label(label);
+    async move {
+        tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + budget;
+            let _context = ReadContextGuard::enter(origin, None);
+            let _scope = ReadScopeGuard::enter(RuntimeDbReadScope::new(deadline));
+            work()
+        })
+        .await?
+    }
 }
 
 /// Reports a read block above the slow threshold with its call site and split
 /// between pool checkout and execution.
-pub(crate) fn record_read_block(origin: ReadOrigin, checkout: Duration, operation: Duration) {
+pub(crate) fn record_read_block(
+    origin: ReadOrigin,
+    role: ReaderPoolRole,
+    checkout: Duration,
+    operation: Duration,
+) {
     let Some(threshold) = slow_read_threshold() else {
         return;
     };
@@ -177,20 +185,52 @@ pub(crate) fn record_read_block(origin: ReadOrigin, checkout: Duration, operatio
     if elapsed < threshold {
         return;
     }
-    let label = current_label();
     tracing::warn!(
         target: "holon::performance",
-        read = label.unwrap_or("unlabelled"),
+        read = origin.label.unwrap_or("unlabelled"),
         origin_file = origin.file,
         origin_line = origin.line,
+        pool_role = pool_role_label(role),
         checkout_ms = milliseconds(checkout),
         operation_ms = milliseconds(operation),
         "slow runtime db read"
     );
 }
 
+/// A reader that never gets a lease has no operation to time.
+pub(crate) fn record_checkout_failure(
+    origin: ReadOrigin,
+    role: ReaderPoolRole,
+    outcome: ReaderPoolOutcome,
+    checkout: Duration,
+) {
+    let Some(label) = origin.label else {
+        return;
+    };
+    if outcome == ReaderPoolOutcome::Success || slow_read_threshold().is_none() {
+        return;
+    }
+    tracing::warn!(
+        target: "holon::performance",
+        read = label,
+        origin_file = origin.file,
+        origin_line = origin.line,
+        pool_role = pool_role_label(role),
+        outcome = ?outcome,
+        checkout_ms = milliseconds(checkout),
+        "runtime db read checkout failed"
+    );
+}
+
 fn current_label() -> Option<&'static str> {
-    current_context().and_then(|context| context.label)
+    current_context().and_then(|context| context.origin.label)
+}
+
+fn pool_role_label(role: ReaderPoolRole) -> &'static str {
+    match role {
+        ReaderPoolRole::Ordinary => "ordinary",
+        ReaderPoolRole::Preparation => "preparation",
+    }
 }
 
 /// Installs the statement profiler on one pooled reader connection. Slow
@@ -208,15 +248,14 @@ fn profile_statement(sql: &str, elapsed: Duration) {
         return;
     }
     let context = current_context();
-    let origin = context
-        .and_then(|value| value.origin)
-        .unwrap_or(ReadOrigin::UNKNOWN);
+    let origin = context.map_or(ReadOrigin::UNKNOWN, |value| value.origin);
     tracing::warn!(
         target: "holon::performance",
         sql = %summarize_sql(sql),
-        read = context.and_then(|value| value.label).unwrap_or("unlabelled"),
+        read = origin.label.unwrap_or("unlabelled"),
         origin_file = origin.file,
         origin_line = origin.line,
+        pool_role = context.and_then(|value| value.role).map_or("unknown", pool_role_label),
         elapsed_ms = milliseconds(elapsed),
         "slow sqlite statement"
     );

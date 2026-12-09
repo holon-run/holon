@@ -309,7 +309,12 @@ impl AppStorage {
     /// A slow SQLite read then costs one request instead of a tokio worker;
     /// SQL execution is cancelled at the deadline and surfaces as the existing
     /// retryable runtime-db error.
-    pub async fn read_block<T, F>(&self, label: &'static str, read: F) -> Result<T>
+    #[track_caller]
+    pub fn read_block<T, F>(
+        &self,
+        label: &'static str,
+        read: F,
+    ) -> impl std::future::Future<Output = Result<T>> + Send
     where
         T: Send + 'static,
         F: FnOnce(AppStorage) -> Result<T> + Send + 'static,
@@ -317,7 +322,6 @@ impl AppStorage {
         let storage = self.clone();
         self.runtime_db
             .read_block(label, HTTP_READ_BLOCK_BUDGET, move || read(storage))
-            .await
     }
 
     pub fn read_models(&self) -> RuntimeReadModels {

@@ -660,7 +660,11 @@ fn reader_pool_diagnostics_checkout_lives_until_last_owner() {
     let _guard = diagnostics_guard();
     for outcome in [ReaderPoolOutcome::Success, ReaderPoolOutcome::Failed] {
         clear_recorded();
-        let caller = CheckoutObservation::start(recording_diagnostics(), ReaderPoolRole::Ordinary);
+        let caller = CheckoutObservation::start(
+            recording_diagnostics(),
+            ReaderPoolRole::Ordinary,
+            read_block::ReadOrigin::UNKNOWN,
+        );
         let worker = caller.clone();
         drop(caller);
         assert!(recorded_checkout_outcomes().is_empty());
