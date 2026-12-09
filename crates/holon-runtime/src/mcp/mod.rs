@@ -78,11 +78,10 @@ impl McpHostError {
             return None;
         };
         Some(match err {
+            err if err.is_authentication() => McpClientErrorKind::Authentication,
+            err if err.is_disconnected() => McpClientErrorKind::Disconnected,
             McpError::Configuration => McpClientErrorKind::Configuration,
-            McpError::Authentication => McpClientErrorKind::Authentication,
             McpError::Timeout => McpClientErrorKind::Timeout,
-            McpError::Disconnected => McpClientErrorKind::Disconnected,
-            McpError::Protocol { .. } => McpClientErrorKind::Protocol,
             McpError::UnsupportedCapability => McpClientErrorKind::UnsupportedCapability,
             _ => McpClientErrorKind::Protocol,
         })
