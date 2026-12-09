@@ -3,39 +3,85 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>下载 Holon</title>
+  <title>国内下载 · Holon</title>
+  <meta name="description" content="从 Holon 国内镜像下载 macOS、Android 或命令行稳定版。">
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="./style.css">
   <script type="module" src="./download.mjs"></script>
 </head>
 <body>
-  <main>
-    <header>
-      <p class="eyebrow">HOLON · 稳定版</p>
+  <header class="site-header">
+    <div class="shell nav">
+      <a class="brand" href="/">Holon</a>
+      <nav aria-label="主要导航">
+        <a href="/download/" aria-current="page">国内下载</a>
+        <a href="https://holon.run/zh-CN/">项目官网 <span aria-hidden="true">↗</span></a>
+      </nav>
+    </div>
+  </header>
+  <main class="shell">
+    <header class="hero hero--download">
+      <p class="eyebrow">中国大陆镜像</p>
       <h1>下载 Holon</h1>
-      <p>从镜像获取原始发行文件。命令行安装命令锁定到页面显示的版本。</p>
+      <p class="lede">选择你的平台，获取原始发行文件。</p>
     </header>
 
-    <p id="status" role="status">安装命令暂不可用。</p>
     <section id="release" hidden aria-labelledby="release-title">
-      <h2 id="release-title"></h2>
-      <h3>命令行（CLI）</h3>
-      <p>支持 Linux x86_64 和 macOS Intel / Apple 芯片。使用 Bash、Zsh 或兼容 POSIX 的 shell 粘贴整段命令。命令先校验安装脚本，再安装 CLI，不安装 macOS 菜单栏应用。</p>
-      <button type="button" id="copy">复制安装命令</button>
-      <p id="copy-status" role="status"></p>
-      <pre><code id="command"></code></pre>
-
-      <h3>图形应用</h3>
-      <ul>
-        <li><a id="dmg">macOS 通用版（DMG）</a> · <a id="dmg-checksum">SHA-256 文件</a></li>
-        <li><a id="apk">Android 安装包（APK）</a> · <a id="apk-checksum">SHA-256 文件</a></li>
-      </ul>
+      <h2 class="version" id="release-title"></h2>
+      <div class="grid downloads">
+        <section class="card platform">
+          <div class="platform-info">
+            <p class="eyebrow">DMG</p>
+            <h3>macOS</h3>
+            <p>Apple 芯片 / Intel</p>
+          </div>
+          <div class="platform-actions">
+            <a class="button button--primary" id="dmg">下载 DMG</a>
+            <a class="text-link" id="dmg-checksum" aria-label="macOS 安装包的 SHA-256 校验文件">SHA-256</a>
+          </div>
+        </section>
+        <section class="card platform">
+          <div class="platform-info">
+            <p class="eyebrow">APK</p>
+            <h3>Android</h3>
+            <p>安卓应用安装包</p>
+          </div>
+          <div class="platform-actions">
+            <a class="button button--primary" id="apk">下载 APK</a>
+            <a class="text-link" id="apk-checksum" aria-label="Android 安装包的 SHA-256 校验文件">SHA-256</a>
+          </div>
+        </section>
+        <section class="card platform">
+          <div class="platform-info">
+            <p class="eyebrow">CLI</p>
+            <h3>命令行</h3>
+            <p>Linux x86_64 / macOS</p>
+          </div>
+          <div class="platform-controls">
+            <div class="platform-actions">
+              <button type="button" class="button button--primary" id="copy">复制安装命令</button>
+              <a class="text-link" href="#cli-command">查看命令</a>
+            </div>
+            <p class="copy-status" id="copy-status" role="status"></p>
+          </div>
+        </section>
+      </div>
+      <details class="command-panel">
+        <summary>CLI 安装命令</summary>
+        <div id="cli-command">
+          <p>将整段命令粘贴到 Bash、Zsh 或兼容 POSIX 的 shell。命令先校验安装脚本，再安装上方显示的 CLI 版本，不安装 macOS 菜单栏应用。</p>
+          <pre tabindex="0" aria-label="CLI 安装命令，可横向滚动"><code id="command"></code></pre>
+        </div>
+      </details>
     </section>
-
-    <aside>
-      <h2>其他下载方式</h2>
-      <p>也可自行打开 <a href="https://github.com/holon-run/holon/releases">GitHub Releases</a>。本页不会自动切换下载源。</p>
+    <aside class="alternate" aria-label="下载状态和备用入口">
+      <p id="status" role="status">安装命令暂不可用。</p>
+      <a class="text-link" href="https://github.com/holon-run/holon/releases">前往 GitHub Releases <span aria-hidden="true">↗</span></a>
     </aside>
   </main>
+  <footer class="shell site-footer">
+    <span>© 2026 北京合伦智能科技有限责任公司</span>
+    <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">京ICP备2026085724号-1</a>
+  </footer>
 </body>
 </html>

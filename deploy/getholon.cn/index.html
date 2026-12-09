@@ -1,59 +1,43 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>北京合伦智能科技有限责任公司 · Holon</title>
-<meta name="description" content="北京合伦智能科技有限责任公司官网。Holon 是开源的事件驱动长驻 Agent 运行时：长驻智能体、明确的 WorkItem 记录、事件驱动唤醒，帮助个人与小团队把真实工作持续交给 Agent。">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230a6c5d'/%3E%3Ctext x='32' y='45' font-size='38' font-family='sans-serif' font-weight='700' fill='%23fff' text-anchor='middle'%3EH%3C/text%3E%3C/svg%3E">
-<style>
-:root{--ink:#1a1d21;--sub:#57606a;--line:#e6e8eb;--bg:#fff;--bg2:#f6f7f8;--accent:#0a6c5d}
-*{box-sizing:border-box}
-body{margin:0;font:16px/1.75 -apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",sans-serif;color:var(--ink);background:var(--bg);-webkit-font-smoothing:antialiased}
-.wrap{max-width:880px;margin:0 auto;padding:0 24px}
-header{border-bottom:1px solid var(--line)}
-.brandline{display:flex;justify-content:space-between;align-items:baseline;padding:20px 0}
-.company{font-size:14px;letter-spacing:.08em;color:var(--sub)}
-.mark{font-size:15px;font-weight:700;color:var(--accent);letter-spacing:.04em}
-h1{font-size:clamp(34px,6vw,54px);line-height:1.15;margin:0 0 18px;letter-spacing:-.01em}
-h1 small{display:block;font-size:17px;font-weight:500;color:var(--sub);margin-top:16px;letter-spacing:.06em}
-.hero{padding:96px 0 72px}
-.lede{font-size:18px;color:var(--sub);max-width:34em;margin:0 0 32px}
-.cta{display:inline-block;padding:12px 26px;border-radius:10px;background:var(--accent);color:#fff;text-decoration:none;font-weight:600;font-size:16px}
-.cta:hover{opacity:.92}
-.secondary{margin-left:14px;color:var(--sub);font-size:14px}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:18px;padding:8px 0 64px}
-.card{border:1px solid var(--line);border-radius:14px;padding:22px 22px 16px;background:var(--bg2)}
-.card h2{font-size:16px;margin:0 0 8px}
-.card p{margin:0;font-size:14px;color:var(--sub);line-height:1.7}
-.prep{border-top:1px solid var(--line);padding:36px 0;font-size:14px;color:var(--sub)}
-footer{border-top:1px solid var(--line);padding:26px 0 44px;font-size:13px;color:var(--sub)}
-footer p{margin:6px 0}
-footer a{color:var(--sub)}
-@media (max-width:560px){.hero{padding:56px 0 44px}}
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Holon · 北京合伦智能科技有限责任公司</title>
+  <meta name="description" content="Holon 是开源的常驻智能体工作台。从国内镜像下载 macOS、Android 或 CLI 发行版。">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/download/style.css">
 </head>
 <body>
-<header><div class="wrap brandline">
-  <span class="company">北京合伦智能科技有限责任公司</span>
-  <span class="mark">Holon</span>
-</div></header>
-<main class="wrap">
-  <section class="hero">
-    <h1>Holon<small>开源 · 事件驱动 · 长驻运行的 Agent 运行时</small></h1>
-    <p class="lede">Holon 把模型、工具和你真实的代码仓库交给长驻智能体：每件事都有明确的 WorkItem 记录，任务可以等待、被事件唤醒后继续推进，而不是停在一次性对话里。</p>
-    <p><a class="cta" href="https://holon.run">访问 holon.run</a><span class="secondary">文档、下载与示例在主站</span></p>
-  </section>
-  <section class="cards">
-    <div class="card"><h2>长驻智能体</h2><p>智能体不是一段会消失的聊天记录，而是长期存在的协作者：它遵循仓库里的规则约定，跨天继续同一件事。</p></div>
-    <div class="card"><h2>明确的 WorkItem</h2><p>每项目标有独立的工作项记录、计划与验收状态，可暂停、可恢复、可审计。</p></div>
-    <div class="card"><h2>事件驱动唤醒</h2><p>任务等待定时器、外部事件或操作者输入再继续；不轮询、不空转，事件到达时自动推进。</p></div>
-  </section>
-  <section class="prep">国内二进制下载源正在筹备中，就绪后将在本站提供安装包下载。</section>
-</main>
-<footer><div class="wrap">
-  <p>© 2026 北京合伦智能科技有限责任公司</p>
-  <p><a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">京ICP备2026085724号-1</a></p>
-</div></footer>
+  <header class="site-header">
+    <div class="shell nav">
+      <a class="brand" href="/" aria-current="page">Holon</a>
+      <nav aria-label="主要导航">
+        <a href="/download/">国内下载</a>
+        <a href="https://holon.run/zh-CN/">项目官网 <span aria-hidden="true">↗</span></a>
+      </nav>
+    </div>
+  </header>
+  <main class="shell">
+    <section class="hero hero--home" aria-labelledby="home-title">
+      <p class="eyebrow">开源 · 自托管</p>
+      <h1 id="home-title">让智能体持续做事</h1>
+      <p class="lede">Holon 是一个常驻智能体工作台。把工作交给智能体，随时回来查看进度。需要等待时，任务可以暂停，等到事件发生再接着做。</p>
+      <div class="actions">
+        <a class="button button--primary" href="/download/">国内下载 <span aria-hidden="true">↓</span></a>
+        <a class="button" href="https://holon.run/zh-CN/">访问项目官网 <span aria-hidden="true">↗</span></a>
+      </div>
+      <p class="support">macOS、Android 和命令行（CLI）</p>
+    </section>
+    <section class="grid features" aria-label="Holon 的工作方式">
+      <div class="card"><h2>常驻智能体</h2><p>遵循你的工作区规则，跨会话继续同一件事。</p></div>
+      <div class="card"><h2>工作项（WorkItem）</h2><p>每项工作保留目标、计划和验收状态。</p></div>
+      <div class="card"><h2>事件驱动</h2><p>等待定时器、外部事件或你的输入，再继续执行。</p></div>
+    </section>
+  </main>
+  <footer class="shell site-footer">
+    <span>© 2026 北京合伦智能科技有限责任公司</span>
+    <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">京ICP备2026085724号-1</a>
+  </footer>
 </body>
 </html>

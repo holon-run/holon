@@ -1,7 +1,8 @@
 # Holon 中文静态下载页
 
 本目录是可独立部署的静态包，不依赖构建、字体 CDN、第三方脚本或 IP
-重定向。它不是备案首页，不应覆盖 `deploy/getholon.cn/` 或改动官网入口。
+重定向。它与备案首页共用 `style.css`（部署为 `/download/style.css`）；
+不要用下载页覆盖 `deploy/getholon.cn/` 或改动官网入口。
 提交中的 `config.json` 默认 `mirror_base: null`，不请求镜像、不提供
 镜像链接或安装命令；GitHub Releases 只是用户主动选择的入口。
 
@@ -13,6 +14,7 @@
    MIME 类型（包括 `.mjs` 为 JavaScript）；页面通过 HTTPS 提供，
    浏览器需支持 Web Crypto。使用 `Cache-Control: no-cache` 提供
    `index.html`、`config.json` 及未带版本的静态资源，以便更新或停用。
+   若只更新页面布局，保留已经启用的生产 `config.json` 和元数据。
 2. 真实镜像验收通过后，由负责部署的一方在**部署副本**内将
    `mirror_base` 设成镜像 HTTPS 基址，可带路径前缀，例如
    `https://mirror.example.invalid/holon`，不要附加 `/releases`。HTTP 仅允许
