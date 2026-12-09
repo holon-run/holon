@@ -79,6 +79,78 @@ async fn agent_deletion_purges_only_owned_current_run_abort_intents() -> Result<
     })
 }
 
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn agent_deletion_purges_only_owned_acp_model_requests() -> Result<()> {
+    use rusqlite::params;
+
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let other = host.active_agent_identity(&host.config().default_agent_id)?;
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO acp_model_requests (agent_id, incarnation, revision, model_id)
+             VALUES (?1, ?2, 1, 'other-model')",
+            params![other.agent_id, other.incarnation],
+        )?;
+        Ok(())
+    })?;
+
+    // The table holds at most one request per agent.
+    for (agent_id, request) in [
+        ("delete-model-unset", Some(None)),
+        ("delete-model-set", Some(Some("selected-model"))),
+        ("delete-no-model-request", None),
+    ] {
+        let agent = AgentIdentityRecord::new(
+            agent_id,
+            AgentKind::Default,
+            AgentVisibility::Public,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        );
+        host.append_agent_identity(&agent)?;
+        db.agent_identities().upsert(&agent)?;
+        if let Some(model_id) = request {
+            db.transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO acp_model_requests (agent_id, incarnation, revision, model_id)
+                     VALUES (?1, ?2, 1, ?3)",
+                    params![agent_id, agent.incarnation, model_id],
+                )?;
+                Ok(())
+            })?;
+        }
+
+        let (_, job, created) = host
+            .begin_public_agent_deletion(agent_id, false, "operator")
+            .await?;
+        assert!(created);
+        host.execute_deletion_job(job).await?;
+        let completed = db
+            .agent_deletions()
+            .latest_for_agent(agent_id)?
+            .expect("deletion job");
+        assert_eq!(completed.status, AgentDeletionStatus::Completed, "{agent_id}");
+        crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared(db, agent_id)?;
+
+        db.transaction(|tx| {
+            let mut stmt =
+                tx.prepare("SELECT agent_id, model_id FROM acp_model_requests")?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(rows, [(other.agent_id.clone(), Some("other-model".into()))]);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 async fn pause_deletion_before_private_purge(host: &RuntimeHost, mut job: AgentDeletionJob) {
     if job.archive_path.is_none() {
         // Give internal cleanup fixtures the same pre-purge observation barrier.
