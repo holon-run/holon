@@ -2833,6 +2833,32 @@ async fn recovery_defers_queue_only_legacy_timer_backlog_until_selection() {
         .unwrap()
     };
     let selected = &active_message_ids[0];
+    let locked_runtime = runtime.clone();
+    let locked_id = selected.clone();
+    let locked_scope = scope.clone();
+    let error = with_external_sqlite_writer(db.path(), move || {
+        locked_runtime
+            .inner
+            .runtime_db
+            .qualify_selected_pending_source(
+                &locked_scope,
+                &locked_runtime.inner.input_evidence_budget,
+                &locked_id,
+                locked_runtime.now(),
+            )
+            .err()
+            .expect("legacy wake qualification must return contention before unlock")
+    });
+    assert_sqlite_lock_error(&error);
+    assert!(db
+        .timers()
+        .pending_wake(&active_timer.id)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        db.queue_entries().latest(selected).unwrap().unwrap().status,
+        QueueEntryStatus::Queued
+    );
     assert!(matches!(qualify(selected), PendingSourceRead::Verified(_)));
     assert!(matches!(qualify(selected), PendingSourceRead::Verified(_)));
     for id in active_message_ids[1..].iter().chain(&cancelled_message_ids) {

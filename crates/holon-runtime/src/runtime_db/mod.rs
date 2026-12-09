@@ -60,6 +60,8 @@ pub(crate) mod queue_source;
 mod reader_pool_tests;
 pub(crate) mod reclamation;
 pub(crate) mod reclamation_reminders;
+#[cfg(all(test, holon_lib_test_shard = "a"))]
+pub(crate) mod rejected_source_fault_fixture;
 pub mod repositories;
 pub mod retention;
 pub mod retired_scheduler_cleanup;

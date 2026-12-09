@@ -521,6 +521,89 @@ fn assert_external_command_startup_recovery(tool_name: &str) -> Result<()> {
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     let pending = begin("pending")?;
 
+    // Disposing of a damaged pending input must not release the older
+    // external-command recovery root or act on the healthy tail.
+    let active_turn = db
+        .turn_records()
+        .by_id(Some(&f.scope.agent_id), &turn.turn_id)?
+        .unwrap();
+    let prompt = |text: &str| {
+        crate::types::MessageEnvelope::new(
+            &f.scope.agent_id,
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text { text: text.into() },
+        )
+    };
+    let head = prompt("missing source");
+    let tail = prompt("healthy tail");
+    for (offset, input) in [&head, &tail].into_iter().enumerate() {
+        let at = f.at + chrono::Duration::seconds(1 + offset as i64);
+        db.transaction(|tx| {
+            assert!(crate::runtime_db::repositories::upsert_queue_entry_tx(
+                tx,
+                &crate::types::QueueEntryRecord {
+                    message_id: input.id.clone(),
+                    agent_id: f.scope.agent_id.clone(),
+                    priority: Priority::Normal,
+                    status: crate::types::QueueEntryStatus::Queued,
+                    created_at: at,
+                    updated_at: at,
+                },
+            )?);
+            // These synthetic rows belong to the current incarnation even
+            // though the head deliberately has no corresponding source.
+            assert_eq!(
+                tx.execute(
+                    "UPDATE queue_entries SET identity_incarnation=?1, current_read_revision=1
+                     WHERE agent_id=?2 AND message_id=?3",
+                    rusqlite::params![f.scope.identity_incarnation, f.scope.agent_id, input.id],
+                )?,
+                1
+            );
+            Ok(())
+        })?;
+    }
+    repo.commit_prepared_input_evidence(&PreparedInputEvidence::message(
+        f.scope.clone(),
+        "healthy-tail".into(),
+        f.at,
+        tail.clone(),
+        Vec::new(),
+    )?)?;
+    let crate::runtime_db::queue_source::PendingSourceRead::Rejected(reason, version) =
+        db.selected_pending_source(&f.scope, &head.id)?
+    else {
+        panic!("missing source must be rejected before the queue transition");
+    };
+    assert_eq!(
+        reason,
+        crate::runtime_db::queue_source::PendingSourceFailure::Missing
+    );
+    assert!(db.quarantine_rejected_pending_source(&f.scope, &head.id, &version, reason, f.at)?);
+    assert_eq!(
+        db.queue_entries().latest(&head.id)?.unwrap().status,
+        crate::types::QueueEntryStatus::Quarantined,
+    );
+    assert_eq!(
+        db.turn_records()
+            .by_id(Some(&f.scope.agent_id), &turn.turn_id)?,
+        Some(active_turn)
+    );
+    assert_eq!(
+        repo.tool_execution_by_id(&f.scope.agent_id, &pending.id)?,
+        Some(pending.clone())
+    );
+    assert_eq!(
+        db.queue_entries().latest(&tail.id)?.unwrap().status,
+        crate::types::QueueEntryStatus::Queued,
+    );
+
     let path = f._dir.path().join("runtime-maintenance.lock");
     let lease = crate::runtime_db::RuntimeDbLock::try_lock(&path)?;
     let handoff = tokio::sync::Mutex::new(());
@@ -536,8 +619,20 @@ fn assert_external_command_startup_recovery(tool_name: &str) -> Result<()> {
     )?;
     assert_eq!(recovered.report.interrupted_turns, 1);
     assert_eq!(
-        db.queue_entries().latest_all()?[0].status,
+        db.queue_entries()
+            .latest(
+                turn.trigger
+                    .as_ref()
+                    .and_then(|trigger| trigger.message_id.as_deref())
+                    .unwrap()
+            )?
+            .unwrap()
+            .status,
         crate::types::QueueEntryStatus::Aborted,
+    );
+    assert_eq!(
+        db.queue_entries().latest(&tail.id)?.unwrap().status,
+        crate::types::QueueEntryStatus::Queued,
     );
     let interrupted = repo
         .tool_execution_by_id(&f.scope.agent_id, &pending.id)?
