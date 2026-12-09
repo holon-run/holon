@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "upstream_revision": "3544ccc381b3cca7db0c13badd1ebe0ddd69dec9903111f8c98a2731013106e8",
-  "adapter_version": "0.64.0 (27f9af6b5)",
+  "upstream_revision": "8134896cbe6226b484d0833b5b0de4313fcb1d2eb489368c4fcbd8570faabf89",
+  "adapter_version": "0.64.0 (ad0919ff3)",
   "models": [
     {
       "model_ref": "anthropic/claude-fable-5-1",

@@ -1,6 +1,6 @@
 # models.dev refresh summary
 
-- Supplement models: 70 (drafted this run: 10, retained: 60, removed: 2)
+- Supplement models: 70 (drafted this run: 10, retained: 60, removed: 1)
 - Deferred candidates: 139 (not auto-drafted; see below)
 - Mapped providers without auto-supplement (aggregators etc.): 9
 
@@ -20,7 +20,6 @@
 ## Removed from previous supplement
 
 - `openai/gpt-realtime-2.1` — MissingUpstream
-- `xiaomi/mimo-v2.5-pro-ultraspeed` — MissingUpstream
 
 ## Deferred (needs human decision or outside policy)
 
@@ -68,7 +67,7 @@
 
 ## Route metadata review (offline)
 
-Routes: 591; unknown context: 220; unknown output ceiling: 241.
+Routes: 592; unknown context: 220; unknown output ceiling: 241.
 Runtime output policy is not output capacity. Existing builtin fields are not automatically overwritten.
 
 | Route | Upstream source | Fields requiring review |
@@ -432,7 +431,7 @@ Runtime output policy is not output capacity. Existing builtin fields are not au
 - `tencent-tokenhub@responses`: 27 checked-in routes; not proof of live subscription support.
 - `volcengine@coding`: 21 checked-in routes; not proof of live subscription support.
 - `volcengine@plan`: 28 checked-in routes; not proof of live subscription support.
-- `xiaomi@token-plan`: 2 checked-in routes; not proof of live subscription support.
+- `xiaomi@token-plan`: 3 checked-in routes; not proof of live subscription support.
 
 Unassociated plan/Codex provider nodes (not automatically supported):
 - `alibaba-coding-plan`

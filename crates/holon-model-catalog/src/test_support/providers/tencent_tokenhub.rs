@@ -63,8 +63,9 @@ const TENCENT_TOKENHUB_RESPONSES_MODEL_IDS: &[&str] = &[
     "hy4-flash",
     "deepseek/deepseek-flash",
     "deepseek-v4-flash-202605",
-    "deepseek/deepseek-v4-flash-0731",
-    "deepseek/deepseek-v4-flash",
+    // retired 2026-12-10: deepseek/deepseek-v4-flash left the TokenHub
+    // listing on the announced 2026-12-10 date; deepseek/deepseek-v4-pro
+    // stays listed upstream.
     "deepseek-v4-pro-202606",
     "deepseek/deepseek-v4-pro-0813",
     "deepseek/deepseek-v4-pro",
@@ -101,8 +102,8 @@ fn reviewed_chat_capabilities(id: &str) -> (bool, bool) {
             | "hy4-flash"
             | "deepseek/deepseek-flash"
             | "deepseek-v4-flash-202605"
-            | "deepseek/deepseek-v4-flash-0731"
-            | "deepseek/deepseek-v4-flash"
+            // retired 2026-12-10: deepseek/deepseek-v4-flash removed from
+            // the TokenHub listing
             | "deepseek-v4-pro-202606"
             | "deepseek/deepseek-v4-pro-0813"
             | "deepseek/deepseek-v4-pro"
@@ -350,6 +351,8 @@ fn tokenhub_retirements_and_v41_chat_efforts_follow_exact_endpoint_evidence() {
     let retired = [
         "deepseek-v3.2",
         "deepseek-v4-flash",
+        "deepseek/deepseek-v4-flash",
+        "deepseek/deepseek-v4-flash-0731",
         "deepseek-v4-flash-0731",
         "glm-5",
         "glm-5-turbo",
@@ -380,12 +383,7 @@ fn tokenhub_retirements_and_v41_chat_efforts_follow_exact_endpoint_evidence() {
                 assert!(catalog.get_route(&route).is_none(), "{}", route.as_string());
             }
         }
-        for id in [
-            "minimax-m3",
-            "deepseek-v4-flash-202605",
-            "deepseek/deepseek-v4-flash",
-            "deepseek/deepseek-v4-flash-0731",
-        ] {
+        for id in ["minimax-m3", "deepseek-v4-flash-202605"] {
             assert!(is_tencent_tokenhub_model_id(id), "{id} must remain");
             assert!(catalog
                 .get(&ModelRef::new(provider_id("tencent-tokenhub"), id))
@@ -446,7 +444,7 @@ fn tokenhub_retirements_and_v41_chat_efforts_follow_exact_endpoint_evidence() {
 #[test]
 fn tokenhub_responses_routes_follow_the_independent_protocol_matrix() {
     let catalog = BuiltInModelCatalog::from_legacy_definitions();
-    assert_eq!(TENCENT_TOKENHUB_RESPONSES_MODEL_IDS.len(), 27);
+    assert_eq!(TENCENT_TOKENHUB_RESPONSES_MODEL_IDS.len(), 25);
     for id in TENCENT_TOKENHUB_MODELS
         .iter()
         .map(|model| model.0)
