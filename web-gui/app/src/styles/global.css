@@ -3406,6 +3406,18 @@ code {
   font-size: 12px;
 }
 
+.composer-input-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+}
+
+.composer-start-error {
+  color: var(--danger);
+}
+
 .provider-cooldown-notice {
   color: var(--muted);
   overflow-wrap: anywhere;

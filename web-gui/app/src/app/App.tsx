@@ -188,13 +188,12 @@ export function App() {
   const agentAccess = useAgentAccess(route === "agent" ? selectedAgentId : undefined, expectedIncarnation);
   const sharedAgent = useRuntimeStore((state) => {
     const agent = state.sessionsByAgentId[selectedAgentId]?.detail?.agent;
-    return agentAccess.agent && agent?.incarnation === agentAccess.agent.incarnation ? agent : undefined;
+    return agentAccess.agent && agent?.id === agentAccess.agent.id
+      && agent.incarnation === agentAccess.agent.incarnation ? agent : undefined;
   });
   const selectedAgent = route === "agent"
-    ? agentAccess.agent && (sharedAgent ?? rosterAgent)?.id === agentAccess.agent.id
-      && (sharedAgent ?? rosterAgent)?.incarnation === agentAccess.agent.incarnation
-      ? { ...(sharedAgent ?? rosterAgent)!, acceptsInput: agentAccess.agent.acceptsInput, inputDisabledReason: agentAccess.agent.inputDisabledReason }
-      : agentAccess.agent
+    ? agentAccess.agent && (sharedAgent ?? (rosterAgent?.id === agentAccess.agent.id
+      && rosterAgent.incarnation === agentAccess.agent.incarnation ? rosterAgent : agentAccess.agent))
     : rosterAgent;
   const rosterActivityByAgentId = useRuntimeStore((state) => state.rosterActivityByAgentId);
   const briefReadStateByAgentId = useRuntimeStore((state) => state.briefReadStateByAgentId);
@@ -362,6 +361,19 @@ export function App() {
     conversationSession.scopeKey,
   ]);
   const activeAgent = selectedAgent;
+  const stateReadId = selectedAgentSession?.resourceRefresh?.state?.dataRequestId;
+  // Warm presentation can render the composer, but only online state can
+  // report a lifecycle block. A new route admission supersedes old sessions.
+  const inputAgent = agentAccess.status === "available" && agentAccess.stateReadId !== undefined
+    ? sharedAgent && stateReadId !== undefined && stateReadId > agentAccess.stateReadId
+      ? sharedAgent : agentAccess.agent
+    : undefined;
+  const inputStopped = inputAgent?.lifecycle === "stopped" && inputAgent.acceptsInput === false;
+  const inputInitializing = agentCreation?.status === "initializing"
+    && createdAgentId === activeAgent?.id && createdIncarnation === activeAgent?.incarnation;
+  const sendDisabledReason = inputAgent?.acceptsInput !== false ? undefined
+    : inputStopped && !inputInitializing ? t("agentAccess.stopped")
+      : t("agentAccess.inputUnavailable");
   const selectedAgentLiveStatus = selectedAgentSession?.liveStatus ?? "idle";
   const selectedAgentLiveTitle = liveStatusTitle(selectedAgentLiveStatus, t, selectedAgentSession?.lastStreamActivityAt, selectedAgentSession?.error);
   const agentStateIsCurrent = !bootstrap.connection.error && discovery.freshness === "fresh";
@@ -1103,8 +1115,10 @@ export function App() {
           <AgentPage
             key={activeAgent.id}
             agent={activeAgent}
-            sendDisabledReason={activeAgent.acceptsInput === false
-              ? activeAgent.inputDisabledReason ?? t("agentAccess.stopped") : undefined}
+            sendDisabledReason={sendDisabledReason}
+            onStartAgent={inputStopped && !inputInitializing && rosterAgent?.id === activeAgent.id
+              && rosterAgent.incarnation === activeAgent.incarnation
+              ? () => controlAgent(activeAgent.id, "start") : undefined}
             parentAgentId={agentAccess.parentAgentId ?? fromAgentParam}
             parentTaskId={agentAccess.parentTaskId}
             onBackToParent={(agentAccess.parentAgentId ?? fromAgentParam)

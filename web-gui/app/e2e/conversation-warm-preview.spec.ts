@@ -76,12 +76,14 @@ for (const result of ["available", "reloaded", "offline", "forbidden", "missing"
       await page.route(`**/api/agents/${agentId}/state`, async (route) => {
         const response = await route.fetch();
         const state = await response.json();
+        state.agent.agent.status = "stopped";
         state.agent.lifecycle = { accepts_external_messages: false, operator_hint: "Stopped by operator" };
         await route.fulfill({ json: state });
       });
     }
     await page.goto(conversationPath);
     await expect(page.getByText(cachedText, { exact: true })).toBeVisible();
+    if (result === "stopped") await expect(page.locator(".composer-input-notice")).toBeVisible();
     if (result === "reloaded" || result === "stopped") {
       // Reload only after the best-effort brief write has actually committed.
       await expect.poll(() => page.evaluate(async () => {
@@ -173,6 +175,7 @@ for (const result of ["available", "reloaded", "offline", "forbidden", "missing"
       const state = await response.json();
       if (result === "replaced") state.agent.identity.incarnation = 2;
       if (result === "stopped") {
+        state.agent.agent.status = "stopped";
         state.agent.lifecycle = { accepts_external_messages: false, operator_hint: "Stopped by operator" };
       }
       await route.fulfill({ json: state });
@@ -203,7 +206,16 @@ for (const result of ["available", "reloaded", "offline", "forbidden", "missing"
       const accessNotice = page.locator(".conversation-sync-status .conversation-status-banner[role=status]");
       await expect(accessNotice).toHaveCount(0);
       await expect(page.getByText("Verifying access", { exact: false })).toHaveCount(0);
-      await expect(send).toBeEnabled({ enabled: result !== "stopped" });
+      await expect(send).toBeEnabled();
+      await expect(page.locator(".composer-input-notice")).toHaveCount(0);
+      if (result === "stopped") {
+        expect(previewWrites).toEqual([]);
+        preview = false;
+        release();
+        await expect(page.getByText("This agent is stopped. Start it to send messages.", { exact: true })).toBeVisible();
+        await expect(send).toBeDisabled();
+        await expect(textarea).toHaveValue("Draft typed before verification");
+      }
       // Keep layout coverage without restoring the removed verification notice.
       if (result === "available" || result === "stopped") {
         const assertNoticeAlignment = async () => {

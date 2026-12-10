@@ -194,7 +194,7 @@ describe("AgentPage reading-position lifecycle", () => {
   it.each([undefined, "supervisor"])("keeps real composer status without a permanent input warning (parent=%s)", async (parentAgentId) => {
     await render(bundle(), { parentAgentId, sendDisabledReason: "Stopped by operator" });
     expect(host.querySelector(".composer-status[role=note]")).toBeNull();
-    expect(host.querySelector(".composer-status[role=status]")?.textContent).toBe("Stopped by operator");
+    expect(host.querySelector(".composer-status [role=status]")?.textContent).toBe("Stopped by operator");
     expect(host.querySelector<HTMLTextAreaElement>(".composer textarea")?.disabled).toBe(false);
     await render(bundle(), { parentAgentId, promptError: "Prompt admission failed" });
     expect(host.querySelector(".composer-status[role=alert]")?.textContent).toBe("Prompt admission failed");

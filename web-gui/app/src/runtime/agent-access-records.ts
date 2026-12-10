@@ -3,6 +3,7 @@ import { ConversationHttpError } from "@holon/conversation-sdk";
 import { disposeAllConversationScopes, disposeConversationScope } from "./conversation-scope-store";
 import { cacheClearConversationScope } from "./idb-cache";
 import { readCachedAgents, removeCachedAgent, writeCachedAgents } from "./agent-presentation-cache";
+import { nextAgentResourceReadId } from "./agent-resource-read-id";
 import type { AgentSummary } from "./types";
 
 export type AgentAccessStatus = "loading" | "revalidating" | "available" | "unauthorized" | "missing" | "deleting" | "deleted" | "replaced" | "error";
@@ -14,6 +15,7 @@ export interface ParentCandidate {
 export interface AgentAccess {
   status: AgentAccessStatus;
   agent?: AgentSummary;
+  stateReadId?: number;
   /** Online read admission only; never a substitute for State or input permission. */
   historyRead?: { agentId: string; incarnation: number };
   error?: string;
@@ -190,6 +192,7 @@ function load(record: AccessRecord, preview: boolean, force = false): Promise<vo
   // Identity owns continuous admission; the selected-resource scheduler owns
   // ongoing state reads. Route entry and recovery still require online state.
   const admittedAgent = retainAdmission && !record.access.error ? record.lastAgent : undefined;
+  const stateReadId = admittedAgent ? record.access.stateReadId : nextAgentResourceReadId();
   const stateResult = admittedAgent
     ? Promise.resolve({ agent: admittedAgent })
     : client.getAgentState(agentId, abort.signal)
@@ -258,7 +261,7 @@ function load(record: AccessRecord, preview: boolean, force = false): Promise<vo
       }
       record.lastAgent = agent;
       record.retryAttempt = 0;
-      commit(record, { status: "available", agent, parent });
+      commit(record, { status: "available", agent, stateReadId, parent });
       if (record.options.presentationCacheKey) {
         void writeCachedAgents(record.options.presentationCacheKey, [agent]);
       }
@@ -276,6 +279,7 @@ function load(record: AccessRecord, preview: boolean, force = false): Promise<vo
       );
       commit(record, { status: keepAvailable ? "available" : status,
         agent: status === "error" ? record.lastAgent : undefined,
+        stateReadId: keepAvailable ? record.access.stateReadId : undefined,
         parent: record.access.parent,
         error: error instanceof Error ? error.message : String(error) });
     } finally {
