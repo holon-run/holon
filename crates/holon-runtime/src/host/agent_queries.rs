@@ -1,0 +1,899 @@
+use super::*;
+
+impl RuntimeHost {
+    pub(super) fn active_agent_identity(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<AgentIdentityRecord, PublicAgentError> {
+        let Some(identity) = self
+            .agent_identity_record(agent_id)
+            .map_err(PublicAgentError::Runtime)?
+        else {
+            self.runtime_db()
+                .agent_identities()
+                .reject_unowned_direct_access(agent_id)
+                .map_err(PublicAgentError::Runtime)?;
+            return Err(PublicAgentError::NotFound {
+                agent_id: agent_id.to_string(),
+            });
+        };
+        if identity.incarnation == 0 {
+            return Err(PublicAgentError::Runtime(anyhow!(
+                "agent_ownership_inconsistent: agent {agent_id} has a nonpositive identity incarnation"
+            )));
+        }
+        match identity.status {
+            AgentRegistryStatus::Active => Ok(identity),
+            AgentRegistryStatus::Deleting => Err(PublicAgentError::Deleting {
+                agent_id: agent_id.to_string(),
+            }),
+            AgentRegistryStatus::Deleted => Err(PublicAgentError::Deleted {
+                agent_id: agent_id.to_string(),
+            }),
+        }
+    }
+
+    pub(super) async fn active_agent_identity_async(
+        &self,
+        agent_id: &str,
+    ) -> Result<AgentIdentityRecord> {
+        let host = self.clone();
+        let agent_id = agent_id.to_string();
+        spawn_blocking(move || {
+            host.active_agent_identity(&agent_id)
+                .map_err(|error| match error {
+                    PublicAgentError::Runtime(error) => error,
+                    error => anyhow::Error::from(error),
+                })
+        })
+        .await?
+    }
+
+    /// Resource reads share the authenticated operator read surface's target
+    /// policy, without acquiring runtime state or opening an AgentHome.
+    pub fn local_agent_resource_identity(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<AgentIdentityRecord, PublicAgentError> {
+        self.active_agent_identity(agent_id)
+    }
+
+    pub(super) fn public_agent_identity(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<AgentIdentityRecord, PublicAgentError> {
+        let identity = self.active_agent_identity(agent_id)?;
+        if identity.visibility != AgentVisibility::Public {
+            return Err(PublicAgentError::Private {
+                agent_id: agent_id.to_string(),
+            });
+        }
+        Ok(identity)
+    }
+
+    pub(super) fn public_activation_error(error: anyhow::Error) -> PublicAgentError {
+        if error.downcast_ref::<RuntimeAdmissionClosed>().is_some() {
+            PublicAgentError::ShuttingDown
+        } else {
+            PublicAgentError::Runtime(error)
+        }
+    }
+
+    pub fn operator_agent_read_storage(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<AppStorage, PublicAgentError> {
+        self.active_agent_identity(agent_id)?;
+        self.agent_storage_read_only(agent_id)
+            .map_err(PublicAgentError::Runtime)
+    }
+
+    /// Fixture inspection only: observes entry presence without activation or filtering.
+    #[doc(hidden)]
+    pub async fn has_runtime_entry_for_fixture(&self, agent_id: &str) -> bool {
+        self.inner
+            .runtimes
+            .read()
+            .await
+            .agents
+            .contains_key(agent_id)
+    }
+
+    pub async fn try_get_loaded_runtime(&self, agent_id: &str) -> Option<RuntimeHandle> {
+        let registry = self.inner.runtimes.read().await;
+        registry
+            .agents
+            .get(agent_id)
+            .filter(|entry| entry.accepts_host_access())
+            .map(|entry| entry.runtime.clone())
+    }
+
+    pub(crate) async fn try_get_loaded_runtime_scoped(
+        &self,
+        agent_id: &str,
+        db: &RuntimeDb,
+    ) -> Result<Option<RuntimeHandle>> {
+        let runtime = {
+            let registry = db.wait_for_memory_lock(self.inner.runtimes.read()).await?;
+            registry
+                .agents
+                .get(agent_id)
+                .filter(|entry| entry.accepts_host_access())
+                .map(|entry| entry.runtime.clone())
+        };
+        db.check_read_scope()?;
+        Ok(runtime)
+    }
+
+    pub async fn try_get_operator_loaded_runtime(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<Option<RuntimeHandle>, PublicAgentError> {
+        self.active_agent_identity(agent_id)?;
+        Ok(self.try_get_loaded_runtime(agent_id).await)
+    }
+
+    pub async fn operator_agent_skills_view(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<crate::types::SkillsRuntimeView, PublicAgentError> {
+        let identity = self.active_agent_identity(agent_id)?;
+        let identity_view =
+            AgentIdentityView::from_record(&identity, &self.config().default_agent_id);
+        let storage = self
+            .agent_storage_read_only(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        let state = storage
+            .read_agent()
+            .map_err(PublicAgentError::Runtime)?
+            .unwrap_or_else(|| AgentState::new(agent_id));
+        self.operator_agent_skills_view_for_state(&identity_view, &state)
+            .await
+            .map_err(PublicAgentError::Runtime)
+    }
+
+    pub(super) async fn operator_agent_skills_view_for_state(
+        &self,
+        identity: &AgentIdentityView,
+        state: &AgentState,
+    ) -> Result<crate::types::SkillsRuntimeView> {
+        anyhow::ensure!(
+            state.id == identity.agent_id,
+            "skills State differs from captured identity"
+        );
+        let agent_id = state.id.as_str();
+        let agent_home = self.agent_data_dir(agent_id);
+        let workspace_skill_root = state
+            .active_workspace_entry
+            .as_ref()
+            .map(|entry| entry.execution_root.as_path());
+        let config = self.config();
+        let skill_roots = effective_skill_root_registrations(
+            skill_visibility(identity),
+            config.user_home_dir.as_deref(),
+            agent_id,
+            &agent_home,
+            workspace_skill_root,
+        );
+        let mut registry = self.inner.skills_registry.write().await;
+        registry.sync_effective_roots(skill_roots.clone())?;
+        let mut skills = skills_runtime_view_from_catalog(
+            registry.effective_catalog_for_roots(&skill_roots),
+            &skill_roots,
+            &state.active_skills,
+        )?;
+        skills.agent_templates_catalog =
+            discover_agent_templates_catalog(config.user_home_dir.as_deref(), &agent_home);
+        Ok(skills)
+    }
+
+    pub async fn search_memory_read_only(
+        &self,
+        query: &str,
+        limit: usize,
+        include_all_workspaces: bool,
+        agent_ids: &[String],
+        source_kinds: &[String],
+    ) -> Result<crate::memory::MemorySearchQueryResult> {
+        let default_agent_id = self.config().default_agent_id.clone();
+        let storage = self.agent_storage_read_only(&default_agent_id)?;
+        let active_workspace_id = storage
+            .read_agent()?
+            .and_then(|agent| agent.active_workspace_entry)
+            .map(|entry| entry.workspace_id);
+        for agent_id in agent_ids {
+            self.public_agent_identity(agent_id)
+                .map_err(anyhow::Error::new)?;
+        }
+        let query = query.to_string();
+        let agent_ids = agent_ids.to_vec();
+        let source_kinds = source_kinds.to_vec();
+        tokio::task::spawn_blocking(move || {
+            crate::memory::search_memory_query_for_agent_storages(
+                &storage,
+                &query,
+                limit,
+                active_workspace_id.as_deref(),
+                include_all_workspaces,
+                &agent_ids,
+                &source_kinds,
+                &[],
+            )
+        })
+        .await?
+    }
+
+    pub async fn get_memory_read_only(
+        &self,
+        source_ref: &str,
+        max_chars: Option<usize>,
+    ) -> Result<Option<crate::memory::MemoryGetResult>> {
+        let storage = self.agent_storage_read_only(&self.config().default_agent_id)?;
+        let active_workspace_id = storage
+            .read_agent()?
+            .and_then(|agent| agent.active_workspace_entry)
+            .map(|entry| entry.workspace_id);
+        let source_ref = source_ref.to_string();
+        tokio::task::spawn_blocking(move || {
+            crate::memory::get_memory(
+                &storage,
+                &source_ref,
+                max_chars,
+                active_workspace_id.as_deref(),
+            )
+        })
+        .await?
+    }
+
+    pub fn public_agent_scheduler_repair_inspection(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<SchedulerRepairInspection, PublicAgentError> {
+        self.public_agent_identity(agent_id)?;
+        let storage = self
+            .agent_storage_read_only(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        let active_waits = storage
+            .raw_active_wait_conditions_for_agent(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        let mut wake_only_queue_entries = Vec::new();
+        for entry in storage
+            .latest_queue_entries()
+            .map_err(PublicAgentError::Runtime)?
+        {
+            if entry.agent_id != agent_id
+                || !matches!(
+                    entry.status,
+                    QueueEntryStatus::Queued | QueueEntryStatus::Interrupted
+                )
+            {
+                continue;
+            }
+            if storage
+                .read_message_by_id(&entry.message_id)
+                .map_err(PublicAgentError::Runtime)?
+                .as_ref()
+                .is_some_and(crate::runtime::is_wake_only_message)
+            {
+                wake_only_queue_entries.push(entry);
+            }
+        }
+        Ok(SchedulerRepairInspection {
+            source_revision_drifts: self
+                .runtime_db()
+                .source_revision_drifts(agent_id)
+                .map_err(PublicAgentError::Runtime)?,
+            source_revision_repair_blocks: self
+                .runtime_db()
+                .source_revision_repair_assessments(agent_id)
+                .map_err(PublicAgentError::Runtime)?,
+            agent_id: agent_id.to_string(),
+            active_waits,
+            wake_only_queue_entries,
+        })
+    }
+
+    pub fn public_agent_worktree_summary(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<String, PublicAgentError> {
+        self.public_agent_identity(agent_id)?;
+        let storage = self
+            .agent_storage_read_only(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        let tasks = storage
+            .latest_all_task_records(usize::MAX)
+            .map_err(PublicAgentError::Runtime)?;
+        let messages = storage
+            .read_recent_messages(200)
+            .map_err(PublicAgentError::Runtime)?;
+        Ok(crate::runtime::format_worktree_task_summary(
+            &tasks, &messages,
+        ))
+    }
+
+    pub async fn local_agent_summary(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<crate::runtime::OwnedAgentSummaryRead, PublicAgentError> {
+        self.active_agent_identity(agent_id)?;
+        if let Some(runtime) = self.try_get_loaded_runtime(agent_id).await {
+            return runtime
+                .agent_summary()
+                .await
+                .map_err(PublicAgentError::Runtime);
+        }
+        // Storage-backed fallback: build AgentSummary without activating runtime.
+        let identity = self.active_agent_identity(agent_id)?;
+        let cold = self
+            .acquire_cold_summary(&identity)
+            .await
+            .map_err(PublicAgentError::Runtime)?;
+        let cold_summary::HeldColdSummary {
+            identity,
+            mut state,
+            read,
+            empty_projection,
+            scheduling: scheduling_material,
+            metadata,
+            notifications,
+            triggers,
+        } = cold;
+        if read.is_none() {
+            state.status = AgentStatus::Stopped;
+        }
+        let agent_state = state;
+        let closure_projection = read
+            .as_ref()
+            .map(|read| &read.projection)
+            .or(empty_projection.as_ref())
+            .context("cold Summary projection absent")
+            .map_err(PublicAgentError::Runtime)?;
+        let scheduling_posture = if let Some(read) = &read {
+            read.posture.clone()
+        } else {
+            crate::storage::derive_agent_posture(
+                &agent_state,
+                false,
+                &crate::work_item_scheduling::WorkQueueReadModel::default(),
+                &[],
+            )
+            .map_err(PublicAgentError::Runtime)?
+        };
+        let closure =
+            RuntimeHandle::closure_decision_from_projection(&agent_state, closure_projection, None)
+                .map_err(PublicAgentError::Runtime)?;
+        let identity_view =
+            AgentIdentityView::from_owned_record(identity, &self.config().default_agent_id);
+        let model = crate::runtime::try_agent_model_state_for_catalog(
+            &self.inner.registry.model_catalog(),
+            &self.runtime_context_config(),
+            &agent_state,
+        )
+        .map_err(PublicAgentError::Runtime)?;
+        let token_usage = AgentTokenUsageSummary {
+            total: TokenUsage::new(
+                agent_state.total_input_tokens,
+                agent_state.total_output_tokens,
+            ),
+            total_model_rounds: agent_state.total_model_rounds,
+            last_turn: agent_state.last_turn_token_usage.clone(),
+        };
+        let execution = if let Some(entry) = agent_state.active_workspace_entry.as_ref() {
+            ExecutionSnapshot {
+                profile: ExecutionProfile::default(),
+                policy: ExecutionProfile::default().policy_snapshot(),
+                attached_workspaces: Vec::new(),
+                workspace_id: Some(entry.workspace_id.clone()),
+                workspace_anchor: entry.workspace_anchor.clone(),
+                execution_root: entry.execution_root.clone(),
+                cwd: entry.cwd.clone(),
+                execution_root_id: Some(entry.execution_root_id.clone()),
+                projection_kind: Some(entry.projection_kind),
+                access_mode: Some(entry.access_mode),
+                worktree_root: None,
+                execution_roots: Vec::new(),
+            }
+        } else {
+            ExecutionSnapshot {
+                profile: ExecutionProfile::default(),
+                policy: ExecutionProfile::default().policy_snapshot(),
+                attached_workspaces: Vec::new(),
+                workspace_id: None,
+                workspace_anchor: PathBuf::new(),
+                execution_root: PathBuf::new(),
+                cwd: PathBuf::new(),
+                execution_root_id: None,
+                projection_kind: None,
+                access_mode: None,
+                worktree_root: None,
+                execution_roots: Vec::new(),
+            }
+        };
+        let active_wait_conditions = read
+            .as_ref()
+            .map(|read| read.active_waits.as_slice())
+            .unwrap_or(&[])
+            .iter()
+            .cloned()
+            .map(WaitConditionSummary::from)
+            .collect::<Vec<_>>();
+        let active_external_triggers = triggers;
+        let active_task_count = closure_projection.active_tasks.len();
+        let recent_operator_notifications = notifications;
+        let recent_brief_count = metadata.recent_brief_count;
+        let recent_event_count = metadata.recent_event_count;
+        // Primary facts are frozen before waiting on another agent.
+        let active_children = self
+            .child_agent_summaries(agent_id)
+            .await
+            .map_err(PublicAgentError::Runtime)?;
+        let skills = self
+            .operator_agent_skills_view_for_state(&identity_view, &agent_state)
+            .await
+            .map_err(PublicAgentError::Runtime)?;
+        let loaded_agents_md = LoadedAgentsMdView::default();
+        let lifecycle = self
+            .cold_lifecycle_hint(
+                agent_id,
+                identity_view.incarnation,
+                agent_state.status.clone(),
+            )
+            .await;
+        let summary = AgentSummary {
+            identity: identity_view,
+            lifecycle,
+            agent: agent_state,
+            scheduling_posture,
+            active_task_count,
+            model,
+            token_usage,
+            closure,
+            execution,
+            active_workspace_occupancy: None,
+            loaded_agents_md,
+            skills,
+            active_children,
+            active_wait_conditions,
+            active_external_triggers,
+            recent_operator_notifications,
+            recent_brief_count,
+            recent_event_count,
+            // A cold summary has no active turn-local cooldown wait.
+            provider_cooldown_wait: None,
+        };
+        Ok(crate::runtime::OwnedAgentSummaryRead::new(
+            summary,
+            scheduling_material,
+        ))
+    }
+
+    pub async fn local_agent_lightweight_projection(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<LightweightAgentStateProjection, PublicAgentError> {
+        let identity = self.active_agent_identity(agent_id)?;
+        if let Some(runtime) = self.try_get_loaded_runtime(agent_id).await {
+            return runtime
+                .lightweight_agent_state_projection()
+                .await
+                .map_err(PublicAgentError::Runtime);
+        }
+
+        let storage = self
+            .agent_storage_read_only(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        let cold_scheduling::HeldColdSchedulingRead {
+            identity,
+            state,
+            triggers,
+            material: scheduling_material,
+            reservations,
+            observation,
+            ..
+        } = self
+            .acquire_cold_scheduling_query(&identity, 0)
+            .await
+            .map_err(PublicAgentError::Runtime)?;
+        let mut agent = state.unwrap_or_else(|| stopped_unloaded_agent(agent_id));
+        if !agent.execution_driver.is_native() {
+            let request = self
+                .runtime_db()
+                .acp_model_request(agent_id, identity.incarnation)
+                .await
+                .map_err(PublicAgentError::Runtime)?;
+            crate::runtime::acp_model::project_model(
+                &mut agent,
+                &self.config().stored_config.runtime.acp,
+                request,
+                None,
+            );
+        }
+        let work_queue = self
+            .cold_state_work_queue_with_observed_scheduling(&storage, &agent, &triggers)
+            .map_err(PublicAgentError::Runtime)?;
+        drop(triggers);
+        let scheduling_posture = storage
+            .agent_posture_projection_with_work_queue(&agent, &work_queue)
+            .map_err(PublicAgentError::Runtime)?;
+        let closure_projection = self
+            .cold_scheduler_with_shared_scheduling(
+                &storage,
+                &agent,
+                &work_queue,
+                &scheduling_material,
+            )
+            .map_err(PublicAgentError::Runtime)?;
+        let closure =
+            RuntimeHandle::closure_decision_from_projection(&agent, &closure_projection, None)
+                .map_err(PublicAgentError::Runtime)?;
+        let active_task_count = storage
+            .active_task_count_for_agent(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        let model = crate::runtime::try_agent_model_state_for_catalog(
+            &self.inner.registry.model_catalog(),
+            &self.runtime_context_config(),
+            &agent,
+        )
+        .map_err(PublicAgentError::Runtime)?;
+
+        if let Some(observation) = observation {
+            observation.check().map_err(PublicAgentError::Runtime)?;
+        }
+        drop(reservations);
+        Ok(LightweightAgentStateProjection {
+            identity: AgentIdentityView::from_owned_record(
+                identity,
+                &self.config().default_agent_id,
+            ),
+            scheduling_posture,
+            active_task_count,
+            lifecycle: AgentLifecycleHint::from_status(agent_id, agent.status.clone()),
+            agent,
+            model,
+            closure,
+            work_queue,
+        })
+    }
+
+    /// Model-only read: never builds a full/compact summary, never activates a
+    /// runtime, and for unloaded agents reads only the persisted model
+    /// material through the same shared resolver as the cold summary path.
+    pub async fn local_agent_model(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<crate::types::AgentModelState, PublicAgentError> {
+        self.active_agent_identity(agent_id)?;
+        if let Some(runtime) = self.try_get_loaded_runtime(agent_id).await {
+            return runtime
+                .agent_model_state()
+                .await
+                .map_err(PublicAgentError::Runtime);
+        }
+
+        let identity = self.active_agent_identity(agent_id)?;
+        let state = self
+            .runtime_db()
+            .agent_states()
+            .latest_for_incarnation(agent_id, identity.incarnation)
+            .map_err(PublicAgentError::Runtime)?
+            .unwrap_or_else(|| stopped_unloaded_agent(agent_id));
+        crate::runtime::try_agent_model_state_for_catalog(
+            &self.inner.registry.model_catalog(),
+            &self.runtime_context_config(),
+            &state,
+        )
+        .map_err(PublicAgentError::Runtime)
+    }
+
+    pub async fn get_public_agent(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<RuntimeHandle, PublicAgentError> {
+        self.public_agent_identity(agent_id)?;
+        let runtime = self
+            .activate_agent(agent_id, RuntimeActivationReason::OperatorControl)
+            .await
+            .map_err(Self::public_activation_error)?;
+        let incarnation = runtime.instance_incarnation();
+        self.await_bootstrap_isolating_local_failure(&runtime, agent_id, incarnation)
+            .await
+            .map_err(PublicAgentError::Runtime)?;
+        Ok(runtime)
+    }
+
+    pub async fn get_operator_agent(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<RuntimeHandle, PublicAgentError> {
+        self.active_agent_identity(agent_id)?;
+        let runtime = self
+            .activate_agent(agent_id, RuntimeActivationReason::OperatorControl)
+            .await
+            .map_err(Self::public_activation_error)?;
+        let incarnation = runtime.instance_incarnation();
+        self.await_bootstrap_isolating_local_failure(&runtime, agent_id, incarnation)
+            .await
+            .map_err(PublicAgentError::Runtime)?;
+        Ok(runtime)
+    }
+
+    pub async fn set_operator_acp_model_request(
+        &self,
+        agent_id: &str,
+        model_id: Option<String>,
+    ) -> std::result::Result<bool, PublicAgentError> {
+        let identity = self.active_agent_identity(agent_id)?;
+        self.runtime_db()
+            .set_acp_model_request(identity, model_id)
+            .await
+            .map_err(PublicAgentError::Runtime)
+    }
+
+    pub fn public_agent_detail(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<AgentDetail, PublicAgentError> {
+        self.validate_agent_id(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        let identity = self
+            .agent_identity_record(agent_id)
+            .map_err(PublicAgentError::Runtime)?
+            .ok_or_else(|| PublicAgentError::NotFound {
+                agent_id: agent_id.to_string(),
+            })?;
+        if identity.visibility != AgentVisibility::Public
+            || identity.ownership() != AgentOwnership::SelfOwned
+        {
+            return Err(PublicAgentError::Private {
+                agent_id: agent_id.to_string(),
+            });
+        }
+        self.agent_detail_from_identity(identity)
+            .map_err(PublicAgentError::Runtime)
+    }
+
+    pub fn operator_agent_detail(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<AgentDetail, PublicAgentError> {
+        self.validate_agent_id(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        let identity = self
+            .agent_identity_record(agent_id)
+            .map_err(PublicAgentError::Runtime)?
+            .ok_or_else(|| PublicAgentError::NotFound {
+                agent_id: agent_id.to_string(),
+            })?;
+        self.agent_detail_from_identity(identity)
+            .map_err(PublicAgentError::Runtime)
+    }
+
+    pub(super) fn agent_detail_from_identity(
+        &self,
+        identity: AgentIdentityRecord,
+    ) -> Result<AgentDetail> {
+        let deletion = self
+            .runtime_db()
+            .agent_deletions()
+            .latest_for_agent(&identity.agent_id)?;
+        let bootstrap = self
+            .runtime_db()
+            .agent_bootstraps()
+            .latest(&identity.agent_id)?
+            .map(AgentBootstrapRecord::into_summary);
+        let canonical_relations = self
+            .runtime_db()
+            .agent_canonical_relations()
+            .latest(&identity.agent_id)?
+            .ok_or_else(|| anyhow!("missing canonical relations for {}", identity.agent_id))?;
+        let lineage_children = self
+            .runtime_db()
+            .agent_canonical_relations()
+            .lineage_children(&identity.agent_id)?;
+        let execution_driver = self
+            .runtime_db()
+            .agent_states()
+            .latest(&identity.agent_id)?
+            .map(|state| state.execution_driver);
+        Ok(AgentDetail {
+            display_name: identity.display_name(),
+            name: identity.name.clone(),
+            created_at: identity.created_at,
+            updated_at: identity.updated_at,
+            identity: AgentIdentityView::from_owned_record(
+                identity,
+                &self.config().default_agent_id,
+            ),
+            canonical_relations,
+            lineage_children,
+            bootstrap,
+            deletion,
+            execution_driver,
+        })
+    }
+
+    // Unscoped reference path retained for scoped projection equivalence tests.
+    #[cfg(any(test, feature = "http-test-support"))]
+    pub async fn operator_agent_state_projection(
+        &self,
+        agent_id: &str,
+        task_limit: usize,
+        timer_limit: usize,
+    ) -> std::result::Result<AgentStateReadProjection, PublicAgentError> {
+        let runtime = {
+            let registry = self.inner.runtimes.read().await;
+            registry
+                .agents
+                .get(agent_id)
+                .filter(|entry| entry.accepts_host_access())
+                .map(|entry| entry.runtime.clone())
+        };
+
+        if let Some(runtime) = runtime {
+            crate::diagnostics::record_projection_state_source_loaded();
+            return runtime
+                .operator_state_read_projection(task_limit, timer_limit)
+                .await
+                .map_err(PublicAgentError::Runtime);
+        }
+
+        let identity = self.active_agent_identity(agent_id)?;
+        crate::diagnostics::record_projection_state_source_storage();
+        crate::diagnostics::record_projection_state_runtime_spawn_avoided();
+        tracing::debug!(
+            agent_id,
+            state_projection_source = AgentStateProjectionSource::Storage.as_str(),
+            "building public agent state projection"
+        );
+        let storage = self
+            .agent_storage_read_only(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+
+        let cold_scheduling::HeldColdSchedulingRead {
+            identity,
+            state,
+            timers,
+            triggers: external_triggers,
+            material: scheduling_material,
+            reservations,
+            observation,
+        } = self
+            .acquire_cold_scheduling_query_in(&identity, timer_limit, self.runtime_db(), true)
+            .await
+            .map_err(PublicAgentError::Runtime)?;
+        let agent_started = std::time::Instant::now();
+        let agent_state = state.unwrap_or_else(|| stopped_unloaded_agent(agent_id));
+        let work_queue = self
+            .cold_state_work_queue_with_observed_scheduling(
+                &storage,
+                &agent_state,
+                &external_triggers,
+            )
+            .map_err(PublicAgentError::Runtime)?;
+        let scheduling_posture = storage
+            .agent_posture_projection_with_work_queue(&agent_state, &work_queue)
+            .map_err(PublicAgentError::Runtime)?;
+        let closure_projection = self
+            .cold_scheduler_with_shared_scheduling(
+                &storage,
+                &agent_state,
+                &work_queue,
+                &scheduling_material,
+            )
+            .map_err(PublicAgentError::Runtime)?;
+        let closure = RuntimeHandle::closure_decision_from_projection(
+            &agent_state,
+            &closure_projection,
+            None,
+        )
+        .map_err(PublicAgentError::Runtime)?;
+        let tasks_started = std::time::Instant::now();
+        let (waits, active_task_count, tasks) = (|| -> Result<_> {
+            let waits = storage
+                .raw_unresolved_wait_conditions_for_agent(agent_id)?
+                .into_iter()
+                .take(50)
+                .collect();
+            let mut tasks = storage.latest_active_task_records(usize::MAX)?;
+            let active_task_count = tasks.len();
+            tasks.truncate(task_limit);
+            Ok((waits, active_task_count, tasks))
+        })()
+        .map_err(PublicAgentError::Runtime)?;
+        crate::diagnostics::record_projection_state_tasks(tasks_started.elapsed());
+        if let Some(observation) = observation {
+            observation.check().map_err(PublicAgentError::Runtime)?;
+        }
+        drop(reservations);
+        let agent = LightweightAgentStateProjection {
+            identity: AgentIdentityView::from_owned_record(
+                identity,
+                &self.config().default_agent_id,
+            ),
+            active_task_count,
+            lifecycle: AgentLifecycleHint::from_status(agent_id, agent_state.status.clone()),
+            model: crate::runtime::agent_model_state_for_catalog(
+                &RuntimeModelCatalog::from_config(&self.config()),
+                &self.runtime_context_config(),
+                &agent_state,
+            ),
+            agent: agent_state,
+            scheduling_posture,
+            closure,
+            work_queue,
+        };
+        let active_work_item_count = agent.work_queue.items.len();
+        let active_timer_count = scheduling_material
+            .active_timer_count()
+            .map_err(PublicAgentError::Runtime)?;
+        crate::diagnostics::record_projection_state_agent(agent_started.elapsed());
+        let material = crate::runtime::StateProjectionMaterial::default();
+        Ok(AgentStateReadProjection {
+            observation: None,
+            waits,
+            source: AgentStateProjectionSource::Storage,
+            agent,
+            tasks,
+            timers,
+            active_work_item_count,
+            active_timer_count,
+            external_triggers,
+            material,
+        })
+    }
+
+    /// Get an agent for the local control/status API, allowing private child
+    /// agents in addition to public ones. This relies on the current local
+    /// trusted control API boundary rather than hiding `agent_id`.
+    pub async fn get_agent_for_local_status(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<RuntimeHandle, PublicAgentError> {
+        self.active_agent_identity(agent_id)?;
+        // Allow both Public and Private agents through the local status API.
+        self.get_or_create_agent(agent_id)
+            .await
+            .map_err(PublicAgentError::Runtime)
+    }
+
+    pub async fn child_agent_summaries(
+        &self,
+        parent_agent_id: &str,
+    ) -> Result<Vec<ChildAgentSummary>> {
+        let mut children = Vec::new();
+        for identity in self.inner.registry.child_identity_reads(parent_agent_id)? {
+            if let Some(runtime) = self.try_get_loaded_runtime(&identity.agent_id).await {
+                let read = runtime.child_agent_summary_observation().await?;
+                children.push(ChildAgentSummary {
+                    identity: AgentIdentityView::from_owned_record(
+                        identity,
+                        &self.config().default_agent_id,
+                    ),
+                    status: read.state.status.clone(),
+                    current_run_id: read.state.current_run_id.clone(),
+                    pending: read.state.pending,
+                    active_task_count: read.active_task_count,
+                    observability: read.observability,
+                });
+                continue;
+            }
+            let cold = self.acquire_cold_summary(&identity).await?;
+            let active_task_count = cold.projection().active_tasks.len();
+            let observability = cold.observability()?;
+            children.push(ChildAgentSummary {
+                identity: AgentIdentityView::from_owned_record(
+                    cold.identity,
+                    &self.config().default_agent_id,
+                ),
+                status: cold.state.status,
+                current_run_id: cold.state.current_run_id,
+                pending: cold.state.pending,
+                active_task_count,
+                observability,
+            });
+        }
+        children.sort_by(|left, right| left.identity.agent_id.cmp(&right.identity.agent_id));
+        Ok(children)
+    }
+}

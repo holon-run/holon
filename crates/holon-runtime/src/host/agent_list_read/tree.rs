@@ -122,3 +122,26 @@ impl RuntimeHost {
         })
     }
 }
+
+fn build_agent_tree_node(
+    agent_id: &str,
+    nodes: &mut HashMap<String, AgentTreeNode>,
+    children_by_parent: &HashMap<String, Vec<String>>,
+    visiting: &mut HashSet<String>,
+) -> Option<AgentTreeNode> {
+    if !visiting.insert(agent_id.to_string()) {
+        return None;
+    }
+    let mut node = nodes.remove(agent_id)?;
+    if let Some(child_ids) = children_by_parent.get(agent_id) {
+        for child_id in child_ids {
+            if let Some(child) =
+                build_agent_tree_node(child_id, nodes, children_by_parent, visiting)
+            {
+                node.children.push(child);
+            }
+        }
+    }
+    visiting.remove(agent_id);
+    Some(node)
+}
