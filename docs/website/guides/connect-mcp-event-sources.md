@@ -158,6 +158,20 @@ Key differences between the two transports:
   as `{{secret}}`, `{{username}}`, `{{password}}`, `{{access_token}}`,
   `{{refresh_token}}`, or custom `{{field}}` entries inside the host process.
 
+When authoring a `stdio` connector, use your language's standard temporary
+directory API (such as Node.js `os.tmpdir()` or Python `tempfile`) instead of
+defining a connector-specific environment variable. Holon creates a managed
+directory under `$HOLON_HOME/tmp/connectors/<connector-id>/` before launching
+the connector and sets `TMPDIR` (`TMPDIR`, `TMP`, and `TEMP` on Windows). Each
+explicit connector `env` entry takes precedence over its corresponding default.
+The directories are private (`0700`) on Unix. Holon rejects symbolic links
+and, on Windows, other reparse points such as directory junctions anywhere
+from `$HOLON_HOME/tmp` through the connector's managed directory.
+Files survive sync and upgrades;
+removing the connector deletes only its managed temp directory, not an
+explicitly configured external directory. Holon does not automatically prune
+these files.
+
 If you want pooled tool sessions instead of ephemeral connect-call-close tool
 calls, pass `--idle-ttl-secs`, `--session-scope`, and `--exclusive-key` to
 `holon config connector add`, or configure them under `connectors.instances`
@@ -456,7 +470,8 @@ Use the cleanup command that matches how much access you want to remove:
 - **Remove a connector instance (`config connector remove`):** deletes the
   instance, all of its bindings (reporting `removed_bindings`), and its
   materialized schema cache under `$HOLON_HOME/connectors/<connector-id>/`
-  (also cleaning up any legacy `$HOLON_HOME/mcp/<connector-id>/` directory):
+  (also cleaning up any legacy `$HOLON_HOME/mcp/<connector-id>/` directory) and
+  the managed temp directory under `$HOLON_HOME/tmp/connectors/<connector-id>/`:
 
   ```bash
   holon config connector remove team-events

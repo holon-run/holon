@@ -274,7 +274,7 @@ pub fn remove_installation_cache(home: &Path, id: &str) -> Result<()> {
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(())
+    super::temp_dir::remove(home, id)
 }
 
 fn tool_definitions(tools: &[McpTool]) -> Result<BTreeMap<String, Value>> {
