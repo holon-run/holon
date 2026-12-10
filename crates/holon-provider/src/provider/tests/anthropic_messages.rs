@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 #[tokio::test]
-async fn anthropic_compatible_endpoint_can_send_without_authentication() {
+async fn anthropic_messages_auth_header_cases() {
     let captured_headers = Arc::new(Mutex::new(None::<HeaderMap>));
     let captured_headers_for_server = captured_headers.clone();
     let base_url = spawn_test_server(Router::new().route(
@@ -37,215 +37,109 @@ async fn anthropic_compatible_endpoint_can_send_without_authentication() {
         }),
     ))
     .await;
-    let provider_config = ProviderRuntimeConfig {
-        headers: Default::default(),
-        id: ProviderId::parse("ollama").unwrap(),
-        route_provider: ProviderId::parse("ollama").unwrap(),
-        route_endpoint: ProviderEndpointId::default_endpoint(),
-        transport: ProviderTransportKind::AnthropicMessages,
-        base_url,
-        auth: Default::default(),
-        credential: None,
-        credential_store_path: None,
-        codex_home: None,
-        originator: None,
-        reasoning_effort: None,
-        context_management: Default::default(),
-        builtin_web_search: None,
-    };
-    let provider = AnthropicProvider::from_runtime_config(
-        &provider_config,
-        "qwen3.8:latest",
-        1024,
-        Path::new("."),
-        true,
-        TEST_CLIENT_VERSION,
-    )
-    .unwrap();
+    for (case, provider_id, route_provider, env_auth, credential, expected_authorization) in [
+        // probe markers
+        // An Anthropic-compatible endpoint without credentials stays anonymous.
+        (
+            "ollama_transport_stays_anonymous",
+            "ollama",
+            "ollama",
+            false,
+            None,
+            None,
+        ),
+        // The built-in `magpie` provider binds an optional `MAGPIE_API_KEY`,
+        // but loopback Magpie accepts anonymous requests: with the key unset
+        // the transport sends no Authorization header instead of failing.
+        (
+            "magpie_default_endpoint_stays_anonymous",
+            "magpie",
+            "magpie",
+            true,
+            None,
+            None,
+        ),
+        // Plan aliases materialize with `id = <provider>-<plan>` while
+        // `route_provider` keeps `magpie`; the anonymous-access check follows
+        // the route provider so an alias without a key still constructs.
+        (
+            "magpie_plan_alias_without_credential_stays_anonymous",
+            "magpie-solo",
+            "magpie",
+            true,
+            None,
+            None,
+        ),
+        // An explicit credential is sent as a bearer token.
+        (
+            "magpie_explicit_env_credential_adds_authorization_header",
+            "magpie",
+            "magpie",
+            true,
+            Some("magpie-app-key"),
+            Some("Bearer magpie-app-key"),
+        ),
+    ] {
+        let provider_config = ProviderRuntimeConfig {
+            headers: Default::default(),
+            id: ProviderId::parse(provider_id).unwrap(),
+            route_provider: ProviderId::parse(route_provider).unwrap(),
+            route_endpoint: ProviderEndpointId::default_endpoint(),
+            transport: ProviderTransportKind::AnthropicMessages,
+            base_url: base_url.clone(),
+            auth: if env_auth {
+                ProviderAuthConfig {
+                    source: CredentialSource::Env,
+                    kind: CredentialKind::ApiKey,
+                    env: Some("MAGPIE_API_KEY".into()),
+                    profile: None,
+                    external: None,
+                    client_id: None,
+                }
+            } else {
+                Default::default()
+            },
+            credential: credential.map(str::to_string),
+            credential_store_path: None,
+            codex_home: None,
+            originator: None,
+            reasoning_effort: None,
+            context_management: Default::default(),
+            builtin_web_search: None,
+        };
+        let provider = AnthropicProvider::from_runtime_config(
+            &provider_config,
+            "magpie-default",
+            1024,
+            Path::new("."),
+            true,
+            TEST_CLIENT_VERSION,
+        )
+        .unwrap_or_else(|error| panic!("case={case}: provider should construct: {error}"));
 
-    provider
-        .complete_turn(ProviderTurnRequest::plain("hello", Vec::new(), Vec::new()))
-        .await
-        .unwrap();
+        provider
+            .complete_turn(ProviderTurnRequest::plain("hello", Vec::new(), Vec::new()))
+            .await
+            .unwrap_or_else(|error| panic!("case={case}: turn should complete: {error}"));
 
-    let headers = captured_headers.lock().unwrap();
-    let headers = headers.as_ref().expect("server should capture headers");
-    assert!(headers.get("authorization").is_none());
-    assert_eq!(headers["anthropic-version"], "2023-06-01");
-}
-
-#[tokio::test]
-async fn built_in_magpie_default_endpoint_sends_anthropic_messages_without_authorization() {
-    let captured_headers = Arc::new(Mutex::new(None::<HeaderMap>));
-    let captured_headers_for_server = captured_headers.clone();
-    let base_url = spawn_test_server(Router::new().route(
-        "/v1/messages",
-        post(move |headers: HeaderMap| {
-            let captured_headers = captured_headers_for_server.clone();
-            async move {
-                *captured_headers.lock().unwrap() = Some(headers);
-                Json(json!({
-                    "content": [{ "type": "text", "text": "ok" }],
-                    "stop_reason": "end_turn",
-                    "usage": { "input_tokens": 4, "output_tokens": 2 }
-                }))
-            }
-        }),
-    ))
-    .await;
-    // The built-in `magpie` provider binds an optional `MAGPIE_API_KEY`, but
-    // loopback Magpie accepts anonymous requests. With the key unset the
-    // transport must not reject the request: it sends no Authorization header
-    // instead of failing on the missing credential.
-    let provider_config = ProviderRuntimeConfig {
-        headers: Default::default(),
-        id: ProviderId::parse("magpie").unwrap(),
-        route_provider: ProviderId::parse("magpie").unwrap(),
-        route_endpoint: ProviderEndpointId::default_endpoint(),
-        transport: ProviderTransportKind::AnthropicMessages,
-        base_url,
-        auth: ProviderAuthConfig {
-            source: CredentialSource::Env,
-            kind: CredentialKind::ApiKey,
-            env: Some("MAGPIE_API_KEY".into()),
-            profile: None,
-            external: None,
-            client_id: None,
-        },
-        credential: None,
-        credential_store_path: None,
-        codex_home: None,
-        originator: None,
-        reasoning_effort: None,
-        context_management: Default::default(),
-        builtin_web_search: None,
-    };
-    let provider = AnthropicProvider::from_runtime_config(
-        &provider_config,
-        "magpie-default",
-        1024,
-        Path::new("."),
-        true,
-        TEST_CLIENT_VERSION,
-    )
-    .unwrap();
-
-    provider
-        .complete_turn(ProviderTurnRequest::plain("hello", Vec::new(), Vec::new()))
-        .await
-        .unwrap();
-
-    // Reaching the `/v1/messages` route proves the root base URL resolves to
-    // the Anthropic Messages path rather than `/v1/chat/completions`.
-    let headers = captured_headers.lock().unwrap();
-    let headers = headers.as_ref().expect("server should capture headers");
-    assert!(headers.get("authorization").is_none());
-    assert_eq!(headers["anthropic-version"], "2023-06-01");
-}
-
-#[tokio::test]
-async fn magpie_plan_alias_without_credential_stays_anonymous() {
-    // Plan aliases materialize with `id = <provider>-<plan>` while
-    // `route_provider` keeps `magpie`; the anonymous-access check must follow
-    // the route provider so an alias without a key still constructs instead
-    // of failing on the missing credential.
-    let provider_config = ProviderRuntimeConfig {
-        headers: Default::default(),
-        id: ProviderId::parse("magpie-solo").unwrap(),
-        route_provider: ProviderId::parse("magpie").unwrap(),
-        route_endpoint: ProviderEndpointId::default_endpoint(),
-        transport: ProviderTransportKind::AnthropicMessages,
-        base_url: "http://127.0.0.1:3425".into(),
-        auth: ProviderAuthConfig {
-            source: CredentialSource::Env,
-            kind: CredentialKind::ApiKey,
-            env: Some("MAGPIE_API_KEY".into()),
-            profile: None,
-            external: None,
-            client_id: None,
-        },
-        credential: None,
-        credential_store_path: None,
-        codex_home: None,
-        originator: None,
-        reasoning_effort: None,
-        context_management: Default::default(),
-        builtin_web_search: None,
-    };
-    let provider = AnthropicProvider::from_runtime_config(
-        &provider_config,
-        "magpie-default",
-        1024,
-        Path::new("."),
-        true,
-        TEST_CLIENT_VERSION,
-    );
-    assert!(
-        provider.is_ok(),
-        "plan alias without a credential must stay anonymous"
-    );
-}
-
-#[tokio::test]
-async fn magpie_explicit_env_credential_adds_authorization_header() {
-    let captured_headers = Arc::new(Mutex::new(None::<HeaderMap>));
-    let captured_headers_for_server = captured_headers.clone();
-    let base_url = spawn_test_server(Router::new().route(
-        "/v1/messages",
-        post(move |headers: HeaderMap| {
-            let captured_headers = captured_headers_for_server.clone();
-            async move {
-                *captured_headers.lock().unwrap() = Some(headers);
-                Json(json!({
-                    "content": [{ "type": "text", "text": "ok" }],
-                    "stop_reason": "end_turn",
-                    "usage": { "input_tokens": 4, "output_tokens": 2 }
-                }))
-            }
-        }),
-    ))
-    .await;
-    let provider_config = ProviderRuntimeConfig {
-        headers: Default::default(),
-        id: ProviderId::parse("magpie").unwrap(),
-        route_provider: ProviderId::parse("magpie").unwrap(),
-        route_endpoint: ProviderEndpointId::default_endpoint(),
-        transport: ProviderTransportKind::AnthropicMessages,
-        base_url,
-        auth: ProviderAuthConfig {
-            source: CredentialSource::Env,
-            kind: CredentialKind::ApiKey,
-            env: Some("MAGPIE_API_KEY".into()),
-            profile: None,
-            external: None,
-            client_id: None,
-        },
-        credential: Some("magpie-app-key".into()),
-        credential_store_path: None,
-        codex_home: None,
-        originator: None,
-        reasoning_effort: None,
-        context_management: Default::default(),
-        builtin_web_search: None,
-    };
-    let provider = AnthropicProvider::from_runtime_config(
-        &provider_config,
-        "magpie-default",
-        1024,
-        Path::new("."),
-        true,
-        TEST_CLIENT_VERSION,
-    )
-    .unwrap();
-
-    provider
-        .complete_turn(ProviderTurnRequest::plain("hello", Vec::new(), Vec::new()))
-        .await
-        .unwrap();
-
-    let headers = captured_headers.lock().unwrap();
-    let headers = headers.as_ref().expect("server should capture headers");
-    assert_eq!(headers["authorization"], "Bearer magpie-app-key");
+        // Reaching the `/v1/messages` route proves the root base URL resolves
+        // to the Anthropic Messages path rather than `/v1/chat/completions`.
+        {
+            let headers = captured_headers.lock().unwrap();
+            let headers = headers
+                .as_ref()
+                .unwrap_or_else(|| panic!("case={case}: server should capture headers"));
+            assert_eq!(
+                headers
+                    .get("authorization")
+                    .map(|value| value.to_str().unwrap()),
+                expected_authorization,
+                "case={case}"
+            );
+            assert_eq!(headers["anthropic-version"], "2023-06-01", "case={case}");
+        }
+        *captured_headers.lock().unwrap() = None;
+    }
 }
 
 #[tokio::test]
@@ -341,119 +235,72 @@ async fn anthropic_request_lowers_prompt_frame_blocks_to_cache_control() {
 }
 
 #[tokio::test]
-async fn claude_code_prompt_cache_skips_cache_mimicry_without_cache_control_capability() {
-    let captured_body = Arc::new(Mutex::new(None::<serde_json::Value>));
-    let captured_body_for_server = captured_body.clone();
-    let base_url = spawn_test_server(Router::new().route(
-        "/v1/messages",
-        post(move |Json(body): Json<serde_json::Value>| {
-            let captured_body = captured_body_for_server.clone();
-            async move {
-                *captured_body.lock().unwrap() = Some(body);
-                Json(json!({
-                    "content": [{ "type": "text", "text": "ok" }],
-                    "stop_reason": "end_turn",
-                    "usage": { "input_tokens": 4, "output_tokens": 2 }
-                }))
-            }
-        }),
-    ))
-    .await;
-    let mut fixture = ProviderFixture::anthropic("anthropic-token");
-    {
-        let provider_config = &mut fixture.config;
-        provider_config.base_url = base_url;
-        provider_config.context_management.cache_strategy =
-            AnthropicCacheStrategy::ClaudeCodePromptCache;
-        provider_config
-            .context_management
-            .cache_capabilities
-            .cache_control = false;
+async fn cache_strategies_skip_cache_mimicry_without_cache_control_capability() {
+    for (case, strategy) in [
+        (
+            "claude_code_prompt_cache",
+            AnthropicCacheStrategy::ClaudeCodePromptCache,
+        ),
+        ("messages_native", AnthropicCacheStrategy::MessagesNative),
+    ] {
+        let captured_body = Arc::new(Mutex::new(None::<serde_json::Value>));
+        let captured_body_for_server = captured_body.clone();
+        let base_url = spawn_test_server(Router::new().route(
+            "/v1/messages",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let captured_body = captured_body_for_server.clone();
+                async move {
+                    *captured_body.lock().unwrap() = Some(body);
+                    Json(json!({
+                        "content": [{ "type": "text", "text": "ok" }],
+                        "stop_reason": "end_turn",
+                        "usage": { "input_tokens": 4, "output_tokens": 2 }
+                    }))
+                }
+            }),
+        ))
+        .await;
+        let mut fixture = ProviderFixture::anthropic("anthropic-token");
+        {
+            let provider_config = &mut fixture.config;
+            provider_config.base_url = base_url;
+            provider_config.context_management.cache_strategy = strategy;
+            provider_config
+                .context_management
+                .cache_capabilities
+                .cache_control = false;
+        }
+        let provider = anthropic_provider(&fixture);
+
+        provider
+            .complete_turn(provider_turn_request_with_prompt_frame())
+            .await
+            .unwrap();
+
+        let body = captured_body
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("server should capture request body");
+        // Endpoints that ignore `cache_control` get no Claude-Code mimicry:
+        // sampling stays caller-owned and no breakpoint/metadata fields ship.
+        assert!(body.get("temperature").is_none(), "case={case}");
+        assert!(body.get("metadata").is_none(), "case={case}");
+        let system = body["system"].as_array().expect("system block array");
+        assert_eq!(system.len(), 2, "case={case}");
+        assert_eq!(system[0]["text"], json!("stable system"), "case={case}");
+        assert_eq!(system[1]["text"], json!("agent context"), "case={case}");
+        let serialized = serde_json::to_string(&body).unwrap();
+        assert!(!serialized.contains("cache_control"));
+        assert!(!serialized.contains("x-anthropic-billing-header"));
+        // Context layout is preserved: the materialized context head is still
+        // stripped and replaced by the continuation placeholder.
+        assert_eq!(
+            body["messages"][0]["content"][0]["text"],
+            json!("Continue using the context above."),
+            "case={case}"
+        );
     }
-    let provider = anthropic_provider(&fixture);
-
-    provider
-        .complete_turn(provider_turn_request_with_prompt_frame())
-        .await
-        .unwrap();
-
-    let body = captured_body
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("server should capture request body");
-    // Endpoints that ignore `cache_control` get no Claude-Code mimicry:
-    // sampling stays caller-owned and no breakpoint/metadata fields ship.
-    assert!(body.get("temperature").is_none());
-    assert!(body.get("metadata").is_none());
-    let system = body["system"].as_array().expect("system block array");
-    assert_eq!(system.len(), 2);
-    assert_eq!(system[0]["text"], json!("stable system"));
-    assert_eq!(system[1]["text"], json!("agent context"));
-    let serialized = serde_json::to_string(&body).unwrap();
-    assert!(!serialized.contains("cache_control"));
-    assert!(!serialized.contains("x-anthropic-billing-header"));
-    // Context layout is preserved: the materialized context head is still
-    // stripped and replaced by the continuation placeholder.
-    assert_eq!(
-        body["messages"][0]["content"][0]["text"],
-        json!("Continue using the context above.")
-    );
-}
-
-#[tokio::test]
-async fn messages_native_skips_breakpoints_without_cache_control_capability() {
-    let captured_body = Arc::new(Mutex::new(None::<serde_json::Value>));
-    let captured_body_for_server = captured_body.clone();
-    let base_url = spawn_test_server(Router::new().route(
-        "/v1/messages",
-        post(move |Json(body): Json<serde_json::Value>| {
-            let captured_body = captured_body_for_server.clone();
-            async move {
-                *captured_body.lock().unwrap() = Some(body);
-                Json(json!({
-                    "content": [{ "type": "text", "text": "ok" }],
-                    "stop_reason": "end_turn",
-                    "usage": { "input_tokens": 4, "output_tokens": 2 }
-                }))
-            }
-        }),
-    ))
-    .await;
-    let mut fixture = ProviderFixture::anthropic("anthropic-token");
-    {
-        let provider_config = &mut fixture.config;
-        provider_config.base_url = base_url;
-        provider_config.context_management.cache_strategy = AnthropicCacheStrategy::MessagesNative;
-        provider_config
-            .context_management
-            .cache_capabilities
-            .cache_control = false;
-    }
-    let provider = anthropic_provider(&fixture);
-
-    provider
-        .complete_turn(provider_turn_request_with_prompt_frame())
-        .await
-        .unwrap();
-
-    let body = captured_body
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("server should capture request body");
-    // Breakpoint-flagged blocks still ride the system prefix as plain text;
-    // no `cache_control` ships anywhere for implicit-cache endpoints.
-    let system = body["system"].as_array().expect("system block array");
-    assert_eq!(system.len(), 2);
-    assert_eq!(system[0]["text"], json!("stable system"));
-    assert_eq!(system[1]["text"], json!("agent context"));
-    let serialized = serde_json::to_string(&body).unwrap();
-    assert!(!serialized.contains("cache_control"));
-    assert_eq!(
-        body["messages"][0]["content"][0]["text"],
-        json!("Continue using the context above.")
-    );
 }
 
 #[tokio::test]
@@ -832,67 +679,81 @@ async fn anthropic_request_emits_context_management_when_enabled() {
 
 #[tokio::test]
 async fn anthropic_response_preserves_thinking_blocks_for_round_trip() {
-    let captured_body = Arc::new(Mutex::new(None::<Value>));
-    let captured_body_for_server = captured_body.clone();
-    let base_url = spawn_test_server(Router::new().route(
-        "/v1/messages",
-        post(move |Json(body): Json<Value>| {
-            let captured_body = captured_body_for_server.clone();
-            async move {
-                *captured_body.lock().unwrap() = Some(body);
-                Json(json!({
-                    "content": [{ "type": "text", "text": "ok" }],
-                    "stop_reason": "end_turn",
-                    "usage": { "input_tokens": 4, "output_tokens": 2 }
-                }))
-            }
-        }),
-    ))
-    .await;
-    let mut fixture = ProviderFixture::anthropic("anthropic-token");
-    let anthropic = &mut fixture.config;
-    anthropic.base_url = base_url;
-    anthropic.context_management.cache_strategy = AnthropicCacheStrategy::MessagesNative;
-    let provider = anthropic_provider(&fixture);
-
-    let mut request = provider_turn_request_with_prompt_frame();
-    request.conversation.extend([
-        ConversationMessage::AssistantBlocks(vec![
+    for (case, thinking_block, expected_wire) in [
+        (
+            "thinking",
             ModelBlock::Thinking {
                 text: "I need to inspect the repository.".into(),
                 signature: "opaque-signature".into(),
             },
-            ModelBlock::ToolUse {
-                id: "tool-1".into(),
-                name: "ProbeTool".into(),
-                input: json!({ "reason": "round-trip" }),
-                kind: crate::provider::ModelToolCallKind::Function,
-                provider_data: None,
+            json!({ "type": "thinking", "thinking": "I need to inspect the repository.", "signature": "opaque-signature" }),
+        ),
+        (
+            "redacted_thinking",
+            ModelBlock::RedactedThinking {
+                data: "opaque-redacted-data".into(),
             },
-        ]),
-        ConversationMessage::UserToolResults(vec![ToolResultBlock {
-            tool_use_id: "tool-1".into(),
-            content: "probe_result=OK".into(),
-            is_error: false,
-            error: None,
-        }]),
-    ]);
+            json!({ "type": "redacted_thinking", "data": "opaque-redacted-data" }),
+        ),
+    ] {
+        let captured_body = Arc::new(Mutex::new(None::<Value>));
+        let captured_body_for_server = captured_body.clone();
+        let base_url = spawn_test_server(Router::new().route(
+            "/v1/messages",
+            post(move |Json(body): Json<Value>| {
+                let captured_body = captured_body_for_server.clone();
+                async move {
+                    *captured_body.lock().unwrap() = Some(body);
+                    Json(json!({
+                        "content": [{ "type": "text", "text": "ok" }],
+                        "stop_reason": "end_turn",
+                        "usage": { "input_tokens": 4, "output_tokens": 2 }
+                    }))
+                }
+            }),
+        ))
+        .await;
+        let mut fixture = ProviderFixture::anthropic("anthropic-token");
+        let anthropic = &mut fixture.config;
+        anthropic.base_url = base_url;
+        anthropic.context_management.cache_strategy = AnthropicCacheStrategy::MessagesNative;
+        let provider = anthropic_provider(&fixture);
 
-    provider.complete_turn(request).await.unwrap();
+        let mut request = provider_turn_request_with_prompt_frame();
+        request.conversation.extend([
+            ConversationMessage::AssistantBlocks(vec![
+                thinking_block,
+                ModelBlock::ToolUse {
+                    id: "tool-1".into(),
+                    name: "ProbeTool".into(),
+                    input: json!({ "reason": "round-trip" }),
+                    kind: crate::provider::ModelToolCallKind::Function,
+                    provider_data: None,
+                },
+            ]),
+            ConversationMessage::UserToolResults(vec![ToolResultBlock {
+                tool_use_id: "tool-1".into(),
+                content: "probe_result=OK".into(),
+                is_error: false,
+                error: None,
+            }]),
+        ]);
 
-    let body = captured_body
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("server should capture request body");
-    let assistant_content = body["messages"][1]["content"].as_array().unwrap();
-    assert_eq!(assistant_content[0]["type"], json!("thinking"));
-    assert_eq!(
-        assistant_content[0]["thinking"],
-        json!("I need to inspect the repository.")
-    );
-    assert_eq!(assistant_content[0]["signature"], json!("opaque-signature"));
-    assert_eq!(assistant_content[1]["type"], json!("tool_use"));
+        provider.complete_turn(request).await.unwrap();
+
+        let body = captured_body
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("server should capture request body");
+        let assistant_content = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(assistant_content[0], expected_wire, "case={case}");
+        assert_eq!(
+            assistant_content[1]["type"],
+            json!("tool_use"),
+            "case={case}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -948,66 +809,6 @@ async fn anthropic_response_parses_thinking_and_redacted_thinking_blocks() {
         &response.blocks[2],
         ModelBlock::ToolUse { id, name, .. } if id == "tool-1" && name == "ProbeTool"
     ));
-}
-
-#[tokio::test]
-async fn anthropic_response_preserves_redacted_thinking_blocks_for_round_trip() {
-    let captured_body = Arc::new(Mutex::new(None::<Value>));
-    let captured_body_for_server = captured_body.clone();
-    let base_url = spawn_test_server(Router::new().route(
-        "/v1/messages",
-        post(move |Json(body): Json<Value>| {
-            let captured_body = captured_body_for_server.clone();
-            async move {
-                *captured_body.lock().unwrap() = Some(body);
-                Json(json!({
-                    "content": [{ "type": "text", "text": "ok" }],
-                    "stop_reason": "end_turn",
-                    "usage": { "input_tokens": 4, "output_tokens": 2 }
-                }))
-            }
-        }),
-    ))
-    .await;
-    let mut fixture = ProviderFixture::anthropic("anthropic-token");
-    let anthropic = &mut fixture.config;
-    anthropic.base_url = base_url;
-    anthropic.context_management.cache_strategy = AnthropicCacheStrategy::MessagesNative;
-    let provider = anthropic_provider(&fixture);
-
-    let mut request = provider_turn_request_with_prompt_frame();
-    request.conversation.extend([
-        ConversationMessage::AssistantBlocks(vec![
-            ModelBlock::RedactedThinking {
-                data: "opaque-redacted-data".into(),
-            },
-            ModelBlock::ToolUse {
-                id: "tool-1".into(),
-                name: "ProbeTool".into(),
-                input: json!({ "reason": "round-trip" }),
-                kind: crate::provider::ModelToolCallKind::Function,
-                provider_data: None,
-            },
-        ]),
-        ConversationMessage::UserToolResults(vec![ToolResultBlock {
-            tool_use_id: "tool-1".into(),
-            content: "probe_result=OK".into(),
-            is_error: false,
-            error: None,
-        }]),
-    ]);
-
-    provider.complete_turn(request).await.unwrap();
-
-    let body = captured_body
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("server should capture request body");
-    let assistant_content = body["messages"][1]["content"].as_array().unwrap();
-    assert_eq!(assistant_content[0]["type"], json!("redacted_thinking"));
-    assert_eq!(assistant_content[0]["data"], json!("opaque-redacted-data"));
-    assert_eq!(assistant_content[1]["type"], json!("tool_use"));
 }
 
 #[tokio::test]
@@ -1187,16 +988,19 @@ async fn anthropic_claude_code_prompt_cache_strategy_marks_tool_results() {
 }
 
 #[tokio::test]
-async fn ollama_tool_only_round_appends_placeholder_user_text() {
-    assert_ollama_tool_result_tail_has_placeholder(false).await;
+async fn ollama_tool_result_tail_appends_placeholder_user_text() {
+    for (case, include_earlier_user_text) in [
+        ("tool_only_round", false),
+        ("tool_result_tail_with_history", true),
+    ] {
+        assert_ollama_tool_result_tail_has_placeholder(include_earlier_user_text, case).await;
+    }
 }
 
-#[tokio::test]
-async fn ollama_tool_result_tail_with_history_appends_placeholder_user_text() {
-    assert_ollama_tool_result_tail_has_placeholder(true).await;
-}
-
-async fn assert_ollama_tool_result_tail_has_placeholder(include_earlier_user_text: bool) {
+async fn assert_ollama_tool_result_tail_has_placeholder(
+    include_earlier_user_text: bool,
+    case: &str,
+) {
     let captured_body = Arc::new(Mutex::new(None::<serde_json::Value>));
     let captured_body_for_server = captured_body.clone();
     let base_url = spawn_test_server(Router::new().route(
@@ -1268,17 +1072,25 @@ async fn assert_ollama_tool_result_tail_has_placeholder(include_earlier_user_tex
         .expect("server should capture request body");
     let messages = body["messages"].as_array().unwrap();
     let last = messages.last().unwrap();
-    assert_eq!(last["role"], json!("user"));
+    assert_eq!(last["role"], json!("user"), "case={case}");
     let blocks = last["content"].as_array().unwrap();
-    assert_eq!(blocks.len(), 2);
-    assert_eq!(blocks[0]["type"], json!("tool_result"));
-    assert_eq!(blocks[0]["tool_use_id"], json!("exec-1"));
-    assert_eq!(blocks[0]["content"], json!("stdout:\na.txt\nb.txt"));
+    assert_eq!(blocks.len(), 2, "case={case}");
+    assert_eq!(blocks[0]["type"], json!("tool_result"), "case={case}");
+    assert_eq!(blocks[0]["tool_use_id"], json!("exec-1"), "case={case}");
+    assert_eq!(
+        blocks[0]["content"],
+        json!("stdout:\na.txt\nb.txt"),
+        "case={case}"
+    );
     let placeholder = blocks.last().unwrap();
-    assert_eq!(placeholder["type"], json!("text"));
-    assert_eq!(placeholder["text"], json!("(continue)"));
+    assert_eq!(placeholder["type"], json!("text"), "case={case}");
+    assert_eq!(placeholder["text"], json!("(continue)"), "case={case}");
     if include_earlier_user_text {
-        assert_eq!(messages[0]["content"][0]["text"], json!("original query"));
+        assert_eq!(
+            messages[0]["content"][0]["text"],
+            json!("original query"),
+            "case={case}"
+        );
     }
 }
 
@@ -1515,6 +1327,15 @@ async fn anthropic_optional_history_image_overflow_preserves_observation_and_cur
         bodies[0]["max_tokens"].as_u64().unwrap() > 1,
         "output allowance must also be recomputed after omitting history images"
     );
+
+    // case=without_observation: an omitted image without a prior observation
+    // must not fabricate one.
+    let (result, bodies) =
+        history_image_preflight(true, 6_144, "Only an old reference.", None).await;
+    result.unwrap();
+    let messages = bodies[0]["messages"].to_string();
+    assert!(messages.contains("Only an old reference."));
+    assert!(messages.contains("if present in this context"));
 }
 
 #[tokio::test]
@@ -1569,16 +1390,6 @@ async fn anthropic_optional_history_image_under_budget_is_unchanged() {
     let messages = bodies[0]["messages"].to_string();
     assert_eq!(messages.matches("\"type\":\"image\"").count(), 2);
     assert!(!messages.contains("Historical original images were omitted"));
-}
-
-#[tokio::test]
-async fn anthropic_optional_history_image_omission_does_not_claim_an_observation() {
-    let (result, bodies) =
-        history_image_preflight(true, 6_144, "Only an old reference.", None).await;
-    result.unwrap();
-    let messages = bodies[0]["messages"].to_string();
-    assert!(messages.contains("Only an old reference."));
-    assert!(messages.contains("if present in this context"));
 }
 
 #[tokio::test]
