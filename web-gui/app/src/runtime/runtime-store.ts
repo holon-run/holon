@@ -1,5 +1,6 @@
 import i18next from "i18next";
 import { agentAvatarResources } from "./agent-avatar-resources";
+import { nextAgentResourceReadId } from "./agent-resource-read-id";
 import {
   bootstrapProgress,
   validCreationIdentity,
@@ -574,7 +575,6 @@ const inspectorDetailInFlight = new Set<string>();
 const workItemRefreshInFlight = new Map<string, AgentResourceRequest>();
 const objectDetailInFlight = new Map<string, AgentResourceRequest>();
 const agentStateRefreshInFlight = new Map<string, AgentResourceRequest>();
-let agentResourceReadSequence = 0;
 const agentDetailRefreshInFlight = new Map<string, {
   generation: number; contextKey: string; incarnation?: number; promise: Promise<void>;
 }>();
@@ -798,7 +798,7 @@ function refreshAgentResource(
     && existing.incarnation === incarnation && !existing.signal?.aborted) return result(existing.promise);
   const request: AgentResourceRequest = {
     ...clientRequest, contextKey, incarnation, signal: options.signal,
-    sequence: ++agentResourceReadSequence, promise: Promise.resolve(),
+    sequence: nextAgentResourceReadId(), promise: Promise.resolve(),
   };
   const current = () => {
     const agent = get().bootstrap.agents.find((entry) => entry.id === agentId);
@@ -938,7 +938,7 @@ function refreshAgentObjectDetail(
     && (conversationRevision === undefined || (cached?.conversationRevision ?? -1) >= conversationRevision)) return Promise.resolve();
   const request: AgentResourceRequest = {
     ...clientRequest, contextKey, incarnation, signal: options.signal,
-    sequence: ++agentResourceReadSequence, promise: Promise.resolve(),
+    sequence: nextAgentResourceReadId(), promise: Promise.resolve(),
   };
   const current = () => objectDetailInFlight.get(key) === request && isCurrentClientRequest(request)
     && !request.signal?.aborted && agentResourceContext(get()) === contextKey
@@ -3263,7 +3263,7 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     }
     const sequence = (agentDetailRequestSequence.get(agentId) ?? 0) + 1;
     agentDetailRequestSequence.set(agentId, sequence);
-    const resourceSequence = ++agentResourceReadSequence;
+    const resourceSequence = nextAgentResourceReadId();
     const isCurrentDetailRequest = () => {
       const agent = get().bootstrap.agents.find((entry) => entry.id === agentId);
       return isCurrentClientRequest(request) && agentDetailRequestSequence.get(agentId) === sequence

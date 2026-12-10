@@ -74,6 +74,7 @@ interface AgentPageProps {
   parentTaskId?: string;
   onBackToParent?: () => void;
   sendDisabledReason?: string;
+  onStartAgent?: () => Promise<void>;
   /** Canonical conversation read-model projection; replaces the raw timeline. */
   conversation?: ConversationTimelineBundle;
   detail: AgentDetail | null;
@@ -194,12 +195,41 @@ export function resizeComposerTextarea(textarea: HTMLTextAreaElement): void {
 }
 
 
+function ComposerInputNotice({ reason, onStart }: { reason: string; onStart?: () => Promise<void> }) {
+  const { t } = useTranslation();
+  const [starting, setStarting] = useState(false);
+  const [startFailed, setStartFailed] = useState(false);
+
+  async function start() {
+    if (!onStart || starting) return;
+    setStarting(true);
+    setStartFailed(false);
+    try {
+      await onStart();
+    } catch {
+      setStartFailed(true);
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  return (
+    <div className="composer-status composer-input-notice">
+      <span role="status">{reason}</span>
+      {onStart ? <Button type="button" size="sm" variant="outline" disabled={starting}
+        onClick={() => void start()}>{t("agent.start")}</Button> : null}
+      {onStart && startFailed ? <span className="composer-start-error" role="alert">{t("agentAccess.startFailed")}</span> : null}
+    </div>
+  );
+}
+
 export function AgentPage({
   agent,
   parentAgentId,
   parentTaskId,
   onBackToParent,
   sendDisabledReason,
+  onStartAgent,
   conversation,
   detail,
   sendingPrompt,
@@ -1038,7 +1068,9 @@ export function AgentPage({
             stopping={abortingRun || !activeAgent.currentRunId}
             onStop={() => void stopCurrentRun()}
             onInterject={() => composerTextareaRef.current?.focus()} />
-          {sendDisabledReason ? <div className="composer-status" role="status">{sendDisabledReason}</div> : null}
+          {sendDisabledReason
+            ? <ComposerInputNotice reason={sendDisabledReason} onStart={onStartAgent} />
+            : null}
           {isAcpDriver && (acpSwitchFailed || (acpModelSaveError && !acpMenuVisible)) ? (
             <div className="composer-status acp-model-error">
               <span role="alert">{t(acpSwitchFailed ? "modelUi.acpSwitchFailed" : "modelUi.acpSaveFailed")}</span>

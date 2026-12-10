@@ -78,14 +78,96 @@ for (const outcome of ["ready", "degraded", "lost-job"] as const) {
     }
     expect(posted).toBe(1);
     if (outcome === "ready") {
-      await request.post(`/__e2e__/configure?session=${encodeURIComponent(session)}`, {
+      expect((await request.post(`/__e2e__/configure?session=${encodeURIComponent(session)}`, {
         data: { runtimeId: "replacement-runtime", visibilityScopeId: "replacement-scope" },
-      });
-      await request.post(`/__e2e__/disconnect-streams?session=${encodeURIComponent(session)}`);
+      })).ok()).toBe(true);
+      // Runtime replacement is discovered through the roster, not the conversation stream.
+      expect((await request.post(`/__e2e__/emit-agent?session=${encodeURIComponent(session)}`)).ok()).toBe(true);
       await expect(page.locator(".agent-creation-status")).not.toBeVisible();
     }
   });
 }
+
+test("composer follows new agent state without reopening the conversation", async ({ page, request }, info) => {
+  const session = sessionFor(info, "creation");
+  const id = "composer-feedback-agent";
+  let initializing = true;
+  let lifecycle: "stopped" | "sleeping" = "stopped";
+  let reads = 0;
+  let starts = 0;
+  await page.route(`**/api/control/agents/${id}/create`, async (route) => {
+    await request.post(`/__e2e__/configure?session=${encodeURIComponent(session)}`, {
+      data: { visibleAgentIds: ["bootstrap-agent", id] },
+    });
+    await route.fulfill({ status: 202, json: {
+      identity: { agent_id: id, incarnation: 1, status: "active" },
+      receipt: { receipt_id: "receipt-composer", agent_id: id, stage: "provisioning",
+        job_id: "job-composer", bootstrap: bootstrap("pending") },
+    } });
+  });
+  await page.route("**/api/jobs/job-composer", (route) => route.fulfill({
+    json: { job: { id: "job-composer", status: initializing ? "running" : "completed" } },
+  }));
+  await page.route(`**/api/control/agents/${id}/detail`, async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), bootstrap: bootstrap(initializing ? "pending" : "succeeded") } });
+  });
+  await page.route(`**/api/agents/${id}/state`, async (route) => {
+    const response = await route.fetch();
+    const state = await response.json();
+    state.agent.agent.status = lifecycle === "stopped" ? "stopped" : "asleep";
+    state.agent.lifecycle = lifecycle === "stopped"
+      ? { accepts_external_messages: false, operator_hint: "agent is administratively stopped; start before new prompts or wakes" }
+      : { accepts_external_messages: true };
+    await route.fulfill({ response, json: state });
+    reads++;
+  });
+  await page.route(`**/api/control/agents/${id}/control`, async (route) => {
+    expect(route.request().postDataJSON()).toEqual({ action: "start" });
+    starts++;
+    lifecycle = "sleeping";
+    await route.fulfill({ json: {} });
+  });
+  const sent: unknown[] = [];
+  await page.route(`**/api/control/agents/${id}/prompt`, async (route) => {
+    sent.push(route.request().postDataJSON());
+    await route.fulfill({ json: { message_id: "follow-up" } });
+  });
+  await page.goto("/");
+  const dialog = await openCreate(page, id);
+  await dialog.getByRole("button", { name: "Create", exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/agents/${id}/conversation\\?incarnation=1`));
+  await expect(page.getByText("Initializing", { exact: true })).toBeVisible();
+  await expect.poll(() => reads).toBeGreaterThan(1);
+  const notice = page.locator(".composer-input-notice");
+  const textarea = page.locator(".composer textarea");
+  const send = page.locator(".composer .send-button");
+  await textarea.fill("Follow-up draft");
+  await expect(notice.getByRole("status")).toHaveText("This agent cannot receive messages right now.");
+  await expect(notice.getByRole("button", { name: "Start", exact: true })).toHaveCount(0);
+  await expect(send).toBeDisabled();
+
+  lifecycle = "sleeping";
+  initializing = false;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByText("Initialization complete", { exact: true })).toBeVisible();
+  await expect(send).toBeEnabled();
+  await expect(notice).toHaveCount(0);
+
+  lifecycle = "stopped";
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(notice.getByRole("status")).toHaveText("This agent is stopped. Start it to send messages.");
+  await expect(send).toBeDisabled();
+  await expect(textarea).toHaveValue("Follow-up draft");
+  expect(sent).toEqual([]);
+
+  await notice.getByRole("button", { name: "Start", exact: true }).click();
+  await expect(notice).toHaveCount(0);
+  expect(starts).toBe(1);
+  await expect(send).toBeEnabled();
+  await send.click();
+  await expect.poll(() => sent).toEqual([expect.objectContaining({ text: "Follow-up draft", expected_incarnation: 1 })]);
+});
 
 test("200 bootstrapped navigates immediately with initialization complete", async ({ page, request }, info) => {
   const session = sessionFor(info, "creation");
