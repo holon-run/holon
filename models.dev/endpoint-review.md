@@ -9,6 +9,38 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-11 incremental review
+
+The December 11 Beijing cycle pinned the live `models.dev` payload
+(SHA-256 `6270deb88e3c06d095ba43b814dcba3527bcc269d3491b7a59a9ac1bfc65752f`,
+6,918,327 bytes, sampled **December 10, 2026 20:31 UTC**) against main
+`6248bdac9`. The pinned refresh (with `--supplement-path`) reported 10
+drafted, 60 retained, 1 removed, 139 deferred. **No route changes were
+adopted this cycle**; the single removal (`openai/gpt-realtime-2.1`,
+MissingUpstream) was rejected for the fourth consecutive cycle and the
+refresh products restored to HEAD, leaving the coverage baseline at 577
+routes.
+
+Independent evidence re-sampling (Groups A and B, 20:33–20:41 UTC,
+read-only, archived under the cycle evidence directories) confirmed:
+Alibaba Model Studio and z.ai/Zhipu Coding Plan still list glm-5.4
+(in-book since 2026-12-08, no change); Tencent TokenHub and Token Plan
+pages still list `deepseek-v4-pro` / `deepseek-v4-pro-0813` without
+retirement markers (retained, recheck next cycle); the OpenAI API index
+still lists GPT-Realtime-2.1/2.1 mini.
+
+Forward schedule updated from official pages: Tencent Token Plan document
+130060 explicitly states **Hy3 goes offline 2026-12-30**; the TokenHub model
+list (130051) no longer shows MiniMax-M2.7 while the Token Plan page keeps
+a residual 2026-11-17 removal row; GitHub Copilot's supported-models page
+records GPT-5.6 Terra retired 2026-11-16 (no in-book Copilot route is
+affected); the OpenAI Codex gpt-5.6-sol/terra picker auto-switch lands
+2026-12-23 (API-key sessions unaffected; no in-book openai-codex change);
+Kimi K2.7 Code 2027-01-07 and Moonshot K2 series end of December remain
+tracked. Mistral and Venice were unreachable again (TLS reset after
+ClientHello, fourth consecutive cycle); Vercel and the Xiaomi SPA pages
+remained JS-rendered and unclosed.
+
 ## 2026-12-10 incremental review
 
 The December 10 Beijing cycle pinned the live `models.dev` payload
