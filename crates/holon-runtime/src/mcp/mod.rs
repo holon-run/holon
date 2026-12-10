@@ -17,6 +17,7 @@ mod prompt;
 pub use prompt::invalidate_scoped_indexes;
 pub mod schema;
 pub mod subscriptions;
+mod temp_dir;
 pub mod tools;
 
 use crate::host::RuntimeHost;

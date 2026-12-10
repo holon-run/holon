@@ -1,7 +1,7 @@
 //! Host-owned MCP credential provider backed exclusively by
 //! `$HOLON_HOME/credentials.json` (never reading or writing `~/.uxc/`).
 
-use super::McpHostError;
+use super::{temp_dir, McpHostError};
 use async_trait::async_trait;
 use chrono::Utc;
 use holon_config::{
@@ -386,6 +386,7 @@ pub(crate) async fn build_connect_options_with_fingerprint(
                     .map_err(|_| McpHostError::Client(uxc_mcp::McpError::Authentication))?;
                 env_overrides.insert(key.clone(), value);
             }
+            temp_dir::configure_stdio(home_dir, installation_id, &mut env_overrides)?;
             (
                 McpEndpoint::Stdio {
                     program: program.clone(),
