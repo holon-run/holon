@@ -528,46 +528,35 @@ mod tests {
     }
 
     #[test]
-    fn observation_cache_key_includes_schema_and_generation_policy() {
+    fn observation_cache_key_contract() {
         let reference = test_visual_reference();
-
-        let key = observation_cache_key(
-            &reference,
-            "What is visible?",
-            "openai@default/gpt-5.4",
-            "config-a",
-        );
-
-        assert_eq!(key.visual_reference_id, reference.id);
-        assert_eq!(key.prompt, "What is visible?");
-        assert_eq!(key.observation_schema, "visual_observation.v1");
-        assert_eq!(key.generation_policy, "openai-compatible-image-input.v1");
-    }
-
-    #[test]
-    fn observation_cache_key_is_route_config_and_contract_aware() {
-        let reference = test_visual_reference();
-        let key =
-            observation_cache_key(&reference, "Inspect", "openai@default/vision-a", "config-a");
+        let make_key = |route, config| observation_cache_key(&reference, "Inspect", route, config);
+        let route = "openai@default/vision-a";
+        let key = make_key(route, "config-a");
         assert_eq!(
-            key,
-            observation_cache_key(&reference, "Inspect", "openai@default/vision-a", "config-a")
+            key.visual_reference_id, reference.id,
+            "case=visual_reference"
         );
-        assert_ne!(
-            key,
-            observation_cache_key(&reference, "Inspect", "openai@other/vision-a", "config-a")
+        assert_eq!(key.prompt, "Inspect", "case=prompt");
+        assert_eq!(
+            key.observation_schema, "visual_observation.v1",
+            "case=schema"
         );
-        assert_ne!(
-            key,
-            observation_cache_key(&reference, "Inspect", "openai@default/vision-b", "config-a")
+        assert_eq!(
+            key.generation_policy, "openai-compatible-image-input.v1",
+            "case=generation_policy"
         );
-        assert_ne!(
-            key,
-            observation_cache_key(&reference, "Inspect", "openai@default/vision-a", "config-b")
-        );
+        assert_eq!(key, make_key(route, "config-a"), "case=identical_inputs");
+        for (case, route, config) in [
+            ("endpoint", "openai@other/vision-a", "config-a"),
+            ("model", "openai@default/vision-b", "config-a"),
+            ("config", route, "config-b"),
+        ] {
+            assert_ne!(key, make_key(route, config), "case={case}");
+        }
         let mut older = key.clone();
         older.contract_version = "view_image.v1".to_string();
-        assert_ne!(key, older);
+        assert_ne!(key, older, "case=contract_version");
     }
 
     #[test]
@@ -629,51 +618,35 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_file_as_invalid_tool_input() {
+    fn rejects_invalid_visual_reference_inputs() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("missing.png");
+        fs::write(dir.path().join("not-image.txt"), b"hello").unwrap();
+        File::create(dir.path().join("large.png"))
+            .unwrap()
+            .set_len(MAX_IMAGE_BYTES + 1)
+            .unwrap();
+        fs::write(
+            dir.path().join("huge.png"),
+            png_header_bytes(100_000, 100_000),
+        )
+        .unwrap();
 
-        let error = crate::tool::tool_error_from_anyhow(&read_visual_reference(&path).unwrap_err());
-
-        assert_eq!(error.kind, "invalid_tool_input");
-        assert!(error.message.contains("readable local image file"));
-    }
-
-    #[test]
-    fn rejects_non_image_file() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("not-image.txt");
-        fs::write(&path, b"hello").unwrap();
-
-        let error = crate::tool::tool_error_from_anyhow(&read_visual_reference(&path).unwrap_err());
-
-        assert_eq!(error.kind, "invalid_tool_input");
-        assert!(error.message.contains("supported image file"));
-    }
-
-    #[test]
-    fn rejects_oversized_file_before_reading_contents() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("large.png");
-        let file = File::create(&path).unwrap();
-        file.set_len(MAX_IMAGE_BYTES + 1).unwrap();
-
-        let error = crate::tool::tool_error_from_anyhow(&read_visual_reference(&path).unwrap_err());
-
-        assert_eq!(error.kind, "invalid_tool_input");
-        assert!(error.message.contains("file size"));
-    }
-
-    #[test]
-    fn rejects_oversized_decoded_pixel_count() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("huge.png");
-        fs::write(&path, png_header_bytes(100_000, 100_000)).unwrap();
-
-        let error = crate::tool::tool_error_from_anyhow(&read_visual_reference(&path).unwrap_err());
-
-        assert_eq!(error.kind, "invalid_tool_input");
-        assert!(error.message.contains("pixel count"));
+        for (case, filename, expected) in [
+            ("missing_file", "missing.png", "readable local image file"),
+            ("non_image", "not-image.txt", "supported image file"),
+            ("file_size", "large.png", "file size"),
+            ("pixel_count", "huge.png", "pixel count"),
+        ] {
+            let err = read_visual_reference(&dir.path().join(filename))
+                .expect_err(&format!("case={case}: expected rejection"));
+            let error = crate::tool::tool_error_from_anyhow(&err);
+            assert_eq!(error.kind, "invalid_tool_input", "case={case}");
+            assert!(
+                error.message.contains(expected),
+                "case={case}: expected {expected:?} in {:?}",
+                error.message
+            );
+        }
     }
 
     fn png_header_bytes(width: u32, height: u32) -> Vec<u8> {

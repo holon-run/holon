@@ -327,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn source_ref_accepts_known_memory_prefixes() {
+    fn source_ref_validation_contract() {
         for source_ref in [
             "agent_memory:self",
             "workspace_profile:ws-123",
@@ -346,14 +346,13 @@ mod tests {
             "tool_execution:tool-123:batch_item:2:output",
         ] {
             assert_eq!(
-                validate_source_ref(source_ref.to_string()).unwrap(),
-                source_ref
+                validate_source_ref(source_ref.to_string())
+                    .unwrap_or_else(|err| panic!("case={source_ref}: {err}")),
+                source_ref,
+                "case={source_ref}"
             );
         }
-    }
 
-    #[test]
-    fn source_ref_rejects_paths_and_unknown_prefixes() {
         for source_ref in [
             "/Users/jolestar/.agents/skills/agentinbox/SKILL.md",
             "skill:/Users/jolestar/.agents/skills/agentinbox/SKILL.md",
@@ -373,38 +372,38 @@ mod tests {
             "tool_execution:tool-123:batch_item:2:artifact",
             "tool_execution:tool-123:artifact",
         ] {
-            let error = tool_error(validate_source_ref(source_ref.to_string()).unwrap_err());
-            assert_eq!(error.kind, "invalid_tool_input");
+            let error = tool_error(
+                validate_source_ref(source_ref.to_string())
+                    .expect_err(&format!("case={source_ref}: expected rejection")),
+            );
+            assert_eq!(error.kind, "invalid_tool_input", "case={source_ref}");
             assert_eq!(
                 error.recovery_hint.as_deref(),
-                Some("copy an available prompt source_ref verbatim, or call MemorySearch to discover a visible source_ref; use ExecCommand for workspace files or skill docs instead of MemoryGet")
+                Some("copy an available prompt source_ref verbatim, or call MemorySearch to discover a visible source_ref; use ExecCommand for workspace files or skill docs instead of MemoryGet"),
+                "case={source_ref}"
+            );
+        }
+
+        for (source_ref, expected) in [("brief:", "missing"), ("brief:abc def", "whitespace")] {
+            let error = tool_error(
+                validate_source_ref(source_ref.to_string())
+                    .expect_err(&format!("case={source_ref}: expected rejection")),
+            );
+            assert_eq!(error.kind, "invalid_tool_input", "case={source_ref}");
+            let validation_error = error
+                .details
+                .as_ref()
+                .and_then(|details| details.get("validation_error"))
+                .and_then(Value::as_str);
+            assert!(
+                validation_error.is_some_and(|message| message.contains(expected)),
+                "case={source_ref}: expected {expected:?} in {validation_error:?}"
             );
         }
     }
 
-    #[test]
-    fn source_ref_rejects_empty_suffix_and_whitespace() {
-        let empty_suffix = tool_error(validate_source_ref("brief:".to_string()).unwrap_err());
-        assert_eq!(empty_suffix.kind, "invalid_tool_input");
-        assert!(empty_suffix
-            .details
-            .as_ref()
-            .and_then(|details| details.get("validation_error"))
-            .and_then(Value::as_str)
-            .is_some_and(|message| message.contains("missing")));
-
-        let whitespace = tool_error(validate_source_ref("brief:abc def".to_string()).unwrap_err());
-        assert_eq!(whitespace.kind, "invalid_tool_input");
-        assert!(whitespace
-            .details
-            .as_ref()
-            .and_then(|details| details.get("validation_error"))
-            .and_then(Value::as_str)
-            .is_some_and(|message| message.contains("whitespace")));
-    }
-
     #[tokio::test]
-    async fn memory_get_tool_accepts_command_receipt_source_refs() {
+    async fn memory_get_dispatches_stored_source_refs() {
         let dir = tempdir().unwrap();
         let workspace = tempdir().unwrap();
         let runtime = RuntimeHandle::new(
@@ -418,84 +417,24 @@ mod tests {
         )
         .unwrap();
         let command = "python - <<'PY'\nprint('memory_get_tool_receipt_1246')\nPY";
-        runtime
-            .storage()
-            .append_tool_execution(&ToolExecutionRecord {
-                id: "tool-get-1246".into(),
-                agent_id: "default".into(),
-                work_item_id: None,
-                turn_index: 0,
-                turn_id: None,
-                tool_name: "ExecCommand".into(),
-                created_at: Utc::now(),
-                completed_at: Some(Utc::now()),
-                duration_ms: 10,
-                authority_class: AuthorityClass::OperatorInstruction,
-                status: ToolExecutionStatus::Success,
-                input: json!({
+        for (id, tool_name, input, output, summary) in [
+            (
+                "tool-get-1246",
+                "ExecCommand",
+                json!({
                     "cmd": command,
                     "workdir": "src",
                     "yield_time_ms": 1000,
                     "max_output_tokens": 1200
                 }),
-                output: json!({"exit_code": 0}),
-                summary: "command exited with status 0".into(),
-                call_binding: None,
-                invocation_surface: None,
-            })
-            .unwrap();
-
-        let result = execute(
-            &runtime,
-            "default",
-            &AuthorityClass::OperatorInstruction,
-            &json!({
-                "source_ref": "tool_execution:tool-get-1246:cmd"
-            }),
-        )
-        .await
-        .unwrap();
-        let content = result.envelope.result.unwrap()["memory"]["content"]
-            .as_str()
-            .unwrap()
-            .to_string();
-
-        assert!(content.contains("memory_get_tool_receipt_1246"));
-        assert!(content.contains("\"workdir\": \"src\""));
-        assert!(content.contains("\"yield_time_ms\": 1000"));
-        assert!(content.contains("\"max_output_tokens\": 1200"));
-    }
-
-    #[tokio::test]
-    async fn memory_get_tool_accepts_command_output_source_refs() {
-        let dir = tempdir().unwrap();
-        let workspace = tempdir().unwrap();
-        let runtime = RuntimeHandle::new(
-            "default",
-            dir.path().to_path_buf(),
-            workspace.path().to_path_buf(),
-            "http://127.0.0.1:7878".into(),
-            Arc::new(StubProvider::new("done")),
-            "default".into(),
-            ContextConfig::default(),
-        )
-        .unwrap();
-        runtime
-            .storage()
-            .append_tool_execution(&ToolExecutionRecord {
-                id: "tool-output-1246".into(),
-                agent_id: "default".into(),
-                work_item_id: None,
-                turn_index: 0,
-                turn_id: None,
-                tool_name: "ExecCommand".into(),
-                created_at: Utc::now(),
-                completed_at: Some(Utc::now()),
-                duration_ms: 10,
-                authority_class: AuthorityClass::OperatorInstruction,
-                status: ToolExecutionStatus::Success,
-                input: json!({"cmd": "printf memory_get_stdout_1246"}),
-                output: json!({
+                json!({"exit_code": 0}),
+                "command exited with status 0",
+            ),
+            (
+                "tool-output-1246",
+                "ExecCommand",
+                json!({"cmd": "printf memory_get_stdout_1246"}),
+                json!({
                     "disposition": "completed",
                     "exit_status": 0,
                     "stdout_preview": "memory_get_stdout_1246\n",
@@ -503,60 +442,13 @@ mod tests {
                     "truncated": false,
                     "artifacts": []
                 }),
-                summary: "command exited with status 0".into(),
-                call_binding: None,
-                invocation_surface: None,
-            })
-            .unwrap();
-
-        let result = execute(
-            &runtime,
-            "default",
-            &AuthorityClass::OperatorInstruction,
-            &json!({
-                "source_ref": "tool_execution:tool-output-1246:stdout"
-            }),
-        )
-        .await
-        .unwrap();
-        let content = result.envelope.result.unwrap()["memory"]["content"]
-            .as_str()
-            .unwrap()
-            .to_string();
-
-        assert_eq!(content, "memory_get_stdout_1246\n");
-    }
-
-    #[tokio::test]
-    async fn memory_get_tool_accepts_generic_tool_output_source_refs() {
-        let dir = tempdir().unwrap();
-        let workspace = tempdir().unwrap();
-        let runtime = RuntimeHandle::new(
-            "default",
-            dir.path().to_path_buf(),
-            workspace.path().to_path_buf(),
-            "http://127.0.0.1:7878".into(),
-            Arc::new(StubProvider::new("done")),
-            "default".into(),
-            ContextConfig::default(),
-        )
-        .unwrap();
-        runtime
-            .storage()
-            .append_tool_execution(&ToolExecutionRecord {
-                id: "tool-generic-get-1246".into(),
-                agent_id: "default".into(),
-                work_item_id: None,
-                turn_index: 0,
-                turn_id: None,
-                tool_name: "ViewImage".into(),
-                created_at: Utc::now(),
-                completed_at: Some(Utc::now()),
-                duration_ms: 10,
-                authority_class: AuthorityClass::OperatorInstruction,
-                status: ToolExecutionStatus::Success,
-                input: json!({"path": "fixtures/pixel.png", "prompt": "inspect"}),
-                output: json!({
+                "command exited with status 0",
+            ),
+            (
+                "tool-generic-get-1246",
+                "ViewImage",
+                json!({"path": "fixtures/pixel.png", "prompt": "inspect"}),
+                json!({
                     "envelope": {
                         "result": {
                             "visual_observation": "memory_get_generic_tool_output_1246"
@@ -564,67 +456,18 @@ mod tests {
                     },
                     "is_error": false
                 }),
-                summary: "validated image metadata".into(),
-                call_binding: None,
-                invocation_surface: None,
-            })
-            .unwrap();
-
-        let result = execute(
-            &runtime,
-            "default",
-            &AuthorityClass::OperatorInstruction,
-            &json!({
-                "source_ref": "tool_execution:tool-generic-get-1246:output"
-            }),
-        )
-        .await
-        .unwrap();
-        let content = result.envelope.result.unwrap()["memory"]["content"]
-            .as_str()
-            .unwrap()
-            .to_string();
-
-        assert!(content.contains("\"source_type\": \"tool_execution_output\""));
-        assert!(content.contains("\"tool_name\": \"ViewImage\""));
-        assert!(content.contains("memory_get_generic_tool_output_1246"));
-    }
-
-    #[tokio::test]
-    async fn memory_get_tool_accepts_exec_command_batch_top_level_output_ref() {
-        let dir = tempdir().unwrap();
-        let workspace = tempdir().unwrap();
-        let runtime = RuntimeHandle::new(
-            "default",
-            dir.path().to_path_buf(),
-            workspace.path().to_path_buf(),
-            "http://127.0.0.1:7878".into(),
-            Arc::new(StubProvider::new("done")),
-            "default".into(),
-            ContextConfig::default(),
-        )
-        .unwrap();
-        runtime
-            .storage()
-            .append_tool_execution(&ToolExecutionRecord {
-                id: "tool-batch-get-1246".into(),
-                agent_id: "default".into(),
-                work_item_id: None,
-                turn_index: 0,
-                turn_id: None,
-                tool_name: "ExecCommandBatch".into(),
-                created_at: Utc::now(),
-                completed_at: Some(Utc::now()),
-                duration_ms: 10,
-                authority_class: AuthorityClass::OperatorInstruction,
-                status: ToolExecutionStatus::Success,
-                input: json!({
+                "validated image metadata",
+            ),
+            (
+                "tool-batch-get-1246",
+                "ExecCommandBatch",
+                json!({
                     "items": [
                         {"cmd": "echo first"},
                         {"cmd": "echo second"}
                     ]
                 }),
-                output: json!({
+                json!({
                     "envelope": {
                         "result": {
                             "completed_count": 2,
@@ -637,46 +480,31 @@ mod tests {
                     },
                     "is_error": false
                 }),
-                summary: "ExecCommandBatch completed 2/2 items".into(),
-                call_binding: None,
-                invocation_surface: None,
-            })
-            .unwrap();
-
-        let result = execute(
-            &runtime,
-            "default",
-            &AuthorityClass::OperatorInstruction,
-            &json!({
-                "source_ref": "tool_execution:tool-batch-get-1246:output"
-            }),
-        )
-        .await
-        .unwrap();
-        let content = result.envelope.result.unwrap()["memory"]["content"]
-            .as_str()
-            .unwrap()
-            .to_string();
-
-        assert!(content.contains("\"tool_name\": \"ExecCommandBatch\""));
-        assert!(content.contains("memory_get_batch_first_1246"));
-        assert!(content.contains("memory_get_batch_second_1246"));
-    }
-
-    #[tokio::test]
-    async fn memory_get_tool_accepts_task_source_refs() {
-        let dir = tempdir().unwrap();
-        let workspace = tempdir().unwrap();
-        let runtime = RuntimeHandle::new(
-            "default",
-            dir.path().to_path_buf(),
-            workspace.path().to_path_buf(),
-            "http://127.0.0.1:7878".into(),
-            Arc::new(StubProvider::new("done")),
-            "default".into(),
-            ContextConfig::default(),
-        )
-        .unwrap();
+                "ExecCommandBatch completed 2/2 items",
+            ),
+        ] {
+            runtime
+                .storage()
+                .append_tool_execution(&ToolExecutionRecord {
+                    id: id.into(),
+                    agent_id: "default".into(),
+                    work_item_id: None,
+                    turn_index: 0,
+                    turn_id: None,
+                    tool_name: tool_name.into(),
+                    created_at: Utc::now(),
+                    completed_at: Some(Utc::now()),
+                    duration_ms: 10,
+                    authority_class: AuthorityClass::OperatorInstruction,
+                    status: ToolExecutionStatus::Success,
+                    input,
+                    output,
+                    summary: summary.into(),
+                    call_binding: None,
+                    invocation_surface: None,
+                })
+                .unwrap();
+        }
 
         runtime
             .storage()
@@ -695,25 +523,79 @@ mod tests {
             })
             .unwrap();
 
-        let result = execute(
-            &runtime,
-            "default",
-            &AuthorityClass::OperatorInstruction,
-            &json!({
-                "source_ref": "task:task-get-1246"
-            }),
-        )
-        .await
-        .unwrap();
-        let content = result.envelope.result.unwrap()["memory"]["content"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        enum Expected<'a> {
+            Exact(&'a str),
+            Contains(&'a [&'a str]),
+        }
 
-        assert!(content.contains("task_id: task-get-1246"));
-        assert!(content.contains("summary: task get memory source ref"));
-        assert!(content.contains("cmd: echo task-get-1246"));
-        assert!(content.contains("work_item_id: wi-get-1246"));
+        for (source_ref, expected) in [
+            (
+                "tool_execution:tool-get-1246:cmd",
+                Expected::Contains(&[
+                    "memory_get_tool_receipt_1246",
+                    "\"workdir\": \"src\"",
+                    "\"yield_time_ms\": 1000",
+                    "\"max_output_tokens\": 1200",
+                ]),
+            ),
+            (
+                "tool_execution:tool-output-1246:stdout",
+                Expected::Exact("memory_get_stdout_1246\n"),
+            ),
+            (
+                "tool_execution:tool-generic-get-1246:output",
+                Expected::Contains(&[
+                    "\"source_type\": \"tool_execution_output\"",
+                    "\"tool_name\": \"ViewImage\"",
+                    "memory_get_generic_tool_output_1246",
+                ]),
+            ),
+            (
+                "tool_execution:tool-batch-get-1246:output",
+                Expected::Contains(&[
+                    "\"tool_name\": \"ExecCommandBatch\"",
+                    "memory_get_batch_first_1246",
+                    "memory_get_batch_second_1246",
+                ]),
+            ),
+            (
+                "task:task-get-1246",
+                Expected::Contains(&[
+                    "task_id: task-get-1246",
+                    "summary: task get memory source ref",
+                    "cmd: echo task-get-1246",
+                    "work_item_id: wi-get-1246",
+                ]),
+            ),
+        ] {
+            let result = execute(
+                &runtime,
+                "default",
+                &AuthorityClass::OperatorInstruction,
+                &json!({"source_ref": source_ref}),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("case={source_ref}: {err}"));
+            let result = result
+                .envelope
+                .result
+                .unwrap_or_else(|| panic!("case={source_ref}: missing result"));
+            let content = result["memory"]["content"]
+                .as_str()
+                .unwrap_or_else(|| panic!("case={source_ref}: missing memory content"));
+
+            match expected {
+                Expected::Exact(expected) => assert_eq!(content, expected, "case={source_ref}"),
+                Expected::Contains(fragments) => {
+                    for fragment in fragments {
+                        assert!(
+                            content.contains(fragment),
+                            "case={source_ref}: missing {fragment:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]

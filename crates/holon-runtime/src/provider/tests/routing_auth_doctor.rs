@@ -620,80 +620,54 @@ async fn openai_codex_provider_fails_when_streamed_output_item_count_exceeds_lim
 
 #[tokio::test]
 async fn openai_codex_provider_fails_if_done_arrives_before_terminal_response() {
-    async fn handler(Json(_body): Json<Value>) -> impl IntoResponse {
-        (
-            [(header::CONTENT_TYPE, "text/event-stream")],
-            concat!(
-                "event: response.created\n",
-                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
-                "data: [DONE]\n\n",
-            ),
-        )
-    }
-
-    let router = Router::new().route("/codex/responses", post(handler));
-    let server = spawn_test_server(router).await;
-
-    let fixture = test_config("openai-codex/gpt-5.4", &[], None, None, true);
-    let mut config = fixture.config.clone();
-    config
-        .providers
-        .get_mut(&ProviderId::openai_codex())
-        .unwrap()
-        .base_url = server;
-
-    let provider = OpenAiCodexProvider::from_config(&config, "gpt-5.4").unwrap();
-    let err = provider
-        .complete_turn(provider_turn_request())
-        .await
-        .err()
-        .expect("done before terminal response should fail");
-
-    let classification = classify_provider_error(&err);
-    assert_eq!(classification.kind, ProviderFailureKind::InvalidResponse);
-    assert_eq!(classification.disposition, RetryDisposition::FailFast);
-    assert!(err
-        .to_string()
-        .contains("[DONE] observed before terminal response"));
-}
-
-#[tokio::test]
-async fn openai_codex_provider_fails_if_done_arrives_at_eof_before_terminal_response() {
-    async fn handler(Json(_body): Json<Value>) -> impl IntoResponse {
-        (
-            [(header::CONTENT_TYPE, "text/event-stream")],
-            concat!(
+    for (case, trailing_blank_line) in [("blank_line", "\n"), ("eof", "")] {
+        let handler = move |Json(_body): Json<Value>| async move {
+            let body = concat!(
                 "event: response.created\n",
                 "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
                 "data: [DONE]\n",
-            ),
-        )
+            );
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                format!("{body}{trailing_blank_line}"),
+            )
+        };
+        let router = Router::new().route("/codex/responses", post(handler));
+        let server = spawn_test_server(router).await;
+
+        let fixture = test_config("openai-codex/gpt-5.4", &[], None, None, true);
+        let mut config = fixture.config.clone();
+        config
+            .providers
+            .get_mut(&ProviderId::openai_codex())
+            .unwrap()
+            .base_url = server;
+
+        let provider = OpenAiCodexProvider::from_config(&config, "gpt-5.4").unwrap();
+        let err = provider
+            .complete_turn(provider_turn_request())
+            .await
+            .expect_err(&format!(
+                "case={case}: done before terminal response should fail"
+            ));
+
+        let classification = classify_provider_error(&err);
+        assert_eq!(
+            classification.kind,
+            ProviderFailureKind::InvalidResponse,
+            "case={case}: {err}"
+        );
+        assert_eq!(
+            classification.disposition,
+            RetryDisposition::FailFast,
+            "case={case}: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("[DONE] observed before terminal response"),
+            "case={case}: {err}"
+        );
     }
-
-    let router = Router::new().route("/codex/responses", post(handler));
-    let server = spawn_test_server(router).await;
-
-    let fixture = test_config("openai-codex/gpt-5.4", &[], None, None, true);
-    let mut config = fixture.config.clone();
-    config
-        .providers
-        .get_mut(&ProviderId::openai_codex())
-        .unwrap()
-        .base_url = server;
-
-    let provider = OpenAiCodexProvider::from_config(&config, "gpt-5.4").unwrap();
-    let err = provider
-        .complete_turn(provider_turn_request())
-        .await
-        .err()
-        .expect("done at EOF before terminal response should fail");
-
-    let classification = classify_provider_error(&err);
-    assert_eq!(classification.kind, ProviderFailureKind::InvalidResponse);
-    assert_eq!(classification.disposition, RetryDisposition::FailFast);
-    assert!(err
-        .to_string()
-        .contains("[DONE] observed before terminal response"));
 }
 
 #[tokio::test]
