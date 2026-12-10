@@ -1765,19 +1765,16 @@ async fn serve(
             // until initialization succeeds, so business dispatch remains
             // blocked for not-yet-ready agents.
             runtime_service.set_startup_phase(RuntimeStartupPhase::Reconciling);
-            let queue_failure = startup.observe_sync("check_startup_queue", || {
-                host.runtime_db().check_startup_queue()
-            })?;
-            let recovery = if let Some(failure) = queue_failure {
-                Err(failure)
-            } else {
-                match host.recover_startup_deferred_observed(&startup).await {
-                    Ok((_, dispatch)) => Ok(dispatch),
-                    Err(error) => {
-                        match holon::runtime_db::RuntimeDb::startup_queue_recovery_failure(&error) {
-                            Some(failure) => Err(failure),
-                            None => return Err(error),
-                        }
+            // #5036: structural queue schema damage already failed startup
+            // before the listener bound, so only a startup-recovery queue
+            // compare-and-set rejection with a confirmed rollback can reach
+            // the degraded management route below.
+            let recovery = match host.recover_startup_deferred_observed(&startup).await {
+                Ok((_, dispatch)) => Ok(dispatch),
+                Err(error) => {
+                    match holon::runtime_db::RuntimeDb::startup_queue_recovery_failure(&error) {
+                        Some(failure) => Err(failure),
+                        None => return Err(error),
                     }
                 }
             };

@@ -1301,16 +1301,6 @@ impl RuntimeHost {
                 "could not open or migrate the runtime database during storage preparation"
             );
         })?;
-        if let Some(startup) = startup {
-            if let Some(failure) = runtime_db.check_startup_queue()? {
-                tracing::warn!(
-                    startup_id = %startup.startup_id,
-                    ?failure,
-                    "deferring queue failure to the daemon management listener"
-                );
-                return Ok(());
-            }
-        }
         // Pre-server preparation targets the *resolved* default agent. A fresh
         // install has no agent yet, so there is nothing to prepare for the
         // configured fallback id: doing so would seed runtime/index rows for a

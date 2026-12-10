@@ -53,12 +53,14 @@ pub enum RuntimeStartupPhase {
     Ready,
 }
 
-/// Evidence available when startup cannot safely use the durable queue.
+/// Evidence available when startup cannot safely complete a durable queue
+/// recovery write: a startup queue compare-and-set was rejected by a
+/// constraint and its transaction was confirmed rolled back. External
+/// structural damage to the queue schema fails startup before listening and
+/// is never reported through this value.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeStartupQueueFailure {
-    SharedQueueSchemaUnavailable,
-    QueueReadFailedUnknownScope,
     QueueRecoveryWriteFailedUnknownScope,
 }
 
