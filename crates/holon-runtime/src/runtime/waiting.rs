@@ -377,7 +377,7 @@ impl RuntimeHandle {
         reason: String,
         recheck_after_ms: Option<u64>,
     ) -> Result<WaitForRegistrationOutcome> {
-        let _admission = self.execution_admission_lease()?;
+        let _admission = self.execution_admission_lease_async().await?;
         for attempt in 0..3 {
             let mut mutation = self.begin_mutation().await?;
             match mutation
@@ -441,7 +441,7 @@ impl RuntimeHandle {
         reason: String,
         recheck_after_ms: Option<u64>,
     ) -> Result<PrepareWaitForOutcome> {
-        let _admission = self.execution_admission_lease()?;
+        let _admission = self.execution_admission_lease_async().await?;
         self.prepare_wait_for_outcome_with_id(
             agent_id,
             work_item_id,

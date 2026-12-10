@@ -107,14 +107,21 @@ impl TaskWorktreeSettlementRepository<'_> {
 
     /// A cleanup outcome does not release the fenced child incarnation.
     pub(crate) fn has_for_child(&self, child_id: &str, child_incarnation: u64) -> Result<bool> {
-        self.db.with_read(|conn| {
-            Ok(conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM task_worktree_settlements
-                               WHERE child_id = ?1 AND child_incarnation = ?2)",
-                params![child_id, child_incarnation],
-                |row| row.get(0),
-            )?)
-        })
+        self.db
+            .with_read(|conn| has_for_child_on(conn, child_id, child_incarnation))
+    }
+
+    pub(crate) async fn has_for_child_async(
+        &self,
+        child_id: &str,
+        child_incarnation: u64,
+    ) -> Result<bool> {
+        let child_id = child_id.to_owned();
+        self.db
+            .with_read_async_labeled("task_worktree_admission", move |conn| {
+                has_for_child_on(conn, &child_id, child_incarnation)
+            })
+            .await
     }
 
     /// Transfer the exact child projection into its caller's cleanup lease.
@@ -264,6 +271,15 @@ impl TaskWorktreeSettlementBinding {
         );
         Ok(())
     }
+}
+
+fn has_for_child_on(conn: &Connection, child_id: &str, child_incarnation: u64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_worktree_settlements
+                       WHERE child_id = ?1 AND child_incarnation = ?2)",
+        params![child_id, child_incarnation],
+        |row| row.get(0),
+    )?)
 }
 
 fn find_by_parent_task_on(

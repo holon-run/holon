@@ -184,14 +184,34 @@ impl super::RuntimeHandle {
     pub(crate) fn strong_handle_count(&self) -> usize {
         Arc::strong_count(&self.inner)
     }
-    pub(crate) fn execution_admission_lease(&self) -> Result<ExecutionLease> {
+    // For immutable resident snapshots only: no mutation, execution, or
+    // preparation may proceed under this lease alone.
+    pub(super) fn resident_snapshot_lease(&self) -> Result<ExecutionLease> {
         if self.inner.shutdown_requested.load(Ordering::Acquire) {
             return Err(closed_error());
         }
-        let lease = self.inner.execution_admission.lease()?;
+        self.inner.execution_admission.lease()
+    }
+
+    pub(crate) fn execution_admission_lease(&self) -> Result<ExecutionLease> {
         // Take the lease before checking the durable fence: if the check wins
         // the race, retirement must still account for this admitted work.
+        let lease = self.resident_snapshot_lease()?;
         if self.task_worktree_admission_closed()? {
+            return Err(closed_error());
+        }
+        Ok(lease)
+    }
+
+    pub(super) async fn execution_admission_lease_async(&self) -> Result<ExecutionLease> {
+        let lease = self.resident_snapshot_lease()?;
+        if self
+            .inner
+            .runtime_db
+            .task_worktree_settlements()
+            .has_for_child_async(self.instance_agent_id(), self.instance_incarnation())
+            .await?
+        {
             return Err(closed_error());
         }
         Ok(lease)

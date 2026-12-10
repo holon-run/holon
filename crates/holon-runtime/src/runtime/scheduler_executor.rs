@@ -1164,16 +1164,18 @@ impl<'a> SchedulerDecisionExecutor<'a> {
     pub(super) fn poll_with_waiting_replies<'b>(
         &'b self,
         waiting: &'b mut WaitingReplyQueue,
-    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<RunLoopPoll>> + Send + 'b>>
-    {
-        Box::pin(self.poll_inner(waiting))
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<RunLoopPoll>> + Send + 'b>> {
+        // Keep the terminal result out of the scheduler's deep transition
+        // future. The final gate inside the mutation reservation still applies.
+        match self.runtime.task_worktree_admission_closed() {
+            Ok(false) => Box::pin(self.poll_inner(waiting)),
+            Ok(true) => Box::pin(std::future::ready(Ok(RunLoopPoll::Shutdown))),
+            Err(error) => Box::pin(std::future::ready(Err(error))),
+        }
     }
 
     async fn poll_inner(&self, waiting: &mut WaitingReplyQueue) -> Result<RunLoopPoll> {
         let started_at = std::time::Instant::now();
-        if self.runtime.task_worktree_admission_closed()? {
-            return Ok(RunLoopPoll::Shutdown);
-        }
         self.reconcile_stale_run_projection(StaleRunProjectionBoundary::RunLoopPoll)
             .await?;
         self.runtime.reconcile_context_budget_stops().await?;
