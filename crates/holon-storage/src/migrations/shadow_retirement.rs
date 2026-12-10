@@ -9,6 +9,30 @@ use std::{
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Cold index failures reported by the runtime reclaim callback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum V133IndexValidationError {
+    #[error("existing object is not an index on the expected table")]
+    WrongIndexTarget,
+    #[error("existing index does not match the expected key")]
+    WrongIndexKey,
+    #[error("missing expected columns in index target")]
+    MissingTargetColumns,
+    #[error("index target columns do not use BINARY collation")]
+    WrongTargetCollation,
+}
+
+impl V133IndexValidationError {
+    fn reason_code(self) -> &'static str {
+        match self {
+            Self::WrongIndexTarget => "wrong_index_target",
+            Self::WrongIndexKey => "wrong_index_key",
+            Self::MissingTargetColumns => "missing_target_columns",
+            Self::WrongTargetCollation => "wrong_target_collation",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Stage {
     phase: &'static str,
@@ -116,8 +140,17 @@ impl V133Progress {
         }
     }
 
-    fn fail(&self, rollback: &'static str) {
+    fn fail(&self, rollback: &'static str, error: &anyhow::Error) {
         let stage = self.stage.lock().unwrap().clone();
+        let reason_code = error
+            .downcast_ref::<V133IndexValidationError>()
+            .map(|error| error.reason_code());
+        // SQLite messages can include SQL or record content; only log its numeric code.
+        let sqlite_extended_code = error.chain().find_map(|cause| {
+            cause
+                .downcast_ref::<rusqlite::ffi::Error>()
+                .map(|error| error.extended_code)
+        });
         tracing::error!(
             migration_version = SHADOW_QUALIFICATION_RETIREMENT_VERSION,
             migration_name = RETIRE_SHADOW_QUALIFICATION_TABLES_NAME,
@@ -129,6 +162,8 @@ impl V133Progress {
             duration_ms = self.started.elapsed().as_millis(),
             processed_candidates = stage.processed,
             reclaimed_rows = stage.reclaimed,
+            reason_code,
+            sqlite_extended_code,
             rollback,
             "v133 migration failed; check the migration ledger and retry from the last committed version"
         );
@@ -179,7 +214,7 @@ pub(super) fn apply(
             Ok(())
         }
         Err((error, rollback)) => {
-            progress.fail(rollback);
+            progress.fail(rollback, &error);
             Err(error)
         }
     }
@@ -321,14 +356,19 @@ mod tests {
             .find(|m| m.version == SHADOW_QUALIFICATION_RETIREMENT_VERSION)
             .unwrap();
         tracing::dispatcher::with_default(&dispatch, || {
-            apply_migration(&mut db, migration, |_, step| {
+            let error = apply_migration(&mut db, migration, |tx, step| {
                 let RuntimeBackfill::RetireShadowQualificationTables(progress) = step else {
                     unreachable!();
                 };
                 progress.object("cold_check_index", "input_native_known_birth");
-                bail!("injected migration failure");
+                tx.execute_batch(
+                    "CREATE TABLE synthetic_probe(private_fixture_token CHECK(private_fixture_token > 0));
+                     INSERT INTO synthetic_probe VALUES(-1);",
+                )?;
+                Ok(())
             })
             .unwrap_err();
+            assert!(format!("{error:#}").contains("private_fixture_token"));
         });
         let logs = log.contents();
         let failure = logs
@@ -339,11 +379,37 @@ mod tests {
             "rollback=\"confirmed\"",
             "phase=\"cold_check_index\"",
             "object=\"input_native_known_birth\"",
+            "sqlite_extended_code=275",
             "retry from the last committed version",
         ] {
             assert!(failure.contains(field), "{field}: {failure}");
         }
+        assert!(!logs.contains("private_fixture_token"), "{logs}");
         assert!(!logs.contains("committed=true"), "{logs}");
         Ok(())
+    }
+
+    #[test]
+    fn index_failure_logs_distinct_safe_reason_codes() {
+        use V133IndexValidationError::{WrongIndexKey, WrongIndexTarget};
+
+        for (error, code) in [
+            (WrongIndexTarget, "wrong_index_target"),
+            (WrongIndexKey, "wrong_index_key"),
+        ] {
+            let (log, dispatch) = Log::capture();
+            tracing::dispatcher::with_default(&dispatch, || {
+                let progress = V133Progress::new(Instant::now());
+                progress.object("cold_check_index", "input_native_known_birth");
+                progress.fail(
+                    "confirmed",
+                    &anyhow::Error::new(error).context("private_context"),
+                );
+            });
+            let logs = log.contents();
+            assert!(logs.contains(&format!("reason_code=\"{code}\"")), "{logs}");
+            assert!(!logs.contains("private_context"), "{logs}");
+            assert!(!logs.contains("sqlite_extended_code"), "{logs}");
+        }
     }
 }

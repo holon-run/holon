@@ -2,7 +2,7 @@
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use holon_storage::episode_continuity::bytes_digest;
-use holon_storage::migrations::V133Progress;
+use holon_storage::migrations::{V133IndexValidationError, V133Progress};
 use rusqlite::{params, OptionalExtension, Transaction};
 
 use super::input_evidence_ownership_upgrade::{validate_canonical, Fingerprint, TABLES};
@@ -936,7 +936,7 @@ fn ensure_cold_reclaim_index_tx(
     if let Some((kind, owner)) = owner {
         ensure!(
             kind == "index" && owner == table,
-            "existing object is not an index on the expected table"
+            V133IndexValidationError::WrongIndexTarget
         );
         let expected_index: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_index_list(?1,'main')
@@ -948,10 +948,7 @@ fn ensure_cold_reclaim_index_tx(
             params![table, index],
             |row| row.get(0),
         )?;
-        ensure!(
-            expected_index,
-            "existing index does not match the expected key"
-        );
+        ensure!(expected_index, V133IndexValidationError::WrongIndexKey);
         return Ok(());
     }
     let expected_columns: bool = tx.query_row(
@@ -963,7 +960,10 @@ fn ensure_cold_reclaim_index_tx(
         params![table, birth],
         |row| row.get(0),
     )?;
-    ensure!(expected_columns, "missing expected columns in index target");
+    ensure!(
+        expected_columns,
+        V133IndexValidationError::MissingTargetColumns
+    );
     progress.object("cold_create_index", index);
     // Restore the released definition, not an additional migration-only index.
     tx.execute(
@@ -978,7 +978,7 @@ fn ensure_cold_reclaim_index_tx(
     )?;
     ensure!(
         binary_columns,
-        "index target columns do not use BINARY collation"
+        V133IndexValidationError::WrongTargetCollation
     );
     Ok(())
 }

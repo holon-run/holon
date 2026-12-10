@@ -32,7 +32,7 @@ use holon_domain::{
 mod history;
 mod shadow_retirement;
 pub use history::{FIRST_FEATURE_VERSION, LAST_FEATURE_VERSION};
-pub use shadow_retirement::V133Progress;
+pub use shadow_retirement::{V133IndexValidationError, V133Progress};
 
 pub struct Migration {
     pub version: i64,

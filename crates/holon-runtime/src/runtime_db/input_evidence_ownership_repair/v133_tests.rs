@@ -422,10 +422,12 @@ fn v133_restores_missing_indexes_only_when_cold_branch_applies() -> Result<()> {
 
 #[test]
 fn v133_incompatible_indexes_fail_closed_and_rollback_index_repair() -> Result<()> {
-    for ddl in [
-        "CREATE INDEX input_native_known_birth ON input_query_birth_cursors(agent_id)",
-        "CREATE INDEX input_native_known_birth ON input_query_birth_members(agent_id)",
-        "CREATE INDEX input_native_known_birth ON input_query_birth_members(family,record_id) WHERE birth_seq>0",
+    use V133IndexValidationError::{WrongIndexKey, WrongIndexTarget};
+
+    for (ddl, reason) in [
+        ("CREATE INDEX input_native_known_birth ON input_query_birth_cursors(agent_id)", WrongIndexTarget),
+        ("CREATE INDEX input_native_known_birth ON input_query_birth_members(agent_id)", WrongIndexKey),
+        ("CREATE INDEX input_native_known_birth ON input_query_birth_members(family,record_id) WHERE birth_seq>0", WrongIndexKey),
     ] {
         let mut db = Connection::open_in_memory()?;
         seed_v132_cold_fixture(&mut db)?;
@@ -436,6 +438,11 @@ fn v133_incompatible_indexes_fail_closed_and_rollback_index_repair() -> Result<(
         let error = migrate_through(&mut db, 133).unwrap_err();
         assert!(
             format!("{error:#}").contains("v133 cold reclaim index input_native_known_birth"),
+            "{ddl}: {error:#}"
+        );
+        assert_eq!(
+            error.downcast_ref::<V133IndexValidationError>(),
+            Some(&reason),
             "{ddl}: {error:#}"
         );
         assert_eq!(ownership_snapshot(&db)?, before);
