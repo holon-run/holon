@@ -531,69 +531,102 @@ fn media_discovery_keeps_capability_when_credentials_are_missing() {
 }
 
 #[test]
-fn resolved_provider_models_includes_codex_astra_contract() {
-    let fixture = test_config(Some("openai-key"));
-    let models = resolved_provider_models(&fixture, "openai-codex");
-    let astra = models
-        .iter()
-        .find(|entry| entry.model_ref == "openai-codex@default/gpt-6-astra")
-        .expect("Codex Astra model entry");
+fn resolved_provider_models_includes_codex_reasoning_contract_models() {
+    struct CodexContractCase {
+        case: &'static str,
+        model_ref: &'static str,
+        id: &'static str,
+        parallel_tool_calls: Option<bool>,
+        agent_turn: Option<bool>,
+    }
 
-    assert_eq!(astra.provider, "openai-codex");
-    assert_eq!(astra.id, "gpt-6-astra");
-    assert_eq!(astra.metadata_source, "built_in_catalog");
-    assert_eq!(astra.policy.context_window_tokens, Some(272_000));
-    assert!(astra.policy.capabilities.parallel_tool_calls);
-    assert!(astra.policy.capabilities.image_input);
-    assert!(astra.policy.capabilities.image_generation);
-    assert!(astra.policy.capabilities.interactive_exec);
-    assert!(astra.policy.capabilities.supports_reasoning);
-    assert_eq!(
-        astra.policy.reasoning_effort_options,
-        vec!["low", "medium", "high", "xhigh", "max"]
-    );
-    let reasoning_effort = astra
-        .parameter_contracts
-        .iter()
-        .find(|parameter| parameter.name == "reasoning_effort")
-        .expect("resolved reasoning effort contract");
-    assert_eq!(
-        reasoning_effort.allowed_values,
-        vec!["low", "medium", "high", "xhigh", "max"]
-    );
-}
+    let cases = [
+        CodexContractCase {
+            case: "astra",
+            model_ref: "openai-codex@default/gpt-6-astra",
+            id: "gpt-6-astra",
+            parallel_tool_calls: Some(true),
+            agent_turn: None,
+        },
+        CodexContractCase {
+            case: "sol",
+            model_ref: "openai-codex@default/gpt-6-sol",
+            id: "gpt-6-sol",
+            parallel_tool_calls: None,
+            agent_turn: Some(true),
+        },
+    ];
 
-#[test]
-fn resolved_provider_models_includes_codex_sol_contract() {
-    let fixture = test_config(Some("openai-key"));
-    let models = resolved_provider_models(&fixture, "openai-codex");
-    let sol = models
-        .iter()
-        .find(|entry| entry.model_ref == "openai-codex@default/gpt-6-sol")
-        .expect("Codex Sol model entry");
+    for CodexContractCase {
+        case,
+        model_ref,
+        id,
+        parallel_tool_calls,
+        agent_turn,
+    } in cases
+    {
+        let fixture = test_config(Some("openai-key"));
+        let models = resolved_provider_models(&fixture, "openai-codex");
+        let entry = models
+            .iter()
+            .find(|entry| entry.model_ref == model_ref)
+            .unwrap_or_else(|| panic!("case={}: Codex model entry", case));
 
-    assert_eq!(sol.provider, "openai-codex");
-    assert_eq!(sol.id, "gpt-6-sol");
-    assert_eq!(sol.metadata_source, "built_in_catalog");
-    assert_eq!(sol.policy.context_window_tokens, Some(272_000));
-    assert!(sol.policy.capabilities.agent_turn);
-    assert!(sol.policy.capabilities.image_input);
-    assert!(sol.policy.capabilities.image_generation);
-    assert!(sol.policy.capabilities.interactive_exec);
-    assert!(sol.policy.capabilities.supports_reasoning);
-    assert_eq!(
-        sol.policy.reasoning_effort_options,
-        vec!["low", "medium", "high", "xhigh", "max"]
-    );
-    let reasoning_effort = sol
-        .parameter_contracts
-        .iter()
-        .find(|parameter| parameter.name == "reasoning_effort")
-        .expect("resolved reasoning effort contract");
-    assert_eq!(
-        reasoning_effort.allowed_values,
-        vec!["low", "medium", "high", "xhigh", "max"]
-    );
+        assert_eq!(entry.provider, "openai-codex", "case={case}: provider");
+        assert_eq!(entry.id, id, "case={case}: id");
+        assert_eq!(
+            entry.metadata_source, "built_in_catalog",
+            "case={case}: metadata_source"
+        );
+        assert_eq!(
+            entry.policy.context_window_tokens,
+            Some(272_000),
+            "case={case}: context_window_tokens"
+        );
+        if let Some(expected) = parallel_tool_calls {
+            assert_eq!(
+                entry.policy.capabilities.parallel_tool_calls, expected,
+                "case={case}: parallel_tool_calls"
+            );
+        }
+        if let Some(expected) = agent_turn {
+            assert_eq!(
+                entry.policy.capabilities.agent_turn, expected,
+                "case={case}: agent_turn"
+            );
+        }
+        assert!(
+            entry.policy.capabilities.image_input,
+            "case={case}: image_input"
+        );
+        assert!(
+            entry.policy.capabilities.image_generation,
+            "case={case}: image_generation"
+        );
+        assert!(
+            entry.policy.capabilities.interactive_exec,
+            "case={case}: interactive_exec"
+        );
+        assert!(
+            entry.policy.capabilities.supports_reasoning,
+            "case={case}: supports_reasoning"
+        );
+        assert_eq!(
+            entry.policy.reasoning_effort_options,
+            vec!["low", "medium", "high", "xhigh", "max"],
+            "case={case}: reasoning_effort_options"
+        );
+        let reasoning_effort = entry
+            .parameter_contracts
+            .iter()
+            .find(|parameter| parameter.name == "reasoning_effort")
+            .unwrap_or_else(|| panic!("case={}: reasoning effort contract", case));
+        assert_eq!(
+            reasoning_effort.allowed_values,
+            vec!["low", "medium", "high", "xhigh", "max"],
+            "case={case}: allowed_values"
+        );
+    }
 }
 
 #[test]
