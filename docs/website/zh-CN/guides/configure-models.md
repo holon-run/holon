@@ -315,6 +315,22 @@ holon config set providers.tencent-tokenhub.endpoints.messages.auth.kind api_key
 
 默认协议遵循 Anthropic Messages > OpenAI Responses > OpenAI Chat Completions：只要模型有 Messages 路由，`tencent-tokenhub/<model>` 即解析到 `messages` 端点；`tencent-tokenhub@default/<model>` 仍显式指向 Chat。
 
+### 场景七：本地运行 llama.cpp
+
+内置 `llamacpp` provider 默认指向 `http://127.0.0.1:9931`。请自行使用 `--port 9931` 启动 `llama-server`，或将 `providers.llamacpp.base_url` 设为它当前监听的地址。默认情况下，Holon 向 `POST /v1/messages` 发送推理请求，不需要 API key。
+
+即使配置了该 provider，Holon 也不会在启动时探测 llama.cpp。指定 provider 的 doctor 检查会读取 `GET /v1/models`，但不会更新发现缓存，也不会测试推理或工具调用。请对 `llamacpp` 执行定向刷新以更新缓存，再使用服务端返回的 ID 选择路由：
+
+```bash
+# 仅在 llama-server 使用其他地址（例如 8080 端口）时需要。
+holon config set providers.llamacpp.base_url http://127.0.0.1:8080
+holon config providers doctor llamacpp
+holon config models refresh --provider llamacpp
+holon config set model.default 'llamacpp@default/<model-id>'
+```
+
+如果你此前已将 `llamacpp` 用作自定义 provider 名称，Holon 会保留你显式配置的 transport 与 base URL，但不再在后台自动发现其模型。对于内置发现路由和指定 provider 的 doctor 检查，请使用不带查询串或片段（fragment）的直接 base URL；它们不会跟随重定向。
+
 ## 常见排障与诊断
 
 - **本地 Ollama 连接失败（Connection Refused）**：

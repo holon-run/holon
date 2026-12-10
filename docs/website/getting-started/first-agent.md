@@ -99,25 +99,43 @@ Each install method updates within its own channel and does not overwrite anothe
 - **`Holon.app` (macOS)**: updates itself via Sparkle against stable releases using the runtime bundled inside `Contents/Resources/bin/holon`. CLI updates never modify the app bundle, so the app and the CLI can report different versions while talking to the same daemon.
 
 **Upgrading a large runtime database:** When an upgrade changes the runtime
-database schema, the first start runs the schema migration and any one-time
+database schema, the first start runs schema migrations and any one-time
 backfill of historical input evidence (messages, turns, tool executions,
-briefs, transcripts, and execution-protocol records) in a single transaction
-before the daemon serves requests. Historical evidence that cannot be proven is
-marked degraded rather than aborting the upgrade. Runtime databases in the tens
-of gigabytes can take hours on first start, so schedule a maintenance
-window for the upgrade. Before upgrading, stop the daemon and back up
-`$HOLON_HOME` (`~/.holon` by default). After starting the new version, follow
-progress with `holon daemon logs` and do not interrupt the first start, because
-an interrupted migration rolls back and repeats on the next start.
+briefs, transcripts, and execution-protocol records) before the daemon serves
+requests; evidence that cannot be proven is marked degraded rather than aborting
+the upgrade. Each migration step commits as it finishes, so an interrupted step
+rolls back and retries on the next start while completed steps stay applied. In
+release smoke testing, migrating a runtime database of about 100 GB with about
+1.61 million current input-evidence rows did not finish after more than 24
+hours; one migration step alone ran for more than 14 hours without completing.
+Plan a maintenance window at that scale: the daemon does not serve requests
+until migration finishes, and disk throughput significantly affects duration.
 
-With the daemon stopped, run `holon daemon validate-startup` before starting the
-new version. It opens the existing runtime database in read-only mode and checks
-whether the new binary can start, exiting with code `22` when a schema
-migration is required. To apply the upgrade during the maintenance window
-instead of on first start, run `holon daemon validate-startup --migrate` while
-the daemon is stopped; it applies the pending migrations and backfills, after
-which you can start the daemon. Other offline CLI inspection commands do not
-migrate an existing schema; they fail with an upgrade hint instead.
+- **Before upgrading:** Stop the daemon and copy `$HOLON_HOME` (`~/.holon` by
+  default) to a separate location. At minimum, copy the runtime database
+  (`state/runtime.sqlite` by default) together with its `-wal` and `-shm`
+  sidecar files. Confirm you have enough disk space for both that copy and the
+  automatic pre-upgrade backup, and keep the previous binary or note how to
+  reinstall it. Before modifying an existing schema, the new binary writes a
+  verified backup next to the database at
+  `state/runtime.sqlite.schema-upgrade.<timestamp>.bak` and keeps the 3 most
+  recent backups. Because that backup sits on the same disk as the database, it
+  does not replace your own copy.
+- **Check and migrate:** With the daemon stopped, run
+  `holon daemon validate-startup` before starting the new version. It opens the
+  existing runtime database in read-only mode and checks whether the new binary
+  can start, exiting with code `22` when a schema migration is required. To
+  apply the upgrade during the maintenance window instead of on first start, run
+  `holon daemon validate-startup --migrate` while the daemon is stopped; it
+  applies pending migrations and backfills, after which you can start the
+  daemon. Other offline CLI inspection commands do not implicitly migrate an
+  existing schema; they fail with an upgrade hint instead.
+- **Monitoring:** `holon daemon logs` shows which migration starts and when it
+  finishes, but does not show row-level progress. Long-running steps can look
+  idle; do not interrupt them.
+- **Rolling back:** Stop the daemon, restore your pre-upgrade backup, and run
+  the previous binary. An older binary cannot open a database whose schema is
+  newer than it supports, so replacing the binary alone is not a rollback.
 
 <a id="step-5-configure-models"></a>
 <a id="recommended-quick-setup-with-holon-onboard"></a>

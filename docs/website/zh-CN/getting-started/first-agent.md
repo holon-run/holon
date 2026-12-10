@@ -88,9 +88,12 @@ holon --help
 - **`install.sh`**：重新运行脚本即可更新到最新稳定版，或传入 `--version vX.Y.Z` 固定版本。
 - **`Holon.app`（macOS）**：通过 Sparkle 跟踪稳定版自更新，运行时自带在 `Contents/Resources/bin/holon`。CLI 升级不会改动应用包内的二进制，因此应用与 CLI 显示的版本号可能不同，但两者连接的仍是同一个守护进程。
 
-**升级大型运行时数据库：** 如果一次升级改变了运行时数据库的 schema，新版本首次启动会在守护进程开始处理请求之前，在单个事务内执行 schema 迁移及历史 input evidence（messages、turns、tool executions、briefs、transcripts 和 execution-protocol records）的一次性回填。无法证明的历史 evidence 会被标记为 degraded，而不是中止升级。数十 GB 的运行时数据库在首次启动时可能耗时数小时，请为升级预留维护窗口。升级前请停止守护进程并备份 `$HOLON_HOME`（默认 `~/.holon`）。启动新版本后，用 `holon daemon logs` 观察进度，不要中断首次启动；中断的迁移会回滚，并在下次启动时重新执行。
+**升级大型运行时数据库：** 如果一次升级改变了运行时数据库的 schema，新版本首次启动会在守护进程开始处理请求之前，执行 schema 迁移及一次性历史 input evidence（messages、turns、tool executions、briefs、transcripts 和 execution-protocol records）回填；无法证明的证据会标记为 degraded，而不是中止升级。每个迁移步骤完成后即提交：某一步被中断时，只有该步骤会回滚并在下次启动时重试，此前已完成的步骤保持已应用状态。在发布冒烟测试中，约 100 GB、约 161 万条当前 input-evidence 记录的运行时数据库迁移超过 24 小时仍未完成；其中单个迁移步骤单独运行超过 14 小时仍未结束。请按这一量级预留维护窗口：迁移完成前守护进程不会处理请求，磁盘吞吐也会显著影响耗时。
 
-在守护进程停止时，启动新版本前请先运行 `holon daemon validate-startup`。它会以只读方式打开现有运行时数据库，检查新二进制能否启动，并在需要 schema 迁移时以退出码 `22` 退出。如果希望在维护窗口内完成升级而非等到首次启动时执行，可在守护进程停止时运行 `holon daemon validate-startup --migrate`；它会先应用待处理的迁移与回填，完成后即可启动守护进程。其他离线 CLI 查询命令不会迁移已有 schema，而是直接失败并给出升级提示。
+- **升级前准备：** 停止守护进程，把 `$HOLON_HOME`（默认 `~/.holon`）复制到其他位置；至少复制运行时数据库（默认 `state/runtime.sqlite`）及其 `-wal`/`-shm` sidecar 文件。确认磁盘有足够空间同时容纳该副本和自动升级前备份，并保留旧版二进制或记下如何重装上一版本。新版二进制在修改已有 schema 之前，会在数据库旁生成经过校验的备份 `state/runtime.sqlite.schema-upgrade.<timestamp>.bak`，并保留最新 3 份。该备份与数据库同盘，不能替代你自己的副本。
+- **检查与迁移：** 在守护进程停止时，启动新版本前请先运行 `holon daemon validate-startup`。它会以只读方式打开现有运行时数据库，检查新二进制能否启动，并在需要 schema 迁移时以退出码 `22` 退出。如果希望在维护窗口内完成升级而非等到首次启动时执行，可在守护进程停止时运行 `holon daemon validate-startup --migrate`；它会先应用待处理的迁移与回填，完成后即可启动守护进程。其他离线 CLI 查询命令不会隐式迁移已有 schema，而是直接失败并给出升级提示。
+- **观察进度：** `holon daemon logs` 会显示哪个迁移开始、何时结束，但不显示行级进度；长时间步骤看起来可能像停滞，请不要中断。
+- **回滚：** 停止守护进程，恢复升级前备份，运行旧版二进制。旧版二进制无法打开 schema 比它支持版本更新的数据库，只替换二进制不算回滚。
 
 <a id="step-5-configure-models"></a>
 <a id="recommended-quick-setup-with-holon-onboard"></a>
