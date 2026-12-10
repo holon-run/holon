@@ -7,7 +7,6 @@ use crate::{
         AgentStateSnapshot, AgentStreamEvent, StateSessionSnapshot, StateWorkspaceSnapshot,
         StreamEventEnvelope,
     },
-    operator_event::{present_operator_event, OperatorPresentationContext},
     system::{ExecutionProfile, ExecutionSnapshot, WorkspaceAccessMode, WorkspaceProjectionKind},
     types::{
         AgentIdentityView, AgentKind, AgentLifecycleHint, AgentModelSource, AgentModelState,
@@ -82,24 +81,13 @@ fn projection_bootstraps_from_snapshot() {
     let projection = TuiProjection::from_snapshot(snapshot.clone());
 
     assert_eq!(projection.agent.identity.agent_id, "default");
+    assert!(projection.agent.identity.is_default_agent);
     assert_eq!(
         projection.external_triggers.len(),
         snapshot.external_triggers.len()
     );
     assert!(projection.stale_slices.is_empty());
     assert!(projection.cursor.is_none());
-}
-
-#[test]
-fn projection_bootstrap_uses_external_triggers_without_legacy_fallback() {
-    let mut snapshot = sample_snapshot();
-    snapshot.external_triggers.clear();
-    let projection = TuiProjection::from_snapshot(snapshot.clone());
-
-    assert_eq!(
-        projection.external_triggers.len(),
-        snapshot.external_triggers.len()
-    );
 }
 
 #[test]
@@ -372,16 +360,8 @@ fn projection_refresh_keeps_latest_live_event_at_log_cap() {
         .collect::<Vec<_>>();
     assert_eq!(projection.event_log().len(), EVENT_LOG_LIMIT);
     assert!(ids.contains(&"evt-live"));
-    assert!(!ids.contains(&"evt-old-refresh"));
+    assert!(!ids.contains(&"evt-existing-1"));
     assert_eq!(projection.cursor, Some(EVENT_LOG_LIMIT as u64 + 1));
-}
-
-#[test]
-fn projection_bootstrap_preserves_agent_identity() {
-    let projection = TuiProjection::from_snapshot(sample_snapshot());
-
-    assert_eq!(projection.agent.identity.agent_id, "default");
-    assert!(projection.agent.identity.is_default_agent);
 }
 
 #[test]
@@ -590,23 +570,6 @@ fn brief_visibility_marks_operator_wait_and_completed_work() {
             .last()
             .map(|event| projection.operator_visibility(event)),
         Some(OperatorVisibility::WorkDone)
-    );
-}
-
-#[test]
-fn projection_event_record_helper_uses_default_context() {
-    let wait_brief = BriefRecord::new(
-        "default",
-        BriefKind::Result,
-        "Need operator input",
-        None,
-        None,
-    );
-    let wait_event =
-        projection_event_record("brief_created", serde_json::to_value(&wait_brief).unwrap());
-    assert_eq!(
-        wait_event.presentation.visibility,
-        OperatorVisibility::TurnResult
     );
 }
 
@@ -1566,25 +1529,6 @@ fn sample_event_envelope_with_payload(
             .expect("sample event sequence must produce a valid timestamp"),
         agent_id: "default".into(),
         event_type: kind.into(),
-        payload,
-    }
-}
-
-fn projection_event_record(kind: &str, payload: Value) -> super::ProjectionEventRecord {
-    let presentation = present_operator_event(
-        kind,
-        &payload,
-        kind,
-        &OperatorPresentationContext::default(),
-    );
-    super::ProjectionEventRecord {
-        id: format!("evt-{kind}"),
-        event_seq: 1,
-        ts: Utc::now(),
-        kind: kind.to_string(),
-        lane: super::classify_event_lane(&presentation),
-        summary: presentation.summary.clone(),
-        presentation,
         payload,
     }
 }

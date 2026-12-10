@@ -44,7 +44,7 @@ fn is_visible_at() {
 }
 
 #[test]
-fn command_render_level_4() {
+fn command_render_level_cases() {
     let item = PresentationItem::CommandExecuted {
         status: CommandStatus::Completed,
         cmd_preview: "cargo test --lib".into(),
@@ -56,27 +56,14 @@ fn command_render_level_4() {
         full_stderr: None,
         error_message: None,
     };
+
     let cells = item.render(4);
     assert_eq!(cells.len(), 1);
     assert!(cells[0].body.contains("cargo test --lib"));
     assert!(cells[0].body.contains("2.3s"));
     assert!(!cells[0].body.contains("5 passed"));
     assert!(!cells[0].body.contains("running 5 tests"));
-}
 
-#[test]
-fn command_render_level_5() {
-    let item = PresentationItem::CommandExecuted {
-        status: CommandStatus::Completed,
-        cmd_preview: "cargo test --lib".into(),
-        task_id: None,
-        duration_ms: Some(2300),
-        exit_code: Some(0),
-        stdout_summary: "5 passed".into(),
-        full_stdout: Some("running 5 tests\ntest result: ok".into()),
-        full_stderr: None,
-        error_message: None,
-    };
     let cells = item.render(5);
     assert_eq!(cells.len(), 1);
     assert!(cells[0].body.contains("running 5 tests"));
@@ -125,7 +112,7 @@ fn command_render_promoted_level_4() {
 }
 
 #[test]
-fn file_change_render_level_4() {
+fn file_change_render_level_cases() {
     let item = PresentationItem::FileChange {
         path: "src/foo.rs".into(),
         action: FileAction::Modified,
@@ -139,28 +126,13 @@ fn file_change_render_level_4() {
         }],
         full_diff: Some("@@ -12,5 +12,7 @@\n-old\n+new".into()),
     };
+
     let cells = item.render(4);
     assert_eq!(cells.len(), 1);
     assert!(cells[0].body.contains("M src/foo.rs"));
     assert!(cells[0].body.contains("(+2, -1)"));
     assert!(!cells[0].body.contains("@@"));
-}
 
-#[test]
-fn file_change_render_level_5() {
-    let item = PresentationItem::FileChange {
-        path: "src/foo.rs".into(),
-        action: FileAction::Modified,
-        hunks: vec![HunkSummary {
-            old_start: 12,
-            old_count: 5,
-            new_start: 12,
-            new_count: 7,
-            added_count: 2,
-            removed_count: 1,
-        }],
-        full_diff: Some("@@ -12,5 +12,7 @@\n-old\n+new".into()),
-    };
     let cells = item.render(5);
     assert_eq!(cells.len(), 1);
     assert!(cells[0].body.contains("M src/foo.rs"));
@@ -481,95 +453,70 @@ fn reducer_standalone_tool_executed_becomes_command() {
 
 #[test]
 fn reducer_suppresses_successful_work_item_tool_bookkeeping() {
-    let event = make_event(
-        "tool_executed",
-        "Updated work item: UpdateWorkItem",
-        json!({
-            "tool_name": "UpdateWorkItem",
-            "status": "success",
-            "summary": "updated work item"
-        }),
-    );
-
-    let mut reducer = PresentationReducer::new();
-    let items = reducer.reduce(
-        &[event],
-        &BriefTextLookup(&std::collections::BTreeMap::new()),
-    );
-
-    assert!(items.is_empty());
-}
-
-#[test]
-fn reducer_suppresses_successful_pick_work_item_tool_bookkeeping() {
-    let event = make_event(
-        "tool_executed",
-        "Picked work item: PickWorkItem",
-        json!({
-            "tool_name": "PickWorkItem",
-            "status": "success",
-            "summary": "picked work item"
-        }),
-    );
-
-    let mut reducer = PresentationReducer::new();
-    let items = reducer.reduce(
-        &[event],
-        &BriefTextLookup(&std::collections::BTreeMap::new()),
-    );
-
-    assert!(items.is_empty());
-}
-
-#[test]
-fn reducer_keeps_error_status_work_item_tool_bookkeeping() {
-    let event = make_event(
-        "tool_executed",
-        "UpdateWorkItem error validation_failed: missing work item",
-        json!({
-            "tool_name": "UpdateWorkItem",
-            "status": "error",
-            "error": "missing work item"
-        }),
-    );
-
-    let mut reducer = PresentationReducer::new();
-    let items = reducer.reduce(
-        &[event],
-        &BriefTextLookup(&std::collections::BTreeMap::new()),
-    );
-
-    assert_eq!(items.len(), 1);
-    match &items[0].item {
-        PresentationItem::ToolAction { .. } => {}
-        other => panic!("expected ToolAction, got {:?}", other),
+    let cases = [
+        (
+            "update_work_item",
+            "Updated work item: UpdateWorkItem",
+            "UpdateWorkItem",
+            "updated work item",
+        ),
+        (
+            "pick_work_item",
+            "Picked work item: PickWorkItem",
+            "PickWorkItem",
+            "picked work item",
+        ),
+    ];
+    for (case, summary, tool_name, text) in cases {
+        let event = make_event(
+            "tool_executed",
+            summary,
+            json!({ "tool_name": tool_name, "status": "success", "summary": text }),
+        );
+        assert!(
+            reduce_events(&[event]).is_empty(),
+            "case={case}: successful bookkeeping must be suppressed"
+        );
     }
 }
 
 #[test]
-fn reducer_keeps_failed_work_item_tool_bookkeeping() {
-    let event = make_event(
-        "tool_execution_failed",
-        "Update work item failed: missing work item",
-        json!({
-            "tool_name": "UpdateWorkItem",
-            "error": "missing work item"
-        }),
-    );
-
-    let mut reducer = PresentationReducer::new();
-    let items = reducer.reduce(
-        &[event],
-        &BriefTextLookup(&std::collections::BTreeMap::new()),
-    );
-
-    assert_eq!(items.len(), 1);
-    match &items[0].item {
-        PresentationItem::ToolAction { summary } => {
-            assert!(summary.contains("Update work item failed"));
+fn reducer_keeps_non_success_work_item_tool_bookkeeping() {
+    let cases = [
+        (
+            "error_status_kept",
+            make_event(
+                "tool_executed",
+                "UpdateWorkItem error validation_failed: missing work item",
+                json!({ "tool_name": "UpdateWorkItem", "status": "error", "error": "missing work item" }),
+            ),
+            "missing work item",
+        ),
+        (
+            "failed_event_kept",
+            make_event(
+                "tool_execution_failed",
+                "Update work item failed: missing work item",
+                json!({ "tool_name": "UpdateWorkItem", "error": "missing work item" }),
+            ),
+            "Update work item failed",
+        ),
+    ];
+    for (case, event, expected_summary) in cases {
+        let items = reduce_events(&[event]);
+        assert_eq!(items.len(), 1, "case={case}");
+        match &items[0].item {
+            PresentationItem::ToolAction { summary } => {
+                assert!(summary.contains(expected_summary), "case={case}");
+            }
+            other => panic!("case={case}: expected ToolAction, got {:?}", other),
         }
-        other => panic!("expected ToolAction, got {:?}", other),
     }
+}
+
+fn reduce_events(events: &[ProjectionEventRecord]) -> Vec<TimedItem> {
+    let mut reducer = PresentationReducer::new();
+    reducer.reduce(events, &BriefTextLookup(&std::collections::BTreeMap::new()))
 }
 
 #[test]
@@ -1232,125 +1179,125 @@ fn reducer_keeps_non_resuming_callback_as_debug_detail() {
 }
 
 #[test]
-fn reducer_brief_created_uses_brief_text_without_event_label() {
-    let brief = BriefRecord::new(
+fn reducer_brief_created_cases() {
+    let result_brief = BriefRecord::new(
         "default",
         BriefKind::Result,
         "completed the task",
         None,
         None,
     );
-    let event = make_event("brief_created", "Brief: completed the task", json!(brief));
-
-    let mut reducer = PresentationReducer::new();
-    let items = reducer.reduce(
-        &[event],
-        &BriefTextLookup(&std::collections::BTreeMap::new()),
-    );
-
-    assert_eq!(items.len(), 1);
-    match &items[0].item {
-        PresentationItem::AssistantResult { body, outcome, .. } => {
-            assert_eq!(body, "completed the task");
-            assert_eq!(*outcome, Outcome::Success);
-            assert!(!body.contains("Brief:"));
-        }
-        other => panic!("expected AssistantResult, got {:?}", other),
-    }
-}
-
-#[test]
-fn reducer_brief_created_resolves_transcript_backed_text() {
-    let mut brief = BriefRecord::new("default", BriefKind::Result, "preview only", None, None);
-    brief.content_source = crate::types::BriefContentSource::TranscriptEntry {
+    let mut transcript_brief =
+        BriefRecord::new("default", BriefKind::Result, "preview only", None, None);
+    transcript_brief.content_source = crate::types::BriefContentSource::TranscriptEntry {
         entry_id: "transcript-entry-1".into(),
         relation: crate::types::BriefContentSourceRelation::DerivedFrom,
     };
-    let event = make_event("brief_created", "Brief: preview only", json!(brief));
-    let brief_texts = std::collections::BTreeMap::from([(
-        "transcript-entry-1".to_string(),
-        "resolved presentation body sentinel_2107".to_string(),
-    )]);
-
-    let mut reducer = PresentationReducer::new();
-    let items = reducer.reduce(&[event], &BriefTextLookup(&brief_texts));
-
-    assert_eq!(items.len(), 1);
-    match &items[0].item {
-        PresentationItem::AssistantResult { body, outcome, .. } => {
-            assert_eq!(body, "resolved presentation body sentinel_2107");
-            assert_eq!(*outcome, Outcome::Success);
-        }
-        other => panic!("expected AssistantResult, got {:?}", other),
-    }
-}
-
-#[test]
-fn reducer_brief_created_uses_lightweight_summary() {
-    let event = make_event(
-        "brief_created",
-        "Brief created",
-        json!({
-            "brief_id": "brief-1",
-            "agent_id": "default",
-            "workspace_id": "agent_home",
-            "kind": "result",
-            "created_at": "2026-01-01T00:00:00Z",
-            "content_char_count": 22
-        }),
+    let failure_brief = BriefRecord::new(
+        "default",
+        BriefKind::Failure,
+        "provider transport failed",
+        None,
+        None,
     );
-
-    let mut reducer = PresentationReducer::new();
-    let items = reducer.reduce(
-        &[event],
-        &BriefTextLookup(&std::collections::BTreeMap::new()),
-    );
-
-    assert_eq!(items.len(), 1);
-    match &items[0].item {
-        PresentationItem::AssistantResult {
-            brief_id,
-            body,
-            outcome,
-        } => {
-            assert_eq!(brief_id.as_deref(), Some("brief-1"));
-            assert_eq!(body, "Result brief (22 chars)");
-            assert_eq!(*outcome, Outcome::Success);
+    let cases = [
+        (
+            "uses_brief_text_without_event_label",
+            make_event(
+                "brief_created",
+                "Brief: completed the task",
+                json!(result_brief),
+            ),
+            std::collections::BTreeMap::new(),
+            "completed the task",
+            Outcome::Success,
+        ),
+        (
+            "resolves_transcript_backed_text",
+            make_event(
+                "brief_created",
+                "Brief: preview only",
+                json!(transcript_brief),
+            ),
+            std::collections::BTreeMap::from([(
+                "transcript-entry-1".to_string(),
+                "resolved presentation body sentinel_2107".to_string(),
+            )]),
+            "resolved presentation body sentinel_2107",
+            Outcome::Success,
+        ),
+        (
+            "uses_lightweight_summary",
+            make_event(
+                "brief_created",
+                "Brief created",
+                json!({
+                    "brief_id": "brief-1",
+                    "agent_id": "default",
+                    "workspace_id": "agent_home",
+                    "kind": "result",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "content_char_count": 22
+                }),
+            ),
+            std::collections::BTreeMap::new(),
+            "Result brief (22 chars)",
+            Outcome::Success,
+        ),
+        (
+            "resolves_inline_audit_text",
+            make_event(
+                "brief_created",
+                "Brief created",
+                json!({
+                    "brief_id": "brief-inline-1",
+                    "agent_id": "default",
+                    "workspace_id": "agent_home",
+                    "kind": "result",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "content_source": { "kind": "inline" },
+                    "content_char_count": 31
+                }),
+            ),
+            std::collections::BTreeMap::from([(
+                "brief-inline-1".to_string(),
+                "resolved inline body sentinel_8429".to_string(),
+            )]),
+            "resolved inline body sentinel_8429",
+            Outcome::Success,
+        ),
+        (
+            "failure_preserves_failure_outcome",
+            make_event(
+                "brief_created",
+                "Brief: provider transport failed",
+                json!(failure_brief),
+            ),
+            std::collections::BTreeMap::new(),
+            "provider transport failed",
+            Outcome::Failure,
+        ),
+    ];
+    for (case, event, brief_texts, expected_body, expected_outcome) in cases {
+        let mut reducer = PresentationReducer::new();
+        let items = reducer.reduce(&[event], &BriefTextLookup(&brief_texts));
+        assert_eq!(items.len(), 1, "case={case}");
+        match &items[0].item {
+            PresentationItem::AssistantResult {
+                brief_id,
+                body,
+                outcome,
+                ..
+            } => {
+                assert_eq!(body, expected_body, "case={case}");
+                assert_eq!(*outcome, expected_outcome, "case={case}");
+                assert!(!body.contains("Brief:"), "case={case}");
+                if case == "uses_lightweight_summary" {
+                    assert_eq!(brief_id.as_deref(), Some("brief-1"), "case={case}");
+                }
+            }
+            other => panic!("case={case}: expected AssistantResult, got {:?}", other),
         }
-        other => panic!("expected AssistantResult, got {:?}", other),
-    }
-}
-
-#[test]
-fn reducer_brief_created_resolves_inline_audit_text() {
-    let event = make_event(
-        "brief_created",
-        "Brief created",
-        json!({
-            "brief_id": "brief-inline-1",
-            "agent_id": "default",
-            "workspace_id": "agent_home",
-            "kind": "result",
-            "created_at": "2026-01-01T00:00:00Z",
-            "content_source": { "kind": "inline" },
-            "content_char_count": 31
-        }),
-    );
-    let brief_texts = std::collections::BTreeMap::from([(
-        "brief-inline-1".to_string(),
-        "resolved inline body sentinel_8429".to_string(),
-    )]);
-
-    let mut reducer = PresentationReducer::new();
-    let items = reducer.reduce(&[event], &BriefTextLookup(&brief_texts));
-
-    assert_eq!(items.len(), 1);
-    match &items[0].item {
-        PresentationItem::AssistantResult { body, outcome, .. } => {
-            assert_eq!(body, "resolved inline body sentinel_8429");
-            assert_eq!(*outcome, Outcome::Success);
-        }
-        other => panic!("expected AssistantResult, got {:?}", other),
     }
 }
 
@@ -1728,37 +1675,6 @@ fn reducer_downgrades_sleep_tool_to_debug_internal_transition() {
             assert!(!items[0].item.render(5).is_empty());
         }
         other => panic!("expected InternalTransition, got {:?}", other),
-    }
-}
-
-#[test]
-fn reducer_failure_brief_preserves_failure_outcome() {
-    let brief = BriefRecord::new(
-        "default",
-        BriefKind::Failure,
-        "provider transport failed",
-        None,
-        None,
-    );
-    let event = make_event(
-        "brief_created",
-        "Brief: provider transport failed",
-        json!(brief),
-    );
-
-    let mut reducer = PresentationReducer::new();
-    let items = reducer.reduce(
-        &[event],
-        &BriefTextLookup(&std::collections::BTreeMap::new()),
-    );
-
-    assert_eq!(items.len(), 1);
-    match &items[0].item {
-        PresentationItem::AssistantResult { body, outcome, .. } => {
-            assert_eq!(body, "provider transport failed");
-            assert_eq!(*outcome, Outcome::Failure);
-        }
-        other => panic!("expected AssistantResult, got {:?}", other),
     }
 }
 

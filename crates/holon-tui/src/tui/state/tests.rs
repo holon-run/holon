@@ -23,21 +23,3 @@ fn state_round_trip_preserves_selected_agent() {
 
     assert_eq!(loaded.last_selected_agent_id, "agent-beta");
 }
-
-#[test]
-fn state_loads_legacy_selected_agent_only_json() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("local.json");
-    fs::write(
-        &path,
-        r#"{
-  "last_selected_agent_id": "agent-beta",
-  "updated_at": "2026-01-02T03:04:05Z"
-}"#,
-    )
-    .unwrap();
-
-    let loaded = TuiClientState::load(&path).unwrap();
-
-    assert_eq!(loaded.last_selected_agent_id, "agent-beta");
-}

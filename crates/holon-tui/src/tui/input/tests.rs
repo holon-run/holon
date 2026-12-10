@@ -9,11 +9,31 @@ use serde_json::json;
 use std::time::Instant;
 
 #[test]
-fn parses_plain_chat_submission() {
-    assert_eq!(
-        parse_composer_submission("hello world").unwrap(),
-        Some(ComposerSubmission::Chat("hello world".into()))
-    );
+fn parse_composer_submission_routes_chat_submissions() {
+    let cases = [
+        ("plain_chat", "hello world", "hello world"),
+        ("escaped_slash_prefixed_chat", "//hello", "/hello"),
+        ("slash_display_is_not_a_command", "/display", "/display"),
+        ("unknown_slash_submits_as_chat", "/unknown", "/unknown"),
+        (
+            "slash_interrupt_submits_as_chat",
+            "/interrupt",
+            "/interrupt",
+        ),
+        ("slash_path_submits_as_chat", "/tmp/file", "/tmp/file"),
+        (
+            "slash_absolute_path_submits_as_chat",
+            "/Users/example/project",
+            "/Users/example/project",
+        ),
+    ];
+    for (case, input, expected_chat) in cases {
+        assert_eq!(
+            parse_composer_submission(input).unwrap(),
+            Some(ComposerSubmission::Chat(expected_chat.into())),
+            "case={case}"
+        );
+    }
 }
 
 #[test]
@@ -37,31 +57,19 @@ fn parses_skill_catalog_entries_from_response() {
 }
 
 #[test]
-fn escapes_slash_prefixed_chat() {
-    assert_eq!(
-        parse_composer_submission("//hello").unwrap(),
-        Some(ComposerSubmission::Chat("/hello".into()))
-    );
-}
-
-#[test]
-fn paste_newline_heuristic_does_not_intercept_slash_commands() {
-    assert!(!should_treat_enter_as_paste_newline_state(
-        "/skills",
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        1,
-        Some(Instant::now()),
-    ));
-}
-
-#[test]
-fn paste_newline_heuristic_still_applies_to_plain_text_bursts() {
-    assert!(should_treat_enter_as_paste_newline_state(
-        "hello",
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        1,
-        Some(Instant::now()),
-    ));
+fn paste_newline_heuristic_cases() {
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let cases = [
+        ("slash_commands_not_intercepted", "/skills", false),
+        ("plain_text_bursts_intercepted", "hello", true),
+    ];
+    for (case, buffer, expected) in cases {
+        assert_eq!(
+            should_treat_enter_as_paste_newline_state(buffer, enter, 1, Some(Instant::now())),
+            expected,
+            "case={case}"
+        );
+    }
 }
 
 #[test]
@@ -164,47 +172,53 @@ fn parses_safe_slash_commands() {
 }
 
 #[test]
-fn slash_only_shows_helpful_empty_command_error() {
-    let err = parse_composer_submission("/").unwrap_err();
-    assert!(err.to_string().contains("empty slash command; use /help"));
-}
-
-#[test]
-fn slash_commands_reject_arguments() {
-    let err = parse_composer_submission("/help extra").unwrap_err();
-    assert!(err.to_string().contains("does not accept arguments"));
-}
-
-#[test]
-fn slash_commands_require_arguments_for_agent() {
-    let err = parse_composer_submission("/agent").unwrap_err();
-    assert!(err.to_string().contains("requires a subcommand"));
-}
-
-#[test]
-fn slash_display_is_not_a_command() {
-    assert_eq!(
-        parse_composer_submission("/display").unwrap(),
-        Some(ComposerSubmission::Chat("/display".into()))
-    );
-}
-
-#[test]
-fn slash_commands_reject_too_many_arguments() {
-    let err = parse_composer_submission("/agent default extra").unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("unknown /agent subcommand 'default'"));
-    let err = parse_composer_submission("/agent start default extra").unwrap_err();
-    assert!(err.to_string().contains("accepts at most one agent id"));
-    let err = parse_composer_submission("/agent switch").unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("switch expects exactly one agent id"));
-    let err = parse_composer_submission("/agent create").unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("create expects exactly one agent name"));
+fn parse_composer_submission_rejects_invalid_slash_commands() {
+    let cases = [
+        ("empty_slash_command", "/", "empty slash command; use /help"),
+        (
+            "no_argument_command_rejects_arguments",
+            "/help extra",
+            "does not accept arguments",
+        ),
+        (
+            "agent_requires_subcommand",
+            "/agent",
+            "requires a subcommand",
+        ),
+        (
+            "agent_unknown_subcommand",
+            "/agent default extra",
+            "unknown /agent subcommand 'default'",
+        ),
+        (
+            "agent_accepts_at_most_one_agent_id",
+            "/agent start default extra",
+            "accepts at most one agent id",
+        ),
+        (
+            "agent_switch_expects_exactly_one_id",
+            "/agent switch",
+            "switch expects exactly one agent id",
+        ),
+        (
+            "agent_create_expects_exactly_one_name",
+            "/agent create",
+            "create expects exactly one agent name",
+        ),
+        (
+            "multiline_submission_rejected",
+            "/help\nmore",
+            "slash commands must be submitted on a single line",
+        ),
+    ];
+    for (case, input, expected_error) in cases {
+        let err = parse_composer_submission(input)
+            .expect_err(&format!("case={case}: expected rejection of '{input}'"));
+        assert!(
+            err.to_string().contains(expected_error),
+            "case={case}: error '{err}' does not contain '{expected_error}'"
+        );
+    }
 }
 
 #[test]
@@ -282,75 +296,62 @@ fn agent_slash_delete_action_parses() {
 }
 
 #[test]
-fn unknown_slash_inputs_submit_as_chat() {
-    assert_eq!(
-        parse_composer_submission("/unknown").unwrap(),
-        Some(ComposerSubmission::Chat("/unknown".into()))
+fn slash_prompt_activation_cases() {
+    let cases = [
+        ("lists_candidates_for_prefix", "/de", true),
+        ("ignores_escaped_slash_chat", "//hello", false),
+    ];
+    for (case, buffer, active) in cases {
+        let lines = slash_prompt_lines(buffer);
+        assert_eq!(lines.is_some(), active, "case={case}");
+    }
+    assert!(
+        slash_menu_specs("/mo\nextra").is_empty(),
+        "case=multiline_input_ignored"
     );
-    assert_eq!(
-        parse_composer_submission("/interrupt").unwrap(),
-        Some(ComposerSubmission::Chat("/interrupt".into()))
+    let lines = slash_prompt_lines("   /help").expect("case=leading_whitespace_matches_submit");
+    assert!(
+        lines[0].contains(">/help"),
+        "case=leading_whitespace_matches_submit"
     );
-    assert_eq!(
-        parse_composer_submission("/tmp/file").unwrap(),
-        Some(ComposerSubmission::Chat("/tmp/file".into()))
+    let lines = slash_prompt_lines("/de").expect("case=candidate_details");
+    assert!(
+        lines[0].contains(">/debug-prompt"),
+        "case=candidate_details"
     );
-    assert_eq!(
-        parse_composer_submission("/Users/example/project").unwrap(),
-        Some(ComposerSubmission::Chat("/Users/example/project".into()))
-    );
-}
-
-#[test]
-fn slash_commands_reject_multiline_submission() {
-    let err = parse_composer_submission("/help\nmore").unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("slash commands must be submitted on a single line"));
-}
-
-#[test]
-fn slash_prompt_lists_candidates_for_prefix() {
-    let lines = slash_prompt_lines("/de").expect("slash prompt should be active");
-    assert!(lines[0].contains(">/debug-prompt"));
-    assert!(lines[1].contains("open debug prompt dialog"));
-}
-
-#[test]
-fn slash_prompt_ignores_escaped_slash_chat() {
-    assert!(slash_prompt_lines("//hello").is_none());
-}
-
-#[test]
-fn slash_menu_ignores_multiline_input() {
-    assert!(slash_menu_specs("/mo\nextra").is_empty());
-}
-
-#[test]
-fn slash_menu_enter_submission_uses_selected_command_for_prefix() {
-    let model = slash_command_spec("/model").expect("model command");
-    assert_eq!(slash_menu_enter_submission("/", model), "/model");
-    assert_eq!(slash_menu_enter_submission("/mo", model), "/model");
-    assert_eq!(slash_menu_enter_submission("   /mo  ", model), "/model");
-}
-
-#[test]
-fn slash_menu_enter_submission_preserves_arguments_with_selected_command() {
-    let agent = slash_command_spec("/agent").expect("agent command");
-    assert_eq!(
-        slash_menu_enter_submission("/ag default", agent),
-        "/agent default"
-    );
-    assert_eq!(
-        slash_menu_enter_submission("   /agent default  ", agent),
-        "/agent default"
+    assert!(
+        lines[1].contains("open debug prompt dialog"),
+        "case=candidate_details"
     );
 }
 
 #[test]
-fn slash_prompt_matches_submit_semantics_for_leading_whitespace() {
-    let lines = slash_prompt_lines("   /help").expect("slash prompt should be active");
-    assert!(lines[0].contains(">/help"));
+fn slash_menu_enter_submission_cases() {
+    let cases = [
+        (
+            "model",
+            "/model",
+            vec![("/", "/model"), ("/mo", "/model"), ("   /mo  ", "/model")],
+        ),
+        (
+            "agent_preserves_arguments",
+            "/agent",
+            vec![
+                ("/ag default", "/agent default"),
+                ("   /agent default  ", "/agent default"),
+            ],
+        ),
+    ];
+    for (case, command, inputs) in cases {
+        let spec = slash_command_spec(command).expect(&format!("case={case}: spec"));
+        for (input, expected) in inputs {
+            assert_eq!(
+                slash_menu_enter_submission(input, spec),
+                expected,
+                "case={case}: {input}"
+            );
+        }
+    }
 }
 
 #[test]

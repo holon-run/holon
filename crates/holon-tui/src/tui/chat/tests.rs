@@ -129,17 +129,25 @@ fn agent_summary(status: AgentStatus, posture: AgentSchedulingPosture) -> AgentS
 }
 
 #[test]
-fn progress_event_body_shows_full_exec_command() {
-    let event = event(
-        "tool_executed",
-        "tool executed: ExecCommand",
-        json!({
-            "tool_name": "ExecCommand",
-            "exec_command_cmd": "git status --short --branch"
-        }),
-    );
-    let rendered = progress_event_body(&event);
-    assert_eq!(rendered, "Command finished: git status --short --branch");
+fn progress_event_body_cases() {
+    let cases = [
+        (
+            "full_exec_command",
+            "tool_executed",
+            json!({"tool_name": "ExecCommand", "exec_command_cmd": "git status --short --branch"}),
+            "Command finished: git status --short --branch",
+        ),
+        (
+            "failed_exec_command",
+            "tool_execution_failed",
+            json!({"tool_name": "ExecCommand", "exec_command_cmd": "cargo test tui"}),
+            "Command failed: cargo test tui",
+        ),
+    ];
+    for (case, event_type, payload, expected) in cases {
+        let event = event(event_type, &format!("{event_type}"), payload);
+        assert_eq!(progress_event_body(&event), expected, "case={case}");
+    }
 }
 
 #[test]
@@ -160,7 +168,6 @@ fn chat_scroll_clamps_non_tail_view_without_following_tail() {
     scroll.scroll_with_key(crossterm::event::KeyCode::PageUp, 20);
     assert!(!scroll.is_following_tail());
 
-    assert!(!scroll.is_following_tail());
     assert_eq!(scroll.effective_scroll(5), 0);
 }
 
@@ -235,22 +242,6 @@ fn semantic_layout_rows_match_actual_paragraph_wrap_for_unicode() {
 }
 
 #[test]
-fn progress_event_body_marks_failed_exec_command() {
-    let event = event(
-        "tool_execution_failed",
-        "tool execution failed: ExecCommand",
-        json!({
-            "tool_name": "ExecCommand",
-            "exec_command_cmd": "cargo test tui"
-        }),
-    );
-
-    let rendered = progress_event_body(&event);
-
-    assert_eq!(rendered, "Command failed: cargo test tui");
-}
-
-#[test]
 fn sleep_tool_is_not_activity_content() {
     let event = event(
         "tool_executed",
@@ -289,31 +280,27 @@ fn empty_provider_round_is_not_activity_content() {
 }
 
 #[test]
-fn assistant_round_recorded_is_activity_content() {
-    let assistant = event(
-        "assistant_round_recorded",
-        "assistant round",
-        json!({ "text_preview": "I will inspect the event path first." }),
-    );
-
-    assert_eq!(
-        assistant_message_from_event(&assistant).as_deref(),
-        Some("I will inspect the event path first.")
-    );
-}
-
-#[test]
-fn assistant_round_tool_request_is_not_activity_message() {
-    let assistant = event(
-        "assistant_round_recorded",
-        "Assistant requested tools: ExecCommand",
-        json!({
-            "text_preview": null,
-            "tool_names": ["ExecCommand"]
-        }),
-    );
-
-    assert!(assistant_message_from_event(&assistant).is_none());
+fn assistant_round_cases() {
+    let cases = [
+        (
+            "recorded_is_activity_content",
+            json!({ "text_preview": "I will inspect the event path first." }),
+            Some("I will inspect the event path first."),
+        ),
+        (
+            "tool_request_is_not_activity_message",
+            json!({ "text_preview": null, "tool_names": ["ExecCommand"] }),
+            None,
+        ),
+    ];
+    for (case, payload, expected) in cases {
+        let assistant = event("assistant_round_recorded", "assistant round", payload);
+        assert_eq!(
+            assistant_message_from_event(&assistant).as_deref(),
+            expected,
+            "case={case}"
+        );
+    }
 }
 
 #[test]

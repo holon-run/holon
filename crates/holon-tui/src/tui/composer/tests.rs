@@ -89,16 +89,10 @@ fn up_and_down_respect_utf8_columns() {
 }
 
 #[test]
-fn move_to_start_moves_cursor_to_beginning() {
+fn move_to_start_and_end_place_cursor_at_buffer_edges() {
     let mut composer = ComposerState::from("some text");
     composer.move_to_start();
     assert_eq!(composer.cursor(), 0);
-}
-
-#[test]
-fn move_to_end_moves_cursor_to_end() {
-    let mut composer = ComposerState::from("some text");
-    composer.move_to_start();
     composer.move_to_end();
     assert_eq!(composer.cursor(), 9);
 }
@@ -146,28 +140,23 @@ fn delete_to_end_on_last_line_deletes_to_end_of_buffer() {
 }
 
 #[test]
-fn delete_word_deletes_previous_word() {
-    let mut composer = ComposerState::from("hello world test");
-    composer.delete_word();
-    assert_eq!(composer.as_str(), "hello world ");
-    assert_eq!(composer.cursor(), 12);
-}
-
-#[test]
-fn delete_word_handles_multiple_spaces() {
-    let mut composer = ComposerState::from("hello   world");
-    composer.delete_word();
-    assert_eq!(composer.as_str(), "hello   ");
-    assert_eq!(composer.cursor(), 8);
-}
-
-#[test]
-fn delete_word_handles_tabs_and_newlines() {
-    let mut composer = ComposerState::from("hello\tworld\nthere");
-    composer.delete_word();
-    // Should delete "there" and stop at whitespace
-    assert_eq!(composer.as_str(), "hello\tworld\n");
-    assert_eq!(composer.cursor(), 12);
+fn delete_word_cases() {
+    let cases = [
+        ("previous_word", "hello world test", "hello world ", 12),
+        ("multiple_spaces", "hello   world", "hello   ", 8),
+        (
+            "tabs_and_newlines",
+            "hello\tworld\nthere",
+            "hello\tworld\n",
+            12,
+        ),
+    ];
+    for (case, input, expected_text, expected_cursor) in cases {
+        let mut composer = ComposerState::from(input);
+        composer.delete_word();
+        assert_eq!(composer.as_str(), expected_text, "case={case}");
+        assert_eq!(composer.cursor(), expected_cursor, "case={case}");
+    }
 }
 
 #[test]

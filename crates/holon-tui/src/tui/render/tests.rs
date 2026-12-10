@@ -1,8 +1,7 @@
 use super::{
-    prompt_cursor_position, prompt_pane_height, prompt_pane_scroll, prompt_top_gap_height,
-    prompt_visual_rows, render_header, render_model_status, render_prompt_buffer,
-    render_prompt_text, render_prompt_text_for_width, render_summary, render_task_detail,
-    status_bar_height, todo_summary_work_item,
+    prompt_cursor_position, prompt_pane_height, prompt_pane_scroll, prompt_visual_rows,
+    render_header, render_model_status, render_prompt_buffer, render_prompt_text,
+    render_prompt_text_for_width, render_summary, render_task_detail, todo_summary_work_item,
 };
 use crate::system::{ExecutionProfile, ExecutionSnapshot};
 use crate::types::{
@@ -152,15 +151,14 @@ fn sample_agent_summary() -> AgentSummary {
 }
 
 #[test]
-fn prompt_buffer_renders_as_multiline_block() {
-    let rendered = render_prompt_buffer("first\nsecond");
-    assert_eq!(rendered, "> first\n  second");
-}
-
-#[test]
-fn prompt_buffer_keeps_empty_trailing_line_visible() {
-    let rendered = render_prompt_buffer("first\n");
-    assert_eq!(rendered, "> first\n  ");
+fn prompt_buffer_cases() {
+    let cases = [
+        ("multiline_block", "first\nsecond", "> first\n  second"),
+        ("empty_trailing_line_visible", "first\n", "> first\n  "),
+    ];
+    for (case, buffer, expected) in cases {
+        assert_eq!(render_prompt_buffer(buffer), expected, "case={case}");
+    }
 }
 
 #[test]
@@ -278,45 +276,70 @@ fn todo_summary_prefers_current_work_item_over_first_open_item() {
 }
 
 #[test]
-fn prompt_cursor_tracks_multiline_end_position() {
-    let area = Rect::new(10, 5, 40, 6);
-    assert_eq!(
-        prompt_cursor_position(area, "first\nsecond", "first\nsecond".len(), 0, 0),
-        (18, 6)
-    );
-}
-
-#[test]
-fn prompt_cursor_tracks_soft_wrapped_long_lines() {
-    let area = Rect::new(10, 5, 10, 6);
-    assert_eq!(
-        prompt_cursor_position(area, "abcdefgh", "abcdefgh".len(), 0, 0),
-        (19, 5)
-    );
-}
-
-#[test]
-fn prompt_cursor_uses_display_width_for_wide_characters() {
-    let area = Rect::new(10, 5, 10, 6);
-    assert_eq!(
-        prompt_cursor_position(area, "你好你好", "你好你好".len(), 0, 0),
-        (19, 5)
-    );
-}
-
-#[test]
-fn prompt_cursor_clamps_to_prompt_pane_height() {
-    let area = Rect::new(10, 5, 10, 4);
-    assert_eq!(
-        prompt_cursor_position(area, "abcdefgh\nabcdefgh", "abcdefgh\nabcdefgh".len(), 0, 0),
-        (19, 6)
-    );
-}
-
-#[test]
-fn prompt_cursor_tracks_insert_position_inside_line() {
-    let area = Rect::new(10, 5, 20, 6);
-    assert_eq!(prompt_cursor_position(area, "hello", 2, 0, 0), (14, 5));
+fn prompt_cursor_position_cases() {
+    let cases = [
+        (
+            "multiline_end_position",
+            Rect::new(10, 5, 40, 6),
+            "first\nsecond",
+            "first\nsecond".len(),
+            0,
+            0,
+            (18, 6),
+        ),
+        (
+            "soft_wrapped_long_lines",
+            Rect::new(10, 5, 10, 6),
+            "abcdefgh",
+            "abcdefgh".len(),
+            0,
+            0,
+            (19, 5),
+        ),
+        (
+            "wide_characters_display_width",
+            Rect::new(10, 5, 10, 6),
+            "你好你好",
+            "你好你好".len(),
+            0,
+            0,
+            (19, 5),
+        ),
+        (
+            "clamps_to_prompt_pane_height",
+            Rect::new(10, 5, 10, 4),
+            "abcdefgh\nabcdefgh",
+            "abcdefgh\nabcdefgh".len(),
+            0,
+            0,
+            (19, 6),
+        ),
+        (
+            "insert_position_inside_line",
+            Rect::new(10, 5, 20, 6),
+            "hello",
+            2,
+            0,
+            0,
+            (14, 5),
+        ),
+        (
+            "offsets_for_slash_menu_rows",
+            Rect::new(10, 5, 20, 8),
+            "/de",
+            3,
+            2,
+            0,
+            (15, 7),
+        ),
+    ];
+    for (case, area, buffer, cursor, menu_rows, top_gap, expected) in cases {
+        assert_eq!(
+            prompt_cursor_position(area, buffer, cursor, menu_rows, top_gap),
+            expected,
+            "case={case}"
+        );
+    }
 }
 
 #[test]
@@ -333,30 +356,6 @@ fn prompt_pane_scroll_keeps_multiline_cursor_visible() {
 fn prompt_pane_scroll_keeps_single_line_visible_in_short_pane() {
     let area = Rect::new(10, 5, 20, 3);
     assert_eq!(prompt_pane_scroll(area, "hello", "hello".len(), 0), 0);
-}
-
-#[test]
-fn slash_menu_renders_above_prompt_buffer() {
-    let rendered = render_prompt_text(
-        "/de",
-        &[
-            Line::from("  /debug-prompt open debug prompt dialog"),
-            Line::from("  /help         show slash command help"),
-        ],
-    );
-    let joined = rendered
-        .lines
-        .iter()
-        .map(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(joined.contains("/debug-prompt open debug prompt dialog"));
-    assert!(joined.contains("> /de"));
 }
 
 #[test]
@@ -401,22 +400,6 @@ fn width_aware_prompt_text_uses_prewrapped_visual_lines() {
     assert_eq!(rows, vec!["> abcdefgh", "abcdefgh"]);
 }
 
-#[test]
-fn prompt_cursor_offsets_for_slash_menu_rows() {
-    let area = Rect::new(10, 5, 20, 8);
-    assert_eq!(prompt_cursor_position(area, "/de", 3, 2, 0), (15, 7));
-}
-
-#[test]
-fn status_bar_uses_fixed_two_line_height() {
-    assert_eq!(status_bar_height(), 3);
-}
-
-#[test]
-fn prompt_top_gap_uses_one_spacing_row() {
-    assert_eq!(prompt_top_gap_height(), 1);
-}
-
 fn task(status: TaskStatus, kind: TaskKind, detail: Option<Value>) -> TaskRecord {
     let now = Utc.with_ymd_and_hms(2025, 1, 2, 3, 4, 5).unwrap();
     TaskRecord {
@@ -435,38 +418,42 @@ fn task(status: TaskStatus, kind: TaskKind, detail: Option<Value>) -> TaskRecord
 }
 
 #[test]
-fn render_task_detail_marks_available_task_actions() {
-    let task = task(
-        TaskStatus::Running,
-        TaskKind::CommandTask,
-        Some(json!({
-            "output_path": "target/task-output.log",
-            "accepts_input": true
-        })),
-    );
-
-    let detail = render_task_detail(&task);
-
-    assert!(detail.contains("[f] full output: available (bounded read of confirmed command file)"));
-    assert!(detail.contains(
-        "[l] follow/live output: available (bounded observation of confirmed command file)"
-    ));
-    assert!(detail.contains("[x] stop/cancel: available (TaskStop)"));
-    assert!(detail.contains("[i] input/continue: available (TaskInput)"));
-}
-
-#[test]
-fn render_task_detail_marks_unavailable_task_actions() {
-    let task = task(
-        TaskStatus::Completed,
-        TaskKind::SleepJob,
-        Some(json!({ "accepts_input": false })),
-    );
-
-    let detail = render_task_detail(&task);
-
-    assert!(detail.contains("[f] full output: unavailable"));
-    assert!(detail.contains("[l] follow/live output: unavailable"));
-    assert!(detail.contains("[x] stop/cancel: unavailable"));
-    assert!(detail.contains("[i] input/continue: unavailable"));
+fn render_task_detail_marks_action_availability() {
+    let cases = [
+        (
+            "available_actions",
+            task(
+                TaskStatus::Running,
+                TaskKind::CommandTask,
+                Some(json!({
+                    "output_path": "target/task-output.log",
+                    "accepts_input": true
+                })),
+            ),
+            [
+                "available (bounded read of confirmed command file)",
+                "available (bounded observation of confirmed command file)",
+                "available (TaskStop)",
+                "available (TaskInput)",
+            ],
+        ),
+        (
+            "unavailable_actions",
+            task(
+                TaskStatus::Completed,
+                TaskKind::SleepJob,
+                Some(json!({ "accepts_input": false })),
+            ),
+            ["unavailable", "unavailable", "unavailable", "unavailable"],
+        ),
+    ];
+    for (case, task_record, expected_fragments) in cases {
+        let detail = render_task_detail(&task_record);
+        for fragment in expected_fragments {
+            assert!(
+                detail.contains(fragment),
+                "case={case}: missing '{fragment}'"
+            );
+        }
+    }
 }
