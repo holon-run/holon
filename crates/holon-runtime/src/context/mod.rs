@@ -2092,6 +2092,7 @@ mod tests {
 
     /// Table-driven: malformed reference ids on the turn record and on the
     /// stored message object are redacted in replay diagnostics output.
+    #[cfg(holon_lib_test_shard = "d")]
     #[test]
     fn replay_reference_diagnostics_redact_malformed_reference_ids() {
         if isolate_replay_diagnostic_test() {
@@ -2169,6 +2170,7 @@ mod tests {
         }
     }
 
+    #[cfg(holon_lib_test_shard = "d")]
     #[test]
     fn recent_turns_marks_replay_provenance_without_treating_source_as_continuation() {
         let dir = tempdir().unwrap();
@@ -5016,6 +5018,7 @@ mod tests {
         }
     }
 
+    #[cfg(holon_lib_test_shard = "d")]
     #[test]
     fn build_context_omits_system_tick_from_recent_turns() {
         let dir = tempdir().unwrap();
@@ -5054,6 +5057,7 @@ mod tests {
         assert!(!content.contains("current input must not be repeated in history"));
     }
 
+    #[cfg(holon_lib_test_shard = "d")]
     #[test]
     fn build_context_anchors_latest_operator_input_for_runtime_continuation_without_work_item() {
         let dir = tempdir().unwrap();
