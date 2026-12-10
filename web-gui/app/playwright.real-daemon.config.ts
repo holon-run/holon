@@ -7,7 +7,9 @@ export default defineConfig({
   workers: 1,
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 2 : 0,
-  reporter: process.env.CI ? [["line"], ["html", { open: "never" }]] : "line",
+  reporter: process.env.HOLON_E2E_DEADLINE
+    ? [["line"], ["html", { open: "never" }], ["./e2e/ci/nightly-progress.ts"]]
+    : process.env.CI ? [["line"], ["html", { open: "never" }]] : "line",
   use: {
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
