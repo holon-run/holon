@@ -59,15 +59,19 @@
           <div class="platform-controls">
             <div class="platform-actions">
               <button type="button" class="button button--primary" id="copy">复制安装命令</button>
-              <a class="text-link" href="#cli-command">查看命令</a>
+              <a class="text-link" id="command-link" href="#cli-command">查看命令</a>
             </div>
             <p class="copy-status" id="copy-status" role="status"></p>
           </div>
         </section>
       </div>
-      <details class="command-panel">
-        <summary>CLI 安装命令</summary>
-        <div id="cli-command">
+      <div class="command-panel" id="mirror-cli-entry" hidden>
+        <p>从镜像安装运行命令时的稳定版 CLI，不安装 macOS 菜单栏应用。需要 curl、Perl（含 JSON::PP）及 SHA-256 工具。</p>
+        <pre tabindex="0" aria-label="CLI 一行安装命令，可横向滚动"><code id="mirror-cli-command"></code></pre>
+      </div>
+      <details class="command-panel" id="cli-command">
+        <summary id="locked-command-title">CLI 安装命令（固定版本）</summary>
+        <div>
           <p>将整段命令粘贴到 Bash、Zsh 或兼容 POSIX 的 shell。命令先校验安装脚本，再安装上方显示的 CLI 版本，不安装 macOS 菜单栏应用。</p>
           <pre tabindex="0" aria-label="CLI 安装命令，可横向滚动"><code id="command"></code></pre>
         </div>

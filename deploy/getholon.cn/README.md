@@ -22,3 +22,25 @@ browsers to `/` and provides a fallback link.
    enabled production configuration when updating only the layout.
 3. Verify the `/download/` redirect in a browser and the download buttons,
    GitHub fallback, and filing link on `/`.
+
+## CLI entry rollout
+
+The growth/operations owner enables the entry separately from the page rollout:
+
+1. Publish `install.sh` from this directory as `/var/www/getholon.cn/install.sh`
+   (not under `/download/`). Serve its unchanged bytes over HTTPS as
+   `text/plain; charset=utf-8`, with `Cache-Control: no-cache` and no redirect.
+   The entry uses `https://dl.getholon.cn`; it does not read page config or
+   auto-select a source.
+2. Before enabling the page option, verify `/install.sh` returns HTTP 200 and
+   matches the deployed commit. Complete the real mirror checks in
+   [the download-assets guide](../getholon-download/README.md), including
+   running the one-line command on Linux and macOS with GitHub blocked.
+   Verify `holon --version` against the stable pointer and that no `Holon.app`
+   was installed.
+3. Only then add `"mirror_cli_entry": true` to the **deployed**
+   `/download/config.json`, preserving the existing mirror and metadata
+   fields. Confirm the page copies the one-liner by default and the fixed-version
+   command is still available in advanced options. To roll back, turn this
+   flag off and verify the page refreshes before removing `/install.sh`.
+   Already copied commands are unaffected by the flag.
