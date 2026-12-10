@@ -4822,7 +4822,6 @@ mod tests {
         }));
     }
 
-    #[cfg(holon_lib_test_shard = "d")]
     /// Shared minimal fixture: build context and return the `recent_turns`
     /// section content for a tick-focused storage.
     fn recent_turns_section_for(
