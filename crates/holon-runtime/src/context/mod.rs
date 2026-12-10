@@ -2090,66 +2090,85 @@ mod tests {
         assert!(!diagnostic.contains("corrupt"));
     }
 
-    #[cfg(holon_lib_test_shard = "d")]
+    /// Table-driven: malformed reference ids on the turn record and on the
+    /// stored message object are redacted in replay diagnostics output.
     #[test]
-    fn replay_reference_diagnostics_redact_malformed_input_reference_ids() {
+    fn replay_reference_diagnostics_redact_malformed_reference_ids() {
         if isolate_replay_diagnostic_test() {
             return;
         }
-        let fixture = replay_reference_fixture(0);
-        let mut turn = TurnRecord::new("default", "turn_SENTINEL_INPUT_TURN", 1);
-        turn.input_message_ids = vec![
-            "msg_SENTINEL_INPUT_REFERENCE".into(),
-            "https://capability.invalid/SENTINEL_INPUT_CAPABILITY".into(),
+        enum Malformed {
+            InputReferenceIds,
+            StoredObjectTurnId,
+        }
+        let cases: [(&str, Malformed); 2] = [
+            ("input_reference_ids", Malformed::InputReferenceIds),
+            ("stored_object_turn_id", Malformed::StoredObjectTurnId),
         ];
+        for (case, kind) in cases {
+            let fixture = replay_reference_fixture(0);
+            let turn = match kind {
+                Malformed::InputReferenceIds => {
+                    let mut turn = TurnRecord::new("default", "turn_SENTINEL_INPUT_TURN", 1);
+                    turn.input_message_ids = vec![
+                        "msg_SENTINEL_INPUT_REFERENCE".into(),
+                        "https://capability.invalid/SENTINEL_INPUT_CAPABILITY".into(),
+                    ];
+                    turn
+                }
+                Malformed::StoredObjectTurnId => {
+                    let mut message = fixture.anchor.clone();
+                    message.id = "msg_SENTINEL_STORED_REFERENCE".into();
+                    message.turn_id =
+                        Some("https://capability.invalid/SENTINEL_STORED_TURN".into());
+                    fixture.storage.append_message(&message).unwrap();
+                    let mut turn = TurnRecord::new("default", "turn_SENTINEL_REFERENCE_TURN", 1);
+                    turn.input_message_ids = vec![message.id.clone()];
+                    turn.trigger = Some(crate::types::TurnTriggerSummary::from_message(&message));
+                    turn
+                }
+            };
 
-        let diagnostic = replay_reference_diagnostics(&fixture, &turn);
+            let diagnostic = replay_reference_diagnostics(&fixture, &turn);
 
-        assert_eq!(
-            diagnostic
-                .matches("turn record references missing message")
-                .count(),
-            2
-        );
-        assert!(diagnostic.contains("WARN"));
-        assert!(diagnostic.contains("turn_id=redacted_invalid_id"));
-        assert!(diagnostic.contains("message_id=redacted_invalid_id"));
-        assert!(!diagnostic.contains("SENTINEL"));
-        assert!(!diagnostic.contains("capability.invalid"));
-    }
-
-    #[cfg(holon_lib_test_shard = "d")]
-    #[test]
-    fn replay_reference_diagnostics_redact_malformed_stored_object_turn_id() {
-        if isolate_replay_diagnostic_test() {
-            return;
+            assert!(diagnostic.contains("WARN"), "case={case}");
+            assert!(
+                diagnostic.contains("turn_id=redacted_invalid_id"),
+                "case={case}"
+            );
+            assert!(
+                diagnostic.contains("message_id=redacted_invalid_id"),
+                "case={case}"
+            );
+            assert!(!diagnostic.contains("SENTINEL"), "case={case}");
+            assert!(!diagnostic.contains("capability.invalid"), "case={case}");
+            match kind {
+                Malformed::InputReferenceIds => {
+                    assert_eq!(
+                        diagnostic
+                            .matches("turn record references missing message")
+                            .count(),
+                        2,
+                        "case={case}"
+                    );
+                }
+                Malformed::StoredObjectTurnId => {
+                    assert_eq!(
+                        diagnostic
+                            .matches("foreign or unverifiable cross-turn message reference")
+                            .count(),
+                        1,
+                        "case={case}"
+                    );
+                    assert!(
+                        diagnostic.contains("object_turn_id=Some(\"redacted_invalid_id\")"),
+                        "case={case}"
+                    );
+                }
+            }
         }
-        let fixture = replay_reference_fixture(0);
-        let mut message = fixture.anchor.clone();
-        message.id = "msg_SENTINEL_STORED_REFERENCE".into();
-        message.turn_id = Some("https://capability.invalid/SENTINEL_STORED_TURN".into());
-        fixture.storage.append_message(&message).unwrap();
-        let mut turn = TurnRecord::new("default", "turn_SENTINEL_REFERENCE_TURN", 1);
-        turn.input_message_ids = vec![message.id.clone()];
-        turn.trigger = Some(crate::types::TurnTriggerSummary::from_message(&message));
-
-        let diagnostic = replay_reference_diagnostics(&fixture, &turn);
-
-        assert_eq!(
-            diagnostic
-                .matches("foreign or unverifiable cross-turn message reference")
-                .count(),
-            1
-        );
-        assert!(diagnostic.contains("WARN"));
-        assert!(diagnostic.contains("turn_id=redacted_invalid_id"));
-        assert!(diagnostic.contains("message_id=redacted_invalid_id"));
-        assert!(diagnostic.contains("object_turn_id=Some(\"redacted_invalid_id\")"));
-        assert!(!diagnostic.contains("SENTINEL"));
-        assert!(!diagnostic.contains("capability.invalid"));
     }
 
-    #[cfg(holon_lib_test_shard = "d")]
     #[test]
     fn recent_turns_marks_replay_provenance_without_treating_source_as_continuation() {
         let dir = tempdir().unwrap();
@@ -4804,12 +4823,42 @@ mod tests {
     }
 
     #[cfg(holon_lib_test_shard = "d")]
-    #[test]
-    fn build_context_omits_system_tick_from_recent_turns() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_test(dir.path()).unwrap();
+    /// Shared minimal fixture: build context and return the `recent_turns`
+    /// section content for a tick-focused storage.
+    fn recent_turns_section_for(
+        storage: &AppStorage,
+        current_message: &MessageEnvelope,
+        agent_home: &std::path::Path,
+    ) -> String {
+        let session = AgentState::new("default");
+        let built = build_context(
+            storage,
+            &session,
+            &execution_snapshot_for(&session),
+            &crate::types::SkillsRuntimeView::default(),
+            current_message,
+            None,
+            &ContextConfig {
+                recent_messages: 10,
+                recent_briefs: 4,
+                compaction_trigger_messages: 10,
+                compaction_keep_recent_messages: 4,
+                ..ContextConfig::default()
+            },
+            agent_home,
+        )
+        .unwrap();
+        built
+            .sections
+            .iter()
+            .find(|section| section.name == "recent_turns")
+            .expect("recent_turns section should be present")
+            .content
+            .clone()
+    }
 
-        let operator_message = MessageEnvelope::new(
+    fn continue_operator_message(text: &str) -> MessageEnvelope {
+        MessageEnvelope::new(
             "default",
             MessageKind::OperatorPrompt,
             MessageOrigin::Operator {
@@ -4819,9 +4868,161 @@ mod tests {
             AuthorityClass::OperatorInstruction,
             Priority::Normal,
             MessageBody::Text {
-                text: "hello".to_string(),
+                text: text.to_string(),
+            },
+        )
+    }
+
+    /// Table-driven: wake hint, work queue tick, and generic system tick
+    /// turns are summarized in `recent_turns` with bounded, subsystem-aware
+    /// fields and never inline the raw payload/body.
+    #[cfg(holon_lib_test_shard = "d")]
+    #[test]
+    fn recent_turns_summarize_system_ticks_without_inlining_payload() {
+        let long_wake_reason = format!("github inbox updated {}", "r".repeat(180));
+        let long_source = format!("agentinbox{}", "s".repeat(120));
+        let long_resource = format!("github:holon-run/holon#1683?{}", "q".repeat(240));
+        let long_work_item = format!("work_1683{}", "w".repeat(120));
+        let long_queue_reason = format!("queued_available_{}", "r".repeat(180));
+
+        let mut wake_tick = MessageEnvelope::new(
+            "default",
+            MessageKind::SystemTick,
+            MessageOrigin::System {
+                subsystem: "wake_hint".to_string(),
+            },
+            AuthorityClass::RuntimeInstruction,
+            Priority::Next,
+            MessageBody::Text {
+                text: r#"wake hint: {"payload_secret":"do not inline"}"#.to_string(),
             },
         );
+        wake_tick.trigger_kind = Some(ContinuationTriggerKind::SystemTick);
+        wake_tick.metadata = Some(json!({
+            "wake_hint": {
+                "reason": long_wake_reason,
+                "source": long_source,
+                "resource": long_resource,
+                "work_item_id": long_work_item,
+                "content_type": "application/json",
+                "body": {
+                    "type": "json",
+                    "value": {
+                        "payload_secret": "do not inline",
+                        "notification_type": "ci_status"
+                    }
+                }
+            }
+        }));
+
+        let mut queue_tick = MessageEnvelope::new(
+            "default",
+            MessageKind::SystemTick,
+            MessageOrigin::System {
+                subsystem: "work_queue".to_string(),
+            },
+            AuthorityClass::RuntimeInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "Queued work item is available: raw queue body".to_string(),
+            },
+        );
+        queue_tick.trigger_kind = Some(ContinuationTriggerKind::SystemTick);
+        queue_tick.metadata = Some(json!({
+            "work_queue": {
+                "reason": long_queue_reason,
+                "work_item_id": long_work_item,
+                "objective": "summarize wake turns",
+                "runtime_switched_current_item": false
+            }
+        }));
+
+        let mut generic_tick = MessageEnvelope::new(
+            "default",
+            MessageKind::SystemTick,
+            MessageOrigin::System {
+                subsystem: "recovery".to_string(),
+            },
+            AuthorityClass::RuntimeInstruction,
+            Priority::Next,
+            MessageBody::Text {
+                text: "runtime recovery after provider fallback".to_string(),
+            },
+        );
+        generic_tick.trigger_kind = Some(ContinuationTriggerKind::SystemTick);
+
+        let cases: [(&str, &MessageEnvelope, Vec<String>, Vec<String>); 3] = [
+            (
+                "wake_hint",
+                &wake_tick,
+                vec![
+                    "input summary: wake hint".into(),
+                    "agentinbox".into(),
+                    "github:holon-run/holon#1683".into(),
+                    format!("message_ref=message:{}", wake_tick.id),
+                ],
+                vec![
+                    "r".repeat(120),
+                    "s".repeat(100),
+                    "q".repeat(180),
+                    "w".repeat(100),
+                    "payload_secret".into(),
+                    "do not inline".into(),
+                    "notification_type".into(),
+                ],
+            ),
+            (
+                "work_queue_tick",
+                &queue_tick,
+                vec![
+                    "input summary: work queue tick".into(),
+                    "queued_available".into(),
+                    "work_1683".into(),
+                    "summarize wake turns".into(),
+                    format!("message_ref=message:{}", queue_tick.id),
+                ],
+                vec!["r".repeat(140), "w".repeat(100), "raw queue body".into()],
+            ),
+            (
+                "generic_subsystem",
+                &generic_tick,
+                vec![
+                    "input summary: a runtime system-tick continuation subsystem=recovery".into(),
+                    format!("message_ref=message:{}", generic_tick.id),
+                ],
+                vec!["provider fallback".into()],
+            ),
+        ];
+
+        for (case, tick, positives, negatives) in cases {
+            let dir = tempdir().unwrap();
+            let storage = AppStorage::new_for_test(dir.path()).unwrap();
+            append_turn_for_message(&storage, tick, "turn-tick-summary", 1);
+            let current_message = continue_operator_message("Continue");
+
+            let content = recent_turns_section_for(&storage, &current_message, dir.path());
+
+            for positive in &positives {
+                assert!(
+                    content.contains(positive.as_str()),
+                    "case={case}: missing {positive}"
+                );
+            }
+            for negative in &negatives {
+                assert!(
+                    !content.contains(negative.as_str()),
+                    "case={case}: leaked {negative}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_context_omits_system_tick_from_recent_turns() {
+        let dir = tempdir().unwrap();
+        let storage = AppStorage::new_for_test(dir.path()).unwrap();
+
+        let operator_message = continue_operator_message("hello");
         storage.append_message(&operator_message).unwrap();
         append_turn_for_message(&storage, &operator_message, "turn-operator-hello", 1);
 
@@ -4847,281 +5048,13 @@ mod tests {
         storage.append_message(&current_message).unwrap();
         append_turn_for_message(&storage, &current_message, "turn-current-input", 2);
 
-        let session = AgentState::new("default");
-        let built = build_context(
-            &storage,
-            &session,
-            &execution_snapshot_for(&session),
-            &crate::types::SkillsRuntimeView::default(),
-            &current_message,
-            None,
-            &ContextConfig {
-                recent_messages: 10,
-                recent_briefs: 4,
-                compaction_trigger_messages: 10,
-                compaction_keep_recent_messages: 4,
-                ..ContextConfig::default()
-            },
-            dir.path(),
-        )
-        .unwrap();
-
-        let recent_turns = built
-            .sections
-            .iter()
-            .find(|section| section.name == "recent_turns")
-            .expect("recent_turns section should be present");
-        assert!(recent_turns.content.contains("hello"));
-        assert!(!recent_turns.content.contains("SystemTick"));
-        assert!(!recent_turns.content.contains("wake hint: changed"));
-        assert!(!recent_turns
-            .content
-            .contains("current input must not be repeated in history"));
+        let content = recent_turns_section_for(&storage, &current_message, dir.path());
+        assert!(content.contains("hello"));
+        assert!(!content.contains("SystemTick"));
+        assert!(!content.contains("wake hint: changed"));
+        assert!(!content.contains("current input must not be repeated in history"));
     }
 
-    #[cfg(holon_lib_test_shard = "d")]
-    #[test]
-    fn recent_turns_summarizes_wake_hint_without_inlining_payload() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_test(dir.path()).unwrap();
-        let long_reason = format!("github inbox updated {}", "r".repeat(180));
-        let long_source = format!("agentinbox{}", "s".repeat(120));
-        let long_resource = format!("github:holon-run/holon#1683?{}", "q".repeat(240));
-        let long_work_item = format!("work_1683{}", "w".repeat(120));
-
-        let mut system_tick = MessageEnvelope::new(
-            "default",
-            MessageKind::SystemTick,
-            MessageOrigin::System {
-                subsystem: "wake_hint".to_string(),
-            },
-            AuthorityClass::RuntimeInstruction,
-            Priority::Next,
-            MessageBody::Text {
-                text: r#"wake hint: {"payload_secret":"do not inline"}"#.to_string(),
-            },
-        );
-        system_tick.trigger_kind = Some(ContinuationTriggerKind::SystemTick);
-        system_tick.metadata = Some(json!({
-            "wake_hint": {
-                "reason": long_reason,
-                "source": long_source,
-                "resource": long_resource,
-                "work_item_id": long_work_item,
-                "content_type": "application/json",
-                "body": {
-                    "type": "json",
-                    "value": {
-                        "payload_secret": "do not inline",
-                        "notification_type": "ci_status"
-                    }
-                }
-            }
-        }));
-        append_turn_for_message(&storage, &system_tick, "turn-wake-summary", 1);
-
-        let current_message = MessageEnvelope::new(
-            "default",
-            MessageKind::OperatorPrompt,
-            MessageOrigin::Operator {
-                actor_id: None,
-                actor_display_name: None,
-            },
-            AuthorityClass::OperatorInstruction,
-            Priority::Normal,
-            MessageBody::Text {
-                text: "Continue".to_string(),
-            },
-        );
-        let session = AgentState::new("default");
-        let built = build_context(
-            &storage,
-            &session,
-            &execution_snapshot_for(&session),
-            &crate::types::SkillsRuntimeView::default(),
-            &current_message,
-            None,
-            &ContextConfig {
-                recent_messages: 10,
-                recent_briefs: 4,
-                compaction_trigger_messages: 10,
-                compaction_keep_recent_messages: 4,
-                ..ContextConfig::default()
-            },
-            dir.path(),
-        )
-        .unwrap();
-
-        let recent_turns = built
-            .sections
-            .iter()
-            .find(|section| section.name == "recent_turns")
-            .expect("recent_turns section should be present");
-        assert!(recent_turns.content.contains("input summary: wake hint"));
-        assert!(recent_turns.content.contains("agentinbox"));
-        assert!(recent_turns.content.contains("github:holon-run/holon#1683"));
-        assert!(!recent_turns.content.contains(&"r".repeat(120)));
-        assert!(!recent_turns.content.contains(&"s".repeat(100)));
-        assert!(!recent_turns.content.contains(&"q".repeat(180)));
-        assert!(!recent_turns.content.contains(&"w".repeat(100)));
-        assert!(recent_turns
-            .content
-            .contains(&format!("message_ref=message:{}", system_tick.id)));
-        assert!(!recent_turns.content.contains("payload_secret"));
-        assert!(!recent_turns.content.contains("do not inline"));
-        assert!(!recent_turns.content.contains("notification_type"));
-    }
-
-    #[cfg(holon_lib_test_shard = "d")]
-    #[test]
-    fn recent_turns_summarizes_work_queue_tick_without_inlining_body() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_test(dir.path()).unwrap();
-        let long_reason = format!("queued_available_{}", "r".repeat(180));
-        let long_work_item = format!("work_1683{}", "w".repeat(120));
-
-        let mut system_tick = MessageEnvelope::new(
-            "default",
-            MessageKind::SystemTick,
-            MessageOrigin::System {
-                subsystem: "work_queue".to_string(),
-            },
-            AuthorityClass::RuntimeInstruction,
-            Priority::Normal,
-            MessageBody::Text {
-                text: "Queued work item is available: raw queue body".to_string(),
-            },
-        );
-        system_tick.trigger_kind = Some(ContinuationTriggerKind::SystemTick);
-        system_tick.metadata = Some(json!({
-            "work_queue": {
-                "reason": long_reason,
-                "work_item_id": long_work_item,
-                "objective": "summarize wake turns",
-                "runtime_switched_current_item": false
-            }
-        }));
-        append_turn_for_message(&storage, &system_tick, "turn-queue-summary", 1);
-
-        let current_message = MessageEnvelope::new(
-            "default",
-            MessageKind::OperatorPrompt,
-            MessageOrigin::Operator {
-                actor_id: None,
-                actor_display_name: None,
-            },
-            AuthorityClass::OperatorInstruction,
-            Priority::Normal,
-            MessageBody::Text {
-                text: "Continue".to_string(),
-            },
-        );
-        let session = AgentState::new("default");
-        let built = build_context(
-            &storage,
-            &session,
-            &execution_snapshot_for(&session),
-            &crate::types::SkillsRuntimeView::default(),
-            &current_message,
-            None,
-            &ContextConfig {
-                recent_messages: 10,
-                recent_briefs: 4,
-                compaction_trigger_messages: 10,
-                compaction_keep_recent_messages: 4,
-                ..ContextConfig::default()
-            },
-            dir.path(),
-        )
-        .unwrap();
-
-        let recent_turns = built
-            .sections
-            .iter()
-            .find(|section| section.name == "recent_turns")
-            .expect("recent_turns section should be present");
-        assert!(recent_turns
-            .content
-            .contains("input summary: work queue tick"));
-        assert!(recent_turns.content.contains("queued_available"));
-        assert!(recent_turns.content.contains("work_1683"));
-        assert!(!recent_turns.content.contains(&"r".repeat(140)));
-        assert!(!recent_turns.content.contains(&"w".repeat(100)));
-        assert!(recent_turns.content.contains("summarize wake turns"));
-        assert!(recent_turns
-            .content
-            .contains(&format!("message_ref=message:{}", system_tick.id)));
-        assert!(!recent_turns.content.contains("raw queue body"));
-    }
-
-    #[cfg(holon_lib_test_shard = "d")]
-    #[test]
-    fn recent_turns_generic_system_tick_summary_includes_subsystem() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_test(dir.path()).unwrap();
-
-        let mut system_tick = MessageEnvelope::new(
-            "default",
-            MessageKind::SystemTick,
-            MessageOrigin::System {
-                subsystem: "recovery".to_string(),
-            },
-            AuthorityClass::RuntimeInstruction,
-            Priority::Next,
-            MessageBody::Text {
-                text: "runtime recovery after provider fallback".to_string(),
-            },
-        );
-        system_tick.trigger_kind = Some(ContinuationTriggerKind::SystemTick);
-        append_turn_for_message(&storage, &system_tick, "turn-generic-system-summary", 1);
-
-        let current_message = MessageEnvelope::new(
-            "default",
-            MessageKind::OperatorPrompt,
-            MessageOrigin::Operator {
-                actor_id: None,
-                actor_display_name: None,
-            },
-            AuthorityClass::OperatorInstruction,
-            Priority::Normal,
-            MessageBody::Text {
-                text: "Continue".to_string(),
-            },
-        );
-        let session = AgentState::new("default");
-        let built = build_context(
-            &storage,
-            &session,
-            &execution_snapshot_for(&session),
-            &crate::types::SkillsRuntimeView::default(),
-            &current_message,
-            None,
-            &ContextConfig {
-                recent_messages: 10,
-                recent_briefs: 4,
-                compaction_trigger_messages: 10,
-                compaction_keep_recent_messages: 4,
-                ..ContextConfig::default()
-            },
-            dir.path(),
-        )
-        .unwrap();
-
-        let recent_turns = built
-            .sections
-            .iter()
-            .find(|section| section.name == "recent_turns")
-            .expect("recent_turns section should be present");
-        assert!(recent_turns
-            .content
-            .contains("input summary: a runtime system-tick continuation subsystem=recovery"));
-        assert!(recent_turns
-            .content
-            .contains(&format!("message_ref=message:{}", system_tick.id)));
-        assert!(!recent_turns.content.contains("provider fallback"));
-    }
-
-    #[cfg(holon_lib_test_shard = "d")]
     #[test]
     fn build_context_anchors_latest_operator_input_for_runtime_continuation_without_work_item() {
         let dir = tempdir().unwrap();
@@ -5768,19 +5701,7 @@ mod tests {
         // tempdir() has no `notes/` subdirectory; the section must be absent.
         let dir = tempdir().unwrap();
         let storage = AppStorage::new_for_test(dir.path()).unwrap();
-        let current_message = MessageEnvelope::new(
-            "default",
-            MessageKind::OperatorPrompt,
-            MessageOrigin::Operator {
-                actor_id: None,
-                actor_display_name: None,
-            },
-            AuthorityClass::OperatorInstruction,
-            Priority::Normal,
-            MessageBody::Text {
-                text: "Continue".to_string(),
-            },
-        );
+        let current_message = continue_operator_message("Continue");
         let session = AgentState::new("default");
         let built = build_context(
             &storage,
@@ -5805,9 +5726,14 @@ mod tests {
             .all(|section| section.name != "agent_home_notes_catalog"));
     }
 
+    /// Focused wiring check: with notes present, `build_context` projects the
+    /// notes catalog with frontmatter and fallback metadata plus its
+    /// precedence notice, without leaking note bodies. Detailed parsing,
+    /// fallback, and item/char truncation behavior is protected by the
+    /// `notes_catalog::` unit tests and not repeated here.
     #[cfg(holon_lib_test_shard = "d")]
     #[test]
-    fn build_context_projects_frontmatter_metadata_into_notes_catalog() {
+    fn build_context_projects_notes_catalog_metadata_and_precedence_notice() {
         let dir = tempdir().unwrap();
         let storage = AppStorage::new_for_test(dir.path()).unwrap();
         write_note(
@@ -5815,19 +5741,12 @@ mod tests {
             "release.md",
             "---\ntitle: Release workflow\nsummary: Debugging release assets.\ntags: [release, github]\n---\n\nThis body MUST NOT be projected into the prompt.\n",
         );
-        let current_message = MessageEnvelope::new(
-            "default",
-            MessageKind::OperatorPrompt,
-            MessageOrigin::Operator {
-                actor_id: None,
-                actor_display_name: None,
-            },
-            AuthorityClass::OperatorInstruction,
-            Priority::Normal,
-            MessageBody::Text {
-                text: "Continue".to_string(),
-            },
+        write_note(
+            dir.path(),
+            "scratchpad.md",
+            "# Scratchpad title\n\nA short paragraph used as the fallback summary.\n",
         );
+        let current_message = continue_operator_message("Continue");
         let session = AgentState::new("default");
         let built = build_context(
             &storage,
@@ -5851,131 +5770,24 @@ mod tests {
             .iter()
             .find(|section| section.name == "agent_home_notes_catalog")
             .expect("agent_home_notes_catalog section should be present when notes exist");
+        // Frontmatter wiring...
         assert!(catalog.content.contains("notes/release.md"));
         assert!(catalog.content.contains("title: Release workflow"));
         assert!(catalog
             .content
             .contains("summary: Debugging release assets."));
         assert!(catalog.content.contains("tags: release, github"));
-        assert!(!catalog.content.contains("MUST NOT be projected"));
-        // The catalog must always carry a precedence notice and never present
-        // itself as high-priority instructions.
-        assert!(catalog.content.contains("low-priority reference index"));
-        assert!(catalog.content.contains("never override"));
-    }
-
-    #[cfg(holon_lib_test_shard = "d")]
-    #[test]
-    fn build_context_falls_back_when_note_has_no_frontmatter() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_test(dir.path()).unwrap();
-        write_note(
-            dir.path(),
-            "scratchpad.md",
-            "# Scratchpad title\n\nA short paragraph used as the fallback summary.\n",
-        );
-        let current_message = MessageEnvelope::new(
-            "default",
-            MessageKind::OperatorPrompt,
-            MessageOrigin::Operator {
-                actor_id: None,
-                actor_display_name: None,
-            },
-            AuthorityClass::OperatorInstruction,
-            Priority::Normal,
-            MessageBody::Text {
-                text: "Continue".to_string(),
-            },
-        );
-        let session = AgentState::new("default");
-        let built = build_context(
-            &storage,
-            &session,
-            &execution_snapshot_for(&session),
-            &crate::types::SkillsRuntimeView::default(),
-            &current_message,
-            None,
-            &ContextConfig {
-                recent_messages: 4,
-                recent_briefs: 4,
-                compaction_trigger_messages: 10,
-                compaction_keep_recent_messages: 4,
-                ..ContextConfig::default()
-            },
-            dir.path(),
-        )
-        .unwrap();
-        let catalog = built
-            .sections
-            .iter()
-            .find(|section| section.name == "agent_home_notes_catalog")
-            .expect("agent_home_notes_catalog section should be present");
+        // No-frontmatter fallback wiring...
+        assert!(catalog.content.contains("notes/scratchpad.md"));
         assert!(catalog.content.contains("title: Scratchpad title"));
         assert!(catalog
             .content
             .contains("summary: A short paragraph used as the fallback summary."));
-        assert!(!catalog.content.contains("tags:"));
-    }
-
-    #[cfg(holon_lib_test_shard = "d")]
-    #[test]
-    fn build_context_truncates_notes_catalog_to_item_and_char_limits() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_test(dir.path()).unwrap();
-        let total = crate::notes_catalog::MAX_NOTES_IN_CATALOG + 5;
-        for idx in 0..total {
-            write_note(
-                dir.path(),
-                &format!("note-{idx:02}.md"),
-                &format!(
-                    "---\ntitle: Note {idx}\nsummary: {padding}\ntags: [t]\n---\n",
-                    padding = "x".repeat(400)
-                ),
-            );
-        }
-        let current_message = MessageEnvelope::new(
-            "default",
-            MessageKind::OperatorPrompt,
-            MessageOrigin::Operator {
-                actor_id: None,
-                actor_display_name: None,
-            },
-            AuthorityClass::OperatorInstruction,
-            Priority::Normal,
-            MessageBody::Text {
-                text: "Continue".to_string(),
-            },
-        );
-        let session = AgentState::new("default");
-        let built = build_context(
-            &storage,
-            &session,
-            &execution_snapshot_for(&session),
-            &crate::types::SkillsRuntimeView::default(),
-            &current_message,
-            None,
-            &ContextConfig {
-                recent_messages: 4,
-                recent_briefs: 4,
-                compaction_trigger_messages: 10,
-                compaction_keep_recent_messages: 4,
-                ..ContextConfig::default()
-            },
-            dir.path(),
-        )
-        .unwrap();
-        let catalog = built
-            .sections
-            .iter()
-            .find(|section| section.name == "agent_home_notes_catalog")
-            .expect("agent_home_notes_catalog section should be present");
-        let entry_lines = catalog
-            .content
-            .lines()
-            .filter(|line| line.starts_with("- notes/"))
-            .count();
-        assert!(entry_lines <= crate::notes_catalog::MAX_NOTES_IN_CATALOG);
-        assert!(catalog.content.chars().count() <= crate::notes_catalog::MAX_NOTES_CATALOG_CHARS);
+        // Metadata only: note bodies never reach the prompt.
+        assert!(!catalog.content.contains("MUST NOT be projected"));
+        // Precedence notice wiring.
+        assert!(catalog.content.contains("low-priority reference index"));
+        assert!(catalog.content.contains("never override"));
     }
 
     #[cfg(holon_lib_test_shard = "d")]
