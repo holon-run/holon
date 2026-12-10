@@ -811,6 +811,8 @@ fn backfill_seed_members(
     if captures.is_empty() {
         return Ok(());
     }
+    // Both anti-joins run for each seed member. Probe by record key rather
+    // than rescanning the agent's rows when the record has no matching evidence.
     let mut statement = tx.prepare_cached(
         "SELECT m.family,m.record_id,m.fingerprint_json,m.capture_phase,COALESCE(r.revision,1)
          FROM input_evidence_seed_membership m
@@ -818,11 +820,11 @@ fn backfill_seed_members(
             ON r.seed_id=m.seed_id AND r.family=m.family AND r.record_id=m.record_id
          WHERE m.seed_id=?1
            AND NOT EXISTS (
-               SELECT 1 FROM input_evidence_current c
+               SELECT 1 FROM input_evidence_current c INDEXED BY input_native_known_current
                WHERE c.agent_id=?2 AND c.family=m.family AND c.record_id=m.record_id
            )
            AND NOT EXISTS (
-               SELECT 1 FROM input_query_birth_members b
+               SELECT 1 FROM input_query_birth_members b INDEXED BY input_native_known_birth
                WHERE b.agent_id=?2 AND b.identity_incarnation<>?3
                  AND b.family=m.family AND b.record_id=m.record_id
            )
