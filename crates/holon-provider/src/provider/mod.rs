@@ -1327,65 +1327,44 @@ pub use tool_schema::{emitted_tool_json_schema, ToolSchemaContract};
 mod attempt_token_usage_tests {
     use super::*;
 
-    fn assert_invariants(usage: AttemptTokenUsage) {
-        assert_eq!(
-            usage.prompt_total(),
-            usage
-                .uncached_input_tokens
-                .saturating_add(usage.cache_read_tokens)
-                .saturating_add(usage.cache_write_tokens),
-        );
-        if let Some(reasoning) = usage.reasoning_tokens {
-            assert!(
-                reasoning <= usage.output_tokens,
-                "reasoning {reasoning} must be a subset of output {}",
-                usage.output_tokens
+    #[test]
+    fn normalizes_attempt_token_usage_by_transport() {
+        // Expected: (uncached, cache read, cache write, total prompt, output, reasoning).
+        for (case, usage, expected) in [
+            (
+                "gemini",
+                AttemptTokenUsage::from_inclusive_input(5000, 1000, 0, 400 + 100, Some(100)),
+                (4000, 1000, 0, 5000, 500, Some(100)),
+            ),
+            (
+                "openai_chat",
+                AttemptTokenUsage::from_inclusive_input(5000, 1000, 0, 800, Some(200)),
+                (4000, 1000, 0, 5000, 800, Some(200)),
+            ),
+            (
+                "anthropic",
+                AttemptTokenUsage::from_exclusive_input(4000, 1000, 500, 300, None),
+                (4000, 1000, 500, 5500, 300, None),
+            ),
+            (
+                "inclusive_saturates",
+                AttemptTokenUsage::from_inclusive_input(100, 500, 0, 10, None),
+                (0, 500, 0, 500, 10, None),
+            ),
+        ] {
+            assert_eq!(
+                (
+                    usage.uncached_input_tokens,
+                    usage.cache_read_tokens,
+                    usage.cache_write_tokens,
+                    usage.prompt_total(),
+                    usage.output_tokens,
+                    usage.reasoning_tokens
+                ),
+                expected,
+                "case={case}"
             );
         }
-    }
-
-    // Table-driven per-transport mapping (acceptance 1-4). Each case feeds the
-    // transport's wire fields through the matching normalizer.
-    #[test]
-    fn gemini_inclusive_input_splits_cache_and_folds_thoughts() {
-        // prompt=5000, cached=1000, candidates=400, thoughts=100
-        let usage = AttemptTokenUsage::from_inclusive_input(5000, 1000, 0, 400 + 100, Some(100));
-        assert_eq!(usage.uncached_input_tokens, 4000);
-        assert_eq!(usage.cache_read_tokens, 1000);
-        assert_eq!(usage.cache_write_tokens, 0);
-        assert_eq!(usage.output_tokens, 500);
-        assert_eq!(usage.reasoning_tokens, Some(100));
-        assert_invariants(usage);
-    }
-
-    #[test]
-    fn openai_chat_inclusive_input_never_double_counts_cache() {
-        // prompt=5000 includes cached=1000; output=800 includes reasoning=200.
-        let usage = AttemptTokenUsage::from_inclusive_input(5000, 1000, 0, 800, Some(200));
-        assert_eq!(usage.uncached_input_tokens, 4000);
-        assert_eq!(usage.cache_read_tokens, 1000);
-        assert_eq!(usage.prompt_total(), 5000);
-        assert_eq!(usage.output_tokens, 800);
-        assert_invariants(usage);
-    }
-
-    #[test]
-    fn anthropic_exclusive_input_keeps_cache_and_output_separate() {
-        // input=4000 is uncached-only; cache read/creation are separate.
-        let usage = AttemptTokenUsage::from_exclusive_input(4000, 1000, 500, 300, None);
-        assert_eq!(usage.uncached_input_tokens, 4000);
-        assert_eq!(usage.cache_read_tokens, 1000);
-        assert_eq!(usage.cache_write_tokens, 500);
-        assert_eq!(usage.output_tokens, 300);
-        assert_eq!(usage.reasoning_tokens, None);
-        assert_invariants(usage);
-    }
-
-    #[test]
-    fn inclusive_input_saturates_when_cache_exceeds_input() {
-        let usage = AttemptTokenUsage::from_inclusive_input(100, 500, 0, 10, None);
-        assert_eq!(usage.uncached_input_tokens, 0);
-        assert_invariants(usage);
     }
 
     #[test]

@@ -227,29 +227,26 @@ fn make_token(payload: serde_json::Value) -> String {
 }
 
 #[test]
-fn extracts_account_id_from_nested_access_claims() {
-    let token = make_token(json!({
-        "https://api.openai.com/auth": {
-            "chatgpt_account_id": "acct_nested"
-        }
-    }));
-
-    assert_eq!(
-        extract_account_id_from_access_token(&token).as_deref(),
-        Some("acct_nested")
-    );
-}
-
-#[test]
-fn extracts_account_id_from_chatgpt_account_id_claim() {
-    let token = make_token(json!({
-        "chatgpt_account_id": "acct_chatgpt"
-    }));
-
-    assert_eq!(
-        extract_account_id_from_access_token(&token).as_deref(),
-        Some("acct_chatgpt")
-    );
+fn extracts_account_id_from_access_claim_shapes() {
+    for (case, expected, payload) in [
+        (
+            "nested",
+            "acct_nested",
+            json!({"https://api.openai.com/auth": {"chatgpt_account_id": "acct_nested"}}),
+        ),
+        (
+            "top_level",
+            "acct_chatgpt",
+            json!({"chatgpt_account_id": "acct_chatgpt"}),
+        ),
+    ] {
+        let token = make_token(payload);
+        assert_eq!(
+            extract_account_id_from_access_token(&token).as_deref(),
+            Some(expected),
+            "case={case}"
+        );
+    }
 }
 
 #[test]
@@ -401,61 +398,48 @@ fn device_user_code_response_accepts_string_and_numeric_timing_fields() {
 }
 
 #[test]
-fn classify_device_poll_status_uses_oauth_error_codes() {
-    assert_eq!(
-        classify_device_poll_status(
-            reqwest::StatusCode::BAD_REQUEST,
-            r#"{"error":"authorization_pending"}"#
+fn classify_device_poll_status_uses_oauth_code_before_http_fallback() {
+    use reqwest::StatusCode as Http;
+    use DevicePollStatus::{AccessDenied, Expired, Pending, SlowDown};
+
+    for (code, status, expected) in [
+        ("authorization_pending", Http::BAD_REQUEST, Pending),
+        ("slow_down", Http::TOO_MANY_REQUESTS, SlowDown),
+        ("expired_token", Http::BAD_REQUEST, Expired),
+        ("access_denied", Http::BAD_REQUEST, AccessDenied),
+    ] {
+        let body = json!({"error": code}).to_string();
+        // GitHub sends the same OAuth errors with HTTP 200.
+        for status in [status, Http::OK] {
+            assert_eq!(
+                classify_device_poll_status(status, &body),
+                expected,
+                "case={code}/{status}"
+            );
+        }
+    }
+    for (case, status, body, expected) in [
+        ("empty_403", Http::FORBIDDEN, "", Pending),
+        ("empty_429", Http::TOO_MANY_REQUESTS, "", SlowDown),
+        (
+            "openai_pending_403",
+            Http::FORBIDDEN,
+            r#"{"code":"forbidden","message":"Device authorization is pending. Please try again."}"#,
+            Pending,
         ),
-        DevicePollStatus::Pending
-    );
-    assert_eq!(
-        classify_device_poll_status(
-            reqwest::StatusCode::TOO_MANY_REQUESTS,
-            r#"{"error":"slow_down"}"#
+        (
+            "denied_403",
+            Http::FORBIDDEN,
+            r#"{"error":"access_denied"}"#,
+            AccessDenied,
         ),
-        DevicePollStatus::SlowDown
-    );
-    assert_eq!(
-        classify_device_poll_status(
-            reqwest::StatusCode::BAD_REQUEST,
-            r#"{"error":"expired_token"}"#
-        ),
-        DevicePollStatus::Expired
-    );
-    assert_eq!(
-        classify_device_poll_status(
-            reqwest::StatusCode::BAD_REQUEST,
-            r#"{"error":"access_denied"}"#
-        ),
-        DevicePollStatus::AccessDenied
-    );
-    assert_eq!(
-        classify_device_poll_status(reqwest::StatusCode::FORBIDDEN, ""),
-        DevicePollStatus::Pending
-    );
-    assert_eq!(
-        classify_device_poll_status(reqwest::StatusCode::TOO_MANY_REQUESTS, ""),
-        DevicePollStatus::SlowDown
-    );
-    // OpenAI returns HTTP 403 with a non-standard error code when the
-    // device authorization is still pending. This should be treated as
-    // Pending, not Failed.
-    assert_eq!(
-        classify_device_poll_status(
-            reqwest::StatusCode::FORBIDDEN,
-            r#"{"code":"forbidden","message":"Device authorization is pending. Please try again."}"#
-        ),
-        DevicePollStatus::Pending
-    );
-    // But access_denied on 403 should still be terminal.
-    assert_eq!(
-        classify_device_poll_status(
-            reqwest::StatusCode::FORBIDDEN,
-            r#"{"error":"access_denied"}"#
-        ),
-        DevicePollStatus::AccessDenied
-    );
+    ] {
+        assert_eq!(
+            classify_device_poll_status(status, body),
+            expected,
+            "case={case}"
+        );
+    }
 }
 
 #[test]
@@ -515,62 +499,39 @@ fn github_copilot_client_id_resolution_preserves_override_precedence() {
 }
 
 #[test]
-fn github_copilot_material_records_client_id_and_expiry() {
-    let result = github_tokens_to_login_result(
-        &OAuthProviderConfig::github_copilot("Iv1.user-owned-client"),
-        "gho_access".to_string(),
-        Some("ghr_refresh".to_string()),
-        Some(28800),
-    )
-    .expect("GitHub Copilot material should serialize");
-    let auth: AuthDotJson =
-        serde_json::from_str(&result.material).expect("material should use auth.json shape");
-
-    assert_eq!(
-        auth.oauth_client_id.as_deref(),
-        Some("Iv1.user-owned-client")
-    );
-    let tokens = auth.tokens.expect("tokens should be present");
-    assert_eq!(tokens.access_token, "gho_access");
-    assert_eq!(tokens.refresh_token, "ghr_refresh");
-    assert!(auth.expires_at.is_some());
-}
-
-#[test]
-fn github_copilot_material_without_refresh_token_stays_refreshable_shaped() {
-    let result = github_tokens_to_login_result(
-        &OAuthProviderConfig::github_copilot("Iv1.user-owned-client"),
-        "gho_access".to_string(),
-        None,
-        None,
-    )
-    .expect("GitHub Copilot material should serialize");
-    let auth: AuthDotJson =
-        serde_json::from_str(&result.material).expect("material should use auth.json shape");
-
-    assert_eq!(auth.tokens.expect("tokens").refresh_token, "");
-    assert!(auth.expires_at.is_none());
-}
-
-#[test]
-fn github_device_poll_uses_oauth_standard_error_codes() {
-    assert_eq!(
-        classify_device_poll_status(
-            reqwest::StatusCode::OK,
-            r#"{"error":"authorization_pending"}"#
+fn github_copilot_material_preserves_refresh_shape() {
+    for (case, refresh_token, expires_in, expected_refresh) in [
+        (
+            "with_refresh_and_expiry",
+            Some("ghr_refresh"),
+            Some(28800),
+            "ghr_refresh",
         ),
-        DevicePollStatus::Pending
-    );
-    assert_eq!(
-        classify_device_poll_status(reqwest::StatusCode::OK, r#"{"error":"slow_down"}"#),
-        DevicePollStatus::SlowDown
-    );
-    assert_eq!(
-        classify_device_poll_status(reqwest::StatusCode::OK, r#"{"error":"expired_token"}"#),
-        DevicePollStatus::Expired
-    );
-    assert_eq!(
-        classify_device_poll_status(reqwest::StatusCode::OK, r#"{"error":"access_denied"}"#),
-        DevicePollStatus::AccessDenied
-    );
+        ("without_refresh_or_expiry", None, None, ""),
+    ] {
+        let result = github_tokens_to_login_result(
+            &OAuthProviderConfig::github_copilot("Iv1.user-owned-client"),
+            "gho_access".to_string(),
+            refresh_token.map(str::to_string),
+            expires_in,
+        )
+        .unwrap_or_else(|error| panic!("case={case}: serialize GitHub material: {error}"));
+        let auth: AuthDotJson = serde_json::from_str(&result.material)
+            .unwrap_or_else(|error| panic!("case={case}: decode auth.json: {error}"));
+        let tokens = auth
+            .tokens
+            .unwrap_or_else(|| panic!("case={case}: missing tokens"));
+        assert_eq!(
+            auth.oauth_client_id.as_deref(),
+            Some("Iv1.user-owned-client"),
+            "case={case}"
+        );
+        assert_eq!(tokens.access_token, "gho_access", "case={case}");
+        assert_eq!(tokens.refresh_token, expected_refresh, "case={case}");
+        assert_eq!(
+            auth.expires_at.is_some(),
+            expires_in.is_some(),
+            "case={case}"
+        );
+    }
 }
