@@ -122,7 +122,7 @@ pub(super) fn remove(home: &Path, id: &str) -> Result<()> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, holon_lib_test_shard = "d"))]
 mod tests {
     use super::*;
     use crate::mcp::schema::remove_installation_cache;

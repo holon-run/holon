@@ -164,7 +164,10 @@ defining a connector-specific environment variable. Holon creates a managed
 directory under `$HOLON_HOME/tmp/connectors/<connector-id>/` before launching
 the connector and sets `TMPDIR` (`TMPDIR`, `TMP`, and `TEMP` on Windows). Each
 explicit connector `env` entry takes precedence over its corresponding default.
-The directories are private (`0700`) on Unix. Files survive sync and upgrades;
+The directories are private (`0700`) on Unix. Holon rejects symbolic links
+and, on Windows, other reparse points such as directory junctions anywhere
+from `$HOLON_HOME/tmp` through the connector's managed directory.
+Files survive sync and upgrades;
 removing the connector deletes only its managed temp directory, not an
 explicitly configured external directory. Holon does not automatically prune
 these files.

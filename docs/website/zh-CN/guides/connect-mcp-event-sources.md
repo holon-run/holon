@@ -101,7 +101,9 @@ holon config connector show team-events
 - `streamable_http` 通过 HTTP/HTTPS 连接（`url` 不得内嵌凭据或包含 `#fragment`），并直接从 `credential_profile` 推导 HTTP 认证方式（bearer token、用户名/密码、自定义渲染请求头或 OAuth 状态）。
 - `stdio` 直接以 `args` 启动 `program`（绝不经过 shell），并在宿主进程内展开 `{{secret}}`、`{{username}}`、`{{password}}`、`{{access_token}}`、`{{refresh_token}}` 或自定义 `{{field}}` 等占位符后，才将 `env` 注入子进程。
 
-编写 `stdio` 连接器时，请使用语言的标准临时目录 API（如 Node.js `os.tmpdir()` 或 Python `tempfile`），不要另定义连接器专用的环境变量。Holon 会在启动连接器前创建 `$HOLON_HOME/tmp/connectors/<connector-id>/`，并设置 `TMPDIR`（Windows 上设置 `TMPDIR`、`TMP` 和 `TEMP`）。`env` 中显式设置的每个变量优先于对应默认值。Unix 下，受管目录的权限为 `0700`。同步和升级会保留这些文件；移除连接器只删除它的受管临时目录，不删除显式配置的外部目录。Holon 不会自动清理这些文件。
+编写 `stdio` 连接器时，请使用语言的标准临时目录 API（如 Node.js `os.tmpdir()` 或 Python `tempfile`），不要另定义连接器专用的环境变量。Holon 会在启动连接器前创建 `$HOLON_HOME/tmp/connectors/<connector-id>/`，并设置 `TMPDIR`（Windows 上设置 `TMPDIR`、`TMP` 和 `TEMP`）。`env` 中显式设置的每个变量优先于对应默认值。Unix 下，受管目录的权限为 `0700`。从 `$HOLON_HOME/tmp` 到连接器受管目录，Holon 不允许任何一级使用符号链接；在 Windows 上也不允许目录联接（junction）等其他重解析点。
+
+同步和升级会保留这些文件；移除连接器只删除它的受管临时目录，不删除显式配置的外部目录。Holon 不会自动清理这些文件。
 
 如果希望工具调用复用池化会话，而不是每次连接-调用-关闭，可以在 `holon config connector add` 中传入 `--idle-ttl-secs`、`--session-scope` 和 `--exclusive-key`，或在 `$HOLON_HOME/config.json` 的 `connectors.instances` 下配置：
 

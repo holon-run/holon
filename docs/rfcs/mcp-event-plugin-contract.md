@@ -79,6 +79,8 @@ spawning a `uxc` CLI wrapper or requiring the `uxc` background daemon:
     installation under `$HOLON_HOME/tmp/connectors/` and supplies `TMPDIR`
     (`TMPDIR`, `TMP`, and `TEMP` on Windows), without overriding explicit
     connector `env` values. On Unix the managed directories are mode `0700`.
+    Managed path components cannot be symbolic links or, on Windows, other
+    reparse points such as directory junctions.
     Temp files survive catalog sync and upgrades, but connector removal
     deletes the managed directory. This is a default location, not a sandbox.
   - `McpEndpoint::StreamableHttp`: connects to an explicit `http`/`https` MCP
