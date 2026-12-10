@@ -208,7 +208,7 @@ pub(super) fn backfill_legacy_dispatch_seals(connection: &mut Connection) -> Res
     Ok(())
 }
 
-fn apply_runtime_backfill(transaction: &Transaction<'_>, step: RuntimeBackfill) -> Result<()> {
+fn apply_runtime_backfill(transaction: &Transaction<'_>, step: RuntimeBackfill<'_>) -> Result<()> {
     match step {
         RuntimeBackfill::EpisodeContinuity => {
             super::episode_snapshot::capture_episode_continuity_upgrade_tx(
@@ -252,8 +252,8 @@ fn apply_runtime_backfill(transaction: &Transaction<'_>, step: RuntimeBackfill) 
         RuntimeBackfill::RepairInputEvidenceOwnership => {
             input_evidence_ownership_repair::backfill_tx(transaction)?;
         }
-        RuntimeBackfill::RetireShadowQualificationTables => {
-            input_evidence_ownership_repair::reclaim_before_shadow_drop_tx(transaction)?;
+        RuntimeBackfill::RetireShadowQualificationTables(progress) => {
+            input_evidence_ownership_repair::reclaim_before_shadow_drop_tx(transaction, progress)?;
         }
         RuntimeBackfill::DispatchMemory => {
             super::dispatch_memory::capture_legacy_dispatches_at_upgrade_tx(transaction)?;

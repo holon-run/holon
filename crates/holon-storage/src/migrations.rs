@@ -30,7 +30,9 @@ use holon_domain::{
 };
 
 mod history;
+mod shadow_retirement;
 pub use history::{FIRST_FEATURE_VERSION, LAST_FEATURE_VERSION};
+pub use shadow_retirement::{V133IndexValidationError, V133Progress};
 
 pub struct Migration {
     pub version: i64,
@@ -4974,16 +4976,6 @@ pub const RETIRED_SHADOW_QUALIFICATION_TABLES: &[&str] = &[
     "task_status_delegation_sources",
 ];
 
-fn drop_retired_shadow_qualification_tables(transaction: &Transaction<'_>) -> Result<()> {
-    for view in RETIRED_SHADOW_QUALIFICATION_VIEWS {
-        transaction.execute(&format!("DROP VIEW IF EXISTS {view}"), [])?;
-    }
-    for table in RETIRED_SHADOW_QUALIFICATION_TABLES {
-        transaction.execute(&format!("DROP TABLE IF EXISTS {table}"), [])?;
-    }
-    Ok(())
-}
-
 fn retire_storage_domains(transaction: &Transaction<'_>) -> Result<()> {
     if !table_exists_tx(transaction, "storage_domains")? {
         bail!(
@@ -5393,7 +5385,7 @@ fn migrate_agent_template_remote_source_retry_deadline(
 
 /// Runtime-owned domain qualifications performed during a storage upgrade.
 #[derive(Debug, Clone, Copy)]
-pub enum RuntimeBackfill {
+pub enum RuntimeBackfill<'a> {
     EpisodeContinuity,
     InputEvidence,
     WorkDomain,
@@ -5405,13 +5397,13 @@ pub enum RuntimeBackfill {
     CanonicalInputEvidenceOwnership,
     CanonicalTaskOwnership,
     RepairInputEvidenceOwnership,
-    RetireShadowQualificationTables,
+    RetireShadowQualificationTables(&'a V133Progress),
     DispatchMemory,
 }
 
-pub type ApplyRuntimeBackfill = fn(&Transaction<'_>, RuntimeBackfill) -> Result<()>;
+pub type ApplyRuntimeBackfill = fn(&Transaction<'_>, RuntimeBackfill<'_>) -> Result<()>;
 
-fn unexpected_runtime_backfill(_: &Transaction<'_>, backfill: RuntimeBackfill) -> Result<()> {
+fn unexpected_runtime_backfill(_: &Transaction<'_>, backfill: RuntimeBackfill<'_>) -> Result<()> {
     bail!("release baseline unexpectedly requires runtime backfill {backfill:?}")
 }
 
@@ -5444,6 +5436,9 @@ pub fn apply_migration(
         migration_name = migration.name,
         "starting runtime database migration"
     );
+    if migration.name == RETIRE_SHADOW_QUALIFICATION_TABLES_NAME {
+        return shadow_retirement::apply(connection, migration, runtime_backfill, started);
+    }
     let result = (|| {
         if migration.name == "scheduler_lifecycle_owners" {
             return migrate_scheduler_lifecycle_owners(connection, migration);
@@ -5601,17 +5596,11 @@ fn apply_migration_transaction(
         }
         "canonical_task_ownership" => Some(RuntimeBackfill::CanonicalTaskOwnership),
         "repair_input_evidence_ownership" => Some(RuntimeBackfill::RepairInputEvidenceOwnership),
-        RETIRE_SHADOW_QUALIFICATION_TABLES_NAME => {
-            Some(RuntimeBackfill::RetireShadowQualificationTables)
-        }
         "actual_dispatch_memory_responsibility" => Some(RuntimeBackfill::DispatchMemory),
         _ => None,
     };
     if let Some(backfill) = backfill {
         runtime_backfill(transaction, backfill)?;
-    }
-    if migration.name == RETIRE_SHADOW_QUALIFICATION_TABLES_NAME {
-        drop_retired_shadow_qualification_tables(transaction)?;
     }
     if migration.name == RETIRE_STORAGE_DOMAINS_NAME {
         retire_storage_domains(transaction)?;
