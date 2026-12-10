@@ -140,9 +140,9 @@ that A is unavailable instead of reaching B. A healthy B can be addressed
 explicitly. Restart preserves the explicit selection; first-agent onboarding
 without an explicit selection is unchanged.
 
-If the runtime DB opens but the shared queue relation is unavailable, or a
-startup queue compare-and-set is rejected by a constraint and its transaction
-is confirmed rolled back, the daemon accepts authorized status, readiness,
+A startup queue compare-and-set rejected by a constraint, with its
+transaction confirmed rolled back, is the only queue-failure class that keeps
+the daemon manageable: the daemon accepts authorized status, readiness,
 config reads, and shutdown on the existing management endpoints. Startup has
 finished but `healthy` is false; authorized status and readiness include
 `startup_queue_failure`. `daemon start` and `daemon restart` leave the daemon
@@ -152,7 +152,15 @@ The daemon does not continue queue recovery or start queue consumers, and
 business routes return unavailable. A failed queue
 operation does not by itself prove which agent is affected and does not create
 an Agent quarantine record. An uncertain write is never retried by this path.
-The runtime DB open and migration gates still fail before listening.
+External structural damage to the shared database — a missing `queue_entries`
+relation, a missing required `queue_entries` column, or a corrupt database file —
+is class A global infrastructure damage (#4976), not a degraded-management
+scenario. After opening and migrating the runtime DB, pre-server storage
+preparation checks for all required queue columns even when there is no resolved
+default agent. These steps fail closed before any listener binds, matching
+whole-database-unavailability (R2) fail-fast behavior. The degraded management
+route never opens for this damage, and preparation does not report a deferred
+success.
 
 ### Agent-local constructor isolation
 

@@ -63,49 +63,6 @@ impl RuntimeDb {
         Some(RuntimeStartupQueueFailure::QueueRecoveryWriteFailedUnknownScope)
     }
 
-    /// Reader checkout and transaction errors are not evidence of queue failure.
-    pub fn check_startup_queue(&self) -> Result<Option<RuntimeStartupQueueFailure>> {
-        self.read_for_preparation(|tx| {
-            let has_table = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
-                               WHERE name='queue_entries' AND type='table')",
-                [],
-                |row| row.get::<_, bool>(0),
-            )?;
-            if !has_table {
-                return Ok(Some(RuntimeStartupQueueFailure::SharedQueueSchemaUnavailable));
-            }
-            // Inspect the result metadata rather than using a PRAGMA on the
-            // protected reader, then touch the relation without decoding entries.
-            let inspect = || -> rusqlite::Result<_> {
-                let columns = tx.prepare("SELECT * FROM main.queue_entries LIMIT 0")?;
-                let names = columns.column_names();
-                if ![
-                    "message_id", "agent_id", "priority", "status", "created_at",
-                    "updated_at", "payload_json",
-                ]
-                .iter()
-                .all(|column| names.contains(column))
-                {
-                    return Ok(Some(RuntimeStartupQueueFailure::SharedQueueSchemaUnavailable));
-                }
-                tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM main.queue_entries NOT INDEXED)",
-                    [],
-                    |row| row.get::<_, bool>(0),
-                )?;
-                Ok(None)
-            };
-            match inspect() {
-                Ok(evidence) => Ok(evidence),
-                Err(error) => {
-                    tracing::warn!(sqlite_code = ?error.sqlite_error_code(), "startup queue read failed");
-                    Ok(Some(RuntimeStartupQueueFailure::QueueReadFailedUnknownScope))
-                }
-            }
-        })
-    }
-
     pub(crate) fn bootstrap_scope_facts(
         &self,
         scope: &InputEvidenceScope,

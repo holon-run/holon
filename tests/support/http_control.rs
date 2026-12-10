@@ -6642,27 +6642,312 @@ pub async fn real_daemon_offline_default_constructor_quarantine_keeps_serving() 
     offline_daemon_sample("default", false).await
 }
 
+/// #5036: external structural damage to the shared queue relation is class A
+/// global infrastructure damage (#4976). Startup must fail closed before the
+/// daemon binds any listener instead of reporting a pre-server success and
+/// deferring a queue failure to the degraded management route.
 #[cfg(unix)]
-pub async fn real_daemon_offline_shared_queue_failure_keeps_management_available() -> Result<()> {
-    offline_daemon_queue_failure_sample(false, false).await
+pub async fn real_daemon_offline_queue_schema_damage_fails_before_listening() -> Result<()> {
+    for damage in [
+        QueueSchemaDamage::DropTable,
+        QueueSchemaDamage::MissingColumn("agent_id"),
+        QueueSchemaDamage::MissingColumn("status"),
+        QueueSchemaDamage::MissingColumn("payload_json"),
+    ] {
+        offline_daemon_queue_schema_damage_fails_before_listening(&damage, QUEUE_SCHEMA_AGENT_ID)
+            .await?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub async fn real_daemon_offline_queue_schema_damage_fails_without_resolved_default() -> Result<()>
+{
+    offline_daemon_queue_schema_damage_fails_before_listening(
+        &QueueSchemaDamage::MissingColumn("payload_json"),
+        "missing-default",
+    )
+    .await
+}
+
+#[cfg(unix)]
+const QUEUE_SCHEMA_AGENT_ID: &str = "selected-a";
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum QueueSchemaDamage {
+    DropTable,
+    MissingColumn(&'static str),
+}
+
+#[cfg(unix)]
+impl QueueSchemaDamage {
+    fn apply(&self, db: &rusqlite::Connection) -> rusqlite::Result<()> {
+        match self {
+            Self::DropTable => db.execute_batch("DROP TABLE queue_entries"),
+            Self::MissingColumn(column) => db.execute_batch(&format!(
+                "ALTER TABLE queue_entries RENAME COLUMN {column} TO fixture_renamed_{column}"
+            )),
+        }
+    }
+
+    fn expected_error(&self) -> String {
+        match self {
+            Self::DropTable => "no such table: queue_entries".into(),
+            Self::MissingColumn(column) => format!("no such column: {column}"),
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn offline_daemon_queue_schema_damage_fails_before_listening(
+    damage: &QueueSchemaDamage,
+    default_agent_id: &str,
+) -> Result<()> {
+    use anyhow::{ensure, Context as _};
+    use holon::types::{QueueEntryRecord, QueueEntryStatus};
+    use rusqlite::OpenFlags;
+    use std::{fs, io::ErrorKind, process::Stdio};
+
+    const TOKEN: &str = "fixture-control-token";
+    const API_KEY: &str = "offline-fixture-key";
+    const EVIDENCE_BODY: &str = "pending before queue schema damage";
+    const AGENT: &str = QUEUE_SCHEMA_AGENT_ID;
+    let home = tempdir()?;
+    let path = home.path();
+    let mut config = TestConfigBuilder::new()
+        .with_data_dir(path.to_path_buf())
+        .with_workspace_dir(path.join("workspace"))
+        .with_control_token(TOKEN)
+        .build_retained();
+    let db_path = config.runtime_db_path();
+    let queued_message_id = {
+        let host =
+            RuntimeHost::new_with_provider(config.clone(), Arc::new(StubProvider::new("fixture")))?;
+        host.create_public_named_agent(AGENT, None, None, None)
+            .await?;
+        let runtime = host.get_or_create_agent(AGENT).await?;
+        let input = runtime
+            .storage()
+            .commit_message_evidence(&MessageEnvelope::new(
+                AGENT,
+                MessageKind::OperatorPrompt,
+                MessageOrigin::Operator {
+                    actor_id: None,
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Normal,
+                MessageBody::Text {
+                    text: EVIDENCE_BODY.into(),
+                },
+            ))?;
+        let now = chrono::Utc::now();
+        host.runtime_db()
+            .queue_entries()
+            .upsert(&QueueEntryRecord {
+                message_id: input.id.clone(),
+                agent_id: AGENT.into(),
+                priority: Priority::Normal,
+                status: QueueEntryStatus::Queued,
+                created_at: now,
+                updated_at: now,
+            })?;
+        drop(runtime);
+        host.shutdown().await?;
+        input.id
+    };
+    config.default_agent_id = default_agent_id.into();
+    config.default_agent_explicitly_configured = true;
+    {
+        let db = rusqlite::Connection::open(&db_path)?;
+        let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        ensure!(busy == 0, "could not checkpoint the fixture");
+        damage.apply(&db)?;
+    }
+    {
+        // The same gate `daemon start` and `holon serve` run before binding
+        // listeners must reject the damaged schema instead of deferring.
+        let error = holon::daemon::prepare_runtime_before_server(&config)
+            .expect_err("queue schema damage unexpectedly passed pre-server preparation");
+        let expected_error = damage.expected_error();
+        ensure!(
+            error
+                .chain()
+                .any(|cause| cause.to_string().contains(&expected_error)),
+            "expected {expected_error} from pre-server preparation, got {error:#}"
+        );
+    }
+    fs::create_dir_all(path.join("ui"))?;
+    fs::write(path.join("ui/index.html"), "offline-queue-schema-fixture")?;
+    fs::write(path.join("control.token"), TOKEN)?;
+    let address = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .to_string();
+    let log_path = path.join("serve.log");
+    let log = fs::File::create(&log_path)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_holon"))
+        .kill_on_drop(true)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", path)
+        .env("HOLON_HOME", path)
+        .env("HOLON_WORKSPACE_DIR", path.join("workspace"))
+        .env("HOLON_SOCKET_PATH", path.join("run/control.sock"))
+        .env("HOLON_AGENT_ID", default_agent_id)
+        .env("HOLON_MODEL", "openai/gpt-5.4")
+        .env("OPENAI_API_KEY", API_KEY)
+        .env("OPENAI_BASE_URL", "http://127.0.0.1:9")
+        .current_dir(path)
+        .args([
+            "serve",
+            "--listen",
+            &address,
+            "--token-file",
+            "control.token",
+            "--web-dist",
+            "ui",
+            "--desktop-integration=false",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        .spawn()?;
+
+    let check = tokio::time::timeout_at(deadline, async {
+        loop {
+            match tokio::net::TcpStream::connect(&address).await {
+                Ok(_) => anyhow::bail!("holon serve accepted a TCP connection"),
+                Err(error) if error.kind() == ErrorKind::ConnectionRefused => {}
+                Err(error) => return Err(error).context("probing holon serve listener"),
+            }
+            if let Some(status) = child.try_wait()? {
+                ensure!(
+                    status.code().is_some_and(|code| code != 0),
+                    "expected a nonzero exit code from holon serve, got {status}"
+                );
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    })
+    .await
+    .context("holon serve did not exit within 60 seconds")
+    .and_then(|check| check);
+    if check.is_err() && child.try_wait()?.is_none() {
+        child.kill().await?;
+    }
+    let log = fs::read_to_string(&log_path)?;
+    ensure!(
+        [EVIDENCE_BODY, TOKEN, API_KEY]
+            .into_iter()
+            .all(|value| !log.contains(value)),
+        "startup log exposed fixture evidence or credentials"
+    );
+    check.with_context(|| log.clone())?;
+    ensure!(
+        !log.contains("serving_ready") && !log.contains("Holon listening on"),
+        "holon serve reported readiness or bound its listener"
+    );
+    ensure!(
+        !log.to_ascii_lowercase()
+            .contains("queue-degraded management mode"),
+        "queue schema damage entered the degraded management route: {log}"
+    );
+    let expected_error = damage.expected_error();
+    ensure!(
+        log.contains(&expected_error),
+        "startup log did not identify queue schema damage: {log}"
+    );
+    // Fail-closed: a startup that never served must not repair or further
+    // damage the shared database.
+    {
+        let db = rusqlite::Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        match damage {
+            QueueSchemaDamage::DropTable => {
+                let has_table: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                                   WHERE name='queue_entries' AND type='table')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                ensure!(
+                    !has_table,
+                    "queue_entries reappeared after the failed startup"
+                );
+            }
+            QueueSchemaDamage::MissingColumn(column) => {
+                let (expected, value): (String, String) = match *column {
+                    "agent_id" => (
+                        AGENT.into(),
+                        db.query_row(
+                            "SELECT fixture_renamed_agent_id FROM queue_entries WHERE message_id=?1",
+                            [&queued_message_id],
+                            |row| row.get(0),
+                        )?,
+                    ),
+                    "status" => (
+                        "queued".into(),
+                        db.query_row(
+                            "SELECT fixture_renamed_status FROM queue_entries WHERE message_id=?1",
+                            [&queued_message_id],
+                            |row| row.get(0),
+                        )?,
+                    ),
+                    "payload_json" => (
+                        queued_message_id.clone(),
+                        db.query_row(
+                            "SELECT json_extract(fixture_renamed_payload_json, '$.message_id')
+                             FROM queue_entries WHERE message_id=?1",
+                            [&queued_message_id],
+                            |row| row.get(0),
+                        )?,
+                    ),
+                    other => anyhow::bail!("unsupported damage column: {other}"),
+                };
+                ensure!(
+                    value == expected,
+                    "failed startup mutated the queued entry: {value}"
+                );
+            }
+        }
+        let identities: i64 = db.query_row("SELECT COUNT(*) FROM agent_identities", [], |row| {
+            row.get(0)
+        })?;
+        ensure!(identities >= 1, "failed startup dropped the fixture agents");
+    }
+    match fs::read(path.join("run/quarantine-summary.json")) {
+        Ok(bytes) => {
+            let summary: serde_json::Value = serde_json::from_slice(&bytes)?;
+            let current = &summary["current"];
+            ensure!(
+                summary["version"] == 2
+                    && current["entries"].as_array().is_some_and(Vec::is_empty)
+                    && current["omitted_entries"] == 0,
+                "expected no quarantine entries in the v2 summary"
+            );
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("reading quarantine summary"),
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
 pub async fn real_daemon_start_retains_queue_degraded_management() -> Result<()> {
-    offline_daemon_queue_failure_sample(false, true).await
+    offline_daemon_queue_recovery_write_failure_sample(true).await
 }
 
 #[cfg(unix)]
 pub async fn real_daemon_offline_queue_recovery_write_failure_keeps_management_available(
 ) -> Result<()> {
-    offline_daemon_queue_failure_sample(true, false).await
+    offline_daemon_queue_recovery_write_failure_sample(false).await
 }
 
 #[cfg(unix)]
-async fn offline_daemon_queue_failure_sample(
-    recovery_write_failure: bool,
-    via_daemon_start: bool,
-) -> Result<()> {
+async fn offline_daemon_queue_recovery_write_failure_sample(via_daemon_start: bool) -> Result<()> {
     use anyhow::{ensure, Context as _};
     use holon::types::{QueueEntryRecord, QueueEntryStatus};
     use serde_json::{json, Value};
@@ -6705,11 +6990,7 @@ async fn offline_daemon_queue_failure_sample(
         message_id: input.id,
         agent_id: A.into(),
         priority: Priority::Normal,
-        status: if recovery_write_failure {
-            QueueEntryStatus::Dequeued
-        } else {
-            QueueEntryStatus::Queued
-        },
+        status: QueueEntryStatus::Dequeued,
         created_at: now,
         updated_at: now,
     };
@@ -6719,32 +7000,18 @@ async fn offline_daemon_queue_failure_sample(
     drop(host);
 
     let db = rusqlite::Connection::open(&db_path)?;
-    let (payload_column, expected_status, expected_failure) = if recovery_write_failure {
-        // Keep the table readable. Fail the actual orphan-claim recovery
-        // UPDATE, without producing an ACK or making the fixture DB corrupt.
-        db.execute_batch(
-            "CREATE TRIGGER fixture_fail_queue_update BEFORE UPDATE ON queue_entries
-             BEGIN SELECT RAISE(ABORT, 'fixture queue update failure'); END",
-        )?;
-        (
-            "payload_json",
-            "dequeued",
-            "queue_recovery_write_failed_unknown_scope",
-        )
-    } else {
-        db.execute_batch(
-            "ALTER TABLE queue_entries RENAME COLUMN payload_json TO fixture_preserved_payload_json",
-        )?;
-        (
-            "fixture_preserved_payload_json",
-            "queued",
-            "shared_queue_schema_unavailable",
-        )
-    };
+    // Keep the table readable. Fail the actual orphan-claim recovery
+    // UPDATE, without producing an ACK or making the fixture DB corrupt.
+    db.execute_batch(
+        "CREATE TRIGGER fixture_fail_queue_update BEFORE UPDATE ON queue_entries
+         BEGIN SELECT RAISE(ABORT, 'fixture queue update failure'); END",
+    )?;
+    let expected_status = "dequeued";
+    let expected_failure = "queue_recovery_write_failed_unknown_scope";
     let queue_rows = || -> Result<Vec<(String, String, String, String)>> {
-        let mut stmt = db.prepare(&format!(
-            "SELECT message_id, agent_id, status, {payload_column} FROM queue_entries ORDER BY message_id",
-        ))?;
+        let mut stmt = db.prepare(
+            "SELECT message_id, agent_id, status, payload_json FROM queue_entries ORDER BY message_id",
+        )?;
         let rows = stmt
             .query_map([], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
