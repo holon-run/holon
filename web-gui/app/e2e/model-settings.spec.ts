@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { sessionFor } from "./test-session";
+import { fetchJsonRoute, sessionFor } from "./test-session";
 
 const primary = "openai@default/shared-model";
 const alternative = "dashscope@coding/shared-model";
@@ -29,23 +29,19 @@ async function setup(page: Page, routeDefaultTier?: string, rejection?: string) 
         : { ok: true, changed: true, runtime_surface: surface },
     });
   });
-  await page.route("**/api/agents/snapshot", async (route) => {
-    const response = await route.fetch(); const roster = await response.json();
+  await page.route("**/api/agents/snapshot", (route) => fetchJsonRoute(route, (roster) => {
     for (const entry of roster.agents) { entry.agent.model = modelState(); entry.agent.current_run_id = "active-run"; }
-    await route.fulfill({ json: roster });
-  });
-  await page.route("**/api/agents/bootstrap-agent/projection-snapshot", async (route) => {
-    const response = await route.fetch(); const snapshot = await response.json();
+    return roster;
+  }));
+  await page.route("**/api/agents/bootstrap-agent/projection-snapshot", (route) => fetchJsonRoute(route, (snapshot) => {
     if (snapshot.projection) { snapshot.projection.agent.model = modelState(); snapshot.projection.agent.current_run_id = "active-run"; }
-    await route.fulfill({ json: snapshot, status: response.status() });
-  });
-  await page.route("**/api/agents/bootstrap-agent/state", async (route) => {
-    const response = await route.fetch();
-    const state = await response.json();
+    return snapshot;
+  }));
+  await page.route("**/api/agents/bootstrap-agent/state", (route) => fetchJsonRoute(route, (state) => {
     state.agent.model = modelState();
     state.session.current_run_id = "active-run";
-    await route.fulfill({ json: state });
-  });
+    return state;
+  }));
   await page.route("**/api/control/agents/bootstrap-agent/model", async (route) => {
     const body = route.request().postDataJSON(); posts.push(body); selection = body.model; source = "agent_override"; tier = body.service_tier; effort = body.reasoning_effort;
     await route.fulfill({ json: { model: modelState() } });
