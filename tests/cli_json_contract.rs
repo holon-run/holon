@@ -438,14 +438,20 @@ fn assert_success(output: Output, args: &[&str]) -> Value {
         .unwrap_or_else(|error| panic!("stdout should be JSON for {args:?}: {error}\n{stdout}"))
 }
 
-/// `runtime_db_busy` is a retryable transient storage condition; boundedly
-/// retry the read so a parallel-load busy window does not flake the test.
+/// `runtime_db_busy` is a retryable transient publication condition; retry the
+/// read for a bounded wall-clock window so a parallel-load busy window does not
+/// flake the test. The deadline matches the other daemon-readiness retries in
+/// this file instead of assuming a fixed attempt latency.
 fn run_json_with_env_retrying_busy(
     home: &tempfile::TempDir,
     args: &[&str],
     envs: &[(&str, &str)],
 ) -> Value {
-    for _ in 0..20 {
+    const BUSY_DEADLINE: Duration = Duration::from_secs(30);
+    let deadline = Instant::now() + BUSY_DEADLINE;
+    let mut attempts = 0u32;
+    loop {
+        attempts += 1;
         let mut command = isolated_holon_command(home);
         for (key, value) in envs {
             command.env(key, value);
@@ -456,12 +462,17 @@ fn run_json_with_env_retrying_busy(
             .unwrap_or_else(|error| panic!("run holon {args:?}: {error}"));
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         if stderr.contains("runtime_db_busy") {
+            if Instant::now() >= deadline {
+                panic!(
+                    "holon {args:?} stayed runtime_db_busy for {BUSY_DEADLINE:?} \
+                     ({attempts} attempts); last stderr:\n{stderr}"
+                );
+            }
             std::thread::sleep(std::time::Duration::from_millis(100));
             continue;
         }
         return assert_success(output, args);
     }
-    run_json_with_env(home, args, envs)
 }
 
 fn run_json_with_stderr(home: &tempfile::TempDir, args: &[&str]) -> (Value, String) {
