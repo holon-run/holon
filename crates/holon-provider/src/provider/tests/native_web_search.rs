@@ -158,12 +158,44 @@ async fn openai_native_web_search_sends_minimal_request_and_maps_citations() {
     assert!(body.get("prompt_cache_key").is_none());
 }
 
+async fn openai_native_search_with_response(
+    response: Value,
+) -> crate::provider::ProviderNativeSearchOutcome {
+    let base_url = spawn_test_server(
+        Router::new().route("/responses", post(move || async move { Json(response) })),
+    )
+    .await;
+    let fixture = ProviderFixture::openai("native-search-key");
+    let mut config = fixture.config.clone();
+    config.base_url = base_url;
+    let provider = OpenAiProvider::from_runtime_config(
+        &config,
+        "gpt-search",
+        1024,
+        fixture.home.path(),
+        TEST_CLIENT_VERSION,
+    )
+    .unwrap();
+    provider
+        .native_web_search(
+            openai_native_search_request(
+                "openai-search",
+                "openai-search/gpt-search",
+                "web_search_preview",
+                "openai_web_search",
+            ),
+            "standalone query",
+        )
+        .await
+        .expect("standalone search transport outcome must be Ok")
+}
+
 #[tokio::test]
-async fn openai_native_web_search_returns_empty_results_when_search_ran_without_sources() {
-    let base_url = spawn_test_server(Router::new().route(
-        "/responses",
-        post(move || async {
-            Json(json!({
+async fn openai_native_web_search_maps_response_shapes_to_outcomes() {
+    for (case, response, search_executed, expected_urls) in [
+        (
+            "search without sources is a successful empty result",
+            json!({
                 "id": "resp_empty_search",
                 "status": "completed",
                 "usage": { "input_tokens": 4, "output_tokens": 1 },
@@ -177,45 +209,13 @@ async fn openai_native_web_search_returns_empty_results_when_search_ran_without_
                         "content": [{ "type": "output_text", "text": "no sources" }]
                     }
                 ]
-            }))
-        }),
-    ))
-    .await;
-    let fixture = ProviderFixture::openai("native-search-key");
-    let mut config = fixture.config.clone();
-    config.base_url = base_url;
-    let provider = OpenAiProvider::from_runtime_config(
-        &config,
-        "gpt-search",
-        1024,
-        fixture.home.path(),
-        TEST_CLIENT_VERSION,
-    )
-    .unwrap();
-
-    let outcome = provider
-        .native_web_search(
-            openai_native_search_request(
-                "openai-search",
-                "openai-search/gpt-search",
-                "web_search_preview",
-                "openai_web_search",
-            ),
-            "obscure query",
-        )
-        .await
-        .expect("executed search without sources is a successful empty result");
-
-    assert!(outcome.search_executed);
-    assert!(outcome.citations.is_empty());
-}
-
-#[tokio::test]
-async fn openai_native_web_search_marks_pure_answer_as_search_not_executed() {
-    let base_url = spawn_test_server(Router::new().route(
-        "/responses",
-        post(move || async {
-            Json(json!({
+            }),
+            true,
+            Vec::<&str>::new(),
+        ),
+        (
+            "pure answer without a search call",
+            json!({
                 "id": "resp_pure_answer",
                 "status": "completed",
                 "usage": { "input_tokens": 4, "output_tokens": 1 },
@@ -224,88 +224,145 @@ async fn openai_native_web_search_marks_pure_answer_as_search_not_executed() {
                     "id": "msg_1",
                     "status": "completed",
                     "role": "assistant",
-                    "content": [{
-                        "type": "output_text",
-                        "text": "pure answer"
-                    }]
+                    "content": [{ "type": "output_text", "text": "pure answer" }]
                 }]
-            }))
-        }),
-    ))
-    .await;
-    let fixture = ProviderFixture::openai("native-search-key");
-    let mut config = fixture.config.clone();
-    config.base_url = base_url;
-    let provider = OpenAiProvider::from_runtime_config(
-        &config,
-        "gpt-search",
-        1024,
-        fixture.home.path(),
-        TEST_CLIENT_VERSION,
-    )
-    .unwrap();
-
-    let outcome = provider
-        .native_web_search(
-            openai_native_search_request(
-                "openai-search",
-                "openai-search/gpt-search",
-                "web_search_preview",
-                "openai_web_search",
-            ),
-            "anything",
-        )
-        .await
-        .expect("transport-level outcome is still Ok; the host maps the flag");
-
-    assert!(!outcome.search_executed);
-    assert!(outcome.citations.is_empty());
-}
-
-#[tokio::test]
-async fn openai_native_web_search_classifies_auth_and_rate_limit_without_leaking_credentials() {
-    for (status, expected_kind) in [
-        (StatusCode::UNAUTHORIZED, "provider_unavailable"),
-        (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+            }),
+            false,
+            Vec::new(),
+        ),
+        (
+            "search-call-only response",
+            json!({
+                "id": "resp_search_only",
+                "status": "completed",
+                "usage": { "input_tokens": 6, "output_tokens": 1 },
+                "output": [
+                    { "type": "web_search_call", "id": "ws_1", "status": "completed" }
+                ]
+            }),
+            true,
+            Vec::new(),
+        ),
+        (
+            "citations without answer text",
+            native_search_response_without_answer_text("resp_cite_only"),
+            true,
+            vec![
+                "https://example.com/page#frag-a",
+                "https://example.com/page#frag-b",
+            ],
+        ),
     ] {
-        let base_url = spawn_test_server(Router::new().route(
-            "/responses",
-            post(move || async move { (status, "upstream failure").into_response() }),
-        ))
-        .await;
-        let fixture = ProviderFixture::openai("secret-native-search-key");
-        let mut config = fixture.config.clone();
-        config.base_url = base_url;
-        let provider = OpenAiProvider::from_runtime_config(
-            &config,
-            "gpt-search",
-            1024,
-            fixture.home.path(),
-            TEST_CLIENT_VERSION,
-        )
-        .unwrap();
-
-        let failure = provider
-            .native_web_search(
-                openai_native_search_request(
-                    "openai-search",
-                    "openai-search/gpt-search",
-                    "web_search_preview",
-                    "openai_web_search",
-                ),
-                "query",
-            )
-            .await
-            .expect_err("upstream failure must surface as a typed failure");
-        assert_eq!(failure.error_kind, expected_kind);
-        assert!(
-            !failure.message.contains("secret-native-search-key"),
-            "failure message must not leak credentials: {}",
-            failure.message
-        );
+        let outcome = openai_native_search_with_response(response).await;
+        assert_eq!(outcome.search_executed, search_executed, "case={case}");
+        let urls: Vec<&str> = outcome
+            .citations
+            .iter()
+            .map(|citation| citation.url.as_str())
+            .collect();
+        assert_eq!(urls, expected_urls, "case={case}");
+        if !expected_urls.is_empty() {
+            assert_eq!(
+                outcome.citations[0].title.as_deref(),
+                Some("Fragment A"),
+                "case={case}"
+            );
+            assert_eq!(outcome.citations[1].title, None, "case={case}");
+        }
     }
 }
 
+#[tokio::test]
+async fn native_web_search_classifies_auth_and_rate_limit_without_leaking_credentials() {
+    for (case, codex, status, expected_kind) in [
+        (
+            "openai unauthorized",
+            false,
+            StatusCode::UNAUTHORIZED,
+            "provider_unavailable",
+        ),
+        (
+            "openai rate limited",
+            false,
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+        ),
+        (
+            "codex unauthorized",
+            true,
+            StatusCode::UNAUTHORIZED,
+            "provider_unavailable",
+        ),
+        (
+            "codex rate limited",
+            true,
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+        ),
+    ] {
+        let base_url = spawn_test_server(Router::new().route(
+            if codex {
+                "/codex/responses"
+            } else {
+                "/responses"
+            },
+            post(move || async move { (status, "upstream failure").into_response() }),
+        ))
+        .await;
+        let failure = if codex {
+            let mut fixture = ProviderFixture::codex();
+            fixture.config.base_url = base_url;
+            let provider = codex_provider(&fixture, 2048);
+            provider
+                .native_web_search(
+                    openai_native_search_request(
+                        "openai-codex-search",
+                        "openai-codex/gpt-codex",
+                        "web_search",
+                        "openai_codex_web_search",
+                    ),
+                    "query",
+                )
+                .await
+                .expect_err(&format!(
+                    "case={case}: upstream failure must surface as a typed failure"
+                ))
+        } else {
+            let fixture = ProviderFixture::openai("secret-native-search-key");
+            let mut config = fixture.config.clone();
+            config.base_url = base_url;
+            let provider = OpenAiProvider::from_runtime_config(
+                &config,
+                "gpt-search",
+                1024,
+                fixture.home.path(),
+                TEST_CLIENT_VERSION,
+            )
+            .unwrap();
+            let failure = provider
+                .native_web_search(
+                    openai_native_search_request(
+                        "openai-search",
+                        "openai-search/gpt-search",
+                        "web_search_preview",
+                        "openai_web_search",
+                    ),
+                    "query",
+                )
+                .await
+                .expect_err(&format!(
+                    "case={case}: upstream failure must surface as a typed failure"
+                ));
+            assert!(
+                !failure.message.contains("secret-native-search-key"),
+                "case={case}: failure message must not leak credentials: {}",
+                failure.message
+            );
+            failure
+        };
+        assert_eq!(failure.error_kind, expected_kind, "case={case}");
+    }
+}
 #[test]
 fn native_search_transport_failure_maps_web_search_error_kinds() {
     let cases = [
@@ -429,37 +486,6 @@ async fn codex_native_web_search_routes_codex_transport_with_oauth_credential() 
     );
 }
 
-#[tokio::test]
-async fn codex_native_web_search_classifies_auth_and_rate_limit_failures() {
-    for (status, expected_kind) in [
-        (StatusCode::UNAUTHORIZED, "provider_unavailable"),
-        (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
-    ] {
-        let base_url = spawn_test_server(Router::new().route(
-            "/codex/responses",
-            post(move || async move { (status, "upstream failure").into_response() }),
-        ))
-        .await;
-        let mut fixture = ProviderFixture::codex();
-        fixture.config.base_url = base_url;
-        let provider = codex_provider(&fixture, 2048);
-
-        let failure = provider
-            .native_web_search(
-                openai_native_search_request(
-                    "openai-codex-search",
-                    "openai-codex/gpt-codex",
-                    "web_search",
-                    "openai_codex_web_search",
-                ),
-                "query",
-            )
-            .await
-            .expect_err("upstream failure must surface as a typed failure");
-        assert_eq!(failure.error_kind, expected_kind);
-    }
-}
-
 fn native_search_response_without_answer_text(response_id: &str) -> Value {
     json!({
         "id": response_id,
@@ -490,100 +516,6 @@ fn native_search_response_without_answer_text(response_id: &str) -> Value {
             }
         ]
     })
-}
-
-#[tokio::test]
-async fn openai_native_web_search_accepts_search_call_only_response() {
-    let base_url = spawn_test_server(Router::new().route(
-        "/responses",
-        post(move || async {
-            Json(json!({
-                "id": "resp_search_only",
-                "status": "completed",
-                "usage": { "input_tokens": 6, "output_tokens": 1 },
-                "output": [
-                    { "type": "web_search_call", "id": "ws_1", "status": "completed" }
-                ]
-            }))
-        }),
-    ))
-    .await;
-    let fixture = ProviderFixture::openai("native-search-key");
-    let mut config = fixture.config.clone();
-    config.base_url = base_url;
-    let provider = OpenAiProvider::from_runtime_config(
-        &config,
-        "gpt-search",
-        1024,
-        fixture.home.path(),
-        TEST_CLIENT_VERSION,
-    )
-    .unwrap();
-
-    let outcome = provider
-        .native_web_search(
-            openai_native_search_request(
-                "openai-search",
-                "openai-search/gpt-search",
-                "web_search_preview",
-                "openai_web_search",
-            ),
-            "standalone query",
-        )
-        .await
-        .expect("search-call-only response is a successful standalone search");
-
-    assert!(outcome.search_executed);
-    assert!(outcome.citations.is_empty());
-}
-
-#[tokio::test]
-async fn openai_native_web_search_accepts_citations_without_answer_text() {
-    let base_url = spawn_test_server(Router::new().route(
-        "/responses",
-        post(move || async { Json(native_search_response_without_answer_text("resp_cite_only")) }),
-    ))
-    .await;
-    let fixture = ProviderFixture::openai("native-search-key");
-    let mut config = fixture.config.clone();
-    config.base_url = base_url;
-    let provider = OpenAiProvider::from_runtime_config(
-        &config,
-        "gpt-search",
-        1024,
-        fixture.home.path(),
-        TEST_CLIENT_VERSION,
-    )
-    .unwrap();
-
-    let outcome = provider
-        .native_web_search(
-            openai_native_search_request(
-                "openai-search",
-                "openai-search/gpt-search",
-                "web_search_preview",
-                "openai_web_search",
-            ),
-            "standalone query",
-        )
-        .await
-        .expect("citations without answer text are a successful standalone search");
-
-    assert!(outcome.search_executed);
-    let urls: Vec<&str> = outcome
-        .citations
-        .iter()
-        .map(|citation| citation.url.as_str())
-        .collect();
-    assert_eq!(
-        urls,
-        [
-            "https://example.com/page#frag-a",
-            "https://example.com/page#frag-b"
-        ]
-    );
-    assert_eq!(outcome.citations[0].title.as_deref(), Some("Fragment A"));
-    assert_eq!(outcome.citations[1].title, None);
 }
 
 #[tokio::test]

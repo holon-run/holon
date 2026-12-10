@@ -417,39 +417,6 @@ async fn gemini_request_lowers_png_jpeg_and_image_only_turns() {
 }
 
 #[tokio::test]
-async fn gemini_required_unsupported_images_fail_fast_instead_of_becoming_text_only() {
-    for prompt in ["inspect this", ""] {
-        let (body, response) = gemini_request_with_budget(
-            ProviderTurnRequest::plain(
-                "system",
-                vec![ConversationMessage::UserImage {
-                    prompt: prompt.into(),
-                    media_type: "application/pdf".into(),
-                    data_base64: String::from("sensitive-image-data").into(),
-                    optional_history: false,
-                }],
-                Vec::new(),
-            ),
-            None,
-            8192,
-        )
-        .await;
-        let error = response.expect_err("required images cannot be silently discarded");
-        assert!(body.is_none());
-        assert_eq!(provider_error_code(&error), Some("image_input_invalid"));
-        assert_eq!(
-            classify_provider_error(&error).disposition,
-            RetryDisposition::FailFast
-        );
-        assert_eq!(
-            provider_transport_diagnostics(&error).unwrap().stage,
-            "request_preflight"
-        );
-        assert!(!error.to_string().contains("sensitive-image-data"));
-    }
-}
-
-#[tokio::test]
 async fn gemini_request_preserves_image_text_and_tool_history_order() {
     let (png_type, png_data) = gemini_image_fixture(image::ImageFormat::Png);
     let (jpeg_type, jpeg_data) = gemini_image_fixture(image::ImageFormat::Jpeg);
@@ -535,9 +502,20 @@ async fn gemini_request_preserves_image_text_and_tool_history_order() {
 
 #[tokio::test]
 async fn gemini_required_invalid_images_fail_fast_without_leaking_payloads() {
-    for (media_type, data_base64) in [
-        ("image/png", ""),
-        ("application/pdf", "sensitive-image-data"),
+    let max_bytes = image_delivery::MAX_VIEW_IMAGE_BYTES as usize;
+    let oversized_base64 = "A".repeat(max_bytes.div_ceil(3) * 4 + 4);
+    for (case, media_type, data_base64) in [
+        ("empty image payload", "image/png", ""),
+        (
+            "unsupported media type",
+            "application/pdf",
+            "sensitive-image-data",
+        ),
+        (
+            "oversized image payload",
+            "image/png",
+            oversized_base64.as_str(),
+        ),
     ] {
         for prompt in ["inspect this", ""] {
             let (body, response) = gemini_request_with_budget(
@@ -555,9 +533,15 @@ async fn gemini_required_invalid_images_fail_fast_without_leaking_payloads() {
                 8192,
             )
             .await;
-            let error = response.expect_err("required images cannot be silently discarded");
+            let error = response.expect_err(&format!(
+                "case={case}: required images cannot be silently discarded"
+            ));
             assert!(body.is_none());
-            assert_eq!(provider_error_code(&error), Some("image_input_invalid"));
+            assert_eq!(
+                provider_error_code(&error),
+                Some("image_input_invalid"),
+                "case={case}"
+            );
             assert_eq!(
                 classify_provider_error(&error).disposition,
                 RetryDisposition::FailFast
@@ -569,33 +553,6 @@ async fn gemini_required_invalid_images_fail_fast_without_leaking_payloads() {
             assert!(!error.to_string().contains("sensitive-image-data"));
         }
     }
-}
-
-#[tokio::test]
-async fn gemini_required_oversized_image_is_rejected_before_http() {
-    let max_bytes = image_delivery::MAX_VIEW_IMAGE_BYTES as usize;
-    let (body, response) = gemini_request_with_budget(
-        ProviderTurnRequest::plain(
-            "system",
-            vec![ConversationMessage::UserImage {
-                prompt: "inspect this".into(),
-                media_type: "image/png".into(),
-                data_base64: "A".repeat(max_bytes.div_ceil(3) * 4 + 4).into(),
-                optional_history: false,
-            }],
-            Vec::new(),
-        ),
-        None,
-        8192,
-    )
-    .await;
-    assert!(body.is_none());
-    let error = response.expect_err("oversized image must not be sent");
-    assert_eq!(provider_error_code(&error), Some("image_input_invalid"));
-    assert_eq!(
-        classify_provider_error(&error).disposition,
-        RetryDisposition::FailFast
-    );
 }
 
 #[tokio::test]
@@ -635,27 +592,77 @@ fn gemini_google_search_request() -> ProviderTurnRequest {
 }
 
 #[tokio::test]
-async fn gemini_request_mounts_google_search_grounding_tool() {
-    let (body, response) = capture_gemini_request(gemini_google_search_request()).await;
-    let tools = body["tools"].as_array().expect("tools must be an array");
-    assert!(
-        tools.iter().any(|tool| tool.get("google_search").is_some()),
-        "wire tools must carry the google_search grounding tool: {tools:?}"
-    );
-    assert!(
-        body.get("tool_config").is_none(),
-        "google_search without function tools must not set tool_config: {body:?}"
-    );
-    let diagnostics = response
-        .request_diagnostics
-        .expect("gemini responses include diagnostics");
-    let native = diagnostics
-        .native_web_search
-        .expect("native search diagnostics must be attached");
-    assert!(native.lowered);
-    assert_eq!(native.advertised_tool_type, "google_search");
+async fn gemini_request_tool_config_follows_builtin_tool_mix() {
+    for (case, request, has_function_tools, expects_server_side_tool_invocations) in [
+        (
+            "google_search without function tools",
+            gemini_google_search_request(),
+            false,
+            false,
+        ),
+        (
+            "mixed function and google_search tools",
+            gemini_mixed_tools_request(),
+            true,
+            true,
+        ),
+        (
+            "function tools without a built-in tool",
+            ProviderTurnRequest::plain(
+                "system",
+                vec![ConversationMessage::UserText("fixture query".into())],
+                vec![ToolSpec {
+                    name: "ProbeTool".into(),
+                    description: "inspect a fixture".into(),
+                    input_schema: json!({"type": "object", "properties": {}}),
+                    freeform_grammar: None,
+                }],
+            ),
+            true,
+            false,
+        ),
+    ] {
+        let (body, response) = capture_gemini_request(request).await;
+        let tools = body["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("case={case}: tools must be an array"));
+        if has_function_tools {
+            assert!(
+                tools
+                    .iter()
+                    .any(|tool| tool.get("function_declarations").is_some()),
+                "case={case}: wire tools must carry function declarations: {tools:?}"
+            );
+        }
+        if case != "function tools without a built-in tool" {
+            assert!(
+                tools.iter().any(|tool| tool.get("google_search").is_some()),
+                "case={case}: wire tools must carry the google_search grounding tool: {tools:?}"
+            );
+        }
+        if expects_server_side_tool_invocations {
+            assert_eq!(
+                body["tool_config"]["include_server_side_tool_invocations"], true,
+                "case={case}: mixed tools must opt in to server-side tool invocations: {body:?}"
+            );
+        } else {
+            assert!(
+                body.get("tool_config").is_none(),
+                "case={case}: no built-in mix must set tool_config: {body:?}"
+            );
+        }
+        if !has_function_tools {
+            let diagnostics = response
+                .request_diagnostics
+                .expect("case={case}: gemini responses include diagnostics");
+            let native = diagnostics
+                .native_web_search
+                .expect("case={case}: native search diagnostics must be attached");
+            assert!(native.lowered);
+            assert_eq!(native.advertised_tool_type, "google_search");
+        }
+    }
 }
-
 fn gemini_mixed_tools_request() -> ProviderTurnRequest {
     let mut request = ProviderTurnRequest::plain(
         "search",
@@ -676,52 +683,6 @@ fn gemini_mixed_tools_request() -> ProviderTurnRequest {
         max_results: Some(5),
     });
     request
-}
-
-#[tokio::test]
-async fn gemini_request_opts_in_to_server_side_tool_invocations_for_mixed_tools() {
-    let (body, _) = capture_gemini_request(gemini_mixed_tools_request()).await;
-    let tools = body["tools"].as_array().expect("tools must be an array");
-    assert!(
-        tools
-            .iter()
-            .any(|tool| tool.get("function_declarations").is_some()),
-        "mixed wire tools must carry function declarations: {tools:?}"
-    );
-    assert!(
-        tools.iter().any(|tool| tool.get("google_search").is_some()),
-        "mixed wire tools must carry the google_search grounding tool: {tools:?}"
-    );
-    assert_eq!(
-        body["tool_config"]["include_server_side_tool_invocations"], true,
-        "mixed tools must opt in to server-side tool invocations: {body:?}"
-    );
-}
-
-#[tokio::test]
-async fn gemini_request_omits_tool_config_for_function_tools_alone() {
-    let (body, _) = capture_gemini_request(ProviderTurnRequest::plain(
-        "system",
-        vec![ConversationMessage::UserText("fixture query".into())],
-        vec![ToolSpec {
-            name: "ProbeTool".into(),
-            description: "inspect a fixture".into(),
-            input_schema: json!({"type": "object", "properties": {}}),
-            freeform_grammar: None,
-        }],
-    ))
-    .await;
-    let tools = body["tools"].as_array().expect("tools must be an array");
-    assert!(
-        tools
-            .iter()
-            .any(|tool| tool.get("function_declarations").is_some()),
-        "wire tools must carry function declarations: {tools:?}"
-    );
-    assert!(
-        body.get("tool_config").is_none(),
-        "function tools without a built-in tool must not set tool_config: {body:?}"
-    );
 }
 
 #[tokio::test]
@@ -916,40 +877,50 @@ async fn run_gemini_native_search(
 }
 
 #[tokio::test]
-async fn gemini_native_search_omits_output_budget_when_unset() {
-    let (body, outcome) = run_gemini_native_search(gemini_grounded_search_response(), 0).await;
-    let generation_config = body["generationConfig"]
-        .as_object()
-        .expect("search request must carry a generationConfig object");
-    assert!(
-        generation_config.get("maxOutputTokens").is_none(),
-        "no configured budget must fall back to the upstream default: {body:?}"
-    );
-    assert!(outcome.search_executed);
-    assert!(!outcome.output_budget_exhausted);
-}
-
-#[tokio::test]
-async fn gemini_native_search_reports_output_budget_exhaustion() {
-    let (_, outcome) =
-        run_gemini_native_search(gemini_unsearched_response("MAX_TOKENS"), 1024).await;
-    assert!(
-        !outcome.search_executed,
-        "a truncated answer is not search evidence"
-    );
-    assert!(
-        outcome.output_budget_exhausted,
-        "MAX_TOKENS without grounding must report the exhausted output budget"
-    );
-    assert!(outcome.citations.is_empty());
-}
-
-#[tokio::test]
-async fn gemini_native_search_keeps_completed_non_search_distinct() {
-    let (_, outcome) = run_gemini_native_search(gemini_unsearched_response("STOP"), 1024).await;
-    assert!(!outcome.search_executed);
-    assert!(
-        !outcome.output_budget_exhausted,
-        "a completed answer without grounding is not an output-budget problem"
-    );
+async fn gemini_native_search_classifies_budget_and_result_outcomes() {
+    for (case, response, max_output_tokens, search_executed, output_budget_exhausted) in [
+        (
+            "grounded search without a configured budget",
+            gemini_grounded_search_response(),
+            0u32,
+            true,
+            false,
+        ),
+        (
+            "MAX_TOKENS without grounding exhausts the output budget",
+            gemini_unsearched_response("MAX_TOKENS"),
+            1024,
+            false,
+            true,
+        ),
+        (
+            "STOP without grounding is completed non-search",
+            gemini_unsearched_response("STOP"),
+            1024,
+            false,
+            false,
+        ),
+    ] {
+        let (body, outcome) = run_gemini_native_search(response, max_output_tokens).await;
+        assert_eq!(outcome.search_executed, search_executed, "case={case}");
+        assert_eq!(
+            outcome.output_budget_exhausted, output_budget_exhausted,
+            "case={case}"
+        );
+        if output_budget_exhausted {
+            assert!(
+                outcome.citations.is_empty(),
+                "case={case}: a truncated answer is not search evidence"
+            );
+        }
+        if max_output_tokens == 0 {
+            let generation_config = body["generationConfig"]
+                .as_object()
+                .expect("case={case}: search request must carry a generationConfig object");
+            assert!(
+                generation_config.get("maxOutputTokens").is_none(),
+                "case={case}: no configured budget must fall back to the upstream default: {body:?}"
+            );
+        }
+    }
 }

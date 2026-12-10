@@ -182,127 +182,155 @@ fn openai_responses_strips_malformed_citation_without_consuming_following_text()
 }
 
 #[test]
-fn openai_responses_classifies_empty_output_as_retryable_with_usage() {
-    let error = parse_openai_response(json!({
-        "id": "resp_empty",
-        "status": "completed",
-        "usage": { "input_tokens": 4, "output_tokens": 893 },
-        "output": []
-    }))
-    .expect_err("empty output should fail");
-
-    let classification = classify_provider_error(&error);
-    assert_eq!(classification.kind, ProviderFailureKind::EmptyResponse);
-    assert_eq!(classification.disposition, RetryDisposition::Retryable);
-    assert_eq!(
-        crate::provider::provider_error_token_usage(&error)
-            .map(|usage| (usage.input_tokens, usage.output_tokens)),
-        Some((4, 893))
-    );
-}
-
-#[test]
-fn openai_responses_classifies_empty_message_content_as_retryable() {
-    let error = parse_openai_response(json!({
-        "id": "resp_empty_message",
-        "status": "completed",
-        "usage": { "input_tokens": 4, "output_tokens": 0 },
-        "output": [{
-            "type": "message",
-            "role": "assistant",
-            "content": []
-        }]
-    }))
-    .expect_err("empty message content should fail");
-
-    let classification = classify_provider_error(&error);
-    assert_eq!(classification.kind, ProviderFailureKind::EmptyResponse);
-    assert_eq!(classification.disposition, RetryDisposition::Retryable);
-}
-
-#[test]
-fn openai_responses_classifies_empty_reasoning_text_as_retryable() {
-    let error = parse_openai_response(json!({
-        "id": "resp_empty_reasoning",
-        "status": "completed",
-        "usage": { "input_tokens": 4, "output_tokens": 12 },
-        "output": [{
-            "type": "reasoning",
-            "content": [{ "type": "reasoning_text", "text": "" }]
-        }]
-    }))
-    .expect_err("empty reasoning text should fail");
-
-    let classification = classify_provider_error(&error);
-    assert_eq!(classification.kind, ProviderFailureKind::EmptyResponse);
-    assert_eq!(classification.disposition, RetryDisposition::Retryable);
-}
-
-#[test]
-fn openai_responses_classifies_stripped_empty_text_as_retryable() {
-    let error = parse_openai_response(json!({
-        "id": "resp_stripped_empty",
-        "status": "completed",
-        "usage": { "input_tokens": 4, "output_tokens": 7 },
-        "output": [{
-            "type": "message",
-            "role": "assistant",
-            "content": [{
-                "type": "output_text",
-                "text": "\u{e200}cite\u{e202}https://example.com/source\u{e201}"
-            }]
-        }]
-    }))
-    .expect_err("citation-sentinel-only text should fail");
-
-    let classification = classify_provider_error(&error);
-    assert_eq!(classification.kind, ProviderFailureKind::EmptyResponse);
-    assert_eq!(classification.disposition, RetryDisposition::Retryable);
-}
-
-#[test]
-fn openai_responses_classifies_citations_only_output_as_retryable() {
-    let error = parse_openai_response(json!({
-        "id": "resp_citations_only",
-        "status": "completed",
-        "usage": { "input_tokens": 4, "output_tokens": 7 },
-        "output": [{
-            "type": "message",
-            "role": "assistant",
-            "content": [{
-                "type": "output_text",
-                "text": "",
-                "annotations": [{
-                    "type": "url_citation",
-                    "url_citation": { "url": "https://example.com/source", "title": "Example" }
+fn openai_responses_parse_error_classification_cases() {
+    for (case, response, expected_kind, expected_usage) in [
+        (
+            "empty_output_with_usage",
+            json!({
+                "id": "resp_empty",
+                "status": "completed",
+                "usage": { "input_tokens": 4, "output_tokens": 893 },
+                "output": []
+            }),
+            ProviderFailureKind::EmptyResponse,
+            Some((4, 893)),
+        ),
+        (
+            "empty_message_content",
+            json!({
+                "id": "resp_empty_message",
+                "status": "completed",
+                "usage": { "input_tokens": 4, "output_tokens": 0 },
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": []
                 }]
-            }]
-        }]
-    }))
-    .expect_err("citations-only output should fail");
-
-    let classification = classify_provider_error(&error);
-    assert_eq!(classification.kind, ProviderFailureKind::EmptyResponse);
-    assert_eq!(classification.disposition, RetryDisposition::Retryable);
-}
-
-#[test]
-fn openai_responses_classifies_truncated_zero_countable_output_as_retryable() {
-    let error = parse_openai_response(json!({
-        "id": "resp_truncated_empty",
-        "status": "incomplete",
-        "incomplete_details": { "reason": "max_output_tokens" },
-        "usage": { "input_tokens": 4, "output_tokens": 9 },
-        "output": [{
-            "type": "reasoning",
-            "content": [{ "type": "reasoning_text", "text": "" }]
-        }]
-    }))
-    .expect_err("truncated zero-countable output should fail");
-
-    let classification = classify_provider_error(&error);
-    assert_eq!(classification.kind, ProviderFailureKind::EmptyResponse);
-    assert_eq!(classification.disposition, RetryDisposition::Retryable);
+            }),
+            ProviderFailureKind::EmptyResponse,
+            None,
+        ),
+        (
+            "empty_reasoning_text",
+            json!({
+                "id": "resp_empty_reasoning",
+                "status": "completed",
+                "usage": { "input_tokens": 4, "output_tokens": 12 },
+                "output": [{
+                    "type": "reasoning",
+                    "content": [{ "type": "reasoning_text", "text": "" }]
+                }]
+            }),
+            ProviderFailureKind::EmptyResponse,
+            None,
+        ),
+        (
+            "stripped_empty_text",
+            json!({
+                "id": "resp_stripped_empty",
+                "status": "completed",
+                "usage": { "input_tokens": 4, "output_tokens": 7 },
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": "\u{e200}cite\u{e202}https://example.com/source\u{e201}"
+                    }]
+                }]
+            }),
+            ProviderFailureKind::EmptyResponse,
+            None,
+        ),
+        (
+            "citations_only_output",
+            json!({
+                "id": "resp_citations_only",
+                "status": "completed",
+                "usage": { "input_tokens": 4, "output_tokens": 7 },
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": "",
+                        "annotations": [{
+                            "type": "url_citation",
+                            "url_citation": { "url": "https://example.com/source", "title": "Example" }
+                        }]
+                    }]
+                }]
+            }),
+            ProviderFailureKind::EmptyResponse,
+            None,
+        ),
+        (
+            "truncated_zero_countable_output",
+            json!({
+                "id": "resp_truncated_empty",
+                "status": "incomplete",
+                "incomplete_details": { "reason": "max_output_tokens" },
+                "usage": { "input_tokens": 4, "output_tokens": 9 },
+                "output": [{
+                    "type": "reasoning",
+                    "content": [{ "type": "reasoning_text", "text": "" }]
+                }]
+            }),
+            ProviderFailureKind::EmptyResponse,
+            None,
+        ),
+        (
+            "nonempty_unsupported_items_fail_fast",
+            json!({
+                "id": "resp_unsupported",
+                "status": "completed",
+                "usage": { "input_tokens": 4, "output_tokens": 1 },
+                "output": [{ "type": "unsupported_provider_item" }]
+            }),
+            ProviderFailureKind::InvalidResponse,
+            None,
+        ),
+        (
+            "malformed_message_content_fail_fast",
+            json!({
+                "id": "resp_malformed_message",
+                "status": "completed",
+                "usage": { "input_tokens": 4, "output_tokens": 0 },
+                "output": [{
+                    "type": "message",
+                    "role": "assistant"
+                }]
+            }),
+            ProviderFailureKind::InvalidResponse,
+            None,
+        ),
+    ] {
+        let error =
+            parse_openai_response(response).expect_err(&format!("case={case}: should fail"));
+        let classification = classify_provider_error(&error);
+        assert_eq!(classification.kind, expected_kind, "case={case}");
+        if expected_kind == ProviderFailureKind::EmptyResponse {
+            assert_eq!(
+                classification.disposition,
+                RetryDisposition::Retryable,
+                "case={case}"
+            );
+        } else {
+            assert_eq!(
+                classification.disposition,
+                RetryDisposition::FailFast,
+                "case={case}"
+            );
+        }
+        if let Some((input_tokens, output_tokens)) = expected_usage {
+            assert_eq!(
+                crate::provider::provider_error_token_usage(&error)
+                    .map(|usage| (usage.input_tokens, usage.output_tokens)),
+                Some((input_tokens, output_tokens)),
+                "case={case}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -325,39 +353,6 @@ fn openai_responses_keeps_truncated_partial_content_passthrough() {
         response.blocks.as_slice(),
         [ModelBlock::Text { text }] if text == "partial answer"
     ));
-}
-
-#[test]
-fn openai_responses_keeps_nonempty_unsupported_items_fail_fast() {
-    let error = parse_openai_response(json!({
-        "id": "resp_unsupported",
-        "status": "completed",
-        "usage": { "input_tokens": 4, "output_tokens": 1 },
-        "output": [{ "type": "unsupported_provider_item" }]
-    }))
-    .expect_err("unsupported wire item should fail");
-
-    let classification = classify_provider_error(&error);
-    assert_eq!(classification.kind, ProviderFailureKind::InvalidResponse);
-    assert_eq!(classification.disposition, RetryDisposition::FailFast);
-}
-
-#[test]
-fn openai_responses_keeps_malformed_message_content_fail_fast() {
-    let error = parse_openai_response(json!({
-        "id": "resp_malformed_message",
-        "status": "completed",
-        "usage": { "input_tokens": 4, "output_tokens": 0 },
-        "output": [{
-            "type": "message",
-            "role": "assistant"
-        }]
-    }))
-    .expect_err("message without content should fail");
-
-    let classification = classify_provider_error(&error);
-    assert_eq!(classification.kind, ProviderFailureKind::InvalidResponse);
-    assert_eq!(classification.disposition, RetryDisposition::FailFast);
 }
 
 fn openai_text_sse_response(response_id: &str, text: &str) -> String {
@@ -1270,7 +1265,16 @@ async fn openai_codex_append_match_replays_provider_window_without_previous_resp
 }
 
 #[tokio::test]
-async fn openai_codex_remote_compact_uses_codex_backend_route_for_legacy_base_url() {
+async fn openai_codex_remote_compact_route_cases() {
+    for (case, base_url) in [
+        ("legacy_base_url", None),
+        ("new_base_url_with_codex_path", Some("/codex")),
+    ] {
+        openai_codex_remote_compact_route_case(case, base_url).await;
+    }
+}
+
+async fn openai_codex_remote_compact_route_case(case: &str, base_url_suffix: Option<&str>) {
     let response_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
     let response_bodies_for_server = response_bodies.clone();
     let compact_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -1307,69 +1311,30 @@ async fn openai_codex_remote_compact_uses_codex_backend_route_for_legacy_base_ur
     )
     .await;
     let mut fixture = ProviderFixture::codex();
-    fixture.config.base_url = base_url;
+    fixture.config.base_url = match base_url_suffix {
+        Some(suffix) => format!("{base_url}{suffix}"),
+        None => base_url,
+    };
     let provider = codex_provider(&fixture, 128);
 
     let response = provider
         .complete_turn(provider_large_window_paired_request_with_prompt_frame())
         .await
-        .unwrap();
+        .unwrap_or_else(|error| panic!("case={case}: turn should complete: {error}"));
 
-    assert_eq!(response_bodies.lock().unwrap().len(), 1);
-    assert_eq!(compact_bodies.lock().unwrap().len(), 1);
+    assert_eq!(response_bodies.lock().unwrap().len(), 1, "case={case}");
+    assert_eq!(compact_bodies.lock().unwrap().len(), 1, "case={case}");
     let remote_compaction = response
         .request_diagnostics
         .as_ref()
         .and_then(|diagnostics| diagnostics.openai_remote_compaction.as_ref())
-        .expect("remote compaction diagnostics");
-    assert_eq!(remote_compaction.status, "compacted");
+        .unwrap_or_else(|| panic!("case={case}: remote compaction diagnostics"));
+    assert_eq!(remote_compaction.status, "compacted", "case={case}");
     assert_eq!(
         remote_compaction.endpoint_kind.as_deref(),
-        Some("responses_compact")
+        Some("responses_compact"),
+        "case={case}"
     );
-}
-
-#[tokio::test]
-async fn openai_codex_remote_compact_does_not_double_codex_path_for_new_base_url() {
-    let compact_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let compact_bodies_for_server = compact_bodies.clone();
-    let base_url = spawn_test_server(
-        Router::new()
-            .route(
-                "/codex/responses",
-                post(|Json(_body): Json<Value>| async {
-                    (
-                        [("content-type", "text/event-stream")],
-                        openai_text_sse_response_with_input_tokens("resp_1", "ready", 256),
-                    )
-                }),
-            )
-            .route(
-                "/codex/responses/compact",
-                post(move |Json(body): Json<Value>| {
-                    let captured = compact_bodies_for_server.clone();
-                    async move {
-                        captured.lock().unwrap().push(body);
-                        Json(json!({
-                            "output": [
-                                { "type": "compaction", "encrypted_content": "opaque" }
-                            ]
-                        }))
-                    }
-                }),
-            ),
-    )
-    .await;
-    let mut fixture = ProviderFixture::codex();
-    fixture.config.base_url = format!("{base_url}/codex");
-    let provider = codex_provider(&fixture, 128);
-
-    provider
-        .complete_turn(provider_large_window_paired_request_with_prompt_frame())
-        .await
-        .unwrap();
-
-    assert_eq!(compact_bodies.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1778,57 +1743,6 @@ async fn openai_codex_retries_streaming_idle_timeout_interruptions() {
 }
 
 #[tokio::test]
-async fn openai_responses_compacts_safe_prefix_before_unpaired_tool_call() {
-    let compact_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let compact_bodies_for_server = compact_bodies.clone();
-    let base_url = spawn_test_server(
-        Router::new()
-            .route(
-                "/responses",
-                post(|Json(_body): Json<Value>| async {
-                    Json(openai_tool_call_response("resp_1"))
-                }),
-            )
-            .route(
-                "/responses/compact",
-                post(move |Json(body): Json<Value>| {
-                    let captured = compact_bodies_for_server.clone();
-                    async move {
-                        captured.lock().unwrap().push(body);
-                        Json(json!({
-                            "output": [
-                                { "type": "compaction", "encrypted_content": "opaque" }
-                            ]
-                        }))
-                    }
-                }),
-            ),
-    )
-    .await;
-    let mut fixture = ProviderFixture::openai("openai-key");
-    fixture.config.base_url = base_url;
-    let provider = responses_provider(&fixture, 128);
-
-    let response = provider
-        .complete_turn(provider_large_window_request_with_prompt_frame())
-        .await
-        .unwrap();
-
-    let remote_compaction = response
-        .request_diagnostics
-        .as_ref()
-        .and_then(|diagnostics| diagnostics.openai_remote_compaction.as_ref())
-        .expect("remote compaction diagnostics");
-    assert_eq!(remote_compaction.status, "compacted");
-    assert_eq!(remote_compaction.input_items, Some(8));
-    let compact_bodies = compact_bodies.lock().unwrap();
-    assert_eq!(compact_bodies.len(), 1);
-    assert_eq!(compact_bodies[0]["input"].as_array().unwrap().len(), 8);
-    assert!(compact_bodies[0].to_string().contains("message 7"));
-    assert!(!compact_bodies[0].to_string().contains("exec-1"));
-}
-
-#[tokio::test]
 async fn openai_responses_compacts_safe_prefix_without_item_count_gate() {
     let response_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
     let response_bodies_for_server = response_bodies.clone();
@@ -2024,6 +1938,7 @@ async fn openai_responses_replays_compacted_prefix_with_retained_tool_tail() {
     let compact_bodies = compact_bodies.lock().unwrap();
     assert_eq!(compact_bodies.len(), 1);
     assert_eq!(compact_bodies[0]["input"].as_array().unwrap().len(), 8);
+    assert!(compact_bodies[0].to_string().contains("message 7"));
     assert!(!compact_bodies[0].to_string().contains("exec-1"));
 }
 

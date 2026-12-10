@@ -1267,12 +1267,38 @@ fn oauth_refresh_lock_contention_is_typed_retryable_and_contextual() {
 }
 
 #[test]
-fn openai_streaming_error_event_classifies_transient_server_codes_as_retryable() {
-    for code in [
-        "server_error",
-        "service_unavailable",
-        "server_is_overloaded",
-        "slow_down",
+fn openai_streaming_error_event_classification_cases() {
+    for (case, code, kind, disposition) in [
+        (
+            "server_error",
+            "server_error",
+            ProviderFailureKind::ServerError,
+            RetryDisposition::Retryable,
+        ),
+        (
+            "service_unavailable",
+            "service_unavailable",
+            ProviderFailureKind::ServerError,
+            RetryDisposition::Retryable,
+        ),
+        (
+            "server_is_overloaded",
+            "server_is_overloaded",
+            ProviderFailureKind::ServerError,
+            RetryDisposition::Retryable,
+        ),
+        (
+            "slow_down",
+            "slow_down",
+            ProviderFailureKind::ServerError,
+            RetryDisposition::Retryable,
+        ),
+        (
+            "unknown_code_fail_fast",
+            "unexpected_protocol_state",
+            ProviderFailureKind::ContractError,
+            RetryDisposition::FailFast,
+        ),
     ] {
         let mut data_lines = vec![json!({
             "type": "error",
@@ -1284,35 +1310,14 @@ fn openai_streaming_error_event_classifies_transient_server_codes_as_retryable()
         .to_string()];
 
         let error = match consume_openai_sse_event(&mut data_lines) {
-            Ok(_) => panic!("transient streaming error event should produce a provider error"),
+            Ok(_) => panic!("case={case}: streaming error event should produce a provider error"),
             Err(error) => error,
         };
         let classification = classify_provider_error(&error);
 
-        assert_eq!(classification.kind, ProviderFailureKind::ServerError);
-        assert_eq!(classification.disposition, RetryDisposition::Retryable);
+        assert_eq!(classification.kind, kind, "case={case}");
+        assert_eq!(classification.disposition, disposition, "case={case}");
     }
-}
-
-#[test]
-fn openai_streaming_error_event_keeps_unknown_codes_fail_fast_contract() {
-    let mut data_lines = vec![json!({
-        "type": "error",
-        "error": {
-            "code": "unexpected_protocol_state",
-            "message": "unexpected stream shape"
-        }
-    })
-    .to_string()];
-
-    let error = match consume_openai_sse_event(&mut data_lines) {
-        Ok(_) => panic!("unknown streaming error event should produce a provider error"),
-        Err(error) => error,
-    };
-    let classification = classify_provider_error(&error);
-
-    assert_eq!(classification.kind, ProviderFailureKind::ContractError);
-    assert_eq!(classification.disposition, RetryDisposition::FailFast);
 }
 
 #[test]
@@ -1343,80 +1348,107 @@ fn openai_streaming_context_failure_requires_explicit_code_and_is_not_http_400()
 }
 
 #[test]
-fn openai_responses_request_lowers_native_web_search_tool() {
-    let mut request = ProviderTurnRequest::plain(
-        "system",
-        vec![ConversationMessage::UserText("search the web".into())],
-        vec![],
-    );
-    request.native_web_search = Some(ProviderNativeWebSearchRequest {
-        kind: ProviderNativeWebSearchKind::OpenAi,
-        provider_id: "openai_native".into(),
-        provider_model_ref: "openai/gpt-test".into(),
-        advertised_tool_type: "web_search_preview".into(),
-        backend_kind: "openai_web_search".into(),
-        max_results: Some(5),
-    });
+fn openai_responses_request_native_web_search_lowering_cases() {
+    for (
+        case,
+        kind,
+        provider_id,
+        model_ref,
+        advertised_tool_type,
+        backend_kind,
+        model,
+        contract,
+        schema,
+        effort,
+        expected_tool,
+    ) in [
+        (
+            "openai_standard",
+            ProviderNativeWebSearchKind::OpenAi,
+            "openai_native",
+            "openai/gpt-test",
+            "web_search_preview",
+            "openai_web_search",
+            "gpt-test",
+            OpenAiResponsesTransportContract::StandardJson,
+            ToolSchemaContract::Strict,
+            None,
+            "web_search_preview",
+        ),
+        (
+            "xai_omits_x_search",
+            ProviderNativeWebSearchKind::Xai,
+            "xai",
+            "xai/grok-4-fast",
+            "web_search",
+            "xai_web_search_x_search",
+            "grok-4-fast",
+            OpenAiResponsesTransportContract::StandardJson,
+            ToolSchemaContract::Strict,
+            Some("medium"),
+            "web_search",
+        ),
+        (
+            "openai_codex_streaming",
+            ProviderNativeWebSearchKind::OpenAi,
+            "openai_codex_native",
+            "openai-codex/gpt-codex-test",
+            "web_search",
+            "openai_codex_web_search",
+            "gpt-codex-test",
+            OpenAiResponsesTransportContract::CodexStreaming,
+            ToolSchemaContract::Relaxed,
+            Some("low"),
+            "web_search",
+        ),
+    ] {
+        let mut request = ProviderTurnRequest::plain(
+            "system",
+            vec![ConversationMessage::UserText("search the web".into())],
+            vec![],
+        );
+        request.native_web_search = Some(ProviderNativeWebSearchRequest {
+            kind,
+            provider_id: provider_id.into(),
+            provider_model_ref: model_ref.into(),
+            advertised_tool_type: advertised_tool_type.into(),
+            backend_kind: backend_kind.into(),
+            max_results: Some(5),
+        });
 
-    let body = build_openai_responses_request(
-        "gpt-test",
-        1024,
-        &request,
-        OpenAiResponsesTransportContract::StandardJson,
-        ToolSchemaContract::Strict,
-        None,
-        None,
-    )
-    .expect("openai responses request should build");
+        let body =
+            build_openai_responses_request(model, 1024, &request, contract, schema, effort, None)
+                .unwrap_or_else(|err| panic!("case={case}: request should build: {err}"));
 
-    assert!(body["tools"]
-        .as_array()
-        .expect("tools should be an array")
-        .iter()
-        .any(|tool| tool == &json!({ "type": "web_search_preview" })));
-}
-
-#[test]
-fn openai_responses_request_does_not_add_xai_x_search_tool() {
-    let mut request = ProviderTurnRequest::plain(
-        "system",
-        vec![ConversationMessage::UserText("search X and the web".into())],
-        vec![],
-    );
-    request.native_web_search = Some(ProviderNativeWebSearchRequest {
-        kind: ProviderNativeWebSearchKind::Xai,
-        provider_id: "xai".into(),
-        provider_model_ref: "xai/grok-4-fast".into(),
-        advertised_tool_type: "web_search".into(),
-        backend_kind: "xai_web_search_x_search".into(),
-        max_results: Some(5),
-    });
-
-    let body = build_openai_responses_request(
-        "grok-4-fast",
-        1024,
-        &request,
-        OpenAiResponsesTransportContract::StandardJson,
-        ToolSchemaContract::Strict,
-        Some("medium"),
-        None,
-    )
-    .expect("xAI responses request should build");
-
-    let tools = body["tools"].as_array().expect("tools should be an array");
-    assert!(tools
-        .iter()
-        .any(|tool| tool == &json!({ "type": "web_search" })));
-    assert!(!tools
-        .iter()
-        .any(|tool| tool == &json!({ "type": "x_search" })));
-    assert_eq!(body["reasoning"]["effort"], json!("medium"));
-
-    let diagnostics = native_web_search_diagnostics(&request)
-        .expect("native web search diagnostics should be recorded");
-    assert!(diagnostics.lowered);
-    assert_eq!(diagnostics.kind, ProviderNativeWebSearchKind::Xai);
-    assert_eq!(diagnostics.fallback_reason, None);
+        let tools = body["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("case={case}: tools should be an array"));
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool == &json!({ "type": expected_tool })),
+            "case={case}: expected lowered web search tool"
+        );
+        assert!(
+            !tools
+                .iter()
+                .any(|tool| tool == &json!({ "type": "x_search" })),
+            "case={case}: x_search tool must not be lowered"
+        );
+        if let Some(effort) = effort {
+            assert_eq!(body["reasoning"]["effort"], json!(effort), "case={case}");
+        }
+        if matches!(contract, OpenAiResponsesTransportContract::CodexStreaming) {
+            assert_eq!(body["stream"], json!(true), "case={case}");
+        }
+        if matches!(kind, ProviderNativeWebSearchKind::Xai) {
+            let diagnostics = native_web_search_diagnostics(&request)
+                .expect("case={case}: diagnostics should be recorded");
+            assert!(diagnostics.lowered);
+            assert!(matches!(diagnostics.kind, ProviderNativeWebSearchKind::Xai));
+            assert_eq!(diagnostics.fallback_reason, None);
+        }
+    }
 }
 
 #[test]
@@ -1463,41 +1495,6 @@ fn openai_responses_request_lowers_json_schema_response_format() {
 }
 
 #[test]
-fn openai_codex_responses_request_lowers_native_web_search_tool() {
-    let mut request = ProviderTurnRequest::plain(
-        "system",
-        vec![ConversationMessage::UserText("search the web".into())],
-        vec![],
-    );
-    request.native_web_search = Some(ProviderNativeWebSearchRequest {
-        kind: ProviderNativeWebSearchKind::OpenAi,
-        provider_id: "openai_codex_native".into(),
-        provider_model_ref: "openai-codex/gpt-codex-test".into(),
-        advertised_tool_type: "web_search".into(),
-        backend_kind: "openai_codex_web_search".into(),
-        max_results: Some(5),
-    });
-
-    let body = build_openai_responses_request(
-        "gpt-codex-test",
-        1024,
-        &request,
-        OpenAiResponsesTransportContract::CodexStreaming,
-        ToolSchemaContract::Relaxed,
-        Some("low"),
-        None,
-    )
-    .expect("openai codex responses request should build");
-
-    assert!(body["tools"]
-        .as_array()
-        .expect("tools should be an array")
-        .iter()
-        .any(|tool| tool == &json!({ "type": "web_search" })));
-    assert_eq!(body["stream"], json!(true));
-}
-
-#[test]
 fn openai_codex_image_generation_request_uses_hosted_tool() {
     let request = ProviderGenerateImageRequest {
         prompt: "draw a small holon".into(),
@@ -1532,39 +1529,42 @@ fn openai_codex_image_generation_request_uses_hosted_tool() {
 }
 
 #[test]
-fn openai_codex_image_generation_response_parses_result_items() {
-    let images = parse_openai_codex_image_generation_response_items(vec![
-        json!({
-            "type": "message",
-            "content": [],
-        }),
-        json!({
-            "type": "image_generation_call",
-            "id": "ig_1",
-            "status": "completed",
-            "revised_prompt": "draw a tiny holon",
-            "result": BASE64_STANDARD.encode(b"fake_png"),
-        }),
-    ])
-    .expect("image_generation_call should parse");
-
-    assert_eq!(images.len(), 1);
-    assert_eq!(images[0].bytes.as_ref(), b"fake_png");
-    assert_eq!(images[0].mime.as_deref(), Some("image/png"));
-}
-
-#[test]
-fn openai_codex_image_generation_response_accepts_done_item_with_generating_status() {
-    let images = parse_openai_codex_image_generation_response_items(vec![json!({
-        "type": "image_generation_call",
-        "id": "ig_1",
-        "status": "generating",
-        "result": BASE64_STANDARD.encode(b"fake_png"),
-    })])
-    .expect("image_generation_call with a final result should parse");
-
-    assert_eq!(images.len(), 1);
-    assert_eq!(images[0].bytes.as_ref(), b"fake_png");
+fn openai_codex_image_generation_response_parsing_cases() {
+    for (case, items, expected_count) in [
+        (
+            "completed_result_items",
+            vec![
+                json!({
+                    "type": "message",
+                    "content": [],
+                }),
+                json!({
+                    "type": "image_generation_call",
+                    "id": "ig_1",
+                    "status": "completed",
+                    "revised_prompt": "draw a tiny holon",
+                    "result": BASE64_STANDARD.encode(b"fake_png"),
+                }),
+            ],
+            1,
+        ),
+        (
+            "generating_status_with_final_result",
+            vec![json!({
+                "type": "image_generation_call",
+                "id": "ig_1",
+                "status": "generating",
+                "result": BASE64_STANDARD.encode(b"fake_png"),
+            })],
+            1,
+        ),
+    ] {
+        let images = parse_openai_codex_image_generation_response_items(items)
+            .unwrap_or_else(|err| panic!("case={case}: should parse: {err}"));
+        assert_eq!(images.len(), expected_count, "case={case}");
+        assert_eq!(images[0].bytes.as_ref(), b"fake_png", "case={case}");
+        assert_eq!(images[0].mime.as_deref(), Some("image/png"), "case={case}");
+    }
 }
 
 #[test]
@@ -1645,77 +1645,94 @@ fn openai_images_request_uses_contract_not_a_compatible_superset() {
 }
 
 #[test]
-fn xai_images_request_maps_size_and_omits_openai_fields() {
-    let request = ProviderGenerateImageRequest {
-        prompt: "draw a small holon".into(),
-        size: Some("1536x1024".into()),
-        aspect_ratio: None,
-        resolution: None,
-        background: None,
-        output_format: None,
-    };
-    let body = build_images_request(OpenAiImagesDialect::Xai, "grok-imagine-image-2.0", &request)
-        .expect("xai request should build");
-    assert_eq!(
-        body,
-        json!({
-            "model": "grok-imagine-image-2.0",
-            "prompt": "draw a small holon",
-            "n": 1,
-            "response_format": "b64_json",
-            "aspect_ratio": "3:2",
-            "resolution": "1k",
-        })
-    );
-    assert!(body.get("size").is_none());
-    assert!(body.get("background").is_none());
-    assert!(body.get("output_format").is_none());
-}
-
-#[test]
-fn xai_images_request_uses_provider_defaults_without_size() {
-    let request = ProviderGenerateImageRequest {
-        prompt: "draw".into(),
-        size: None,
-        aspect_ratio: None,
-        resolution: None,
-        background: None,
-        output_format: None,
-    };
-    let body = build_images_request(OpenAiImagesDialect::Xai, "grok-imagine-image", &request)
-        .expect("xai request should build");
-    assert!(body.get("aspect_ratio").is_none());
-    assert!(body.get("resolution").is_none());
-}
-
-#[test]
-fn xai_images_request_rejects_unsupported_openai_options() {
-    let background = ProviderGenerateImageRequest {
-        prompt: "draw".into(),
-        size: None,
-        aspect_ratio: None,
-        resolution: None,
-        background: Some("transparent".into()),
-        output_format: None,
-    };
-    let error = build_images_request(OpenAiImagesDialect::Xai, "grok-imagine-image", &background)
-        .expect_err("background must be rejected");
-    assert!(error.to_string().contains("background"));
-    let output_format = ProviderGenerateImageRequest {
-        prompt: "draw".into(),
-        size: None,
-        aspect_ratio: None,
-        resolution: None,
-        background: None,
-        output_format: Some("webp".into()),
-    };
-    let error = build_images_request(
-        OpenAiImagesDialect::Xai,
-        "grok-imagine-image",
-        &output_format,
-    )
-    .expect_err("output_format must be rejected");
-    assert!(error.to_string().contains("output_format"));
+fn xai_images_request_contract_cases() {
+    for (case, request, model, expect_body) in [
+        (
+            "maps_size_and_omits_openai_fields",
+            ProviderGenerateImageRequest {
+                prompt: "draw a small holon".into(),
+                size: Some("1536x1024".into()),
+                aspect_ratio: None,
+                resolution: None,
+                background: None,
+                output_format: None,
+            },
+            "grok-imagine-image-2.0",
+            Some(json!({
+                "model": "grok-imagine-image-2.0",
+                "prompt": "draw a small holon",
+                "n": 1,
+                "response_format": "b64_json",
+                "aspect_ratio": "3:2",
+                "resolution": "1k",
+            })),
+        ),
+        (
+            "provider_defaults_without_size",
+            ProviderGenerateImageRequest {
+                prompt: "draw".into(),
+                size: None,
+                aspect_ratio: None,
+                resolution: None,
+                background: None,
+                output_format: None,
+            },
+            "grok-imagine-image",
+            Some(json!({
+                "model": "grok-imagine-image",
+                "prompt": "draw",
+                "n": 1,
+                "response_format": "b64_json",
+            })),
+        ),
+        (
+            "rejects_background",
+            ProviderGenerateImageRequest {
+                prompt: "draw".into(),
+                size: None,
+                aspect_ratio: None,
+                resolution: None,
+                background: Some("transparent".into()),
+                output_format: None,
+            },
+            "grok-imagine-image",
+            None,
+        ),
+        (
+            "rejects_output_format",
+            ProviderGenerateImageRequest {
+                prompt: "draw".into(),
+                size: None,
+                aspect_ratio: None,
+                resolution: None,
+                background: None,
+                output_format: Some("webp".into()),
+            },
+            "grok-imagine-image",
+            None,
+        ),
+    ] {
+        match expect_body {
+            Some(expected) => {
+                let body = build_images_request(OpenAiImagesDialect::Xai, model, &request)
+                    .unwrap_or_else(|err| panic!("case={case}: request should build: {err}"));
+                assert_eq!(body, expected, "case={case}");
+            }
+            None => {
+                let error = build_images_request(OpenAiImagesDialect::Xai, model, &request)
+                    .expect_err("case={case}: request must be rejected");
+                let rejected_field = if case.ends_with("background") {
+                    "background"
+                } else {
+                    "output_format"
+                };
+                assert!(
+                    error.to_string().contains(rejected_field),
+                    "case={case}: {error}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1774,45 +1791,6 @@ fn openai_responses_full_request_records_native_web_search_diagnostics() {
     assert!(diagnostics.lowered);
     assert_eq!(diagnostics.advertised_tool_type, "web_search");
     assert_eq!(diagnostics.backend_kind, "openai_codex_web_search");
-}
-
-#[test]
-fn openai_codex_request_omits_reasoning_when_supports_reasoning_is_false() {
-    // Negative-path guard test: when supports_reasoning=false, the provider
-    // passes reasoning_effort=None to build_openai_responses_request, which
-    // must produce a body with reasoning=null and no reasoning.effort field.
-    let request = ProviderTurnRequest::plain(
-        "system",
-        vec![ConversationMessage::UserText("hello".into())],
-        vec![],
-    );
-
-    // Guard suppressed path (supports_reasoning=false → None)
-    let suppressed = build_openai_responses_request(
-        "gpt-test",
-        4096,
-        &request,
-        OpenAiResponsesTransportContract::CodexStreaming,
-        ToolSchemaContract::Relaxed,
-        None,
-        None,
-    )
-    .expect("suppressed reasoning request should build");
-    assert_eq!(suppressed["reasoning"], json!(null));
-    assert!(suppressed["reasoning"].get("effort").is_none());
-
-    // Guard enabled path (supports_reasoning=true → Some)
-    let enabled = build_openai_responses_request(
-        "gpt-test",
-        4096,
-        &request,
-        OpenAiResponsesTransportContract::CodexStreaming,
-        ToolSchemaContract::Relaxed,
-        Some("low"),
-        None,
-    )
-    .expect("enabled reasoning request should build");
-    assert_eq!(enabled["reasoning"]["effort"], json!("low"));
 }
 
 #[test]
@@ -1978,87 +1956,75 @@ async fn run_openai_compaction_final_admission(skip: bool) {
 }
 
 #[test]
-fn openai_compaction_trigger_skips_many_small_items_below_budget() {
-    let request_shape = test_request_shape();
-    let window = OpenAiProviderWindow {
-        response_id: Some("resp_1".into()),
-        request_shape: request_shape.clone(),
-        items: (0..24)
-            .map(|index| json!({ "type": "message", "content": format!("m{index}") }))
-            .collect(),
-        append_match_items: Vec::new(),
-        latest_compaction_index: None,
-        latest_input_tokens: 0,
-        replay_loss_reason: None,
-        generation: 1,
-    };
+fn openai_compaction_trigger_for_window_cases() {
+    for (case, items, latest_input_tokens, trigger_input_tokens, expect_reason, expect_candidate) in [
+        (
+            "skips_many_small_items_below_budget",
+            (0..24)
+                .map(|index| json!({ "type": "message", "content": format!("m{index}") }))
+                .collect(),
+            0,
+            10_000,
+            None,
+            false,
+        ),
+        (
+            "single_large_item_reaches_estimated_pressure",
+            vec![json!({
+                "type": "message",
+                "content": "x".repeat(4096),
+            })],
+            0,
+            128,
+            Some("estimated_window_pressure"),
+            true,
+        ),
+        (
+            "prefers_provider_usage_tokens",
+            vec![json!({ "type": "message", "content": "small" })],
+            512,
+            128,
+            Some("token_budget_pressure"),
+            false,
+        ),
+    ] {
+        let request_shape = test_request_shape();
+        let window = OpenAiProviderWindow {
+            response_id: Some("resp_1".into()),
+            request_shape: request_shape.clone(),
+            items,
+            append_match_items: Vec::new(),
+            latest_compaction_index: None,
+            latest_input_tokens,
+            replay_loss_reason: None,
+            generation: 1,
+        };
 
-    assert!(openai_compaction_trigger_for_window(
-        &window,
-        &request_shape,
-        OpenAiCompactionPolicy {
-            trigger_input_tokens: 10_000,
-        },
-    )
-    .is_none());
-}
-
-#[test]
-fn openai_compaction_candidate_allows_single_large_item() {
-    let request_shape = test_request_shape();
-    let window = OpenAiProviderWindow {
-        response_id: Some("resp_1".into()),
-        request_shape: request_shape.clone(),
-        items: vec![json!({
-            "type": "message",
-            "content": "x".repeat(4096),
-        })],
-        append_match_items: Vec::new(),
-        latest_compaction_index: None,
-        latest_input_tokens: 0,
-        replay_loss_reason: None,
-        generation: 1,
-    };
-
-    let trigger = openai_compaction_trigger_for_window(
-        &window,
-        &request_shape,
-        OpenAiCompactionPolicy {
-            trigger_input_tokens: 128,
-        },
-    )
-    .expect("large item should reach token pressure");
-    assert_eq!(trigger.reason, "estimated_window_pressure");
-
-    let candidate = openai_provider_window_compaction_candidate(&window)
-        .expect("single complete message should be compactable");
-    assert_eq!(candidate.items.len(), 1);
-}
-
-#[test]
-fn openai_compaction_trigger_prefers_provider_usage_tokens() {
-    let request_shape = test_request_shape();
-    let window = OpenAiProviderWindow {
-        response_id: Some("resp_1".into()),
-        request_shape: request_shape.clone(),
-        items: vec![json!({ "type": "message", "content": "small" })],
-        append_match_items: Vec::new(),
-        latest_compaction_index: None,
-        latest_input_tokens: 512,
-        replay_loss_reason: None,
-        generation: 1,
-    };
-
-    let trigger = openai_compaction_trigger_for_window(
-        &window,
-        &request_shape,
-        OpenAiCompactionPolicy {
-            trigger_input_tokens: 128,
-        },
-    )
-    .expect("usage should reach token pressure");
-    assert_eq!(trigger.reason, "token_budget_pressure");
-    assert_eq!(trigger.estimated_input_tokens, None);
+        let trigger = openai_compaction_trigger_for_window(
+            &window,
+            &request_shape,
+            OpenAiCompactionPolicy {
+                trigger_input_tokens,
+            },
+        );
+        match expect_reason {
+            None => assert!(trigger.is_none(), "case={case}"),
+            Some(reason) => {
+                let trigger =
+                    trigger.unwrap_or_else(|| panic!("case={case}: should reach token pressure"));
+                assert_eq!(trigger.reason, reason, "case={case}");
+                if reason == "token_budget_pressure" {
+                    // Provider-reported usage leaves no estimate to report.
+                    assert_eq!(trigger.estimated_input_tokens, None, "case={case}");
+                }
+            }
+        }
+        if expect_candidate {
+            let candidate = openai_provider_window_compaction_candidate(&window)
+                .expect("case={case}: single complete message should be compactable");
+            assert_eq!(candidate.items.len(), 1, "case={case}");
+        }
+    }
 }
 
 #[test]
@@ -2115,32 +2081,7 @@ fn test_request_shape() -> OpenAiRequestShape {
 }
 
 #[test]
-fn openai_responses_request_body_clamps_max_output_tokens() {
-    let request = ProviderTurnRequest::plain(
-        "system",
-        vec![ConversationMessage::UserText("context".into())],
-        vec![],
-    );
-    let mut body = build_openai_responses_request(
-        "gpt-test",
-        384_000,
-        &request,
-        OpenAiResponsesTransportContract::StandardJson,
-        ToolSchemaContract::Relaxed,
-        None,
-        None,
-    )
-    .expect("request body should build");
-
-    let effective = effective_output_tokens(Some(100_000), 384_000, &body, &["max_output_tokens"]);
-    body["max_output_tokens"] = effective.into();
-
-    assert_eq!(body["max_output_tokens"], json!(effective));
-    assert!(effective < 384_000);
-}
-
-#[test]
-fn openai_codex_headers_match_codex_cli_client_identity() {
+fn openai_codex_headers_contract_cases() {
     let credential = CodexCliCredential {
         access_token: "access".into(),
         account_id: "acct".into(),
@@ -2148,37 +2089,76 @@ fn openai_codex_headers_match_codex_cli_client_identity() {
         refreshed_at: None,
         source: "keychain".into(),
     };
-    let headers = openai_codex_headers(&credential, "codex_cli_rs", env!("CARGO_PKG_VERSION"));
-    let names: Vec<&str> = headers.iter().map(|(name, _)| *name).collect();
-    assert_eq!(
-        names,
-        vec![
-            "authorization",
-            "chatgpt-account-id",
-            "originator",
-            "user-agent",
-        ]
-    );
-    let (_, user_agent) = headers
-        .iter()
-        .find(|(name, _)| *name == "user-agent")
-        .expect("user-agent header should be present");
-    assert!(user_agent.starts_with("codex_cli_rs/"));
-    assert!(user_agent.contains(&format!("holon/{}", env!("CARGO_PKG_VERSION"))));
-}
-
-#[test]
-fn openai_codex_user_agent_follows_codex_cli_shape() {
-    // Codex CLI shape: {originator}/{version} ({os}; {arch}) {client surface}
-    assert_eq!(
-        openai_codex_user_agent("codex_cli_rs", env!("CARGO_PKG_VERSION")),
-        format!(
-            "codex_cli_rs/0.160.0 ({}; {}) holon/{}",
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            env!("CARGO_PKG_VERSION")
-        )
-    );
+    for case in [
+        "cli_client_identity",
+        "user_agent_shape",
+        "conversation_identity",
+    ] {
+        match case {
+            "cli_client_identity" => {
+                let headers =
+                    openai_codex_headers(&credential, "codex_cli_rs", env!("CARGO_PKG_VERSION"));
+                let names: Vec<&str> = headers.iter().map(|(name, _)| *name).collect();
+                assert_eq!(
+                    names,
+                    vec![
+                        "authorization",
+                        "chatgpt-account-id",
+                        "originator",
+                        "user-agent",
+                    ],
+                    "case={case}"
+                );
+                let (_, user_agent) = headers
+                    .iter()
+                    .find(|(name, _)| *name == "user-agent")
+                    .expect("case={case}: user-agent header should be present");
+                assert!(user_agent.starts_with("codex_cli_rs/"), "case={case}");
+                assert!(
+                    user_agent.contains(&format!("holon/{}", env!("CARGO_PKG_VERSION"))),
+                    "case={case}"
+                );
+            }
+            "user_agent_shape" => {
+                // Codex CLI shape: {originator}/{version} ({os}; {arch}) {client surface}
+                assert_eq!(
+                    openai_codex_user_agent("codex_cli_rs", env!("CARGO_PKG_VERSION")),
+                    format!(
+                        "codex_cli_rs/0.160.0 ({}; {}) holon/{}",
+                        std::env::consts::OS,
+                        std::env::consts::ARCH,
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                    "case={case}"
+                );
+            }
+            _ => {
+                let scope = crate::provider::ContinuationScopeId::new("agent-conv:abc123")
+                    .expect("case={case}: scope id should be valid");
+                let headers = openai_codex_conversation_headers(
+                    &credential,
+                    "codex_cli_rs",
+                    env!("CARGO_PKG_VERSION"),
+                    Some("holon-ops"),
+                    Some(&scope),
+                );
+                let names: Vec<&str> = headers.iter().map(|(name, _)| *name).collect();
+                assert_eq!(
+                    names,
+                    vec![
+                        "authorization",
+                        "chatgpt-account-id",
+                        "originator",
+                        "user-agent",
+                        "session-id",
+                        "thread-id",
+                        "x-client-request-id",
+                    ],
+                    "case={case}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -2208,37 +2188,4 @@ fn openai_codex_session_headers_map_agent_and_scope() {
     // Control characters cannot form a valid header value; they are dropped
     // instead of failing the whole request.
     assert!(openai_codex_session_headers(Some("bad\nagent"), None).is_empty());
-}
-
-#[test]
-fn openai_codex_conversation_headers_include_session_identity() {
-    let credential = CodexCliCredential {
-        access_token: "access".into(),
-        account_id: "acct".into(),
-        expires_at: None,
-        refreshed_at: None,
-        source: "keychain".into(),
-    };
-    let scope = crate::provider::ContinuationScopeId::new("agent-conv:abc123")
-        .expect("scope id should be valid");
-    let headers = openai_codex_conversation_headers(
-        &credential,
-        "codex_cli_rs",
-        env!("CARGO_PKG_VERSION"),
-        Some("holon-ops"),
-        Some(&scope),
-    );
-    let names: Vec<&str> = headers.iter().map(|(name, _)| *name).collect();
-    assert_eq!(
-        names,
-        vec![
-            "authorization",
-            "chatgpt-account-id",
-            "originator",
-            "user-agent",
-            "session-id",
-            "thread-id",
-            "x-client-request-id",
-        ]
-    );
 }

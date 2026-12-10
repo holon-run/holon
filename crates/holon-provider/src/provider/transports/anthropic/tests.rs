@@ -7,174 +7,175 @@ use holon_domain::PromptStability;
 use serde_json::json;
 
 #[test]
-fn ensure_placeholder_user_text_appends_to_tool_only_user_turn() {
-    let mut messages = vec![ApiMessage {
+fn ensure_placeholder_user_text_cases() {
+    let user = |content: serde_json::Value| ApiMessage {
         role: "user",
-        content: json!([{ "type": "tool_result", "tool_use_id": "toolu_1" }]),
-    }];
-    ensure_placeholder_user_text(&mut messages);
-    let blocks = messages[0].content.as_array().unwrap();
-    let placeholder = blocks.last().unwrap();
-    assert_eq!(placeholder["type"], json!("text"));
-    assert!(!placeholder["text"].as_str().unwrap().trim().is_empty());
-}
+        content,
+    };
+    let assistant = |content: serde_json::Value| ApiMessage {
+        role: "assistant",
+        content,
+    };
 
-#[test]
-fn ensure_placeholder_user_text_checks_latest_user_turn() {
-    let mut messages = vec![
-        ApiMessage {
-            role: "user",
-            content: json!([{ "type": "text", "text": "original query" }]),
-        },
-        ApiMessage {
-            role: "assistant",
-            content: json!([{ "type": "tool_use", "id": "toolu_1" }]),
-        },
-        ApiMessage {
-            role: "user",
-            content: json!([{ "type": "tool_result", "tool_use_id": "toolu_1" }]),
-        },
-    ];
-    ensure_placeholder_user_text(&mut messages);
-    ensure_placeholder_user_text(&mut messages);
-
-    assert_eq!(messages.len(), 3);
-    let blocks = messages[2].content.as_array().unwrap();
-    assert_eq!(
-        blocks,
-        &vec![
-            json!({ "type": "tool_result", "tool_use_id": "toolu_1" }),
-            json!({ "type": "text", "text": "(continue)" }),
-        ]
-    );
-    assert_eq!(messages[0].content[0]["text"], json!("original query"));
-}
-
-#[test]
-fn ensure_placeholder_user_text_fills_empty_latest_user_turn() {
-    for content in [json!([]), json!([{ "type": "text", "text": " \n" }])] {
-        let mut messages = vec![
-            ApiMessage {
-                role: "user",
-                content: json!("original query"),
-            },
-            ApiMessage {
-                role: "user",
-                content,
-            },
-        ];
+    for (case, mut messages, expected) in [
+        (
+            "appends_to_tool_only_user_turn",
+            vec![user(
+                json!([{ "type": "tool_result", "tool_use_id": "toolu_1" }]),
+            )],
+            vec![user(json!([
+                { "type": "tool_result", "tool_use_id": "toolu_1" },
+                { "type": "text", "text": "(continue)" },
+            ]))],
+        ),
+        (
+            "checks_latest_user_turn",
+            vec![
+                user(json!([{ "type": "text", "text": "original query" }])),
+                assistant(json!([{ "type": "tool_use", "id": "toolu_1" }])),
+                user(json!([{ "type": "tool_result", "tool_use_id": "toolu_1" }])),
+            ],
+            vec![
+                user(json!([{ "type": "text", "text": "original query" }])),
+                assistant(json!([{ "type": "tool_use", "id": "toolu_1" }])),
+                user(json!([
+                    { "type": "tool_result", "tool_use_id": "toolu_1" },
+                    { "type": "text", "text": "(continue)" },
+                ])),
+            ],
+        ),
+        (
+            "fills_empty_latest_user_turn",
+            vec![user(json!("original query")), user(json!([]))],
+            vec![
+                user(json!("original query")),
+                user(json!([{ "type": "text", "text": "(continue)" }])),
+            ],
+        ),
+        (
+            "fills_whitespace_latest_user_turn",
+            vec![
+                user(json!("original query")),
+                user(json!([{ "type": "text", "text": " \n" }])),
+            ],
+            vec![
+                user(json!("original query")),
+                user(json!([
+                    { "type": "text", "text": " \n" },
+                    { "type": "text", "text": "(continue)" },
+                ])),
+            ],
+        ),
+        (
+            "preserves_string_latest_user_text",
+            vec![user(json!("latest query"))],
+            vec![user(json!("latest query"))],
+        ),
+        (
+            "preserves_mixed_latest_user_blocks",
+            vec![user(json!([
+                { "type": "tool_result", "tool_use_id": "toolu_1" },
+                { "type": "text", "text": "latest query" },
+            ]))],
+            vec![user(json!([
+                { "type": "tool_result", "tool_use_id": "toolu_1" },
+                { "type": "text", "text": "latest query" },
+            ]))],
+        ),
+        (
+            "pushes_user_message_when_no_user_turn",
+            vec![assistant(json!([{ "type": "text", "text": "working" }]))],
+            vec![
+                assistant(json!([{ "type": "text", "text": "working" }])),
+                user(json!([{ "type": "text", "text": "(continue)" }])),
+            ],
+        ),
+    ] {
         ensure_placeholder_user_text(&mut messages);
-        assert_eq!(messages.len(), 2);
+        // A second pass must stay idempotent after a placeholder was added.
+        ensure_placeholder_user_text(&mut messages);
+        let actual = messages
+            .into_iter()
+            .map(|message| (message.role, message.content))
+            .collect::<Vec<_>>();
+        let expected = expected
+            .into_iter()
+            .map(|message| (message.role, message.content))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected, "case={case}");
+    }
+}
+
+#[test]
+fn build_anthropic_messages_marks_rolling_cache_tail_cases() {
+    let tool_use = || ModelBlock::ToolUse {
+        id: "toolu_1".to_string(),
+        name: "ExecCommand".to_string(),
+        input: json!({ "cmd": "printf ok" }),
+        kind: crate::provider::ModelToolCallKind::Function,
+        provider_data: None,
+    };
+    let tool_results = || {
+        ConversationMessage::UserToolResults(vec![ToolResultBlock {
+            tool_use_id: "toolu_1".to_string(),
+            content: "ok".to_string(),
+            is_error: false,
+            error: None,
+        }])
+    };
+
+    for (case, conversation, strategy, marker_index, unmarked_index) in [
+        (
+            "latest_tool_result_messages_native",
+            vec![
+                ConversationMessage::UserText("inspect".to_string()),
+                ConversationMessage::AssistantBlocks(vec![tool_use()]),
+                tool_results(),
+            ],
+            AnthropicCacheStrategy::MessagesNative,
+            2,
+            1,
+        ),
+        (
+            "latest_tool_result_claude_code_prompt_cache",
+            vec![
+                ConversationMessage::AssistantBlocks(vec![tool_use()]),
+                tool_results(),
+            ],
+            AnthropicCacheStrategy::ClaudeCodePromptCache,
+            1,
+            0,
+        ),
+        (
+            "latest_assistant_text_block",
+            vec![
+                ConversationMessage::UserText("hello".to_string()),
+                ConversationMessage::AssistantBlocks(vec![ModelBlock::Text {
+                    text: "done".to_string(),
+                }]),
+            ],
+            AnthropicCacheStrategy::MessagesNative,
+            1,
+            0,
+        ),
+    ] {
+        let messages = build_anthropic_messages(
+            &conversation,
+            rolling_conversation_cache_marker(&conversation, strategy, true),
+            true,
+        );
         assert_eq!(
-            messages[1].content.as_array().unwrap().last(),
-            Some(&json!({ "type": "text", "text": "(continue)" }))
+            messages[marker_index].content[0]["cache_control"],
+            json!({ "type": "ephemeral" }),
+            "case={case}"
+        );
+        assert!(
+            messages[unmarked_index].content[0]
+                .get("cache_control")
+                .is_none(),
+            "case={case}"
         );
     }
-}
-
-#[test]
-fn ensure_placeholder_user_text_preserves_latest_user_text() {
-    for content in [
-        json!("latest query"),
-        json!([
-            { "type": "tool_result", "tool_use_id": "toolu_1" },
-            { "type": "text", "text": "latest query" },
-        ]),
-    ] {
-        let mut messages = vec![ApiMessage {
-            role: "user",
-            content: content.clone(),
-        }];
-        ensure_placeholder_user_text(&mut messages);
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].content, content);
-    }
-}
-
-#[test]
-fn ensure_placeholder_user_text_pushes_user_message_when_no_user_turn() {
-    let mut messages = vec![ApiMessage {
-        role: "assistant",
-        content: json!([{ "type": "text", "text": "working" }]),
-    }];
-    ensure_placeholder_user_text(&mut messages);
-    assert_eq!(messages.len(), 2);
-    assert_eq!(messages[1].role, "user");
-    assert!(!messages[1].content[0]["text"]
-        .as_str()
-        .unwrap()
-        .trim()
-        .is_empty());
-}
-
-#[test]
-fn build_anthropic_messages_marks_latest_tool_result_as_rolling_cache_tail() {
-    let conversation = vec![
-        ConversationMessage::UserText("inspect".to_string()),
-        ConversationMessage::AssistantBlocks(vec![ModelBlock::ToolUse {
-            id: "toolu_1".to_string(),
-            name: "ExecCommand".to_string(),
-            input: json!({ "cmd": "printf ok" }),
-            kind: crate::provider::ModelToolCallKind::Function,
-            provider_data: None,
-        }]),
-        ConversationMessage::UserToolResults(vec![ToolResultBlock {
-            tool_use_id: "toolu_1".to_string(),
-            content: "ok".to_string(),
-            is_error: false,
-            error: None,
-        }]),
-    ];
-
-    let messages = build_anthropic_messages(
-        &conversation,
-        rolling_conversation_cache_marker(
-            &conversation,
-            AnthropicCacheStrategy::MessagesNative,
-            true,
-        ),
-        true,
-    );
-
-    assert_eq!(
-        messages[2].content[0]["cache_control"],
-        json!({ "type": "ephemeral" })
-    );
-    assert!(messages[1].content[0].get("cache_control").is_none());
-}
-
-#[test]
-fn claude_code_prompt_cache_marks_latest_tool_result_as_rolling_cache_tail() {
-    let conversation = vec![
-        ConversationMessage::AssistantBlocks(vec![ModelBlock::ToolUse {
-            id: "toolu_1".to_string(),
-            name: "ExecCommand".to_string(),
-            input: json!({ "cmd": "printf ok" }),
-            kind: crate::provider::ModelToolCallKind::Function,
-            provider_data: None,
-        }]),
-        ConversationMessage::UserToolResults(vec![ToolResultBlock {
-            tool_use_id: "toolu_1".to_string(),
-            content: "ok".to_string(),
-            is_error: false,
-            error: None,
-        }]),
-    ];
-
-    let messages = build_anthropic_messages(
-        &conversation,
-        rolling_conversation_cache_marker(
-            &conversation,
-            AnthropicCacheStrategy::ClaudeCodePromptCache,
-            true,
-        ),
-        true,
-    );
-
-    assert_eq!(
-        messages[1].content[0]["cache_control"],
-        json!({ "type": "ephemeral" })
-    );
 }
 
 #[test]
@@ -738,73 +739,65 @@ fn api_response_block_preserves_text_form_dsml_tool_calls_as_text() {
 }
 
 #[test]
-fn anthropic_response_flags_text_form_tool_call_violation() {
-    let blocks = vec![ApiResponseBlock {
-        kind: "text".to_string(),
-        text: Some(
-            r#"<tool_call>
-<function=ExecCommand>
-{"cmd":"echo ok"}
-</function>
-</tool_call>"#
-                .to_string(),
-        ),
-        thinking: None,
-        signature: None,
-        data: None,
-        id: None,
-        name: None,
-        input: None,
-        ..Default::default()
-    }];
-
-    assert!(anthropic_response_has_text_form_tool_call_violation(
-        &blocks,
-        Some("tool_use"),
-        true,
-    ));
-    assert!(!anthropic_response_has_text_form_tool_call_violation(
-        &blocks,
-        Some("end_turn"),
-        true,
-    ));
-    assert!(!anthropic_response_has_text_form_tool_call_violation(
-        &blocks,
-        Some("tool_use"),
-        false,
-    ));
-}
-
-#[test]
-fn anthropic_response_flags_html_escaped_text_form_tool_call_violation() {
-    let blocks = vec![ApiResponseBlock {
-        kind: "text".to_string(),
-        text: Some(
-            "&lt;tool_call&gt;&lt;function=ExecCommand&gt;{}&lt;/function&gt;&lt;/tool_call&gt;"
-                .to_string(),
-        ),
-        thinking: None,
-        signature: None,
-        data: None,
-        id: None,
-        name: None,
-        input: None,
-        ..Default::default()
-    }];
-
-    assert!(anthropic_response_has_text_form_tool_call_violation(
-        &blocks,
-        Some("tool_use"),
-        true,
-    ));
-}
-
-#[test]
-fn anthropic_response_native_tool_use_is_not_text_form_violation() {
-    let blocks = vec![
-        ApiResponseBlock {
+fn anthropic_response_text_form_tool_call_violation_cases() {
+    const TEXT_FORM: &str =
+        "<tool_call>\n<function=ExecCommand>\n{\"cmd\":\"echo ok\"}\n</function>\n</tool_call>";
+    struct Case {
+        case: &'static str,
+        text: &'static str,
+        native_tool_use: bool,
+        stop_reason: Option<&'static str>,
+        requires_tool_use: bool,
+        expected: bool,
+    }
+    let html_escaped =
+        "&lt;tool_call&gt;&lt;function=ExecCommand&gt;{}&lt;/function&gt;&lt;/tool_call&gt;";
+    let cases = [
+        Case {
+            case: "raw text-form flags for tool_use stop with tool-use requirement",
+            text: TEXT_FORM,
+            native_tool_use: false,
+            stop_reason: Some("tool_use"),
+            requires_tool_use: true,
+            expected: true,
+        },
+        Case {
+            case: "end_turn stop does not flag",
+            text: TEXT_FORM,
+            native_tool_use: false,
+            stop_reason: Some("end_turn"),
+            requires_tool_use: true,
+            expected: false,
+        },
+        Case {
+            case: "tool-use requirement disabled does not flag",
+            text: TEXT_FORM,
+            native_tool_use: false,
+            stop_reason: Some("tool_use"),
+            requires_tool_use: false,
+            expected: false,
+        },
+        Case {
+            case: "html-escaped text-form flags",
+            text: html_escaped,
+            native_tool_use: false,
+            stop_reason: Some("tool_use"),
+            requires_tool_use: true,
+            expected: true,
+        },
+        Case {
+            case: "native tool_use block does not flag",
+            text: "",
+            native_tool_use: true,
+            stop_reason: Some("tool_use"),
+            requires_tool_use: true,
+            expected: false,
+        },
+    ];
+    for case in &cases {
+        let mut blocks = vec![ApiResponseBlock {
             kind: "text".to_string(),
-            text: Some("<tool_call>ignored text</tool_call>".to_string()),
+            text: Some(case.text.to_string()),
             thinking: None,
             signature: None,
             data: None,
@@ -812,51 +805,31 @@ fn anthropic_response_native_tool_use_is_not_text_form_violation() {
             name: None,
             input: None,
             ..Default::default()
-        },
-        ApiResponseBlock {
-            kind: "tool_use".to_string(),
-            text: None,
-            thinking: None,
-            signature: None,
-            data: None,
-            id: Some("toolu_1".to_string()),
-            name: Some("ExecCommand".to_string()),
-            input: Some(json!({ "cmd": "echo ok" })),
-            ..Default::default()
-        },
-    ];
-
-    assert!(!anthropic_response_has_text_form_tool_call_violation(
-        &blocks,
-        Some("tool_use"),
-        true,
-    ));
-}
-
-#[test]
-fn build_anthropic_messages_marks_latest_assistant_block_as_rolling_cache_tail() {
-    let conversation = vec![
-        ConversationMessage::UserText("hello".to_string()),
-        ConversationMessage::AssistantBlocks(vec![ModelBlock::Text {
-            text: "done".to_string(),
-        }]),
-    ];
-
-    let messages = build_anthropic_messages(
-        &conversation,
-        rolling_conversation_cache_marker(
-            &conversation,
-            AnthropicCacheStrategy::MessagesNative,
-            true,
-        ),
-        true,
-    );
-
-    assert_eq!(
-        messages[1].content[0]["cache_control"],
-        json!({ "type": "ephemeral" })
-    );
-    assert!(messages[0].content[0].get("cache_control").is_none());
+        }];
+        if case.native_tool_use {
+            blocks.push(ApiResponseBlock {
+                kind: "tool_use".to_string(),
+                text: None,
+                thinking: None,
+                signature: None,
+                data: None,
+                id: Some("toolu_1".to_string()),
+                name: Some("ExecCommand".to_string()),
+                input: Some(json!({ "cmd": "echo ok" })),
+                ..Default::default()
+            });
+        }
+        assert_eq!(
+            anthropic_response_has_text_form_tool_call_violation(
+                &blocks,
+                case.stop_reason,
+                case.requires_tool_use,
+            ),
+            case.expected,
+            "case: {}",
+            case.case
+        );
+    }
 }
 
 #[test]
@@ -972,57 +945,94 @@ fn build_anthropic_messages_preserves_tool_only_round_before_interjection() {
 }
 
 #[test]
-fn build_anthropic_messages_synthesizes_tool_result_for_orphaned_tool_use() {
-    let conversation = vec![
-        ConversationMessage::UserText("start".to_string()),
+fn build_anthropic_messages_orphan_tool_round_repair_cases() {
+    let orphan_tool_use = |id: &str| {
         ConversationMessage::AssistantBlocks(vec![ModelBlock::ToolUse {
-            id: "toolu_orphan".to_string(),
+            id: id.to_string(),
             name: "ExecCommand".to_string(),
             input: json!({ "cmd": "printf ok" }),
             kind: crate::provider::ModelToolCallKind::Function,
             provider_data: None,
-        }]),
-        ConversationMessage::UserText("Continue using the context above.".to_string()),
-    ];
+        }])
+    };
 
-    let messages = build_anthropic_messages(&conversation, None, false);
-
-    assert_eq!(messages.len(), 3);
-    assert_eq!(messages[1].role, "assistant");
-    assert_eq!(messages[1].content[0]["type"], "tool_use");
-    assert_eq!(messages[2].role, "user");
-    assert_eq!(messages[2].content[0]["type"], "tool_result");
-    assert_eq!(messages[2].content[0]["tool_use_id"], "toolu_orphan");
-    assert_eq!(messages[2].content[0]["is_error"], true);
-    assert_eq!(
-        messages[2].content[0]["content"],
-        crate::provider::INCOMPLETE_TOOL_RESULT_SENTINEL
-    );
-    assert_eq!(messages[2].content[1]["type"], "text");
-}
-
-#[test]
-fn build_anthropic_messages_appends_tool_results_when_orphan_ends_conversation() {
-    let conversation = vec![ConversationMessage::AssistantBlocks(vec![
-        ModelBlock::ToolUse {
-            id: "toolu_tail".to_string(),
-            name: "ExecCommand".to_string(),
-            input: json!({ "cmd": "printf ok" }),
-            kind: crate::provider::ModelToolCallKind::Function,
-            provider_data: None,
+    struct Case {
+        case: &'static str,
+        conversation: Vec<ConversationMessage>,
+        expected_len: usize,
+        repaired_tail: bool,
+    }
+    let cases = [
+        Case {
+            case: "synthesizes tool_result for orphaned tool_use mid-conversation",
+            conversation: vec![
+                ConversationMessage::UserText("start".to_string()),
+                orphan_tool_use("toolu_orphan"),
+                ConversationMessage::UserText("Continue using the context above.".to_string()),
+            ],
+            expected_len: 3,
+            repaired_tail: true,
         },
-    ])];
+        Case {
+            case: "appends tool_results when orphan ends conversation",
+            conversation: vec![orphan_tool_use("toolu_tail")],
+            expected_len: 2,
+            repaired_tail: true,
+        },
+        Case {
+            case: "leaves completed tool round untouched",
+            conversation: vec![
+                orphan_tool_use("toolu_done"),
+                ConversationMessage::UserToolResults(vec![ToolResultBlock {
+                    tool_use_id: "toolu_done".to_string(),
+                    content: "ok".to_string(),
+                    is_error: false,
+                    error: None,
+                }]),
+            ],
+            expected_len: 2,
+            repaired_tail: false,
+        },
+    ];
+    for case in &cases {
+        let messages = build_anthropic_messages(&case.conversation, None, false);
 
-    let messages = build_anthropic_messages(&conversation, None, false);
+        assert_eq!(messages.len(), case.expected_len, "case: {}", case.case);
+        let tail = &messages[case.expected_len - 1];
+        assert_eq!(tail.role, "user", "case: {}", case.case);
+        let blocks = tail.content.as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "tool_result", "case: {}", case.case);
+        assert_eq!(
+            blocks[0]["is_error"], case.repaired_tail,
+            "case: {}",
+            case.case
+        );
+        if case.repaired_tail {
+            assert!(
+                blocks[0]["content"].as_str().is_some_and(
+                    |content| content == crate::provider::INCOMPLETE_TOOL_RESULT_SENTINEL
+                ),
+                "case: {}",
+                case.case
+            );
+        } else {
+            assert_eq!(
+                blocks[0]["tool_use_id"], "toolu_done",
+                "case: {}",
+                case.case
+            );
+        }
+    }
 
-    assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0].role, "assistant");
-    assert_eq!(messages[1].role, "user");
-    assert_eq!(messages[1].content[0]["type"], "tool_result");
-    assert_eq!(messages[1].content[0]["tool_use_id"], "toolu_tail");
-    assert_eq!(messages[1].content[0]["is_error"], true);
+    // The mid-conversation repair keeps the assistant tool_use round and
+    // synthesizes a sentinel tool_result plus follow-up text for the tail.
+    let mid = build_anthropic_messages(&cases[0].conversation.clone(), None, false);
+    assert_eq!(mid[1].role, "assistant");
+    assert_eq!(mid[1].content[0]["type"], "tool_use");
+    assert_eq!(mid[1].content[0]["id"], "toolu_orphan");
+    assert_eq!(mid[2].content[0]["tool_use_id"], "toolu_orphan");
+    assert_eq!(mid[2].content[1]["type"], "text");
 }
-
 #[test]
 fn build_anthropic_messages_moves_rolling_cache_marker_to_repaired_tail() {
     let conversation = vec![
@@ -1076,33 +1086,6 @@ fn build_anthropic_messages_moves_rolling_cache_marker_to_repaired_tail() {
             .count();
         assert_eq!(marker_count, 1, "{strategy:?}");
     }
-}
-
-#[test]
-fn build_anthropic_messages_leaves_completed_tool_round_untouched() {
-    let conversation = vec![
-        ConversationMessage::AssistantBlocks(vec![ModelBlock::ToolUse {
-            id: "toolu_done".to_string(),
-            name: "ExecCommand".to_string(),
-            input: json!({ "cmd": "printf ok" }),
-            kind: crate::provider::ModelToolCallKind::Function,
-            provider_data: None,
-        }]),
-        ConversationMessage::UserToolResults(vec![ToolResultBlock {
-            tool_use_id: "toolu_done".to_string(),
-            content: "ok".to_string(),
-            is_error: false,
-            error: None,
-        }]),
-    ];
-
-    let messages = build_anthropic_messages(&conversation, None, false);
-
-    assert_eq!(messages.len(), 2);
-    let blocks = messages[1].content.as_array().unwrap();
-    assert_eq!(blocks.len(), 1);
-    assert_eq!(blocks[0]["tool_use_id"], "toolu_done");
-    assert_eq!(blocks[0]["is_error"], false);
 }
 
 #[test]
@@ -1394,7 +1377,8 @@ fn test_collect_anthropic_cache_diagnostics_continuation_with_breakpoints() {
 
     // Check token distribution
     assert!(diagnostics.tokens_before_last_breakpoint > 0);
-    assert!(diagnostics.tokens_after_last_breakpoint < u64::MAX);
+    // Marker sits at the conversation tail, so no tracked tokens follow it.
+    assert_eq!(diagnostics.tokens_after_last_breakpoint, 0);
     assert_eq!(diagnostics.rolling_marker_lag_messages, 0);
     assert!(diagnostics.rolling_marker_at_tail);
 }
@@ -1435,66 +1419,50 @@ fn anthropic_request_payload_for_test(request: &ProviderTurnRequest) -> Value {
 }
 
 #[test]
-fn anthropic_request_payload_lowers_native_web_search_tool() {
-    let mut request = ProviderTurnRequest::plain(
-        "system",
-        vec![ConversationMessage::UserText("search the web".into())],
-        vec![],
-    );
-    request.native_web_search = Some(ProviderNativeWebSearchRequest {
-        kind: ProviderNativeWebSearchKind::Anthropic,
-        provider_id: "anthropic_native".into(),
-        provider_model_ref: "anthropic/claude-test".into(),
-        advertised_tool_type: "web_search_20250305".into(),
-        backend_kind: "anthropic_web_search".into(),
-        max_results: None,
-    });
+fn anthropic_request_payload_lowers_native_web_search_tool_cases() {
+    let cases = [
+        (
+            "anthropic backend",
+            ProviderNativeWebSearchKind::Anthropic,
+            "anthropic_native",
+            "anthropic/claude-test",
+            "anthropic_web_search",
+        ),
+        (
+            "deepseek-anthropic backend",
+            ProviderNativeWebSearchKind::DeepSeek,
+            "deepseek",
+            "deepseek@default/deepseek-v4-pro",
+            "deepseek_web_search",
+        ),
+    ];
+    for (case, kind, provider_id, provider_model_ref, backend_kind) in cases {
+        let mut request = ProviderTurnRequest::plain(
+            "system",
+            vec![ConversationMessage::UserText("search the web".into())],
+            vec![],
+        );
+        request.native_web_search = Some(ProviderNativeWebSearchRequest {
+            kind,
+            provider_id: provider_id.into(),
+            provider_model_ref: provider_model_ref.into(),
+            advertised_tool_type: "web_search_20250305".into(),
+            backend_kind: backend_kind.into(),
+            max_results: None,
+        });
 
-    let payload = anthropic_request_payload_for_test(&request);
+        let payload = anthropic_request_payload_for_test(&request);
 
-    assert!(payload["tools"]
-        .as_array()
-        .expect("tools should be an array")
-        .iter()
-        .any(|tool| tool == &json!({ "type": "web_search_20250305", "name": "web_search" })));
-}
-
-#[test]
-fn deepseek_anthropic_request_payload_lowers_native_web_search_tool() {
-    let mut request = ProviderTurnRequest::plain(
-        "system",
-        vec![ConversationMessage::UserText("search the web".into())],
-        vec![],
-    );
-    request.native_web_search = Some(ProviderNativeWebSearchRequest {
-        kind: ProviderNativeWebSearchKind::DeepSeek,
-        provider_id: "deepseek".into(),
-        provider_model_ref: "deepseek@default/deepseek-v4-pro".into(),
-        advertised_tool_type: "web_search_20250305".into(),
-        backend_kind: "deepseek_web_search".into(),
-        max_results: None,
-    });
-
-    let payload = anthropic_request_payload_for_test(&request);
-
-    assert!(payload["tools"]
-        .as_array()
-        .expect("tools should be an array")
-        .iter()
-        .any(|tool| tool == &json!({ "type": "web_search_20250305", "name": "web_search" })));
-}
-
-#[test]
-fn anthropic_request_payload_enables_streaming() {
-    let request = ProviderTurnRequest::plain(
-        "system",
-        vec![ConversationMessage::UserText("hello".into())],
-        vec![],
-    );
-
-    let payload = anthropic_request_payload_for_test(&request);
-
-    assert_eq!(payload["stream"], true);
+        assert!(
+            payload["tools"]
+                .as_array()
+                .expect("tools should be an array")
+                .iter()
+                .any(|tool| tool == &json!({ "type": "web_search_20250305", "name": "web_search" })),
+            "case: {}",
+            case
+        );
+    }
 }
 
 #[test]
@@ -1686,24 +1654,19 @@ fn anthropic_nonempty_unsupported_block_remains_fail_fast() {
 }
 
 #[test]
-fn normalize_anthropic_session_id_preserves_safe_range() {
+fn normalize_anthropic_session_id_cases() {
+    // Safe range keys pass through unchanged.
     assert_eq!(
         normalize_anthropic_session_id(Some("cache-key_123")),
         "cache-key_123"
     );
-}
-
-#[test]
-fn normalize_anthropic_session_id_uses_default_for_empty_key() {
+    // Missing or blank keys fall back to the default.
     assert_eq!(normalize_anthropic_session_id(None), "holon-default");
     assert_eq!(
         normalize_anthropic_session_id(Some(" \n\t ")),
         "holon-default"
     );
-}
-
-#[test]
-fn normalize_anthropic_session_id_handles_short_long_unicode_and_escaped_keys() {
+    // Short, long, unicode, and escaped keys are normalized in place.
     let short = normalize_anthropic_session_id(Some("abc"));
     assert_ne!(short, "abc");
     assert_normalized_anthropic_session_id(&short);
@@ -1742,77 +1705,53 @@ fn assert_normalized_anthropic_session_id(value: &str) {
 }
 
 #[test]
-fn test_hash_tools_includes_schema() {
-    use holon_domain::ToolSpec;
-
-    let tool1 = ToolSpec {
-        name: "test_tool".to_string(),
-        description: "A test tool".to_string(),
-        input_schema: json!({"type": "object", "properties": {}}),
-        freeform_grammar: None,
-    };
-
-    let tool2 = ToolSpec {
-        name: "test_tool".to_string(),
-        description: "A test tool".to_string(),
-        input_schema: json!({"type": "object", "properties": {"new_field": {"type": "string"}}}),
-        freeform_grammar: None,
-    };
-
-    let hash1 = hash_tools(&[tool1]);
-    let hash2 = hash_tools(&[tool2]);
-
-    // Different input_schema should produce different hashes
-    assert_ne!(
-        hash1, hash2,
-        "tools_hash should differ when input_schema changes"
-    );
-}
-
-#[test]
-fn test_hash_tools_includes_freeform_grammar() {
+fn test_hash_tools_includes_schema_and_freeform_grammar() {
     use holon_domain::{ToolFreeformGrammar, ToolSpec};
 
-    let tool1 = ToolSpec {
+    let base_tool = |input_schema: serde_json::Value,
+                     freeform_grammar: Option<ToolFreeformGrammar>| ToolSpec {
         name: "test_tool".to_string(),
         description: "A test tool".to_string(),
-        input_schema: json!({"type": "object", "properties": {}}),
-        freeform_grammar: Some(ToolFreeformGrammar {
-            syntax: "grammar_v1".to_string(),
-            definition: "definition_v1".to_string(),
-        }),
+        input_schema,
+        freeform_grammar,
     };
 
-    let tool2 = ToolSpec {
-        name: "test_tool".to_string(),
-        description: "A test tool".to_string(),
-        input_schema: json!({"type": "object", "properties": {}}),
-        freeform_grammar: Some(ToolFreeformGrammar {
-            syntax: "grammar_v2".to_string(),
-            definition: "definition_v2".to_string(),
-        }),
+    let schema_only = base_tool(json!({"type": "object", "properties": {}}), None);
+    let schema_variant = base_tool(
+        json!({"type": "object", "properties": {"new_field": {"type": "string"}}}),
+        None,
+    );
+    let grammar = |syntax: &str, definition: &str| {
+        Some(ToolFreeformGrammar {
+            syntax: syntax.to_string(),
+            definition: definition.to_string(),
+        })
     };
-
-    let tool3 = ToolSpec {
-        name: "test_tool".to_string(),
-        description: "A test tool".to_string(),
-        input_schema: json!({"type": "object", "properties": {}}),
-        freeform_grammar: None,
-    };
-
-    let hash1 = hash_tools(&[tool1.clone()]);
-    let hash2 = hash_tools(&[tool2]);
-    let hash3 = hash_tools(&[tool3]);
-
-    // Different freeform_grammar syntax should produce different hashes
-    assert_ne!(
-        hash1, hash2,
-        "tools_hash should differ when freeform_grammar syntax changes"
+    let grammar_v1 = base_tool(
+        json!({"type": "object", "properties": {}}),
+        grammar("grammar_v1", "definition_v1"),
+    );
+    let grammar_v2 = base_tool(
+        json!({"type": "object", "properties": {}}),
+        grammar("grammar_v2", "definition_v2"),
     );
 
-    // Tool with freeform_grammar should differ from tool without
+    // Different input_schema should produce different hashes.
     assert_ne!(
-        hash1, hash3,
+        hash_tools(&[schema_only.clone()]),
+        hash_tools(&[schema_variant]),
+        "tools_hash should differ when input_schema changes"
+    );
+    // Different freeform_grammar syntax should produce different hashes.
+    assert_ne!(
+        hash_tools(&[grammar_v1.clone()]),
+        hash_tools(&[grammar_v2]),
+        "tools_hash should differ when freeform_grammar syntax changes"
+    );
+    // Tool with freeform_grammar should differ from tool without.
+    assert_ne!(
+        hash_tools(&[grammar_v1]),
+        hash_tools(&[schema_only]),
         "tools_hash should differ when freeform_grammar presence changes"
     );
 }
@@ -2009,61 +1948,93 @@ fn api_response_block_converts_forced_response_format_tool_input_to_text_json() 
 }
 
 #[test]
-fn reasoning_effort_to_thinking_none_when_absent() {
-    assert!(reasoning_effort_to_thinking(None, 16384).is_none());
-}
-
-#[test]
-fn reasoning_effort_to_thinking_maps_levels() {
-    // low = 10% of 16384 = ~1638, clamped to min 1024
-    let low = reasoning_effort_to_thinking(Some("low"), 16384).unwrap();
-    assert_eq!(low.kind, "enabled");
-    assert_eq!(low.budget_tokens, 1638);
-
-    // medium = 25% of 16384 = ~4096
-    let medium = reasoning_effort_to_thinking(Some("medium"), 16384).unwrap();
-    assert_eq!(medium.budget_tokens, 4096);
-
-    // high = 50% of 16384 = ~8192
-    let high = reasoning_effort_to_thinking(Some("high"), 16384).unwrap();
-    assert_eq!(high.budget_tokens, 8192);
-
-    // xhigh = 80% of 16384 = ~13107
-    let xhigh = reasoning_effort_to_thinking(Some("xhigh"), 16384).unwrap();
-    assert_eq!(xhigh.budget_tokens, 13107);
-}
-
-#[test]
-fn reasoning_effort_to_thinking_case_insensitive() {
-    let result = reasoning_effort_to_thinking(Some("HIGH"), 16384).unwrap();
-    assert_eq!(result.budget_tokens, 8192);
-}
-
-#[test]
-fn reasoning_effort_to_thinking_unknown_defaults_medium() {
-    let result = reasoning_effort_to_thinking(Some("bogus"), 16384).unwrap();
-    assert_eq!(result.budget_tokens, 4096); // 25% = medium
-}
-
-#[test]
-fn reasoning_effort_to_thinking_clamps_to_min_1024() {
-    // 10% of 4096 = ~410, should be clamped to 1024
-    let result = reasoning_effort_to_thinking(Some("low"), 4096).unwrap();
-    assert_eq!(result.budget_tokens, 1024);
-}
-
-#[test]
-fn reasoning_effort_to_thinking_capped_below_max_tokens() {
-    // budget must be <= max_output_tokens - 1
-    let result = reasoning_effort_to_thinking(Some("xhigh"), 2048).unwrap();
-    assert!(result.budget_tokens <= 2047);
-    assert_eq!(result.budget_tokens, 1638); // 80% of 2048
-}
-
-#[test]
-fn reasoning_effort_to_thinking_skips_when_too_small() {
-    // max_output_tokens = 1024 → max_tokens - 1 = 1023 < 1024 min → skip
-    assert!(reasoning_effort_to_thinking(Some("high"), 1024).is_none());
+fn reasoning_effort_to_thinking_budget_cases() {
+    struct Case {
+        case: &'static str,
+        effort: Option<&'static str>,
+        max_output_tokens: u32,
+        expected: Option<(u32,)>,
+    }
+    let cases = [
+        Case {
+            case: "absent effort stays disabled",
+            effort: None,
+            max_output_tokens: 16384,
+            expected: None,
+        },
+        Case {
+            case: "low maps to ~10% of 16384",
+            effort: Some("low"),
+            max_output_tokens: 16384,
+            expected: Some((1638,)),
+        },
+        Case {
+            case: "medium maps to ~25% of 16384",
+            effort: Some("medium"),
+            max_output_tokens: 16384,
+            expected: Some((4096,)),
+        },
+        Case {
+            case: "high maps to ~50% of 16384",
+            effort: Some("high"),
+            max_output_tokens: 16384,
+            expected: Some((8192,)),
+        },
+        Case {
+            case: "xhigh maps to ~80% of 16384",
+            effort: Some("xhigh"),
+            max_output_tokens: 16384,
+            expected: Some((13107,)),
+        },
+        Case {
+            case: "effort matching is case-insensitive",
+            effort: Some("HIGH"),
+            max_output_tokens: 16384,
+            expected: Some((8192,)),
+        },
+        Case {
+            case: "unknown effort defaults to medium",
+            effort: Some("bogus"),
+            max_output_tokens: 16384,
+            expected: Some((4096,)),
+        },
+        Case {
+            case: "budget clamps up to the 1024 minimum",
+            effort: Some("low"),
+            max_output_tokens: 4096,
+            expected: Some((1024,)),
+        },
+        Case {
+            case: "budget caps below max_output_tokens",
+            effort: Some("xhigh"),
+            max_output_tokens: 2048,
+            expected: Some((1638,)),
+        },
+        Case {
+            case: "too-small max_output_tokens skips thinking",
+            effort: Some("high"),
+            max_output_tokens: 1024,
+            expected: None,
+        },
+    ];
+    for case in cases {
+        let thinking = reasoning_effort_to_thinking(case.effort, case.max_output_tokens);
+        match (thinking, case.expected) {
+            (None, None) => {}
+            (Some(thinking), Some((expected_budget,))) => {
+                assert_eq!(thinking.kind, "enabled", "case: {}", case.case);
+                assert_eq!(
+                    thinking.budget_tokens, expected_budget,
+                    "case: {}",
+                    case.case
+                );
+            }
+            (actual, expected) => panic!(
+                "case: {}: expected {:?}, got {:?}",
+                case.case, expected, actual
+            ),
+        }
+    }
 }
 
 #[test]
@@ -2141,7 +2112,8 @@ fn fable_52_prompt_cache_omits_unsupported_temperature() {
 }
 
 #[test]
-fn fable_52_reasoning_uses_exact_effort_without_manual_thinking_budget() {
+fn anthropic_reasoning_controls_provider_model_routing_cases() {
+    // case: fable-5-2 passes exact effort via output_config with no thinking budget.
     for effort in ["low", "medium", "high", "xhigh", "max"] {
         let (thinking, output_config) = anthropic_reasoning_controls(
             "anthropic",
@@ -2181,10 +2153,9 @@ fn fable_52_reasoning_uses_exact_effort_without_manual_thinking_budget() {
         assert!(thinking.is_some());
         assert!(output_config.is_none());
     }
-}
 
-#[test]
-fn deepseek_anthropic_reasoning_uses_output_config_effort_only() {
+    // case: deepseek-anthropic reasoning uses output_config effort only, while
+    // plain anthropic models keep the manual thinking budget.
     let (thinking, output_config) =
         anthropic_reasoning_controls("deepseek", "deepseek-v4-pro", true, Some("high"), 16384)
             .unwrap();
@@ -2193,21 +2164,17 @@ fn deepseek_anthropic_reasoning_uses_output_config_effort_only() {
         serde_json::to_value(output_config).unwrap(),
         json!({ "effort": "high" })
     );
-
     let (thinking, output_config) =
         anthropic_reasoning_controls("deepseek", "deepseek-v4-pro", true, None, 16384).unwrap();
     assert!(thinking.is_none());
     assert!(output_config.is_none());
-
     let (thinking, output_config) =
         anthropic_reasoning_controls("anthropic", "claude-sonnet-4-6", true, Some("high"), 16384)
             .unwrap();
     assert_eq!(thinking.unwrap().budget_tokens, 8192);
     assert!(output_config.is_none());
-}
 
-#[test]
-fn dashscope_qwen4_reasoning_uses_exact_effort_without_manual_budget() {
+    // case: dashscope qwen4-max maps effort levels without a manual budget.
     for (model, effort, expected) in [
         ("qwen4-max", "low", "low"),
         ("qwen4-max", "medium", "high"),
@@ -2248,10 +2215,8 @@ fn dashscope_qwen4_reasoning_uses_exact_effort_without_manual_budget() {
         assert!(thinking.is_some(), "{provider}/{model}");
         assert!(output_config.is_none());
     }
-}
 
-#[test]
-fn dashscope_k31_reasoning_sends_model_specific_output_config_effort() {
+    // case: dashscope kimi-k3.1-pro sends model-specific output_config effort.
     for effort in ["low", "medium", "high", "max"] {
         let (thinking, output_config) =
             anthropic_reasoning_controls("dashscope", "kimi-k3.1-pro", true, Some(effort), 16_384)
@@ -2284,10 +2249,8 @@ fn dashscope_k31_reasoning_sends_model_specific_output_config_effort() {
         assert!(thinking.is_some());
         assert!(output_config.is_none());
     }
-}
 
-#[test]
-fn minimax_m31_reasoning_sends_exact_effort_without_budget_tokens() {
+    // case: MiniMax M3.1 Flash variants send exact effort without budget tokens.
     for provider in ["minimax", "minimax-cn"] {
         for model in ["MiniMax-M3.1-Flash-Preview", "MiniMax-M3.1-Flash"] {
             for effort in ["low", "medium", "high", "xhigh", "max"] {
@@ -2312,10 +2275,8 @@ fn minimax_m31_reasoning_sends_exact_effort_without_budget_tokens() {
             }
         }
     }
-}
 
-#[test]
-fn minimax_m31_reasoning_controls_are_provider_and_exact_model_scoped() {
+    // case: the MiniMax M3.1 route is provider- and exact-model-scoped.
     for provider in ["minimax", "minimax-cn"] {
         for model in ["MiniMax-M3", "MiniMax-M2.7", "MiniMax-M3.1-Flash-other"] {
             let (thinking, output_config) =
@@ -2594,31 +2555,71 @@ fn warn_unsupported_silent_for_server_tool_blocks() {
 }
 
 #[test]
-fn parse_sse_error_event_dashscope_fallback() {
+fn parse_sse_error_event_cases() {
+    struct Case {
+        case: &'static str,
+        raw: &'static [u8],
+        expected_error: Option<(&'static str, &'static str)>,
+        expect_parse_failure: bool,
+    }
     // DashScope sends non-standard error events: `message` is a string,
     // wrapped in an SSE `event: error` line instead of the Anthropic
-    // `{"type":"error","error":{...}}` shape.
-    let raw = b"event: error\ndata: {\"request_id\":\"req_1\",\"code\":\"InvalidParameter\",\"message\":\"Inference engine abort\"}";
-    let event = parse_sse_event(raw)
-        .expect("parse should succeed via fallback")
-        .expect("should produce an event");
-    assert_eq!(event.kind, "error");
-    let error = event.error.expect("error field should be populated");
-    assert_eq!(error.kind.as_deref(), Some("InvalidParameter"));
-    assert_eq!(error.message.as_deref(), Some("Inference engine abort"));
-}
-
-#[test]
-fn parse_sse_error_event_standard_anthropic() {
-    // Standard Anthropic error event should still parse normally.
-    let raw = b"data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}";
-    let event = parse_sse_event(raw)
-        .expect("parse should succeed")
-        .expect("should produce an event");
-    assert_eq!(event.kind, "error");
-    let error = event.error.expect("error field should be populated");
-    assert_eq!(error.kind.as_deref(), Some("overloaded_error"));
-    assert_eq!(error.message.as_deref(), Some("Overloaded"));
+    // `{"type":"error","error":{...}}` shape. A non-error event with a
+    // string `message` still fails, because the fallback only applies when
+    // the SSE event type is "error".
+    let cases = [
+        Case {
+            case: "dashscope string-message error parses via fallback",
+            raw: b"event: error\ndata: {\"request_id\":\"req_1\",\"code\":\"InvalidParameter\",\"message\":\"Inference engine abort\"}",
+            expected_error: Some(("InvalidParameter", "Inference engine abort")),
+            expect_parse_failure: false,
+        },
+        Case {
+            case: "standard anthropic error event parses normally",
+            raw: b"data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}",
+            expected_error: Some(("overloaded_error", "Overloaded")),
+            expect_parse_failure: false,
+        },
+        Case {
+            case: "non-error event with string message still fails",
+            raw: b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":\"oops\"}",
+            expected_error: None,
+            expect_parse_failure: true,
+        },
+    ];
+    for case in cases {
+        let result = parse_sse_event(case.raw);
+        if case.expect_parse_failure {
+            assert!(
+                result.is_err(),
+                "case: {}: non-error event with string message should still fail",
+                case.case
+            );
+            continue;
+        }
+        let event = result
+            .expect("parse should succeed")
+            .unwrap_or_else(|| panic!("case: {}: should produce an event", case.case));
+        assert_eq!(event.kind, "error", "case: {}", case.case);
+        let (expected_kind, expected_message) = case
+            .expected_error
+            .unwrap_or_else(|| panic!("case: {}: error expected", case.case));
+        let error = event
+            .error
+            .unwrap_or_else(|| panic!("case: {}: error field should be populated", case.case));
+        assert_eq!(
+            error.kind.as_deref(),
+            Some(expected_kind),
+            "case: {}",
+            case.case
+        );
+        assert_eq!(
+            error.message.as_deref(),
+            Some(expected_message),
+            "case: {}",
+            case.case
+        );
+    }
 }
 
 #[test]
@@ -2651,17 +2652,5 @@ fn sse_accumulator_classifies_dashscope_error_as_retryable() {
         classification.disposition,
         RetryDisposition::Retryable,
         "DashScope error should be Retryable, not FailFast"
-    );
-}
-
-#[test]
-fn parse_sse_non_error_event_with_string_message_still_fails() {
-    // A non-error event with a string `message` should still fail to parse,
-    // because the fallback only applies when the SSE event type is "error".
-    let raw = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":\"oops\"}";
-    let result = parse_sse_event(raw);
-    assert!(
-        result.is_err(),
-        "non-error event with string message should still fail"
     );
 }

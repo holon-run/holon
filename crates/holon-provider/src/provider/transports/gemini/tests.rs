@@ -134,74 +134,6 @@ fn gemini_refusal_keeps_trace_identity_and_sanitized_route_diagnostics() {
     assert!(std::path::Path::new(&capture.path).is_file());
     assert!(!format!("{error:?} {diagnostics:?}").contains("secret-"));
 }
-
-#[test]
-fn gemini_response_preserves_empty_blocks_with_finish_reason_and_usage() {
-    let response = gemini_response_to_provider_turn_response(
-        GenerateContentResponse {
-            candidates: vec![GeminiCandidate {
-                content: Some(json!({"role": "model", "parts": []})),
-                finish_reason: Some("MAX_TOKENS".to_string()),
-            }],
-            usage_metadata: Some(GeminiUsageMetadata {
-                prompt_token_count: Some(11),
-                candidates_token_count: Some(7),
-                cached_content_token_count: None,
-                thoughts_token_count: None,
-            }),
-            prompt_feedback: None,
-        },
-        None,
-        None,
-        None,
-    )
-    .expect("empty Gemini content should still be a valid response");
-
-    assert!(response.blocks.is_empty());
-    assert_eq!(response.stop_reason.as_deref(), Some("MAX_TOKENS"));
-    assert_eq!(response.input_tokens, 11);
-    assert_eq!(response.output_tokens, 7);
-    assert_eq!(
-        response.cache_usage,
-        Some(ProviderCacheUsage {
-            read_input_tokens: 0,
-            creation_input_tokens: 0,
-        }),
-        "reported usage without cache counters is a measured zero, not unobserved"
-    );
-}
-
-#[test]
-fn gemini_response_accepts_content_without_parts() {
-    let parsed: GenerateContentResponse = serde_json::from_value(json!({
-        "candidates": [{
-            "content": {},
-            "finishReason": "STOP"
-        }],
-        "usageMetadata": {
-            "promptTokenCount": 11,
-            "candidatesTokenCount": 7
-        }
-    }))
-    .expect("Gemini content without parts should still deserialize");
-
-    let error = gemini_response_to_provider_turn_response(parsed, None, None, None)
-        .expect_err("decodable STOP content without parts is a retryable empty response");
-    let transport = error
-        .downcast_ref::<crate::provider::ProviderTransportError>()
-        .unwrap();
-    assert_eq!(
-        transport.classification.kind,
-        ProviderFailureKind::EmptyResponse
-    );
-    assert_eq!(
-        transport.classification.disposition,
-        RetryDisposition::Retryable
-    );
-    assert_eq!(transport.token_usage.as_ref().unwrap().input_tokens, 11);
-    assert_eq!(transport.token_usage.as_ref().unwrap().output_tokens, 7);
-}
-
 #[test]
 fn gemini_prompt_feedback_blocks_without_candidates_and_redacts_unknown_reasons() {
     for candidates in [
@@ -259,6 +191,24 @@ fn gemini_semantic_empty_responses_are_retryable_but_max_tokens_is_preserved() {
                 let response = result.unwrap();
                 assert_eq!(response.stop_reason.as_deref(), Some("MAX_TOKENS"));
                 assert_eq!((response.input_tokens, response.output_tokens), (5, 3));
+                if content
+                    .get("parts")
+                    .and_then(|parts| parts.as_array())
+                    .is_none_or(|parts| parts.is_empty())
+                {
+                    assert!(
+                        response.blocks.is_empty(),
+                        "case=MAX_TOKENS with no parts keeps no blocks"
+                    );
+                }
+                assert_eq!(
+                    response.cache_usage,
+                    Some(ProviderCacheUsage {
+                        read_input_tokens: 0,
+                        creation_input_tokens: 0,
+                    }),
+                    "case=MAX_TOKENS usage without cache counters is a measured zero, not unobserved"
+                );
             } else {
                 let error = result.expect_err("no semantic output");
                 let transport = error
@@ -509,19 +459,22 @@ fn gemini_native_search_request(kind: ProviderNativeWebSearchKind) -> ProviderTu
 }
 
 #[test]
-fn gemini_tools_mount_google_search_for_gemini_native_search() {
-    let tools = build_gemini_tools(&gemini_native_search_request(
-        ProviderNativeWebSearchKind::Gemini,
-    ));
-    assert_eq!(tools, vec![json!({ "google_search": {} })]);
-}
-
-#[test]
-fn gemini_tools_skip_native_search_of_other_kinds() {
-    let tools = build_gemini_tools(&gemini_native_search_request(
-        ProviderNativeWebSearchKind::OpenAi,
-    ));
-    assert!(tools.is_empty());
+fn gemini_tools_mount_google_search_only_for_gemini_native_search() {
+    for (case, kind, expected_tools) in [
+        (
+            "gemini kind mounts google_search",
+            ProviderNativeWebSearchKind::Gemini,
+            vec![json!({ "google_search": {} })],
+        ),
+        (
+            "other kinds are skipped",
+            ProviderNativeWebSearchKind::OpenAi,
+            Vec::new(),
+        ),
+    ] {
+        let tools = build_gemini_tools(&gemini_native_search_request(kind));
+        assert_eq!(tools, expected_tools, "case={case}");
+    }
 }
 
 #[test]
