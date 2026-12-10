@@ -211,8 +211,18 @@ mod tests {
     fn clips_long_history_and_input() {
         let long = "x".repeat(500);
         let state = render_binding_state("operator_input", &[&long], &long);
-        assert!(state.contains('…'));
         assert!(state.starts_with("[输入类型] operator_input\n"));
+        let goal = state
+            .lines()
+            .find(|line| line.starts_with("目标: "))
+            .expect("goal line");
+        // goal is clipped to CLIP_GOAL: 299 kept chars plus the ellipsis.
+        assert_eq!(goal.chars().count(), "目标: ".chars().count() + 300);
+        assert!(goal.ends_with('…'));
+        let input = state.lines().next_back().expect("input line");
+        // input is clipped to CLIP_INPUT: 399 kept chars plus the ellipsis.
+        assert_eq!(input.chars().count(), 400);
+        assert!(input.ends_with('…'));
     }
 
     #[test]
@@ -229,13 +239,6 @@ mod tests {
     }
 
     #[test]
-    fn skips_years_and_bounded_digits() {
-        assert!(extract_entities("2024 年发布").is_empty());
-        assert!(extract_entities("abc1234").is_empty());
-        assert_eq!(extract_entities("看1234"), vec!["1234".to_string()]);
-    }
-
-    #[test]
     fn marks_shared_and_fresh_entities() {
         let state = "上下文提到 #42\n[新输入]\n处理 #42 和 #99";
         let marked = mark_entities(state);
@@ -244,31 +247,43 @@ mod tests {
     }
 
     #[test]
-    fn extraction_rejects_version_like_and_digit_prefix_runs() {
-        assert!(extract_entities("v1.3201").is_empty());
-        assert!(extract_entities("编号 12345678").is_empty());
-        assert_eq!(
-            extract_entities("分支 v1.3201 与 #3201"),
-            vec!["3201".to_string()]
-        );
+    fn extraction_skips_excluded_and_ambiguous_digit_runs() {
+        for (case, input, expected) in [
+            ("case=year", "2024 年发布", vec![] as Vec<String>),
+            ("case=letter-bounded", "abc1234", vec![]),
+            ("case=version-like", "v1.3201", vec![]),
+            ("case=eight-digit-run", "编号 12345678", vec![]),
+            (
+                "case=version-like keeps hash id",
+                "分支 v1.3201 与 #3201",
+                vec!["3201".to_string()],
+            ),
+            (
+                "case=cjk-bounded digits",
+                "看1234",
+                vec!["1234".to_string()],
+            ),
+        ] {
+            assert_eq!(extract_entities(input), expected, "{case}");
+        }
     }
 
     #[test]
-    fn marking_skips_lookaround_excluded_runs() {
-        let state = "上下文讨论 #3201\n[新输入]\n继续处理 #3201，见分支 v1.3201";
-        let marked = mark_entities(state);
-        assert_eq!(
-            marked,
-            "上下文讨论 «#3201»\n[新输入]\n继续处理 «#3201»，见分支 v1.3201"
-        );
-    }
-
-    #[test]
-    fn marking_skips_digit_prefix_of_longer_runs() {
-        let state = "任务 #123456 进行中\n[新输入]\n编号 #123456 与 12345678 对应";
-        let marked = mark_entities(state);
-        assert!(marked.contains("«#123456»"));
-        assert!(!marked.contains("«123456»"));
+    fn marking_skips_excluded_and_digit_prefix_runs() {
+        for (case, state, expected) in [
+            (
+                "case=lookaround-excluded runs stay unmarked",
+                "上下文讨论 #3201\n[新输入]\n继续处理 #3201，见分支 v1.3201",
+                "上下文讨论 «#3201»\n[新输入]\n继续处理 «#3201»，见分支 v1.3201",
+            ),
+            (
+                "case=digit prefix of a longer run is not its own entity",
+                "任务 #123456 进行中\n[新输入]\n编号 #123456 与 12345678 对应",
+                "任务 «#123456» 进行中\n[新输入]\n编号 «#123456» 与 12345678 对应",
+            ),
+        ] {
+            assert_eq!(mark_entities(state), expected, "{case}");
+        }
     }
 
     #[test]

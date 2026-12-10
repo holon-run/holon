@@ -540,26 +540,32 @@ mod tests {
     }
 
     #[test]
-    fn builds_decisions_request_with_choice_question() {
-        let body = build_request_body("gpt-6-luna", &request(BTreeMap::new())).unwrap();
-        assert_eq!(body["model"], "gpt-6-luna");
-        assert_eq!(body["questions"]["decision"]["type"], "choice");
-        assert_eq!(
-            body["questions"]["decision"]["criteria"]["candidate_0"]["id"],
-            "a"
-        );
-    }
-
-    #[test]
-    fn supports_predicate_and_score_question_types() {
-        for question_type in ["predicate", "score"] {
-            let mut metadata = BTreeMap::new();
-            metadata.insert(
-                "openai_decisions.question_type".into(),
-                question_type.into(),
-            );
+    fn builds_decisions_request_with_choice_predicate_and_score_questions() {
+        for (case, question_type) in [
+            ("case=choice", None),
+            ("case=predicate", Some("predicate")),
+            ("case=score", Some("score")),
+        ] {
+            let metadata = match question_type {
+                Some(question_type) => BTreeMap::from([(
+                    "openai_decisions.question_type".to_string(),
+                    question_type.to_string(),
+                )]),
+                None => BTreeMap::new(),
+            };
             let body = build_request_body("gpt-6-luna", &request(metadata)).unwrap();
-            assert_eq!(body["questions"]["decision"]["type"], question_type);
+            assert_eq!(
+                body["questions"]["decision"]["type"],
+                question_type.unwrap_or("choice"),
+                "{case}"
+            );
+            if question_type.is_none() {
+                assert_eq!(body["model"], "gpt-6-luna");
+                assert_eq!(
+                    body["questions"]["decision"]["criteria"]["candidate_0"]["id"],
+                    "a"
+                );
+            }
         }
     }
 
@@ -665,36 +671,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn maps_non_success_response_to_provider_error() {
-        let endpoint = test_server(
-            Some(
-                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 7\r\nConnection: close\r\n\r\ninvalid",
+    async fn contract_classifies_http_and_decode_errors() {
+        for (case, raw, expect_decode) in [
+            (
+                "case=http-status",
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 7\r\nConnection: close\r\n\r\ninvalid".as_slice(),
+                false,
             ),
-            Duration::ZERO,
-        );
-        let provider = OpenAiDecisionsProvider::new(OpenAiDecisionsConfig::new(endpoint, "test"))
-            .expect("provider");
-        let result = provider
-            .decide(request(BTreeMap::new()), DecisionContext::new())
-            .await;
-        assert!(matches!(result, Err(DecisionError::Provider(message)) if message.contains("401")));
-    }
-
-    #[tokio::test]
-    async fn contract_classifies_decode_errors() {
-        let endpoint = test_server(
-            Some(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot json"),
-            Duration::ZERO,
-        );
-        let provider = OpenAiDecisionsProvider::new(OpenAiDecisionsConfig::new(endpoint, "test"))
-            .expect("provider");
-        let result = provider
-            .decide(
-                request(BTreeMap::new()),
-                DecisionContext::with_timeout(Duration::from_secs(1)),
-            )
-            .await;
-        assert!(matches!(result, Err(DecisionError::Serialization(_))));
+            (
+                "case=decode",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot json".as_slice(),
+                true,
+            ),
+        ] {
+            let endpoint = test_server(Some(raw), Duration::ZERO);
+            let provider =
+                OpenAiDecisionsProvider::new(OpenAiDecisionsConfig::new(endpoint, "test"))
+                    .expect("provider");
+            let result = provider
+                .decide(
+                    request(BTreeMap::new()),
+                    DecisionContext::with_timeout(Duration::from_secs(1)),
+                )
+                .await;
+            if expect_decode {
+                assert!(
+                    matches!(result, Err(DecisionError::Serialization(_))),
+                    "{case}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(DecisionError::Provider(message)) if message.contains("401")),
+                    "{case}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
