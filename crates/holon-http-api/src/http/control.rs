@@ -2275,6 +2275,9 @@ pub async fn repair_workspace(
     ApiJson(request): ApiJson<RepairWorkspaceRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    if !std::path::Path::new(&request.path).is_absolute() {
+        return Err(bad_request("workspace repair requires an absolute path"));
+    }
     let report = tokio::task::spawn_blocking(move || {
         state
             .host

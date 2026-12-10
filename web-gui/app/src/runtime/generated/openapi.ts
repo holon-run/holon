@@ -8958,6 +8958,7 @@ export interface components {
         };
         /** RepairWorkspaceRequest */
         RepairWorkspaceRequest: {
+            /** @description Absolute workspace path on the daemon host. */
             path: string;
         };
         /** ResolveAgentDeletionRequest */

@@ -7510,6 +7510,17 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
                 cli_invocation_context()?.is_none(),
                 "workspace repair is an operator-only operation"
             );
+            anyhow::ensure!(
+                !path.as_os_str().is_empty(),
+                "workspace path must not be empty"
+            );
+            let path = if path.is_absolute() {
+                path
+            } else {
+                std::env::current_dir()
+                    .context("resolve workspace repair path from the CLI working directory")?
+                    .join(path)
+            };
             let path = path
                 .to_str()
                 .context("workspace path must be valid UTF-8")?;

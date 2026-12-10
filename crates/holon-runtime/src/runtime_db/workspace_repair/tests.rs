@@ -84,6 +84,121 @@ impl Fixture {
             .transaction(|tx| super::super::evidence::upsert_agent_state_tx(tx, state))
             .unwrap();
     }
+
+    fn put_work_item(&self, item: &WorkItemRecord) {
+        self.sql(
+            "INSERT INTO work_items
+                (work_item_id, agent_id, state, objective, revision, created_at, updated_at, payload_json)
+             VALUES (?1, ?2, 'open', ?3, 1, ?4, ?4, ?5)",
+            params![
+                item.id,
+                item.agent_id,
+                item.objective,
+                item.created_at.to_rfc3339(),
+                serde_json::to_string(item).unwrap(),
+            ],
+        );
+    }
+}
+
+#[test]
+fn repaired_id_replaces_published_legacy_id_before_any_further_write() {
+    let f = Fixture::new();
+    f.db.prepare_workspace_context().unwrap();
+    f.db.with_workspace_context(|context| {
+        assert_eq!(
+            context.entry(OLD)?.unwrap().workspace_anchor,
+            f.entry.workspace_anchor
+        );
+        Ok(())
+    })
+    .unwrap();
+
+    let repaired = f.repair(&f.entry.workspace_anchor);
+    assert_eq!(repaired.status, Status::Repaired);
+    f.db.with_workspace_context(|context| {
+        assert!(context.entry(OLD)?.is_none());
+        let current = context.entry(&repaired.expected_workspace_id)?.unwrap();
+        assert_eq!(current.workspace_anchor, f.entry.workspace_anchor);
+        assert_eq!(current.created_at, f.entry.created_at);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn json_only_work_item_workspace_references_block() {
+    use crate::types::{WorkItemPlanArtifact, WorkItemRef, WorkItemRefStatus, WorkItemState};
+
+    for location in ["item", "plan", "ref"] {
+        let f = Fixture::new();
+        let mut item = WorkItemRecord::new("an-agent", "repair fixture", WorkItemState::Open);
+        match location {
+            "item" => item.workspace_id = OLD.into(),
+            "plan" => {
+                item.plan_artifact = Some(WorkItemPlanArtifact {
+                    owner_agent_id: item.agent_id.clone(),
+                    workspace_id: OLD.into(),
+                    workspace_alias: None,
+                    relative_path: "plan.md".into(),
+                    path: f.entry.workspace_anchor.join("plan.md"),
+                    hash: "fixture".into(),
+                    bytes: 0,
+                    updated_at: item.updated_at,
+                    preview: String::new(),
+                    preview_complete: true,
+                })
+            }
+            _ => item.work_refs.push(WorkItemRef {
+                kind: WorkItemRefKind::Workspace,
+                ref_id: format!("workspace:{OLD}"),
+                title: None,
+                reason: "repair fixture".into(),
+                status: WorkItemRefStatus::Archived,
+                last_seen_at: item.updated_at,
+                source_ref: None,
+                metadata: Default::default(),
+            }),
+        }
+        f.put_work_item(&item);
+        f.assert_blocked("work_item_reference");
+    }
+}
+
+#[test]
+fn json_only_brief_workspace_reference_blocks_but_plain_text_does_not() {
+    let f = Fixture::new();
+    let mut brief = BriefRecord::new("an-agent", crate::types::BriefKind::Result, OLD, None, None);
+    let put =
+        |brief: &BriefRecord| {
+            f.sql(
+            "INSERT OR REPLACE INTO briefs (evidence_id, agent_id, created_at, kind, payload_json)
+             VALUES (?1, ?2, ?3, 'result', ?4)",
+            params![
+                brief.id, brief.agent_id, brief.created_at.to_rfc3339(),
+                serde_json::to_string(brief).unwrap(),
+            ],
+        );
+        };
+    let original_workspace_id = std::mem::replace(&mut brief.workspace_id, OLD.into());
+    put(&brief);
+    f.assert_blocked("brief_reference");
+    brief.workspace_id = original_workspace_id;
+    put(&brief);
+    assert_eq!(f.repair(&f.entry.workspace_anchor).status, Status::Repaired);
+}
+
+#[test]
+fn undecodable_json_only_reference_snapshot_blocks() {
+    let f = Fixture::new();
+    let item = WorkItemRecord::new(
+        "an-agent",
+        "repair fixture",
+        crate::types::WorkItemState::Open,
+    );
+    f.put_work_item(&item);
+    f.sql("UPDATE work_items SET payload_json = '{invalid'", []);
+    f.assert_blocked("unverifiable_workspace_references");
 }
 
 #[test]

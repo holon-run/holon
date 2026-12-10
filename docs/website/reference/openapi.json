@@ -18768,6 +18768,7 @@
         "additionalProperties": false,
         "properties": {
           "path": {
+            "description": "Absolute workspace path on the daemon host.",
             "type": "string"
           }
         },

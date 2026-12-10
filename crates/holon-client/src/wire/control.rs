@@ -325,6 +325,7 @@ pub struct AttachWorkspaceRequest {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RepairWorkspaceRequest {
+    /// Absolute workspace path on the daemon host.
     pub path: String,
 }
 

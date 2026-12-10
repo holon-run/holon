@@ -54,11 +54,16 @@ stable `workspace_id` and `workspace_anchor`.
 ordinary registration left behind by the retired workspace ID migration. It
 does not attach or select a workspace. `attach` still rejects a legacy ID and
 suggests this command; retry `attach` after a successful repair.
+The CLI resolves relative paths against its own working directory, without
+requiring the directory to exist. The control API requires an absolute path.
 
 The daemon changes only an unambiguous registration with matching creation and
 update timestamps, a free expected ID, and no durable references to the old
-ID. The lookup, reference checks, and ID replacement share one write
-transaction. The response distinguishes `repaired` (one row), `unchanged`
+ID. The lookup, structured reference checks (including work items, their
+plan artifacts and workspace references, and briefs), and ID replacement
+share one write transaction. The published registry drops the old ID and
+exposes the new one before the workspace writer releases its publication gate.
+The response distinguishes `repaired` (one row), `unchanged`
 (already current or not registered), and `blocked` (zero rows). Give a
 `blocked` diagnostic to the operator; no references or AgentHome entries are
 migrated.

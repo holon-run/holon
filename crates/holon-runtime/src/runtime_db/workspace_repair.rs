@@ -9,14 +9,18 @@ use crate::{
     ids::deterministic_workspace_id,
     system::workspace::normalize_path,
     types::{
-        agent_home_workspace_id, AgentState, ContextEpisodeRecord, ExecutionRootEntry,
-        WorkspaceEntry, WorkspaceOccupancyRecord, AGENT_HOME_WORKSPACE_ID,
+        agent_home_workspace_id, AgentState, BriefRecord, ContextEpisodeRecord, ExecutionRootEntry,
+        WorkItemRecord, WorkItemRefKind, WorkspaceEntry, WorkspaceOccupancyRecord,
+        AGENT_HOME_WORKSPACE_ID,
     },
 };
 
-use super::{persistence_certainty, PersistenceCertainty, RuntimeDb};
+use super::{
+    persistence_certainty, workspace_context::WorkspaceContextChange, PersistenceCertainty,
+    RuntimeDb,
+};
 
-#[cfg(all(test, holon_lib_test_shard = "c"))]
+#[cfg(all(test, holon_lib_test_shard = "b"))]
 mod tests;
 
 impl RuntimeHost {
@@ -39,19 +43,19 @@ pub(crate) fn repair_workspace(
     path: &Path,
 ) -> Result<WorkspaceRepairResponse> {
     ensure!(
-        !path.as_os_str().is_empty(),
-        "workspace path must not be empty"
+        path.is_absolute(),
+        "workspace repair requires an absolute path"
     );
     let anchor = normalize_path(path)?;
     let expected = deterministic_workspace_id(&anchor);
     let agents_root = normalize_path(&data_dir.join("agents"))?;
     let mut attempted_old_id = None;
-    let result = db.transaction(|tx| {
+    let result = db.write_workspace_context(|tx, ready| {
         let mut report = report(&expected);
         let result = inspect_and_repair(tx, &anchor, &agents_root, default_agent_id, &mut report);
         attempted_old_id.clone_from(&report.old_workspace_id);
-        result?;
-        Ok(report)
+        let change = result?;
+        Ok((report, change.filter(|_| ready)))
     });
     let report = match result {
         Ok(report) => report,
@@ -116,20 +120,20 @@ fn inspect_and_repair(
     agents_root: &Path,
     default_agent_id: &str,
     report: &mut WorkspaceRepairResponse,
-) -> Result<()> {
-    let (entry, mut payload) = match workspace_at(tx, anchor, report) {
+) -> Result<Option<WorkspaceContextChange>> {
+    let (mut entry, mut payload) = match workspace_at(tx, anchor, report) {
         Ok(Some(candidate)) => candidate,
-        Ok(None) => return Ok(()),
+        Ok(None) => return Ok(None),
         Err(_) => {
             block(report, "unverifiable_workspace_entry");
-            return Ok(());
+            return Ok(None);
         }
     };
     let home_id = match agent_home_at(tx, anchor, agents_root, default_agent_id) {
         Ok(home_id) => home_id,
         Err(_) => {
             block(report, "unverifiable_agent_home");
-            return Ok(());
+            return Ok(None);
         }
     };
     if let Some(home_id) = &home_id {
@@ -144,15 +148,15 @@ fn inspect_and_repair(
         || !matches!(entry.workspace_kind.as_deref(), None | Some("project"))
     {
         block(report, "protected_workspace");
-        return Ok(());
+        return Ok(None);
     }
     if entry.workspace_id == report.expected_workspace_id {
         report.reason = Some("current_id".into());
-        return Ok(());
+        return Ok(None);
     }
     if entry.created_at != entry.updated_at {
         block(report, "workspace_was_updated");
-        return Ok(());
+        return Ok(None);
     }
     let occupied = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM workspace_entries WHERE workspace_id = ?1)",
@@ -163,16 +167,16 @@ fn inspect_and_repair(
         Ok(false) => {}
         Ok(true) => {
             block(report, "expected_id_occupied");
-            return Ok(());
+            return Ok(None);
         }
         Err(_) => {
             block(report, "unverifiable_workspace_entry");
-            return Ok(());
+            return Ok(None);
         }
     }
     if let Some(reason) = workspace_reference(tx, &entry.workspace_id) {
         block(report, reason);
-        return Ok(());
+        return Ok(None);
     }
 
     // Rewrite only the ID. Keep even metadata fields the current decoder does not know.
@@ -191,7 +195,14 @@ fn inspect_and_repair(
     );
     report.status = Status::Repaired;
     report.changed_rows = 1;
-    Ok(())
+    let old_workspace_id = std::mem::replace(
+        &mut entry.workspace_id,
+        report.expected_workspace_id.clone(),
+    );
+    Ok(Some(WorkspaceContextChange::RekeyEntry {
+        old_workspace_id,
+        entry,
+    }))
 }
 
 fn workspace_at(
@@ -294,6 +305,21 @@ fn workspace_reference(tx: &Transaction<'_>, id: &str) -> Option<&'static str> {
         Ok(false)
     }
 
+    fn scan_payload<T: serde::de::DeserializeOwned>(
+        tx: &Transaction<'_>,
+        query: &str,
+        references: impl Fn(&T) -> bool,
+    ) -> Result<bool> {
+        let mut statement = tx.prepare(query)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            if references(&serde_json::from_str(&row.get::<_, String>(0)?)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     let checks = [
         (
             "agent_workspace_reference",
@@ -341,6 +367,27 @@ fn workspace_reference(tx: &Transaction<'_>, id: &str) -> Option<&'static str> {
                 id,
                 |entry| (Some(&entry.workspace_id), false),
             ),
+        ),
+        (
+            "work_item_reference",
+            scan_payload::<WorkItemRecord>(tx, "SELECT payload_json FROM work_items", |item| {
+                item.workspace_id == id
+                    || item
+                        .plan_artifact
+                        .as_ref()
+                        .is_some_and(|artifact| artifact.workspace_id == id)
+                    || item.work_refs.iter().any(|reference| {
+                        reference.kind == WorkItemRefKind::Workspace
+                            && (reference.ref_id == id
+                                || reference.ref_id.strip_prefix("workspace:") == Some(id))
+                    })
+            }),
+        ),
+        (
+            "brief_reference",
+            scan_payload::<BriefRecord>(tx, "SELECT payload_json FROM briefs", |brief| {
+                brief.workspace_id == id
+            }),
         ),
     ];
     for (reason, check) in checks {

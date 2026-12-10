@@ -2763,7 +2763,7 @@ mod tests {
         };
         let snapshot = agent_rows();
         let app = router(AppState::for_tcp(host));
-        let request = |uri: &str, authorized: bool| {
+        let request = |uri: &str, authorized: bool, path: &std::path::Path| {
             let mut builder = Request::builder()
                 .method("POST")
                 .uri(uri)
@@ -2777,9 +2777,23 @@ mod tests {
         };
         let repair = "/api/control/workspaces/repair";
         let attach = format!("/api/control/agents/{id}/workspace/attach");
-        let rejected = app.clone().oneshot(request(repair, false)).await.unwrap();
+        let rejected = app
+            .clone()
+            .oneshot(request(repair, false, &path))
+            .await
+            .unwrap();
         assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
-        let legacy_attach = app.clone().oneshot(request(&attach, true)).await.unwrap();
+        let relative = app
+            .clone()
+            .oneshot(request(repair, true, std::path::Path::new(".")))
+            .await
+            .unwrap();
+        assert_eq!(relative.status(), StatusCode::BAD_REQUEST);
+        let legacy_attach = app
+            .clone()
+            .oneshot(request(&attach, true, &path))
+            .await
+            .unwrap();
         assert!(!legacy_attach.status().is_success());
         let error = to_bytes(legacy_attach.into_body(), usize::MAX)
             .await
@@ -2790,7 +2804,11 @@ mod tests {
             (WorkspaceRepairStatus::Repaired, 1),
             (WorkspaceRepairStatus::Unchanged, 0),
         ] {
-            let response = app.clone().oneshot(request(repair, true)).await.unwrap();
+            let response = app
+                .clone()
+                .oneshot(request(repair, true, &path))
+                .await
+                .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let receipt: WorkspaceRepairResponse =
                 serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
@@ -2799,7 +2817,7 @@ mod tests {
             assert_eq!(receipt.changed_rows, changed);
             assert_eq!(agent_rows(), snapshot);
         }
-        let attached = app.oneshot(request(&attach, true)).await.unwrap();
+        let attached = app.oneshot(request(&attach, true, &path)).await.unwrap();
         assert_eq!(attached.status(), StatusCode::OK);
     }
 
