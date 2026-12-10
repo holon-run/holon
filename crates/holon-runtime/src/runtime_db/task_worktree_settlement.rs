@@ -124,6 +124,19 @@ impl TaskWorktreeSettlementRepository<'_> {
             .await
     }
 
+    pub(crate) async fn has_for_activating_child(
+        &self,
+        child_id: &str,
+        child_incarnation: u64,
+    ) -> Result<bool> {
+        let child_id = child_id.to_owned();
+        self.db
+            .with_preparation_read_async_labeled("task_worktree_activation", move |conn| {
+                has_for_child_on(conn, &child_id, child_incarnation)
+            })
+            .await
+    }
+
     /// Transfer the exact child projection into its caller's cleanup lease.
     /// The caller holds the root's lease mutex and owns all non-DB checks.
     pub(crate) fn detach_child_projection(

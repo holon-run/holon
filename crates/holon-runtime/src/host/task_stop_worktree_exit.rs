@@ -138,7 +138,7 @@ impl HostRuntimeRegistry {
     }
 }
 impl RuntimeHost {
-    pub(super) fn ensure_task_worktree_activation_open(
+    pub(super) async fn ensure_task_worktree_activation_open(
         &self,
         agent_id: &str,
         incarnation: u64,
@@ -147,7 +147,8 @@ impl RuntimeHost {
             !self
                 .runtime_db()
                 .task_worktree_settlements()
-                .has_for_child(agent_id, incarnation)?,
+                .has_for_activating_child(agent_id, incarnation)
+                .await?,
             RuntimeError::policy(
                 "task_worktree_settling",
                 "one-shot child execution admission is closed for worktree settlement",

@@ -8131,7 +8131,11 @@ impl RuntimeHost {
                 )
                 .into());
             }
-            self.ensure_task_worktree_activation_open(agent_id, identity.incarnation)?;
+            self.wait_for_runtime_operation(
+                request_cancelled,
+                self.ensure_task_worktree_activation_open(agent_id, identity.incarnation),
+            )
+            .await??;
             {
                 let registry = self
                     .wait_for_runtime_operation(request_cancelled, self.inner.runtimes.read())
@@ -8199,7 +8203,11 @@ impl RuntimeHost {
                 )
                 .into());
             }
-            self.ensure_task_worktree_activation_open(agent_id, identity.incarnation)?;
+            self.wait_for_runtime_operation(
+                request_cancelled,
+                self.ensure_task_worktree_activation_open(agent_id, identity.incarnation),
+            )
+            .await??;
             if let Some(entry) = registry.agents.get(agent_id) {
                 if entry.accepts_activation(reason) {
                     if expected_incarnation
@@ -34083,26 +34091,27 @@ mod tests {
         let config = host.config().as_ref().clone();
         let agent_id = "startup-timer-owner";
         host.create_named_agent(agent_id, None).await.unwrap();
+        if let Some(runtime) = host.try_get_loaded_runtime(agent_id).await {
+            runtime.wait_for_bootstrap().await.unwrap();
+            wait_for_agent_inputs_settled(&runtime).await;
+        }
+        host.unload_runtime(agent_id).await;
+        // Persist through the runtime APIs without starting a scheduler.
+        // Otherwise creating the runnable work item can enqueue a work-queue
+        // tick before its wait is registered, defeating the timer-only fixture.
+        let runtime = host.construct_runtime(agent_id, None, None).unwrap();
         let storage = host.agent_storage(agent_id).unwrap();
-        let work_item = {
-            let runtime = host
-                .try_get_loaded_runtime(agent_id)
-                .await
-                .expect("created agent runtime should stay loaded");
+        let work_item =
             Box::pin(runtime.create_work_item("wait for timer".into(), None, None, Vec::new()))
                 .await
-                .unwrap()
-        };
+                .unwrap();
         let now = Utc::now();
         // The timer is created already overdue. Overdue state comes from
         // wall-clock time passing while the agent is unloaded, not from a
         // record rewrite: the timers upsert guard rejects writes whose
         // effective updated_at (next_fire_at) moves backwards.
         crate::runtime::tests::support::persist_timer_creation_for_restart(
-            &host
-                .try_get_loaded_runtime(agent_id)
-                .await
-                .expect("original Timer creation owner must be loaded"),
+            &runtime,
             &startup_timer_fixture(
                 "timer-startup-owner-1",
                 agent_id,
@@ -34113,15 +34122,12 @@ mod tests {
         )
         .await
         .unwrap();
-        // Register the wait through the live runtime so the durable wait
+        // Register the wait through the runtime API so the durable wait
         // condition and its timer wake binding are real, rather than a
         // hand-written condition that skips wake admission state.
         // Execution-protocol Waiting authority for the registered
         // condition is seeded below.
-        let registration = host
-            .try_get_loaded_runtime(agent_id)
-            .await
-            .expect("created agent runtime should stay loaded")
+        let registration = runtime
             .register_wait_for(
                 agent_id,
                 Some(work_item.id.clone()),
@@ -34144,7 +34150,7 @@ mod tests {
             .latest(&work_item.id)
             .unwrap()
             .unwrap();
-        host.unload_runtime(agent_id).await;
+        drop(runtime);
         assert!(host.try_get_loaded_runtime(agent_id).await.is_none());
         crate::runtime::tests::support::seed_waiting_work_execution_for_unloaded_host(
             &storage,
