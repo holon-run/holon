@@ -1301,6 +1301,17 @@ impl RuntimeHost {
                 "could not open or migrate the runtime database during storage preparation"
             );
         })?;
+        // The queue is shared even when no default agent resolves. Prepare a
+        // projection over its full schema without reading queue entries.
+        runtime_db
+            .read_for_preparation(|tx| {
+                tx.prepare(
+                    "SELECT message_id, agent_id, priority, status, created_at, updated_at, payload_json
+                     FROM queue_entries LIMIT 0",
+                )?;
+                Ok(())
+            })
+            .context("checking required queue_entries columns during storage preparation")?;
         // Pre-server preparation targets the *resolved* default agent. A fresh
         // install has no agent yet, so there is nothing to prepare for the
         // configured fallback id: doing so would seed runtime/index rows for a

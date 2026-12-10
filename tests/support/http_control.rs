@@ -6648,24 +6648,35 @@ pub async fn real_daemon_offline_default_constructor_quarantine_keeps_serving() 
 /// deferring a queue failure to the degraded management route.
 #[cfg(unix)]
 pub async fn real_daemon_offline_queue_schema_damage_fails_before_listening() -> Result<()> {
-    offline_daemon_queue_schema_damage_fails_before_listening(&QueueSchemaDamage::DropTable)
-        .await?;
-    offline_daemon_queue_schema_damage_fails_before_listening(&QueueSchemaDamage::MissingColumn(
-        "agent_id",
-    ))
-    .await?;
-    offline_daemon_queue_schema_damage_fails_before_listening(&QueueSchemaDamage::MissingColumn(
-        "status",
-    ))
+    for damage in [
+        QueueSchemaDamage::DropTable,
+        QueueSchemaDamage::MissingColumn("agent_id"),
+        QueueSchemaDamage::MissingColumn("status"),
+        QueueSchemaDamage::MissingColumn("payload_json"),
+    ] {
+        offline_daemon_queue_schema_damage_fails_before_listening(&damage, QUEUE_SCHEMA_AGENT_ID)
+            .await?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub async fn real_daemon_offline_queue_schema_damage_fails_without_resolved_default() -> Result<()>
+{
+    offline_daemon_queue_schema_damage_fails_before_listening(
+        &QueueSchemaDamage::MissingColumn("payload_json"),
+        "missing-default",
+    )
     .await
 }
+
+#[cfg(unix)]
+const QUEUE_SCHEMA_AGENT_ID: &str = "selected-a";
 
 #[cfg(unix)]
 #[derive(Clone, Copy)]
 enum QueueSchemaDamage {
     DropTable,
-    /// Rename a column the startup mutation-scope UNION reads so the shared
-    /// queue relation is structurally unusable without file corruption.
     MissingColumn(&'static str),
 }
 
@@ -6691,6 +6702,7 @@ impl QueueSchemaDamage {
 #[cfg(unix)]
 async fn offline_daemon_queue_schema_damage_fails_before_listening(
     damage: &QueueSchemaDamage,
+    default_agent_id: &str,
 ) -> Result<()> {
     use anyhow::{ensure, Context as _};
     use holon::types::{QueueEntryRecord, QueueEntryStatus};
@@ -6700,10 +6712,10 @@ async fn offline_daemon_queue_schema_damage_fails_before_listening(
     const TOKEN: &str = "fixture-control-token";
     const API_KEY: &str = "offline-fixture-key";
     const EVIDENCE_BODY: &str = "pending before queue schema damage";
-    const AGENT: &str = "selected-a";
+    const AGENT: &str = QUEUE_SCHEMA_AGENT_ID;
     let home = tempdir()?;
     let path = home.path();
-    let config = TestConfigBuilder::new()
+    let mut config = TestConfigBuilder::new()
         .with_data_dir(path.to_path_buf())
         .with_workspace_dir(path.join("workspace"))
         .with_control_token(TOKEN)
@@ -6745,6 +6757,8 @@ async fn offline_daemon_queue_schema_damage_fails_before_listening(
         host.shutdown().await?;
         input.id
     };
+    config.default_agent_id = default_agent_id.into();
+    config.default_agent_explicitly_configured = true;
     {
         let db = rusqlite::Connection::open(&db_path)?;
         let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
@@ -6781,7 +6795,7 @@ async fn offline_daemon_queue_schema_damage_fails_before_listening(
         .env("HOLON_HOME", path)
         .env("HOLON_WORKSPACE_DIR", path.join("workspace"))
         .env("HOLON_SOCKET_PATH", path.join("run/control.sock"))
-        .env("HOLON_AGENT_ID", AGENT)
+        .env("HOLON_AGENT_ID", default_agent_id)
         .env("HOLON_MODEL", "openai/gpt-5.4")
         .env("OPENAI_API_KEY", API_KEY)
         .env("OPENAI_BASE_URL", "http://127.0.0.1:9")
@@ -6878,6 +6892,15 @@ async fn offline_daemon_queue_schema_damage_fails_before_listening(
                         "queued".into(),
                         db.query_row(
                             "SELECT fixture_renamed_status FROM queue_entries WHERE message_id=?1",
+                            [&queued_message_id],
+                            |row| row.get(0),
+                        )?,
+                    ),
+                    "payload_json" => (
+                        queued_message_id.clone(),
+                        db.query_row(
+                            "SELECT json_extract(fixture_renamed_payload_json, '$.message_id')
+                             FROM queue_entries WHERE message_id=?1",
                             [&queued_message_id],
                             |row| row.get(0),
                         )?,

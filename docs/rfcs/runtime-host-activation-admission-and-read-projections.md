@@ -152,14 +152,15 @@ The daemon does not continue queue recovery or start queue consumers, and
 business routes return unavailable. A failed queue
 operation does not by itself prove which agent is affected and does not create
 an Agent quarantine record. An uncertain write is never retried by this path.
-External structural damage to the shared database — a dropped or DDL-altered
-`queue_entries` relation, missing startup-required columns, or a corrupt
-database file — is class A global infrastructure damage (#4976), not a
-degraded-management scenario: the runtime DB open, migration, and startup
-mutation-scope gates fail closed before the daemon binds any listener, matching
+External structural damage to the shared database — a missing `queue_entries`
+relation, a missing required `queue_entries` column, or a corrupt database file —
+is class A global infrastructure damage (#4976), not a degraded-management
+scenario. After opening and migrating the runtime DB, pre-server storage
+preparation checks for all required queue columns even when there is no resolved
+default agent. These steps fail closed before any listener binds, matching
 whole-database-unavailability (R2) fail-fast behavior. The degraded management
-route never opens for it and no pre-server preparation step reports a deferred
-success for it.
+route never opens for this damage, and preparation does not report a deferred
+success.
 
 ### Agent-local constructor isolation
 

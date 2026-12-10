@@ -110,6 +110,7 @@ http_async_tests!(
     real_daemon_offline_default_constructor_quarantine_keeps_serving,
     real_daemon_keeps_explicit_default_selection_across_restarts,
     real_daemon_offline_queue_schema_damage_fails_before_listening,
+    real_daemon_offline_queue_schema_damage_fails_without_resolved_default,
     real_daemon_start_retains_queue_degraded_management,
     real_daemon_offline_queue_recovery_write_failure_keeps_management_available,
     real_daemon_offline_shared_db_corruption_fails_before_listening,
