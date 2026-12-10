@@ -7129,13 +7129,17 @@ async fn offline_daemon_queue_recovery_write_failure_sample(via_daemon_start: bo
             .send()
             .await?
             .error_for_status()?;
-        let response = client
-            .get(format!("{base}/api/status"))
-            .bearer_auth(TOKEN)
-            .send()
-            .await?;
-        ensure!(response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE);
-        ensure!(response.text().await?.contains(A));
+        let (default_status, default_body) =
+            request_status_retrying_transient_busy(&client, &format!("{base}/api/status"), TOKEN)
+                .await?;
+        ensure!(
+            default_status == reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "{default_status} {default_body}"
+        );
+        ensure!(
+            default_body.to_string().contains(A),
+            "{default_status} {default_body}"
+        );
         for agent_id in [A, B] {
             let response = client
                 .post(format!("{base}/api/control/agents/{agent_id}/prompt"))
@@ -7589,39 +7593,67 @@ async fn wait_for_offline_fixture_ready(
 }
 
 #[cfg(unix)]
+const STATUS_BUSY_DEADLINE: Duration = Duration::from_secs(30);
+
+#[cfg(unix)]
+fn is_transient_publication_busy(
+    http_status: reqwest::StatusCode,
+    body: &serde_json::Value,
+) -> bool {
+    // Readiness does not freeze the observer snapshot. Either the parent or a
+    // child projection can advance while a status route is read.
+    http_status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        && body["code"] == "runtime_db_busy"
+        && body["retryable"] == true
+        && body["context"]["persistence_certainty"] == "definitely_not_committed"
+        && matches!(
+            body["context"]["operation"].as_str(),
+            Some("observer publication" | "child observer publication")
+        )
+}
+
+/// Fetch a status document, retrying only the transient publication-busy
+/// signature. Any other response is returned unchanged so the caller can
+/// assert on its status and body.
+#[cfg(unix)]
+async fn request_status_retrying_transient_busy(
+    client: &Client,
+    url: &str,
+    token: &str,
+) -> Result<(reqwest::StatusCode, serde_json::Value)> {
+    use anyhow::ensure;
+    use serde_json::Value;
+
+    let deadline = Instant::now() + STATUS_BUSY_DEADLINE;
+    loop {
+        let response = client.get(url).bearer_auth(token).send().await?;
+        let http_status = response.status();
+        let body: Value = response.json().await?;
+        if !is_transient_publication_busy(http_status, &body) {
+            return Ok((http_status, body));
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "{url}: HTTP {http_status}: {body}"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(unix)]
 async fn read_offline_fixture_status(
     client: &Client,
     url: &str,
     token: &str,
 ) -> Result<serde_json::Value> {
     use anyhow::ensure;
-    use serde_json::Value;
 
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let response = client.get(url).bearer_auth(token).send().await?;
-        let http_status = response.status();
-        let body: Value = response.json().await?;
-        if http_status.is_success() {
-            return Ok(body);
-        }
-        // Readiness does not freeze the observer snapshot. Either the
-        // parent or a child projection can advance during this read.
-        // Retry only those two transient publication errors.
-        ensure!(
-            http_status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                && body["code"] == "runtime_db_busy"
-                && body["retryable"] == true
-                && body["context"]["persistence_certainty"] == "definitely_not_committed"
-                && matches!(
-                    body["context"]["operation"].as_str(),
-                    Some("observer publication" | "child observer publication")
-                )
-                && Instant::now() < deadline,
-            "{url}: HTTP {http_status}: {body}"
-        );
-        sleep(Duration::from_millis(100)).await;
-    }
+    let (http_status, body) = request_status_retrying_transient_busy(client, url, token).await?;
+    ensure!(
+        http_status.is_success(),
+        "{url}: HTTP {http_status}: {body}"
+    );
+    Ok(body)
 }
 
 #[cfg(unix)]
@@ -7696,13 +7728,12 @@ pub async fn real_daemon_keeps_explicit_default_selection_across_restarts() -> R
                     .json()
                     .await?;
                 ensure!(status["healthy"] == true, "management not ready: {status}");
-                let default = client
-                    .get(format!("{base}/api/status"))
-                    .bearer_auth(TOKEN)
-                    .send()
-                    .await?;
-                let default_status = default.status();
-                let default_body: Value = default.json().await?;
+                let (default_status, default_body) = request_status_retrying_transient_busy(
+                    &client,
+                    &format!("{base}/api/status"),
+                    TOKEN,
+                )
+                .await?;
                 if a_status == Some(AgentRegistryStatus::Active) {
                     ensure!(
                         default_status.is_success(),
@@ -7977,21 +8008,26 @@ async fn offline_daemon_sample(isolated: &str, has_peer: bool) -> Result<()> {
                     "summary and status differ on {field}"
                 );
             }
-            let default_response = client
-                .get(format!("http://{address}/api/status"))
-                .bearer_auth(TOKEN)
-                .send()
-                .await?;
+            let (default_status, default_body) = request_status_retrying_transient_busy(
+                &client,
+                &format!("http://{address}/api/status"),
+                TOKEN,
+            )
+            .await?;
             if isolated == "default" {
-                let status = default_response.status();
-                let body = default_response.text().await?;
                 ensure!(
-                    status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                        && body.contains("configured default agent default is unavailable"),
-                    "default request must fail against the configured identity: {status} {body}"
+                    default_status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        && default_body
+                            .to_string()
+                            .contains("configured default agent default is unavailable"),
+                    "default request must fail against the configured identity: \
+                     {default_status} {default_body}"
                 );
             } else {
-                default_response.error_for_status()?;
+                ensure!(
+                    default_status.is_success(),
+                    "{default_status} {default_body}"
+                );
             }
             for healthy in has_peer
                 .then_some(PEER)
