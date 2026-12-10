@@ -3,37 +3,80 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Holon · 北京合伦智能科技有限责任公司</title>
-  <meta name="description" content="Holon 是开源的常驻智能体工作台。从国内镜像下载 macOS、Android 或 CLI 发行版。">
+  <title>下载 Holon</title>
+  <meta name="description" content="从中国大陆镜像下载 Holon 的 macOS、Android 或命令行稳定版。">
+  <link rel="canonical" href="https://getholon.cn/">
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/download/style.css">
+  <script type="module" src="/download/download.mjs"></script>
 </head>
 <body>
   <header class="site-header">
     <div class="shell nav">
       <a class="brand" href="/" aria-current="page">Holon</a>
       <nav aria-label="主要导航">
-        <a href="/download/">国内下载</a>
         <a href="https://holon.run/zh-CN/">项目官网 <span aria-hidden="true">↗</span></a>
       </nav>
     </div>
   </header>
   <main class="shell">
-    <section class="hero hero--home" aria-labelledby="home-title">
-      <p class="eyebrow">开源 · 自托管</p>
-      <h1 id="home-title">让智能体持续做事</h1>
-      <p class="lede">Holon 是一个常驻智能体工作台。把工作交给智能体，随时回来查看进度。需要等待时，任务可以暂停，等到事件发生再接着做。</p>
-      <div class="actions">
-        <a class="button button--primary" href="/download/">国内下载 <span aria-hidden="true">↓</span></a>
-        <a class="button" href="https://holon.run/zh-CN/">访问项目官网 <span aria-hidden="true">↗</span></a>
+    <header class="hero hero--download">
+      <h1>下载 Holon</h1>
+      <p class="lede">安装文件由中国大陆镜像提供。</p>
+    </header>
+
+    <section id="release" hidden aria-labelledby="release-title">
+      <h2 class="version" id="release-title"></h2>
+      <div class="grid downloads">
+        <section class="card platform">
+          <div class="platform-info">
+            <p class="eyebrow">DMG</p>
+            <h3>macOS</h3>
+            <p>Apple 芯片 / Intel</p>
+          </div>
+          <div class="platform-actions">
+            <a class="button button--primary" id="dmg">下载 DMG</a>
+            <a class="text-link" id="dmg-checksum" aria-label="macOS 安装包的 SHA-256 校验文件">SHA-256</a>
+          </div>
+        </section>
+        <section class="card platform">
+          <div class="platform-info">
+            <p class="eyebrow">APK</p>
+            <h3>Android</h3>
+            <p>安卓应用安装包</p>
+          </div>
+          <div class="platform-actions">
+            <a class="button button--primary" id="apk">下载 APK</a>
+            <a class="text-link" id="apk-checksum" aria-label="Android 安装包的 SHA-256 校验文件">SHA-256</a>
+          </div>
+        </section>
+        <section class="card platform">
+          <div class="platform-info">
+            <p class="eyebrow">CLI</p>
+            <h3>命令行</h3>
+            <p>Linux x86_64 / macOS</p>
+          </div>
+          <div class="platform-controls">
+            <div class="platform-actions">
+              <button type="button" class="button button--primary" id="copy">复制安装命令</button>
+              <a class="text-link" href="#cli-command">查看命令</a>
+            </div>
+            <p class="copy-status" id="copy-status" role="status"></p>
+          </div>
+        </section>
       </div>
-      <p class="support">macOS、Android 和命令行（CLI）</p>
+      <details class="command-panel">
+        <summary>CLI 安装命令</summary>
+        <div id="cli-command">
+          <p>将整段命令粘贴到 Bash、Zsh 或兼容 POSIX 的 shell。命令先校验安装脚本，再安装上方显示的 CLI 版本，不安装 macOS 菜单栏应用。</p>
+          <pre tabindex="0" aria-label="CLI 安装命令，可横向滚动"><code id="command"></code></pre>
+        </div>
+      </details>
     </section>
-    <section class="grid features" aria-label="Holon 的工作方式">
-      <div class="card"><h2>常驻智能体</h2><p>遵循你的工作区规则，跨会话继续同一件事。</p></div>
-      <div class="card"><h2>工作项（WorkItem）</h2><p>每项工作保留目标、计划和验收状态。</p></div>
-      <div class="card"><h2>事件驱动</h2><p>等待定时器、外部事件或你的输入，再继续执行。</p></div>
-    </section>
+    <aside class="alternate" aria-label="下载状态和备用入口">
+      <p id="status" role="status">安装命令暂不可用。</p>
+      <a class="text-link" href="https://github.com/holon-run/holon/releases">前往 GitHub Releases <span aria-hidden="true">↗</span></a>
+    </aside>
   </main>
   <footer class="shell site-footer">
     <span>© 2026 北京合伦智能科技有限责任公司</span>

@@ -29,7 +29,7 @@ order: 1
 <a class="home-pill" href="https://github.com/holon-run/holon/releases/download/v0.63.0/holon-android-v0.63.0.apk">下载 Android APK ↗</a>
 <a class="home-pill" href="https://github.com/holon-run/holon/releases/latest">macOS 菜单栏应用 (.dmg) ↗</a>
 </div>
-<p class="home-mobile__links"><a href="https://testflight.apple.com/join/XkTfN12S">iOS · TestFlight 测试版 ↗</a> · <a href="/zh-CN/concepts/architecture-comparison">运行时架构对比 →</a> · <a href="/assets/lite-paper/holon-lite-paper-zh-CN.pdf" type="application/pdf" hreflang="zh-CN" aria-label="阅读中文版 Holon Lite Paper（PDF）">产品白皮书 (PDF) ↗</a></p>
+<p class="home-mobile__links"><a href="https://getholon.cn/">中国大陆下载镜像 ↗</a> · <a href="https://testflight.apple.com/join/XkTfN12S">iOS · TestFlight 测试版 ↗</a> · <a href="/zh-CN/concepts/architecture-comparison">运行时架构对比 →</a> · <a href="/assets/lite-paper/holon-lite-paper-zh-CN.pdf" type="application/pdf" hreflang="zh-CN" aria-label="阅读中文版 Holon Lite Paper（PDF）">产品白皮书 (PDF) ↗</a></p>
 </div>
 
 </div>
@@ -132,7 +132,7 @@ order: 1
 <div class="home-actions">
 <a class="home-button home-button--primary" href="/zh-CN/getting-started/">完整安装指南 · 各平台</a>
 <a class="home-button home-button--quiet" href="https://github.com/holon-run/holon/releases">下载二进制 ↗</a>
-<a class="home-button home-button--quiet" href="https://getholon.cn/download/">中国大陆镜像 ↗</a>
+<a class="home-button home-button--quiet" href="https://getholon.cn/">中国大陆下载镜像 ↗</a>
 </div>
 
 </div>

@@ -132,7 +132,7 @@ Open `http://localhost:7878` or run `holon tui` to create your first assistant a
 <div class="home-actions">
 <a class="home-button home-button--primary" href="/getting-started/">Setup guide · all platforms</a>
 <a class="home-button home-button--quiet" href="https://github.com/holon-run/holon/releases">Download binaries ↗</a>
-<a class="home-button home-button--quiet" href="https://getholon.cn/download/">Mainland China mirror ↗</a>
+<a class="home-button home-button--quiet" href="https://getholon.cn/">Mainland China mirror ↗</a>
 </div>
 
 </div>

@@ -11,6 +11,7 @@ import { showDownloadPage } from "../deploy/getholon-download/download.mjs";
 
 const execFile = promisify(execFileCallback);
 const pageFiles = new URL("../deploy/getholon-download/", import.meta.url);
+const homepage = new URL("../deploy/getholon.cn/index.html", import.meta.url);
 const installer = await readFile(new URL("../install.sh", import.meta.url));
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const json = value => JSON.stringify(value) + "\n";
@@ -112,11 +113,13 @@ async function fixture(t) {
   const page = await listen((req, res) => serve(req, res, page + req.url));
   const mirror = await listen((req, res) => serve(req, res, mirror + req.url));
   const proxy = await listen((req, res) => serve(req, res, req.url));
+  const pageUrl = `${page}/`;
   const pagePath = `${page}/download/`;
   const config = `${pagePath}config.json`;
   const pointer = `${mirror}/cn/releases/latest.json`;
   const fixed = tag => `${mirror}/cn/releases/download/${tag}`;
   const manifestUrl = tag => `${fixed(tag)}/manifest.json`;
+  routes.set(pageUrl, { body: await readFile(homepage), type: "text/html; charset=utf-8" });
   for (const [file, type] of Object.entries({
     "index.html": "text/html; charset=utf-8",
     "config.json": "application/json",
@@ -170,13 +173,15 @@ async function fixture(t) {
       return realFetch(url, options);
     };
     try {
-      const pageUrl = `${pagePath}index.html`;
       const html = await (await fetch(pageUrl, { redirect: "error" })).text();
       assert.match(html, /<section id="release" hidden\b/u);
       assert.match(html, /href="https:\/\/github\.com\/holon-run\/holon\/releases"/u);
       const elements = new Map([...html.matchAll(/<[^<>]+ id="([^"]+)"([^<>]*)>/gu)].map(([, id, attrs]) =>
         [id, { hidden: /\bhidden\b/u.test(attrs), textContent: "", addEventListener() {} }]));
-      for (const [, path] of html.matchAll(/(?:src|href)="(\.\/[^"]+)"/gu)) {
+      const stylesheet = html.match(/<link rel="stylesheet" href="([^"]+)"/u)?.[1];
+      const module = html.match(/<script type="module" src="([^"]+)"/u)?.[1];
+      assert.ok(stylesheet && module, "homepage must load the download assets");
+      for (const path of [stylesheet, module]) {
         assert.ok((await fetch(new URL(path, pageUrl), { redirect: "error" })).ok);
       }
       await showDownloadPage({ URL: pageUrl, getElementById: id => elements.get(id) }, config);
@@ -187,10 +192,17 @@ async function fixture(t) {
     }
   };
   const urls = () => trace.splice(0).map(entry => entry.url);
-  const pageRequests = [`${pagePath}index.html`, `${pagePath}style.css`, `${pagePath}download.mjs`, config];
+  const pageRequests = [pageUrl, `${pagePath}style.css`, `${pagePath}download.mjs`, config];
   return { page, mirror, pointer, fixed, manifestUrl, fixtures, routes, trace, urls, pageRequests,
     setPointer, enable, dirs, run, view };
 }
+
+test("the legacy download page points to the filing and download homepage", async () => {
+  const redirect = await readFile(new URL("index.html", pageFiles), "utf8");
+  assert.match(redirect, /<meta http-equiv="refresh" content="0; url=\/">/u);
+  assert.match(redirect, /<a href="\/">/u);
+  assert.match(await readFile(homepage, "utf8"), /href="https:\/\/beian\.miit\.gov\.cn\/"/u);
+});
 
 async function version({ binary }, tag) {
   const { stdout } = await execFile(binary, ["--version"]);

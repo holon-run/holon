@@ -1,9 +1,9 @@
-# getholon.cn filing homepage
+# getholon.cn download and filing homepage
 
 Static source for `getholon.cn`, the China-mainland filing site for the
 Holon project. The growth/operations agent owns deployment and maintenance.
-The homepage links to `/download/` and shares its stylesheet. The download
-page, not the homepage, handles mirror availability and version selection.
+The homepage is the download page. The old `/download/` page redirects
+browsers to `/` and provides a fallback link.
 
 - The page displays the registered website name 「北京合伦智能科技有限责任公司」
   and links the filing number `京ICP备2026085724号-1` to
@@ -14,10 +14,11 @@ page, not the homepage, handles mirror availability and version selection.
 
 ## Updating
 
-1. Preview `index.html` at `/` alongside the [download page](../getholon-download/)
-   at `/download/`, so `/download/style.css` resolves on both pages.
-2. Deploy the shared stylesheet from the same commit when it changes, then
-   sync `index.html` to `/var/www/getholon.cn/` on the host.
-3. Verify the live homepage download button, the download page, and the footer
-   filing link. Do not copy the repository's disabled-by-default mirror config
-   over an enabled production configuration when updating only the layout.
+1. Preview `index.html` at `/` and mount the [download assets](../getholon-download/)
+   at `/download/`. The page loads its module and stylesheet from that path.
+2. Deploy this `index.html` to `/var/www/getholon.cn/index.html` first,
+   then deploy the compatibility page to `/var/www/getholon-download/index.html`.
+   Do not copy the repository's disabled-by-default mirror config over an
+   enabled production configuration when updating only the layout.
+3. Verify the `/download/` redirect in a browser and the download buttons,
+   GitHub fallback, and filing link on `/`.

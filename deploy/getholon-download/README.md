@@ -1,16 +1,17 @@
-# Holon 中文静态下载页
+# Holon 中文下载页资源
 
-本目录是可独立部署的静态包，不依赖构建、字体 CDN、第三方脚本或 IP
-重定向。它与备案首页共用 `style.css`（部署为 `/download/style.css`）；
-不要用下载页覆盖 `deploy/getholon.cn/` 或改动官网入口。
-提交中的 `config.json` 默认 `mirror_base: null`，不请求镜像、不提供
-镜像链接或安装命令；GitHub Releases 只是用户主动选择的入口。
+下载页已合并到 [`getholon.cn` 首页](../getholon.cn/)，不依赖构建、字体 CDN
+或第三方脚本。本目录挂载在 `/download/`，其中 `index.html` 仅用于兼容旧链接，
+`style.css`、`download.mjs` 和 `config.json` 仍在原路径提供。
+仓库中的 `config.json` 默认 `mirror_base: null`，不请求镜像、不提供
+镜像链接或安装命令；用户仍可主动打开 GitHub Releases。
 
 ## 配置与启停
 
 1. 记录静态包的 Git 提交 SHA，并在本目录用 `sha256sum -c SHA256SUMS`
-   或 `shasum -a 256 -c SHA256SUMS` 校验源文件；仅将 `index.html`、`style.css`、
-   `download.mjs` 与 `config.json` 放入独立静态站点或路径。设置正确的
+   或 `shasum -a 256 -c SHA256SUMS` 校验源文件；按首页 README 部署两个
+   HTML 文件，首次部署时将 `style.css`、`download.mjs` 与 `config.json`
+   放到 `/download/`。设置正确的
    MIME 类型（包括 `.mjs` 为 JavaScript）；页面通过 HTTPS 提供，
    浏览器需支持 Web Crypto。使用 `Cache-Control: no-cache` 提供
    `index.html`、`config.json` 及未带版本的静态资源，以便更新或停用。
