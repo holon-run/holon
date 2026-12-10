@@ -7505,6 +7505,21 @@ fn daemon_status_blocker(
 async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands) -> Result<()> {
     let client = LocalClient::new(config.clone())?;
     match command {
+        WorkspaceCommands::Repair { path } => {
+            anyhow::ensure!(
+                cli_invocation_context()?.is_none(),
+                "workspace repair is an operator-only operation"
+            );
+            let path = path
+                .to_str()
+                .context("workspace path must be valid UTF-8")?;
+            let report = client.repair_workspace(path.to_owned()).await?;
+            print_json(&serde_json::to_value(&report)?)?;
+            if report.status == holon::client::wire::WorkspaceRepairStatus::Blocked {
+                anyhow::bail!("workspace repair blocked; give the diagnostic to the operator");
+            }
+            Ok(())
+        }
         WorkspaceCommands::Attach { agent, path } => {
             let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
             print_json(&serde_json::to_value(

@@ -97,6 +97,7 @@ pub mod usage;
 pub mod work_item_source_revision_repair;
 pub(crate) mod work_snapshot;
 pub(crate) mod workspace_context;
+pub(crate) mod workspace_repair;
 pub mod write_queue;
 
 pub mod observer_sync;

@@ -304,6 +304,7 @@ Breaking migration from the removed projection contract:
 | Method | Path | Request body | Success response | Stability | Notes |
 |--------|------|--------------|------------------|-----------|-------|
 | `POST` | `/api/control/agents/:agent_id/workspace/attach` | `{ path, authority_class? }` | `{ ok, agent_id, workspace_id, workspace_anchor }` | Candidate stable | `path` is converted into a workspace entry. |
+| `POST` | `/api/control/workspaces/repair` | `{ path }` | `WorkspaceRepairResponse` | Experimental | Requires control authorization. Returns `repaired`, `unchanged`, or `blocked`; only `repaired` changes one registration. Does not bind or switch any agent. |
 | `POST` | `/api/control/agents/:agent_id/workspace/exit` | `{ authority_class? }` | `{ ok, agent_id }` | Candidate stable | Returns agent to default workspace behavior. |
 | `POST` | `/api/control/agents/:agent_id/workspace/detach` | `{ workspace_id, authority_class? }` | `{ ok, agent_id, workspace_id }` | Candidate stable | `workspace_id` is trimmed before use. |
 | `POST` | `/api/control/agents/:agent_id/model` | `{ model, reasoning_effort?, authority_class? }` | `{ ok, agent_id, model }` | Experimental | `reasoning_effort` is validated against the selected model's catalog metadata. Codex models may expose `max`; `ultra` is unavailable until Holon implements its orchestration semantics. |

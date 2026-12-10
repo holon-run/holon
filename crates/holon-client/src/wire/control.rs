@@ -322,6 +322,30 @@ pub struct AttachWorkspaceRequest {
     pub authority_class: Option<AuthorityClass>,
 }
 
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RepairWorkspaceRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceRepairStatus {
+    Repaired,
+    Unchanged,
+    Blocked,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct WorkspaceRepairResponse {
+    pub status: WorkspaceRepairStatus,
+    pub changed_rows: u32,
+    pub reason: Option<String>,
+    pub old_workspace_id: Option<String>,
+    pub expected_workspace_id: String,
+    pub operator_hint: Option<String>,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExitWorkspaceRequest {

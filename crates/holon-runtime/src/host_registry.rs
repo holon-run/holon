@@ -408,12 +408,17 @@ impl RuntimeRegistry {
             .find(|entry| entry.workspace_anchor == workspace_anchor)
         {
             if existing.workspace_id != det_id {
+                let path_arg = workspace_anchor
+                    .display()
+                    .to_string()
+                    .replace('\'', "'\\''");
                 return Err(anyhow!(
                     "unsupported legacy workspace ID '{}' for '{}'; expected deterministic ID '{}'. \
-                     This database predates the supported workspace ID migration window",
+                     Run `holon workspace repair '{}'` with the same path, then retry attach if the repair succeeds",
                     existing.workspace_id,
                     workspace_anchor.display(),
-                    det_id
+                    det_id,
+                    path_arg,
                 ));
             }
             if let Some(entry) = agent_home {
@@ -953,11 +958,14 @@ mod tests {
 
     #[test]
     fn ensure_workspace_entry_rejects_legacy_random_id_without_migrating() {
+        use holon_client::wire::WorkspaceRepairStatus;
+
         let (_home, registry) = test_registry();
         let dir = tempdir().unwrap();
+        let anchor = dir.path().join("repo with 'quote");
         let legacy = WorkspaceEntry::new(
             "legacy-random-workspace-id",
-            dir.path().to_path_buf(),
+            anchor.clone(),
             Some("legacy-workspace".into()),
         );
         registry
@@ -966,10 +974,8 @@ mod tests {
             .append_workspace_entry(&legacy)
             .unwrap();
 
-        let error = registry
-            .ensure_workspace_entry(dir.path().to_path_buf())
-            .unwrap_err();
-        let expected_id = ids::deterministic_workspace_id(dir.path());
+        let error = registry.ensure_workspace_entry(anchor.clone()).unwrap_err();
+        let expected_id = ids::deterministic_workspace_id(&anchor);
         assert!(
             error
                 .to_string()
@@ -981,9 +987,50 @@ mod tests {
             "error should identify the expected deterministic ID: {error:#}"
         );
 
-        let entries = registry.workspace_entries().unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].workspace_id, legacy.workspace_id);
+        assert!(error.to_string().contains(&format!(
+            "holon workspace repair '{}/repo with '\\''quote'",
+            dir.path().display()
+        )));
+        assert_eq!(registry.workspace_entries().unwrap(), vec![legacy.clone()]);
+
+        let config = registry.config();
+        let db = registry.inner.host_storage.runtime_db().unwrap().unwrap();
+        let repair = || {
+            crate::runtime_db::workspace_repair::repair_workspace(
+                &db,
+                &config.data_dir,
+                &config.default_agent_id,
+                &anchor,
+            )
+            .unwrap()
+        };
+        let repaired = repair();
+        assert_eq!(repaired.status, WorkspaceRepairStatus::Repaired);
+        assert_eq!(repaired.changed_rows, 1);
+        assert_eq!(
+            repaired.old_workspace_id.as_deref(),
+            Some(legacy.workspace_id.as_str())
+        );
+        assert_eq!(repaired.expected_workspace_id, expected_id);
+        let current = WorkspaceEntry {
+            workspace_id: expected_id,
+            ..legacy
+        };
+        assert_eq!(registry.workspace_entries().unwrap(), vec![current.clone()]);
+        let agent_rows: u32 = db
+            .connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM agent_states", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            agent_rows, 0,
+            "repair must not bind or select an agent workspace"
+        );
+
+        let unchanged = repair();
+        assert_eq!(unchanged.status, WorkspaceRepairStatus::Unchanged);
+        assert_eq!(unchanged.changed_rows, 0);
+        assert_eq!(registry.ensure_workspace_entry(anchor).unwrap(), current);
     }
 
     #[test]

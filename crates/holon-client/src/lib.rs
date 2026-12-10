@@ -22,9 +22,10 @@ use crate::{
         ClearAgentModelRequest, ControlPromptRequest, CreateAgentRequest, CreateTimerRequest,
         DebugPromptRequest, DeleteAgentRequest, DetachWorkspaceRequest, ExitWorkspaceRequest,
         ModelConfigMigrationRequest, PerformanceDiagnosticsSnapshot, RenameAgentRequest,
-        ResolveAgentDeletionRequest, RuntimeConfigReadResponse, RuntimeConfigUpdateRequest,
-        RuntimeConfigUpdateResponse, RuntimeShutdownResponse, RuntimeStatusResponse,
-        SetAgentModelRequest, TaskInputRequest, TaskStopRequest,
+        RepairWorkspaceRequest, ResolveAgentDeletionRequest, RuntimeConfigReadResponse,
+        RuntimeConfigUpdateRequest, RuntimeConfigUpdateResponse, RuntimeShutdownResponse,
+        RuntimeStatusResponse, SetAgentModelRequest, TaskInputRequest, TaskStopRequest,
+        WorkspaceRepairResponse,
     },
 };
 use holon_domain::{
@@ -1143,6 +1144,14 @@ impl LocalClient {
                 path: path.into(),
                 authority_class: Some(AuthorityClass::OperatorInstruction),
             },
+        )
+        .await
+    }
+
+    pub async fn repair_workspace(&self, path: String) -> Result<WorkspaceRepairResponse> {
+        self.post_control_json(
+            "/control/workspaces/repair",
+            &RepairWorkspaceRequest { path },
         )
         .await
     }
