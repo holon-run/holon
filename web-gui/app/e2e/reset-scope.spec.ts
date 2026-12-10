@@ -121,6 +121,70 @@ test("a failed conversation refresh preserves cached content and catches up when
   await expectConversation(page, agentId, "e2e-epoch", ["cached", "recovered"]);
 });
 
+test("a slow database open on reload still renders the cached conversation", async ({ context, page, request }, info) => {
+  const session = sessionFor(info);
+  const agentId = "slow-open-agent";
+  await configure(request, session, { visibleAgentIds: [agentId] });
+  await seedConversation(request, session, agentId, ["cached"]);
+  await attachSession(context, session);
+  await page.goto(`/agents/${agentId}/conversation`);
+  await expectConversation(page, agentId, "e2e-epoch", ["cached"]);
+  await expect.poll(() => page.evaluate(async (agent) => {
+    return await new Promise<boolean>((resolve, reject) => {
+      const request = indexedDB.open("holon-webgui-cache");
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        const db = request.result;
+        const tx = db.transaction("snapshots", "readonly");
+        const entries = tx.objectStore("snapshots").getAll();
+        tx.oncomplete = () => {
+          db.close();
+          resolve(entries.result.some((entry) => entry.agentId === agent
+            && entry.summary.turns.some((turn: { turn_id: string }) => turn.turn_id === "cached")));
+        };
+        tx.onabort = () => { db.close(); reject(tx.error); };
+      };
+    });
+  }, agentId)).toBe(true);
+
+  await configure(request, session, { failConversationByAgentId: [agentId] });
+  // Delay every IndexedDB open in the reloaded document past the legacy 500ms
+  // budget while staying inside the aligned 1500ms budget. Test-only: makes
+  // the slow-device cold start from #5094 deterministic.
+  await page.addInitScript((delayMs) => {
+    const originalOpen = indexedDB.open.bind(indexedDB);
+    indexedDB.open = (name: string, version?: number) => {
+      const request = version === undefined ? originalOpen(name) : originalOpen(name, version);
+      return new Proxy(request, {
+      get(target, prop) {
+        // Route IDL getters (result, readyState, ...) through the target:
+        // invoking them with the proxy as receiver throws "Illegal invocation".
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+        set(target, prop, value) {
+          if (prop === "onsuccess" && typeof value === "function") {
+            const handler = value;
+            Reflect.set(target, prop, (event: unknown) => {
+              setTimeout(() => handler.call(target, event), delayMs as number);
+            });
+            return true;
+          }
+          Reflect.set(target, prop, value);
+          return true;
+        },
+      });
+    };
+  }, 700);
+  const failed = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/agents/${agentId}/conversation` && response.status() === 503);
+  await page.reload();
+  await failed;
+  await expect.poll(() => conversation(page, agentId)).toMatchObject({ status: "reconnecting", turnIds: ["cached"] });
+  await expect(page.locator('[data-turn-id="cached"]')).toHaveCount(1);
+  await configure(request, session, { failConversationByAgentId: [] });
+  await expectConversation(page, agentId, "e2e-epoch", ["cached"]);
+});
+
 for (const scope of ["eventLogEpoch", "visibilityScopeId"] as const) {
   test(`${scope} rotation replaces the old conversation without an event ledger`, async ({ context, page, request }, info) => {
     const session = sessionFor(info);
