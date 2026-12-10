@@ -5,6 +5,47 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-11
+
+Pinned payload: SHA-256
+`6270deb88e3c06d095ba43b814dcba3527bcc269d3491b7a59a9ac1bfc65752f`,
+6,918,327 bytes, sampled December 10, 2026 20:31 UTC, against main
+`6248bdac9`. Pinned refresh (with `--supplement-path`): 10 drafted / 60
+retained / 1 removed / 139 deferred. No route changes were adopted this
+cycle; the refresh products were restored to HEAD after review and the
+coverage gate re-passed at the unchanged 577-route baseline.
+
+Re-verified listings (Group A evidence, sampled 2026-12-10 20:36–20:41 UTC):
+Alibaba Model Studio lists `glm-5.4`, matching the in-book
+`dashscope@default/glm-5.4` and `dashscope@token-plan/glm-5.4` entries
+adopted 2026-12-08 — no field change. Tencent TokenHub/Token Plan pages
+still list `deepseek-v4-pro` and `deepseek-v4-pro-0813` with no retirement
+marker, so those routes are retained and rechecked next cycle. z.ai and
+Zhipu Coding Plan listings still show glm-5.4/`glm-5-4`.
+
+Declined / deferred metadata signals: the ten drafted candidates repeat the
+12-08/12-09/12-10 declined classes (macaron, openai healthcare, stepfun
+step-5, volcengine dated internal ids) with no new official listing
+evidence; the `openai/gpt-realtime-2.1` MissingUpstream removal is rejected
+a fourth time (the OpenAI API model index, re-verified this cycle via
+independent Group B fetch, still lists GPT-Realtime-2.1 and 2.1 mini, and
+the deprecations page has no 2.1 entry).
+
+Follow-up schedule reconfirmed from official pages: Tencent Token Plan
+document 130060 states Hy3 goes offline 2026-12-30; MiniMax-M2.7 is gone
+from the TokenHub model list (130051) while the Token Plan page still
+carries a residual "will be removed 2026-11-17" row — the in-book
+tokenhub MiniMax-M2.7 routes were already handled by earlier cycles; Kimi
+K2.7 Code 2027-01-07 and Moonshot K2 series end of December remain
+tracked. Xiaomi and MiniMax China official pages were JS-rendered shells
+this cycle and produced no evidence.
+
+Correction: the 2026-12-10 entry above originally said "two aliases" were
+dropped from the builtin snapshot; the frozen diff actually removed four
+alias entries (messages/responses aliases for the two retired deepseek
+ids). The wording has been corrected per review feedback (jolestar,
+2026-12-10 review of #5076).
+
 ## Incremental review: 2026-12-10
 
 Pinned payload: SHA-256
@@ -25,7 +66,7 @@ the listing 2026-12-10; the pinned upstream payload now omits
 `deepseek/deepseek-v4-flash` from both tencent endpoints while the pro ids
 remain. Coverage routes 583→577 (−6 retired); `metadata-review.json` drops
 the six stale baseline entries; the builtin snapshot regenerates without
-the two models, six route policies, two aliases, and preferred-route
+the two models, six route policies, four aliases, and preferred-route
 references; docs tables drop two tencent rows (434→432); `coverage --check`
 passes against the updated ledger.
 
