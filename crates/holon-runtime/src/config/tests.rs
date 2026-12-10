@@ -425,45 +425,31 @@ fn x_search_auto_enables_with_xai_credential_and_supports_model_override() {
 }
 
 #[test]
-fn app_config_defaults_unset_agent_env_to_main_agent() {
-    let dir = tempdir().unwrap();
-    let _agent_guard = EnvVarGuard::unset("HOLON_AGENT_ID");
-    save_persisted_config_at(
-        &persisted_config_path(dir.path()),
-        &HolonConfigFile {
-            model: ModelConfigFile {
-                default: Some("openai/gpt-5.4".into()),
-                ..ModelConfigFile::default()
+fn app_config_default_agent_from_env() {
+    for (case, agent_env, expected) in [
+        ("unset", None, DEFAULT_LOCAL_AGENT_ID),
+        ("explicit", Some("release-bot"), "release-bot"),
+    ] {
+        let dir = tempdir().expect(&format!("case={case}: create config home"));
+        let _agent_guard = match agent_env {
+            Some(value) => EnvVarGuard::set("HOLON_AGENT_ID", value),
+            None => EnvVarGuard::unset("HOLON_AGENT_ID"),
+        };
+        save_persisted_config_at(
+            &persisted_config_path(dir.path()),
+            &HolonConfigFile {
+                model: ModelConfigFile {
+                    default: Some("openai/gpt-5.4".into()),
+                    ..ModelConfigFile::default()
+                },
+                ..HolonConfigFile::default()
             },
-            ..HolonConfigFile::default()
-        },
-    )
-    .unwrap();
-
-    let config = AppConfig::load_with_home(Some(dir.path().to_path_buf())).unwrap();
-
-    assert_eq!(config.default_agent_id, DEFAULT_LOCAL_AGENT_ID);
-}
-
-#[test]
-fn app_config_honors_explicit_default_agent_env() {
-    let dir = tempdir().unwrap();
-    let _agent_guard = EnvVarGuard::set("HOLON_AGENT_ID", "release-bot");
-    save_persisted_config_at(
-        &persisted_config_path(dir.path()),
-        &HolonConfigFile {
-            model: ModelConfigFile {
-                default: Some("openai/gpt-5.4".into()),
-                ..ModelConfigFile::default()
-            },
-            ..HolonConfigFile::default()
-        },
-    )
-    .unwrap();
-
-    let config = AppConfig::load_with_home(Some(dir.path().to_path_buf())).unwrap();
-
-    assert_eq!(config.default_agent_id, "release-bot");
+        )
+        .expect(&format!("case={case}: save config"));
+        let config = AppConfig::load_with_home(Some(dir.path().to_path_buf()))
+            .expect(&format!("case={case}: load config"));
+        assert_eq!(config.default_agent_id, expected, "case={case}");
+    }
 }
 
 #[test]
@@ -952,109 +938,66 @@ fn runtime_config_surface_reports_inherited_protocol_endpoint_credential() {
 }
 
 #[test]
-fn provider_chain_preserves_effective_order_and_deduplicates() {
-    let fixture = test_app_config(
-        "openai/gpt-5.4",
-        &[
+fn provider_chain_contract() {
+    let openai = "openai@default/gpt-5.4";
+    let anthropic = "anthropic@default/claude-sonnet-4-6";
+    let codex = "openai-codex@default/gpt-5.4";
+    let mini = "openai@default/gpt-5.4-mini";
+    for (case, default, fallbacks, model_override, disable_fallback, expected) in [
+        (
+            "order_and_deduplication",
             "openai/gpt-5.4",
-            "anthropic/claude-sonnet-4-6",
-            "openai-codex/gpt-5.4",
-            "anthropic/claude-sonnet-4-6",
-        ],
-    );
-
-    let chain = fixture
-        .config
-        .provider_chain()
-        .into_iter()
-        .map(|model| model.as_string())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        chain,
-        vec![
-            "openai@default/gpt-5.4",
-            "anthropic@default/claude-sonnet-4-6",
-            "openai-codex@default/gpt-5.4",
-        ]
-    );
-}
-
-#[test]
-fn provider_chain_returns_only_effective_model_when_fallback_disabled() {
-    let mut fixture = test_app_config(
-        "openai@default/gpt-5.4",
-        &[
-            "anthropic@default/claude-sonnet-4-6",
-            "openai-codex@default/gpt-5.4",
-        ],
-    );
-    fixture
-        .config
-        .stored_config
-        .runtime
-        .disable_provider_fallback = Some(true);
-    fixture.config.disable_provider_fallback = true;
-
-    let chain = fixture
-        .config
-        .provider_chain()
-        .into_iter()
-        .map(|model| model.as_string())
-        .collect::<Vec<_>>();
-
-    assert_eq!(chain, vec!["openai@default/gpt-5.4"]);
-}
-
-#[test]
-fn provider_chain_with_override_follows_fallbacks_without_runtime_default() {
-    let fixture = test_app_config(
-        "anthropic@default/claude-sonnet-4-6",
-        &[
-            "openai@default/gpt-5.4",
-            "anthropic@default/claude-sonnet-4-6",
-        ],
-    );
-
-    let override_model = route_ref("openai@default/gpt-5.4-mini");
-    let chain = fixture
-        .config
-        .provider_chain_with_override(Some(&override_model))
-        .into_iter()
-        .map(|model| model.as_string())
-        .collect::<Vec<_>>();
-
-    assert_eq!(
-        chain,
-        vec![
-            "openai@default/gpt-5.4-mini",
-            "openai@default/gpt-5.4",
-            "anthropic@default/claude-sonnet-4-6",
-        ]
-    );
-}
-
-#[test]
-fn provider_chain_with_override_returns_only_override_when_fallback_disabled() {
-    let mut fixture = test_app_config(
-        "anthropic@default/claude-sonnet-4-6",
-        &["openai@default/gpt-5.4", "openai-codex@default/gpt-5.4"],
-    );
-    fixture
-        .config
-        .stored_config
-        .runtime
-        .disable_provider_fallback = Some(true);
-    fixture.config.disable_provider_fallback = true;
-
-    let override_model = route_ref("openai/gpt-5.4-mini");
-    let chain = fixture
-        .config
-        .provider_chain_with_override(Some(&override_model))
-        .into_iter()
-        .map(|model| model.as_string())
-        .collect::<Vec<_>>();
-
-    assert_eq!(chain, vec!["openai@default/gpt-5.4-mini"]);
+            &[
+                "openai/gpt-5.4",
+                "anthropic/claude-sonnet-4-6",
+                "openai-codex/gpt-5.4",
+                "anthropic/claude-sonnet-4-6",
+            ][..],
+            None,
+            false,
+            &[openai, anthropic, codex][..],
+        ),
+        (
+            "fallback_disabled",
+            openai,
+            &[anthropic, codex],
+            None,
+            true,
+            &[openai],
+        ),
+        (
+            "override_follows_fallbacks_without_runtime_default",
+            anthropic,
+            &[openai, anthropic],
+            Some(mini),
+            false,
+            &[mini, openai, anthropic],
+        ),
+        (
+            "override_with_fallback_disabled",
+            anthropic,
+            &[openai, codex],
+            Some("openai/gpt-5.4-mini"),
+            true,
+            &[mini],
+        ),
+    ] {
+        let mut fixture = test_app_config(default, fallbacks);
+        fixture
+            .config
+            .stored_config
+            .runtime
+            .disable_provider_fallback = disable_fallback.then_some(true);
+        fixture.config.disable_provider_fallback = disable_fallback;
+        let chain = match model_override {
+            Some(model) => fixture
+                .config
+                .provider_chain_with_override(Some(&route_ref(model))),
+            None => fixture.config.provider_chain(),
+        };
+        let chain: Vec<_> = chain.into_iter().map(|model| model.as_string()).collect();
+        assert_eq!(chain, expected, "case={case}");
+    }
 }
 
 #[test]
@@ -1454,293 +1397,284 @@ fn load_persisted_config_materializes_plan_endpoint_alias() {
 }
 
 #[test]
-fn runtime_model_catalog_deepseek_responses_search_is_model_specific() {
-    let mut fixture = test_app_config("deepseek/deepseek-v4-pro", &[]);
-    let built_ins = built_in_provider_registry_with_settings(&HashMap::new()).unwrap();
+fn runtime_model_catalog_deepseek_responses_search_contract() {
+    enum Setup {
+        Metadata,
+        DefaultUrl {
+            configured: &'static str,
+            responses: &'static str,
+        },
+        PrivateEndpoint,
+    }
+
     let deepseek = ProviderId::parse("deepseek").unwrap();
-    let mut runtime = built_ins.get(&deepseek).unwrap().clone();
-    runtime.credential = Some("test-deepseek-key".into());
-    fixture.config.providers.insert(deepseek, runtime);
-    let catalog = RuntimeModelCatalog::from_config(&fixture.config);
-    for model in [
-        "deepseek-v4-pro",
-        "deepseek-flash",
-        "deepseek-v4-flash",
-        "deepseek-v3.2",
+    let pro = "deepseek-v4-pro";
+    let official = "https://api.deepseek.com/v1";
+    let private = "https://private.example/v1";
+    let private_endpoint = "https://private.example/deepseek/v1";
+    let default_url = |configured, responses| Setup::DefaultUrl {
+        configured,
+        responses,
+    };
+    let context = ContextConfig::default();
+    for (case, model, setup, supports_search) in [
+        ("v4_pro", pro, Setup::Metadata, true),
+        ("flash", "deepseek-flash", Setup::Metadata, false),
+        ("v4_flash", "deepseek-v4-flash", Setup::Metadata, false),
+        ("v3_2", "deepseek-v3.2", Setup::Metadata, false),
+        (
+            "official_anthropic_url",
+            pro,
+            default_url("https://api.deepseek.com/anthropic", official),
+            true,
+        ),
+        (
+            "official_responses_trailing_slash",
+            pro,
+            default_url("https://api.deepseek.com/v1/", official),
+            true,
+        ),
+        (
+            "private_anthropic_url",
+            pro,
+            default_url("https://private.example/anthropic", private),
+            false,
+        ),
+        (
+            "private_responses_url",
+            pro,
+            default_url(private, private),
+            false,
+        ),
+        (
+            "lookalike_hostname",
+            pro,
+            default_url(
+                "https://api.deepseek.com.private.example/anthropic",
+                "https://api.deepseek.com.private.example/v1",
+            ),
+            false,
+        ),
+        ("private_endpoint_plan", pro, Setup::PrivateEndpoint, false),
     ] {
-        // Metadata resolution covers unknown/new model IDs without requiring catalog entries.
-        let metadata = catalog
-            .resolve_explicit_model_metadata(
-                &ContextConfig::default(),
-                &route_ref(&format!("deepseek@responses/{model}")),
+        let mut fixture = test_app_config("deepseek/deepseek-v4-pro", &[]);
+        let settings = match setup {
+            Setup::DefaultUrl { configured, .. } => {
+                HashMap::from([("HOLON_DEEPSEEK_BASE_URL".into(), configured.into())])
+            }
+            _ => HashMap::new(),
+        };
+        let built_ins = built_in_provider_registry_with_settings(&settings)
+            .expect(&format!("case={case}: build provider registry"));
+        let mut runtime = built_ins[&deepseek].clone();
+        if matches!(setup, Setup::PrivateEndpoint) {
+            let responses = ProviderEndpointId::parse("responses").unwrap();
+            let mut stored_config = HolonConfigFile::default();
+            stored_config.providers.insert(
+                deepseek.clone(),
+                ProviderConfigFile {
+                    transport: runtime.transport,
+                    base_url: runtime.base_url,
+                    auth: runtime.auth,
+                    endpoints: BTreeMap::from([(
+                        responses.clone(),
+                        ProviderEndpointConfigFile {
+                            transport: Some(ProviderTransportKind::OpenAiResponses),
+                            base_url: Some(private_endpoint.into()),
+                            ..Default::default()
+                        },
+                    )]),
+                    plans: BTreeMap::from([(
+                        "private".into(),
+                        ProviderPlanConfigFile {
+                            endpoint: Some(responses.clone()),
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            );
+            fixture.config.providers = super::resolve_provider_registry(
+                &stored_config,
+                &settings,
+                &CredentialStoreFile::default(),
             )
-            .unwrap();
-        let supports_search = model == "deepseek-v4-pro";
+            .expect(&format!("case={case}: resolve private provider registry"));
+            assert!(
+                fixture.config.providers[&deepseek]
+                    .builtin_web_search
+                    .as_ref()
+                    .is_some_and(|search| search.enabled),
+                "case={case}: built-in default must keep search"
+            );
+            let alias = fixture
+                .config
+                .providers
+                .get_mut(&ProviderId::parse("deepseek-private").unwrap())
+                .expect(&format!("case={case}: private provider alias"));
+            alias.credential = Some("test-deepseek-key".into());
+            assert_eq!(
+                alias.route_provider, deepseek,
+                "case={case}: alias provider"
+            );
+            assert_eq!(
+                alias.route_endpoint, responses,
+                "case={case}: alias endpoint"
+            );
+            assert!(
+                alias.builtin_web_search.is_none(),
+                "case={case}: alias must not advertise search"
+            );
+        } else {
+            if let Setup::DefaultUrl { configured, .. } = setup {
+                assert_eq!(runtime.base_url, configured, "case={case}: default URL");
+            }
+            runtime.credential = Some("test-deepseek-key".into());
+            fixture.config.providers.insert(deepseek.clone(), runtime);
+        }
+
+        let catalog = RuntimeModelCatalog::from_config(&fixture.config);
+        let model_route = route_ref(&format!("deepseek@responses/{model}"));
+        let metadata;
+        let route;
+        let provider_config = match setup {
+            Setup::Metadata => {
+                // Metadata resolution covers unknown/new model IDs without catalog entries.
+                metadata = catalog
+                    .resolve_explicit_model_metadata(&context, &model_route)
+                    .expect(&format!("case={case}: resolve metadata"));
+                &metadata.endpoint.runtime_config
+            }
+            Setup::DefaultUrl { .. } | Setup::PrivateEndpoint => {
+                route = catalog
+                    .resolve_explicit_model_route(
+                        &context,
+                        &model_route,
+                        ModelRouteCapability::Turn,
+                    )
+                    .expect(&format!("case={case}: resolve turn route"));
+                let expected_url = match setup {
+                    Setup::DefaultUrl { responses, .. } => responses,
+                    _ => private_endpoint,
+                };
+                assert_eq!(
+                    route.provider_config().base_url,
+                    expected_url,
+                    "case={case}: Responses URL"
+                );
+                route.provider_config()
+            }
+        };
         assert_eq!(
-            metadata
-                .endpoint
-                .runtime_config
-                .builtin_web_search
-                .is_some(),
+            provider_config.builtin_web_search.is_some(),
             supports_search,
-            "{model} must only advertise documented Responses search"
+            "case={case}: search advertised"
         );
         let provider = crate::provider::OpenAiProvider::from_runtime_config(
-            &metadata.endpoint.runtime_config,
+            provider_config,
             model,
             1_024,
             &fixture.config.home_dir,
         )
-        .unwrap();
+        .expect(&format!("case={case}: construct provider"));
         assert_eq!(
             crate::provider::AgentProvider::builtin_web_search(&provider).is_some(),
             supports_search,
-            "{model} provider must preserve the model-specific search contract"
+            "case={case}: provider search capability"
         );
     }
 }
 
 #[test]
-fn runtime_model_catalog_deepseek_responses_search_respects_default_url_override() {
-    let deepseek = ProviderId::parse("deepseek").unwrap();
-    for (base_url, expected_responses_url, supports_search) in [
+fn default_provider_ready_contract() {
+    enum Setup {
+        Unchanged,
+        CodingEndpoint,
+        CredentialFree,
+    }
+
+    for (case, default, setup, expected) in [
         (
-            "https://api.deepseek.com/anthropic",
-            "https://api.deepseek.com/v1",
+            "configured_credential",
+            "openai/gpt-4o",
+            Setup::Unchanged,
             true,
         ),
         (
-            "https://api.deepseek.com/v1/",
-            "https://api.deepseek.com/v1",
+            "selected_endpoint",
+            "openai@coding/gpt-4o",
+            Setup::CodingEndpoint,
             true,
         ),
         (
-            "https://private.example/anthropic",
-            "https://private.example/v1",
-            false,
+            "credential_source_none",
+            "vllm/test-model",
+            Setup::CredentialFree,
+            true,
         ),
         (
-            "https://private.example/v1",
-            "https://private.example/v1",
-            false,
-        ),
-        (
-            "https://api.deepseek.com.private.example/anthropic",
-            "https://api.deepseek.com.private.example/v1",
+            "missing_provider",
+            "nonexistent/model",
+            Setup::Unchanged,
             false,
         ),
     ] {
-        let mut fixture = test_app_config("deepseek/deepseek-v4-pro", &[]);
-        let settings = HashMap::from([("HOLON_DEEPSEEK_BASE_URL".into(), base_url.into())]);
-        let built_ins = built_in_provider_registry_with_settings(&settings).unwrap();
-        let mut runtime = built_ins.get(&deepseek).unwrap().clone();
-        assert_eq!(runtime.base_url, base_url);
-        runtime.credential = Some("test-deepseek-key".into());
-        fixture.config.providers.insert(deepseek.clone(), runtime);
-        let catalog = RuntimeModelCatalog::from_config(&fixture.config);
-        let route = catalog
-            .resolve_explicit_model_route(
-                &ContextConfig::default(),
-                &route_ref("deepseek@responses/deepseek-v4-pro"),
-                ModelRouteCapability::Turn,
-            )
-            .unwrap();
-        assert_eq!(route.provider_config().base_url, expected_responses_url);
+        let mut fixture = test_app_config(default, &[]);
+        let providers = &mut fixture.config.providers;
+        let openai = ProviderId::openai();
+        match setup {
+            Setup::Unchanged => {}
+            Setup::CodingEndpoint => {
+                let base = providers
+                    .get_mut(&openai)
+                    .expect(&format!("case={case}: OpenAI fixture provider"));
+                base.credential = None;
+                let coding = ProviderId::parse("openai-coding").unwrap();
+                let runtime = ProviderRuntimeConfig {
+                    id: coding.clone(),
+                    route_endpoint: ProviderEndpointId::parse("coding").unwrap(),
+                    transport: ProviderTransportKind::OpenAiResponses,
+                    base_url: "https://coding.example/v1".into(),
+                    auth: ProviderAuthConfig {
+                        env: Some("OPENAI_CODING_API_KEY".into()),
+                        ..base.auth.clone()
+                    },
+                    credential: Some("coding-key".into()),
+                    builtin_web_search: None,
+                    ..base.clone()
+                };
+                providers.insert(coding, runtime);
+            }
+            Setup::CredentialFree => {
+                let vllm = ProviderId::parse("vllm").unwrap();
+                providers.insert(
+                    vllm.clone(),
+                    ProviderRuntimeConfig {
+                        id: vllm.clone(),
+                        route_provider: vllm,
+                        route_endpoint: ProviderEndpointId::default_endpoint(),
+                        transport: ProviderTransportKind::OpenAiChatCompletions,
+                        base_url: "http://127.0.0.1:8000/v1".into(),
+                        auth: ProviderAuthConfig {
+                            source: CredentialSource::None,
+                            kind: CredentialKind::None,
+                            env: None,
+                            profile: None,
+                            external: None,
+                            client_id: None,
+                        },
+                        credential: None,
+                        builtin_web_search: None,
+                        ..providers[&openai].clone()
+                    },
+                );
+            }
+        }
         assert_eq!(
-            route.provider_config().builtin_web_search.is_some(),
-            supports_search,
-            "search must stay isolated for default URL {base_url}"
-        );
-        let provider = crate::provider::OpenAiProvider::from_runtime_config(
-            route.provider_config(),
-            "deepseek-v4-pro",
-            1_024,
-            &fixture.config.home_dir,
-        )
-        .unwrap();
-        assert_eq!(
-            crate::provider::AgentProvider::builtin_web_search(&provider).is_some(),
-            supports_search,
-            "provider must preserve search isolation for default URL {base_url}"
+            fixture.config.default_provider_ready(),
+            expected,
+            "case={case}"
         );
     }
-}
-
-#[test]
-fn runtime_model_catalog_deepseek_responses_search_respects_private_endpoint_override() {
-    let mut fixture = test_app_config("deepseek/deepseek-v4-pro", &[]);
-    let deepseek = ProviderId::parse("deepseek").unwrap();
-    let responses = ProviderEndpointId::parse("responses").unwrap();
-    let built_ins = built_in_provider_registry_with_settings(&HashMap::new()).unwrap();
-    let runtime = built_ins.get(&deepseek).unwrap();
-    let mut stored_config = HolonConfigFile::default();
-    stored_config.providers.insert(
-        deepseek.clone(),
-        ProviderConfigFile {
-            discovery: None,
-            transport: runtime.transport,
-            base_url: runtime.base_url.clone(),
-            auth: runtime.auth.clone(),
-            endpoints: BTreeMap::from([(
-                responses.clone(),
-                ProviderEndpointConfigFile {
-                    discovery: None,
-                    transport: Some(ProviderTransportKind::OpenAiResponses),
-                    base_url: Some("https://private.example/deepseek/v1".into()),
-                    ..Default::default()
-                },
-            )]),
-            plans: BTreeMap::from([(
-                "private".into(),
-                ProviderPlanConfigFile {
-                    endpoint: Some(responses.clone()),
-                },
-            )]),
-            ..Default::default()
-        },
-    );
-    fixture.config.providers = super::resolve_provider_registry(
-        &stored_config,
-        &HashMap::new(),
-        &CredentialStoreFile::default(),
-    )
-    .unwrap();
-    assert!(
-        fixture.config.providers[&deepseek]
-            .builtin_web_search
-            .as_ref()
-            .unwrap()
-            .enabled
-    );
-    let private = fixture
-        .config
-        .providers
-        .get_mut(&ProviderId::parse("deepseek-private").unwrap())
-        .unwrap();
-    private.credential = Some("test-deepseek-key".into());
-    assert_eq!(private.route_provider, deepseek);
-    assert_eq!(private.route_endpoint, responses);
-    assert!(private.builtin_web_search.is_none());
-
-    let catalog = RuntimeModelCatalog::from_config(&fixture.config);
-    let route = catalog
-        .resolve_explicit_model_route(
-            &ContextConfig::default(),
-            &route_ref("deepseek@responses/deepseek-v4-pro"),
-            ModelRouteCapability::Turn,
-        )
-        .unwrap();
-    assert_eq!(
-        route.provider_config().base_url,
-        "https://private.example/deepseek/v1"
-    );
-    assert!(route.provider_config().builtin_web_search.is_none());
-    let provider = crate::provider::OpenAiProvider::from_runtime_config(
-        route.provider_config(),
-        "deepseek-v4-pro",
-        1_024,
-        &fixture.config.home_dir,
-    )
-    .unwrap();
-    assert!(crate::provider::AgentProvider::builtin_web_search(&provider).is_none());
-}
-
-#[test]
-fn default_provider_ready_with_configured_credential() {
-    let fixture = test_app_config("openai/gpt-4o", &[]);
-    assert!(
-        fixture.config.default_provider_ready(),
-        "openai with a configured credential should be ready"
-    );
-}
-
-#[test]
-fn default_provider_ready_matches_the_selected_endpoint() {
-    let mut fixture = test_app_config("openai@coding/gpt-4o", &[]);
-    let openai = ProviderId::openai();
-    let default_provider = fixture.config.providers.get_mut(&openai).unwrap();
-    default_provider.credential = None;
-
-    let coding_alias = ProviderId::parse("openai-coding").unwrap();
-    fixture.config.providers.insert(
-        coding_alias.clone(),
-        ProviderRuntimeConfig {
-            headers: Default::default(),
-            id: coding_alias,
-            route_provider: openai,
-            route_endpoint: ProviderEndpointId::parse("coding").unwrap(),
-            transport: ProviderTransportKind::OpenAiResponses,
-            base_url: "https://coding.example/v1".into(),
-            auth: ProviderAuthConfig {
-                source: CredentialSource::Env,
-                kind: CredentialKind::ApiKey,
-                env: Some("OPENAI_CODING_API_KEY".into()),
-                profile: None,
-                external: None,
-                client_id: None,
-            },
-            credential: Some("coding-key".into()),
-            credential_store_path: None,
-            codex_home: None,
-            originator: None,
-            reasoning_effort: None,
-            context_management: Default::default(),
-            builtin_web_search: None,
-        },
-    );
-
-    assert!(
-        fixture.config.default_provider_ready(),
-        "the selected coding endpoint credential should determine readiness"
-    );
-}
-
-#[test]
-fn default_provider_ready_for_credential_source_none() {
-    let mut fixture = test_app_config("openai/gpt-4o", &[]);
-    // Simulate a local provider (e.g. vllm) with CredentialSource::None.
-    let vllm = ProviderId::parse("vllm").unwrap();
-    fixture.config.providers.insert(
-        vllm.clone(),
-        ProviderRuntimeConfig {
-            headers: Default::default(),
-            id: vllm.clone(),
-            route_provider: vllm.clone(),
-            route_endpoint: ProviderEndpointId::default_endpoint(),
-            transport: ProviderTransportKind::OpenAiChatCompletions,
-            base_url: "http://127.0.0.1:8000/v1".into(),
-            auth: ProviderAuthConfig {
-                source: CredentialSource::None,
-                kind: CredentialKind::None,
-                env: None,
-                profile: None,
-                external: None,
-                client_id: None,
-            },
-            credential: None,
-            credential_store_path: None,
-            codex_home: None,
-            originator: None,
-            reasoning_effort: None,
-            context_management: Default::default(),
-            builtin_web_search: None,
-        },
-    );
-    fixture.config.default_model = route_ref("vllm/test-model");
-    assert!(
-        fixture.config.default_provider_ready(),
-        "explicitly credential-free providers should be considered ready"
-    );
-}
-
-#[test]
-fn default_provider_ready_false_when_provider_missing() {
-    let mut fixture = test_app_config("openai/gpt-4o", &[]);
-    fixture.config.default_model = route_ref("nonexistent/model");
-    assert!(
-        !fixture.config.default_provider_ready(),
-        "missing provider should not be ready"
-    );
 }
 
 #[test]
@@ -1779,38 +1713,29 @@ fn diagnostics_writer_config_resolves_runtime_values() {
 
 #[test]
 fn diagnostics_writer_config_rejects_invalid_values() {
-    let config: HolonConfigFile = serde_json::from_value(json!({
-        "runtime": {
-            "diagnostics": {
-                "sample_rate_permyriad": 10001
-            }
-        }
-    }))
-    .unwrap();
-
-    let error = super::resolve_diagnostics_writer_config(&config).unwrap_err();
-
-    assert!(error
-        .to_string()
-        .contains("diagnostics sample rate must not exceed 10000 permyriad"));
-}
-
-#[test]
-fn diagnostics_writer_config_rejects_out_of_range_retention_age() {
-    let config: HolonConfigFile = serde_json::from_value(json!({
-        "runtime": {
-            "diagnostics": {
-                "retention_age_days": u64::MAX
-            }
-        }
-    }))
-    .unwrap();
-
-    let error = super::resolve_diagnostics_writer_config(&config).unwrap_err();
-
-    assert!(error
-        .to_string()
-        .contains("diagnostics retention age is out of range"));
+    for (case, diagnostics, expected) in [
+        (
+            "sample_rate_above_maximum",
+            json!({"sample_rate_permyriad": 10001}),
+            "diagnostics sample rate must not exceed 10000 permyriad",
+        ),
+        (
+            "retention_age_out_of_range",
+            json!({"retention_age_days": u64::MAX}),
+            "diagnostics retention age is out of range",
+        ),
+    ] {
+        let config: HolonConfigFile =
+            serde_json::from_value(json!({"runtime": {"diagnostics": diagnostics}}))
+                .expect(&format!("case={case}: deserialize config"));
+        let error = super::resolve_diagnostics_writer_config(&config).expect_err(&format!(
+            "case={case}: invalid writer config should be rejected"
+        ));
+        assert!(
+            error.to_string().contains(expected),
+            "case={case}: expected {expected:?}, got {error:#}"
+        );
+    }
 }
 
 #[test]
