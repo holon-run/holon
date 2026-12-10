@@ -20,7 +20,11 @@ const MODEL_CATALOG_STORE = "modelCatalog";
 const BRIEFS_STORE = "briefs";
 const SNAPSHOTS_STORE = "snapshots";
 const AGENT_PRESENTATIONS_STORE = "agentPresentations";
-const CACHE_TIMEOUT_MS = 500;
+// Keep in sync with the SDK readCache limit (1500ms in
+// packages/conversation-sdk/src/controller.ts): open and transaction budgets
+// match the bound the session controller already applies to cache reads, so a
+// slow IndexedDB never blocks network recovery.
+const CACHE_TIMEOUT_MS = 1500;
 export const CONVERSATION_CACHE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 export const CONVERSATION_CACHE_MAX_BYTES = 20 * 1024 * 1024;
 export const CONVERSATION_CACHE_MAX_ENTRIES = 500;
@@ -65,7 +69,7 @@ let database: IDBDatabase | null = null;
 function openDB(): Promise<IDBDatabase | null> {
   if (dbPromise) return dbPromise;
 
-  dbPromise = new Promise<IDBDatabase | null>((resolve) => {
+  const attempt = new Promise<IDBDatabase | null>((resolve) => {
     if (typeof indexedDB === "undefined") {
       resolve(null);
       return;
@@ -122,8 +126,16 @@ function openDB(): Promise<IDBDatabase | null> {
     };
     request.onerror = () => finish(null);
   });
+  // A failed attempt (timeout, error, blocked upgrade) must not disable this
+  // page's cache permanently: drop the memoized promise once it resolves to
+  // null so the next cache operation retries the open. A success that arrives
+  // after the attempt already gave up is closed by finish().
+  dbPromise = attempt;
+  void attempt.then((db) => {
+    if (!db && dbPromise === attempt) dbPromise = null;
+  });
 
-  return dbPromise;
+  return attempt;
 }
 
 function runRequest<T>(
