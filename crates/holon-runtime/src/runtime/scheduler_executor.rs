@@ -1171,6 +1171,9 @@ impl<'a> SchedulerDecisionExecutor<'a> {
 
     async fn poll_inner(&self, waiting: &mut WaitingReplyQueue) -> Result<RunLoopPoll> {
         let started_at = std::time::Instant::now();
+        if self.runtime.task_worktree_admission_closed()? {
+            return Ok(RunLoopPoll::Shutdown);
+        }
         self.reconcile_stale_run_projection(StaleRunProjectionBoundary::RunLoopPoll)
             .await?;
         self.runtime.reconcile_context_budget_stops().await?;
@@ -2231,6 +2234,12 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             let agent_id = candidate.message.agent_id.clone();
             {
                 let mut guard = planning_guard;
+                // This is the last admission check under the scheduler's
+                // mutation reservation. The original loop remains in the
+                // retirement fleet until any admitted run has finished.
+                if self.runtime.task_worktree_admission_closed()? {
+                    return Ok(PrepareMessageOutcome::Poll(RunLoopPoll::Shutdown));
+                }
                 if self.runtime.inner.shutdown_requested.load(Ordering::SeqCst) {
                     drop(guard);
                     return Ok(PrepareMessageOutcome::Poll(self.shutdown().await?));

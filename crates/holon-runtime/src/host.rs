@@ -8131,6 +8131,7 @@ impl RuntimeHost {
                 )
                 .into());
             }
+            self.ensure_task_worktree_activation_open(agent_id, identity.incarnation)?;
             {
                 let registry = self
                     .wait_for_runtime_operation(request_cancelled, self.inner.runtimes.read())
@@ -8198,6 +8199,7 @@ impl RuntimeHost {
                 )
                 .into());
             }
+            self.ensure_task_worktree_activation_open(agent_id, identity.incarnation)?;
             if let Some(entry) = registry.agents.get(agent_id) {
                 if entry.accepts_activation(reason) {
                     if expected_incarnation
@@ -10141,6 +10143,24 @@ impl RuntimeHost {
                     "original_cwd": seed.original_cwd,
                     "original_branch": seed.original_branch,
                 });
+                if matches!(
+                    task.recovery.as_ref(),
+                    Some(
+                        crate::types::TaskRecoverySpec::ChildAgentTask {
+                            lifecycle_disposition:
+                                crate::types::AgentLifecycleDisposition::DeleteOnTerminal,
+                            ..
+                        } | crate::types::TaskRecoverySpec::AgentInvocation {
+                            lifecycle_disposition:
+                                crate::types::AgentLifecycleDisposition::DeleteOnTerminal,
+                            ..
+                        }
+                    )
+                ) {
+                    task_detail["worktree"]["generation"] = child_runtime
+                        .bind_new_task_worktree_generation(&task.id, &seed)
+                        .await?;
+                }
             }
 
             let mut message = crate::types::MessageEnvelope::new(
@@ -12859,6 +12879,29 @@ fn build_agent_tree_node(
 }
 
 impl RuntimeHostBridge {
+    pub(crate) async fn drain_task_worktree_child(
+        &self,
+        child_id: &str,
+        child_incarnation: u64,
+    ) -> Result<bool> {
+        self.host()?
+            .drain_task_worktree_child(child_id, child_incarnation)
+            .await
+    }
+
+    pub(crate) fn reserve_task_worktree_cleanup_lease(
+        &self,
+        execution_root_id: &str,
+        expected_occupancy: Option<&WorkspaceOccupancyRecord>,
+        handoff: impl FnOnce() -> Result<()>,
+    ) -> Result<WorkspaceCleanupLeaseGuard> {
+        self.host()?.inner.registry.reserve_workspace_cleanup_lease(
+            execution_root_id,
+            expected_occupancy,
+            handoff,
+        )
+    }
+
     #[cfg(all(test, holon_lib_test_shard = "a"))]
     pub(crate) fn observe_acp(
         &self,

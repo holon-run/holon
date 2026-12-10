@@ -338,6 +338,17 @@ impl RuntimeRegistry {
         &self,
         execution_root_id: &str,
     ) -> Result<WorkspaceCleanupLeaseGuard> {
+        self.reserve_workspace_cleanup_lease(execution_root_id, None, || Ok(()))
+    }
+
+    /// Matches the occupancy snapshot and performs the durable handoff while
+    /// admission to this execution root is excluded.
+    pub(crate) fn reserve_workspace_cleanup_lease(
+        &self,
+        execution_root_id: &str,
+        expected_occupancy: Option<&WorkspaceOccupancyRecord>,
+        handoff: impl FnOnce() -> Result<()>,
+    ) -> Result<WorkspaceCleanupLeaseGuard> {
         let mut cleanup_leases = self
             .inner
             .workspace_cleanup_leases
@@ -349,10 +360,8 @@ impl RuntimeRegistry {
                 execution_root_id
             ));
         }
-        if !self
-            .active_workspace_occupancies_for_root(execution_root_id)?
-            .is_empty()
-        {
+        let active = self.active_workspace_occupancies_for_root(execution_root_id)?;
+        if !active.iter().eq(expected_occupancy) {
             return Err(crate::types::deletion_failure::mark_ownership_unresolved(
                 anyhow!(
                     "execution root {} still has active occupancy",
@@ -360,6 +369,7 @@ impl RuntimeRegistry {
                 ),
             ));
         }
+        handoff()?;
         cleanup_leases.insert(execution_root_id.to_string());
         Ok(WorkspaceCleanupLeaseGuard {
             registry: self.clone(),
@@ -783,6 +793,45 @@ mod tests {
             .err()
             .expect("active occupancy should block cleanup lease");
         assert!(error.to_string().contains("still has active occupancy"));
+    }
+
+    #[test]
+    fn task_worktree_handoff_requires_the_exact_occupancy_and_reserves_the_root() {
+        let (_home, registry) = test_registry();
+        let original = registry
+            .acquire_workspace_occupancy(
+                WS_ID,
+                ROOT_ID,
+                "child",
+                WorkspaceAccessMode::ExclusiveWrite,
+            )
+            .unwrap()
+            .unwrap();
+        let mut stale = original.clone();
+        stale.occupancy_id = "different-occupancy".to_owned();
+        assert!(registry
+            .reserve_workspace_cleanup_lease(ROOT_ID, Some(&stale), || {
+                panic!("a stale snapshot must not reach the handoff")
+            })
+            .is_err());
+        assert!(registry
+            .reserve_workspace_cleanup_lease(ROOT_ID, Some(&original), || {
+                anyhow::bail!("durable handoff rejected")
+            })
+            .is_err());
+        let lease = registry
+            .reserve_workspace_cleanup_lease(ROOT_ID, Some(&original), || {
+                registry.release_workspace_occupancy(&original.occupancy_id)?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(registry
+            .acquire_workspace_occupancy(WS_ID, ROOT_ID, "other", WorkspaceAccessMode::SharedRead)
+            .is_err());
+        drop(lease);
+        assert!(registry
+            .acquire_workspace_occupancy(WS_ID, ROOT_ID, "other", WorkspaceAccessMode::SharedRead)
+            .is_ok());
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub(crate) struct FrozenWorktreeCleanup {
     execution: EffectiveExecution,
     repo_root: PathBuf,
     audits: Vec<AuditEvent>,
+    require_merged_branch: bool,
 }
 pub(in crate::runtime) struct ObservedOriginalControlCleanup {
     pub(in crate::runtime) cleanup: TaskOwnedWorktreeCleanup,
@@ -18,7 +19,7 @@ pub(crate) struct ObservedWorktreeCleanup {
     pub(crate) audits: Vec<AuditEvent>,
 }
 
-pub(super) fn original_task_deletion_fenced(
+pub(in crate::runtime) fn original_task_deletion_fenced(
     runtime: &RuntimeHandle,
     task_id: &str,
 ) -> Result<bool> {
@@ -86,6 +87,7 @@ impl FrozenWorktreeCleanup {
             execution,
             repo_root,
             audits: Vec::new(),
+            require_merged_branch: false,
         })
     }
     async fn git(
@@ -143,10 +145,47 @@ pub(super) async fn cleanup_original_control_metadata(
     metadata: &mut serde_json::Value,
     reason: &str,
 ) -> Result<ObservedOriginalControlCleanup> {
+    observe_original_control_cleanup(
+        runtime,
+        runtime.workspace_root(),
+        task_id,
+        metadata,
+        reason,
+        false,
+    )
+    .await
+}
+
+pub(in crate::runtime) async fn cleanup_fenced_original_control_metadata(
+    runtime: &RuntimeHandle,
+    origin: PathBuf,
+    task_id: &str,
+    metadata: &mut serde_json::Value,
+) -> Result<ObservedOriginalControlCleanup> {
+    observe_original_control_cleanup(
+        runtime,
+        origin,
+        task_id,
+        metadata,
+        "terminal_task_result",
+        true,
+    )
+    .await
+}
+
+async fn observe_original_control_cleanup(
+    runtime: &RuntimeHandle,
+    origin: PathBuf,
+    task_id: &str,
+    metadata: &mut serde_json::Value,
+    reason: &str,
+    require_merged_branch: bool,
+) -> Result<ObservedOriginalControlCleanup> {
     let execution = runtime
         .effective_execution(ExecutionScopeKind::AgentTurn)
         .await?;
-    let mut frozen = FrozenWorktreeCleanup::new(execution, runtime.workspace_root())?;
+    let mut frozen = FrozenWorktreeCleanup::new(execution, origin)?;
+    frozen.require_merged_branch = require_merged_branch;
     let cleanup = cleanup_metadata(&mut frozen, task_id, metadata, reason).await?;
     Ok(ObservedOriginalControlCleanup {
         cleanup,
@@ -248,11 +287,16 @@ impl FrozenWorktreeCleanup {
                 branch_delete_error: None,
             });
         }
+        let delete_flag = if self.require_merged_branch {
+            "-d"
+        } else {
+            "-D"
+        };
         match self
             .git(
                 &repo,
-                &["branch", "-D", &artifact.worktree_branch],
-                "git branch -D failed",
+                &["branch", delete_flag, "--", &artifact.worktree_branch],
+                "git branch deletion failed",
                 ProcessPurpose::InternalGit,
             )
             .await

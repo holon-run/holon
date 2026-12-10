@@ -1,7 +1,7 @@
 use super::{state_mutation::RuntimeMutation, task_state_reducer, *};
 use std::ffi::OsString;
 #[path = "worktree_cleanup.rs"]
-mod cleanup;
+pub(super) mod cleanup;
 #[cfg(test)]
 pub(crate) use cleanup::cleanup_completion_worktree_for_test;
 pub(crate) use cleanup::{cleanup_frozen_worktree, FrozenWorktreeCleanup, ObservedWorktreeCleanup};
@@ -48,6 +48,21 @@ struct TaskOwnedWorktreeRemoveOutcome {
     branch_deleted: bool,
     branch_delete_error: Option<String>,
 }
+
+/// Creation-time evidence for automatic completion cleanup. Git can reuse
+/// the same administrative path when a checkout at the same path is recreated.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct TaskWorktreeGeneration {
+    pub(crate) parent_task_id: String,
+    pub(crate) child_id: String,
+    pub(crate) child_incarnation: u64,
+    pub(crate) execution_root_id: String,
+    pub(crate) registered_at: chrono::DateTime<chrono::Utc>,
+    pub(crate) git_dir: PathBuf,
+    pub(crate) nonce: uuid::Uuid,
+}
+
+const TASK_WORKTREE_GENERATION_MARKER: &str = "holon-task-worktree-generation";
 
 impl RuntimeHandle {
     async fn ensure_managed_worktrees_supported(&self, surface: &str) -> Result<()> {
@@ -283,6 +298,155 @@ impl RuntimeHandle {
             })?;
 
         Ok(())
+    }
+
+    /// Called only by the spawn that just created and registered this checkout,
+    /// before the child prompt is enqueued. Never reconstruct this from a task path.
+    pub(crate) async fn bind_new_task_worktree_generation(
+        &self,
+        task_id: &str,
+        seed: &ManagedWorktreeSeed,
+    ) -> Result<serde_json::Value> {
+        let active = self
+            .agent_state()
+            .await?
+            .active_workspace_entry
+            .context("new task worktree has no active projection")?;
+        let entry = self
+            .inner
+            .runtime_db
+            .execution_root_entries()
+            .get(&active.execution_root_id)?
+            .context("new task worktree has no execution root registration")?;
+        let child_id = self.instance_agent_id();
+        let child_incarnation = self.instance_incarnation();
+        let registration = entry
+            .worktree
+            .filter(|registration| {
+                registration.provenance == crate::types::WorktreeProvenance::RuntimeCreated
+                    && registration.registered_by_agent_id.as_deref() == Some(child_id)
+                    && registration.registered_by_incarnation == Some(child_incarnation)
+                    && registration.branch.as_deref() == Some(seed.worktree_branch.as_str())
+                    && !registration.detached
+            })
+            .context("new task worktree has no trusted Git registration")?;
+        anyhow::ensure!(
+            entry.removed_at.is_none()
+                && entry.filesystem_path == seed.worktree_path
+                && active.execution_root == seed.worktree_path
+                && entry.root_kind == WorkspaceProjectionKind::GitWorktreeRoot,
+            "new task worktree registration differs from its spawn"
+        );
+        let git_dir = registration
+            .git_dir
+            .context("missing linked Git directory")?;
+        let common_dir = registration
+            .git_common_dir
+            .context("missing Git common directory")?;
+        anyhow::ensure!(
+            git_dir.parent() == Some(common_dir.join("worktrees").as_path()),
+            "new task worktree does not have a linked Git administrative directory"
+        );
+        let generation = TaskWorktreeGeneration {
+            parent_task_id: task_id.to_owned(),
+            child_id: child_id.to_owned(),
+            child_incarnation,
+            execution_root_id: entry.execution_root_id,
+            registered_at: entry.created_at,
+            git_dir,
+            nonce: uuid::Uuid::new_v4(),
+        };
+        use std::io::Write;
+        let mut marker = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(generation.git_dir.join(TASK_WORKTREE_GENERATION_MARKER))
+            .context("could not create new task worktree generation marker")?;
+        marker.write_all(generation.nonce.to_string().as_bytes())?;
+        marker.sync_all()?;
+        Ok(serde_json::to_value(generation)?)
+    }
+
+    pub(super) async fn verify_task_worktree_generation(
+        &self,
+        generation: &TaskWorktreeGeneration,
+        metadata: &serde_json::Value,
+    ) -> Result<PathBuf> {
+        let entry = self
+            .inner
+            .runtime_db
+            .execution_root_entries()
+            .get(&generation.execution_root_id)?
+            .context("task worktree registration is missing")?;
+        let registration = entry
+            .worktree
+            .context("task worktree Git registration is missing")?;
+        let path = Path::new(
+            metadata["worktree_path"]
+                .as_str()
+                .context("missing task worktree path")?,
+        );
+        let origin = PathBuf::from(
+            metadata["original_cwd"]
+                .as_str()
+                .context("missing original task cwd")?,
+        );
+        let branch = metadata["worktree_branch"]
+            .as_str()
+            .context("missing task worktree branch")?;
+        let common = registration
+            .git_common_dir
+            .context("missing Git common directory")?;
+        anyhow::ensure!(
+            entry.removed_at.is_none()
+                && entry.root_kind == WorkspaceProjectionKind::GitWorktreeRoot
+                && entry.created_at == generation.registered_at
+                && entry.filesystem_path == path
+                && registration.provenance == crate::types::WorktreeProvenance::RuntimeCreated
+                && registration.registered_by_agent_id.as_deref()
+                    == Some(generation.child_id.as_str())
+                && registration.registered_by_incarnation == Some(generation.child_incarnation)
+                && registration.branch.as_deref() == Some(branch)
+                && registration.git_dir.as_deref() == Some(generation.git_dir.as_path())
+                && !registration.detached
+                && generation.git_dir.parent() == Some(common.join("worktrees").as_path()),
+            "task worktree registration no longer matches its generation"
+        );
+        anyhow::ensure!(
+            std::fs::canonicalize(path)? == path && !origin.starts_with(path),
+            "task worktree path or original directory changed"
+        );
+        for (cwd, flag, expected) in [
+            (path, "--git-dir", generation.git_dir.as_path()),
+            (path, "--git-common-dir", common.as_path()),
+            (origin.as_path(), "--git-common-dir", common.as_path()),
+        ] {
+            let actual = PathBuf::from(
+                git_stdout(
+                    self,
+                    cwd,
+                    &["rev-parse", flag],
+                    "could not revalidate the task worktree",
+                )
+                .await?,
+            );
+            let actual = if actual.is_absolute() {
+                actual
+            } else {
+                cwd.join(actual)
+            };
+            anyhow::ensure!(
+                std::fs::canonicalize(actual)? == expected,
+                "checkout no longer belongs to the task worktree's registered Git repository"
+            );
+        }
+        let marker = generation.git_dir.join(TASK_WORKTREE_GENERATION_MARKER);
+        anyhow::ensure!(
+            std::fs::symlink_metadata(&marker)?.is_file()
+                && std::fs::read(&marker)? == generation.nonce.to_string().as_bytes(),
+            "task worktree generation marker changed"
+        );
+        Ok(origin)
     }
 
     /// Capture the durable Git identity of a freshly created managed worktree

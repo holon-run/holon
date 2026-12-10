@@ -87,6 +87,22 @@ leaves the deletion job and its cleanup responsibility intact. A legacy root
 with missing identity needs read-only operator inspection; its name, path, or
 presence in `git worktree list` is not proof of ownership.
 
+### One-shot task worktree completion
+
+For a one-shot invocation with automatic worktree cleanup, the original task
+and child incarnation own the worktree generation recorded at creation. The
+terminal result does not make the checkout safe to remove. Cleanup first
+records a durable intent that closes new runtime execution for the checkout,
+then waits for previously admitted execution to exit. Removal requires
+revalidating the exact Git checkout and ensuring no other projection or
+occupancy still references it. A dirty checkout is retained.
+
+On restart, intent alone is not proof that execution exited. If the runtime
+cannot re-establish safe removal or cannot prove the identity of the checkout,
+it retains it and records the reason. The task publishes `Completed` only
+after the cleanup decision and its evidence are durable. The parent does not
+need to observe a separate asynchronous cleanup to find out what happened.
+
 ## Forgotten And Orphaned Children
 
 Supervision persists the cleanup responsibility independently of parent model

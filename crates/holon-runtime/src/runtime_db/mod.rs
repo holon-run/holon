@@ -70,6 +70,7 @@ mod storage_diagnostics;
 pub(crate) mod subagents;
 pub(crate) mod task_result_queue;
 pub(crate) mod task_result_settlement;
+pub(crate) mod task_worktree_settlement;
 pub(crate) mod transitions;
 pub use transitions::WorkCommandLane;
 pub mod turn_content_deletion;

@@ -170,6 +170,8 @@ mod unsettled_claim;
 mod waiting;
 mod work_reads;
 pub use work_reads::OwnedWorkItemsRead;
+mod task_worktree_completion;
+pub(crate) mod task_worktree_handoff;
 pub(crate) mod workspace;
 pub(crate) mod workspace_control;
 mod worktree;
