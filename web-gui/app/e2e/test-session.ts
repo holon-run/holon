@@ -9,30 +9,55 @@ export function sessionFor(testInfo: TestInfo, prefix = "e2e"): string {
   return `${prefix}-${testInfo.workerIndex}-${testInfo.repeatEachIndex}-${testInfo.retry}-${testCase}`;
 }
 
-/**
- * Fulfill an intercepted request from its upstream JSON with a rewritten body.
- *
- * The page may abort a superseded read (StrictMode's mount/cleanup cycle, a
- * route change, or test teardown) between `fetch` and `json`; Playwright then
- * disposes the proxied response and `json()` throws "Response has been
- * disposed". Settle the abandoned request instead of failing the test. Rewrite
- * errors still propagate so a broken fixture cannot pass silently.
- */
+function routeErrorMessage(error: unknown): string | undefined {
+  // Playwright may prefix the error with its API name and append a call log.
+  return error instanceof Error
+    ? error.message.split("\n", 1)[0].replace(/^\w+\.\w+: /, "")
+    : undefined;
+}
+
+function isRouteTeardown(error: unknown): boolean {
+  const message = routeErrorMessage(error);
+  return message === "Target page, context or browser has been closed"
+    || message === "Request context disposed."
+    || message === "Response has been disposed"
+    || message === "Fetch response has been disposed";
+}
+
+/** Run Playwright route I/O, settling only requests abandoned during teardown. */
+export async function withRouteTeardown<T>(route: Route, io: () => Promise<T>): Promise<T | undefined> {
+  try {
+    return await io();
+  } catch (error) {
+    if (!isRouteTeardown(error)) throw error;
+    try {
+      await route.continue();
+    } catch (settleError) {
+      // Fulfill may already have consumed the route before noticing disposal.
+      if (!isRouteTeardown(settleError) && routeErrorMessage(settleError) !== "Route is already handled!") {
+        throw settleError;
+      }
+    }
+    return undefined;
+  }
+}
+
+/** Rewrite upstream JSON without catching parse or fixture errors as teardown. */
 export async function fetchJsonRoute(
   route: Route,
   rewrite: (json: any, response: APIResponse) => unknown | Promise<unknown>,
-): Promise<void> {
-  let response: APIResponse;
-  let json: unknown;
-  try {
-    response = await route.fetch();
-    json = await response.json();
-  } catch {
-    await route.continue().catch(() => {});
-    return;
-  }
-  const body = await rewrite(json, response);
-  await route.fulfill({ json: body, status: response.status() }).catch(async () => {
-    await route.continue().catch(() => {});
+  metadata: "status" | "response" | "none" = "status",
+): Promise<boolean> {
+  const upstream = await withRouteTeardown(route, async () => {
+    const response = await route.fetch();
+    return { response, json: await response.json() };
   });
+  if (!upstream) return false;
+  const { response, json } = upstream;
+  const body = await rewrite(json, response);
+  const options = metadata === "response" ? { response } : metadata === "status" ? { status: response.status() } : {};
+  return (await withRouteTeardown(route, async () => {
+    await route.fulfill({ ...options, json: body });
+    return true;
+  })) ?? false;
 }

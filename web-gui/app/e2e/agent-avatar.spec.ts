@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { sessionFor } from "./test-session";
+import { fetchJsonRoute, sessionFor } from "./test-session";
 
 test("negotiated avatar resources use authenticated bytes without blocking the roster", async ({ page, context, request }, info) => {
   const session = sessionFor(info, "avatar-resource");
@@ -8,10 +8,10 @@ test("negotiated avatar resources use authenticated bytes without blocking the r
     data: { visibleAgentIds: ["bootstrap-agent", "holon-product", "holon-integrations"] },
   });
   await page.route("**/api/handshake", async (route) => {
-    const response = await route.fetch();
-    const body = await response.json();
-    body.capabilities.push("agent_avatar_v1");
-    await route.fulfill({ response, json: body });
+    await fetchJsonRoute(route, (body) => {
+      body.capabilities.push("agent_avatar_v1");
+      return body;
+    }, "response");
   });
   const bytes = await page.screenshot({ clip: { x: 0, y: 0, width: 1, height: 1 } });
   const imageRequests: Array<{ url: string; cookie: string | undefined }> = [];
@@ -87,13 +87,13 @@ test("live status changes only the eyes in both locations, and stale data clears
   let unavailable = false;
   await page.route("**/api/agents/snapshot", async (route) => {
     if (unavailable) return route.fulfill({ status: 503, json: { error: "offline" } });
-    const response = await route.fetch();
-    const body = await response.json();
-    for (const entry of body.agents) {
-      entry.agent.status = status;
-      entry.agent.scheduling_posture = { posture, reason: "avatar test" };
-    }
-    await route.fulfill({ response, json: body });
+    await fetchJsonRoute(route, (body) => {
+      for (const entry of body.agents) {
+        entry.agent.status = status;
+        entry.agent.scheduling_posture = { posture, reason: "avatar test" };
+      }
+      return body;
+    }, "response");
   });
   await page.goto("/");
   const card = page.locator(".agent-card .agent-avatar").first();

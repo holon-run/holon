@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { sessionFor } from "./test-session";
+import { fetchJsonRoute, sessionFor } from "./test-session";
 
 const agentId = "bootstrap-agent";
 const parentId = "e2e-agent";
@@ -34,19 +34,19 @@ for (const supervised of [false, true]) {
       let gate = new Promise<void>((resolve) => { release = resolve; });
       await page.route(`**/api/control/agents/${agentId}/detail`, async (route) => {
         await gate;
-        const response = await route.fetch();
-        const detail = await response.json();
-        detail.identity.lineage_parent_agent_id = "default";
-        // Legacy identity fields must not create a navigation relationship.
-        detail.identity.parent_agent_id = "default";
-        detail.canonical_relations = {
-          agent_id: agentId, resolution: "resolved",
-          supervision: supervised ? {
-            supervision_id: "supervision-test", supervisor_agent_id: parentId,
-            child_agent_id: agentId, state: "active", delegated_from_task_id: "task-test",
-          } : null,
-        };
-        await route.fulfill({ json: detail });
+        await fetchJsonRoute(route, (detail) => {
+          detail.identity.lineage_parent_agent_id = "default";
+          // Legacy identity fields must not create a navigation relationship.
+          detail.identity.parent_agent_id = "default";
+          detail.canonical_relations = {
+            agent_id: agentId, resolution: "resolved",
+            supervision: supervised ? {
+              supervision_id: "supervision-test", supervisor_agent_id: parentId,
+              child_agent_id: agentId, state: "active", delegated_from_task_id: "task-test",
+            } : null,
+          };
+          return detail;
+        }, "none");
       });
       try {
         await page.goto(`/agents/${agentId}/conversation`, { waitUntil: "domcontentloaded" });

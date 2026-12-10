@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { withRouteTeardown } from "./test-session";
 
 async function setupPairing(page: Page, serving: boolean, settingsUrl = "/settings?tab=access") {
   let issued = 0;
@@ -51,7 +52,10 @@ for (const host of ["192.168.1.10", "holon-http.test"]) {
       }
       const localUrl = new URL(route.request().url());
       localUrl.hostname = "127.0.0.1";
-      return route.fetch({ url: localUrl.toString() }).then((response) => route.fulfill({ response }));
+      return withRouteTeardown(route, async () => {
+        const response = await route.fetch({ url: localUrl.toString() });
+        await route.fulfill({ response });
+      });
     });
     await setupPairing(page, false, `${origin.origin}/settings?tab=access`);
     await expect(page.getByRole("textbox", { name: "Device-accessible server address", exact: true }))

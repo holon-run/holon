@@ -1,6 +1,6 @@
 import { expect, test, type Route } from "@playwright/test";
 
-import { sessionFor } from "./test-session";
+import { fetchJsonRoute, sessionFor } from "./test-session";
 
 const agentId = "bootstrap-agent";
 const buddyId = "e2e-agent";
@@ -74,11 +74,11 @@ for (const result of ["available", "reloaded", "offline", "forbidden", "missing"
     } });
     if (result === "stopped") {
       await page.route(`**/api/agents/${agentId}/state`, async (route) => {
-        const response = await route.fetch();
-        const state = await response.json();
-        state.agent.agent.status = "stopped";
-        state.agent.lifecycle = { accepts_external_messages: false, operator_hint: "Stopped by operator" };
-        await route.fulfill({ json: state });
+        await fetchJsonRoute(route, (state) => {
+          state.agent.agent.status = "stopped";
+          state.agent.lifecycle = { accepts_external_messages: false, operator_hint: "Stopped by operator" };
+          return state;
+        }, "none");
       });
     }
     await page.goto(conversationPath);
@@ -159,10 +159,10 @@ for (const result of ["available", "reloaded", "offline", "forbidden", "missing"
         });
         return;
       }
-      const response = await route.fetch();
-      const detail = await response.json();
-      if (result === "replaced") detail.identity.incarnation = 2;
-      await route.fulfill({ json: detail });
+      await fetchJsonRoute(route, (detail) => {
+        if (result === "replaced") detail.identity.incarnation = 2;
+        return detail;
+      }, "none");
     }));
     await page.route(`**/api/agents/${agentId}/state`, trackRevalidation(async (route) => {
       states++;
@@ -171,14 +171,14 @@ for (const result of ["available", "reloaded", "offline", "forbidden", "missing"
         await route.abort("internetdisconnected");
         return;
       }
-      const response = await route.fetch();
-      const state = await response.json();
-      if (result === "replaced") state.agent.identity.incarnation = 2;
-      if (result === "stopped") {
-        state.agent.agent.status = "stopped";
-        state.agent.lifecycle = { accepts_external_messages: false, operator_hint: "Stopped by operator" };
-      }
-      await route.fulfill({ json: state });
+      await fetchJsonRoute(route, (state) => {
+        if (result === "replaced") state.agent.identity.incarnation = 2;
+        if (result === "stopped") {
+          state.agent.agent.status = "stopped";
+          state.agent.lifecycle = { accepts_external_messages: false, operator_hint: "Stopped by operator" };
+        }
+        return state;
+      }, "none");
     }));
 
     try {
