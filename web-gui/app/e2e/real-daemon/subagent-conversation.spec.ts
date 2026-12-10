@@ -1,4 +1,5 @@
 import http from "node:http";
+import { withRouteTeardown } from "../test-session";
 import type { Page } from "@playwright/test";
 
 import { expect, test } from "./daemon-fixture";
@@ -421,10 +422,12 @@ test("pinned conversation rejects a first summary fetched after same-name recrea
       await summaryGate;
       // Fetch only after recreation: the server must reject the old binding
       // even though its access preflight succeeded before replacement.
-      const response = await route.fetch();
-      deliveredSummary = await response.text();
-      deliveredSummaryStatus = response.status();
-      await route.fulfill({ response });
+      await withRouteTeardown(route, async () => {
+        const response = await route.fetch();
+        deliveredSummary = await response.text();
+        deliveredSummaryStatus = response.status();
+        await route.fulfill({ response });
+      });
     }, { times: 1 });
     const pinnedUrl = `${daemon.baseUrl}/agents/${targetId}/conversation?incarnation=${original.identity.incarnation}`;
     await page.goto(pinnedUrl, { waitUntil: "domcontentloaded" });

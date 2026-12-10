@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { fetchJsonRoute, withRouteTeardown } from "./test-session";
 
 const created = new Date(Date.now() - 90_000).toISOString();
 const work = { id: "work-current", objective: "Restore session after login", state: "open", plan_status: "ready", revision: 1, created_at: created, updated_at: created, scheduling_state: "waiting_task", is_current: true, readiness: "blocked", focus: "current" };
@@ -9,14 +10,17 @@ const identityHeaders = { "x-holon-agent-id": "bootstrap-agent", "x-holon-agent-
 test("all waiting statuses stay visible without a waiting timer", async ({ page }) => {
   let kind = "operator";
   await page.route("**/api/agents/bootstrap-agent/work-items?**", async (route) => {
-    const response = await route.fetch();
-    await route.fulfill({ response, json: [work] });
+    await withRouteTeardown(route, async () => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: [work] });
+    });
   });
   await page.route("**/api/agents/bootstrap-agent/state", async (route) => {
-    const body = await (await route.fetch()).json();
-    body.agent.agent.current_work_item_id = work.id;
-    body.work_items = [work]; body.tasks = [task]; body.waits = [{ ...wait, kind }];
-    await route.fulfill({ json: body });
+    await fetchJsonRoute(route, (body) => {
+      body.agent.agent.current_work_item_id = work.id;
+      body.work_items = [work]; body.tasks = [task]; body.waits = [{ ...wait, kind }];
+      return body;
+    }, "none");
   });
   await page.goto("/agents/bootstrap-agent/conversation");
   const bar = page.locator(".current-work-bar");
@@ -33,14 +37,17 @@ test("all waiting statuses stay visible without a waiting timer", async ({ page 
 
 test("current work stays visible with the panel closed and opens work/task details", async ({ page }) => {
   await page.route("**/api/agents/bootstrap-agent/work-items?**", async (route) => {
-    const response = await route.fetch();
-    await route.fulfill({ response, json: [work] });
+    await withRouteTeardown(route, async () => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: [work] });
+    });
   });
   await page.route("**/api/agents/bootstrap-agent/state", async (route) => {
-    const body = await (await route.fetch()).json();
-    body.agent.agent.current_work_item_id = work.id;
-    body.work_items = [work]; body.tasks = [task]; body.waits = [wait];
-    await route.fulfill({ json: body });
+    await fetchJsonRoute(route, (body) => {
+      body.agent.agent.current_work_item_id = work.id;
+      body.work_items = [work]; body.tasks = [task]; body.waits = [wait];
+      return body;
+    }, "none");
   });
   await page.route(`**/api/agents/bootstrap-agent/work-items/${work.id}`, (route) => route.fulfill({ headers: identityHeaders, json: { ...work, agent_id: "bootstrap-agent", workspace_id: "test", plan_artifact: { path: "/test/plan.md", relative_path: "plan.md", workspace_id: "test", preview: "# Login repair plan", preview_complete: true, updated_at: created } } }));
   await page.route(`**/api/agents/bootstrap-agent/tasks/${task.id}`, (route) => route.fulfill({ headers: identityHeaders, json: { ...task, wait_policy: "none", command: { cmd: "npm test", workdir: "/test" } } }));
@@ -70,17 +77,20 @@ test("current work stays visible with the panel closed and opens work/task detai
 test("live state moves from waiting to result ready to running and completed without changing turn time", async ({ page }) => {
   let phase = "waiting";
   await page.route("**/api/agents/bootstrap-agent/work-items?**", async (route) => {
-    const response = await route.fetch();
-    await route.fulfill({ response, json: [{ ...work, state: phase === "completed" ? "completed" : "open" }] });
+    await withRouteTeardown(route, async () => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: [{ ...work, state: phase === "completed" ? "completed" : "open" }] });
+    });
   });
   await page.route("**/api/agents/bootstrap-agent/state", async (route) => {
-    const body = await (await route.fetch()).json();
-    body.agent.agent.current_work_item_id = phase === "completed" ? null : work.id;
-    body.session.current_run_id = phase === "running" ? "new-run" : null;
-    body.work_items = [{ ...work, state: phase === "completed" ? "completed" : "open" }];
-    body.tasks = phase === "waiting" ? [task] : [];
-    body.waits = phase === "waiting" ? [wait] : phase === "ready" ? [{ ...wait, status: "triggered" }] : [];
-    await route.fulfill({ json: body });
+    await fetchJsonRoute(route, (body) => {
+      body.agent.agent.current_work_item_id = phase === "completed" ? null : work.id;
+      body.session.current_run_id = phase === "running" ? "new-run" : null;
+      body.work_items = [{ ...work, state: phase === "completed" ? "completed" : "open" }];
+      body.tasks = phase === "waiting" ? [task] : [];
+      body.waits = phase === "waiting" ? [wait] : phase === "ready" ? [{ ...wait, status: "triggered" }] : [];
+      return body;
+    }, "none");
   });
   await page.goto("/agents/bootstrap-agent/conversation");
   const bar = page.locator(".current-work-bar");
@@ -99,9 +109,10 @@ test("background-only work shows ownership and refresh failures preserve visibly
   let failed = false;
   await page.route("**/api/agents/bootstrap-agent/state", async (route) => {
     if (failed) return route.fulfill({ status: 503, json: {} });
-    const body = await (await route.fetch()).json();
-    body.tasks = [{ ...task, work_item_id: "other-work" }];
-    await route.fulfill({ json: body });
+    await fetchJsonRoute(route, (body) => {
+      body.tasks = [{ ...task, work_item_id: "other-work" }];
+      return body;
+    }, "none");
   });
   await page.goto("/agents/bootstrap-agent/conversation");
   const bar = page.locator(".current-work-bar");

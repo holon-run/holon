@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import type { ConversationSummaryResponse } from "@holon/conversation-sdk";
 
-import { sessionFor } from "./test-session";
+import { fetchJsonRoute, sessionFor, withRouteTeardown } from "./test-session";
 
 const agentId = "bootstrap-agent";
 const historyText = "Cold independently admitted history.";
@@ -51,9 +51,7 @@ async function trackRequests(page: Page) {
   }));
   await page.route("**/api/agents/list", (route) => route.fulfill({ json: [] }));
   await page.route("**/api/agents/snapshot", async (route) => {
-    const response = await route.fetch();
-    const snapshot = await response.json();
-    await route.fulfill({ json: { ...snapshot, agents: [] } });
+    await fetchJsonRoute(route, (snapshot) => ({ ...snapshot, agents: [] }), "none");
   });
   await page.route(`**/api/agents/${agentId}/events*`, (route) => route.fulfill({
     status: 500, json: { error: "Raw events unavailable" },
@@ -148,12 +146,10 @@ for (const navigation of ["newer", "latest"] as const) {
     });
     const { mutations, rawEvents } = await trackRequests(page);
     await page.route("**/api/handshake", async (route) => {
-      const response = await route.fetch();
-      const handshake = await response.json();
-      await route.fulfill({ json: {
+      await fetchJsonRoute(route, (handshake) => ({
         ...handshake, capabilities: [...handshake.capabilities,
           "agents.conversation-locate.v1", "agents.conversation-history-bidirectional.v1"],
-      } });
+      }), "none");
     });
     await page.route(`**/api/agents/${agentId}/state`, (route) => route.fulfill(pending));
     await page.route((url) => url.pathname === `/api/agents/${agentId}/conversation`, (route) =>
@@ -226,23 +222,25 @@ for (const change of ["deleting", "deleted", "incarnation"] as const) {
     await page.route(`**/api/agents/${agentId}/state`, (route) => route.fulfill(pending));
     let changed = false;
     await page.route(`**/api/control/agents/${agentId}/detail`, async (route) => {
-      const response = await route.fetch();
-      const detail = await response.json();
-      if (changed) {
-        if (change === "incarnation") detail.identity.incarnation = 2;
-        else detail.identity.status = change;
-      }
-      await route.fulfill({ json: detail });
+      await fetchJsonRoute(route, (detail) => {
+        if (changed) {
+          if (change === "incarnation") detail.identity.incarnation = 2;
+          else detail.identity.status = change;
+        }
+        return detail;
+      }, "none");
     });
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     let summaryStarted = false;
     await page.route(`**/api/agents/${agentId}/conversation*`, async (route) => {
       if (route.request().url().includes("/conversation/stream")) return route.continue();
-      const response = await route.fetch();
-      summaryStarted = true;
-      await gate;
-      await route.fulfill({ response });
+      await withRouteTeardown(route, async () => {
+        const response = await route.fetch();
+        summaryStarted = true;
+        await gate;
+        await route.fulfill({ response });
+      });
     });
     try {
       await page.goto(`/agents/${agentId}/conversation?incarnation=1`);

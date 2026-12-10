@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { sessionFor } from "./test-session";
+import { fetchJsonRoute, sessionFor } from "./test-session";
 
 test("ACP model menu escapes the composer and fits a narrow viewport", async ({ page, context }, info) => {
   const width = 360;
@@ -14,14 +14,14 @@ test("ACP model menu escapes the composer and fits a narrow viewport", async ({ 
   let saved: string | undefined;
   const writes: unknown[] = [];
   await page.route("**/api/agents/bootstrap-agent/state", async (route) => {
-    const response = await route.fetch();
-    const state = await response.json();
-    state.agent.execution_driver = { kind: "acp", harness_profile: "antigravity" };
-    state.agent.agent.acp_model = {
-      choices, source: saved ? "agent" : "harness", current_model: "alpha",
-      requested_model: saved, attempt: saved ? "pending" : undefined,
-    };
-    await route.fulfill({ json: state });
+    await fetchJsonRoute(route, (state) => {
+      state.agent.execution_driver = { kind: "acp", harness_profile: "antigravity" };
+      state.agent.agent.acp_model = {
+        choices, source: saved ? "agent" : "harness", current_model: "alpha",
+        requested_model: saved, attempt: saved ? "pending" : undefined,
+      };
+      return state;
+    }, "none");
   });
   await page.route("**/api/control/agents/bootstrap-agent/acp-model", async (route) => {
     const body = route.request().postDataJSON();

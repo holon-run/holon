@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { fetchJsonRoute } from "./test-session";
 
 for (const scenario of [
   { name: "anonymous local access", authMethod: "local_control", tokenRequired: false, signOut: false },
@@ -7,10 +8,10 @@ for (const scenario of [
 ]) {
   test(`connection menu handles ${scenario.name}`, async ({ page }) => {
     await page.route("**/api/handshake", async (route) => {
-      const response = await route.fetch();
-      const handshake = await response.json();
-      handshake.auth = { mode: scenario.tokenRequired ? "bearer" : "local", required: scenario.tokenRequired };
-      await route.fulfill({ json: handshake });
+      await fetchJsonRoute(route, (handshake) => {
+        handshake.auth = { mode: scenario.tokenRequired ? "bearer" : "local", required: scenario.tokenRequired };
+        return handshake;
+      }, "none");
     });
     await page.route("**/api/auth/session/me", (route) => route.fulfill({
       json: { user_id: "control", auth_method: scenario.authMethod },

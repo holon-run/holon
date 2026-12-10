@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { sessionFor } from "./test-session";
+import { fetchJsonRoute, sessionFor } from "./test-session";
 
 function bootstrap(status: "pending" | "succeeded" | "failed") {
   const step = { status, attempts: 1, updated_at: "2026-10-25T00:00:00Z", last_error: "SQL /home/private credential=secret" };
@@ -35,8 +35,7 @@ for (const outcome of ["ready", "degraded", "lost-job"] as const) {
     let finished = false;
     const state = () => bootstrap(!finished ? "pending" : outcome === "degraded" ? "failed" : "succeeded");
     await page.route(`**/api/control/agents/${id}/detail`, async (route) => {
-      const response = await route.fetch();
-      await route.fulfill({ response, json: { ...await response.json(), bootstrap: state() } });
+      await fetchJsonRoute(route, (json) => ({ ...json, bootstrap: state() }), "response");
     });
     await page.route("**/api/jobs/job-create", (route) => outcome === "lost-job" && finished
       ? route.fulfill({ status: 404, json: { error: "lost in-memory job" } })
@@ -109,18 +108,17 @@ test("composer follows new agent state without reopening the conversation", asyn
     json: { job: { id: "job-composer", status: initializing ? "running" : "completed" } },
   }));
   await page.route(`**/api/control/agents/${id}/detail`, async (route) => {
-    const response = await route.fetch();
-    await route.fulfill({ response, json: { ...await response.json(), bootstrap: bootstrap(initializing ? "pending" : "succeeded") } });
+    await fetchJsonRoute(route, (json) => ({ ...json, bootstrap: bootstrap(initializing ? "pending" : "succeeded") }), "response");
   });
   await page.route(`**/api/agents/${id}/state`, async (route) => {
-    const response = await route.fetch();
-    const state = await response.json();
-    state.agent.agent.status = lifecycle === "stopped" ? "stopped" : "asleep";
-    state.agent.lifecycle = lifecycle === "stopped"
-      ? { accepts_external_messages: false, operator_hint: "agent is administratively stopped; start before new prompts or wakes" }
-      : { accepts_external_messages: true };
-    await route.fulfill({ response, json: state });
-    reads++;
+    const fulfilled = await fetchJsonRoute(route, (state) => {
+      state.agent.agent.status = lifecycle === "stopped" ? "stopped" : "asleep";
+      state.agent.lifecycle = lifecycle === "stopped"
+        ? { accepts_external_messages: false, operator_hint: "agent is administratively stopped; start before new prompts or wakes" }
+        : { accepts_external_messages: true };
+      return state;
+    }, "response");
+    if (fulfilled) reads++;
   });
   await page.route(`**/api/control/agents/${id}/control`, async (route) => {
     expect(route.request().postDataJSON()).toEqual({ action: "start" });
@@ -276,8 +274,7 @@ test("300 a settled successful turn retires the creation banner", async ({ page,
   let finished = false;
   const state = () => bootstrap(!finished ? "pending" : "succeeded");
   await page.route(`**/api/control/agents/${id}/detail`, async (route) => {
-    const response = await route.fetch();
-    await route.fulfill({ response, json: { ...await response.json(), bootstrap: state() } });
+    await fetchJsonRoute(route, (json) => ({ ...json, bootstrap: state() }), "response");
   });
   await page.route("**/api/jobs/job-create", (route) => route.fulfill({ json: {
     job: { id: "job-create", status: !finished ? "running" : "completed" },

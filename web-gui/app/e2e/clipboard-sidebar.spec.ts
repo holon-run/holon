@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { sessionFor } from "./test-session";
+import { fetchJsonRoute, sessionFor } from "./test-session";
 
 test.use({ launchOptions: { args: ["--host-resolver-rules=MAP holon-http.test 127.0.0.1"] } });
 
@@ -82,15 +82,15 @@ for (const mode of ["false", "throw"] as const) {
 test("one- and two-line agents align status with copy without hover movement", async ({ page, context, request }, info) => {
   await request.post(`/__e2e__/configure?session=${encodeURIComponent(sessionFor(info))}`, { data: { visibleAgentIds: ["bootstrap-agent", "agent-ecosystem-researcher"] } });
   await context.route(/\/api\/agents\/(list|snapshot|[^/]+\/state)$/, async (route) => {
-    const response = await route.fetch();
-    const data = await response.json();
-    const rename = (value: any) => {
-      if (!value || typeof value !== "object") return;
-      if (value.identity?.agent_id === "agent-ecosystem-researcher") value.identity.name = "Agent调研员";
-      for (const child of Object.values(value)) rename(child);
-    };
-    rename(data);
-    await route.fulfill({ response, json: data });
+    await fetchJsonRoute(route, (data) => {
+      const rename = (value: any) => {
+        if (!value || typeof value !== "object") return;
+        if (value.identity?.agent_id === "agent-ecosystem-researcher") value.identity.name = "Agent调研员";
+        for (const child of Object.values(value)) rename(child);
+      };
+      rename(data);
+      return data;
+    }, "response");
   });
   await page.goto("/");
   const rows = page.locator(".agent-list-entry");

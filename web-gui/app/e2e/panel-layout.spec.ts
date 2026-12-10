@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { sessionFor } from "./test-session";
+import { fetchJsonRoute, sessionFor } from "./test-session";
 
 const discoveryGates = new Map<string, () => void>();
 const contentGates = new Map<string, { promise: Promise<void>; release: () => void }>();
@@ -20,27 +20,27 @@ test.beforeEach(async ({ page, context }, info) => {
   }
   await context.addCookies([{ name: "holon_e2e_session", value: sessionFor(info, "panel"), domain: "127.0.0.1", path: "/" }]);
   await page.route("**/api/agents/list", async (route) => {
-    const response = await route.fetch();
-    const agents = await response.json();
-    for (const entry of agents) entry.active_workspace_entry = {
-      workspace_id: "files-test", workspace_alias: "Test files", workspace_anchor: "/test", execution_root_id: "root-test",
-    };
-    await route.fulfill({ json: agents });
+    await fetchJsonRoute(route, (agents) => {
+      for (const entry of agents) entry.active_workspace_entry = {
+        workspace_id: "files-test", workspace_alias: "Test files", workspace_anchor: "/test", execution_root_id: "root-test",
+      };
+      return agents;
+    }, "none");
   });
   await page.route("**/api/agents/snapshot", async (route) => {
-    const response = await route.fetch();
-    const roster = await response.json();
-    for (const entry of roster.agents) entry.agent.active_workspace_entry = {
-      workspace_id: "files-test", workspace_alias: "Test files", workspace_anchor: "/test", execution_root_id: "root-test",
-    };
-    if (info.title.startsWith("late runtime")) await new Promise<void>((resolve) => discoveryGates.set(info.testId, resolve));
-    await route.fulfill({ json: roster });
+    await fetchJsonRoute(route, async (roster) => {
+      for (const entry of roster.agents) entry.agent.active_workspace_entry = {
+        workspace_id: "files-test", workspace_alias: "Test files", workspace_anchor: "/test", execution_root_id: "root-test",
+      };
+      if (info.title.startsWith("late runtime")) await new Promise<void>((resolve) => discoveryGates.set(info.testId, resolve));
+      return roster;
+    }, "none");
   });
   await page.route("**/api/agents/bootstrap-agent/state", async (route) => {
-    const response = await route.fetch();
-    const state = await response.json();
-    state.workspace.workspaces = [{ workspace_id: "files-test", workspace_alias: "Test files", workspace_anchor: "/test", execution_root_id: "root-test", is_active: true }];
-    await route.fulfill({ json: state });
+    await fetchJsonRoute(route, (state) => {
+      state.workspace.workspaces = [{ workspace_id: "files-test", workspace_alias: "Test files", workspace_anchor: "/test", execution_root_id: "root-test", is_active: true }];
+      return state;
+    }, "none");
   });
   await page.route("**/api/file-references/resolve", async (route) => {
     const { references } = route.request().postDataJSON();

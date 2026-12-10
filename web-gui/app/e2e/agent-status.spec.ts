@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import statusFixture from "../../../tests/fixtures/agent-status-display.json" with { type: "json" };
-import { sessionFor } from "./test-session";
+import { fetchJsonRoute, sessionFor } from "./test-session";
 
 test.beforeEach(async ({ context }, info) => {
   await context.addCookies([{
@@ -19,24 +19,24 @@ for (const fixture of statusFixture.cases.filter(({ name }) => browserCases.has(
   test(`${fixture.name}: sidebar, selected header, and Dashboard agree`, async ({ page }) => {
     const summary = { ...statusFixture.defaults, ...fixture.input };
     await page.route(/\/api\/agents\/(list|snapshot|bootstrap-agent\/state)(\?.*)?$/, async (route) => {
-      const response = await route.fetch();
-      const data = await response.json();
-      const posture = { posture: summary.posture, reason: "status fixture" };
-      if (new URL(route.request().url()).pathname.endsWith("/state")) {
-        data.agent.scheduling_posture = posture;
-        data.agent.agent.status = "awake_running";
-        data.session.current_run_id = "stale-run";
-        data.session.pending_count = summary.pending;
-      } else {
-        const entries = Array.isArray(data) ? data : data.agents.map((entry: { agent: unknown }) => entry.agent);
-        for (const entry of entries) {
-          entry.scheduling_posture = posture;
-          entry.status = "awake_running";
-          entry.current_run_id = "stale-run";
-          entry.pending = summary.pending;
+      await fetchJsonRoute(route, (data) => {
+        const posture = { posture: summary.posture, reason: "status fixture" };
+        if (new URL(route.request().url()).pathname.endsWith("/state")) {
+          data.agent.scheduling_posture = posture;
+          data.agent.agent.status = "awake_running";
+          data.session.current_run_id = "stale-run";
+          data.session.pending_count = summary.pending;
+        } else {
+          const entries = Array.isArray(data) ? data : data.agents.map((entry: { agent: unknown }) => entry.agent);
+          for (const entry of entries) {
+            entry.scheduling_posture = posture;
+            entry.status = "awake_running";
+            entry.current_run_id = "stale-run";
+            entry.pending = summary.pending;
+          }
         }
-      }
-      await route.fulfill({ response, json: data });
+        return data;
+      }, "response");
     });
 
     await page.goto("/agents/bootstrap-agent/conversation");
