@@ -18764,6 +18764,20 @@
         "description": "Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize.",
         "type": "object"
       },
+      "RepairWorkspaceRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "Absolute workspace path on the daemon host.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "RepairWorkspaceRequest",
+        "type": "object"
+      },
       "ResolveAgentDeletionRequest": {
         "additionalProperties": false,
         "properties": {
@@ -25920,6 +25934,51 @@
           }
         ],
         "description": "Typed metadata for workspace projections, replacing untyped `serde_json::Value`.\n Uses `untagged` serde for backward compatibility with previously serialized JSON."
+      },
+      "WorkspaceRepairResponse": {
+        "properties": {
+          "changed_rows": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expected_workspace_id": {
+            "type": "string"
+          },
+          "old_workspace_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "operator_hint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "enum": [
+              "repaired",
+              "unchanged",
+              "blocked"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "changed_rows",
+          "expected_workspace_id"
+        ],
+        "title": "WorkspaceRepairResponse",
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -35474,6 +35533,64 @@
         "summary": "Remove template",
         "tags": [
           "templates"
+        ]
+      }
+    },
+    "/api/control/workspaces/repair": {
+      "post": {
+        "description": "Repair one unreferenced legacy workspace registration, without attaching or switching any agent.",
+        "operationId": "repairWorkspace",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepairWorkspaceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceRepairResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Repair workspace registration",
+        "tags": [
+          "control"
         ]
       }
     },

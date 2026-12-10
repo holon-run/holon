@@ -50,6 +50,24 @@ The minimum stable directory model is:
 The host keeps a registry of known workspaces. Each workspace entry has a
 stable `workspace_id` and `workspace_anchor`.
 
+`holon workspace repair <path>` explicitly asks the daemon to repair one
+ordinary registration left behind by the retired workspace ID migration. It
+does not attach or select a workspace. `attach` still rejects a legacy ID and
+suggests this command; retry `attach` after a successful repair.
+The CLI resolves relative paths against its own working directory, without
+requiring the directory to exist. The control API requires an absolute path.
+
+The daemon changes only an unambiguous registration with matching creation and
+update timestamps, a free expected ID, and no durable references to the old
+ID. The lookup, structured reference checks (including work items, their
+plan artifacts and workspace references, and briefs), and ID replacement
+share one write transaction. The published registry drops the old ID and
+exposes the new one before the workspace writer releases its publication gate.
+The response distinguishes `repaired` (one row), `unchanged`
+(already current or not registered), and `blocked` (zero rows). Give a
+`blocked` diagnostic to the operator; no references or AgentHome entries are
+migrated.
+
 ### `attached_workspaces` and `active_workspace`
 
 An agent may attach to more than one workspace over time. One workspace entry

@@ -6,8 +6,9 @@ pub use holon_client::wire::{
     CancelTimerRequest, ClearAgentModelRequest, ClearAgentTimezoneRequest, ControlPromptAttachment,
     ControlPromptFileAttachment, ControlPromptImageAttachment, ControlPromptRequest,
     ControlRequest, CreateAgentRequest, CreateTimerRequest, DebugPromptRequest, DeleteAgentRequest,
-    DetachWorkspaceRequest, ExitWorkspaceRequest, RenameAgentRequest, ResolveAgentDeletionRequest,
-    SetAgentModelRequest, SetAgentTimezoneRequest, TaskInputRequest, TaskStopRequest,
+    DetachWorkspaceRequest, ExitWorkspaceRequest, RenameAgentRequest, RepairWorkspaceRequest,
+    ResolveAgentDeletionRequest, SetAgentModelRequest, SetAgentTimezoneRequest, TaskInputRequest,
+    TaskStopRequest,
 };
 
 use super::*;

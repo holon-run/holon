@@ -2813,6 +2813,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/workspaces/repair": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Repair workspace registration
+         * @description Repair one unreferenced legacy workspace registration, without attaching or switching any agent.
+         */
+        post: operations["repairWorkspace"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/desktop/capabilities": {
         parameters: {
             query?: never;
@@ -8936,6 +8956,11 @@ export interface components {
         RenameAgentRequest: {
             [key: string]: unknown;
         };
+        /** RepairWorkspaceRequest */
+        RepairWorkspaceRequest: {
+            /** @description Absolute workspace path on the daemon host. */
+            path: string;
+        };
         /** ResolveAgentDeletionRequest */
         ResolveAgentDeletionRequest: {
             /** @description Operator-scoped resolution decision for a stopped deletion job. */
@@ -10900,6 +10925,17 @@ export interface components {
          *      Uses `untagged` serde for backward compatibility with previously serialized JSON.
          */
         WorkspaceProjectionMetadata: components["schemas"]["ManagedWorktreeProjectionMetadata"] | components["schemas"]["ExistingGitWorktreeProjectionMetadata"];
+        /** WorkspaceRepairResponse */
+        WorkspaceRepairResponse: {
+            /** Format: uint32 */
+            changed_rows: number;
+            expected_workspace_id: string;
+            old_workspace_id?: string | null;
+            operator_hint?: string | null;
+            reason?: string | null;
+            /** @enum {string} */
+            status: "repaired" | "unchanged" | "blocked";
+        };
     };
     responses: never;
     parameters: never;
@@ -17237,6 +17273,48 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    repairWorkspace: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RepairWorkspaceRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceRepairResponse"];
                 };
             };
             /** @description Client error JSON response. */

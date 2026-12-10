@@ -206,6 +206,7 @@ Skill management is split into library operations and agent enablement:
 | Command | Args | Options | Output | Initial stability | Notes |
 |---|---|---|---|---:|---|
 | `holon workspace attach` | `<PATH>` | `--agent <AGENT>` | JSON attach response | `stable` candidate | Workspace identity/projection contract is central to runtime stability. |
+| `holon workspace repair` | `<PATH>` | none | JSON `WorkspaceRepairResponse` | `experimental` | Operator-only, single existing registration; relative paths use the CLI working directory. Never attaches or switches a workspace. `blocked` includes a diagnostic and exits 1. |
 | `holon workspace exit` | none | `--agent <AGENT>` | JSON exit response | `stable` candidate | Should align with workspace-binding RFCs. |
 | `holon workspace detach` | `<WORKSPACE_ID>` | `--agent <AGENT>` | JSON detach response | `stable` candidate | `WORKSPACE_ID` stability belongs to API/runtime inventory. |
 

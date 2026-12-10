@@ -25,6 +25,10 @@ pub enum WorkspaceContextPublication {
 
 pub enum WorkspaceContextChange {
     Entry(WorkspaceEntry),
+    RekeyEntry {
+        old_workspace_id: String,
+        entry: WorkspaceEntry,
+    },
     Roots(Vec<(String, Option<ObservedRoots>)>),
 }
 
@@ -80,6 +84,13 @@ impl WorkspaceContext {
     pub fn apply(&mut self, change: WorkspaceContextChange) {
         match change {
             WorkspaceContextChange::Entry(entry) => {
+                self.entries.insert(entry.workspace_id.clone(), Ok(entry));
+            }
+            WorkspaceContextChange::RekeyEntry {
+                old_workspace_id,
+                entry,
+            } => {
+                self.entries.remove(&old_workspace_id);
                 self.entries.insert(entry.workspace_id.clone(), Ok(entry));
             }
             WorkspaceContextChange::Roots(workspaces) => {

@@ -767,6 +767,10 @@ pub fn router(state: AppState) -> Router {
             post(control::reveal_external_trigger),
         )
         .route(
+            "/control/workspaces/repair",
+            post(control::repair_workspace),
+        )
+        .route(
             "/control/agents/{agent_id}/workspace/attach",
             post(control::attach_workspace),
         )
@@ -2725,6 +2729,96 @@ mod tests {
         let host =
             RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
         (home, host)
+    }
+
+    #[tokio::test]
+    async fn workspace_repair_requires_control_and_does_not_attach() {
+        use holon_client::wire::{WorkspaceRepairResponse, WorkspaceRepairStatus};
+
+        let (home, host) = control_token_test_host();
+        let id = "workspace-repair-test";
+        host.create_named_agent(id, None).await.unwrap();
+        let path = home.path().join("repo");
+        let current = host.ensure_workspace_entry(path.clone()).unwrap();
+        let db = host.runtime_db().clone();
+        db.transaction(|tx| {
+            tx.execute(
+                "UPDATE workspace_entries SET workspace_id = 'legacy-test-id',
+                    payload_json = json_set(payload_json, '$.workspace_id', 'legacy-test-id')
+                 WHERE workspace_id = ?1",
+                [&current.workspace_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let agent_rows = || {
+            db.connection()
+                .unwrap()
+                .query_row(
+                    "SELECT (SELECT payload_json FROM agent_states WHERE agent_id = ?1)",
+                    [id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .unwrap()
+        };
+        let snapshot = agent_rows();
+        let app = router(AppState::for_tcp(host));
+        let request = |uri: &str, authorized: bool, path: &std::path::Path| {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json");
+            if authorized {
+                builder = builder.header(header::AUTHORIZATION, "Bearer secret");
+            }
+            builder
+                .body(Body::from(serde_json::json!({ "path": path }).to_string()))
+                .unwrap()
+        };
+        let repair = "/api/control/workspaces/repair";
+        let attach = format!("/api/control/agents/{id}/workspace/attach");
+        let rejected = app
+            .clone()
+            .oneshot(request(repair, false, &path))
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+        let relative = app
+            .clone()
+            .oneshot(request(repair, true, std::path::Path::new(".")))
+            .await
+            .unwrap();
+        assert_eq!(relative.status(), StatusCode::BAD_REQUEST);
+        let legacy_attach = app
+            .clone()
+            .oneshot(request(&attach, true, &path))
+            .await
+            .unwrap();
+        assert!(!legacy_attach.status().is_success());
+        let error = to_bytes(legacy_attach.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&error).contains("holon workspace repair"));
+
+        for (expected, changed) in [
+            (WorkspaceRepairStatus::Repaired, 1),
+            (WorkspaceRepairStatus::Unchanged, 0),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(request(repair, true, &path))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let receipt: WorkspaceRepairResponse =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(receipt.status, expected);
+            assert_eq!(receipt.changed_rows, changed);
+            assert_eq!(agent_rows(), snapshot);
+        }
+        let attached = app.oneshot(request(&attach, true, &path)).await.unwrap();
+        assert_eq!(attached.status(), StatusCode::OK);
     }
 
     #[tokio::test]

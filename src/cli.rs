@@ -1204,6 +1204,8 @@ impl ModelOperationArg {
 
 #[derive(Debug, Subcommand)]
 pub enum WorkspaceCommands {
+    /// Repair a single unreferenced legacy workspace registration through the daemon.
+    Repair { path: PathBuf },
     Attach {
         #[arg(long)]
         agent: Option<String>,

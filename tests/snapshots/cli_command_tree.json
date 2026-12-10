@@ -4964,5 +4964,18 @@
       }
     ],
     "aliases": []
+  },
+  {
+    "path": "workspace.repair",
+    "positionals": [
+      {
+        "name": "path",
+        "value_name": "PATH",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
   }
 ]
