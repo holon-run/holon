@@ -80,6 +80,21 @@ in the `misc` shard.
 
 - When adding a Rust integration target, run `python3 scripts/ci_test_shards.py
   validate` and confirm it lands in the intended shard.
+- When recording nightly run evidence for scheduled workflows, one shared
+  rule covers both `.github/workflows/acp-nightly.yml` (default branch
+  `main`, observation window start 18:37Z UTC) and
+  `.github/workflows/e2e-scheduler-nightly.yml` (default branch `main`,
+  observation window start 18:00Z UTC):
+  take the first `event=schedule` run whose `created_at` falls after the
+  window start, and record the run ID, its creation time, and the actual
+  status or conclusion of the first attempt (`run_attempt=1`).
+  Do not substitute a manual dispatch or a rerun for the natural scheduled
+  run, and do not skip a failed run to look for the next successful one.
+  If no record exists yet, write "as of <UTC time>, not yet observed" and do
+  not treat that as a lost event or a test failure.
+  Across multiple candidate windows, do not infer which day's cron a run
+  belongs to from `created_at` alone, and never let a single run count toward
+  more than one window.
 - When changing concurrency-sensitive lifecycle behavior, run both the focused
   target and `make test-concurrent`; do not move it into serial coverage
   without equivalent interleaving evidence.
