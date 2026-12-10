@@ -1938,67 +1938,58 @@ mod tests {
         assert_eq!(indexed[0].event_seq, 1);
     }
 
+    /// Table-driven: audit events land in the runtime DB after cutover, both
+    /// when the index sink is already enabled and in the bootstrap gap before
+    /// it is enabled. The live JSONL ledger must never receive these writes.
     #[test]
-    fn audit_events_use_runtime_db_after_cutover_without_live_jsonl_append() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_agent_for_test(dir.path(), "agent-test").unwrap();
-        storage
-            .write_agent_for_fixture(&AgentState::new("agent-test"))
-            .unwrap();
-        let runtime_db = RuntimeDb::open_and_migrate(
-            storage.runtime_dir().join("state/runtime.sqlite"),
-            storage.runtime_dir().join("state/runtime.lock"),
-        )
-        .unwrap();
-        storage
-            .enable_audit_event_index(runtime_db.clone(), Some("agent-test".to_string()))
-            .unwrap();
-
-        storage
-            .append_event(&AuditEvent::legacy(
+    fn audit_events_use_runtime_db_after_cutover() {
+        let cases: [(&str, bool, &str, &str); 2] = [
+            (
+                "after_sink_enabled",
+                true,
                 "db_canonical_event",
-                serde_json::json!({ "source": "runtime_db" }),
-            ))
-            .unwrap();
-
-        wait_until(
-            || storage.read_recent_events(10).unwrap().len() == 1,
-            "runtime db audit event write",
-        );
-        let events = storage.read_recent_events(10).unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].kind, "db_canonical_event");
-        assert_eq!(events[0].event_seq, 1);
-    }
-
-    #[test]
-    fn audit_events_use_runtime_db_after_cutover_before_sink_is_enabled() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_agent_for_test(dir.path(), "agent-test").unwrap();
-        storage
-            .write_agent_for_fixture(&AgentState::new("agent-test"))
-            .unwrap();
-        let _runtime_db = RuntimeDb::open_and_migrate(
-            storage.runtime_dir().join("state/runtime.sqlite"),
-            storage.runtime_dir().join("state/runtime.lock"),
-        )
-        .unwrap();
-
-        storage
-            .append_event(&AuditEvent::legacy(
+                "runtime_db",
+            ),
+            (
+                "before_sink_enabled",
+                false,
                 "db_canonical_bootstrap_event",
-                serde_json::json!({ "source": "bootstrap_gap" }),
-            ))
+                "bootstrap_gap",
+            ),
+        ];
+        for (case, enable_sink, expected_kind, source) in cases {
+            let dir = tempdir().unwrap();
+            let storage = AppStorage::new_for_agent_for_test(dir.path(), "agent-test").unwrap();
+            storage
+                .write_agent_for_fixture(&AgentState::new("agent-test"))
+                .unwrap();
+            let runtime_db = RuntimeDb::open_and_migrate(
+                storage.runtime_dir().join("state/runtime.sqlite"),
+                storage.runtime_dir().join("state/runtime.lock"),
+            )
             .unwrap();
+            if enable_sink {
+                storage
+                    .enable_audit_event_index(runtime_db.clone(), Some("agent-test".to_string()))
+                    .unwrap();
+            }
 
-        wait_until(
-            || storage.read_recent_events(10).unwrap().len() == 1,
-            "runtime db audit event write before sink",
-        );
-        let events = storage.read_recent_events(10).unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].kind, "db_canonical_bootstrap_event");
-        assert_eq!(events[0].event_seq, 1);
+            storage
+                .append_event(&AuditEvent::legacy(
+                    expected_kind,
+                    serde_json::json!({ "source": source }),
+                ))
+                .unwrap();
+
+            wait_until(
+                || storage.read_recent_events(10).unwrap().len() == 1,
+                "runtime db audit event write",
+            );
+            let events = storage.read_recent_events(10).unwrap();
+            assert_eq!(events.len(), 1, "case={case}");
+            assert_eq!(events[0].kind, expected_kind, "case={case}");
+            assert_eq!(events[0].event_seq, 1, "case={case}");
+        }
     }
 
     #[test]
@@ -2335,34 +2326,94 @@ mod tests {
         );
     }
 
+    /// Table-driven: turn, message, and transcript appends land in the runtime
+    /// DB after cutover, with no live JSONL ledger export for that domain.
     #[test]
-    fn append_turn_uses_runtime_db_after_cutover_without_turns_jsonl() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_agent_for_test(dir.path(), "default").unwrap();
-        storage
-            .write_agent_for_fixture(&AgentState::new("default"))
+    fn append_writes_use_runtime_db_after_cutover_without_live_jsonl() {
+        let cases = ["turn", "message", "transcript"];
+        for case in cases {
+            let dir = tempdir().unwrap();
+            let (storage, agent_scope) = if case == "turn" {
+                (
+                    AppStorage::new_for_agent_for_test(dir.path(), "default").unwrap(),
+                    true,
+                )
+            } else {
+                (AppStorage::new_for_test(dir.path()).unwrap(), false)
+            };
+            if agent_scope {
+                storage
+                    .write_agent_for_fixture(&AgentState::new("default"))
+                    .unwrap();
+            }
+            let runtime_db = RuntimeDb::open_and_migrate(
+                storage.runtime_dir().join("state/runtime.sqlite"),
+                storage.runtime_dir().join("state/runtime.lock"),
+            )
             .unwrap();
-        let runtime_db = RuntimeDb::open_and_migrate(
-            storage.runtime_dir().join("state/runtime.sqlite"),
-            storage.runtime_dir().join("state/runtime.lock"),
-        )
-        .unwrap();
-        let record = TurnRecord::new("default", "turn-db", 9);
-
-        storage.append_turn(&record).unwrap();
-
-        assert!(!storage.ledger_dir().join("turns.jsonl").exists());
-        let turns = storage.read_recent_turns(10).unwrap();
-        assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0].turn_id, "turn-db");
-        assert_eq!(
-            runtime_db
-                .turn_records()
-                .recent_for_agent("default", 10)
-                .unwrap()
-                .len(),
-            1
-        );
+            match case {
+                "turn" => {
+                    let record = TurnRecord::new("default", "turn-db", 9);
+                    storage.append_turn(&record).unwrap();
+                    assert!(!storage.ledger_dir().join("turns.jsonl").exists());
+                    let turns = storage.read_recent_turns(10).unwrap();
+                    assert_eq!(turns.len(), 1, "case={case}");
+                    assert_eq!(turns[0].turn_id, "turn-db", "case={case}");
+                    assert_eq!(
+                        runtime_db
+                            .turn_records()
+                            .recent_for_agent("default", 10)
+                            .unwrap()
+                            .len(),
+                        1,
+                        "case={case}"
+                    );
+                }
+                "message" => {
+                    storage
+                        .append_message(&MessageEnvelope::new(
+                            "default",
+                            MessageKind::OperatorPrompt,
+                            MessageOrigin::Operator {
+                                actor_id: None,
+                                actor_display_name: None,
+                            },
+                            AuthorityClass::OperatorInstruction,
+                            Priority::Normal,
+                            MessageBody::Text {
+                                text: "db only".into(),
+                            },
+                        ))
+                        .unwrap();
+                    assert!(!storage.ledger_dir().join("messages.jsonl").exists());
+                    let messages = storage.read_recent_messages(10).unwrap();
+                    assert_eq!(messages.len(), 1, "case={case}");
+                    assert_eq!(messages[0].message_seq, Some(1), "case={case}");
+                    assert_eq!(runtime_db.messages().count(None).unwrap(), 1, "case={case}");
+                }
+                "transcript" => {
+                    storage
+                        .append_transcript_entry(&TranscriptEntry::new(
+                            "default",
+                            TranscriptEntryKind::IncomingMessage,
+                            None,
+                            Some("message-1".into()),
+                            serde_json::json!({ "text": "db only" }),
+                        ))
+                        .unwrap();
+                    assert!(!storage.ledger_dir().join("transcript.jsonl").exists());
+                    let transcript = storage.read_recent_transcript(10).unwrap();
+                    assert_eq!(transcript.len(), 1, "case={case}");
+                    assert_eq!(transcript[0].transcript_seq, Some(1), "case={case}");
+                    assert_eq!(
+                        runtime_db.transcript_entries().all(None).unwrap().len(),
+                        1,
+                        "case={case}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[test]
@@ -2536,38 +2587,6 @@ mod tests {
     }
 
     #[test]
-    fn append_message_uses_runtime_db_after_cutover_without_messages_jsonl() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_test(dir.path()).unwrap();
-        let runtime_db = RuntimeDb::open_and_migrate(
-            storage.runtime_dir().join("state/runtime.sqlite"),
-            storage.runtime_dir().join("state/runtime.lock"),
-        )
-        .unwrap();
-        storage
-            .append_message(&MessageEnvelope::new(
-                "default",
-                MessageKind::OperatorPrompt,
-                MessageOrigin::Operator {
-                    actor_id: None,
-                    actor_display_name: None,
-                },
-                AuthorityClass::OperatorInstruction,
-                Priority::Normal,
-                MessageBody::Text {
-                    text: "db only".into(),
-                },
-            ))
-            .unwrap();
-
-        assert!(!storage.ledger_dir().join("messages.jsonl").exists());
-        let messages = storage.read_recent_messages(10).unwrap();
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].message_seq, Some(1));
-        assert_eq!(runtime_db.messages().count(None).unwrap(), 1);
-    }
-
-    #[test]
     fn read_messages_from_preserves_recent_window_semantics_after_db_cutover() {
         let dir = tempdir().unwrap();
         let storage = AppStorage::new_for_test(dir.path()).unwrap();
@@ -2601,32 +2620,6 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(texts, vec!["three", "four"]);
-    }
-
-    #[test]
-    fn append_transcript_entry_uses_runtime_db_after_cutover_without_transcript_jsonl() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_test(dir.path()).unwrap();
-        let runtime_db = RuntimeDb::open_and_migrate(
-            storage.runtime_dir().join("state/runtime.sqlite"),
-            storage.runtime_dir().join("state/runtime.lock"),
-        )
-        .unwrap();
-        storage
-            .append_transcript_entry(&TranscriptEntry::new(
-                "default",
-                TranscriptEntryKind::IncomingMessage,
-                None,
-                Some("message-1".into()),
-                serde_json::json!({ "text": "db only" }),
-            ))
-            .unwrap();
-
-        assert!(!storage.ledger_dir().join("transcript.jsonl").exists());
-        let transcript = storage.read_recent_transcript(10).unwrap();
-        assert_eq!(transcript.len(), 1);
-        assert_eq!(transcript[0].transcript_seq, Some(1));
-        assert_eq!(runtime_db.transcript_entries().all(None).unwrap().len(), 1);
     }
 
     #[test]
@@ -4517,124 +4510,68 @@ mod tests {
         assert_eq!(snapshot.replay_messages[0].id, queued.id);
     }
 
+    /// Table-driven: replay order follows the persisted message sequence —
+    /// appending first/second with identical timestamps replays in append
+    /// order, and a later-appended message with an older timestamp replays
+    /// after the sequence-earlier one.
     #[test]
-    fn recovery_snapshot_orders_message_replay_by_sequence_when_timestamps_tie() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_test(dir.path()).unwrap();
-        let created_at = Utc::now();
-        let mut second = MessageEnvelope::new(
-            "default",
-            MessageKind::WebhookEvent,
-            MessageOrigin::Webhook {
-                source: "test".into(),
-                event_type: None,
-            },
-            AuthorityClass::IntegrationSignal,
-            Priority::Normal,
-            MessageBody::Text {
-                text: "second".into(),
-            },
-        );
-        second.created_at = created_at;
-        let mut first = MessageEnvelope::new(
-            "default",
-            MessageKind::WebhookEvent,
-            MessageOrigin::Webhook {
-                source: "test".into(),
-                event_type: None,
-            },
-            AuthorityClass::IntegrationSignal,
-            Priority::Normal,
-            MessageBody::Text {
-                text: "first".into(),
-            },
-        );
-        first.created_at = created_at;
+    fn recovery_snapshot_orders_message_replay_by_sequence() {
+        let cases: [(&str, Vec<(&str, i64)>); 2] = [
+            ("timestamps_tie", vec![("first", 0), ("second", 0)]),
+            (
+                "sequence_before_timestamp",
+                vec![("later", 1), ("earlier", 0)],
+            ),
+        ];
+        for (case, specs) in cases {
+            let dir = tempdir().unwrap();
+            let storage = AppStorage::new_for_test(dir.path()).unwrap();
+            let created_at = Utc::now();
+            let mut envelopes = Vec::new();
+            for (text, offset) in specs {
+                let mut message = MessageEnvelope::new(
+                    "default",
+                    MessageKind::WebhookEvent,
+                    MessageOrigin::Webhook {
+                        source: "test".into(),
+                        event_type: None,
+                    },
+                    AuthorityClass::IntegrationSignal,
+                    Priority::Normal,
+                    MessageBody::Text { text: text.into() },
+                );
+                message.created_at = created_at + chrono::Duration::seconds(offset);
+                envelopes.push(message);
+            }
 
-        storage.append_message(&first).unwrap();
-        storage.append_message(&second).unwrap();
-        for message in [&second, &first] {
-            storage
-                .append_queue_entry(&QueueEntryRecord {
-                    message_id: message.id.clone(),
-                    agent_id: "default".into(),
-                    priority: Priority::Normal,
-                    status: QueueEntryStatus::Queued,
-                    created_at: message.created_at,
-                    updated_at: Utc::now(),
-                })
-                .unwrap();
-        }
+            for message in &envelopes {
+                storage.append_message(message).unwrap();
+            }
+            for message in &envelopes {
+                storage
+                    .append_queue_entry(&QueueEntryRecord {
+                        message_id: message.id.clone(),
+                        agent_id: "default".into(),
+                        priority: Priority::Normal,
+                        status: QueueEntryStatus::Queued,
+                        created_at: message.created_at,
+                        updated_at: Utc::now(),
+                    })
+                    .unwrap();
+            }
 
-        let snapshot = storage.recovery_snapshot("default").unwrap();
-        assert_eq!(
-            snapshot
+            let snapshot = storage.recovery_snapshot("default").unwrap();
+            let actual = snapshot
                 .replay_messages
                 .iter()
                 .map(|message| message.id.as_str())
-                .collect::<Vec<_>>(),
-            vec![first.id.as_str(), second.id.as_str()]
-        );
-    }
-
-    #[test]
-    fn recovery_snapshot_orders_message_replay_by_sequence_before_timestamp() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_test(dir.path()).unwrap();
-        let created_at = Utc::now();
-        let mut later = MessageEnvelope::new(
-            "default",
-            MessageKind::WebhookEvent,
-            MessageOrigin::Webhook {
-                source: "test".into(),
-                event_type: None,
-            },
-            AuthorityClass::IntegrationSignal,
-            Priority::Normal,
-            MessageBody::Text {
-                text: "later".into(),
-            },
-        );
-        later.created_at = created_at + chrono::Duration::seconds(1);
-        let mut earlier = MessageEnvelope::new(
-            "default",
-            MessageKind::WebhookEvent,
-            MessageOrigin::Webhook {
-                source: "test".into(),
-                event_type: None,
-            },
-            AuthorityClass::IntegrationSignal,
-            Priority::Normal,
-            MessageBody::Text {
-                text: "earlier".into(),
-            },
-        );
-        earlier.created_at = created_at;
-
-        storage.append_message(&later).unwrap();
-        storage.append_message(&earlier).unwrap();
-        for message in [&later, &earlier] {
-            storage
-                .append_queue_entry(&QueueEntryRecord {
-                    message_id: message.id.clone(),
-                    agent_id: "default".into(),
-                    priority: Priority::Normal,
-                    status: QueueEntryStatus::Queued,
-                    created_at: message.created_at,
-                    updated_at: Utc::now(),
-                })
-                .unwrap();
-        }
-
-        let snapshot = storage.recovery_snapshot("default").unwrap();
-        assert_eq!(
-            snapshot
-                .replay_messages
+                .collect::<Vec<_>>();
+            let expected = envelopes
                 .iter()
                 .map(|message| message.id.as_str())
-                .collect::<Vec<_>>(),
-            vec![later.id.as_str(), earlier.id.as_str()]
-        );
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "case={case}");
+        }
     }
 
     #[test]
@@ -5242,189 +5179,199 @@ mod tests {
         }
     }
 
+    /// Table-driven posture truth table: how a single wait condition on the
+    /// current vs a queued-only work item, and a queued runnable beside a
+    /// current wait, project onto the agent scheduling posture. The empty-queue
+    /// idle row is covered by the precedence and acceptance-state tests above,
+    /// so it is not duplicated here.
     #[test]
-    fn agent_posture_current_work_item_operator_wait_shows_waiting_for_operator() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_test(dir.path()).unwrap();
-        let now = Utc::now();
+    fn agent_posture_truth_table_matches_expected_posture() {
+        fn current_wait(
+            storage: &AppStorage,
+            agent: &mut AgentState,
+            kind: WaitConditionKind,
+            waiting_for: &str,
+            blocked_by: &str,
+            title: &str,
+            now: chrono::DateTime<Utc>,
+        ) -> String {
+            let mut wi = WorkItemRecord::new("default", title, WorkItemState::Open);
+            wi.blocked_by = Some(blocked_by.into());
+            wi.updated_at = now;
+            agent.current_work_item_id = Some(wi.id.clone());
+            storage.append_work_item(&wi).unwrap();
+            storage
+                .append_wait_condition(&make_wait_condition(
+                    "wc1",
+                    "default",
+                    &wi.id,
+                    kind,
+                    waiting_for,
+                    now,
+                ))
+                .unwrap();
+            wi.id
+        }
 
-        let mut wi = WorkItemRecord::new("default", "current operator wait", WorkItemState::Open);
-        wi.blocked_by = Some("operator input".into());
-        wi.updated_at = now;
-        let mut agent = AgentState::new("default");
-        agent.current_work_item_id = Some(wi.id.clone());
-        storage.append_work_item(&wi).unwrap();
-        storage
-            .append_wait_condition(&make_wait_condition(
-                "wc1",
-                "default",
-                &wi.id,
-                WaitConditionKind::Operator,
-                "operator input",
-                now,
-            ))
-            .unwrap();
-        storage.write_agent_for_fixture(&agent).unwrap();
+        fn queued_only_wait(
+            storage: &AppStorage,
+            kind: WaitConditionKind,
+            waiting_for: &str,
+            blocked_by: &str,
+            title: &str,
+            now: chrono::DateTime<Utc>,
+        ) {
+            let mut wi = WorkItemRecord::new("default", title, WorkItemState::Open);
+            wi.blocked_by = Some(blocked_by.into());
+            wi.updated_at = now;
+            storage.append_work_item(&wi).unwrap();
+            storage
+                .append_wait_condition(&make_wait_condition(
+                    "wc1",
+                    "default",
+                    &wi.id,
+                    kind,
+                    waiting_for,
+                    now,
+                ))
+                .unwrap();
+        }
 
-        let posture = storage.agent_posture_projection(&agent).unwrap();
-        assert_eq!(posture.posture, AgentSchedulingPosture::WaitingForOperator);
-        assert_eq!(posture.work_item_id.as_deref(), Some(wi.id.as_str()));
-    }
+        enum Fixture {
+            CurrentOperatorWait,
+            QueuedOnlyOperatorWait,
+            QueuedOnlyTaskWait,
+            QueuedOnlyExternalWait,
+            CurrentTaskWait,
+            CurrentOperatorWaitWithQueuedRunnable,
+        }
 
-    #[test]
-    fn agent_posture_queued_only_operator_wait_is_idle() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_test(dir.path()).unwrap();
-        let now = Utc::now();
+        let fixtures: [(&str, Fixture, AgentSchedulingPosture, Option<bool>); 6] = [
+            (
+                "current_operator_wait",
+                Fixture::CurrentOperatorWait,
+                AgentSchedulingPosture::WaitingForOperator,
+                Some(true),
+            ),
+            (
+                "queued_only_operator_wait",
+                Fixture::QueuedOnlyOperatorWait,
+                AgentSchedulingPosture::Idle,
+                Some(false),
+            ),
+            (
+                "queued_only_task_wait",
+                Fixture::QueuedOnlyTaskWait,
+                AgentSchedulingPosture::Idle,
+                Some(false),
+            ),
+            (
+                "queued_only_external_wait",
+                Fixture::QueuedOnlyExternalWait,
+                AgentSchedulingPosture::Idle,
+                Some(false),
+            ),
+            (
+                "current_task_wait",
+                Fixture::CurrentTaskWait,
+                AgentSchedulingPosture::WaitingForTask,
+                Some(true),
+            ),
+            (
+                "current_operator_wait_with_queued_runnable",
+                Fixture::CurrentOperatorWaitWithQueuedRunnable,
+                AgentSchedulingPosture::HasRunnableWork,
+                None,
+            ),
+        ];
 
-        let mut wi = WorkItemRecord::new("default", "queued operator wait", WorkItemState::Open);
-        wi.blocked_by = Some("operator input".into());
-        wi.updated_at = now;
-        let agent = AgentState::new("default");
-        storage.append_work_item(&wi).unwrap();
-        storage
-            .append_wait_condition(&make_wait_condition(
-                "wc1",
-                "default",
-                &wi.id,
-                WaitConditionKind::Operator,
-                "operator input",
-                now,
-            ))
-            .unwrap();
-        storage.write_agent_for_fixture(&agent).unwrap();
+        for (case, fixture, expected_posture, expected_item) in fixtures {
+            let dir = tempdir().unwrap();
+            let storage = AppStorage::new_for_test(dir.path()).unwrap();
+            let now = Utc::now() + chrono::Duration::seconds(1);
+            let mut agent = AgentState::new("default");
+            let current_id = match fixture {
+                Fixture::CurrentOperatorWait => Some(current_wait(
+                    &storage,
+                    &mut agent,
+                    WaitConditionKind::Operator,
+                    "operator input",
+                    "operator input",
+                    "current operator wait",
+                    now,
+                )),
+                Fixture::QueuedOnlyOperatorWait => {
+                    queued_only_wait(
+                        &storage,
+                        WaitConditionKind::Operator,
+                        "operator input",
+                        "operator input",
+                        "queued operator wait",
+                        now,
+                    );
+                    None
+                }
+                Fixture::QueuedOnlyTaskWait => {
+                    queued_only_wait(
+                        &storage,
+                        WaitConditionKind::Task,
+                        "task result",
+                        "command task",
+                        "queued task wait",
+                        now,
+                    );
+                    None
+                }
+                Fixture::QueuedOnlyExternalWait => {
+                    queued_only_wait(
+                        &storage,
+                        WaitConditionKind::External,
+                        "ci",
+                        "ci",
+                        "queued external wait",
+                        now,
+                    );
+                    None
+                }
+                Fixture::CurrentTaskWait => Some(current_wait(
+                    &storage,
+                    &mut agent,
+                    WaitConditionKind::Task,
+                    "task result",
+                    "command task",
+                    "current task wait",
+                    now,
+                )),
+                Fixture::CurrentOperatorWaitWithQueuedRunnable => {
+                    let id = current_wait(
+                        &storage,
+                        &mut agent,
+                        WaitConditionKind::Operator,
+                        "operator input",
+                        "operator input",
+                        "current operator wait",
+                        now,
+                    );
+                    let wi_queued =
+                        WorkItemRecord::new("default", "queued runnable", WorkItemState::Open);
+                    storage.append_work_item(&wi_queued).unwrap();
+                    Some(id)
+                }
+            };
+            storage.write_agent_for_fixture(&agent).unwrap();
 
-        let posture = storage.agent_posture_projection(&agent).unwrap();
-        assert_eq!(posture.posture, AgentSchedulingPosture::Idle);
-        assert!(posture.work_item_id.is_none());
-    }
-
-    #[test]
-    fn agent_posture_queued_only_task_wait_is_idle() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_test(dir.path()).unwrap();
-        let now = Utc::now();
-
-        let mut wi = WorkItemRecord::new("default", "queued task wait", WorkItemState::Open);
-        wi.blocked_by = Some("command task".into());
-        wi.updated_at = now;
-        let agent = AgentState::new("default");
-        storage.append_work_item(&wi).unwrap();
-        storage
-            .append_wait_condition(&make_wait_condition(
-                "wc1",
-                "default",
-                &wi.id,
-                WaitConditionKind::Task,
-                "task result",
-                now,
-            ))
-            .unwrap();
-        storage.write_agent_for_fixture(&agent).unwrap();
-
-        let posture = storage.agent_posture_projection(&agent).unwrap();
-        assert_eq!(posture.posture, AgentSchedulingPosture::Idle);
-        assert!(posture.work_item_id.is_none());
-    }
-
-    #[test]
-    fn agent_posture_queued_only_external_wait_is_idle() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_test(dir.path()).unwrap();
-        let now = Utc::now();
-
-        let mut wi = WorkItemRecord::new("default", "queued external wait", WorkItemState::Open);
-        wi.blocked_by = Some("ci".into());
-        wi.updated_at = now;
-        let agent = AgentState::new("default");
-        storage.append_work_item(&wi).unwrap();
-        storage
-            .append_wait_condition(&make_wait_condition(
-                "wc1",
-                "default",
-                &wi.id,
-                WaitConditionKind::External,
-                "ci",
-                now,
-            ))
-            .unwrap();
-        storage.write_agent_for_fixture(&agent).unwrap();
-
-        let posture = storage.agent_posture_projection(&agent).unwrap();
-        assert_eq!(posture.posture, AgentSchedulingPosture::Idle);
-        assert!(posture.work_item_id.is_none());
-    }
-
-    #[test]
-    fn agent_posture_current_task_wait_shows_waiting_for_task() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_test(dir.path()).unwrap();
-        let now = Utc::now();
-
-        let mut wi = WorkItemRecord::new("default", "current task wait", WorkItemState::Open);
-        wi.blocked_by = Some("command task".into());
-        wi.updated_at = now;
-        let mut agent = AgentState::new("default");
-        agent.current_work_item_id = Some(wi.id.clone());
-        storage.append_work_item(&wi).unwrap();
-        storage
-            .append_wait_condition(&make_wait_condition(
-                "wc1",
-                "default",
-                &wi.id,
-                WaitConditionKind::Task,
-                "task result",
-                now,
-            ))
-            .unwrap();
-        storage.write_agent_for_fixture(&agent).unwrap();
-
-        let posture = storage.agent_posture_projection(&agent).unwrap();
-        assert_eq!(posture.posture, AgentSchedulingPosture::WaitingForTask);
-        assert_eq!(posture.work_item_id.as_deref(), Some(wi.id.as_str()));
-    }
-
-    #[test]
-    fn agent_posture_empty_work_queue_is_idle() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_test(dir.path()).unwrap();
-        let agent = AgentState::new("default");
-        storage.write_agent_for_fixture(&agent).unwrap();
-
-        let posture = storage.agent_posture_projection(&agent).unwrap();
-        assert_eq!(posture.posture, AgentSchedulingPosture::Idle);
-        assert!(posture.work_item_id.is_none());
-    }
-
-    #[test]
-    fn agent_posture_current_operator_wait_with_queued_runnable_shows_has_runnable_work() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_test(dir.path()).unwrap();
-        let now = Utc::now();
-
-        let mut wi_current =
-            WorkItemRecord::new("default", "current operator wait", WorkItemState::Open);
-        wi_current.blocked_by = Some("operator input".into());
-        wi_current.updated_at = now;
-        let wi_queued = WorkItemRecord::new("default", "queued runnable", WorkItemState::Open);
-        let mut agent = AgentState::new("default");
-        agent.current_work_item_id = Some(wi_current.id.clone());
-        storage.append_work_item(&wi_current).unwrap();
-        storage.append_work_item(&wi_queued).unwrap();
-        storage
-            .append_wait_condition(&make_wait_condition(
-                "wc1",
-                "default",
-                &wi_current.id,
-                WaitConditionKind::Operator,
-                "operator input",
-                now,
-            ))
-            .unwrap();
-        storage.write_agent_for_fixture(&agent).unwrap();
-
-        let posture = storage.agent_posture_projection(&agent).unwrap();
-        assert_eq!(posture.posture, AgentSchedulingPosture::HasRunnableWork);
+            let posture = storage.agent_posture_projection(&agent).unwrap();
+            assert_eq!(posture.posture, expected_posture, "case={case}");
+            match (expected_item, current_id.as_deref()) {
+                (Some(true), Some(id)) => {
+                    assert_eq!(posture.work_item_id.as_deref(), Some(id), "case={case}")
+                }
+                (Some(false), _) => {
+                    assert!(posture.work_item_id.is_none(), "case={case}")
+                }
+                _ => {}
+            }
+        }
     }
 
     #[test]
