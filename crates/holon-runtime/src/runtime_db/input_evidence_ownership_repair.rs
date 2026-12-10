@@ -1,7 +1,8 @@
 //! v132 repairs ownership in place, before any runtime evidence reads.
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use holon_storage::episode_continuity::bytes_digest;
+use holon_storage::migrations::V133Progress;
 use rusqlite::{params, OptionalExtension, Transaction};
 
 use super::input_evidence_ownership_upgrade::{validate_canonical, Fingerprint, TABLES};
@@ -535,7 +536,18 @@ fn record_audit_tx(
 /// without requiring the retired `input_evidence_captures.metadata_digest`
 /// outer table seal, removing only `v132_unproven_historical_ownership`
 /// tombstones when an unowned canonical row is proven and bound.
-pub(super) fn reclaim_before_shadow_drop_tx(tx: &Transaction<'_>) -> Result<()> {
+pub(super) fn reclaim_before_shadow_drop_tx(
+    tx: &Transaction<'_>,
+    progress: &V133Progress,
+) -> Result<()> {
+    reclaim_before_shadow_drop_with_query(tx, progress, COLD_RECLAIM_QUERY)
+}
+
+fn reclaim_before_shadow_drop_with_query(
+    tx: &Transaction<'_>,
+    progress: &V133Progress,
+    cold_query: &str,
+) -> Result<()> {
     use holon_storage::episode_continuity::UPGRADE_BOUNDARY_KEY;
 
     let has_current: bool = tx.query_row(
@@ -555,12 +567,16 @@ pub(super) fn reclaim_before_shadow_drop_tx(tx: &Transaction<'_>) -> Result<()> 
         )
         .optional()?;
 
+    progress.phase("reclaim_identities");
     let mut identities = tx.prepare(
         "SELECT agent_id,status,payload_json FROM agent_identities
          WHERE status IN ('active','deleting')",
     )?;
     let mut rows = identities.query([])?;
     let now = Utc::now();
+    // Validate lazily, once per write transaction. No cold branch means no
+    // dependency on the lookup indexes in that legacy layout.
+    let mut cold_indexes_ready = false;
     while let Some(row) = rows.next()? {
         let agent = row.get_ref(0)?.as_str()?;
         let status = row.get_ref(1)?.as_str()?;
@@ -580,15 +596,57 @@ pub(super) fn reclaim_before_shadow_drop_tx(tx: &Transaction<'_>) -> Result<()> 
             continue;
         }
         let incarnation = i64::try_from(identity.incarnation)?;
-        let Some(seed) =
-            verified_bound_seed_tx(tx, agent, incarnation, upgrade_boundary.as_deref())?
-        else {
-            continue;
+        let reclaim = ReclaimProgress {
+            progress,
+            agent_digest: bytes_digest(agent.as_bytes()),
+            incarnation,
         };
-        reclaim_current_records_tx(tx, agent, incarnation, &seed, now)?;
-        reclaim_cold_seed_members_tx(tx, agent, incarnation, &seed, now)?;
+        reclaim.enter("reclaim_verify_seed", None);
+        if let Some(seed) =
+            verified_bound_seed_tx(tx, agent, incarnation, upgrade_boundary.as_deref())?
+        {
+            reclaim_current_records_tx(tx, agent, incarnation, &seed, now, &reclaim)?;
+            reclaim_cold_seed_members_tx(
+                tx,
+                agent,
+                &seed,
+                now,
+                &reclaim,
+                cold_query,
+                &mut cold_indexes_ready,
+            )?;
+        }
+        progress.phase("reclaim_identities");
     }
     Ok(())
+}
+
+struct ReclaimProgress<'a> {
+    progress: &'a V133Progress,
+    agent_digest: String,
+    incarnation: i64,
+}
+
+impl ReclaimProgress<'_> {
+    fn enter(&self, phase: &'static str, family: Option<Family>) {
+        self.progress.reclaim(
+            phase,
+            &self.agent_digest,
+            self.incarnation,
+            family.map(|family| family.as_str()),
+        );
+    }
+
+    fn count(&self, processed: u64, reclaimed: u64) {
+        // The heartbeat reports last known counts; completion is exact.
+        if processed.is_multiple_of(1024) {
+            self.progress.counts(processed, reclaimed, false);
+        }
+    }
+
+    fn finish(&self, processed: u64, reclaimed: u64) {
+        self.progress.counts(processed, reclaimed, true);
+    }
 }
 
 fn verified_bound_seed_tx(
@@ -668,9 +726,11 @@ fn reclaim_current_records_tx(
     incarnation: i64,
     seed: &str,
     now: DateTime<Utc>,
+    progress: &ReclaimProgress<'_>,
 ) -> Result<()> {
     for (family, table, key) in TABLES {
         let family_name = family.as_str();
+        progress.enter("current_scan", Some(family));
         let mut stmt = tx.prepare(&format!(
             "SELECT c.record_id,c.revision,c.content_digest,c.fingerprint_json,
                     EXISTS(
@@ -708,7 +768,10 @@ fn reclaim_current_records_tx(
         ))?;
         let mut rows = stmt.query(params![agent, incarnation, family_name, seed])?;
         let mut candidates = Vec::new();
+        let mut scanned = 0;
         while let Some(row) = rows.next()? {
+            scanned += 1;
+            progress.count(scanned, 0);
             let Ok(id) = row.get::<_, String>(0) else {
                 continue;
             };
@@ -739,6 +802,10 @@ fn reclaim_current_records_tx(
         drop(rows);
         drop(stmt);
 
+        progress.finish(scanned, 0);
+        progress.enter("current_apply", Some(family));
+        let mut processed = 0;
+        let mut reclaimed = 0;
         for (
             id,
             revision,
@@ -750,6 +817,8 @@ fn reclaim_current_records_tx(
             in_recovery_overlay,
         ) in candidates
         {
+            processed += 1;
+            progress.count(processed - 1, reclaimed);
             if has_tombstone && !is_v132_tombstone {
                 continue;
             }
@@ -804,18 +873,124 @@ fn reclaim_current_records_tx(
                     "v133_reclaimed_canonical_ownership_before_shadow_drop",
                     now,
                 )?;
+                reclaimed += 1;
             }
         }
+        progress.finish(processed, reclaimed);
     }
+    Ok(())
+}
+
+const COLD_RECLAIM_QUERY: &str =
+    "SELECT m.family,m.record_id,m.fingerprint_json,m.capture_phase,COALESCE(r.revision,1)
+     FROM input_evidence_seed_membership m
+     LEFT JOIN input_evidence_seed_recovery_current r
+        ON r.seed_id=m.seed_id AND r.family=m.family AND r.record_id=m.record_id
+     WHERE m.seed_id=?1
+       AND NOT EXISTS (
+           SELECT 1 FROM main.input_evidence_current c INDEXED BY input_native_known_current
+           WHERE c.agent_id=?2 AND c.family=m.family AND c.record_id=m.record_id
+       )
+       AND NOT EXISTS (
+           SELECT 1 FROM main.input_query_birth_members b INDEXED BY input_native_known_birth
+           WHERE b.agent_id=?2 AND b.identity_incarnation<>?3
+             AND b.family=m.family AND b.record_id=m.record_id
+       )
+     ORDER BY m.family,m.record_id,m.capture_phase";
+
+fn ensure_cold_reclaim_indexes_tx(tx: &Transaction<'_>, progress: &V133Progress) -> Result<()> {
+    for (index, table, birth) in [
+        (
+            "input_native_known_current",
+            "input_evidence_current",
+            false,
+        ),
+        (
+            "input_native_known_birth",
+            "input_query_birth_members",
+            true,
+        ),
+    ] {
+        progress.object("cold_check_index", index);
+        ensure_cold_reclaim_index_tx(tx, progress, index, table, birth)
+            .with_context(|| format!("v133 cold reclaim index {index} on {table}"))?;
+    }
+    Ok(())
+}
+
+fn ensure_cold_reclaim_index_tx(
+    tx: &Transaction<'_>,
+    progress: &V133Progress,
+    index: &'static str,
+    table: &'static str,
+    birth: bool,
+) -> Result<()> {
+    let owner: Option<(String, String)> = tx
+        .query_row(
+            "SELECT type,tbl_name FROM main.sqlite_schema
+             WHERE name=?1 COLLATE NOCASE AND type IN ('index','table','view')",
+            [index],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((kind, owner)) = owner {
+        ensure!(
+            kind == "index" && owner == table,
+            "existing object is not an index on the expected table"
+        );
+        let expected_index: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_index_list(?1,'main')
+             WHERE name=?2 COLLATE NOCASE AND origin='c' AND partial=0 AND \"unique\"=0)
+             AND (SELECT count(*) FROM pragma_index_xinfo(?2,'main') WHERE key=1)=2
+             AND (SELECT count(*) FROM pragma_index_xinfo(?2,'main')
+                  WHERE key=1 AND desc=0 AND coll='BINARY'
+                    AND ((seqno=0 AND name='family') OR (seqno=1 AND name='record_id')))=2",
+            params![table, index],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            expected_index,
+            "existing index does not match the expected key"
+        );
+        return Ok(());
+    }
+    let expected_columns: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name=?1 AND type='table')
+         AND (SELECT count(*) FROM pragma_table_info(?1,'main')
+              WHERE name IN ('family','record_id','agent_id') AND type='TEXT' COLLATE NOCASE)=3
+         AND (NOT ?2 OR EXISTS(SELECT 1 FROM pragma_table_info(?1,'main')
+              WHERE name='identity_incarnation' AND type='INTEGER' COLLATE NOCASE))",
+        params![table, birth],
+        |row| row.get(0),
+    )?;
+    ensure!(expected_columns, "missing expected columns in index target");
+    progress.object("cold_create_index", index);
+    // Restore the released definition, not an additional migration-only index.
+    tx.execute(
+        &format!("CREATE INDEX main.{index} ON {table}(family,record_id)"),
+        [],
+    )?;
+    let binary_columns: bool = tx.query_row(
+        "SELECT count(*)=2 FROM pragma_index_xinfo(?1,'main')
+         WHERE key=1 AND coll='BINARY'",
+        [index],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        binary_columns,
+        "index target columns do not use BINARY collation"
+    );
     Ok(())
 }
 
 fn reclaim_cold_seed_members_tx(
     tx: &Transaction<'_>,
     agent: &str,
-    incarnation: i64,
     seed: &str,
     now: DateTime<Utc>,
+    progress: &ReclaimProgress<'_>,
+    cold_query: &str,
+    indexes_ready: &mut bool,
 ) -> Result<()> {
     let has_membership_view: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='view' AND name='input_evidence_seed_membership')",
@@ -825,25 +1000,18 @@ fn reclaim_cold_seed_members_tx(
     if !has_membership_view {
         return Ok(());
     }
-    let mut stmt = tx.prepare_cached(
-        "SELECT m.family,m.record_id,m.fingerprint_json,m.capture_phase,COALESCE(r.revision,1)
-         FROM input_evidence_seed_membership m
-         LEFT JOIN input_evidence_seed_recovery_current r
-            ON r.seed_id=m.seed_id AND r.family=m.family AND r.record_id=m.record_id
-         WHERE m.seed_id=?1
-           AND NOT EXISTS (
-               SELECT 1 FROM input_evidence_current c
-               WHERE c.agent_id=?2 AND c.family=m.family AND c.record_id=m.record_id
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM input_query_birth_members b
-               WHERE b.agent_id=?2 AND b.identity_incarnation<>?3
-                 AND b.family=m.family AND b.record_id=m.record_id
-           )
-         ORDER BY m.family,m.record_id,m.capture_phase",
-    )?;
+    if !*indexes_ready {
+        ensure_cold_reclaim_indexes_tx(tx, progress.progress)?;
+        *indexes_ready = true;
+    }
+    let incarnation = progress.incarnation;
+    // The query may scan/sort before yielding any family; do not guess one.
+    progress.enter("cold_scan", None);
+    let mut stmt = tx.prepare_cached(cold_query)?;
     let mut rows = stmt.query(params![seed, agent, incarnation])?;
     let mut candidates = Vec::new();
+    let mut scanning = None;
+    let mut scanned = 0;
     while let Some(row) = rows.next()? {
         let Ok(family_raw) = row.get::<_, String>(0) else {
             continue;
@@ -851,6 +1019,16 @@ fn reclaim_cold_seed_members_tx(
         let Ok(family) = Family::from_str(&family_raw) else {
             continue;
         };
+        if scanning != Some(family) {
+            if scanning.is_some() {
+                progress.finish(scanned, 0);
+            }
+            scanning = Some(family);
+            progress.enter("cold_scan", scanning);
+            scanned = 0;
+        }
+        scanned += 1;
+        progress.count(scanned, 0);
         let Ok(id) = row.get::<_, String>(1) else {
             continue;
         };
@@ -868,7 +1046,23 @@ fn reclaim_cold_seed_members_tx(
     drop(rows);
     drop(stmt);
 
+    progress.finish(scanned, 0);
+
+    let mut applying = None;
+    let mut processed = 0;
+    let mut reclaimed = 0;
     for (family, id, fingerprint_raw, phase, revision) in candidates {
+        if applying != Some(family) {
+            if applying.is_some() {
+                progress.finish(processed, reclaimed);
+            }
+            applying = Some(family);
+            progress.enter("cold_apply", applying);
+            processed = 0;
+            reclaimed = 0;
+        }
+        processed += 1;
+        progress.count(processed - 1, reclaimed);
         if id.is_empty() || revision <= 0 {
             continue;
         }
@@ -923,7 +1117,11 @@ fn reclaim_cold_seed_members_tx(
                 "v133_reclaimed_cold_seed_ownership_before_shadow_drop",
                 now,
             )?;
+            reclaimed += 1;
         }
+    }
+    if applying.is_some() {
+        progress.finish(processed, reclaimed);
     }
     Ok(())
 }
@@ -961,7 +1159,7 @@ mod tests {
         },
     };
 
-    fn migrate_through(db: &mut rusqlite::Connection, version: i64) -> Result<()> {
+    pub(super) fn migrate_through(db: &mut rusqlite::Connection, version: i64) -> Result<()> {
         let current = current_schema_version(db)?;
         for migration in MIGRATIONS
             .iter()
@@ -1720,16 +1918,13 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn v133_reclaims_stale_seal_and_brief_records_before_dropping_shadow_tables() -> Result<()> {
+    pub(super) fn seed_v132_stale_seal_fixture(
+        db: &mut rusqlite::Connection,
+    ) -> Result<AgentIdentityRecord> {
         use crate::types::{BriefKind, BriefRecord};
         use holon_storage::episode_continuity::{bytes_digest, UPGRADE_BOUNDARY_KEY};
-        use holon_storage::migrations::{
-            RETIRED_SHADOW_QUALIFICATION_TABLES, RETIRED_SHADOW_QUALIFICATION_VIEWS,
-        };
 
-        let mut db = rusqlite::Connection::open_in_memory()?;
-        start_v129_fixture(&mut db)?;
+        start_v129_fixture(db)?;
         let tx = db.transaction()?;
         let identity = AgentIdentityRecord::new(
             "stale-seal-agent",
@@ -1949,7 +2144,7 @@ mod tests {
         tx.commit()?;
 
         // Through v132, the stale outer capture seal causes all 4 records to be tombstoned.
-        migrate_through(&mut db, 132)?;
+        migrate_through(db, 132)?;
         let pre_v133_tombstones: i64 = db.query_row(
             "SELECT COUNT(*) FROM input_evidence_prune_tombstones WHERE agent_id=?1",
             [&identity.agent_id],
@@ -1964,6 +2159,18 @@ mod tests {
              VALUES (?1,?2,'message','user-pruned-msg',99)",
             params![identity.agent_id, identity.incarnation],
         )?;
+
+        Ok(identity)
+    }
+
+    #[test]
+    fn v133_reclaims_stale_seal_and_brief_records_before_dropping_shadow_tables() -> Result<()> {
+        use holon_storage::migrations::{
+            RETIRED_SHADOW_QUALIFICATION_TABLES, RETIRED_SHADOW_QUALIFICATION_VIEWS,
+        };
+
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        let identity = seed_v132_stale_seal_fixture(&mut db)?;
 
         // Migrate v133: reclaims valid records, preserves tampered & user-pruned tombstones,
         // and physically drops all retired shadow views/tables.
@@ -2026,3 +2233,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, holon_lib_test_shard = "b"))]
+#[path = "input_evidence_ownership_repair/v133_tests.rs"]
+mod v133_tests;
