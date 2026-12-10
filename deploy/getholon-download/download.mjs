@@ -1,6 +1,8 @@
 const stableTag = /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/u;
 const sha256 = /^[a-f0-9]{64}$/u;
 const decoder = new TextDecoder("utf-8", { fatal: true });
+// Buffer the entry so a failed/truncated transfer never reaches the shell.
+const mirrorCliCommand = `(entry=$(curl -q -fsSL --max-redirs 0 https://getholon.cn/install.sh) && [ -n "$entry" ] && sh -c "$entry")`;
 
 function requireValid(value) {
   if (!value) throw new Error("Invalid download configuration or release metadata");
@@ -111,6 +113,14 @@ export async function showDownloadPage(document, configUrl = new URL("./config.j
     const { dmg, android, installerDigest } = checkManifest(JSON.parse(decoder.decode(bytes)), tag);
 
     const command = installCommand(base, tag, installerDigest);
+    const entry = field("mirror-cli-entry");
+    const useEntry = config.mirror_cli_entry === true && entry;
+    if (useEntry) {
+      field("mirror-cli-command").textContent = mirrorCliCommand;
+      field("command-link").href = "#mirror-cli-entry";
+      field("locked-command-title").textContent = "高级选项：安装固定版本";
+      entry.hidden = false;
+    }
     field("release-title").textContent = `稳定版 ${tag}`;
     field("command").textContent = command;
     field("dmg").href = `${fixed}/${dmg}`;
@@ -119,7 +129,7 @@ export async function showDownloadPage(document, configUrl = new URL("./config.j
     field("apk-checksum").href = `${fixed}/${android}.sha256`;
     field("copy").addEventListener("click", async () => {
       try {
-        await navigator.clipboard.writeText(command);
+        await navigator.clipboard.writeText(useEntry ? mirrorCliCommand : command);
         field("copy-status").textContent = "安装命令已复制。";
       } catch {
         field("copy-status").textContent = "无法访问剪贴板，请手动复制整段命令。";

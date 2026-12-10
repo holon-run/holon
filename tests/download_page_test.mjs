@@ -12,7 +12,10 @@ import { showDownloadPage } from "../deploy/getholon-download/download.mjs";
 const execFile = promisify(execFileCallback);
 const pageFiles = new URL("../deploy/getholon-download/", import.meta.url);
 const homepage = new URL("../deploy/getholon.cn/index.html", import.meta.url);
+const entryScript = await readFile(new URL("../deploy/getholon.cn/install.sh", import.meta.url));
 const installer = await readFile(new URL("../install.sh", import.meta.url));
+const publicEntry = "https://getholon.cn/install.sh";
+const publicMirror = "https://dl.getholon.cn";
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const json = value => JSON.stringify(value) + "\n";
 const tags = ["v1.9.0", "v1.10.0"];
@@ -32,21 +35,27 @@ set -eu
 # in the trace and allow the exact default GitHub route only in its own case.
 for url do :; done
 printf '%s\\n' "$url" >> "$FIXTURE_CURL_TRACE"
-if [ "\${FIXTURE_GITHUB:-}" = 1 ]; then
-  case "$url" in
-    https://github.com/holon-run/holon/releases/latest|https://github.com/holon-run/holon/releases/download/*)
-      remaining=$#
-      for arg do
-        shift
-        remaining=$((remaining - 1))
-        [ "$remaining" -eq 0 ] || set -- "$@" "$arg"
-      done
-      set -- "$@" "$FIXTURE_MIRROR/github/\${url#https://github.com/}"
-      ;;
-  esac
+target=
+case "$url" in
+  https://getholon.cn/install.sh) target="$FIXTURE_PAGE/install.sh" ;;
+  https://dl.getholon.cn/releases/*) target="$FIXTURE_MIRROR/cn/\${url#https://dl.getholon.cn/}" ;;
+  https://github.com/holon-run/holon/releases/latest|https://github.com/holon-run/holon/releases/download/*)
+    if [ "$FIXTURE_GITHUB" = 1 ]; then target="$FIXTURE_MIRROR/github/\${url#https://github.com/}"; fi ;;
+esac
+if [ -n "$target" ]; then
+  remaining=$#
+  for arg do
+    shift
+    remaining=$((remaining - 1))
+    [ "$remaining" -eq 0 ] || set -- "$@" "$arg"
+  done
+  set -- "$@" "$target"
 fi
-# No direct connections, ~/.curlrc, HTTPS tunnels, or non-HTTP redirects.
-exec "$FIXTURE_CURL" -q --proxy "$FIXTURE_PROXY" --noproxy '' \\
+# No direct connections, HTTPS tunnels, or non-HTTP redirects. Only allow
+# curl to load a config when the entry supplies its scoped CURL_HOME.
+quiet=
+if [ -z "\${CURL_HOME:-}" ]; then quiet=-q; fi
+exec "$FIXTURE_CURL" \${quiet:+-q} --proxy "$FIXTURE_PROXY" --noproxy '' \\
   --proto '=http' --proto-redir '=http' --max-time 10 "$@"
 `;
 
@@ -90,12 +99,14 @@ async function fixture(t) {
   // The proxy shares the actual fixture route table but never forwards requests.
   // Log both received requests and redirects served, even when not followed.
   const serve = (req, res, url) => {
-    const { body, location, type } = routes.get(url) || {};
+    const { body, location, type, length, onRequest } = routes.get(url) || {};
     const status = location ? 302 : body === undefined ? 404 : 200;
     trace.push({ method: req.method, url, status, ...(location && { location }) });
+    onRequest?.();
     res.writeHead(status, {
       ...(location && { Location: location }),
       ...(type && { "Content-Type": type }),
+      ...(length !== undefined && { "Content-Length": length, Connection: "close" }),
       ...(url === pointer || url.endsWith("/manifest.json") ? { "Access-Control-Allow-Origin": page } : {}),
     });
     res.end(body);
@@ -120,6 +131,8 @@ async function fixture(t) {
   const fixed = tag => `${mirror}/cn/releases/download/${tag}`;
   const manifestUrl = tag => `${fixed(tag)}/manifest.json`;
   routes.set(pageUrl, { body: await readFile(homepage), type: "text/html; charset=utf-8" });
+  const entryUrl = `${page}/install.sh`;
+  routes.set(entryUrl, { body: entryScript, type: "text/plain; charset=utf-8" });
   for (const [file, type] of Object.entries({
     "index.html": "text/html; charset=utf-8",
     "config.json": "application/json",
@@ -151,14 +164,15 @@ async function fixture(t) {
     return { home, temp, binary: join(home, ".local/bin/holon") };
   };
   const curlTrace = join(root, "curl.log");
-  const run = async (command, { home, temp }, github = false) => {
+  const run = async (command, { home, temp }, github = false, overrides = {}) => {
     await writeFile(curlTrace, "");
     const result = await execFile("sh", ["-c", command], {
       cwd: home, timeout: 15000,
       env: {
         PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`, HOME: home, TMPDIR: temp,
         FIXTURE_CURL: curlPath, FIXTURE_CURL_TRACE: curlTrace, FIXTURE_PROXY: proxy,
-        FIXTURE_MIRROR: mirror, FIXTURE_GITHUB: github ? "1" : "0",
+        FIXTURE_MIRROR: mirror, FIXTURE_PAGE: page, FIXTURE_GITHUB: github ? "1" : "0",
+        ...overrides,
       },
     }).catch(error => error);
     assert.deepEqual(await readdir(temp), [], "temporary files must be removed");
@@ -177,7 +191,9 @@ async function fixture(t) {
       assert.match(html, /<section id="release" hidden\b/u);
       assert.match(html, /href="https:\/\/github\.com\/holon-run\/holon\/releases"/u);
       const elements = new Map([...html.matchAll(/<[^<>]+ id="([^"]+)"([^<>]*)>/gu)].map(([, id, attrs]) =>
-        [id, { hidden: /\bhidden\b/u.test(attrs), textContent: "", addEventListener() {} }]));
+        [id, { hidden: /\bhidden\b/u.test(attrs), textContent: "", addEventListener(event, handler) {
+          this[event] = handler;
+        } }]));
       const stylesheet = html.match(/<link rel="stylesheet" href="([^"]+)"/u)?.[1];
       const module = html.match(/<script type="module" src="([^"]+)"/u)?.[1];
       assert.ok(stylesheet && module, "homepage must load the download assets");
@@ -186,15 +202,31 @@ async function fixture(t) {
       }
       await showDownloadPage({ URL: pageUrl, getElementById: id => elements.get(id) }, config);
       const get = id => elements.get(id);
-      return { hidden: get("release").hidden, command: get("command").textContent, get };
+      return { hidden: get("release").hidden, command: get("command").textContent,
+        entry: get("mirror-cli-command").textContent, get };
     } finally {
       globalThis.fetch = realFetch;
     }
   };
   const urls = () => trace.splice(0).map(entry => entry.url);
   const pageRequests = [pageUrl, `${pagePath}style.css`, `${pagePath}download.mjs`, config];
-  return { page, mirror, pointer, fixed, manifestUrl, fixtures, routes, trace, urls, pageRequests,
+  return { page, mirror, pointer, fixed, manifestUrl, fixtures, routes, trace, urls, pageRequests, entryUrl,
     setPointer, enable, dirs, run, view };
+}
+
+async function copiedCommand(view) {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  let copied;
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
+    clipboard: { async writeText(command) { copied = command; } },
+  } });
+  try {
+    await view.get("copy").click();
+    return copied;
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "navigator", previous);
+    else delete globalThis.navigator;
+  }
 }
 
 test("the legacy download page points to the filing and download homepage", async () => {
@@ -415,6 +447,129 @@ test("fixture rejects cross-origin installer redirects without egress", async t 
     f.routes.set(archive, originalArchive);
   }
   await assert.rejects(access(home.binary), { code: "ENOENT" });
+});
+
+test("the deployment flag opts into the one-line command and preserves the locked command", async t => {
+  const f = await fixture(t);
+  for (const options of [{}, { mirror_cli_entry: false }, { mirror_cli_entry: "true" }]) {
+    f.enable(tags[0], options);
+    const view = await f.view();
+    assert.equal(view.get("mirror-cli-entry").hidden, true);
+    assert.equal(view.entry, "");
+    assert.equal(await copiedCommand(view), view.command);
+  }
+  f.enable(tags[0], { mirror_cli_entry: true, mirror_base: null });
+  let view = await f.view();
+  assert.equal(view.hidden, true);
+  assert.equal(view.get("mirror-cli-entry").hidden, true);
+  f.enable(tags[0], { mirror_cli_entry: true });
+  f.urls();
+  view = await f.view();
+  assert.equal(view.get("mirror-cli-entry").hidden, false);
+  assert.equal(view.get("command-link").href, "#mirror-cli-entry");
+  assert.match(view.get("locked-command-title").textContent, /高级选项/u);
+  assert.ok(view.entry.includes(publicEntry));
+  assert.equal(view.entry.includes("\n"), false);
+  assert.equal(await copiedCommand(view), view.entry);
+  assert.ok(view.command.includes(`--version '${tags[0]}' --no-app`));
+  assert.deepEqual(f.urls(), [...f.pageRequests, f.pointer, f.manifestUrl(tags[0])]);
+  f.routes.delete(f.manifestUrl(tags[0]));
+  view = await f.view();
+  assert.equal(view.hidden, true);
+  assert.equal(view.get("mirror-cli-entry").hidden, true);
+  assert.equal(view.entry, "");
+});
+
+test("one-line CLI installs from the mirror, locking the pointer through an update", async t => {
+  const f = await fixture(t);
+  const [tag, next] = tags;
+  f.enable(tag, { mirror_cli_entry: true });
+  const { entry } = await f.view();
+  f.urls();
+  const manifestUrl = f.manifestUrl(tag);
+  const manifest = f.routes.get(manifestUrl);
+  f.routes.set(manifestUrl, { ...manifest, onRequest: () => f.setPointer(next) });
+  for (const [os, cpu, archive] of [
+    ["linux", "x86_64", "holon-linux-amd64.tar.gz"],
+    ["darwin", "arm64", "holon-darwin-arm64.tar.gz"],
+    ["darwin", "x86_64", "holon-darwin-amd64.tar.gz"],
+  ]) {
+    f.setPointer(tag);
+    const home = await f.dirs(`${os}-${cpu}`);
+    const result = await f.run(entry, home, false, { HOLON_OS: os, HOLON_ARCH: cpu });
+    assert.equal(result.code, undefined, result.stderr);
+    await version(home, tag);
+    await assert.rejects(access(join(home.home, "Applications", "Holon.app")), { code: "ENOENT" });
+    assert.equal(JSON.parse(f.routes.get(f.pointer).body).tag, next);
+    const prefix = `${publicMirror}/releases`;
+    assert.deepEqual(result.requests, [publicEntry, `${prefix}/latest.json`,
+      ...["manifest.json", "install.sh", archive, "checksums.txt"].map(file => `${prefix}/download/${tag}/${file}`)]);
+    assert.deepEqual(f.urls(), [f.entryUrl, f.pointer, manifestUrl,
+      ...["install.sh", archive, "checksums.txt"].map(file => `${f.fixed(tag)}/${file}`)]);
+  }
+});
+
+test("one-line CLI stops at missing, invalid, tampered, or redirected responses", async t => {
+  const f = await fixture(t);
+  const [tag] = tags;
+  f.enable(tag, { mirror_cli_entry: true });
+  const { entry } = await f.view();
+  f.urls();
+  const home = await f.dirs("entry-failure");
+  const fixed = f.fixed(tag);
+  const chain = [f.entryUrl, f.pointer, f.manifestUrl(tag), `${fixed}/install.sh`,
+    `${fixed}/${archiveName}`, `${fixed}/checksums.txt`];
+  const original = chain.map(url => f.routes.get(url));
+  const invalidPointer = fields => json({ ...JSON.parse(original[1].body), ...fields });
+  const manifest = f.fixtures.get(tag).manifest;
+  const shellAsset = manifest.assets.find(asset => asset.name === "install.sh");
+  const invalidManifest = fields => json({ ...manifest, ...fields });
+
+  async function check(index, response, error, { updatePointer = false, requests = index + 1, code = 1 } = {}) {
+    if (response) f.routes.set(chain[index], response);
+    else f.routes.delete(chain[index]);
+    if (updatePointer) f.setPointer(tag);
+    const result = await f.run(entry, home);
+    assert.equal(result.code, code, result.stderr);
+    assert.match(result.stderr, error);
+    assert.doesNotMatch(result.stdout, /UNVERIFIED SCRIPT RAN/u);
+    assert.deepEqual(f.urls(), chain.slice(0, requests), "must not attempt any fallback or redirect");
+    await assert.rejects(access(home.binary), { code: "ENOENT" });
+    f.routes.set(chain[index], original[index]);
+    f.setPointer(tag);
+  }
+
+  for (const [index, error] of [/404/u, /latest\.json.*404/u, /manifest\.json.*404/u, /install\.sh.*404/u].entries()) {
+    await check(index, null, error, { code: index === 0 ? 22 : 1 });
+  }
+  await check(0, { body: "printf 'UNVERIFIED SCRIPT RAN\\n'\n", length: 256 }, /curl:/u, { code: 18 });
+  for (const body of ["invalid json", ...[
+    { schema_version: 2 }, { schema_version: "1" }, { tag: "v1.9.0-beta.1" },
+    { tag: "v01.9.0" }, { tag: "v1.9.0\n" }, { manifest_sha256: "wrong" },
+  ].map(invalidPointer)]) {
+    await check(1, { body }, /latest\.json 无效/u);
+  }
+  // Whitespace alone changes the raw digest, not the decoded JSON.
+  await check(2, { body: original[2].body.trim() }, /manifest\.json 的 SHA-256 不匹配/u);
+  for (const body of [
+    "invalid json", ...[
+      { schema_version: 2 }, { tag: tags[1] },
+      { assets: manifest.assets.filter(asset => asset !== shellAsset) },
+      { assets: [...manifest.assets, { ...shellAsset, kind: "checksum" }] },
+      { assets: [{ ...shellAsset, kind: "cli" }] },
+      { assets: [{ ...shellAsset, sha256: "G".repeat(64) }] },
+    ].map(invalidManifest),
+  ]) {
+    await check(2, { body }, /manifest\.json 无效/u, { updatePointer: true });
+  }
+  await check(3, { body: "printf 'UNVERIFIED SCRIPT RAN\\n'\n" }, /install\.sh 的 SHA-256 不匹配/u);
+  await check(4, { body: "corrupt archive" }, /sha256 mismatch/u, { requests: 6 });
+  for (const [index, error] of [
+    /redirect/u, /latest\.json.*302/u, /manifest\.json.*302/u, /install\.sh.*302/u,
+    /failed to download/u, /failed to download/u,
+  ].entries()) {
+    await check(index, { location: "http://github.com/blocked" }, error, { code: index === 0 ? 47 : 1 });
+  }
 });
 
 test("unmodified installer still uses default GitHub release URL and latest redirect", async t => {
