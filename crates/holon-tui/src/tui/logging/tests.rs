@@ -239,60 +239,56 @@ fn presentation_log_drops_single_records_larger_than_limit() {
     assert!(!writer.root.join("presentation.jsonl").exists());
 }
 
-#[test]
-fn turn_terminal_records_are_routed_to_turns_not_errors() {
-    let writer = TuiLogWriter::new_temp().unwrap();
-    let event = ProjectionEventRecord {
-        id: "evt_terminal".into(),
+fn sample_event_record(id: &str, kind: &str) -> ProjectionEventRecord {
+    ProjectionEventRecord {
+        id: id.into(),
         event_seq: 10,
         ts: Utc::now(),
-        kind: "turn_terminal".into(),
+        kind: kind.into(),
         lane: ProjectionEventLane::Debug,
-        summary: "turn completed".into(),
+        summary: format!("{kind} summary"),
         presentation: OperatorEventPresentation {
             visibility: OperatorVisibility::Trace,
             category: OperatorEventCategory::Trace,
-            title: "Turn".into(),
+            title: "Event".into(),
             body: None,
-            summary: "turn completed".into(),
-            source_event_kind: "turn_terminal".into(),
+            summary: format!("{kind} summary"),
+            source_event_kind: kind.into(),
         },
-        payload: json!({ "kind": "completed" }),
-    };
-
-    writer.write_event(&event).unwrap();
-
-    assert!(!writer.root.join("errors.jsonl").exists());
-    let line = fs::read_to_string(writer.root.join("turns.jsonl")).unwrap();
-    let record: Value = serde_json::from_str(line.trim()).unwrap();
-    assert_eq!(record["kind"], "turn_terminal");
+        payload: json!({ "kind": kind }),
+    }
 }
 
 #[test]
-fn runtime_errors_are_routed_to_errors_not_turns() {
-    let writer = TuiLogWriter::new_temp().unwrap();
-    let event = ProjectionEventRecord {
-        id: "evt_error".into(),
-        event_seq: 11,
-        ts: Utc::now(),
-        kind: "runtime_error".into(),
-        lane: ProjectionEventLane::Debug,
-        summary: "runtime failed".into(),
-        presentation: OperatorEventPresentation {
-            visibility: OperatorVisibility::Trace,
-            category: OperatorEventCategory::Trace,
-            title: "Runtime".into(),
-            body: None,
-            summary: "runtime failed".into(),
-            source_event_kind: "runtime_error".into(),
-        },
-        payload: json!({ "error": "failed" }),
-    };
+fn event_records_route_by_kind_to_the_matching_lane_file() {
+    let cases = [
+        (
+            "turn_terminal",
+            "turns.jsonl",
+            "errors.jsonl",
+            "evt_terminal",
+            "turn_terminal",
+        ),
+        (
+            "runtime_error",
+            "errors.jsonl",
+            "turns.jsonl",
+            "evt_error",
+            "runtime_error",
+        ),
+    ];
+    for (case, expected_file, forbidden_file, id, kind) in cases {
+        let writer = TuiLogWriter::new_temp().unwrap();
+        let event = sample_event_record(id, kind);
 
-    writer.write_event(&event).unwrap();
+        writer.write_event(&event).unwrap();
 
-    assert!(!writer.root.join("turns.jsonl").exists());
-    let line = fs::read_to_string(writer.root.join("errors.jsonl")).unwrap();
-    let record: Value = serde_json::from_str(line.trim()).unwrap();
-    assert_eq!(record["kind"], "runtime_error");
+        assert!(
+            !writer.root.join(forbidden_file).exists(),
+            "case={case}: {forbidden_file} must not be created"
+        );
+        let line = fs::read_to_string(writer.root.join(expected_file)).unwrap();
+        let record: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(record["kind"], kind, "case={case}");
+    }
 }

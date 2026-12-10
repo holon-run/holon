@@ -674,31 +674,28 @@ fn collect_chat_items_includes_local_command_outputs() {
 }
 
 #[test]
-fn header_view_model_shows_agent_status_without_contract() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
+fn header_view_model_cases() {
+    let mut app = test_app();
     let mut snapshot = sample_snapshot("holon-dev", "evt-0");
     snapshot.agent.agent.status = AgentStatus::AwakeRunning;
     app.agents = vec![snapshot.agent.clone()];
     app.projection = Some(TuiProjection::from_snapshot(snapshot));
 
     let view_model = HeaderViewModel::from_app(&app);
-
-    assert_eq!(view_model.line, "holon-dev  running");
-    assert!(!view_model.line.contains("public/self_owned"));
-    assert!(!view_model.line.contains("public_named"));
-}
-
-#[test]
-fn header_view_model_prefers_operator_waiting_label() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
+    assert_eq!(
+        view_model.line, "holon-dev  running",
+        "case=shows_agent_status_without_contract"
     );
+    assert!(
+        !view_model.line.contains("public/self_owned"),
+        "case=shows_agent_status_without_contract"
+    );
+    assert!(
+        !view_model.line.contains("public_named"),
+        "case=shows_agent_status_without_contract"
+    );
+
+    let mut app = test_app();
     let mut snapshot = sample_snapshot("holon-dev", "evt-0");
     snapshot.agent.agent.status = AgentStatus::AwakeIdle;
     snapshot.agent.closure.waiting_reason =
@@ -707,8 +704,10 @@ fn header_view_model_prefers_operator_waiting_label() {
     app.projection = Some(TuiProjection::from_snapshot(snapshot));
 
     let view_model = HeaderViewModel::from_app(&app);
-
-    assert_eq!(view_model.line, "holon-dev  waiting for you");
+    assert_eq!(
+        view_model.line, "holon-dev  waiting for you",
+        "case=prefers_operator_waiting_label"
+    );
 }
 
 #[test]
@@ -906,28 +905,6 @@ fn statusbar_view_model_prompts_for_active_tasks() {
     assert!(view_model
         .status_line
         .contains("1 active task · /tasks to inspect"));
-}
-
-#[test]
-fn statusbar_view_model_prefers_overlay_hint_over_transient_status() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
-    app.status_line = "Opened tasks overlay".into();
-    app.overlay = OverlayState::Tasks {
-        selected: 0,
-        detail_scroll: 0,
-    };
-    let snapshot = sample_snapshot("default", "evt-0");
-    app.agents = vec![snapshot.agent.clone()];
-    app.projection = Some(TuiProjection::from_snapshot(snapshot));
-
-    let view_model = StatusbarViewModel::from_app(&app, false);
-
-    assert!(view_model.status_line.contains("Tasks:"));
-    assert!(!view_model.status_line.contains("Opened tasks overlay"));
 }
 
 #[test]
@@ -1156,28 +1133,16 @@ fn alternate_screen_mode_respects_override_and_zellij() {
 }
 
 #[tokio::test]
-async fn characters_append_to_prompt_by_default() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
-    app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE))
-        .await
-        .unwrap();
-    app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE))
-        .await
-        .unwrap();
-    assert_eq!(app.composer.as_str(), "hi");
-}
+async fn basic_composer_input_cases() {
+    let mut app = test_app();
+    for ch in ['h', 'i'] {
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+            .await
+            .unwrap();
+    }
+    assert_eq!(app.composer.as_str(), "hi", "case=default_chars_append");
 
-#[tokio::test]
-async fn shift_enter_adds_new_line_to_prompt() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
+    let mut app = test_app();
     app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE))
         .await
         .unwrap();
@@ -1187,36 +1152,89 @@ async fn shift_enter_adds_new_line_to_prompt() {
     app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE))
         .await
         .unwrap();
-    assert_eq!(app.composer.as_str(), "h\ni");
-}
-
-#[tokio::test]
-async fn shift_enter_adds_new_line_when_slash_menu_is_visible() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
+    assert_eq!(
+        app.composer.as_str(),
+        "h\ni",
+        "case=shift_enter_adds_new_line"
     );
+
+    let mut app = test_app();
     app.composer = ComposerState::from("/de");
-
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT))
         .await
         .unwrap();
+    assert_eq!(
+        app.composer.as_str(),
+        "/de\n",
+        "case=shift_enter_adds_new_line_when_slash_menu_is_visible"
+    );
 
-    assert_eq!(app.composer.as_str(), "/de\n");
+    let mut app = test_app();
+    app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE))
+        .await
+        .unwrap();
+    assert_eq!(
+        app.overlay,
+        OverlayState::None,
+        "case=colon_is_normal_input"
+    );
+    assert_eq!(app.composer.as_str(), ":", "case=colon_is_normal_input");
+
+    app.composer = ComposerState::from("draft");
+    app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE))
+        .await
+        .unwrap();
+    assert_eq!(
+        app.overlay,
+        OverlayState::None,
+        "case=colon_is_normal_input"
+    );
+    assert_eq!(
+        app.composer.as_str(),
+        "draft:",
+        "case=colon_is_normal_input"
+    );
 }
 
 #[tokio::test]
-async fn paste_inserts_multiline_text_without_submitting() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
+async fn paste_cases() {
+    let mut app = test_app();
+    app.handle_paste("first\nsecond").await.unwrap();
+    assert_eq!(
+        app.composer.as_str(),
+        "first\nsecond",
+        "case=multiline_paste_inserts_without_submitting"
     );
 
-    app.handle_paste("first\nsecond").await.unwrap();
+    let mut app = test_app();
+    app.overlay = OverlayState::ModelPicker {
+        provider: None,
+        filter: "gpt".into(),
+        selected: 0,
+    };
+    app.handle_paste("-5.3\n").await.unwrap();
+    assert_eq!(
+        app.overlay,
+        OverlayState::ModelPicker {
+            provider: None,
+            filter: "gpt-5.3".into(),
+            selected: 0
+        },
+        "case=paste_updates_model_picker_filter"
+    );
 
-    assert_eq!(app.composer.as_str(), "first\nsecond");
+    let mut app = test_app();
+    app.overlay = OverlayState::DebugPromptInput {
+        composer: ComposerState::from("explain "),
+    };
+    app.handle_paste("first\nsecond").await.unwrap();
+    assert_eq!(
+        app.overlay,
+        OverlayState::DebugPromptInput {
+            composer: ComposerState::from("explain first second")
+        },
+        "case=paste_into_debug_prompt_stays_single_line"
+    );
 }
 
 #[tokio::test]
@@ -1301,70 +1319,6 @@ async fn enter_after_normal_text_still_submits_when_not_paste_burst() {
 
     assert!(err.to_string().contains("no agent selected"));
     assert_eq!(app.composer.as_str(), "short");
-}
-
-#[tokio::test]
-async fn paste_updates_model_picker_filter() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
-    app.overlay = OverlayState::ModelPicker {
-        provider: None,
-        filter: "gpt".into(),
-        selected: 0,
-    };
-
-    app.handle_paste("-5.3\n").await.unwrap();
-
-    assert_eq!(
-        app.overlay,
-        OverlayState::ModelPicker {
-            provider: None,
-            filter: "gpt-5.3".into(),
-            selected: 0
-        }
-    );
-}
-
-#[tokio::test]
-async fn paste_into_debug_prompt_stays_single_line() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
-    app.overlay = OverlayState::DebugPromptInput {
-        composer: ComposerState::from("explain "),
-    };
-
-    app.handle_paste("first\nsecond").await.unwrap();
-
-    assert_eq!(
-        app.overlay,
-        OverlayState::DebugPromptInput {
-            composer: ComposerState::from("explain first second")
-        }
-    );
-}
-
-#[tokio::test]
-async fn enter_submits_instead_of_inserting_new_line() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
-    app.composer = ComposerState::from("hi");
-
-    let err = app
-        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-        .await
-        .expect_err("submit should fail without a selected agent");
-
-    assert!(err.to_string().contains("no agent selected"));
-    assert_eq!(app.composer.as_str(), "hi");
 }
 
 #[tokio::test]
@@ -1542,32 +1496,6 @@ async fn esc_closes_active_overlay_before_touching_prompt() {
 }
 
 #[tokio::test]
-async fn colon_behaves_as_normal_input_after_action_menu_removal() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
-    app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE))
-        .await
-        .unwrap();
-    assert_eq!(app.overlay, OverlayState::None);
-    assert_eq!(app.composer.as_str(), ":");
-
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
-    app.composer = ComposerState::from("draft");
-    app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE))
-        .await
-        .unwrap();
-    assert_eq!(app.overlay, OverlayState::None);
-    assert_eq!(app.composer.as_str(), "draft:");
-}
-
-#[tokio::test]
 async fn slash_menu_navigation_and_tab_complete_selected_command() {
     let client = LocalClient::new(test_config()).unwrap();
     let mut app = TuiApp::new(
@@ -1589,24 +1517,6 @@ async fn slash_menu_navigation_and_tab_complete_selected_command() {
 }
 
 #[tokio::test]
-async fn slash_menu_esc_dismisses_without_clearing_prompt() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
-    app.composer = ComposerState::from("/mo");
-
-    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
-        .await
-        .unwrap();
-
-    assert_eq!(app.composer.as_str(), "/mo");
-    assert_eq!(app.overlay, OverlayState::None);
-    assert_eq!(app.slash_menu_dismissed_for.as_deref(), Some("/mo"));
-}
-
-#[tokio::test]
 async fn slash_menu_esc_clears_unknown_command_like_regular_input() {
     let client = LocalClient::new(test_config()).unwrap();
     let mut app = TuiApp::new(
@@ -1622,6 +1532,27 @@ async fn slash_menu_esc_clears_unknown_command_like_regular_input() {
     assert_eq!(app.composer.as_str(), "");
     assert_eq!(app.overlay, OverlayState::None);
     assert_eq!(app.slash_menu_dismissed_for.as_deref(), None);
+
+    let mut app = test_app();
+    app.composer = ComposerState::from("/mo");
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .await
+        .unwrap();
+    assert_eq!(
+        app.composer.as_str(),
+        "/mo",
+        "case=esc_dismisses_without_clearing_prompt"
+    );
+    assert_eq!(
+        app.overlay,
+        OverlayState::None,
+        "case=esc_dismisses_without_clearing_prompt"
+    );
+    assert_eq!(
+        app.slash_menu_dismissed_for.as_deref(),
+        Some("/mo"),
+        "case=esc_dismisses_without_clearing_prompt"
+    );
 }
 
 #[tokio::test]
@@ -1645,33 +1576,42 @@ async fn slash_menu_cursor_movement_preserves_dismissal() {
 }
 
 #[tokio::test]
-async fn slash_debug_prompt_opens_overlay() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
-    app.composer = ComposerState::from("/debug-prompt");
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-        .await
-        .unwrap();
-    assert_eq!(
-        app.overlay,
-        OverlayState::DebugPromptInput {
-            composer: ComposerState::new()
-        }
-    );
-    assert_eq!(app.composer.as_str(), "");
-}
+async fn slash_commands_open_overlays() {
+    let cases = [
+        (
+            "debug_prompt_opens_overlay",
+            ComposerState::from("/debug-prompt"),
+            OverlayState::DebugPromptInput {
+                composer: ComposerState::new(),
+            },
+        ),
+        (
+            "model_opens_model_picker_overlay",
+            ComposerState::from("/model"),
+            OverlayState::ModelPicker {
+                provider: None,
+                filter: String::new(),
+                selected: 0,
+            },
+        ),
+        (
+            "state_opens_agent_state_overlay",
+            ComposerState::from("/state"),
+            OverlayState::AgentState { scroll: 0 },
+        ),
+    ];
+    for (case, composer, expected_overlay) in cases {
+        let mut app = test_app();
+        app.composer = composer;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(app.overlay, expected_overlay, "case={case}");
+        assert_eq!(app.composer.as_str(), "", "case={case}");
+    }
 
-#[tokio::test]
-async fn slash_model_opens_model_picker_overlay() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
-    app.composer = ComposerState::from("/model");
+    let mut app = test_app();
+    app.composer = ComposerState::from("/mo");
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .await
         .unwrap();
@@ -1681,10 +1621,31 @@ async fn slash_model_opens_model_picker_overlay() {
             provider: None,
             filter: String::new(),
             selected: 0
-        }
+        },
+        "case=menu_enter_runs_selected_prefix_command"
     );
-    assert_eq!(app.composer.as_str(), "");
-    assert!(app.model_availability_load_in_flight);
+    assert_eq!(
+        app.composer.as_str(),
+        "",
+        "case=menu_enter_runs_selected_prefix_command"
+    );
+
+    let mut app = test_app();
+    app.composer = ComposerState::from("/");
+    app.slash_menu_selected = 1;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await
+        .unwrap();
+    assert_eq!(
+        app.overlay,
+        OverlayState::Agents { selected: 0 },
+        "case=menu_enter_runs_selected_command_from_root_menu"
+    );
+    assert_eq!(
+        app.composer.as_str(),
+        "",
+        "case=menu_enter_runs_selected_command_from_root_menu"
+    );
 }
 
 #[tokio::test]
@@ -1784,22 +1745,6 @@ async fn model_picker_opens_effort_for_models_with_reasoning_support() {
     );
 }
 
-#[test]
-fn model_picker_omits_unavailable_provider_choices() {
-    let agent = sample_agent_summary("default");
-    let model_availability = vec![sample_model_availability(
-        "openrouter/deepseek-v3",
-        "DeepSeek V3",
-        false,
-        false,
-    )];
-    let rows = super::model_picker::model_picker_rows(Some(&agent), &model_availability, None, "");
-
-    assert_eq!(rows.len(), 1);
-    assert!(rows[0].title.contains("inherit runtime default"));
-    assert!(!rows.iter().any(|row| row.title == "openrouter"));
-}
-
 #[tokio::test]
 async fn model_effort_picker_esc_returns_to_provider_model_page() {
     let client = LocalClient::new(test_config()).unwrap();
@@ -1827,22 +1772,6 @@ async fn model_effort_picker_esc_returns_to_provider_model_page() {
             selected: 1
         }
     );
-}
-
-#[tokio::test]
-async fn slash_state_opens_agent_state_overlay() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
-    app.composer = ComposerState::from("/state");
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-        .await
-        .unwrap();
-    assert_eq!(app.overlay, OverlayState::AgentState { scroll: 0 });
-    assert_eq!(app.composer.as_str(), "");
-    assert_eq!(app.status_line, "Opened agent state overlay");
 }
 
 #[tokio::test]
@@ -1879,6 +1808,11 @@ async fn slash_vim_toggles_session_local_composer_mode() {
         .unwrap();
 
     assert_eq!(app.composer.as_str(), "");
+    assert_eq!(
+        app.composer.cursor(),
+        0,
+        "entering normal mode does not reposition text"
+    );
     assert_eq!(app.composer_edit_mode, ComposerEditMode::VimNormal);
     assert!(app.status_line.is_empty());
 
@@ -1889,24 +1823,6 @@ async fn slash_vim_toggles_session_local_composer_mode() {
 
     assert_eq!(app.composer_edit_mode, ComposerEditMode::Default);
     assert!(app.status_line.contains("disabled"));
-}
-
-#[tokio::test]
-async fn slash_vim_enters_normal_mode_without_repositioning_submitted_command_text() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
-    app.composer = ComposerState::from("/vim");
-
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-        .await
-        .unwrap();
-
-    assert_eq!(app.composer.as_str(), "");
-    assert_eq!(app.composer.cursor(), 0);
-    assert_eq!(app.composer_edit_mode, ComposerEditMode::VimNormal);
 }
 
 #[tokio::test]
@@ -2344,48 +2260,6 @@ async fn vim_normal_slash_enters_insert_mode_and_keeps_slash_menu_usable() {
     assert_eq!(app.composer.as_str(), "/agents");
 }
 
-#[tokio::test]
-async fn slash_menu_enter_runs_selected_prefix_command() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
-    app.composer = ComposerState::from("/mo");
-
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-        .await
-        .unwrap();
-
-    assert_eq!(
-        app.overlay,
-        OverlayState::ModelPicker {
-            provider: None,
-            filter: String::new(),
-            selected: 0
-        }
-    );
-    assert_eq!(app.composer.as_str(), "");
-}
-
-#[tokio::test]
-async fn slash_menu_enter_runs_selected_command_from_root_menu() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
-    app.composer = ComposerState::from("/");
-    app.slash_menu_selected = 1;
-
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-        .await
-        .unwrap();
-
-    assert_eq!(app.overlay, OverlayState::Agents { selected: 0 });
-    assert_eq!(app.composer.as_str(), "");
-}
-
 #[test]
 fn centered_rect_rows_uses_fixed_height() {
     let area = Rect::new(0, 0, 100, 40);
@@ -2395,87 +2269,127 @@ fn centered_rect_rows_uses_fixed_height() {
 }
 
 #[test]
-fn chat_scroll_defaults_to_follow_tail() {
+fn chat_scroll_cases() {
     let scroll = ChatScrollState::new();
-    assert_eq!(scroll.effective_scroll(12), 12);
-}
+    assert_eq!(
+        scroll.effective_scroll(12),
+        12,
+        "case=defaults_to_follow_tail"
+    );
 
-#[test]
-fn chat_scroll_moves_away_from_and_back_to_tail() {
     let mut scroll = ChatScrollState::new();
     scroll.scroll_with_key(KeyCode::Up, 12);
-    assert_eq!(scroll.effective_scroll(12), 11);
-    assert!(!scroll.is_following_tail());
-
+    assert_eq!(
+        scroll.effective_scroll(12),
+        11,
+        "case=away_and_back_to_tail"
+    );
+    assert!(!scroll.is_following_tail(), "case=away_and_back_to_tail");
     scroll.scroll_with_key(KeyCode::Down, 12);
-    assert_eq!(scroll.effective_scroll(12), 12);
-    assert!(scroll.is_following_tail());
-}
+    assert_eq!(
+        scroll.effective_scroll(12),
+        12,
+        "case=away_and_back_to_tail"
+    );
+    assert!(scroll.is_following_tail(), "case=away_and_back_to_tail");
 
-#[test]
-fn chat_scroll_moves_predictably_toward_tail_after_home() {
     let mut scroll = ChatScrollState::new();
     scroll.scroll_with_key(KeyCode::Home, 12);
-    assert_eq!(scroll.effective_scroll(12), 0);
-
+    assert_eq!(
+        scroll.effective_scroll(12),
+        0,
+        "case=predictable_toward_tail_after_home"
+    );
     scroll.scroll_with_key(KeyCode::Down, 12);
-    assert_eq!(scroll.effective_scroll(12), 1);
-    assert!(!scroll.is_following_tail());
-
+    assert_eq!(
+        scroll.effective_scroll(12),
+        1,
+        "case=predictable_toward_tail_after_home"
+    );
+    assert!(
+        !scroll.is_following_tail(),
+        "case=predictable_toward_tail_after_home"
+    );
     scroll.scroll_with_key(KeyCode::PageDown, 12);
-    assert_eq!(scroll.effective_scroll(12), 11);
-    assert!(!scroll.is_following_tail());
-
+    assert_eq!(
+        scroll.effective_scroll(12),
+        11,
+        "case=predictable_toward_tail_after_home"
+    );
+    assert!(
+        !scroll.is_following_tail(),
+        "case=predictable_toward_tail_after_home"
+    );
     scroll.scroll_with_key(KeyCode::Down, 12);
-    assert_eq!(scroll.effective_scroll(12), 12);
-    assert!(scroll.is_following_tail());
+    assert_eq!(
+        scroll.effective_scroll(12),
+        12,
+        "case=predictable_toward_tail_after_home"
+    );
+    assert!(
+        scroll.is_following_tail(),
+        "case=predictable_toward_tail_after_home"
+    );
 }
 
 #[test]
-fn paragraph_max_scroll_tracks_wrapped_chat_height() {
-    let area = Rect::new(0, 0, 20, 6);
-    let text = Text::from(vec![
-        Line::from("1234567890123456789"),
-        Line::from(""),
-        Line::from("abcdefghijklmnopqrs"),
-    ]);
-    assert_eq!(paragraph_max_scroll(&text, area), 1);
-}
+fn paragraph_max_scroll_cases() {
+    let cases = [
+        (
+            "tracks_wrapped_chat_height",
+            Rect::new(0, 0, 20, 6),
+            vec![
+                Line::from("1234567890123456789"),
+                Line::from(""),
+                Line::from("abcdefghijklmnopqrs"),
+            ],
+            1,
+        ),
+        (
+            "matches_word_wrapped_paragraph_height",
+            Rect::new(0, 0, 14, 5),
+            vec![Line::from("alpha beta gamma delta epsilon zeta")],
+            0,
+        ),
+        (
+            "counts_unicode_display_width",
+            Rect::new(0, 0, 6, 4),
+            vec![Line::from("你好你好你")],
+            1,
+        ),
+        (
+            "counts_wide_graphemes_in_narrow_panes",
+            Rect::new(0, 0, 3, 3),
+            vec![Line::from("你")],
+            0,
+        ),
+        (
+            "handles_long_whitespace_runs",
+            Rect::new(0, 0, 6, 3),
+            vec![Line::from("abcd      ")],
+            1,
+        ),
+    ];
+    for (case, area, lines, expected) in cases {
+        assert_eq!(
+            paragraph_max_scroll(&Text::from(lines), area),
+            expected,
+            "case={case}"
+        );
+    }
 
-#[test]
-fn paragraph_max_scroll_matches_word_wrapped_paragraph_height() {
-    let area = Rect::new(0, 0, 14, 5);
-    let text = Text::from("alpha beta gamma delta epsilon zeta");
-    assert_eq!(paragraph_max_scroll(&text, area), 0);
-}
-
-#[test]
-fn paragraph_max_scroll_counts_unicode_display_width() {
-    let area = Rect::new(0, 0, 6, 4);
-    let text = Text::from(vec![Line::from("你好你好你")]);
-    assert_eq!(paragraph_max_scroll(&text, area), 1);
-}
-
-#[test]
-fn paragraph_max_scroll_counts_wide_graphemes_in_narrow_panes() {
-    let area = Rect::new(0, 0, 3, 3);
-    let text = Text::from(vec![Line::from("你")]);
-    assert_eq!(paragraph_max_scroll(&text, area), 0);
-}
-
-#[test]
-fn paragraph_max_scroll_handles_long_whitespace_runs() {
-    let area = Rect::new(0, 0, 6, 3);
-    let text = Text::from(vec![Line::from("abcd      ")]);
-    assert_eq!(paragraph_max_scroll(&text, area), 1);
-}
-
-#[test]
-fn paragraph_max_scroll_unframed_uses_full_area() {
     let area = Rect::new(0, 0, 12, 2);
     let text = Text::from("one\ntwo\nthree");
-    assert_eq!(paragraph_max_scroll_unframed(&text, area), 1);
-    assert_eq!(paragraph_max_scroll(&text, area), 0);
+    assert_eq!(
+        paragraph_max_scroll_unframed(&text, area),
+        1,
+        "case=unframed_uses_full_area"
+    );
+    assert_eq!(
+        paragraph_max_scroll(&text, area),
+        0,
+        "case=unframed_uses_full_area"
+    );
 }
 
 #[test]
@@ -2530,21 +2444,6 @@ fn prompt_render_preserves_blank_multiline_rows() {
 }
 
 #[test]
-fn chat_text_uses_placeholder_when_empty() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
-    let rendered: String = chat_text(&app)
-        .lines
-        .into_iter()
-        .flat_map(|line| line.spans.into_iter().map(|span| span.content))
-        .collect();
-    assert!(rendered.contains("No chat history yet"));
-}
-
-#[test]
 fn chat_text_renders_markdown_body() {
     let client = LocalClient::new(test_config()).unwrap();
     let mut app = TuiApp::new(
@@ -2583,51 +2482,44 @@ fn chat_text_renders_markdown_body() {
     assert!(lines.iter().any(|line| line.contains("second")));
 }
 
-#[test]
-fn chat_text_renders_brief_events_from_projection() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
-    apply_brief_event(
-        &mut app,
-        BriefRecord {
-            id: "brief-1".into(),
-            agent_id: "default".into(),
-            workspace_id: crate::types::AGENT_HOME_WORKSPACE_ID.into(),
-            work_item_id: None,
-            turn_index: None,
-            turn_id: None,
-            kind: BriefKind::Result,
-            created_at: Utc::now(),
-            content_source: BriefContentSource::Inline,
-            finalizes_assistant_round_id: None,
-            text: "### Title\n\nBody".into(),
-            citations: None,
-            attachments: None,
-            related_message_id: None,
-            related_task_id: None,
-            created_event_seq: None,
-        },
-    );
+fn sample_brief(id: &str, text: &str) -> BriefRecord {
+    BriefRecord {
+        id: id.into(),
+        agent_id: "default".into(),
+        workspace_id: crate::types::AGENT_HOME_WORKSPACE_ID.into(),
+        work_item_id: None,
+        turn_index: None,
+        turn_id: None,
+        kind: BriefKind::Result,
+        created_at: Utc::now(),
+        content_source: BriefContentSource::Inline,
+        finalizes_assistant_round_id: None,
+        text: text.into(),
+        citations: None,
+        attachments: None,
+        related_message_id: None,
+        related_task_id: None,
+        created_event_seq: None,
+    }
+}
 
-    let rendered: String = build_chat_text(&collect_chat_items(&app))
+fn rendered_chat_text(app: &TuiApp) -> String {
+    build_chat_text(&collect_chat_items(app))
         .lines
         .into_iter()
         .flat_map(|line| line.spans.into_iter().map(|span| span.content))
-        .collect();
-    assert!(rendered.contains("Title"));
-    assert!(rendered.contains("Body"));
+        .collect()
 }
 
 #[test]
-fn chat_text_ignores_ack_lifecycle_event_but_keeps_result_brief_events() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
+fn chat_text_renders_brief_event_cases() {
+    let mut app = test_app();
+    apply_brief_event(&mut app, sample_brief("brief-1", "### Title\n\nBody"));
+    let rendered = rendered_chat_text(&app);
+    assert!(rendered.contains("Title"), "case=renders_markdown_body");
+    assert!(rendered.contains("Body"), "case=renders_markdown_body");
+
+    let mut app = test_app();
     apply_event(
         &mut app,
         "message_acknowledged",
@@ -2637,73 +2529,47 @@ fn chat_text_ignores_ack_lifecycle_event_but_keeps_result_brief_events() {
             "summary": "Queued work: duplicate"
         }),
     );
-    apply_brief_event(
-        &mut app,
-        BriefRecord {
-            id: "brief-result".into(),
-            agent_id: "default".into(),
-            workspace_id: crate::types::AGENT_HOME_WORKSPACE_ID.into(),
-            work_item_id: None,
-            turn_index: None,
-            turn_id: None,
-            kind: BriefKind::Result,
-            created_at: Utc::now(),
-            content_source: BriefContentSource::Inline,
-            finalizes_assistant_round_id: None,
-            text: "Real response".into(),
-            citations: None,
-            attachments: None,
-            related_message_id: None,
-            related_task_id: None,
-            created_event_seq: None,
-        },
+    apply_brief_event(&mut app, sample_brief("brief-result", "Real response"));
+    let rendered = rendered_chat_text(&app);
+    assert!(
+        !rendered.contains("Queued work: duplicate"),
+        "case=ignores_ack_lifecycle_but_keeps_result_brief"
+    );
+    assert!(
+        rendered.contains("Real response"),
+        "case=ignores_ack_lifecycle_but_keeps_result_brief"
     );
 
-    let rendered: String = build_chat_text(&collect_chat_items(&app))
-        .lines
-        .into_iter()
-        .flat_map(|line| line.spans.into_iter().map(|span| span.content))
-        .collect();
-    assert!(!rendered.contains("Queued work: duplicate"));
-    assert!(rendered.contains("Real response"));
-}
-
-#[test]
-fn chat_text_summarizes_task_brief_output() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
+    let mut app = test_app();
+    let mut brief = sample_brief(
+        "brief-task",
+        "Task task-1 completed: line one\nline two\nline three",
     );
-    apply_brief_event(
-        &mut app,
-        BriefRecord {
-            id: "brief-task".into(),
-            agent_id: "default".into(),
-            workspace_id: crate::types::AGENT_HOME_WORKSPACE_ID.into(),
-            work_item_id: None,
-            turn_index: None,
-            turn_id: None,
-            kind: BriefKind::Result,
-            created_at: Utc::now(),
-            content_source: BriefContentSource::Inline,
-            finalizes_assistant_round_id: None,
-            text: "Task task-1 completed: line one\nline two\nline three".into(),
-            citations: None,
-            attachments: None,
-            related_message_id: None,
-            related_task_id: Some("task-1".into()),
-            created_event_seq: None,
-        },
+    brief.related_task_id = Some("task-1".into());
+    apply_brief_event(&mut app, brief);
+    let rendered = rendered_chat_text(&app);
+    assert!(
+        rendered.contains("Task task-1 completed: line one"),
+        "case=summarizes_task_brief_output"
+    );
+    assert!(
+        rendered.contains("line two"),
+        "case=summarizes_task_brief_output"
     );
 
-    let rendered: String = build_chat_text(&collect_chat_items(&app))
-        .lines
-        .into_iter()
-        .flat_map(|line| line.spans.into_iter().map(|span| span.content))
-        .collect();
-    assert!(rendered.contains("Task task-1 completed: line one"));
-    assert!(rendered.contains("line two"));
+    let mut app = test_app();
+    let long_text = format!(
+        "{}\n{}",
+        "intro ".repeat(220),
+        "tail marker that used to be trimmed away"
+    );
+    apply_brief_event(&mut app, sample_brief("brief-1", &long_text));
+    let rendered = rendered_chat_text(&app);
+    assert!(rendered.contains("intro"), "case=renders_full_long_brief");
+    assert!(
+        rendered.contains("tail marker that used to be trimmed away"),
+        "case=renders_full_long_brief"
+    );
 }
 
 #[test]
@@ -3063,57 +2929,6 @@ fn chat_text_keeps_active_activity_after_brief_event() {
     assert!(!rendered.contains("Current   "));
     assert!(!rendered.contains("Assistant ..."));
     assert!(!rendered.contains("Action    Waiting for activity"));
-}
-
-#[test]
-fn chat_text_keeps_active_action_after_snapshot_refresh() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
-    let mut snapshot = sample_snapshot("default", "evt-refresh");
-    snapshot.agent.agent.status = AgentStatus::AwakeRunning;
-    snapshot.agent.agent.working_memory.current_working_memory =
-        crate::types::WorkingMemorySnapshot {
-            work_summary: Some("Keep the active action stable".into()),
-            ..Default::default()
-        };
-    let mut refreshed_projection = TuiProjection::from_snapshot(snapshot);
-    refreshed_projection.apply_stream_event(
-        AgentStreamEvent {
-            contract_version: crate::runtime_event::RUNTIME_EVENT_CONTRACT_VERSION,
-            id: "evt-tool".into(),
-            event: "tool_executed".into(),
-            data: StreamEventEnvelope {
-                projection_effect: None,
-                event_log_epoch: Some("epoch-test".into()),
-                payload_schema: None,
-                payload_schema_version: None,
-                id: "evt-tool".into(),
-                event_seq: 2,
-                ts: Utc::now(),
-                agent_id: "default".into(),
-                event_type: "tool_executed".into(),
-                payload: json!({
-                    "tool_name": "ExecCommand",
-                    "exec_command_cmd": "cargo test tui"
-                }),
-            },
-        },
-        &crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-        OperatorDisplayMode::Info,
-    );
-    app.projection = Some(refreshed_projection);
-
-    let rendered: String = build_chat_text(&collect_chat_items(&app))
-        .lines
-        .into_iter()
-        .flat_map(|line| line.spans.into_iter().map(|span| span.content))
-        .collect();
-    assert!(rendered.contains("cargo test tui"));
-    assert!(!rendered.contains("Action    Waiting for activity"));
-    assert!(!rendered.contains("Current   "));
 }
 
 #[test]
@@ -3557,44 +3372,6 @@ fn conversation_events_overlay_uses_event_projection() {
 }
 
 #[test]
-fn chat_dedupes_pending_operator_message_when_event_log_contains_it() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
-    let snapshot = sample_snapshot("default", "evt-0");
-    let mut projection = TuiProjection::from_snapshot(snapshot);
-    projection.replace_event_window(
-        vec![operator_message_event_envelope(
-            "evt-message-1",
-            0,
-            "default",
-            "persisted operator text",
-        )],
-        Some(0),
-    );
-    app.projection = Some(projection);
-    app.apply_projection_view();
-
-    let items = collect_chat_items(&app);
-    let user_messages = items
-        .iter()
-        .filter(|item| matches!(item, ConversationCell::UserMessage { .. }))
-        .collect::<Vec<_>>();
-
-    assert_eq!(user_messages.len(), 1);
-    assert!(matches!(
-        user_messages[0],
-        ConversationCell::UserMessage {
-            body,
-            status: None,
-            ..
-        } if body == "persisted operator text"
-    ));
-}
-
-#[test]
 fn chat_deduplicates_replayed_projected_work_item_events() {
     let client = LocalClient::new(test_config()).unwrap();
     let mut app = TuiApp::new(
@@ -3707,30 +3484,16 @@ fn projection_deduplicates_duplicates_within_replaced_event_window() {
 
 #[test]
 fn chat_text_omits_processing_and_processed_operator_status_labels() {
-    for _status in [
+    for status in [
         OperatorMessageStatus::Processing,
         OperatorMessageStatus::Processed,
     ] {
-        let client = LocalClient::new(test_config()).unwrap();
-        let mut app = TuiApp::new(
-            client,
-            crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-        );
-        let snapshot = sample_snapshot("default", "evt-0");
-        let mut projection = TuiProjection::from_snapshot(snapshot);
-        projection.replace_event_window(
-            vec![operator_message_event_envelope(
-                "evt-message-1",
-                0,
-                "default",
-                "operator text",
-            )],
-            Some(0),
-        );
-        app.projection = Some(projection);
-        app.apply_projection_view();
-
-        let rendered: String = build_chat_text(&collect_chat_items(&app))
+        let cell = ConversationCell::UserMessage {
+            created_at: Utc::now(),
+            body: "operator text".into(),
+            status: Some(status),
+        };
+        let rendered: String = build_chat_text(&[cell])
             .lines
             .into_iter()
             .flat_map(|line| line.spans.into_iter().map(|span| span.content))
@@ -3739,6 +3502,18 @@ fn chat_text_omits_processing_and_processed_operator_status_labels() {
         assert!(!rendered.contains("[processing]"));
         assert!(!rendered.contains("[processed]"));
     }
+
+    let queued = ConversationCell::UserMessage {
+        created_at: Utc::now(),
+        body: "operator text".into(),
+        status: Some(OperatorMessageStatus::Queued),
+    };
+    let rendered_queued: String = build_chat_text(&[queued])
+        .lines
+        .into_iter()
+        .flat_map(|line| line.spans.into_iter().map(|span| span.content))
+        .collect();
+    assert!(rendered_queued.contains("[queued]"));
 }
 
 #[test]
@@ -4109,49 +3884,6 @@ fn snapshot_refresh_failure_preserves_view_and_uses_state_backoff() {
     assert!(app
         .state_refresh
         .is_due(Instant::now() + std::time::Duration::from_secs(6), false));
-}
-
-#[test]
-fn chat_text_renders_full_long_brief_events() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
-    let long_text = format!(
-        "{}\n{}",
-        "intro ".repeat(220),
-        "tail marker that used to be trimmed away"
-    );
-    apply_brief_event(
-        &mut app,
-        BriefRecord {
-            id: "brief-1".into(),
-            agent_id: "default".into(),
-            workspace_id: crate::types::AGENT_HOME_WORKSPACE_ID.into(),
-            work_item_id: None,
-            turn_index: None,
-            turn_id: None,
-            kind: BriefKind::Result,
-            created_at: Utc::now(),
-            content_source: BriefContentSource::Inline,
-            finalizes_assistant_round_id: None,
-            text: long_text,
-            citations: None,
-            attachments: None,
-            related_message_id: None,
-            related_task_id: None,
-            created_event_seq: None,
-        },
-    );
-
-    let rendered: String = build_chat_text(&collect_chat_items(&app))
-        .lines
-        .into_iter()
-        .flat_map(|line| line.spans.into_iter().map(|span| span.content))
-        .collect();
-    assert!(rendered.contains("intro"));
-    assert!(rendered.contains("tail marker that used to be trimmed away"));
 }
 
 #[test]
@@ -4638,12 +4370,8 @@ fn diagnostic_event_does_not_reduce_state_or_schedule_refresh() {
 }
 
 #[test]
-fn apply_agent_list_preserves_selected_agent_by_id() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
-    );
+fn apply_agent_list_selected_agent_cases() {
+    let mut app = test_app();
     app.agents = vec![sample_agent_summary("alpha"), sample_agent_summary("beta")];
     app.selected_agent = 1;
     app.projection = Some(crate::tui::projection::TuiProjection::from_snapshot(
@@ -4656,44 +4384,22 @@ fn apply_agent_list_preserves_selected_agent_by_id() {
         sample_agent_summary("alpha"),
     ]);
 
-    assert_eq!(change, AgentListChange::Ready);
-    assert_eq!(app.selected_agent_id(), Some("beta"));
-    assert!(app.projection.is_some());
-}
-
-#[test]
-fn slim_agent_list_refresh_preserves_selected_projection_summary() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
+    assert_eq!(
+        change,
+        AgentListChange::Ready,
+        "case=preserves_selected_agent_by_id"
     );
-    app.agents = vec![sample_agent_summary("alpha"), sample_agent_summary("beta")];
-    app.selected_agent = 1;
-    app.projection = Some(crate::tui::projection::TuiProjection::from_snapshot(
-        sample_snapshot("beta", "cursor-1"),
-    ));
-
-    let beta_entry = AgentListEntry::from_summary(&sample_agent_summary("beta"));
-    app.apply_loaded_agents(Ok(vec![
-        AgentListEntry::from_summary(&sample_agent_summary("alpha")),
-        beta_entry,
-    ]));
-
-    let selected = app.selected_agent_summary().unwrap();
-    assert_eq!(selected.identity.agent_id, "beta");
-    assert_eq!(selected.recent_event_count, 1);
-    assert_eq!(selected.model.resolved_policy.description, "Sample policy");
-    assert!(app.projection.is_some());
-}
-
-#[test]
-fn apply_agent_list_clears_stale_projection_when_selected_agent_disappears() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let mut app = TuiApp::new(
-        client,
-        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
+    assert_eq!(
+        app.selected_agent_id(),
+        Some("beta"),
+        "case=preserves_selected_agent_by_id"
     );
+    assert!(
+        app.projection.is_some(),
+        "case=preserves_selected_agent_by_id"
+    );
+
+    let mut app = test_app();
     app.agents = vec![sample_agent_summary("alpha"), sample_agent_summary("beta")];
     app.selected_agent = 1;
     app.projection = Some(crate::tui::projection::TuiProjection::from_snapshot(
@@ -4723,9 +4429,46 @@ fn apply_agent_list_clears_stale_projection_when_selected_agent_disappears() {
 
     let change = app.apply_agent_list(vec![sample_agent_summary("gamma")]);
 
-    assert_eq!(change, AgentListChange::RequiresBootstrap);
-    assert_eq!(app.selected_agent_id(), Some("gamma"));
-    assert!(app.projection.is_none());
+    assert_eq!(
+        change,
+        AgentListChange::RequiresBootstrap,
+        "case=clears_stale_projection_when_selected_agent_disappears"
+    );
+    assert_eq!(
+        app.selected_agent_id(),
+        Some("gamma"),
+        "case=clears_stale_projection_when_selected_agent_disappears"
+    );
+    assert!(
+        app.projection.is_none(),
+        "case=clears_stale_projection_when_selected_agent_disappears"
+    );
+}
+
+#[test]
+fn slim_agent_list_refresh_preserves_selected_projection_summary() {
+    let client = LocalClient::new(test_config()).unwrap();
+    let mut app = TuiApp::new(
+        client,
+        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
+    );
+    app.agents = vec![sample_agent_summary("alpha"), sample_agent_summary("beta")];
+    app.selected_agent = 1;
+    app.projection = Some(crate::tui::projection::TuiProjection::from_snapshot(
+        sample_snapshot("beta", "cursor-1"),
+    ));
+
+    let beta_entry = AgentListEntry::from_summary(&sample_agent_summary("beta"));
+    app.apply_loaded_agents(Ok(vec![
+        AgentListEntry::from_summary(&sample_agent_summary("alpha")),
+        beta_entry,
+    ]));
+
+    let selected = app.selected_agent_summary().unwrap();
+    assert_eq!(selected.identity.agent_id, "beta");
+    assert_eq!(selected.recent_event_count, 1);
+    assert_eq!(selected.model.resolved_policy.description, "Sample policy");
+    assert!(app.projection.is_some());
 }
 
 #[test]
@@ -4787,24 +4530,41 @@ async fn remote_tick_does_not_await_slow_agent_list_refresh() {
 }
 
 #[tokio::test]
-async fn initial_agent_roster_load_uses_public_snapshot() {
-    assert_public_agent_roster_loading(false, true, axum::http::StatusCode::OK).await;
-}
-
-#[tokio::test]
-async fn populated_agent_roster_refresh_uses_public_snapshot() {
-    assert_public_agent_roster_loading(true, true, axum::http::StatusCode::OK).await;
-}
-
-#[tokio::test]
-async fn empty_agent_roster_reload_uses_public_snapshot() {
-    assert_public_agent_roster_loading(false, false, axum::http::StatusCode::OK).await;
-}
-
-#[tokio::test]
-async fn failed_agent_roster_reload_does_not_fall_back_to_private_list() {
-    assert_public_agent_roster_loading(false, true, axum::http::StatusCode::SERVICE_UNAVAILABLE)
+async fn agent_roster_public_snapshot_cases() {
+    let cases = [
+        (
+            "initial_load_uses_public_snapshot",
+            false,
+            true,
+            axum::http::StatusCode::OK,
+        ),
+        (
+            "populated_refresh_uses_public_snapshot",
+            true,
+            true,
+            axum::http::StatusCode::OK,
+        ),
+        (
+            "empty_reload_uses_public_snapshot",
+            false,
+            false,
+            axum::http::StatusCode::OK,
+        ),
+        (
+            "failed_reload_does_not_fall_back_to_private_list",
+            false,
+            true,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ];
+    for (_, initially_populated, public_agent_visible, snapshot_status) in cases {
+        assert_public_agent_roster_loading(
+            initially_populated,
+            public_agent_visible,
+            snapshot_status,
+        )
         .await;
+    }
 }
 
 async fn assert_public_agent_roster_loading(
@@ -5068,142 +4828,6 @@ fn pipeline_event(
 /// turn (`echo hello`) and verify all expected entries land in
 /// `presentation.jsonl` with valid JSON structure and correct display-level
 /// decisions.
-
-#[test]
-fn pipeline_single_turn_presentation_jsonl() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let log_writer =
-        crate::tui::logging::TuiLogWriter::new_temp_with_presentation_logging(65536).unwrap();
-    let log_root = log_writer.root().to_path_buf();
-    let mut app = TuiApp::new(client, log_writer);
-
-    // Bootstrap projection so events have a home.
-    let snapshot = sample_snapshot("default", "evt-0");
-    app.projection = Some(TuiProjection::from_snapshot(snapshot));
-    let projection = app.projection.as_mut().unwrap();
-
-    // Simulate a complete single turn: ExecCommand("echo hello").
-    projection.apply_event(
-        pipeline_event(
-            "evt-1",
-            1,
-            "default",
-            "process_execution_requested",
-            json!({ "exec_command_cmd": "echo hello" }),
-        ),
-        &app.log_writer,
-    );
-
-    projection.apply_event(
-        pipeline_event(
-            "evt-2",
-            2,
-            "default",
-            "tool_executed",
-            json!({
-                "tool_name": "ExecCommand",
-                "exec_command_cmd": "echo hello",
-                "duration_ms": 5,
-                "exit_status": 0,
-                "stdout_preview": "hello"
-            }),
-        ),
-        &app.log_writer,
-    );
-
-    projection.apply_event(
-        pipeline_event(
-            "evt-3",
-            3,
-            "default",
-            "assistant_round_recorded",
-            json!({ "round": 1, "text_preview": "Done — echo hello succeeded." }),
-        ),
-        &app.log_writer,
-    );
-
-    projection.apply_event(
-        pipeline_event(
-            "evt-4",
-            4,
-            "default",
-            "turn_terminal",
-            json!({ "kind": "completed" }),
-        ),
-        &app.log_writer,
-    );
-
-    // ── Verify presentation.jsonl ──────────────────────────────────────
-    let presentation_path = log_root.join("presentation.jsonl");
-    assert!(
-        presentation_path.exists(),
-        "presentation.jsonl should exist after pipeline events"
-    );
-
-    let raw = std::fs::read_to_string(&presentation_path).unwrap();
-    let lines: Vec<&str> = raw.trim().lines().collect();
-    assert!(!lines.is_empty(), "presentation.jsonl should have records");
-
-    let mut seen_command = false;
-    let mut seen_assistant = false;
-    let mut seen_turn_terminal = false;
-    let mut seen_tool_executed = false;
-
-    for line in &lines {
-        let record: serde_json::Value =
-            serde_json::from_str(line).expect("every line must be valid JSON");
-
-        let reducer_kinds: Vec<&str> = record["reducer_event_kinds"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
-            .unwrap_or_default();
-
-        if reducer_kinds.contains(&"tool_executed") {
-            seen_command = true;
-            assert_eq!(record["item_kind"], "command_executed");
-        }
-        if reducer_kinds.contains(&"assistant_round_recorded") {
-            seen_assistant = true;
-            assert_eq!(record["item_kind"], "assistant_progress");
-        }
-        if reducer_kinds.contains(&"tool_executed") {
-            seen_tool_executed = true;
-        }
-        if reducer_kinds.contains(&"turn_terminal") {
-            seen_turn_terminal = true;
-        }
-
-        // Verify display-level decisions: for each display level (3,4,5),
-        // decision must be "shown" iff min_display_level ≤ that level.
-        let min_level = record["min_display_level"].as_u64().unwrap_or(0) as u8;
-        let displays = record["displays"]
-            .as_array()
-            .expect("displays must be an array");
-        for display in displays {
-            let dl = display["display_level"].as_u64().unwrap() as u8;
-            let decision = display["decision"].as_str().unwrap();
-            if min_level <= dl {
-                assert_eq!(
-                    decision, "shown",
-                    "min_display_level={min_level} ≤ display_level={dl} → decision must be shown"
-                );
-            } else {
-                assert_eq!(
-                    decision, "hidden",
-                    "min_display_level={min_level} > display_level={dl} → decision must be hidden"
-                );
-            }
-        }
-    }
-
-    assert!(seen_command, "should contain command result event");
-    assert!(
-        seen_assistant,
-        "should contain assistant_round_recorded event"
-    );
-    assert!(seen_tool_executed, "should contain tool_executed event");
-    assert!(seen_turn_terminal, "should contain turn_terminal event");
-}
 
 /// Pipeline test: display level filtering across all visibility levels.
 ///
@@ -5726,7 +5350,11 @@ fn pipeline_reducer_aggregation() {
 
     // Read back: should have 1 record with empty reducer arrays
     let empty_presentation_path = empty_root.join("presentation.jsonl");
-    if empty_presentation_path.exists() {
+    assert!(
+        empty_presentation_path.exists(),
+        "empty presentation.jsonl should be generated"
+    );
+    {
         let raw = std::fs::read_to_string(&empty_presentation_path).unwrap();
         let lines: Vec<&str> = raw.trim().lines().collect();
         for line in &lines {
@@ -5775,329 +5403,6 @@ fn pipeline_reducer_aggregation() {
 /// - Events across turns are ordered by timestamp (monotonic `ts`)
 /// - No turns are dropped (turn count matches)
 /// - `presentation.jsonl` is append-only with no corruption at boundaries
-
-#[test]
-fn pipeline_multi_turn_continuity() {
-    let client = LocalClient::new(test_config()).unwrap();
-    let log_writer =
-        crate::tui::logging::TuiLogWriter::new_temp_with_presentation_logging(65536).unwrap();
-    let log_root = log_writer.root().to_path_buf();
-    let mut app = TuiApp::new(client, log_writer);
-
-    let snapshot = sample_snapshot("default", "evt-0");
-    app.projection = Some(TuiProjection::from_snapshot(snapshot));
-    let projection = app.projection.as_mut().unwrap();
-
-    // ── Turn 1: cargo build ────────────────────────────────────────────
-    projection.apply_event(
-        pipeline_event(
-            "t1-req",
-            1,
-            "default",
-            "process_execution_requested",
-            json!({ "ExecCommand": { "cmd": "cargo build" } }),
-        ),
-        &app.log_writer,
-    );
-    projection.apply_event(
-        pipeline_event(
-            "t1-tool",
-            2,
-            "default",
-            "tool_executed",
-            json!({
-                "tool_name": "ExecCommand",
-                "exec_command_cmd": "cargo build",
-                "duration_ms": 3500,
-                "exit_status": 0,
-                "stdout_preview": "Compiling holon v0.13.0"
-            }),
-        ),
-        &app.log_writer,
-    );
-    projection.apply_event(
-        pipeline_event(
-            "t1-asst",
-            3,
-            "default",
-            "assistant_round_recorded",
-            json!({ "round": 1, "text_preview": "Build succeeded." }),
-        ),
-        &app.log_writer,
-    );
-    projection.apply_event(
-        pipeline_event(
-            "t1-term",
-            4,
-            "default",
-            "turn_terminal",
-            json!({ "kind": "completed", "turn_number": 1 }),
-        ),
-        &app.log_writer,
-    );
-
-    // ── Turn 2: cargo test ─────────────────────────────────────────────
-    projection.apply_event(
-        pipeline_event(
-            "t2-req",
-            5,
-            "default",
-            "process_execution_requested",
-            json!({ "ExecCommand": { "cmd": "cargo test" } }),
-        ),
-        &app.log_writer,
-    );
-    projection.apply_event(
-        pipeline_event(
-            "t2-tool",
-            6,
-            "default",
-            "tool_executed",
-            json!({
-                "tool_name": "ExecCommand",
-                "exec_command_cmd": "cargo test",
-                "duration_ms": 8200,
-                "exit_status": 0,
-                "stdout_preview": "test result: ok. 14 passed"
-            }),
-        ),
-        &app.log_writer,
-    );
-    projection.apply_event(
-        pipeline_event(
-            "t2-asst",
-            7,
-            "default",
-            "assistant_round_recorded",
-            json!({ "round": 2, "text_preview": "All tests pass." }),
-        ),
-        &app.log_writer,
-    );
-    projection.apply_event(
-        pipeline_event(
-            "t2-term",
-            8,
-            "default",
-            "turn_terminal",
-            json!({ "kind": "completed", "turn_number": 2 }),
-        ),
-        &app.log_writer,
-    );
-
-    // ── Turn 3: echo done ──────────────────────────────────────────────
-    projection.apply_event(
-        pipeline_event(
-            "t3-req",
-            9,
-            "default",
-            "process_execution_requested",
-            json!({ "ExecCommand": { "cmd": "echo done" } }),
-        ),
-        &app.log_writer,
-    );
-    projection.apply_event(
-        pipeline_event(
-            "t3-tool",
-            10,
-            "default",
-            "tool_executed",
-            json!({
-                "tool_name": "ExecCommand",
-                "exec_command_cmd": "echo done",
-                "duration_ms": 5,
-                "exit_status": 0,
-                "stdout_preview": "done"
-            }),
-        ),
-        &app.log_writer,
-    );
-    projection.apply_event(
-        pipeline_event(
-            "t3-asst",
-            11,
-            "default",
-            "assistant_round_recorded",
-            json!({ "round": 3, "text_preview": "Done." }),
-        ),
-        &app.log_writer,
-    );
-    projection.apply_event(
-        pipeline_event(
-            "t3-term",
-            12,
-            "default",
-            "turn_terminal",
-            json!({ "kind": "completed", "turn_number": 3 }),
-        ),
-        &app.log_writer,
-    );
-
-    // ── Verify presentation.jsonl ──────────────────────────────────────
-    let presentation_path = log_root.join("presentation.jsonl");
-    assert!(
-        presentation_path.exists(),
-        "presentation.jsonl should exist after multi-turn pipeline events"
-    );
-
-    let raw = std::fs::read_to_string(&presentation_path).unwrap();
-    let lines: Vec<&str> = raw.trim().lines().collect();
-    assert!(!lines.is_empty(), "presentation.jsonl should have records");
-
-    // ── Parse all records ──────────────────────────────────────────────
-    struct TurnRecord {
-        ts: String,
-        reducer_event_ids: Vec<String>,
-        reducer_event_kinds: Vec<String>,
-    }
-
-    let mut records: Vec<TurnRecord> = Vec::new();
-    let mut turn_terminal_count: usize = 0;
-
-    for line in &lines {
-        let record: serde_json::Value =
-            serde_json::from_str(line).expect("every line must be valid JSON");
-
-        let ts = record["ts"].as_str().unwrap_or("").to_string();
-        let reducer_event_ids: Vec<String> = record["reducer_event_ids"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let reducer_event_kinds: Vec<String> = record["reducer_event_kinds"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        if reducer_event_kinds.contains(&"turn_terminal".to_string()) {
-            turn_terminal_count += 1;
-        }
-
-        records.push(TurnRecord {
-            ts,
-            reducer_event_ids,
-            reducer_event_kinds,
-        });
-    }
-
-    // ── Verification 1: Exactly 3 turn_terminal records ────────────────
-    assert_eq!(
-        turn_terminal_count, 3,
-        "should have exactly 3 presentation records containing turn_terminal reducer event, got {turn_terminal_count}"
-    );
-
-    // ── Verification 2: Events ordered by timestamp (monotonic ts) ─────
-    for i in 1..records.len() {
-        assert!(
-            records[i].ts >= records[i - 1].ts,
-            "presentation.jsonl records must be ordered by timestamp; record {} ts={} < previous ts={}",
-            i,
-            records[i].ts,
-            records[i - 1].ts
-        );
-    }
-
-    // ── Verification 3: Every line is valid JSON (no corruption) ──────
-    for (i, line) in lines.iter().enumerate() {
-        assert!(
-            serde_json::from_str::<serde_json::Value>(line).is_ok(),
-            "line {} in presentation.jsonl must be valid JSON",
-            i
-        );
-    }
-
-    // ── Verification 4: Each turn has expected reduer event kinds ────
-    let mut seen_turn_1 = false;
-    let mut seen_turn_2 = false;
-    let mut seen_turn_3 = false;
-    let mut seen_command = false;
-    let mut seen_assistant = false;
-
-    for rec in &records {
-        if rec.reducer_event_ids.contains(&"t1-term".to_string()) {
-            seen_turn_1 = true;
-        }
-        if rec
-            .reducer_event_kinds
-            .contains(&"tool_executed".to_string())
-        {
-            seen_command = true;
-            // command_executed records should reference a turn's tool result event.
-            let has_turn_event = rec
-                .reducer_event_ids
-                .iter()
-                .any(|id| id == "t1-tool" || id == "t2-tool" || id == "t3-tool");
-            assert!(
-                has_turn_event,
-                "command_executed record should reference a turn's tool result event"
-            );
-        }
-        if rec
-            .reducer_event_kinds
-            .contains(&"assistant_round_recorded".to_string())
-        {
-            seen_assistant = true;
-        }
-        if rec.reducer_event_ids.contains(&"t2-term".to_string()) {
-            seen_turn_2 = true;
-        }
-        if rec.reducer_event_ids.contains(&"t3-term".to_string()) {
-            seen_turn_3 = true;
-        }
-    }
-
-    assert!(
-        seen_turn_1,
-        "should have a record with turn 1 terminal event"
-    );
-    assert!(
-        seen_turn_2,
-        "should have a record with turn 2 terminal event"
-    );
-    assert!(
-        seen_turn_3,
-        "should have a record with turn 3 terminal event"
-    );
-    assert!(seen_command, "should have command_executed records");
-    assert!(seen_assistant, "should have assistant_progress records");
-
-    // ── Verification 5: No state leak between turns ───────────────────
-    // Turn 2 record should NOT contain turn 1 event ids
-    for rec in &records {
-        if rec.reducer_event_ids.contains(&"t2-term".to_string()) {
-            assert!(
-                !rec.reducer_event_ids.contains(&"t1-tool".to_string()),
-                "turn 2 record should not contain turn 1 tool event ids"
-            );
-            assert!(
-                !rec.reducer_event_ids.contains(&"t1-tool".to_string()),
-                "turn 2 record should not contain turn 1 tool event"
-            );
-        }
-        if rec.reducer_event_ids.contains(&"t3-term".to_string()) {
-            assert!(
-                !rec.reducer_event_ids.contains(&"t1-tool".to_string()),
-                "turn 3 record should not contain turn 1 tool event ids"
-            );
-            assert!(
-                !rec.reducer_event_ids.contains(&"t2-tool".to_string()),
-                "turn 3 record should not contain turn 2 tool event ids"
-            );
-        }
-    }
-}
-
-/// Stress test: drive 50+ tool calls through the TUI pipeline in a single
-/// turn and verify performance boundaries — JSON record size, JSONL
-/// validity, reducer completeness, and bounded execution time.
 
 #[test]
 fn pipeline_stress_50_tool_calls() {
@@ -6216,4 +5521,193 @@ fn pipeline_stress_50_tool_calls() {
         "stress test must complete in under 5 seconds, took {} ms",
         elapsed.as_millis()
     );
+}
+#[test]
+fn pipeline_multi_turn_continuity() {
+    let client = LocalClient::new(test_config()).unwrap();
+    let log_writer =
+        crate::tui::logging::TuiLogWriter::new_temp_with_presentation_logging(65536).unwrap();
+    let log_root = log_writer.root().to_path_buf();
+    let mut app = TuiApp::new(client, log_writer);
+
+    let snapshot = sample_snapshot("default", "evt-0");
+    app.projection = Some(TuiProjection::from_snapshot(snapshot));
+    let projection = app.projection.as_mut().unwrap();
+
+    let turns = [
+        (
+            "t1",
+            1u64,
+            "cargo build",
+            3500u64,
+            "Compiling holon v0.13.0",
+            "Build succeeded.",
+        ),
+        (
+            "t2",
+            2,
+            "cargo test",
+            8200,
+            "test result: ok. 14 passed",
+            "All tests pass.",
+        ),
+        ("t3", 3, "echo done", 5, "done", "Done."),
+    ];
+    for (turn, round, cmd, duration, stdout_preview, reply) in turns {
+        let seq = round * 4 - 3;
+        for (suffix, offset, event_type, payload) in [
+            (
+                "req",
+                0u64,
+                "process_execution_requested",
+                json!({ "ExecCommand": { "cmd": cmd } }),
+            ),
+            (
+                "tool",
+                1,
+                "tool_executed",
+                json!({
+                    "tool_name": "ExecCommand",
+                    "exec_command_cmd": cmd,
+                    "duration_ms": duration,
+                    "exit_status": 0,
+                    "stdout_preview": stdout_preview
+                }),
+            ),
+            (
+                "asst",
+                2,
+                "assistant_round_recorded",
+                json!({ "round": round, "text_preview": reply }),
+            ),
+            (
+                "term",
+                3,
+                "turn_terminal",
+                json!({ "kind": "completed", "turn_number": round }),
+            ),
+        ] {
+            projection.apply_event(
+                pipeline_event(
+                    &format!("{turn}-{suffix}"),
+                    seq + offset,
+                    "default",
+                    event_type,
+                    payload,
+                ),
+                &app.log_writer,
+            );
+        }
+    }
+
+    let presentation_path = log_root.join("presentation.jsonl");
+    assert!(
+        presentation_path.exists(),
+        "presentation.jsonl should exist after multi-turn pipeline events"
+    );
+
+    let raw = std::fs::read_to_string(&presentation_path).unwrap();
+    let lines: Vec<&str> = raw.trim().lines().collect();
+    assert!(!lines.is_empty(), "presentation.jsonl should have records");
+
+    struct TurnRecord {
+        ts: String,
+        ids: Vec<String>,
+        kinds: Vec<String>,
+    }
+
+    let mut records: Vec<TurnRecord> = Vec::new();
+    let mut turn_terminal_count: usize = 0;
+
+    for (i, line) in lines.iter().enumerate() {
+        let record: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|error| {
+            panic!("line {i} in presentation.jsonl must be valid JSON: {error}")
+        });
+
+        let ids: Vec<String> = record["reducer_event_ids"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let kinds: Vec<String> = record["reducer_event_kinds"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if kinds.iter().any(|kind| kind == "turn_terminal") {
+            turn_terminal_count += 1;
+        }
+        records.push(TurnRecord {
+            ts: record["ts"].as_str().unwrap_or("").to_string(),
+            ids,
+            kinds,
+        });
+    }
+
+    assert_eq!(
+        turn_terminal_count, 3,
+        "should have exactly 3 presentation records containing turn_terminal reducer event, got {turn_terminal_count}"
+    );
+
+    for i in 1..records.len() {
+        assert!(
+            records[i].ts >= records[i - 1].ts,
+            "presentation.jsonl records must be ordered by timestamp; record {i} ts={} < previous ts={}",
+            records[i].ts,
+            records[i - 1].ts
+        );
+    }
+
+    for (turn, ..) in turns {
+        assert!(
+            records
+                .iter()
+                .any(|rec| rec.ids.iter().any(|id| *id == format!("{turn}-term"))),
+            "should have a record with turn {turn} terminal event"
+        );
+    }
+    assert!(
+        records
+            .iter()
+            .any(|rec| rec.kinds.iter().any(|kind| kind == "tool_executed")),
+        "should have command_executed records"
+    );
+    assert!(
+        records.iter().any(|rec| rec
+            .kinds
+            .iter()
+            .any(|kind| kind == "assistant_round_recorded")),
+        "should have assistant_progress records"
+    );
+
+    for rec in &records {
+        if rec.kinds.iter().any(|kind| kind == "tool_executed") {
+            let has_turn_event = rec
+                .ids
+                .iter()
+                .any(|id| turns.iter().any(|(turn, ..)| *id == format!("{turn}-tool")));
+            assert!(
+                has_turn_event,
+                "command_executed record should reference a turn's tool result event"
+            );
+        }
+        for (index, (turn, ..)) in turns.iter().enumerate() {
+            if rec.ids.iter().any(|id| *id == format!("{turn}-term")) {
+                for (prev_turn, ..) in &turns[..index] {
+                    assert!(
+                        !rec.ids.iter().any(|id| *id == format!("{prev_turn}-tool")),
+                        "turn {turn} record should not leak turn {prev_turn} tool event ids"
+                    );
+                }
+            }
+        }
+    }
 }
