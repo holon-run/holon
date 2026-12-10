@@ -299,68 +299,57 @@ fn provider_http_trace_writes_full_request_body_under_home() {
 }
 
 #[test]
-fn provider_http_failure_trace_writes_only_when_diagnostics_are_requested() {
-    let home = tempfile::tempdir().unwrap();
-    let trace = ProviderHttpTrace {
-        home_dir: home.path().to_path_buf(),
-        mode: super::ProviderHttpTraceMode::FailureOnly,
-    };
-    let request = trace
-        .begin_request(
-            Some("agent/one"),
-            "anthropic",
-            Some("anthropic/claude"),
-            "https://api.anthropic.com/v1/messages",
-            "messages",
-            &[("authorization", "Bearer secret".into())],
-            &json!({ "model": "claude", "messages": [] }),
-        )
-        .expect("trace should be created");
-    let trace_dir = home.path().join(".holon/http-trace/agent_one");
-    assert!(!trace_dir.exists());
-
-    let diagnostics = request
-        .diagnostics(Some(400))
-        .expect("failure diagnostics should write trace");
-    assert_eq!(diagnostics.mode, "failure_only");
-    assert!(std::path::Path::new(&diagnostics.path).exists());
-}
-
-#[test]
-fn provider_http_failure_trace_flushes_request_for_protocol_diagnostics() {
-    let home = tempfile::tempdir().unwrap();
-    let trace = ProviderHttpTrace {
-        home_dir: home.path().to_path_buf(),
-        mode: super::ProviderHttpTraceMode::FailureOnly,
-    };
-    let request = trace
-        .begin_request(
-            Some("agent/one"),
-            "anthropic",
-            Some("anthropic/mimo"),
-            "https://api.example.com/v1/messages",
-            "messages",
-            &[("authorization", "Bearer secret".into())],
-            &json!({
-                "model": "mimo",
-                "messages": [{ "role": "user", "content": "use a tool" }],
-                "tools": [{ "name": "ExecCommand" }]
-            }),
-        )
-        .expect("trace should be created");
-    request.write_response_body(
-            r#"{"content":[{"type":"text","text":"<tool_call><function=ExecCommand>{}</function></tool_call>"}],"stop_reason":"tool_use"}"#,
+fn provider_http_failure_trace_flushes_only_on_diagnostics() {
+    for (case, status) in [("http_status", Some(400)), ("protocol_body", None)] {
+        let home = tempfile::tempdir().unwrap_or_else(|error| panic!("case={case}: {error}"));
+        let trace = ProviderHttpTrace {
+            home_dir: home.path().to_path_buf(),
+            mode: super::ProviderHttpTraceMode::FailureOnly,
+        };
+        let request = trace
+            .begin_request(
+                Some("agent/one"),
+                "anthropic",
+                Some("anthropic/mimo"),
+                "https://api.example.com/v1/messages",
+                "messages",
+                &[("authorization", "Bearer secret".into())],
+                &json!({"model": "mimo", "messages": [], "tools": [{"name": "ExecCommand"}]}),
+            )
+            .unwrap_or_else(|| panic!("case={case}: trace should be created"));
+        if status.is_none() {
+            request.write_response_body(
+                r#"{"content":[{"type":"text","text":"<tool_call><function=ExecCommand>{}</function></tool_call>"}],"stop_reason":"tool_use"}"#,
+            );
+        }
+        assert!(
+            !home.path().join(".holon/http-trace/agent_one").exists(),
+            "case={case}: trace opened before diagnostics"
         );
 
-    let diagnostics = request
-        .diagnostics(None)
-        .expect("protocol diagnostics should write trace");
-    let trace_text = fs::read_to_string(diagnostics.path).unwrap();
-    assert!(trace_text.contains("\"type\":\"request\""));
-    assert!(trace_text.contains("\"type\":\"response_body\""));
-    assert!(trace_text.contains("\"name\":\"ExecCommand\""));
-    assert!(trace_text.contains("[REDACTED]"));
-    assert!(!trace_text.contains("Bearer secret"));
+        let diagnostics = request
+            .diagnostics(status)
+            .unwrap_or_else(|| panic!("case={case}: diagnostics should write trace"));
+        assert_eq!(diagnostics.mode, "failure_only", "case={case}");
+        let text = fs::read_to_string(diagnostics.path)
+            .unwrap_or_else(|error| panic!("case={case}: read trace: {error}"));
+        for evidence in [
+            r#""type":"request""#,
+            r#""name":"ExecCommand""#,
+            "[REDACTED]",
+        ] {
+            assert!(text.contains(evidence), "case={case}: missing {evidence}");
+        }
+        assert_eq!(
+            text.contains(r#""type":"response_body""#),
+            status.is_none(),
+            "case={case}"
+        );
+        assert!(
+            !text.contains("Bearer secret"),
+            "case={case}: leaked authorization"
+        );
+    }
 }
 
 #[test]

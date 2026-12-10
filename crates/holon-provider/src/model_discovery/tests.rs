@@ -5,251 +5,70 @@ use std::{
     thread,
 };
 
-fn arcee_provider() -> ProviderRuntimeConfig {
-    ProviderRuntimeConfig {
-        headers: Default::default(),
-        id: ProviderId::parse("arcee").unwrap(),
-        route_provider: ProviderId::parse("arcee").unwrap(),
-        route_endpoint: crate::config::ProviderEndpointId::default_endpoint(),
-        transport: crate::config::ProviderTransportKind::OpenAiChatCompletions,
-        base_url: "https://api.arcee.ai/v1".into(),
-        auth: crate::config::ProviderAuthConfig {
-            source: crate::config::CredentialSource::Env,
-            kind: crate::config::CredentialKind::ApiKey,
-            env: None,
-            profile: None,
-            external: None,
-            client_id: None,
-        },
-        credential: None,
-        credential_store_path: None,
-        codex_home: None,
-        originator: None,
-        reasoning_effort: None,
-        context_management: Default::default(),
-        builtin_web_search: None,
-    }
-}
+fn builtin_discovery_provider(id: &str) -> ProviderRuntimeConfig {
+    use CredentialKind::{ApiKey, BearerToken};
+    use ProviderTransportKind::{AnthropicMessages, OpenAiChatCompletions};
 
-fn openrouter_provider() -> ProviderRuntimeConfig {
+    let (base_url, transport, kind) = match id {
+        "arcee" => ("https://api.arcee.ai/v1", OpenAiChatCompletions, ApiKey),
+        "huggingface" => (
+            "https://router.huggingface.co/v1",
+            OpenAiChatCompletions,
+            ApiKey,
+        ),
+        "kilocode" => (
+            "https://api.kilo.ai/api/gateway",
+            OpenAiChatCompletions,
+            ApiKey,
+        ),
+        "nearai" => (
+            "https://cloud-api.near.ai/v1",
+            OpenAiChatCompletions,
+            ApiKey,
+        ),
+        "opencode-go" => (
+            "https://opencode.ai/inference/go/openai/v1",
+            OpenAiChatCompletions,
+            ApiKey,
+        ),
+        "openrouter" => (
+            "https://openrouter.ai/api/v1",
+            OpenAiChatCompletions,
+            ApiKey,
+        ),
+        "synthetic" => (
+            "https://api.synthetic.new/anthropic",
+            AnthropicMessages,
+            ApiKey,
+        ),
+        "tencent-tokenhub" => (
+            "https://tokenhub.tencentmaas.com/v1",
+            OpenAiChatCompletions,
+            ApiKey,
+        ),
+        "venice" => (
+            "https://api.venice.ai/api/v1",
+            OpenAiChatCompletions,
+            ApiKey,
+        ),
+        "vercel-ai-gateway" => (
+            "https://ai-gateway.vercel.sh",
+            AnthropicMessages,
+            BearerToken,
+        ),
+        _ => panic!("case={id}: no built-in discovery fixture"),
+    };
+    let id = ProviderId::parse(id).unwrap_or_else(|err| panic!("case={id}: {err}"));
     ProviderRuntimeConfig {
         headers: Default::default(),
-        id: ProviderId::parse("openrouter").unwrap(),
-        route_provider: ProviderId::parse("openrouter").unwrap(),
-        route_endpoint: crate::config::ProviderEndpointId::default_endpoint(),
-        transport: crate::config::ProviderTransportKind::OpenAiChatCompletions,
-        base_url: "https://openrouter.ai/api/v1".into(),
+        id: id.clone(),
+        route_provider: id,
+        route_endpoint: ProviderEndpointId::default_endpoint(),
+        transport,
+        base_url: base_url.into(),
         auth: crate::config::ProviderAuthConfig {
-            source: crate::config::CredentialSource::Env,
-            kind: crate::config::CredentialKind::ApiKey,
-            env: None,
-            profile: None,
-            external: None,
-            client_id: None,
-        },
-        credential: Some("test-key".into()),
-        credential_store_path: None,
-        codex_home: None,
-        originator: None,
-        reasoning_effort: None,
-        context_management: Default::default(),
-        builtin_web_search: None,
-    }
-}
-
-fn huggingface_provider() -> ProviderRuntimeConfig {
-    ProviderRuntimeConfig {
-        headers: Default::default(),
-        id: ProviderId::parse("huggingface").unwrap(),
-        route_provider: ProviderId::parse("huggingface").unwrap(),
-        route_endpoint: crate::config::ProviderEndpointId::default_endpoint(),
-        transport: crate::config::ProviderTransportKind::OpenAiChatCompletions,
-        base_url: "https://router.huggingface.co/v1".into(),
-        auth: crate::config::ProviderAuthConfig {
-            source: crate::config::CredentialSource::Env,
-            kind: crate::config::CredentialKind::ApiKey,
-            env: None,
-            profile: None,
-            external: None,
-            client_id: None,
-        },
-        credential: None,
-        credential_store_path: None,
-        codex_home: None,
-        originator: None,
-        reasoning_effort: None,
-        context_management: Default::default(),
-        builtin_web_search: None,
-    }
-}
-
-fn vercel_provider() -> ProviderRuntimeConfig {
-    ProviderRuntimeConfig {
-        headers: Default::default(),
-        id: ProviderId::parse("vercel-ai-gateway").unwrap(),
-        route_provider: ProviderId::parse("vercel-ai-gateway").unwrap(),
-        route_endpoint: crate::config::ProviderEndpointId::default_endpoint(),
-        transport: crate::config::ProviderTransportKind::AnthropicMessages,
-        base_url: "https://ai-gateway.vercel.sh".into(),
-        auth: crate::config::ProviderAuthConfig {
-            source: crate::config::CredentialSource::Env,
-            kind: crate::config::CredentialKind::BearerToken,
-            env: None,
-            profile: None,
-            external: None,
-            client_id: None,
-        },
-        credential: None,
-        credential_store_path: None,
-        codex_home: None,
-        originator: None,
-        reasoning_effort: None,
-        context_management: Default::default(),
-        builtin_web_search: None,
-    }
-}
-
-fn kilocode_provider() -> ProviderRuntimeConfig {
-    ProviderRuntimeConfig {
-        headers: Default::default(),
-        id: ProviderId::parse("kilocode").unwrap(),
-        route_provider: ProviderId::parse("kilocode").unwrap(),
-        route_endpoint: crate::config::ProviderEndpointId::default_endpoint(),
-        transport: crate::config::ProviderTransportKind::OpenAiChatCompletions,
-        base_url: "https://api.kilo.ai/api/gateway".into(),
-        auth: crate::config::ProviderAuthConfig {
-            source: crate::config::CredentialSource::Env,
-            kind: crate::config::CredentialKind::ApiKey,
-            env: None,
-            profile: None,
-            external: None,
-            client_id: None,
-        },
-        credential: None,
-        credential_store_path: None,
-        codex_home: None,
-        originator: None,
-        reasoning_effort: None,
-        context_management: Default::default(),
-        builtin_web_search: None,
-    }
-}
-
-fn opencode_go_provider() -> ProviderRuntimeConfig {
-    ProviderRuntimeConfig {
-        headers: Default::default(),
-        id: ProviderId::parse("opencode-go").unwrap(),
-        route_provider: ProviderId::parse("opencode-go").unwrap(),
-        route_endpoint: crate::config::ProviderEndpointId::default_endpoint(),
-        transport: crate::config::ProviderTransportKind::OpenAiChatCompletions,
-        base_url: "https://opencode.ai/inference/go/openai/v1".into(),
-        auth: crate::config::ProviderAuthConfig {
-            source: crate::config::CredentialSource::Env,
-            kind: crate::config::CredentialKind::ApiKey,
-            env: None,
-            profile: None,
-            external: None,
-            client_id: None,
-        },
-        credential: None,
-        credential_store_path: None,
-        codex_home: None,
-        originator: None,
-        reasoning_effort: None,
-        context_management: Default::default(),
-        builtin_web_search: None,
-    }
-}
-
-fn nearai_provider() -> ProviderRuntimeConfig {
-    ProviderRuntimeConfig {
-        headers: Default::default(),
-        id: ProviderId::parse("nearai").unwrap(),
-        route_provider: ProviderId::parse("nearai").unwrap(),
-        route_endpoint: crate::config::ProviderEndpointId::default_endpoint(),
-        transport: crate::config::ProviderTransportKind::OpenAiChatCompletions,
-        base_url: "https://cloud-api.near.ai/v1".into(),
-        auth: crate::config::ProviderAuthConfig {
-            source: crate::config::CredentialSource::Env,
-            kind: crate::config::CredentialKind::ApiKey,
-            env: None,
-            profile: None,
-            external: None,
-            client_id: None,
-        },
-        credential: None,
-        credential_store_path: None,
-        codex_home: None,
-        originator: None,
-        reasoning_effort: None,
-        context_management: Default::default(),
-        builtin_web_search: None,
-    }
-}
-
-fn synthetic_provider() -> ProviderRuntimeConfig {
-    ProviderRuntimeConfig {
-        headers: Default::default(),
-        id: ProviderId::parse("synthetic").unwrap(),
-        route_provider: ProviderId::parse("synthetic").unwrap(),
-        route_endpoint: crate::config::ProviderEndpointId::default_endpoint(),
-        transport: crate::config::ProviderTransportKind::AnthropicMessages,
-        base_url: "https://api.synthetic.new/anthropic".into(),
-        auth: crate::config::ProviderAuthConfig {
-            source: crate::config::CredentialSource::Env,
-            kind: crate::config::CredentialKind::ApiKey,
-            env: None,
-            profile: None,
-            external: None,
-            client_id: None,
-        },
-        credential: None,
-        credential_store_path: None,
-        codex_home: None,
-        originator: None,
-        reasoning_effort: None,
-        context_management: Default::default(),
-        builtin_web_search: None,
-    }
-}
-
-fn venice_provider() -> ProviderRuntimeConfig {
-    ProviderRuntimeConfig {
-        headers: Default::default(),
-        id: ProviderId::parse("venice").unwrap(),
-        route_provider: ProviderId::parse("venice").unwrap(),
-        route_endpoint: crate::config::ProviderEndpointId::default_endpoint(),
-        transport: crate::config::ProviderTransportKind::OpenAiChatCompletions,
-        base_url: "https://api.venice.ai/api/v1".into(),
-        auth: crate::config::ProviderAuthConfig {
-            source: crate::config::CredentialSource::Env,
-            kind: crate::config::CredentialKind::ApiKey,
-            env: None,
-            profile: None,
-            external: None,
-            client_id: None,
-        },
-        credential: None,
-        credential_store_path: None,
-        codex_home: None,
-        originator: None,
-        reasoning_effort: None,
-        context_management: Default::default(),
-        builtin_web_search: None,
-    }
-}
-
-fn tencent_tokenhub_provider() -> ProviderRuntimeConfig {
-    ProviderRuntimeConfig {
-        headers: Default::default(),
-        id: ProviderId::parse("tencent-tokenhub").unwrap(),
-        route_provider: ProviderId::parse("tencent-tokenhub").unwrap(),
-        route_endpoint: crate::config::ProviderEndpointId::default_endpoint(),
-        transport: crate::config::ProviderTransportKind::OpenAiChatCompletions,
-        base_url: "https://tokenhub.tencentmaas.com/v1".into(),
-        auth: crate::config::ProviderAuthConfig {
-            source: crate::config::CredentialSource::Env,
-            kind: crate::config::CredentialKind::ApiKey,
+            source: CredentialSource::Env,
+            kind,
             env: None,
             profile: None,
             external: None,
@@ -316,6 +135,68 @@ fn trustedrouter_provider(base_url: String) -> ProviderRuntimeConfig {
 }
 
 #[test]
+fn builtin_provider_discovery_auth_status_and_models_url() {
+    let cache = ModelDiscoveryCacheFile::default();
+    let ttl = Duration::from_secs(60);
+    for (case, expected_url, public_discovery) in [
+        ("arcee", "https://api.arcee.ai/api/v1/models", false),
+        (
+            "huggingface",
+            "https://router.huggingface.co/v1/models",
+            true,
+        ),
+        ("nearai", "https://cloud-api.near.ai/v1/models", true),
+        (
+            "synthetic",
+            "https://api.synthetic.new/openai/v1/models",
+            true,
+        ),
+        (
+            "vercel-ai-gateway",
+            "https://ai-gateway.vercel.sh/v1/models",
+            true,
+        ),
+        ("kilocode", "https://api.kilo.ai/api/gateway/models", true),
+        (
+            "opencode-go",
+            "https://opencode.ai/inference/go/v1/models",
+            true,
+        ),
+        (
+            "tencent-tokenhub",
+            "https://tokenhub.tencentmaas.com/v1/models",
+            false,
+        ),
+        (
+            "venice",
+            "https://api.venice.ai/api/v1/models?type=text",
+            true,
+        ),
+    ] {
+        let provider = builtin_discovery_provider(case);
+        let status = discovery_cache_status_for_provider(&provider, None, &cache, ttl, false);
+        let expected_state = if public_discovery {
+            ModelDiscoveryCacheState::Missing
+        } else {
+            ModelDiscoveryCacheState::Unauthenticated
+        };
+        assert!(status.supports_auto_refresh, "case={case}");
+        assert!(!status.credential_configured, "case={case}");
+        assert_eq!(status.state, expected_state, "case={case}");
+        assert_eq!(
+            discovery_cache_needs_refresh(&provider, None, &cache, ttl),
+            public_discovery,
+            "case={case}"
+        );
+        assert_eq!(
+            provider_models_url(&provider, None).unwrap_or_else(|err| panic!("case={case}: {err}")),
+            expected_url,
+            "case={case}"
+        );
+    }
+}
+
+#[test]
 fn maps_arcee_models_without_inventing_capabilities_or_output_limits() {
     let payload: ArceeModelsResponse = serde_json::from_str(
         r#"{"object":"list","data":[
@@ -346,33 +227,6 @@ fn maps_arcee_models_without_inventing_capabilities_or_output_limits() {
         .unwrap();
     assert!(unknown.context_window_tokens.is_none());
     assert_eq!(unknown.capabilities, ModelCapabilityFlags::default());
-}
-
-#[test]
-fn arcee_discovery_requires_a_credential_and_uses_its_models_api() {
-    let provider = arcee_provider();
-    let cache = ModelDiscoveryCacheFile::default();
-    let status = discovery_cache_status_for_provider(
-        &provider,
-        None,
-        &cache,
-        Duration::from_secs(60),
-        false,
-    );
-
-    assert!(status.supports_auto_refresh);
-    assert!(!status.credential_configured);
-    assert_eq!(status.state, ModelDiscoveryCacheState::Unauthenticated);
-    assert!(!discovery_cache_needs_refresh(
-        &provider,
-        None,
-        &cache,
-        Duration::from_secs(60)
-    ));
-    assert_eq!(
-        provider_models_url(&provider, None).unwrap(),
-        "https://api.arcee.ai/api/v1/models"
-    );
 }
 
 #[test]
@@ -426,33 +280,6 @@ fn maps_only_live_huggingface_routes_conservatively() {
     assert!(!models
         .iter()
         .any(|model| model.model_ref.model == "offline/model"));
-}
-
-#[test]
-fn huggingface_discovery_is_public_but_inference_still_requires_authentication() {
-    let provider = huggingface_provider();
-    let cache = ModelDiscoveryCacheFile::default();
-    let status = discovery_cache_status_for_provider(
-        &provider,
-        None,
-        &cache,
-        Duration::from_secs(60),
-        false,
-    );
-
-    assert!(status.supports_auto_refresh);
-    assert!(!status.credential_configured);
-    assert_eq!(status.state, ModelDiscoveryCacheState::Missing);
-    assert!(discovery_cache_needs_refresh(
-        &provider,
-        None,
-        &cache,
-        Duration::from_secs(60)
-    ));
-    assert_eq!(
-        provider_models_url(&provider, None).unwrap(),
-        "https://router.huggingface.co/v1/models"
-    );
 }
 
 #[test]
@@ -722,6 +549,8 @@ fn maps_opencode_go_models_to_the_published_transport_endpoints() {
                 "glm-5.3-flash",
                 "glm-5.3",
                 "kimi-k3",
+                "kimi-k3.1-pro",
+                "minimax-m3.1-flash",
                 "mimo-v2.6-flash",
                 "mimo-v2.6-pro",
                 "hy4-preview",
@@ -789,31 +618,34 @@ fn maps_opencode_go_models_to_the_published_transport_endpoints() {
     // gemini-4-argon and the non-chat API families are members too;
     // membership is separate from callability, so nothing is dropped except
     // the blank ID.
-    assert_eq!(models.len(), expected_total + 3);
-    assert!(models
-        .windows(2)
-        .all(|pair| pair[0].model_ref.model < pair[1].model_ref.model));
+    assert_eq!(models.len(), expected_total + 3, "case=listing-membership");
+    assert!(
+        models
+            .windows(2)
+            .all(|pair| pair[0].model_ref.model < pair[1].model_ref.model),
+        "case=sorted-unique-models"
+    );
     for (endpoint, _, ids) in routes {
         for id in ids {
             assert_eq!(
                 models
                     .iter()
                     .find(|metadata| metadata.model_ref.model == id)
-                    .unwrap()
+                    .unwrap_or_else(|| panic!("case={id}: listing member missing"))
                     .endpoint
                     .as_ref()
                     .map(ProviderEndpointId::as_str),
                 endpoint,
-                "{id}"
+                "case={id}"
             );
         }
     }
     let gemini = models
         .iter()
         .find(|metadata| metadata.model_ref.model == "gemini-4-argon")
-        .unwrap();
-    assert_eq!(gemini.endpoint, None);
-    assert_eq!(gemini.context_window_tokens, None);
+        .expect("case=gemini-4-argon: listing member missing");
+    assert_eq!(gemini.endpoint, None, "case=gemini-4-argon");
+    assert_eq!(gemini.context_window_tokens, None, "case=gemini-4-argon");
     for (id, _) in [
         ("text-embedding-3-small", "embeddings"),
         ("jev-1.14", "systemone"),
@@ -821,134 +653,217 @@ fn maps_opencode_go_models_to_the_published_transport_endpoints() {
         let member = models
             .iter()
             .find(|metadata| metadata.model_ref.model == id)
-            .unwrap();
-        assert_eq!(member.endpoint, None, "{id}");
+            .unwrap_or_else(|| panic!("case={id}: listing member missing"));
+        assert_eq!(member.endpoint, None, "case={id}");
     }
-    assert!(models.iter().all(|model| {
-        model.source == ModelMetadataSource::RemoteDiscovered
-            && model.context_window_tokens.is_none()
-            && model.max_output_tokens_upper_limit.is_none()
-            && model.capabilities == ModelCapabilityFlags::default()
-    }));
+    for model in &models {
+        let case = &model.model_ref.model;
+        assert_eq!(
+            model.source,
+            ModelMetadataSource::RemoteDiscovered,
+            "case={case}"
+        );
+        assert_eq!(model.context_window_tokens, None, "case={case}");
+        assert_eq!(model.auto_compact_token_limit, None, "case={case}");
+        assert_eq!(model.default_max_output_tokens, None, "case={case}");
+        assert_eq!(model.max_output_tokens_upper_limit, None, "case={case}");
+        assert_eq!(model.default_verbosity, None, "case={case}");
+        assert_eq!(
+            model.capabilities,
+            ModelCapabilityFlags::default(),
+            "case={case}"
+        );
+        assert!(model.reasoning_effort_options.is_empty(), "case={case}");
+    }
 }
 
 #[test]
-fn opencode_go_native_metadata_discovery_requires_exact_protocol_and_host() {
-    let native = serde_json::json!({
-        "id": "kimi-k3.1-pro",
+fn opencode_go_listing_membership_and_native_metadata_follow_protocol_and_base_url() {
+    let go_chat = "https://opencode.ai/inference/go/openai/v1";
+    let go_messages = "https://opencode.ai/inference/go/anthropic/v1";
+    let non_go_chat = "https://opencode.ai/inference/openai/v1";
+    let chat = |url| Some(("chat-completions", url));
+    let messages = |url| Some(("messages", url));
+    let responses = |url| Some(("responses", url));
+
+    let effort = serde_json::json!({
         "modalities": {"input": ["text", "image/jpeg"], "output": ["text"]},
         "capabilities": {"reasoning": {"supported": true, "effort": ["low", "high", "max"]}},
-        "limit": {"context": 1048576, "output": 131072},
-        "api": {"chat-completions": {"base_url": "https://opencode.ai/inference/go/openai/v1"}}
+        "limit": {"context": 1048576, "output": 131072}
     });
-    let provider = ProviderId::parse("opencode-go").unwrap();
-    let decode = |record| {
-        serde_json::from_value::<OpenCodeGoModelsResponse>(serde_json::json!({"data": [record]}))
-            .unwrap()
-            .into_model_metadata(&provider)
-            .pop()
-    };
-    let model = decode(native.clone()).unwrap();
-    assert_eq!(model.context_window_tokens, Some(1_048_576));
-    assert_eq!(model.max_output_tokens_upper_limit, Some(131_072));
-    assert_eq!(model.default_max_output_tokens, None);
-    assert!(model.capabilities.image_input);
-    assert!(model.capabilities.supports_reasoning);
-    assert_eq!(model.reasoning_effort_options, ["low", "high", "max"]);
-    assert_eq!(model.source, ModelMetadataSource::RemoteDiscovered);
-
-    let mut messages = native.clone();
-    messages["id"] = serde_json::json!("minimax-m3");
-    messages["api"] = serde_json::json!({"messages": {"base_url": "https://opencode.ai/inference/go/anthropic/v1"}});
-    assert_eq!(
-        decode(messages).unwrap().max_output_tokens_upper_limit,
-        Some(131_072)
+    let toggle = serde_json::json!({
+        "modalities": {"input": ["text", "image"], "output": ["text"]},
+        "capabilities": {"reasoning": {"supported": true, "toggle": true}},
+        "limit": {"context": 1_000_000, "output": 262_144}
+    });
+    let mut disabled = effort.clone();
+    disabled["capabilities"]["reasoning"]["supported"] = serde_json::json!(false);
+    let empty = serde_json::json!({});
+    let kimi = ("kimi-k3.1-pro", &effort);
+    let longcat = ("longcat-2.5", &toggle);
+    let hy4 = ("hy4", &toggle);
+    let no_metadata = (None, None, false, false, &[][..]);
+    let native_effort = (
+        Some(1_048_576),
+        Some(131_072),
+        true,
+        true,
+        &["low", "high", "max"][..],
     );
+    let native_toggle = (Some(1_000_000), Some(262_144), true, true, &[][..]);
+    let no_reasoning = (Some(1_048_576), Some(131_072), true, false, &[][..]);
 
-    let mut responses = native.clone();
-    responses["id"] = serde_json::json!("grok-4.7");
-    responses["api"] = serde_json::json!({"responses": {"base_url": "https://opencode.ai/inference/go/openai/v1"}});
-    let model = decode(responses).unwrap();
-    // No responses endpoint is registered, so the Responses protocol is not
-    // confirmed native even on the matching Chat base.
-    assert_eq!(model.endpoint, None);
-    assert_eq!(model.context_window_tokens, None);
-    assert_eq!(model.max_output_tokens_upper_limit, None);
-    assert_eq!(model.capabilities, ModelCapabilityFlags::default());
-
-    // A mismatching host keeps the record translated-only.
-    for (api, base_url) in [
-        ("messages", "https://opencode.ai/inference/go/openai/v1"),
-        ("responses", "https://opencode.ai/inference/zen/openai/v1"),
+    let provider = ProviderId::parse("opencode-go").unwrap();
+    for (case, (id, fields), declaration, (endpoint, metadata)) in [
         (
-            "chat-completions",
-            "https://opencode.ai/inference/openai/v1",
+            "chat-native-effort",
+            kimi,
+            chat(go_chat),
+            (None, native_effort),
         ),
         (
-            "chat-completions",
-            "https://opencode.ai/inference/go/anthropic/v1",
+            "messages-native-effort",
+            ("minimax-m3", &effort),
+            messages(go_messages),
+            (Some("messages"), native_effort),
+        ),
+        // There is no registered Responses endpoint, even at the Chat base.
+        (
+            "responses-at-go-chat",
+            ("grok-4.7", &effort),
+            responses(go_chat),
+            (None, no_metadata),
+        ),
+        ("no-chat-api", kimi, None, (None, no_metadata)),
+        (
+            "no-reported-metadata",
+            ("kimi-k3.1-pro", &empty),
+            chat(go_chat),
+            (None, no_metadata),
+        ),
+        (
+            "reasoning-disabled-despite-effort-options",
+            ("kimi-k3.1-pro", &disabled),
+            chat(go_chat),
+            (None, no_reasoning),
+        ),
+        // The retired native-chat-only contract no longer drops LongCat when
+        // the listing only advertises a mismatched protocol.
+        (
+            "longcat-native-chat",
+            longcat,
+            chat(go_chat),
+            (None, native_toggle),
+        ),
+        (
+            "longcat-mismatched-messages",
+            longcat,
+            messages(go_chat),
+            (None, no_metadata),
+        ),
+        ("hy4-native-chat", hy4, chat(go_chat), (None, native_toggle)),
+        (
+            "hy4-mismatched-messages",
+            hy4,
+            messages(go_chat),
+            (None, no_metadata),
+        ),
+        (
+            "kimi-mismatched-messages",
+            kimi,
+            messages(go_chat),
+            (None, no_metadata),
+        ),
+        (
+            "responses-at-zen-openai",
+            kimi,
+            responses("https://opencode.ai/inference/zen/openai/v1"),
+            (None, no_metadata),
+        ),
+        (
+            "responses-at-go-zen",
+            hy4,
+            responses("https://opencode.ai/inference/go/zen/v1"),
+            (None, no_metadata),
+        ),
+        (
+            "hy4-chat-at-non-go-path",
+            hy4,
+            chat(non_go_chat),
+            (None, no_metadata),
+        ),
+        (
+            "kimi-chat-at-non-go-path",
+            kimi,
+            chat(non_go_chat),
+            (None, no_metadata),
+        ),
+        (
+            "hy4-chat-at-go-messages",
+            hy4,
+            chat(go_messages),
+            (None, no_metadata),
+        ),
+        (
+            "kimi-chat-at-go-messages",
+            kimi,
+            chat(go_messages),
+            (None, no_metadata),
+        ),
+        (
+            "chat-at-go-openai-other",
+            hy4,
+            chat("https://opencode.ai/inference/go/openai/v1/other"),
+            (None, no_metadata),
+        ),
+        (
+            "future-model-with-native-chat",
+            ("hy5-future", &toggle),
+            chat(go_chat),
+            (None, native_toggle),
         ),
     ] {
-        let mut record = native.clone();
-        record["api"] = serde_json::json!({api: {"base_url": base_url}});
-        let model = decode(record).unwrap();
-        assert_eq!(model.context_window_tokens, None, "{api}");
-        assert_eq!(model.max_output_tokens_upper_limit, None, "{api}");
-        assert_eq!(model.capabilities, ModelCapabilityFlags::default(), "{api}");
-        assert!(model.reasoning_effort_options.is_empty(), "{api}");
+        let mut record = fields.clone();
+        record["id"] = serde_json::json!(id);
+        if let Some((api, base_url)) = declaration {
+            record["api"] = serde_json::json!({api: {"base_url": base_url}});
+        }
+        let listing: OpenCodeGoModelsResponse =
+            serde_json::from_value(serde_json::json!({"data": [record]}))
+                .unwrap_or_else(|err| panic!("case={case}: {err}"));
+        let models = listing.into_model_metadata(&provider);
+        assert_eq!(models.len(), 1, "case={case}: listing member missing");
+        let model = &models[0];
+        let (context, output, image_input, supports_reasoning, effort_options) = metadata;
+        assert_eq!(model.model_ref.model, id, "case={case}");
+        assert_eq!(
+            model.endpoint.as_ref().map(ProviderEndpointId::as_str),
+            endpoint,
+            "case={case}"
+        );
+        assert_eq!(
+            model.source,
+            ModelMetadataSource::RemoteDiscovered,
+            "case={case}"
+        );
+        assert_eq!(model.context_window_tokens, context, "case={case}");
+        assert_eq!(model.max_output_tokens_upper_limit, output, "case={case}");
+        assert_eq!(model.default_max_output_tokens, None, "case={case}");
+        assert_eq!(
+            model.capabilities,
+            ModelCapabilityFlags {
+                image_input,
+                supports_reasoning,
+                ..ModelCapabilityFlags::default()
+            },
+            "case={case}"
+        );
+        assert_eq!(
+            model.reasoning_effort_options.as_slice(),
+            effort_options,
+            "case={case}"
+        );
     }
-    let mut absent = native.clone();
-    absent.as_object_mut().unwrap().remove("api");
-    // A listing entry without any chat API stays a member but has no
-    // confirmed route; membership is separate from callability.
-    let unconfirmed = decode(absent).unwrap();
-    assert_eq!(unconfirmed.endpoint, None);
-    assert_eq!(unconfirmed.capabilities, ModelCapabilityFlags::default());
-    let missing = decode(serde_json::json!({
-        "id": "kimi-k3.1-pro",
-        "api": {"chat-completions": {"base_url": "https://opencode.ai/inference/go/openai/v1"}}
-    }))
-    .unwrap();
-    assert_eq!(missing.context_window_tokens, None);
-    assert_eq!(missing.max_output_tokens_upper_limit, None);
-    assert_eq!(missing.capabilities, ModelCapabilityFlags::default());
-    assert!(missing.reasoning_effort_options.is_empty());
-    let mut no_reasoning = native;
-    no_reasoning["capabilities"]["reasoning"]["supported"] = serde_json::json!(false);
-    let model = decode(no_reasoning).unwrap();
-    assert!(!model.capabilities.supports_reasoning);
-    assert!(model.reasoning_effort_options.is_empty());
-}
-
-#[test]
-fn opencode_go_longcat_25_membership_follows_the_listing_not_a_reviewed_contract() {
-    let provider = ProviderId::parse("opencode-go").unwrap();
-    let decode = |api| {
-        serde_json::from_value::<OpenCodeGoModel>(serde_json::json!({
-            "id": "longcat-2.5",
-            "api": api,
-            "modalities": {"input": ["text", "image"], "output": ["text"]},
-            "capabilities": {"reasoning": {"supported": true, "toggle": true}},
-            "limit": {"context": 1_000_000, "output": 262_144}
-        }))
-        .unwrap()
-        .into_model_metadata(&provider)
-    };
-    let go_chat = "https://opencode.ai/inference/go/openai/v1";
-    let model = decode(serde_json::json!({"chat-completions": {"base_url": go_chat}})).unwrap();
-    assert_eq!(model.endpoint, None);
-    assert_eq!(model.context_window_tokens, Some(1_000_000));
-    assert_eq!(model.max_output_tokens_upper_limit, Some(262_144));
-    assert!(model.capabilities.image_input);
-    assert!(model.capabilities.supports_reasoning);
-    // The retired native-chat-only contract no longer drops the record when
-    // the listing publishes another API; it stays translated-only metadata.
-    let translated = decode(serde_json::json!({"messages": {"base_url": go_chat}})).unwrap();
-    // A declared protocol whose base_url does not match the registered
-    // endpoint is not confirmed: no default preference, no native metadata.
-    assert_eq!(translated.endpoint, None);
-    assert_eq!(translated.context_window_tokens, None);
-    assert_eq!(translated.max_output_tokens_upper_limit, None);
 }
 
 #[test]
@@ -1004,7 +919,7 @@ fn opencode_go_ambiguous_protocols_do_not_guess_a_default_preference() {
 
 #[test]
 fn opencode_go_listing_rejects_blank_or_duplicate_ids_and_accepts_empty() {
-    let provider = opencode_go_provider();
+    let provider = builtin_discovery_provider("opencode-go");
     let decode = |payload: &[u8]| {
         decode_discovered_models(
             &provider,
@@ -1030,105 +945,6 @@ fn opencode_go_listing_rejects_blank_or_duplicate_ids_and_accepts_empty() {
     assert_eq!(decode(br#"{"data":[]}"#).unwrap().len(), 0);
 }
 
-#[test]
-fn opencode_go_native_contract_is_host_scoped_for_every_listed_id() {
-    let provider = ProviderId::parse("opencode-go").unwrap();
-    let native = serde_json::json!({
-        "id": "hy4",
-        "api": {"chat-completions": {"base_url": "https://opencode.ai/inference/go/openai/v1"}},
-        "modalities": {"input": ["text", "image"], "output": ["text"]},
-        "capabilities": {"reasoning": {"supported": true, "toggle": true}},
-        "limit": {"context": 1_000_000, "output": 262_144}
-    });
-    let decode = |value| {
-        serde_json::from_value::<OpenCodeGoModel>(value)
-            .unwrap()
-            .into_model_metadata(&provider)
-            .unwrap()
-    };
-    let model = decode(native.clone());
-    assert_eq!(model.endpoint, None);
-    assert_eq!(model.context_window_tokens, Some(1_000_000));
-    assert_eq!(model.default_max_output_tokens, None);
-    assert_eq!(model.max_output_tokens_upper_limit, Some(262_144));
-    assert!(model.capabilities.image_input);
-    assert!(model.capabilities.supports_reasoning);
-    assert!(model.reasoning_effort_options.is_empty());
-    for (api, host) in [
-        ("messages", "https://opencode.ai/inference/go/openai/v1"),
-        ("responses", "https://opencode.ai/inference/go/zen/v1"),
-        (
-            "chat-completions",
-            "https://opencode.ai/inference/openai/v1",
-        ),
-        (
-            "chat-completions",
-            "https://opencode.ai/inference/go/anthropic/v1",
-        ),
-        (
-            "chat-completions",
-            "https://opencode.ai/inference/go/openai/v1/other",
-        ),
-    ] {
-        let mut value = native.clone();
-        value["api"] = serde_json::json!({api: {"base_url": host}});
-        let model = decode(value);
-        assert_eq!(model.context_window_tokens, None);
-        assert_eq!(model.max_output_tokens_upper_limit, None);
-        assert!(!model.capabilities.image_input);
-        assert!(!model.capabilities.supports_reasoning);
-        assert!(model.reasoning_effort_options.is_empty());
-    }
-    // Membership is listing-driven: an unreviewed future ID is admitted when
-    // the listing publishes a recognized chat API.
-    let mut unknown = native;
-    unknown["id"] = serde_json::json!("hy5-future");
-    let model = decode(unknown);
-    assert_eq!(model.context_window_tokens, Some(1_000_000));
-}
-
-#[test]
-fn opencode_go_discovery_derives_membership_without_inventing_capabilities() {
-    let go_chat = "https://opencode.ai/inference/go/openai/v1";
-    let data = [
-        "hy4",
-        "gemini-4-argon",
-        "kimi-k3.1-pro",
-        "iceman-contributor-free",
-        "minimax-m3.1-flash",
-        "step-5",
-        "beam-free",
-    ]
-    .iter()
-    .map(|id| {
-        let api = if *id == "gemini-4-argon" {
-            serde_json::json!({"generate-content": {"base_url": "https://opencode.ai/inference/go/google/v1beta"}})
-        } else {
-            serde_json::json!({"chat-completions": {"base_url": go_chat}})
-        };
-        serde_json::json!({"id": id, "api": api})
-    })
-    .collect::<Vec<_>>();
-    let payload: OpenCodeGoModelsResponse =
-        serde_json::from_value(serde_json::json!({"data": data})).unwrap();
-    let models = payload.into_model_metadata(&ProviderId::parse("opencode-go").unwrap());
-    // Discovery is model-keyed, not route-keyed: retain one preferred record.
-    assert_eq!(models.len(), 7);
-    assert!(models
-        .windows(2)
-        .all(|pair| pair[0].model_ref.model < pair[1].model_ref.model));
-    for model in &models {
-        assert_eq!(model.endpoint, None, "{}", model.model_ref.model);
-        assert_eq!(model.source, ModelMetadataSource::RemoteDiscovered);
-        assert_eq!(model.context_window_tokens, None);
-        assert_eq!(model.auto_compact_token_limit, None);
-        assert_eq!(model.default_max_output_tokens, None);
-        assert_eq!(model.max_output_tokens_upper_limit, None);
-        assert_eq!(model.default_verbosity, None);
-        assert_eq!(model.capabilities, ModelCapabilityFlags::default());
-        assert!(model.reasoning_effort_options.is_empty());
-    }
-}
 #[test]
 fn maps_only_current_tencent_tokenhub_turn_models() {
     let payload: TencentTokenHubModelsResponse = serde_json::from_str(
@@ -1244,193 +1060,119 @@ fn maps_only_synthetic_always_on_models_from_published_metadata() {
     assert_eq!(model.source, ModelMetadataSource::RemoteDiscovered);
 }
 
-#[test]
-fn nearai_discovery_is_public_but_inference_remains_unauthenticated() {
-    let provider = nearai_provider();
-    let cache = ModelDiscoveryCacheFile::default();
-    let status = discovery_cache_status_for_provider(
-        &provider,
-        None,
-        &cache,
-        Duration::from_secs(60),
-        false,
-    );
-
-    assert!(status.supports_auto_refresh);
-    assert!(!status.credential_configured);
-    assert_eq!(status.state, ModelDiscoveryCacheState::Missing);
-    assert!(discovery_cache_needs_refresh(
-        &provider,
-        None,
-        &cache,
-        Duration::from_secs(60)
-    ));
-    assert_eq!(
-        provider_models_url(&provider, None).unwrap(),
-        "https://cloud-api.near.ai/v1/models"
-    );
-}
-
-#[test]
-fn synthetic_discovery_is_public_and_uses_the_openai_models_endpoint() {
-    let provider = synthetic_provider();
-    let cache = ModelDiscoveryCacheFile::default();
-    let status = discovery_cache_status_for_provider(
-        &provider,
-        None,
-        &cache,
-        Duration::from_secs(60),
-        false,
-    );
-
-    assert!(status.supports_auto_refresh);
-    assert!(!status.credential_configured);
-    assert_eq!(status.state, ModelDiscoveryCacheState::Missing);
-    assert!(discovery_cache_needs_refresh(
-        &provider,
-        None,
-        &cache,
-        Duration::from_secs(60)
-    ));
-    assert_eq!(
-        provider_models_url(&provider, None).unwrap(),
-        "https://api.synthetic.new/openai/v1/models"
-    );
-}
-
-#[test]
-fn vercel_discovery_is_public_but_inference_remains_unauthenticated() {
-    let provider = vercel_provider();
-    let cache = ModelDiscoveryCacheFile::default();
-    let status = discovery_cache_status_for_provider(
-        &provider,
-        None,
-        &cache,
-        Duration::from_secs(60),
-        false,
-    );
-
-    assert!(status.supports_auto_refresh);
-    assert!(!status.credential_configured);
-    assert_eq!(status.state, ModelDiscoveryCacheState::Missing);
-    assert!(discovery_cache_needs_refresh(
-        &provider,
-        None,
-        &cache,
-        Duration::from_secs(60)
-    ));
-    assert_eq!(
-        vercel_models_url(&provider.base_url).unwrap(),
-        "https://ai-gateway.vercel.sh/v1/models"
-    );
-}
-
-#[test]
-fn kilocode_discovery_is_public_but_inference_still_requires_authentication() {
-    let provider = kilocode_provider();
-    let cache = ModelDiscoveryCacheFile::default();
-    let status = discovery_cache_status_for_provider(
-        &provider,
-        None,
-        &cache,
-        Duration::from_secs(60),
-        false,
-    );
-
-    assert!(status.supports_auto_refresh);
-    assert!(!status.credential_configured);
-    assert_eq!(status.state, ModelDiscoveryCacheState::Missing);
-    assert!(discovery_cache_needs_refresh(
-        &provider,
-        None,
-        &cache,
-        Duration::from_secs(60)
-    ));
-    assert_eq!(
-        provider_models_url(&provider, None).unwrap(),
-        "https://api.kilo.ai/api/gateway/models"
-    );
-}
-
-#[test]
-fn opencode_go_discovery_is_public_and_separate_from_inference() {
-    let provider = opencode_go_provider();
-    let cache = ModelDiscoveryCacheFile::default();
-    let status = discovery_cache_status_for_provider(
-        &provider,
-        None,
-        &cache,
-        Duration::from_secs(60),
-        false,
-    );
-
-    assert!(status.supports_auto_refresh);
-    assert!(!status.credential_configured);
-    assert_eq!(status.state, ModelDiscoveryCacheState::Missing);
-    assert!(discovery_cache_needs_refresh(
-        &provider,
-        None,
-        &cache,
-        Duration::from_secs(60)
-    ));
-    assert_eq!(
-        provider_models_url(&provider, None).unwrap(),
-        "https://opencode.ai/inference/go/v1/models"
-    );
-}
-
 #[tokio::test]
-async fn public_model_discovery_request_omits_custom_gateway_credentials() {
-    let mut provider = opencode_go_provider();
-    provider.base_url = "https://gateway.example.invalid/openai/v1".into();
-    provider.credential = Some("test-only-gateway-credential".into());
-    let discovery = provider_discovery_definition(&provider).unwrap();
-    let request = provider_models_request(
-        &provider,
-        &EffectiveDiscovery::builtin(discovery),
-        &provider_models_url(&provider, None).unwrap(),
-    )
-    .await
-    .unwrap()
-    .build()
-    .unwrap();
+async fn provider_models_request_applies_discovery_auth_and_configured_headers() {
+    let gateway = "https://gateway.example.invalid/v1";
+    let copilot = "https://api.githubcopilot.com";
+    let mut public = builtin_discovery_provider("opencode-go");
+    public.base_url = "https://gateway.example.invalid/openai/v1".into();
+    public.credential = Some("test-only-gateway-credential".into());
 
-    assert_eq!(
-        request.url().as_str(),
-        "https://opencode.ai/inference/go/v1/models"
-    );
-    assert!(!request
-        .headers()
-        .contains_key(reqwest::header::AUTHORIZATION));
-    assert_eq!(
-        provider.credential.as_deref(),
-        Some("test-only-gateway-credential")
-    );
-}
-
-#[tokio::test]
-async fn authenticated_model_discovery_request_preserves_required_and_optional_credentials() {
-    for mut provider in [
-        arcee_provider(),
-        openrouter_provider(),
-        custom_openai_provider("https://gateway.example.invalid/v1".into()),
-    ] {
+    let with_key = |mut provider: ProviderRuntimeConfig| {
         provider.credential = Some("test-only-discovery-credential".into());
-        let discovery = provider_discovery_definition(&provider).unwrap();
-        let request = provider_models_request(
-            &provider,
-            &EffectiveDiscovery::builtin(discovery),
-            &provider_models_url(&provider, None).unwrap(),
-        )
-        .await
-        .unwrap()
-        .build()
-        .unwrap();
+        provider
+    };
+    let expected_key = Some("Bearer test-only-discovery-credential");
 
-        assert_eq!(
-            request.headers()[reqwest::header::AUTHORIZATION],
-            "Bearer test-only-discovery-credential"
-        );
+    let mut oauth = custom_openai_provider(copilot.into());
+    oauth.auth.source = CredentialSource::AuthProfile;
+    oauth.auth.kind = CredentialKind::OAuth;
+    oauth.auth.profile = Some("github-copilot".into());
+    oauth.credential = Some(
+        serde_json::json!({
+            "tokens": {
+                "access_token": "gho_test_access",
+                "refresh_token": "ghr_test_refresh"
+            },
+            "oauth_client_id": "Iv1.test-client",
+            "last_refresh": "2026-01-01T00:00:00Z"
+        })
+        .to_string(),
+    );
+
+    let mut configured_headers = custom_openai_provider(copilot.into());
+    configured_headers.headers =
+        crate::config::ProviderHeaders::new([("Copilot-Integration-Id".into(), "holon".into())])
+            .unwrap_or_else(|err| panic!("case=configured-header: {err}"));
+
+    for (case, provider, authorization, expected_url, expected_header) in [
+        (
+            "public-opencode-go-omits-custom-gateway-key",
+            public,
+            None,
+            Some("https://opencode.ai/inference/go/v1/models"),
+            None,
+        ),
+        (
+            "required-arcee-key",
+            with_key(builtin_discovery_provider("arcee")),
+            expected_key,
+            None,
+            None,
+        ),
+        (
+            "required-openrouter-key",
+            with_key(builtin_discovery_provider("openrouter")),
+            expected_key,
+            None,
+            None,
+        ),
+        (
+            "optional-custom-gateway-key",
+            with_key(custom_openai_provider(gateway.into())),
+            expected_key,
+            None,
+            None,
+        ),
+        (
+            "oauth-profile-access-token",
+            oauth,
+            Some("Bearer gho_test_access"),
+            None,
+            None,
+        ),
+        (
+            "configured-header",
+            configured_headers,
+            None,
+            None,
+            Some(("copilot-integration-id", "holon")),
+        ),
+        (
+            "optional-missing-key",
+            custom_openai_provider(gateway.into()),
+            None,
+            None,
+            None,
+        ),
+    ] {
+        let original_credential = provider.credential.clone();
+        let discovery = provider_discovery_definition(&provider)
+            .unwrap_or_else(|| panic!("case={case}: missing discovery definition"));
+        let url =
+            provider_models_url(&provider, None).unwrap_or_else(|err| panic!("case={case}: {err}"));
+        let request =
+            provider_models_request(&provider, &EffectiveDiscovery::builtin(discovery), &url)
+                .await
+                .unwrap_or_else(|err| panic!("case={case}: {err}"))
+                .build()
+                .unwrap_or_else(|err| panic!("case={case}: {err}"));
+        let header = |name: &str| {
+            request.headers().get(name).map(|value| {
+                value
+                    .to_str()
+                    .unwrap_or_else(|err| panic!("case={case}: {name}: {err}"))
+            })
+        };
+
+        assert_eq!(header("authorization"), authorization, "case={case}");
+        assert_eq!(provider.credential, original_credential, "case={case}");
+        if let Some(expected_url) = expected_url {
+            assert_eq!(request.url().as_str(), expected_url, "case={case}");
+        }
+        if let Some((name, value)) = expected_header {
+            assert_eq!(header(name), Some(value), "case={case}");
+        }
     }
 }
 
@@ -1669,40 +1411,6 @@ async fn check_oauth_discovery_lifecycle(case: OAuthDiscoveryCase) {
 }
 
 #[tokio::test]
-async fn oauth_model_discovery_request_uses_the_profile_access_token() {
-    let mut provider = custom_openai_provider("https://api.githubcopilot.com".into());
-    provider.auth.source = CredentialSource::AuthProfile;
-    provider.auth.kind = CredentialKind::OAuth;
-    provider.auth.profile = Some("github-copilot".into());
-    provider.credential = Some(
-        serde_json::json!({
-            "tokens": {
-                "access_token": "gho_test_access",
-                "refresh_token": "ghr_test_refresh"
-            },
-            "oauth_client_id": "Iv1.test-client",
-            "last_refresh": "2026-01-01T00:00:00Z"
-        })
-        .to_string(),
-    );
-    let discovery = provider_discovery_definition(&provider).unwrap();
-    let request = provider_models_request(
-        &provider,
-        &EffectiveDiscovery::builtin(discovery),
-        &provider_models_url(&provider, None).unwrap(),
-    )
-    .await
-    .unwrap()
-    .build()
-    .unwrap();
-
-    assert_eq!(
-        request.headers()[reqwest::header::AUTHORIZATION],
-        "Bearer gho_test_access"
-    );
-}
-
-#[tokio::test]
 async fn oauth_model_discovery_rejects_malformed_material_before_sending_credentials() {
     let mut provider = custom_openai_provider("https://api.githubcopilot.com".into());
     provider.auth.source = CredentialSource::AuthProfile;
@@ -1744,101 +1452,6 @@ async fn oauth_model_discovery_rejects_malformed_material_before_sending_credent
     assert_eq!(
         request.headers()[reqwest::header::AUTHORIZATION],
         "Bearer legacy-opaque-token"
-    );
-}
-
-#[tokio::test]
-async fn model_discovery_request_sends_the_configured_provider_headers() {
-    let mut provider = custom_openai_provider("https://api.githubcopilot.com".into());
-    provider.headers = crate::config::ProviderHeaders::new([(
-        "Copilot-Integration-Id".to_string(),
-        "holon".to_string(),
-    )])
-    .unwrap();
-    let discovery = provider_discovery_definition(&provider).unwrap();
-    let request = provider_models_request(
-        &provider,
-        &EffectiveDiscovery::builtin(discovery),
-        &provider_models_url(&provider, None).unwrap(),
-    )
-    .await
-    .unwrap()
-    .build()
-    .unwrap();
-
-    assert_eq!(request.headers()["copilot-integration-id"], "holon");
-}
-
-#[tokio::test]
-async fn optional_model_discovery_request_allows_missing_credentials() {
-    let provider = custom_openai_provider("https://gateway.example.invalid/v1".into());
-    let discovery = provider_discovery_definition(&provider).unwrap();
-    let request = provider_models_request(
-        &provider,
-        &EffectiveDiscovery::builtin(discovery),
-        &provider_models_url(&provider, None).unwrap(),
-    )
-    .await
-    .unwrap()
-    .build()
-    .unwrap();
-
-    assert!(!request
-        .headers()
-        .contains_key(reqwest::header::AUTHORIZATION));
-}
-
-#[test]
-fn tencent_tokenhub_discovery_requires_a_credential_and_uses_its_models_endpoint() {
-    let provider = tencent_tokenhub_provider();
-    let cache = ModelDiscoveryCacheFile::default();
-    let status = discovery_cache_status_for_provider(
-        &provider,
-        None,
-        &cache,
-        Duration::from_secs(60),
-        false,
-    );
-
-    assert!(status.supports_auto_refresh);
-    assert!(!status.credential_configured);
-    assert_eq!(status.state, ModelDiscoveryCacheState::Unauthenticated);
-    assert!(!discovery_cache_needs_refresh(
-        &provider,
-        None,
-        &cache,
-        Duration::from_secs(60)
-    ));
-    assert_eq!(
-        provider_models_url(&provider, None).unwrap(),
-        "https://tokenhub.tencentmaas.com/v1/models"
-    );
-}
-
-#[test]
-fn venice_discovery_is_public_and_filters_to_text_models() {
-    let provider = venice_provider();
-    let cache = ModelDiscoveryCacheFile::default();
-    let status = discovery_cache_status_for_provider(
-        &provider,
-        None,
-        &cache,
-        Duration::from_secs(60),
-        false,
-    );
-
-    assert!(status.supports_auto_refresh);
-    assert!(!status.credential_configured);
-    assert_eq!(status.state, ModelDiscoveryCacheState::Missing);
-    assert!(discovery_cache_needs_refresh(
-        &provider,
-        None,
-        &cache,
-        Duration::from_secs(60)
-    ));
-    assert_eq!(
-        provider_models_url(&provider, None).unwrap(),
-        "https://api.venice.ai/api/v1/models?type=text"
     );
 }
 
@@ -2182,7 +1795,8 @@ fn only_ollama_discovery_currently_supplies_model_capabilities() {
 
 #[test]
 fn discovery_cache_status_reports_missing_stale_and_fresh() {
-    let provider = openrouter_provider();
+    let mut provider = builtin_discovery_provider("openrouter");
+    provider.credential = Some("test-key".into());
     let ttl = Duration::from_secs(60);
     let mut cache = ModelDiscoveryCacheFile::default();
 

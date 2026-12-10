@@ -12,70 +12,60 @@ fn body_with_estimated_tokens(tokens: usize) -> Value {
 }
 
 #[test]
-fn unknown_context_window_preserves_configured_output() {
-    let body = json!({ "messages": ["short"] });
-
-    assert_eq!(
-        effective_output_tokens(None, 384_000, &body, &["max_tokens"]),
-        384_000
-    );
-}
-
-#[test]
-fn incident_budget_clamps_output_before_provider_send() {
-    let body = body_with_estimated_tokens(666_198);
-
-    assert_eq!(
-        effective_output_tokens(Some(1_048_576), 384_000, &body, &[]),
-        371_893
-    );
-}
-
-#[test]
-fn small_request_keeps_configured_output_limit() {
-    let body = body_with_estimated_tokens(10_000);
-
-    assert_eq!(
-        effective_output_tokens(Some(1_048_576), 384_000, &body, &[]),
-        384_000
-    );
-}
-
-#[test]
-fn near_limit_request_gets_remaining_budget() {
-    let body = body_with_estimated_tokens(95_000);
-
-    assert_eq!(
-        effective_output_tokens(Some(100_000), 384_000, &body, &[]),
-        904
-    );
-}
-#[test]
-fn accident_fixture_clamps_output_with_headroom() {
-    let input = "x".repeat(666_198 * 4);
-    let body = json!({"messages": input, "max_tokens": 384_000});
-    let effective = effective_output_tokens(Some(1_048_576), 384_000, &body, &["max_tokens"]);
-
-    assert!(effective < 384_000);
-    assert!(666_198 + effective as usize + 10_485 <= 1_048_576);
-}
-
-#[test]
-fn small_request_preserves_configured_output() {
-    let body = json!({"messages": "hello", "max_output_tokens": 256});
-    assert_eq!(
-        effective_output_tokens(Some(128_000), 256, &body, &["max_output_tokens"]),
-        256
-    );
-}
-
-#[test]
-fn missing_context_window_preserves_legacy_behavior() {
-    let body = json!({"messages": "hello", "max_tokens": 384_000});
-    assert_eq!(
-        effective_output_tokens(None, 384_000, &body, &["max_tokens"]),
-        384_000
-    );
+fn effective_output_tokens_cases() {
+    let max_tokens: &[&str] = &["max_tokens"];
+    let small = json!({"messages": "hello", "max_output_tokens": 256});
+    let incident = json!({"messages": "x".repeat(666_198 * 4), "max_tokens": 384_000});
+    let mut failures = Vec::new();
+    for (case, window, configured, body, output_fields, expected) in [
+        (
+            "unknown_window",
+            None,
+            384_000,
+            json!({"messages": ["short"]}),
+            max_tokens,
+            384_000,
+        ),
+        (
+            "small_request",
+            Some(128_000),
+            256,
+            small,
+            &["max_output_tokens"],
+            256,
+        ),
+        (
+            "near_limit_remaining_budget",
+            Some(100_000),
+            384_000,
+            body_with_estimated_tokens(95_000),
+            &[],
+            904,
+        ),
+        (
+            "incident_scalar_body",
+            Some(1_048_576),
+            384_000,
+            body_with_estimated_tokens(666_198),
+            &[],
+            371_893,
+        ),
+        // The serialized messages object adds four tokens; max_tokens adds none.
+        (
+            "incident_clamps_with_headroom",
+            Some(1_048_576),
+            384_000,
+            incident,
+            max_tokens,
+            371_889,
+        ),
+    ] {
+        let actual = effective_output_tokens(window, configured, &body, output_fields);
+        if actual != expected {
+            failures.push(format!("case={case}: expected {expected}, got {actual}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

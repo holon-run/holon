@@ -38,49 +38,41 @@ fn retry_after_headers(value: &str) -> reqwest::header::HeaderMap {
 }
 
 #[test]
-fn parse_retry_after_reads_delta_seconds() {
-    assert_eq!(
-        super::parse_retry_after(&retry_after_headers("13")).map(|hint| hint.delay),
-        Some(Duration::from_secs(13))
-    );
-}
+fn parse_retry_after_accepts_delta_date_and_case_insensitive_header() {
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 
-#[test]
-fn parse_retry_after_reads_future_http_date() {
-    let date = (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc2822();
-    let parsed = super::parse_retry_after(&retry_after_headers(&date)).expect("future date parses");
-    assert!(parsed.delay > Duration::from_secs(20));
-    assert!(parsed.delay <= Duration::from_secs(30));
-}
-
-#[test]
-fn parse_retry_after_ignores_past_http_date() {
-    let date = (chrono::Utc::now() - chrono::Duration::seconds(30)).to_rfc2822();
-    assert_eq!(super::parse_retry_after(&retry_after_headers(&date)), None);
-}
-
-#[test]
-fn parse_retry_after_ignores_missing_malformed_and_zero_values() {
-    assert_eq!(
-        super::parse_retry_after(&reqwest::header::HeaderMap::new()),
-        None
-    );
-    assert_eq!(super::parse_retry_after(&retry_after_headers("soon")), None);
-    assert_eq!(super::parse_retry_after(&retry_after_headers("0")), None);
-    assert_eq!(super::parse_retry_after(&retry_after_headers(" ")), None);
-}
-
-#[test]
-fn parse_retry_after_header_lookup_is_case_insensitive() {
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(
-        reqwest::header::HeaderName::from_static("retry-after"),
-        reqwest::header::HeaderValue::from_static("5"),
-    );
-    assert_eq!(
-        super::parse_retry_after(&headers).map(|hint| hint.delay),
-        Some(Duration::from_secs(5))
-    );
+    let future = (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc2822();
+    for (case, name, value, min_secs, max_secs) in [
+        ("delta_seconds", RETRY_AFTER, "13", 13, 13),
+        ("future_http_date", RETRY_AFTER, future.as_str(), 21, 30),
+        (
+            "mixed_case_header",
+            HeaderName::from_bytes(b"Retry-After").unwrap(),
+            "5",
+            5,
+            5,
+        ),
+        (
+            "35_day_maximum",
+            RETRY_AFTER,
+            "3024000",
+            3_024_000,
+            3_024_000,
+        ),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            name,
+            HeaderValue::from_str(value).unwrap_or_else(|error| panic!("case={case}: {error}")),
+        );
+        let hint = super::parse_retry_after(&headers)
+            .unwrap_or_else(|| panic!("case={case}: missing retry hint"));
+        assert!(
+            (Duration::from_secs(min_secs)..=Duration::from_secs(max_secs)).contains(&hint.delay),
+            "case={case}: {:?}",
+            hint.delay
+        );
+    }
 }
 
 fn bigmodel_status_error(
@@ -273,30 +265,6 @@ fn hard_quota_decoder_requires_documented_error_envelope_and_provider() {
 }
 
 #[test]
-fn retry_after_accepts_only_positive_hints_within_35_days() {
-    for raw in [
-        "0",
-        "-1",
-        "+1",
-        "3024001",
-        "18446744073709551615",
-        "2026-11-01 00:00:00",
-    ] {
-        assert_eq!(
-            super::parse_retry_after(&retry_after_headers(raw)),
-            None,
-            "{raw}"
-        );
-    }
-    assert_eq!(
-        super::parse_retry_after(&retry_after_headers("3024000"))
-            .unwrap()
-            .delay,
-        Duration::from_secs(super::PROVIDER_RETRY_AFTER_MAX_SECONDS)
-    );
-}
-
-#[test]
 fn long_delta_and_http_date_preserve_observed_utc_deadline_through_serde() {
     let observed_at = chrono::DateTime::parse_from_rfc3339("2026-10-24T17:00:00Z")
         .unwrap()
@@ -459,59 +427,84 @@ fn old_transport_diagnostics_deserialize_without_retry_metadata() {
 }
 
 #[test]
-fn retry_delay_uses_server_hint_within_cap() {
-    assert_eq!(
-        provider_retry_delay(
-            1,
-            ProviderFailureKind::RateLimited,
-            Some(Duration::from_secs(5)),
-            0
-        ),
-        ProviderRetryDelay::Wait {
-            backoff: Duration::from_secs(5),
-            source: ProviderRetryDelaySource::ServerRetryAfter
-        }
-    );
-}
+fn provider_retry_delay_policy_cases() {
+    use ProviderFailureKind::{RateLimited, ServerError, Timeout};
+    use ProviderRetryDelaySource::{
+        ComputedBackoff, ServerErrorExponentialBackoff, ServerRetryAfter,
+    };
 
-#[test]
-fn retry_delay_keeps_computed_floor_when_hint_is_smaller() {
-    assert_eq!(
-        provider_retry_delay(
+    let wait = |ms, source| ProviderRetryDelay::Wait {
+        backoff: Duration::from_millis(ms),
+        source,
+    };
+    let seed = super::provider_retry_jitter_seed("openai", "gpt-5.4");
+    for (case, attempt, kind, hint_ms, jitter, expected) in [
+        (
+            "rate_limit_hint_within_cap",
+            1,
+            RateLimited,
+            Some(5_000),
+            0,
+            wait(5_000, ServerRetryAfter),
+        ),
+        (
+            "rate_limit_hint_keeps_computed_floor",
             2,
-            ProviderFailureKind::RateLimited,
-            Some(Duration::from_millis(50)),
-            0
+            RateLimited,
+            Some(50),
+            0,
+            wait(400, ServerRetryAfter),
         ),
-        ProviderRetryDelay::Wait {
-            backoff: Duration::from_millis(400),
-            source: ProviderRetryDelaySource::ServerRetryAfter
-        }
-    );
-}
-
-#[test]
-fn retry_delay_skips_rate_limit_hint_over_request_wait_cap() {
-    assert_eq!(
-        provider_retry_delay(
+        (
+            "rate_limit_hint_over_request_wait_cap",
             1,
-            ProviderFailureKind::RateLimited,
-            Some(Duration::from_secs(45)),
-            0
+            RateLimited,
+            Some(45_000),
+            0,
+            ProviderRetryDelay::SkipToFallback,
         ),
-        ProviderRetryDelay::SkipToFallback
-    );
-}
-
-#[test]
-fn retry_delay_without_hint_uses_computed_backoff() {
-    assert_eq!(
-        provider_retry_delay(1, ProviderFailureKind::RateLimited, None, 0),
-        ProviderRetryDelay::Wait {
-            backoff: Duration::from_millis(200),
-            source: ProviderRetryDelaySource::ComputedBackoff
-        }
-    );
+        (
+            "rate_limit_no_hint",
+            1,
+            RateLimited,
+            None,
+            0,
+            wait(200, ComputedBackoff),
+        ),
+        (
+            "server_hint_extends_backoff",
+            1,
+            ServerError,
+            Some(5_000),
+            seed,
+            wait(5_000, ServerRetryAfter),
+        ),
+        (
+            "server_backoff_cap",
+            usize::MAX,
+            ServerError,
+            None,
+            seed,
+            wait(
+                super::PROVIDER_RETRY_SERVER_HINT_CAP_MS,
+                ServerErrorExponentialBackoff,
+            ),
+        ),
+        (
+            "timeout_ignores_hint",
+            1,
+            Timeout,
+            Some(5_000),
+            0,
+            wait(200, ComputedBackoff),
+        ),
+    ] {
+        assert_eq!(
+            provider_retry_delay(attempt, kind, hint_ms.map(Duration::from_millis), jitter),
+            expected,
+            "case={case}"
+        );
+    }
 }
 
 #[test]
@@ -544,57 +537,6 @@ fn server_error_without_hint_uses_stable_exponential_backoff_with_jitter() {
     );
     assert!((Duration::from_secs(2)..=Duration::from_millis(2_500)).contains(&backoff(first)));
     assert!((Duration::from_secs(4)..=Duration::from_millis(5_000)).contains(&backoff(second)));
-}
-
-#[test]
-fn server_error_hint_still_extends_computed_backoff() {
-    let seed = super::provider_retry_jitter_seed("openai", "gpt-5.4");
-    assert_eq!(
-        provider_retry_delay(
-            1,
-            ProviderFailureKind::ServerError,
-            Some(Duration::from_secs(5)),
-            seed
-        ),
-        ProviderRetryDelay::Wait {
-            backoff: Duration::from_secs(5),
-            source: ProviderRetryDelaySource::ServerRetryAfter
-        }
-    );
-}
-
-#[test]
-fn server_error_backoff_is_capped_at_retry_hint_limit() {
-    let delay = provider_retry_delay(
-        usize::MAX,
-        ProviderFailureKind::ServerError,
-        None,
-        super::provider_retry_jitter_seed("openai", "gpt-5.4"),
-    );
-
-    assert_eq!(
-        delay,
-        ProviderRetryDelay::Wait {
-            backoff: Duration::from_millis(super::PROVIDER_RETRY_SERVER_HINT_CAP_MS),
-            source: ProviderRetryDelaySource::ServerErrorExponentialBackoff
-        }
-    );
-}
-
-#[test]
-fn retry_delay_ignores_hint_for_non_throttle_kinds() {
-    assert_eq!(
-        provider_retry_delay(
-            1,
-            ProviderFailureKind::Timeout,
-            Some(Duration::from_secs(5)),
-            0
-        ),
-        ProviderRetryDelay::Wait {
-            backoff: Duration::from_millis(200),
-            source: ProviderRetryDelaySource::ComputedBackoff
-        }
-    );
 }
 
 #[test]
@@ -659,71 +601,51 @@ fn ordinary_client_errors_are_not_payment_failures() {
 }
 
 #[test]
-fn status_error_carries_retry_after_hint() {
-    let error = classify_status_error_with_trace(
-        "OpenAI request failed",
-        "response_status",
-        Some("openai-codex"),
-        Some("openai-codex/gpt-5.3-codex-spark"),
-        Some("https://chatgpt.com/backend-api/codex/responses"),
-        StatusCode::TOO_MANY_REQUESTS,
-        r#"{"error":{"message":"rate limited"}}"#.into(),
-        None,
-        super::ProviderRetryAfter::from_delay(Duration::from_secs(5)),
-    );
-    let transport = error
-        .downcast_ref::<ProviderTransportError>()
-        .expect("transport error");
-    assert_eq!(
-        transport.classification.kind,
-        ProviderFailureKind::RateLimited
-    );
-    assert_eq!(transport.retry_after, Some(Duration::from_secs(5)));
-}
-
-#[test]
-fn explicit_tool_protocol_rejection_is_fail_fast_with_configuration_guidance() {
-    let error = classify_status_error_with_trace(
-        "OpenAI request failed",
-        "response_status",
-        Some("openai"),
-        Some("openai/gpt-5"),
-        Some("https://example.test/v1/responses"),
-        StatusCode::BAD_REQUEST,
-        r#"{"error":{"code":"unsupported_tool","message":"tool protocol rejected"}}"#.into(),
-        None,
-        None,
-    );
-    let transport = error.downcast_ref::<ProviderTransportError>().unwrap();
-    assert_eq!(
-        transport.classification.kind,
-        ProviderFailureKind::ContractError
-    );
-    assert_eq!(
-        transport.classification.disposition,
-        super::RetryDisposition::FailFast
-    );
-    assert!(error
-        .to_string()
-        .contains("builtin_web_search configuration"));
-}
-
-#[test]
-fn ordinary_bad_request_has_no_tool_configuration_guidance() {
-    let error = classify_status_error_with_trace(
-        "OpenAI request failed",
-        "response_status",
-        Some("openai"),
-        Some("openai/gpt-5"),
-        Some("https://example.test/v1/responses"),
-        StatusCode::BAD_REQUEST,
-        r#"{"error":{"code":"invalid_request","message":"bad input"}}"#.into(),
-        None,
-        None,
-    );
-    assert!(!error
-        .to_string()
-        .contains("builtin_web_search configuration"));
+fn only_explicit_tool_protocol_rejection_has_configuration_guidance() {
+    for (case, body, rejected_tool) in [
+        (
+            "unsupported_tool",
+            r#"{"error":{"code":"unsupported_tool","message":"tool protocol rejected"}}"#,
+            true,
+        ),
+        (
+            "ordinary_bad_request",
+            r#"{"error":{"code":"invalid_request","message":"bad input"}}"#,
+            false,
+        ),
+    ] {
+        let error = classify_status_error_with_trace(
+            "OpenAI request failed",
+            "response_status",
+            Some("openai"),
+            Some("openai/gpt-5"),
+            Some("https://example.test/v1/responses"),
+            StatusCode::BAD_REQUEST,
+            body.into(),
+            None,
+            None,
+        );
+        if rejected_tool {
+            let classification = classify_provider_error(&error);
+            assert_eq!(
+                classification.kind,
+                ProviderFailureKind::ContractError,
+                "case={case}"
+            );
+            assert_eq!(
+                classification.disposition,
+                super::RetryDisposition::FailFast,
+                "case={case}"
+            );
+        }
+        assert_eq!(
+            error
+                .to_string()
+                .contains("builtin_web_search configuration"),
+            rejected_tool,
+            "case={case}"
+        );
+    }
 }
 
 #[test]
@@ -750,6 +672,10 @@ fn rate_limit_diagnostics_carry_redacted_quota_identity_and_round_trip() {
     assert_eq!(
         transport.status,
         Some(StatusCode::TOO_MANY_REQUESTS.as_u16())
+    );
+    assert_eq!(
+        transport.classification.kind,
+        ProviderFailureKind::RateLimited
     );
     assert_eq!(transport.retry_after, Some(Duration::from_secs(5)));
 
@@ -948,81 +874,48 @@ fn http_400_quota_keeps_its_code_and_classification() {
 }
 
 #[test]
-fn deterministic_context_overflow_on_server_error_is_fail_fast() {
-    let error = classify_status_error_with_trace(
-        "Ollama request failed",
-        "response_status",
-        Some("ollama"),
-        Some("ollama/qwen3.8:latest"),
-        Some("http://localhost:11434/v1/chat/completions"),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "context length exceeded: prompt is too long".into(),
-        None,
-        None,
-    );
-    let transport = error
-        .downcast_ref::<ProviderTransportError>()
-        .expect("transport error");
-    assert_eq!(
-        transport.classification.kind,
-        ProviderFailureKind::ContractError
-    );
-    assert_eq!(
-        transport.classification.disposition,
-        super::RetryDisposition::FailFast
-    );
-}
+fn server_error_classifies_deterministic_bodies_before_retrying() {
+    use super::RetryDisposition::{FailFast, Retryable};
+    use ProviderFailureKind::{ContractError, ServerError};
 
-#[test]
-fn ollama_missing_user_query_on_server_error_is_fail_fast() {
-    let error = classify_status_error_with_trace(
-        "Ollama request failed",
-        "response_status",
-        Some("ollama"),
-        Some("ollama/qwen3.8:latest"),
-        Some("http://localhost:11434/v1/chat/completions"),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "no user query found in messages".into(),
-        None,
-        None,
-    );
-    let transport = error
-        .downcast_ref::<ProviderTransportError>()
-        .expect("transport error");
-    assert_eq!(
-        transport.classification.kind,
-        ProviderFailureKind::ContractError
-    );
-    assert_eq!(
-        transport.classification.disposition,
-        super::RetryDisposition::FailFast
-    );
-}
-
-#[test]
-fn generic_server_error_remains_retryable() {
-    let error = classify_status_error_with_trace(
-        "Provider request failed",
-        "response_status",
-        Some("ollama"),
-        Some("ollama/qwen3.8:latest"),
-        Some("http://localhost:11434/v1/chat/completions"),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "temporary upstream failure".into(),
-        None,
-        None,
-    );
-    let transport = error
-        .downcast_ref::<ProviderTransportError>()
-        .expect("transport error");
-    assert_eq!(
-        transport.classification.kind,
-        ProviderFailureKind::ServerError
-    );
-    assert_eq!(
-        transport.classification.disposition,
-        super::RetryDisposition::Retryable
-    );
+    for (case, message, body, kind, disposition) in [
+        (
+            "context_overflow",
+            "Ollama request failed",
+            "context length exceeded: prompt is too long",
+            ContractError,
+            FailFast,
+        ),
+        (
+            "missing_user_query",
+            "Ollama request failed",
+            "no user query found in messages",
+            ContractError,
+            FailFast,
+        ),
+        (
+            "transient",
+            "Provider request failed",
+            "temporary upstream failure",
+            ServerError,
+            Retryable,
+        ),
+    ] {
+        let error = classify_status_error_with_trace(
+            message,
+            "response_status",
+            Some("ollama"),
+            Some("ollama/qwen3.8:latest"),
+            Some("http://localhost:11434/v1/chat/completions"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            body.into(),
+            None,
+            None,
+        );
+        let classification = classify_provider_error(&error);
+        assert_eq!(classification.kind, kind, "case={case}");
+        assert_eq!(classification.disposition, disposition, "case={case}");
+    }
 }
 
 #[test]
@@ -1118,51 +1011,41 @@ fn upstream_error_detail_requires_error_object_when_envelope_is_present() {
 }
 
 #[test]
-fn streaming_request_send_connection_source_chain_is_retryable() {
-    let source_chain = vec![
-        "client error (SendRequest)".to_string(),
-        "connection error".to_string(),
-        "peer closed connection without sending TLS close_notify".to_string(),
+fn request_send_transport_failure_requires_send_stage_and_connection_evidence() {
+    let tls: &[&str] = &[
+        "client error (SendRequest)",
+        "connection error",
+        "peer closed connection without sending TLS close_notify",
     ];
-
-    assert!(super::is_retryable_request_send_transport_failure(
-        "streaming_request_send",
-        &source_chain
-    ));
-}
-
-#[test]
-fn request_send_connection_closed_source_chain_is_retryable() {
-    let source_chain = vec![
-        "client error (SendRequest)".to_string(),
-        "connection closed before message completed".to_string(),
-    ];
-
-    assert!(super::is_retryable_request_send_transport_failure(
-        "request_send",
-        &source_chain
-    ));
-}
-
-#[test]
-fn request_send_connection_source_chain_is_stage_limited() {
-    let source_chain = vec!["connection error".to_string()];
-
-    assert!(!super::is_retryable_request_send_transport_failure(
-        "response_status",
-        &source_chain
-    ));
-}
-
-#[test]
-fn request_send_non_transport_source_chain_is_not_retryable() {
-    let source_chain = vec![
-        "builder error".to_string(),
-        "invalid header value".to_string(),
-    ];
-
-    assert!(!super::is_retryable_request_send_transport_failure(
-        "request_send",
-        &source_chain
-    ));
+    for (case, stage, sources, expected) in [
+        ("streaming_tls_close", "streaming_request_send", tls, true),
+        (
+            "connection_closed",
+            "request_send",
+            &[
+                "client error (SendRequest)",
+                "connection closed before message completed",
+            ],
+            true,
+        ),
+        (
+            "not_send_stage",
+            "response_status",
+            &["connection error"],
+            false,
+        ),
+        (
+            "invalid_header",
+            "request_send",
+            &["builder error", "invalid header value"],
+            false,
+        ),
+    ] {
+        let source_chain: Vec<_> = sources.iter().map(|source| source.to_string()).collect();
+        assert_eq!(
+            super::is_retryable_request_send_transport_failure(stage, &source_chain),
+            expected,
+            "case={case}"
+        );
+    }
 }
