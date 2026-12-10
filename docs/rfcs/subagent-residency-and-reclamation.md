@@ -97,11 +97,29 @@ then waits for previously admitted execution to exit. Removal requires
 revalidating the exact Git checkout and ensuring no other projection or
 occupancy still references it. A dirty checkout is retained.
 
-On restart, intent alone is not proof that execution exited. If the runtime
-cannot re-establish safe removal or cannot prove the identity of the checkout,
-it retains it and records the reason. The task publishes `Completed` only
+If an external Git operation has already removed the checkout, the same
+handoff and archival checks apply. The runtime records `already_removed`
+without attempting deletion only when the recorded path and Git directory are
+absent and the recorded repository lists neither the path nor the task branch.
+A missing directory with a lingering Git registration is retained.
+
+For a clean checkout, branch deletion is separate from checkout removal.
+The terminal cleanup path uses `git branch -d`, not `-D`. If Git refuses
+to delete an unmerged branch, the checkout can still be removed and its
+registration archived; the outcome records that the branch was retained.
+
+Settlement is serialized between processes that share the runtime database.
+A second observer waits for the current settler and reuses its durable outcome.
+After a crash, intent without an outcome is retained, not retried or upgraded
+to `already_removed`. The task publishes `Completed` only
 after the cleanup decision and its evidence are durable. The parent does not
 need to observe a separate asynchronous cleanup to find out what happened.
+
+The settlement ledger keeps one row per fenced child incarnation even
+after task and agent records are deleted. Storage grows with settled
+invocations; there is no automatic expiration or supported manual purge.
+A future compactor must prove the retired incarnation cannot be admitted
+or recovered before removing its admission fence.
 
 ## Forgotten And Orphaned Children
 

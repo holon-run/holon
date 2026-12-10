@@ -210,6 +210,8 @@ impl super::RuntimeHandle {
     pub(crate) async fn wait_for_closed_execution_leases(&self) {
         let admission = &self.inner.execution_admission;
         loop {
+            // `notify_waiters` reaches futures created before the final
+            // lease drops, even if they have not been polled yet.
             let quiescent = admission.0.quiescent.notified();
             if admission.is_closed_and_quiescent() {
                 return;

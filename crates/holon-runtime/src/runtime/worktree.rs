@@ -18,6 +18,12 @@ pub(crate) struct TaskOwnedWorktreeCleanup {
     pub(super) status: TaskOwnedWorktreeCleanupStatus,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum VerifiedTaskWorktree {
+    Present(PathBuf),
+    AlreadyRemoved,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TaskOwnedWorktreeCleanupStatus {
     Cleaned,
@@ -371,7 +377,7 @@ impl RuntimeHandle {
         &self,
         generation: &TaskWorktreeGeneration,
         metadata: &serde_json::Value,
-    ) -> Result<PathBuf> {
+    ) -> Result<VerifiedTaskWorktree> {
         let entry = self
             .inner
             .runtime_db
@@ -407,14 +413,31 @@ impl RuntimeHandle {
                     == Some(generation.child_id.as_str())
                 && registration.registered_by_incarnation == Some(generation.child_incarnation)
                 && registration.branch.as_deref() == Some(branch)
+                && registration.branch_ref.as_deref()
+                    == Some(format!("refs/heads/{branch}").as_str())
                 && registration.git_dir.as_deref() == Some(generation.git_dir.as_path())
                 && !registration.detached
                 && generation.git_dir.parent() == Some(common.join("worktrees").as_path()),
             "task worktree registration no longer matches its generation"
         );
         anyhow::ensure!(
-            std::fs::canonicalize(path)? == path && !origin.starts_with(path),
-            "task worktree path or original directory changed"
+            !origin.starts_with(path),
+            "original cwd is inside the task worktree"
+        );
+        if path_is_absent(path)? {
+            self.prove_task_worktree_already_removed(
+                path,
+                branch,
+                &generation.git_dir,
+                &common,
+                &origin,
+            )
+            .await?;
+            return Ok(VerifiedTaskWorktree::AlreadyRemoved);
+        }
+        anyhow::ensure!(
+            std::fs::canonicalize(path)? == path,
+            "task worktree path changed"
         );
         for (cwd, flag, expected) in [
             (path, "--git-dir", generation.git_dir.as_path()),
@@ -446,7 +469,105 @@ impl RuntimeHandle {
                 && std::fs::read(&marker)? == generation.nonce.to_string().as_bytes(),
             "task worktree generation marker changed"
         );
-        Ok(origin)
+        Ok(VerifiedTaskWorktree::Present(origin))
+    }
+
+    async fn prove_task_worktree_already_removed(
+        &self,
+        path: &Path,
+        branch: &str,
+        git_dir: &Path,
+        common: &Path,
+        origin: &Path,
+    ) -> Result<()> {
+        let parent = path.parent().context("missing task worktree parent")?;
+        anyhow::ensure!(
+            std::fs::canonicalize(parent)? == parent,
+            "task worktree parent no longer resolves to its recorded path"
+        );
+        let worktrees_dir = common.join("worktrees");
+        anyhow::ensure!(
+            std::fs::canonicalize(common)? == common
+                && (path_is_absent(&worktrees_dir)?
+                    || std::fs::symlink_metadata(&worktrees_dir)?.is_dir())
+                && path_is_absent(git_dir)?,
+            "recorded Git common directory changed or task Git directory is still registered"
+        );
+        let actual = PathBuf::from(
+            git_stdout(
+                self,
+                origin,
+                &["rev-parse", "--git-common-dir"],
+                "could not revalidate the task repository",
+            )
+            .await?,
+        );
+        anyhow::ensure!(
+            std::fs::canonicalize(if actual.is_absolute() {
+                actual
+            } else {
+                origin.join(actual)
+            })? == common,
+            "original cwd is no longer in the task worktree's recorded repository"
+        );
+        let common_arg = common
+            .to_str()
+            .context("recorded Git common directory is not UTF-8")?;
+        let output = git_output(
+            self,
+            origin,
+            &["--git-dir", common_arg, "worktree", "list", "--porcelain"],
+            "could not list the recorded repository's worktrees",
+        )
+        .await?;
+        anyhow::ensure!(
+            output.stderr.is_empty(),
+            "Git worktree listing reported a warning"
+        );
+        let listing =
+            std::str::from_utf8(&output.stdout).context("Git worktree listing is not UTF-8")?;
+        // Older supported Git versions do not have `worktree list -z`.
+        // Refuse ambiguous line-based output rather than guessing a path.
+        anyhow::ensure!(
+            !path
+                .to_str()
+                .context("task worktree path is not UTF-8")?
+                .contains(['\r', '\n']),
+            "task worktree path cannot be verified in the Git worktree listing"
+        );
+        let listing = listing
+            .strip_suffix("\n\n")
+            .context("incomplete Git worktree listing")?;
+        let branch_entry = format!("branch refs/heads/{branch}");
+        for record in listing.split("\n\n") {
+            let mut fields = record.split('\n');
+            let listed_path = fields
+                .next()
+                .and_then(|field| field.strip_prefix("worktree "))
+                .map(Path::new)
+                .filter(|path| path.is_absolute())
+                .context("Git worktree entry has no absolute path")?;
+            let head = fields
+                .next()
+                .context("missing Git worktree HEAD or bare designation")?;
+            anyhow::ensure!(
+                head == "bare" || head.starts_with("HEAD "),
+                "Git worktree entry has no HEAD or bare designation"
+            );
+            anyhow::ensure!(
+                listed_path != path
+                    && !std::fs::canonicalize(listed_path).is_ok_and(|actual| actual == path)
+                    && !fields.any(|field| field == branch_entry),
+                "Git still lists the task worktree path or branch"
+            );
+        }
+        anyhow::ensure!(
+            std::fs::canonicalize(parent)? == parent
+                && path_is_absent(path)?
+                && path_is_absent(git_dir)?,
+            "task worktree or Git directory reappeared during verification"
+        );
+        Ok(())
     }
 
     /// Capture the durable Git identity of a freshly created managed worktree
@@ -1110,6 +1231,24 @@ async fn git_stdout(
     args: &[&str],
     context: &str,
 ) -> Result<String> {
+    let output = git_output(runtime, cwd, args, context).await?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn path_is_absent(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error).with_context(|| format!("could not inspect {}", path.display())),
+    }
+}
+
+async fn git_output(
+    runtime: &RuntimeHandle,
+    cwd: &Path,
+    args: &[&str],
+    context: &str,
+) -> Result<holon_system::ProcessResult> {
     let system = runtime.system();
     let execution = runtime
         .effective_execution(ExecutionScopeKind::AgentTurn)
@@ -1137,7 +1276,7 @@ async fn git_stdout(
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(anyhow!("{context}: {stderr}"));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(output)
 }
 
 fn sanitize_branch_name(branch_name: &str) -> PathBuf {

@@ -1,11 +1,13 @@
 //! Terminal settlement for task-owned, one-shot worktrees.
 use super::child_task_terminal::OriginalChildTaskProducer;
+use super::task_worktree_settlement_lock::lock_task_worktree_settlement;
 use super::worktree::cleanup::{
     cleanup_fenced_original_control_metadata, original_task_deletion_fenced,
-    ObservedOriginalControlCleanup,
+    original_task_deletion_fenced_on, ObservedOriginalControlCleanup,
 };
 use super::worktree::{
     TaskOwnedWorktreeCleanup, TaskOwnedWorktreeCleanupStatus, TaskWorktreeGeneration,
+    VerifiedTaskWorktree,
 };
 use super::*;
 use crate::host_registry::WorkspaceCleanupLeaseGuard;
@@ -51,6 +53,7 @@ impl Decision {
     fn install(self, metadata: &mut serde_json::Value) -> Result<ObservedOriginalControlCleanup> {
         let status = match self.metadata["cleanup_status"].as_str() {
             Some("cleaned") => TaskOwnedWorktreeCleanupStatus::Cleaned,
+            Some("already_removed") => TaskOwnedWorktreeCleanupStatus::AlreadyRemoved,
             Some("retained") => TaskOwnedWorktreeCleanupStatus::Retained,
             Some("failed") => TaskOwnedWorktreeCleanupStatus::Failed,
             _ => anyhow::bail!("unexpected persisted task worktree cleanup decision"),
@@ -99,11 +102,6 @@ impl RuntimeHandle {
                 .install(metadata)
                 .map(Some);
         };
-        if original_task_deletion_fenced(self, task_id)? {
-            return Decision::retain(metadata.clone(), task_id, "agent_deleted")
-                .install(metadata)
-                .map(Some);
-        }
         let scope = &source.address().scope;
         let binding = TaskWorktreeSettlementBinding {
             parent_id: scope.agent_id.clone(),
@@ -114,50 +112,78 @@ impl RuntimeHandle {
             execution_root_id: generation.execution_root_id.clone(),
             nonce: generation.nonce,
         };
+        // A cancelled observer may retry, but must not drop the settlement lock
+        // while the first observer is still changing Git or recording its outcome.
+        let runtime = self.clone();
+        let original = metadata.clone();
+        let decision = tokio::spawn(async move {
+            runtime
+                .decide_task_worktree_settlement(&binding, &generation, original)
+                .await
+        })
+        .await
+        .context("task worktree settlement worker failed")??;
+        decision.install(metadata).map(Some)
+    }
+
+    async fn decide_task_worktree_settlement(
+        &self,
+        binding: &TaskWorktreeSettlementBinding,
+        generation: &TaskWorktreeGeneration,
+        metadata: serde_json::Value,
+    ) -> Result<Decision> {
+        let _settler =
+            lock_task_worktree_settlement(&self.inner.runtime_db, &binding.task_id).await?;
+        let task_id = &binding.task_id;
+        if original_task_deletion_fenced(self, task_id)? {
+            return Ok(Decision::retain(metadata, task_id, "agent_deleted"));
+        }
         let mut cleanup_lease = None;
         let decision = match self
             .inner
             .runtime_db
             .task_worktree_settlements()
-            .write_intent(&binding)?
+            .write_intent(binding)?
         {
             TaskWorktreeIntentWrite::ExistingOutcome(outcome) => {
-                return serde_json::from_value::<Decision>(outcome)?
-                    .install(metadata)
-                    .map(Some);
+                return Ok(serde_json::from_value::<Decision>(outcome)?);
             }
             TaskWorktreeIntentWrite::ExistingIntent => {
                 // This could have crashed before or after touching Git. No
                 // repeat, no inferred AlreadyRemoved, and no fabricated result.
-                Decision::retain(metadata.clone(), task_id, "worktree_settlement_interrupted")
+                Decision::retain(metadata, task_id, "worktree_settlement_interrupted")
             }
             TaskWorktreeIntentWrite::Inserted => {
                 let mut candidate = metadata.clone();
                 let result = async {
-                    let (lease, root) = self
-                        .reserve_fenced_task_worktree(&binding, &generation, &candidate)
+                    let (lease, root, verified) = self
+                        .reserve_fenced_task_worktree(binding, generation, &candidate)
                         .await?;
                     cleanup_lease = Some(lease);
-                    self.cleanup_fenced_task_worktree(&binding, &generation, &root, &mut candidate)
-                        .await
+                    self.cleanup_fenced_task_worktree(
+                        binding,
+                        generation,
+                        &root,
+                        verified,
+                        &mut candidate,
+                    )
+                    .await
                 }
                 .await;
                 match result {
-                    Ok(cleanup)
-                        if cleanup.cleanup.status
-                            != TaskOwnedWorktreeCleanupStatus::AlreadyRemoved =>
-                    {
-                        Decision {
-                            metadata: candidate,
-                            changed_files: cleanup.cleanup.changed_files,
-                            audits: cleanup.audits,
-                        }
-                    }
-                    result => {
-                        if let Err(error) = result {
-                            tracing::debug!(task_id, %error, "task worktree cleanup was not proven");
-                        }
-                        Decision::retain(metadata.clone(), task_id, "worktree_cleanup_unproven")
+                    Ok(cleanup) => Decision {
+                        metadata: candidate,
+                        changed_files: cleanup.cleanup.changed_files,
+                        audits: cleanup.audits,
+                    },
+                    Err(error) => {
+                        tracing::debug!(task_id, %error, "task worktree cleanup was not proven");
+                        let mut decision =
+                            Decision::retain(metadata, task_id, "worktree_cleanup_unproven");
+                        let error = format!("{error:#}");
+                        decision.metadata["cleanup_error"] = serde_json::json!(error);
+                        decision.audits[0].data["error"] = serde_json::json!(error);
+                        decision
                     }
                 }
             }
@@ -165,11 +191,11 @@ impl RuntimeHandle {
         self.inner
             .runtime_db
             .task_worktree_settlements()
-            .write_outcome(&binding, &serde_json::to_value(&decision)?)?;
+            .write_outcome(binding, &serde_json::to_value(&decision)?)?;
         // Keep the reservation through Git, archive, and durable settlement,
         // including a retained outcome after a failed cleanup.
         drop(cleanup_lease);
-        decision.install(metadata).map(Some)
+        Ok(decision)
     }
 
     async fn reserve_fenced_task_worktree(
@@ -177,7 +203,11 @@ impl RuntimeHandle {
         binding: &TaskWorktreeSettlementBinding,
         generation: &TaskWorktreeGeneration,
         metadata: &serde_json::Value,
-    ) -> Result<(WorkspaceCleanupLeaseGuard, ExecutionRootEntry)> {
+    ) -> Result<(
+        WorkspaceCleanupLeaseGuard,
+        ExecutionRootEntry,
+        VerifiedTaskWorktree,
+    )> {
         use super::task_worktree_handoff::{
             validate_task_worktree_handoff, TaskWorktreeHandoff, TaskWorktreeHandoffSnapshot,
         };
@@ -191,7 +221,8 @@ impl RuntimeHandle {
                 .await?,
             "task worktree child exit is unproven"
         );
-        self.verify_task_worktree_generation(generation, metadata)
+        let verified = self
+            .verify_task_worktree_generation(generation, metadata)
             .await?;
         let db = &self.inner.runtime_db;
         let root = db
@@ -241,6 +272,10 @@ impl RuntimeHandle {
             &binding.execution_root_id,
             expected.map(|(_, occupancy)| occupancy),
             || {
+                anyhow::ensure!(
+                    !original_task_deletion_fenced(self, &binding.task_id)?,
+                    "task worktree owner was deletion fenced before handoff"
+                );
                 self.ensure_task_worktree_has_no_competing_reference(binding, &root)?;
                 if let Some((projection, occupancy)) = expected {
                     db.task_worktree_settlements()
@@ -249,7 +284,7 @@ impl RuntimeHandle {
                 Ok(())
             },
         )?;
-        Ok((lease, root))
+        Ok((lease, root, verified))
     }
 
     async fn cleanup_fenced_task_worktree(
@@ -257,26 +292,70 @@ impl RuntimeHandle {
         binding: &TaskWorktreeSettlementBinding,
         generation: &TaskWorktreeGeneration,
         root: &ExecutionRootEntry,
+        verified: VerifiedTaskWorktree,
         metadata: &mut serde_json::Value,
     ) -> Result<ObservedOriginalControlCleanup> {
-        let origin = self
-            .verify_task_worktree_generation(generation, metadata)
-            .await?;
+        anyhow::ensure!(
+            self.verify_task_worktree_generation(generation, metadata)
+                .await?
+                == verified,
+            "task worktree presence changed during handoff"
+        );
         self.ensure_task_worktree_has_no_competing_reference(binding, root)?;
         anyhow::ensure!(
-            !original_task_deletion_fenced(self, &binding.task_id)?
-                && root.filesystem_path.is_dir(),
+            !original_task_deletion_fenced(self, &binding.task_id)?,
             "task worktree cleanup authority changed"
         );
-        let cleanup =
-            cleanup_fenced_original_control_metadata(self, origin, &binding.task_id, metadata)
+        let cleanup = match verified {
+            VerifiedTaskWorktree::Present(origin) => {
+                let cleanup = cleanup_fenced_original_control_metadata(
+                    self,
+                    origin,
+                    &binding.task_id,
+                    metadata,
+                )
                 .await?;
-        if cleanup.cleanup.status == TaskOwnedWorktreeCleanupStatus::Cleaned {
+                anyhow::ensure!(
+                    cleanup.cleanup.status != TaskOwnedWorktreeCleanupStatus::AlreadyRemoved,
+                    "task worktree disappeared after verification"
+                );
+                cleanup
+            }
+            VerifiedTaskWorktree::AlreadyRemoved => {
+                metadata["cleanup_status"] = serde_json::json!("already_removed");
+                metadata["cleanup_reason"] = serde_json::json!("worktree_path_missing");
+                metadata["auto_cleaned_up"] = serde_json::json!(true);
+                ObservedOriginalControlCleanup {
+                    cleanup: TaskOwnedWorktreeCleanup {
+                        changed_files: Vec::new(),
+                        status: TaskOwnedWorktreeCleanupStatus::AlreadyRemoved,
+                    },
+                    audits: vec![AuditEvent::legacy(
+                        "task_worktree_cleanup_already_removed",
+                        serde_json::json!({
+                            "task_id": binding.task_id,
+                            "worktree_path": metadata["worktree_path"],
+                            "worktree_branch": metadata["worktree_branch"],
+                            "reason": "terminal_task_result",
+                        }),
+                    )],
+                }
+            }
+        };
+        if matches!(
+            cleanup.cleanup.status,
+            TaskOwnedWorktreeCleanupStatus::Cleaned
+                | TaskOwnedWorktreeCleanupStatus::AlreadyRemoved
+        ) {
             anyhow::ensure!(
                 self.inner
                     .runtime_db
                     .execution_root_entries()
-                    .mark_removed(&binding.execution_root_id)?,
+                    .mark_removed_if_current(root, |tx| Ok(!original_task_deletion_fenced_on(
+                        tx,
+                        &binding.parent_id,
+                        &binding.task_id,
+                    )?))?,
                 "removed task worktree registration could not be archived"
             );
         }
@@ -329,15 +408,7 @@ impl RuntimeHandle {
                 );
             }
         }
-        for task in db.tasks().latest_all()? {
-            if task.id == binding.task_id
-                || !matches!(
-                    task.status,
-                    TaskStatus::Queued | TaskStatus::Running | TaskStatus::Cancelling
-                )
-            {
-                continue;
-            }
+        for task in db.tasks().live_other_than(&binding.task_id)? {
             anyhow::ensure!(
                 task.agent_id != binding.child_id
                     && !task.detail.as_ref().is_some_and(|detail| references_root(

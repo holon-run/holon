@@ -910,6 +910,27 @@ impl ExecutionRootEntryRepository<'_> {
 
     /// Soft-delete: mark an execution root entry as removed.
     pub fn mark_removed(&self, execution_root_id: &str) -> Result<bool> {
+        self.mark_removed_checked(execution_root_id, None, |_| Ok(true))
+    }
+
+    pub(crate) fn mark_removed_if_current(
+        &self,
+        expected: &ExecutionRootEntry,
+        still_authorized: impl Fn(&Connection) -> Result<bool>,
+    ) -> Result<bool> {
+        self.mark_removed_checked(
+            &expected.execution_root_id,
+            Some(expected),
+            still_authorized,
+        )
+    }
+
+    fn mark_removed_checked(
+        &self,
+        execution_root_id: &str,
+        expected: Option<&ExecutionRootEntry>,
+        still_authorized: impl Fn(&Connection) -> Result<bool>,
+    ) -> Result<bool> {
         let now = crate::runtime_db::migrations::timestamp(Utc::now());
         self.db.write_workspace_context(|tx, ready| {
             // Read the current payload, set removed_at, and write it back
@@ -925,6 +946,13 @@ impl ExecutionRootEntryRepository<'_> {
             let Some((workspace_id, payload)) = existing else {
                 return Ok((false, None));
             };
+            if let Some(expected) = expected {
+                if decode_execution_root_entry_payload(&payload)? != *expected
+                    || !still_authorized(tx)?
+                {
+                    return Ok((false, None));
+                }
+            }
             let mut json: serde_json::Value = serde_json::from_str(&payload)?;
             json["removed_at"] = serde_json::Value::String(now.clone());
             let updated_payload = serde_json::to_string(&json)?;
@@ -3445,6 +3473,17 @@ impl TaskRepository<'_> {
                 .collect::<Result<_>>()?;
             records.reverse();
             Ok(records)
+        })
+    }
+
+    pub(crate) fn live_other_than(&self, task_id: &str) -> Result<Vec<TaskRecord>> {
+        self.db.with_read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT payload_json FROM tasks
+                 WHERE status IN ('queued', 'running', 'cancelling') AND task_id != ?1",
+            )?;
+            let rows = statement.query_map([task_id], |row| row.get::<_, String>(0))?;
+            rows.map(|row| decode_task_payload(&row?)).collect()
         })
     }
 
