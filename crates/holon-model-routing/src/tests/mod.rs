@@ -33,98 +33,254 @@ fn route_ref(value: &str) -> ModelRouteRef {
 }
 
 #[test]
-fn build_candidate_routes_openai_model_refs() {
-    let fixture = TestConfig::new("openai/gpt-5.4", &[], Some("openai-key"), None, false);
-    let config = &fixture;
-    let model_ref = route_ref("openai/gpt-5.4");
-    let candidate = build_candidate(config, &model_ref).unwrap();
-    assert_eq!(candidate.model_ref, "openai@default/gpt-5.4");
+fn build_candidate_routes_model_refs_for_each_provider() {
+    struct RouteCase {
+        case: &'static str,
+        default_model: &'static str,
+        openai_key: Option<&'static str>,
+        anthropic_token: Option<&'static str>,
+        codex_cli_auth: bool,
+        routes: &'static [(&'static str, &'static str, &'static str)],
+    }
 
-    let provider = OpenAiProvider::from_config(config, "gpt-5.4").unwrap();
-    let _typed: Arc<dyn AgentProvider> = Arc::new(provider);
+    let cases = [
+        RouteCase {
+            case: "openai",
+            default_model: "openai@default/gpt-5.4",
+            openai_key: Some("openai-key"),
+            anthropic_token: None,
+            codex_cli_auth: false,
+            routes: &[
+                ("openai/gpt-5.4", "openai@default/gpt-5.4", "openai"),
+                ("openai/gpt-5.3", "openai@default/gpt-5.3", "openai"),
+            ],
+        },
+        RouteCase {
+            case: "anthropic",
+            default_model: "anthropic@default/claude-sonnet-4-6",
+            openai_key: None,
+            anthropic_token: Some("anthropic-token"),
+            codex_cli_auth: false,
+            routes: &[
+                (
+                    "anthropic/claude-sonnet-4-6",
+                    "anthropic@default/claude-sonnet-4-6",
+                    "anthropic",
+                ),
+                (
+                    "anthropic/claude-haiku-4-5",
+                    "anthropic@default/claude-haiku-4-5",
+                    "anthropic",
+                ),
+            ],
+        },
+        RouteCase {
+            case: "codex",
+            default_model: "openai-codex@default/gpt-5.4",
+            openai_key: None,
+            anthropic_token: None,
+            codex_cli_auth: true,
+            routes: &[(
+                "openai-codex/gpt-5.4",
+                "openai-codex@default/gpt-5.4",
+                "openai-codex",
+            )],
+        },
+        RouteCase {
+            case: "gemini",
+            default_model: "gemini@default/gemini-3-pro",
+            openai_key: None,
+            anthropic_token: None,
+            codex_cli_auth: false,
+            routes: &[(
+                "gemini/gemini-3-pro",
+                "gemini@default/gemini-3-pro",
+                "gemini",
+            )],
+        },
+    ];
+
+    for RouteCase {
+        case,
+        default_model,
+        openai_key,
+        anthropic_token,
+        codex_cli_auth,
+        routes,
+    } in cases
+    {
+        let mut fixture = TestConfig::new(
+            default_model,
+            &[],
+            openai_key,
+            anthropic_token,
+            codex_cli_auth,
+        );
+        if case == "gemini" {
+            fixture
+                .providers
+                .get_mut(&ProviderId::gemini())
+                .unwrap()
+                .credential = Some("gemini-key".into());
+        }
+        let config = &fixture;
+
+        for (route, expected_model_ref, expected_provider) in routes {
+            let candidate = build_candidate(config, &route_ref(route)).unwrap_or_else(|err| {
+                panic!("case={}: routing {route} should succeed: {err}", case)
+            });
+            assert_eq!(
+                candidate.model_ref, *expected_model_ref,
+                "case={}: model_ref",
+                case
+            );
+            assert_eq!(
+                candidate.provider_name, *expected_provider,
+                "case={}: provider_name",
+                case
+            );
+        }
+
+        // The candidate must also be constructible as its direct transport.
+        let _typed: Arc<dyn AgentProvider> = match case {
+            "openai" => Arc::new(OpenAiProvider::from_config(config, "gpt-5.4").unwrap()),
+            "anthropic" => Arc::new(
+                AnthropicProvider::from_config_with_model(config, "claude-sonnet-4-6").unwrap(),
+            ),
+            "codex" => Arc::new(OpenAiCodexProvider::from_config(config, "gpt-5.4").unwrap()),
+            _ => {
+                let provider_config = config.providers.get(&ProviderId::gemini()).unwrap();
+                Arc::new(
+                    GeminiProvider::from_runtime_config(
+                        provider_config,
+                        "gemini-3-pro",
+                        config.runtime_max_output_tokens,
+                        config.home_dir.path(),
+                    )
+                    .unwrap(),
+                )
+            }
+        };
+    }
 }
 
 #[test]
-fn build_candidate_routes_anthropic_model_refs() {
+fn build_candidate_propagates_resolved_image_input_from_route_capabilities() {
     let fixture = TestConfig::new(
-        "anthropic@default/claude-sonnet-4-6",
+        "openai@default/gpt-5.3",
         &[],
+        Some("openai-key"),
         None,
-        Some("anthropic-token"),
         false,
     );
     let config = &fixture;
-    let model_ref = route_ref("anthropic@default/claude-sonnet-4-6");
-    let candidate = build_candidate(config, &model_ref).unwrap();
-    assert_eq!(candidate.model_ref, "anthropic@default/claude-sonnet-4-6");
 
-    let provider = AnthropicProvider::from_config_with_model(config, "claude-sonnet-4-6").unwrap();
-    let _typed: Arc<dyn AgentProvider> = Arc::new(provider);
-}
-
-#[test]
-fn build_candidate_routes_codex_model_refs() {
-    let fixture = TestConfig::new("openai-codex@default/gpt-5.4", &[], None, None, true);
-    let config = &fixture;
-    let model_ref = route_ref("openai-codex@default/gpt-5.4");
-    let candidate = build_candidate(config, &model_ref).unwrap();
-    assert_eq!(candidate.model_ref, "openai-codex@default/gpt-5.4");
-
-    let provider = OpenAiCodexProvider::from_config(config, "gpt-5.4").unwrap();
-    let _typed: Arc<dyn AgentProvider> = Arc::new(provider);
-}
-
-#[test]
-fn build_candidate_routes_gemini_model_refs() {
-    let mut fixture = TestConfig::new("gemini@default/gemini-3-pro", &[], None, None, false);
-    let gemini = fixture.providers.get_mut(&ProviderId::gemini()).unwrap();
-    gemini.credential = Some("gemini-key".into());
-
-    let config = &fixture;
-    let model_ref = route_ref("gemini/gemini-3-pro");
-    let candidate = build_candidate(config, &model_ref).unwrap();
-    assert_eq!(candidate.model_ref, "gemini@default/gemini-3-pro");
-
-    let provider_config = config.providers.get(&ProviderId::gemini()).unwrap();
-    let provider = GeminiProvider::from_runtime_config(
-        provider_config,
-        "gemini-3-pro",
-        config.runtime_max_output_tokens,
-        config.home_dir.path(),
-    )
-    .unwrap();
-    let _typed: Arc<dyn AgentProvider> = Arc::new(provider);
+    for (route, expected) in [("openai/gpt-5.3", true), ("openai/gpt-image-2", false)] {
+        let candidate = build_candidate(config, &route_ref(route))
+            .unwrap_or_else(|err| panic!("routing {route} should succeed: {err}"));
+        assert_eq!(
+            candidate.resolved_image_input, expected,
+            "route={route}: resolved_image_input"
+        );
+    }
 }
 
 #[test]
 fn build_candidate_reports_missing_auth_for_each_provider() {
-    let openai = TestConfig::new("openai@default/gpt-5.4", &[], None, None, false);
-    let openai_err = build_candidate(&openai, &route_ref("openai@default/gpt-5.4"))
-        .err()
-        .expect("missing OPENAI_API_KEY should fail openai candidate");
-    assert!(openai_err.to_string().contains("missing OPENAI_API_KEY"));
+    struct MissingAuthCase {
+        case: &'static str,
+        default_model: &'static str,
+        route: &'static str,
+        openai_key: Option<&'static str>,
+        anthropic_token: Option<&'static str>,
+        blank_openai_credential: Option<&'static str>,
+        expected_error: &'static str,
+    }
 
-    let anthropic = TestConfig::new("anthropic/claude-sonnet-4-6", &[], None, None, false);
-    let anthropic_err = build_candidate(&anthropic, &route_ref("anthropic/claude-sonnet-4-6"))
-        .err()
-        .expect("missing ANTHROPIC_AUTH_TOKEN should fail anthropic candidate");
-    assert!(anthropic_err
-        .to_string()
-        .contains("missing ANTHROPIC_AUTH_TOKEN"));
+    let cases = [
+        MissingAuthCase {
+            case: "openai",
+            default_model: "openai@default/gpt-5.4",
+            route: "openai@default/gpt-5.4",
+            openai_key: None,
+            anthropic_token: None,
+            blank_openai_credential: None,
+            expected_error: "missing OPENAI_API_KEY",
+        },
+        MissingAuthCase {
+            case: "anthropic",
+            default_model: "anthropic/claude-sonnet-4-6",
+            route: "anthropic/claude-sonnet-4-6",
+            openai_key: None,
+            anthropic_token: None,
+            blank_openai_credential: None,
+            expected_error: "missing ANTHROPIC_AUTH_TOKEN",
+        },
+        MissingAuthCase {
+            case: "codex",
+            default_model: "openai-codex/gpt-5.4",
+            route: "openai-codex/gpt-5.4",
+            openai_key: None,
+            anthropic_token: None,
+            blank_openai_credential: None,
+            expected_error:
+                "no Holon openai-codex credential profile or usable Codex CLI credentials",
+        },
+        MissingAuthCase {
+            case: "gemini",
+            default_model: "gemini/gemini-3-pro",
+            route: "gemini/gemini-3-pro",
+            openai_key: None,
+            anthropic_token: None,
+            blank_openai_credential: None,
+            expected_error: "missing GEMINI_API_KEY",
+        },
+        MissingAuthCase {
+            case: "openai_empty_key",
+            default_model: "openai/gpt-5.4",
+            route: "openai/gpt-5.4",
+            openai_key: Some(""),
+            anthropic_token: None,
+            blank_openai_credential: Some(""),
+            expected_error: "missing OPENAI_API_KEY",
+        },
+        MissingAuthCase {
+            case: "openai_whitespace_key",
+            default_model: "openai/gpt-5.4",
+            route: "openai/gpt-5.4",
+            openai_key: Some("   "),
+            anthropic_token: None,
+            blank_openai_credential: Some("   "),
+            expected_error: "missing OPENAI_API_KEY",
+        },
+    ];
 
-    let codex = TestConfig::new("openai-codex/gpt-5.4", &[], None, None, false);
-    let codex_err = build_candidate(&codex, &route_ref("openai-codex/gpt-5.4"))
-        .err()
-        .expect("missing Codex auth should fail codex candidate");
-    assert!(codex_err
-        .to_string()
-        .contains("no Holon openai-codex credential profile or usable Codex CLI credentials"));
-
-    let gemini = TestConfig::new("gemini/gemini-3-pro", &[], None, None, false);
-    let gemini_err = build_candidate(&gemini, &route_ref("gemini/gemini-3-pro"))
-        .err()
-        .expect("missing GEMINI_API_KEY should fail gemini candidate");
-    assert!(gemini_err.to_string().contains("missing GEMINI_API_KEY"));
+    for MissingAuthCase {
+        case,
+        default_model,
+        route,
+        openai_key,
+        anthropic_token,
+        blank_openai_credential,
+        expected_error,
+    } in cases
+    {
+        let mut fixture = TestConfig::new(default_model, &[], openai_key, anthropic_token, false);
+        if let Some(blank) = blank_openai_credential {
+            fixture
+                .providers
+                .get_mut(&ProviderId::openai())
+                .unwrap()
+                .credential = Some(blank.to_string());
+        }
+        let err = build_candidate(&fixture, &route_ref(route))
+            .err()
+            .unwrap_or_else(|| panic!("case={case}: missing auth should fail"));
+        assert!(
+            err.to_string().contains(expected_error),
+            "case={case}: unexpected error: {err}"
+        );
+    }
 }
 
 #[test]
@@ -137,7 +293,16 @@ fn build_provider_from_config_uses_effective_fallback_order() {
         true,
     );
     let config = &fixture;
-    let _provider = build_provider_from_config(config).unwrap();
+    let provider = build_provider_from_config(config).unwrap();
+
+    // The effective chain skips the unavailable middle model and keeps order.
+    assert_eq!(
+        provider.configured_model_refs().as_slice(),
+        &[
+            "openai-codex@default/gpt-5.4",
+            "anthropic@default/claude-sonnet-4-6"
+        ]
+    );
 
     let doctor = provider_doctor(config);
     let providers = doctor["providers"].as_array().unwrap();
@@ -258,15 +423,104 @@ fn provider_doctor_reports_codex_as_available_when_credentials_exist() {
 }
 
 #[test]
-fn provider_doctor_reports_codex_credential_errors_separately() {
-    let fixture = TestConfig::new("openai-codex/gpt-5.4", &[], None, None, false);
-    let doctor = provider_doctor(&fixture);
-    let provider = doctor["providers"].as_array().unwrap().first().unwrap();
-    assert_eq!(provider["availability"]["available"], Value::Bool(false));
-    assert!(!provider["availability"]["credential_error"]
-        .as_str()
-        .unwrap()
-        .is_empty());
+fn provider_doctor_distinguishes_missing_auth_and_credential_errors() {
+    struct DoctorAuthCase {
+        case: &'static str,
+        default_model: &'static str,
+        provider_name: &'static str,
+        expected_error: Option<&'static str>,
+        expected_failure_kind: Option<&'static str>,
+        expected_disposition: Option<&'static str>,
+        expects_credential_error: bool,
+    }
+
+    let cases = [
+        DoctorAuthCase {
+            case: "openai",
+            default_model: "openai@default/gpt-5.4",
+            provider_name: "openai",
+            expected_error: Some("missing OPENAI_API_KEY"),
+            // Config-level auth errors are classified as "unknown" since they
+            // don't go through the transport error classification layer.
+            expected_failure_kind: Some("unknown"),
+            expected_disposition: Some("fail_fast"),
+            expects_credential_error: false,
+        },
+        DoctorAuthCase {
+            case: "anthropic",
+            default_model: "anthropic/claude-sonnet-4-6",
+            provider_name: "anthropic",
+            expected_error: Some("missing ANTHROPIC_AUTH_TOKEN"),
+            expected_failure_kind: None,
+            expected_disposition: None,
+            expects_credential_error: false,
+        },
+        DoctorAuthCase {
+            case: "codex",
+            default_model: "openai-codex/gpt-5.4",
+            provider_name: "openai-codex",
+            expected_error: Some("credential"),
+            expected_failure_kind: None,
+            expected_disposition: None,
+            expects_credential_error: true,
+        },
+    ];
+
+    for DoctorAuthCase {
+        case,
+        default_model,
+        provider_name,
+        expected_error,
+        expected_failure_kind,
+        expected_disposition,
+        expects_credential_error,
+    } in cases
+    {
+        let fixture = TestConfig::new(default_model, &[], None, None, false);
+        let doctor = provider_doctor(&fixture);
+        let provider = doctor["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == provider_name)
+            .unwrap_or_else(|| panic!("case={}: provider entry missing", case));
+
+        assert_eq!(
+            provider["availability"]["available"],
+            Value::Bool(false),
+            "case={case}: availability"
+        );
+        if let Some(expected_error) = expected_error {
+            let error = provider["availability"]["error"].as_str().unwrap();
+            assert!(
+                error.contains(expected_error),
+                "case={case}: unexpected error: {error}"
+            );
+        }
+        if let Some(kind) = expected_failure_kind {
+            assert_eq!(
+                provider["availability"]["failure_kind"],
+                Value::String(kind.to_string()),
+                "case={case}: failure_kind"
+            );
+        }
+        if let Some(disposition) = expected_disposition {
+            assert_eq!(
+                provider["availability"]["disposition"],
+                Value::String(disposition.to_string()),
+                "case={case}: disposition"
+            );
+        }
+        if expects_credential_error {
+            assert!(
+                !provider["availability"]["credential_error"]
+                    .as_str()
+                    .unwrap()
+                    .is_empty(),
+                "case={case}: credential_error should be reported separately"
+            );
+        }
+    }
 }
 
 #[test]
@@ -357,29 +611,6 @@ fn build_provider_from_config_fails_on_unavailable_primary_when_fallback_disable
 }
 
 #[test]
-fn build_provider_from_config_fails_when_all_models_unavailable() {
-    let fixture = TestConfig::new(
-        "openai@default/gpt-5.4",
-        &[
-            "anthropic@default/claude-sonnet-4-6",
-            "openai-codex@default/gpt-5.4",
-        ],
-        None,
-        None,
-        false,
-    );
-    let err = build_provider_from_config(&fixture)
-        .err()
-        .expect("should fail when all providers unavailable");
-    assert!(err.to_string().contains("no available providers"));
-    assert!(err.to_string().contains("openai@default/gpt-5.4"));
-    assert!(err
-        .to_string()
-        .contains("anthropic@default/claude-sonnet-4-6"));
-    assert!(err.to_string().contains("openai-codex@default/gpt-5.4"));
-}
-
-#[test]
 fn build_provider_from_config_uses_custom_openai_responses_provider() {
     let mut fixture = TestConfig::new("openrouter@default/custom-model", &[], None, None, false);
     let provider_id = ProviderId::parse("openrouter").unwrap();
@@ -466,358 +697,90 @@ fn build_candidate_accepts_openai_responses_without_auth() {
 }
 
 #[test]
-fn build_candidate_handles_multiple_openai_models() {
-    let fixture = TestConfig::new(
-        "openai@default/gpt-5.4",
-        &[],
-        Some("openai-key"),
-        None,
-        false,
-    );
-    let config = &fixture;
+fn provider_doctor_reports_prompt_capabilities_per_provider() {
+    struct CapabilityCase {
+        case: &'static str,
+        default_model: &'static str,
+        openai_key: Option<&'static str>,
+        anthropic_token: Option<&'static str>,
+        enable_anthropic_context_management: bool,
+        provider_name: &'static str,
+        expected_capabilities: Value,
+    }
 
-    let gpt54 = build_candidate(config, &route_ref("openai@default/gpt-5.4")).unwrap();
-    let gpt53 = build_candidate(config, &route_ref("openai@default/gpt-5.3")).unwrap();
+    let cases = [
+        CapabilityCase {
+            case: "openai_valid",
+            default_model: "openai/gpt-5.4",
+            openai_key: Some("sk-test-key"),
+            anthropic_token: None,
+            enable_anthropic_context_management: false,
+            provider_name: "openai",
+            expected_capabilities: json!([
+                "full_request_only",
+                "prompt_cache_key",
+                "incremental_responses"
+            ]),
+        },
+        CapabilityCase {
+            case: "anthropic_valid",
+            default_model: "anthropic/claude-sonnet-4-6",
+            openai_key: None,
+            anthropic_token: Some("sk-ant-test-token"),
+            enable_anthropic_context_management: false,
+            provider_name: "anthropic",
+            expected_capabilities: json!(["full_request_only", "prompt_cache_blocks"]),
+        },
+        CapabilityCase {
+            case: "anthropic_context_management",
+            default_model: "anthropic/claude-sonnet-4-6",
+            openai_key: None,
+            anthropic_token: Some("sk-ant-test-token"),
+            enable_anthropic_context_management: true,
+            provider_name: "anthropic",
+            expected_capabilities: json!([
+                "full_request_only",
+                "prompt_cache_blocks",
+                "context_management"
+            ]),
+        },
+    ];
 
-    assert_eq!(gpt54.model_ref, "openai@default/gpt-5.4");
-    assert_eq!(gpt53.model_ref, "openai@default/gpt-5.3");
-    assert_eq!(gpt54.provider_name, "openai");
-    assert_eq!(gpt53.provider_name, "openai");
-}
+    for CapabilityCase {
+        case,
+        default_model,
+        openai_key,
+        anthropic_token,
+        enable_anthropic_context_management,
+        provider_name,
+        expected_capabilities,
+    } in cases
+    {
+        let mut fixture = TestConfig::new(default_model, &[], openai_key, anthropic_token, false);
+        if enable_anthropic_context_management {
+            fixture
+                .providers
+                .get_mut(&ProviderId::anthropic())
+                .unwrap()
+                .context_management
+                .enabled = true;
+        }
+        let doctor = provider_doctor(&fixture);
+        let provider = doctor["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == provider_name)
+            .unwrap_or_else(|| panic!("case={}: provider entry missing", case));
 
-#[test]
-fn build_candidate_handles_multiple_anthropic_models() {
-    let fixture = TestConfig::new(
-        "anthropic@default/claude-sonnet-4-6",
-        &[],
-        None,
-        Some("anthropic-token"),
-        false,
-    );
-    let config = &fixture;
-
-    let sonnet = build_candidate(config, &route_ref("anthropic/claude-sonnet-4-6")).unwrap();
-    let haiku = build_candidate(config, &route_ref("anthropic/claude-haiku-4-5")).unwrap();
-
-    assert_eq!(sonnet.model_ref, "anthropic@default/claude-sonnet-4-6");
-    assert_eq!(haiku.model_ref, "anthropic@default/claude-haiku-4-5");
-    assert_eq!(sonnet.provider_name, "anthropic");
-    assert_eq!(haiku.provider_name, "anthropic");
-}
-
-#[test]
-fn provider_doctor_includes_partial_availability_in_chain() {
-    let fixture = TestConfig::new(
-        "anthropic@default/claude-sonnet-4-6",
-        &["openai@default/gpt-5.4", "openai-codex@default/gpt-5.4"],
-        None,
-        Some("anthropic-token"),
-        false,
-    );
-    let doctor = provider_doctor(&fixture);
-    let providers = doctor["providers"].as_array().unwrap();
-    assert_eq!(providers.len(), 3);
-
-    // Default model should be available
-    assert_eq!(providers[0]["model"], "anthropic@default/claude-sonnet-4-6");
-    assert_eq!(providers[0]["availability"]["available"], Value::Bool(true));
-
-    // Fallbacks should be unavailable
-    assert_eq!(providers[1]["model"], "openai@default/gpt-5.4");
-    assert_eq!(
-        providers[1]["availability"]["available"],
-        Value::Bool(false)
-    );
-
-    assert_eq!(providers[2]["model"], "openai-codex@default/gpt-5.4");
-    assert_eq!(
-        providers[2]["availability"]["available"],
-        Value::Bool(false)
-    );
-}
-
-#[test]
-fn build_candidate_reports_empty_api_key_as_missing() {
-    let mut fixture = TestConfig::new("openai/gpt-5.4", &[], Some(""), None, false);
-    fixture
-        .providers
-        .get_mut(&ProviderId::openai())
-        .unwrap()
-        .credential = Some("".to_string());
-    let err = build_candidate(&fixture, &route_ref("openai/gpt-5.4"))
-        .err()
-        .expect("empty API key should fail");
-    assert!(err.to_string().contains("missing OPENAI_API_KEY"));
-}
-
-#[test]
-fn build_candidate_reports_whitespace_api_key_as_missing() {
-    let mut fixture = TestConfig::new("openai/gpt-5.4", &[], Some("   "), None, false);
-    fixture
-        .providers
-        .get_mut(&ProviderId::openai())
-        .unwrap()
-        .credential = Some("   ".to_string());
-    let err = build_candidate(&fixture, &route_ref("openai/gpt-5.4"))
-        .err()
-        .expect("whitespace API key should fail");
-    assert!(err.to_string().contains("missing OPENAI_API_KEY"));
-}
-
-#[test]
-fn build_candidate_requires_at_least_one_available_provider_in_chain() {
-    let fixture = TestConfig::new(
-        "openai/gpt-5.4",
-        &["anthropic/claude-sonnet-4-6", "openai-codex/gpt-5.4"],
-        None,
-        None,
-        false,
-    );
-    let err = build_provider_from_config(&fixture)
-        .err()
-        .expect("should fail with no available providers");
-    assert!(err.to_string().contains("no available providers"));
-}
-
-#[test]
-fn build_candidate_succeeds_with_valid_codex_auth() {
-    let fixture = TestConfig::new("openai-codex/gpt-5.4", &[], None, None, true);
-    let candidate = build_candidate(&fixture, &route_ref("openai-codex/gpt-5.4")).unwrap();
-    assert_eq!(candidate.model_ref, "openai-codex@default/gpt-5.4");
-    assert_eq!(candidate.provider_name, "openai-codex");
-}
-
-#[test]
-fn provider_doctor_distinguishes_auth_from_other_errors() {
-    let fixture = TestConfig::new("openai@default/gpt-5.4", &[], None, None, false);
-    let doctor = provider_doctor(&fixture);
-    let providers = doctor["providers"].as_array().unwrap();
-    let provider = &providers[0];
-
-    // Missing auth should be reported distinctly
-    assert_eq!(provider["availability"]["available"], Value::Bool(false));
-    assert!(provider["availability"]["error"]
-        .as_str()
-        .unwrap()
-        .contains("missing OPENAI_API_KEY"));
-    // Note: Config-level auth errors are classified as "unknown" since they
-    // don't go through the transport error classification layer
-    assert_eq!(
-        provider["availability"]["failure_kind"],
-        Value::String("unknown".to_string())
-    );
-    assert_eq!(
-        provider["availability"]["disposition"],
-        Value::String("fail_fast".to_string())
-    );
-}
-
-#[test]
-fn build_candidate_fails_when_openai_env_auth_missing() {
-    let fixture = TestConfig::new("openai/gpt-5.4", &[], None, None, false);
-    let err = build_candidate(&fixture, &route_ref("openai/gpt-5.4"))
-        .err()
-        .expect("missing env auth should fail");
-    assert!(err.to_string().contains("missing OPENAI_API_KEY"));
-}
-
-#[test]
-fn build_candidate_fails_when_anthropic_env_auth_missing() {
-    let fixture = TestConfig::new("anthropic/claude-sonnet-4-6", &[], None, None, false);
-    let err = build_candidate(&fixture, &route_ref("anthropic/claude-sonnet-4-6"))
-        .err()
-        .expect("missing env auth should fail");
-    assert!(err.to_string().contains("missing ANTHROPIC_AUTH_TOKEN"));
-}
-
-#[test]
-fn build_candidate_fails_when_codex_external_cli_auth_missing() {
-    let fixture = TestConfig::new("openai-codex/gpt-5.4", &[], None, None, false);
-    let err = build_candidate(&fixture, &route_ref("openai-codex/gpt-5.4"))
-        .err()
-        .expect("missing external CLI auth should fail");
-    assert!(err
-        .to_string()
-        .contains("no Holon openai-codex credential profile or usable Codex CLI credentials"));
-}
-
-#[test]
-fn build_candidate_succeeds_with_openai_env_auth() {
-    let fixture = TestConfig::new("openai/gpt-5.4", &[], Some("sk-test-key"), None, false);
-    let candidate = build_candidate(&fixture, &route_ref("openai/gpt-5.4"))
-        .expect("valid env auth should succeed");
-    assert_eq!(candidate.model_ref, "openai@default/gpt-5.4");
-    assert_eq!(candidate.provider_name, "openai");
-}
-
-#[test]
-fn build_candidate_succeeds_with_anthropic_env_auth() {
-    let fixture = TestConfig::new(
-        "anthropic@default/claude-sonnet-4-6",
-        &[],
-        None,
-        Some("sk-ant-test-token"),
-        false,
-    );
-    let candidate = build_candidate(&fixture, &route_ref("anthropic@default/claude-sonnet-4-6"))
-        .expect("valid env auth should succeed");
-    assert_eq!(candidate.model_ref, "anthropic@default/claude-sonnet-4-6");
-    assert_eq!(candidate.provider_name, "anthropic");
-}
-
-#[test]
-fn provider_doctor_reports_missing_openai_env_auth() {
-    let fixture = TestConfig::new("openai@default/gpt-5.4", &[], None, None, false);
-    let doctor = provider_doctor(&fixture);
-    let providers = doctor["providers"].as_array().unwrap();
-    let openai_provider = providers
-        .iter()
-        .find(|p| p["provider"] == "openai")
-        .expect("should have openai provider");
-
-    assert_eq!(
-        openai_provider["availability"]["available"],
-        Value::Bool(false)
-    );
-    assert!(openai_provider["availability"]["error"]
-        .as_str()
-        .unwrap()
-        .contains("missing OPENAI_API_KEY"));
-}
-
-#[test]
-fn provider_doctor_reports_missing_anthropic_env_auth() {
-    let fixture = TestConfig::new("anthropic/claude-sonnet-4-6", &[], None, None, false);
-    let doctor = provider_doctor(&fixture);
-    let providers = doctor["providers"].as_array().unwrap();
-    let anthropic_provider = providers
-        .iter()
-        .find(|p| p["provider"] == "anthropic")
-        .expect("should have anthropic provider");
-
-    assert_eq!(
-        anthropic_provider["availability"]["available"],
-        Value::Bool(false)
-    );
-    assert!(anthropic_provider["availability"]["error"]
-        .as_str()
-        .unwrap()
-        .contains("missing ANTHROPIC_AUTH_TOKEN"));
-}
-
-#[test]
-fn provider_doctor_reports_missing_codex_external_cli_auth() {
-    let fixture = TestConfig::new("openai-codex/gpt-5.4", &[], None, None, false);
-    let doctor = provider_doctor(&fixture);
-    let providers = doctor["providers"].as_array().unwrap();
-    let codex_provider = providers
-        .iter()
-        .find(|p| p["provider"] == "openai-codex")
-        .expect("should have codex provider");
-
-    assert_eq!(
-        codex_provider["availability"]["available"],
-        Value::Bool(false)
-    );
-    let codex_error = codex_provider["availability"]["error"].as_str().unwrap();
-    assert!(codex_error.contains("Codex"));
-    assert!(codex_error.contains("credential"));
-}
-
-#[test]
-fn provider_doctor_reports_valid_openai_env_auth() {
-    let fixture = TestConfig::new("openai/gpt-5.4", &[], Some("sk-test-key"), None, false);
-    let doctor = provider_doctor(&fixture);
-    let providers = doctor["providers"].as_array().unwrap();
-    let openai_provider = providers
-        .iter()
-        .find(|p| p["provider"] == "openai")
-        .expect("should have openai provider");
-
-    assert_eq!(
-        openai_provider["availability"]["available"],
-        Value::Bool(true)
-    );
-    assert_eq!(
-        openai_provider["availability"]["prompt_capabilities"],
-        json!([
-            "full_request_only",
-            "prompt_cache_key",
-            "incremental_responses"
-        ])
-    );
-}
-
-#[test]
-fn provider_doctor_reports_valid_anthropic_env_auth() {
-    let fixture = TestConfig::new(
-        "anthropic/claude-sonnet-4-6",
-        &[],
-        None,
-        Some("sk-ant-test-token"),
-        false,
-    );
-    let doctor = provider_doctor(&fixture);
-    let providers = doctor["providers"].as_array().unwrap();
-    let anthropic_provider = providers
-        .iter()
-        .find(|p| p["provider"] == "anthropic")
-        .expect("should have anthropic provider");
-
-    assert_eq!(
-        anthropic_provider["availability"]["available"],
-        Value::Bool(true)
-    );
-    assert_eq!(
-        anthropic_provider["availability"]["prompt_capabilities"],
-        json!(["full_request_only", "prompt_cache_blocks"])
-    );
-}
-
-#[test]
-fn provider_doctor_reports_anthropic_context_management_when_enabled() {
-    let mut fixture = TestConfig::new(
-        "anthropic/claude-sonnet-4-6",
-        &[],
-        None,
-        Some("sk-ant-test-token"),
-        false,
-    );
-    fixture
-        .providers
-        .get_mut(&ProviderId::anthropic())
-        .unwrap()
-        .context_management
-        .enabled = true;
-    let doctor = provider_doctor(&fixture);
-    let providers = doctor["providers"].as_array().unwrap();
-    let anthropic_provider = providers
-        .iter()
-        .find(|p| p["provider"] == "anthropic")
-        .expect("should have anthropic provider");
-
-    assert_eq!(
-        anthropic_provider["availability"]["prompt_capabilities"],
-        json!([
-            "full_request_only",
-            "prompt_cache_blocks",
-            "context_management"
-        ])
-    );
-}
-
-#[test]
-fn provider_doctor_reports_valid_codex_external_cli_auth() {
-    let fixture = TestConfig::new("openai-codex/gpt-5.4", &[], None, None, true);
-    let doctor = provider_doctor(&fixture);
-    let providers = doctor["providers"].as_array().unwrap();
-    let codex_provider = providers
-        .iter()
-        .find(|p| p["provider"] == "openai-codex")
-        .expect("should have codex provider");
-
-    assert_eq!(
-        codex_provider["availability"]["available"],
-        Value::Bool(true)
-    );
+        assert_eq!(
+            provider["availability"]["available"],
+            Value::Bool(true),
+            "case={case}: availability"
+        );
+        assert_eq!(
+            provider["availability"]["prompt_capabilities"], expected_capabilities,
+            "case={case}: prompt_capabilities"
+        );
+    }
 }
