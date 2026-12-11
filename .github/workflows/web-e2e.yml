@@ -22,6 +22,11 @@ on:
   schedule:
     - cron: "37 3 * * *"
   workflow_dispatch:
+    inputs:
+      nightly:
+        description: "Run the real-daemon job with the scheduled single-pass budget (instead of the default repeats)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -97,19 +102,29 @@ jobs:
           retention-days: 7
 
   real-daemon:
-    name: Real daemon (${{ github.event_name == 'schedule' && 'nightly repeat' || 'on demand' }})
+    name: Real daemon (${{ (github.event_name == 'schedule' || inputs.nightly == true) && 'nightly' || 'on demand' }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.nightly == true) && 60 || 45 }}
     defaults:
       run:
         working-directory: web-gui/app
     steps:
+      - name: Start nightly work budget
+        if: github.event_name == 'schedule' || inputs.nightly == true
+        working-directory: .
+        # Stop preparation + tests early, leaving approximately eight minutes
+        # for reporting, artifact upload and post steps within the 60m job cap.
+        run: echo "HOLON_E2E_DEADLINE=$(($(date +%s) + 52 * 60))" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
+        timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.nightly == true) && 3 || 45 }}
 
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.nightly == true) && 4 || 45 }}
 
       - uses: actions/setup-node@v4
+        timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.nightly == true) && 4 || 45 }}
         with:
           node-version: "24.22.1"
           cache: npm
@@ -117,48 +132,13 @@ jobs:
             web-gui/app/package-lock.json
             packages/conversation-sdk/package-lock.json
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Build conversation SDK
-        working-directory: packages/conversation-sdk
-        run: |
-          npm ci
-          npm run build
-
-      - name: Build API SDK
-        working-directory: .
-        run: make api-sdk
-
-      - name: Install Chromium
-        # Runner DNS/apt failures can abort the --with-deps browser install before
-        # any test runs (issue #4044); retry to absorb the transient infra flake.
-        run: |
-          for attempt in 1 2 3; do
-            npx playwright install --with-deps chromium && exit 0
-            echo "Install Chromium attempt ${attempt}/3 failed; retrying after $((attempt * 20))s"
-            sleep $((attempt * 20))
-          done
-          echo "::error::Install Chromium failed after 3 attempts (runner DNS/apt flake, see #4044)"
-          exit 1
-
-      - name: Build daemon
-        working-directory: .
-        run: cargo build --bin holon
-
-      - name: Build production and diagnostics assets
-        run: |
-          npm run build
-          npm run build:e2e:real-daemon
-
-      - name: Run real daemon repeat suite
-        env:
-          HOLON_E2E_REPEAT: ${{ github.event_name == 'schedule' && '20' || '3' }}
-        run: npm run test:e2e:real-daemon -- --workers=1 --repeat-each="${HOLON_E2E_REPEAT}"
+      - name: Prepare and run the real-daemon suite
+        run: bash e2e/ci/run-real-daemon.sh
 
       - name: Upload real daemon artifacts
         if: always()
         uses: actions/upload-artifact@v4
+        timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.nightly == true) && 5 || 45 }}
         with:
           name: web-e2e-real-daemon-${{ github.run_attempt }}
           if-no-files-found: ignore
@@ -166,3 +146,24 @@ jobs:
             web-gui/app/playwright-report
             web-gui/app/test-results
           retention-days: 14
+
+  report-nightly:
+    name: Report real-daemon nightly result
+    # The runner that owns the suite can be killed before its final steps.
+    # Inspect the completed job from a separate runner, not from step cleanup.
+    if: always() && (github.event_name == 'schedule' || inputs.nightly == true)
+    needs: real-daemon
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Summarize the real-daemon job
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node web-gui/app/e2e/ci/report-real-daemon.mjs
