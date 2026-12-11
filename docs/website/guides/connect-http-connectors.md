@@ -203,8 +203,11 @@ holon config connector remove billing
 
 ## Security boundaries
 
-- **Local operator control:** Only the local operator can run
-  `holon config connector` to register, modify, or bind connectors.
+- **Local configuration access:** `holon config connector` registers, modifies,
+  and binds connectors using the local configuration with the CLI process's
+  existing access, whether or not an agent caller is declared. It does not use
+  daemon control and does not change daemon authentication, admission, or grant
+  boundaries.
 - **Fail-closed bindings:** Unbound calls fail with `403 mcp_grant_denied`
   before any upstream HTTP request is sent.
 - **Host-side credentials:** Profiles from `$HOLON_HOME/credentials.json` are
