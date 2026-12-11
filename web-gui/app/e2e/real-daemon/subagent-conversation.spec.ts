@@ -2,7 +2,7 @@ import http from "node:http";
 import { withRouteTeardown } from "../test-session";
 import type { Page } from "@playwright/test";
 
-import { expect, test } from "./daemon-fixture";
+import { createAgentReady, expect, test } from "./daemon-fixture";
 
 const PARENT_INPUT = "e2e-parent-delegate-private-child";
 const CHILD_INPUT = "e2e-private-child-delegated-input";
@@ -405,14 +405,7 @@ test("pinned conversation rejects a first summary fetched after same-name recrea
       env: { HOLON_OPENAI_BASE_URL: provider.baseUrl },
     });
     await authenticate(page, daemon.token);
-    const createTarget = async () => {
-      const response = await daemon.api(`/control/agents/${targetId}/create`, {
-        method: "POST",
-        body: JSON.stringify({ template: null }),
-      });
-      expect(response.status, await response.text()).toBe(200);
-      return await json<ChildDetail>(daemon, `/control/agents/${targetId}/detail`);
-    };
+    const createTarget = () => createAgentReady(daemon, targetId);
     const original = await createTarget();
     let summaryStarted = false;
     let deliveredSummary = "";
@@ -510,14 +503,7 @@ test("existing-agent wait links keep their original identity after deletion and 
     await expect(page).toHaveURL(missingUrl);
     await expect(page.locator(".composer textarea")).toHaveCount(0);
 
-    const createTarget = async () => {
-      const response = await daemon.api(`/control/agents/${targetId}/create`, {
-        method: "POST",
-        body: JSON.stringify({ template: null }),
-      });
-      expect(response.status, await response.text()).toBe(200);
-      return await json<ChildDetail>(daemon, `/control/agents/${targetId}/detail`);
-    };
+    const createTarget = () => createAgentReady(daemon, targetId);
     const original = await createTarget();
     const target = {
       kind: "agent_message_wait",

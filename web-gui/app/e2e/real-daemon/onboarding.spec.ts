@@ -58,7 +58,7 @@ async function installLocalToken(
   }, token);
 }
 
-test("truly unconfigured runtime persists first-run setup without invoking a model", async ({
+test("truly unconfigured runtime persists first-run setup without a setup-time model probe", async ({
   daemonFactory,
   page,
 }) => {
@@ -170,32 +170,81 @@ test("truly unconfigured runtime persists first-run setup without invoking a mod
     await dialog.locator("summary").filter({ hasText: "Advanced: Agent ID and template" }).click();
     await expect(agentId).toHaveValue("holonbot");
     await expect(dialog.getByRole("combobox", { name: "Template", exact: true })).toBeVisible();
+    expect(provider.requests).toEqual([]);
     await dialog.getByRole("button", { name: "Create Agent", exact: true }).click();
-    await expect(page).toHaveURL(/\/agents\/holonbot(?:\/conversation)?$/);
+    // The created route may pin the generation it belongs to. A correct
+    // incarnation query is not a mismatch, but it must name holonbot's own
+    // generation instead of being accepted blindly.
+    const conversationRoute = /^\/agents\/holonbot(?:\/conversation)?(?:\?incarnation=\d+)?$/;
+    await expect.poll(() => {
+      const url = new URL(page.url());
+      return `${url.pathname}${url.search}`;
+    }).toMatch(conversationRoute);
+    const createdIncarnation = new URL(page.url()).searchParams.get("incarnation");
+    if (createdIncarnation !== null) {
+      expect(Number(createdIncarnation)).toBeGreaterThanOrEqual(1);
+    }
     await expect(page.locator(".agent-row").filter({ hasText: "Holon Bot" })).toBeVisible();
 
     const roster = async () => {
       const response = await daemon.api("/agents/list");
       expect(response.ok).toBe(true);
-      return await response.json() as Array<{ identity: { agent_id: string; name?: string } }>;
+      return await response.json() as Array<{
+        identity: { agent_id: string; name?: string; incarnation: number };
+      }>;
     };
     await expect.poll(roster).toEqual(expect.arrayContaining([
       expect.objectContaining({
         identity: expect.objectContaining({ agent_id: "holonbot", name: "Holon Bot" }),
       }),
     ]));
+    const createdBot = (await roster()).find((entry) => entry.identity.agent_id === "holonbot");
+    expect(createdBot, "created holonbot roster entry").toBeTruthy();
+    if (createdIncarnation !== null) {
+      expect(Number(createdIncarnation)).toBe(createdBot!.identity.incarnation);
+    }
     const persisted = JSON.parse(await readFile(initial.config_file_path, "utf8"));
     expect(persisted.model.default).toBe(model);
     expect(persisted.providers.openai.base_url).toBe(provider.baseUrl);
 
     await page.reload();
-    await expect(page).toHaveURL(/\/agents\/holonbot(?:\/conversation)?$/);
+    await expect.poll(() => {
+      const url = new URL(page.url());
+      return `${url.pathname}${url.search}`;
+    }).toMatch(conversationRoute);
+    // A reload may keep the pinned generation; if it does, it must be the same
+    // identity rather than a silently different one.
+    const reloadedIncarnation = new URL(page.url()).searchParams.get("incarnation");
+    if (reloadedIncarnation !== null) {
+      expect(Number(reloadedIncarnation)).toBe(createdBot!.identity.incarnation);
+    }
     await expect(page.locator(".agent-row").filter({ hasText: "Holon Bot" })).toBeVisible();
     await page.goto(`${daemon.baseUrl}/settings`);
     await expect(setup.getByText("Configuration ready", { exact: true })).toBeVisible();
     await expect.poll(async () => (await config()).setup.status).toBe("ready");
-    // This is configuration validation, not a live model test or first task.
-    expect(provider.requests).toEqual([]);
+    // Configuration validation stayed model-free above. Creating the Agent is
+    // different: it runs the designed bootstrap initialization turn, so the
+    // configured provider is called once, and the bootstrap itself still
+    // completes (a rejected initialization turn settles in the conversation,
+    // not as an unstarted bootstrap step).
+    await expect.poll(async () => {
+      const response = await daemon.api("/control/agents/holonbot/detail");
+      if (!response.ok) {
+        throw new Error(`holonbot detail failed with ${response.status}: ${await response.text()}`);
+      }
+      const detail = await response.json() as {
+        bootstrap?: {
+          status: string;
+          initial_message: { status: string };
+          template: { status: string };
+          runtime: { status: string };
+          workspace: { status: string };
+          model: { status: string };
+        };
+      };
+      return `${detail.bootstrap?.status}:${detail.bootstrap?.initial_message.status}`;
+    }, { timeout: 30_000 }).toBe("ready:succeeded");
+    expect(provider.requests).toEqual(["POST /v1/responses"]);
   } finally {
     await provider.stop();
   }

@@ -7,7 +7,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
-import { expect, test as base } from "@playwright/test";
+import { expect, type Page, test as base } from "@playwright/test";
 
 const DEFAULT_AGENT_ID = "default";
 const START_TIMEOUT_MS = 30_000;
@@ -34,6 +34,124 @@ interface DaemonOptions {
   createInitialAgent?: boolean;
   /** Extra environment variables for the daemon process (e.g. provider overrides). */
   env?: Record<string, string>;
+}
+
+interface AgentCreateApi {
+  api(pathname: string, init?: RequestInit): Promise<Response>;
+}
+
+interface AgentBootstrapStepView {
+  status: "pending" | "succeeded" | "failed";
+}
+
+interface AgentDetailView {
+  identity: { agent_id: string; incarnation: number; status: string };
+  bootstrap?: {
+    status: string;
+    template: AgentBootstrapStepView;
+    runtime: AgentBootstrapStepView;
+    workspace: AgentBootstrapStepView;
+    model: AgentBootstrapStepView;
+    initial_message: AgentBootstrapStepView;
+  };
+}
+
+export interface AgentCreateResult {
+  identity: { agent_id: string; incarnation: number; status: string };
+  receipt: {
+    receipt_id: string;
+    agent_id: string;
+    stage: string;
+    lifecycle: string;
+    created: boolean;
+    job_id?: string;
+    bootstrap: AgentDetailView["bootstrap"];
+  };
+}
+
+function pendingBootstrapSteps(bootstrap: AgentCreateResult["receipt"]["bootstrap"]): string[] {
+  if (!bootstrap) return [];
+  return (["template", "runtime", "workspace", "model", "initial_message"] as const)
+    .filter((step) => bootstrap[step].status === "pending");
+}
+
+/**
+ * Create a named agent and return only once *that* created instance is usable.
+ *
+ * Creation answers `200` when the agent is already bootstrapped and `202`
+ * when the receipt's bootstrap still runs in the background. A `202` is
+ * resolved against the receipt's own identity (`agent_id` + `incarnation`),
+ * never against an arbitrary later 2xx for the same agent id; other statuses
+ * fail with the response body instead of being treated as success.
+ */
+export async function createAgentReady(
+  daemon: AgentCreateApi,
+  agentId: string,
+  body: Record<string, unknown> = { template: null },
+): Promise<AgentCreateResult> {
+  const response = await daemon.api(`/control/agents/${agentId}/create`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  const text = await response.text();
+  if (response.status !== 200 && response.status !== 202) {
+    throw new Error(`agent '${agentId}' creation failed with ${response.status}: ${text}`);
+  }
+  const created = JSON.parse(text) as AgentCreateResult;
+  expect(created.receipt.agent_id, text).toBe(agentId);
+  expect(created.identity.agent_id, text).toBe(agentId);
+  expect(created.identity.incarnation, text).toBeGreaterThan(0);
+  if (response.status === 200) {
+    expect(created.receipt.stage, text).toBe("bootstrapped");
+    expect(created.identity.status, text).toBe("active");
+    expect(created.receipt.bootstrap?.status, text).toBe("ready");
+    expect(pendingBootstrapSteps(created.receipt.bootstrap), text).toEqual([]);
+    return created;
+  }
+
+  expect(created.receipt.stage, text).toBe("provisioning");
+  const { incarnation } = created.identity;
+  await expect.poll(async () => {
+    const detail = await daemon.api(`/control/agents/${agentId}/detail`);
+    if (!detail.ok) return `detail ${detail.status}`;
+    const current = await detail.json() as AgentDetailView;
+    const state = `${current.identity.agent_id}@${current.identity.incarnation}:${current.identity.status}`;
+    if (current.identity.agent_id !== agentId || current.identity.incarnation !== incarnation) {
+      return state;
+    }
+    return `${state}:${current.bootstrap?.status}:${pendingBootstrapSteps(current.bootstrap).join(",") || "settled"}`;
+  }, {
+    timeout: 60_000,
+    message: `agent '${agentId}' incarnation ${incarnation} did not settle after a 202 receipt`,
+  }).toBe(`${agentId}@${incarnation}:active:ready:settled`);
+  return created;
+}
+
+export interface PromptSendBody {
+  text?: string;
+  expected_incarnation?: number | null;
+}
+
+/**
+ * Record operator-input attempts for one agent and answer them with a
+ * retryable failure. The app, not this probe, decides when to send: a cached
+ * preview may render an enabled composer, and a failed send must keep the
+ * draft without resending it on its own.
+ */
+export async function captureFailedPromptSends(
+  page: Page,
+  agentId = DEFAULT_AGENT_ID,
+): Promise<PromptSendBody[]> {
+  const sends: PromptSendBody[] = [];
+  await page.route(new RegExp(`/api/control/agents/${agentId}/prompt(?:\\?|$)`), async (route) => {
+    sends.push(JSON.parse(route.request().postData() ?? "{}") as PromptSendBody);
+    await route.fulfill({
+      status: 503,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "operator input is not available in this preview" }),
+    });
+  });
+  return sends;
 }
 
 type Fixtures = {
@@ -214,25 +332,10 @@ async function createDaemon(
     child.stderr.pipe(stderrStream);
     await waitForReady(baseUrl, controlToken, child);
     if (!agentCreated && !options.emptyConfig && options.createInitialAgent !== false) {
-      const response = await fetch(
-        `${baseUrl}/api/control/agents/${DEFAULT_AGENT_ID}/create`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${controlToken}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            authority_class: "operator_instruction",
-            template: null,
-          }),
-        },
-      );
-      if (!response.ok) {
-        throw new Error(
-          `agent bootstrap failed with ${response.status}: ${await response.text()}`,
-        );
-      }
+      await createAgentReady({ api }, DEFAULT_AGENT_ID, {
+        authority_class: "operator_instruction",
+        template: null,
+      });
       agentCreated = true;
     }
   };
