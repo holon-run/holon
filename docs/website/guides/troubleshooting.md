@@ -98,6 +98,13 @@ Check the actual startup error before changing ports or touching `~/.holon/`: an
 printf '%s\n' "${HOLON_HOME:-<default home>}"
 ```
 
+Structural damage to the runtime queue — a dropped `queue_entries` table or
+missing required columns — stops startup before the daemon binds a listener.
+The `daemon start` error and `holon daemon logs` name the failed storage check,
+and `holon daemon status` cannot connect because no listener exists. This class
+of damage does not fall back to a degraded management page; restore a copy of
+`$HOLON_HOME` taken before the damage.
+
 Do not copy or overwrite runtime databases across different `HOLON_HOME` directories. After fixing the cause and restarting the daemon, re-read open WorkItems and task states—durable WorkItems survive restarts, but an in-flight shell command may have exited when the daemon stopped.
 
 ### Upgrading from the retired destructive-operation scheduler

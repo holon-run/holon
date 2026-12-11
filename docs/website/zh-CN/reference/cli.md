@@ -395,6 +395,8 @@ JSON 模式会在 stdout 上只输出一个 `{ schema_version, command, status, 
 [Agent 故障排查指南](../guides/troubleshooting.md)。此前未包裹的 daemon JSON
 输出已不再保留兼容模式：脚本须改用 `--json` 并读取 `data`。
 
+`daemon logs` 在人类可读输出和 JSON 输出中都会给出 `log_source`，说明后面的日志来自哪里：`managed`（运行中的 daemon 写入规范的 `run/daemon.log`）、`unmanaged`（daemon 继承 stdout/stderr，应改读启动方的输出流，例如 `docker logs` 或 `journalctl`）、`stale`（规范日志早于当前 daemon，因此不显示旧日志）、`unknown`（无法确认日志来源或 daemon 状态，因此不显示日志）、`history`（检查时没有 daemon 在运行，显示的日志与日志健康信息属于历史）。
+
 生命周期命令的 JSON 包含 `process_created`：仅当本次命令创建了返回的 daemon
 进程时为 true。幂等 Start 复用已有 daemon 时为 false；成功返回不代表取得进程管理权。
 在停止流程中，stop 路径会在短暂延迟后复核进程存活状态，并将僵尸进程（状态 Z 或 X）正确视作

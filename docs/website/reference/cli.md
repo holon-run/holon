@@ -417,6 +417,15 @@ text. Both modes share daemon exit codes `0`, `1`, `20`, `21`, and the reserved
 There is no compatibility mode for the previous unwrapped daemon JSON output:
 scripts must switch to `--json` and read `data`.
 
+`daemon logs` also reports a `log_source` field in both human and JSON output
+that states where the tail comes from: `managed` (the running daemon writes the
+canonical `run/daemon.log`), `unmanaged` (the daemon inherits stdout/stderr, so
+read the launcher's stream, such as `docker logs` or `journalctl`), `stale`
+(the canonical log predates the running daemon, so no tail is shown), `unknown`
+(the log source or daemon state could not be verified, so no tail is shown), and
+`history` (no daemon was running at inspection time; any tail and log health
+are historical).
+
 Lifecycle command JSON includes `process_created`: true only when the command
 created the returned daemon process. An idempotent Start that reuses an existing
 daemon reports false; success alone does not establish process ownership.

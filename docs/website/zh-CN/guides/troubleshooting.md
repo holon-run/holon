@@ -98,6 +98,8 @@ holon daemon validate-startup
 printf '%s\n' "${HOLON_HOME:-<default home>}"
 ```
 
+运行时队列的结构性损坏——`queue_entries` 表被删除或缺少必需列——会让守护进程在绑定监听端口之前停止启动。`daemon start` 的报错与 `holon daemon logs` 会指出失败的存储检查，`holon daemon status` 也无法连接，因为不存在任何监听端口。这类损坏不会退化到受限的管理页面，请恢复损坏前的 `$HOLON_HOME` 副本。
+
 不要在不同 `HOLON_HOME` 目录之间直接复制或覆盖运行时数据库。修复根因并重启守护进程后，重新查询未完成的 WorkItem 与任务状态——持久化的 WorkItem 会保留，但运行中的外部命令进程可能已随守护进程停止而中断。
 
 ### 从已退役的破坏性操作调度器升级

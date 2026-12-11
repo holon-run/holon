@@ -105,11 +105,13 @@ briefs, transcripts, and execution-protocol records) before the daemon serves
 requests; evidence that cannot be proven is marked degraded rather than aborting
 the upgrade. Each migration step commits as it finishes, so an interrupted step
 rolls back and retries on the next start while completed steps stay applied. In
-release smoke testing, migrating a runtime database of about 100 GB with about
-1.61 million current input-evidence rows did not finish after more than 24
-hours; one migration step alone ran for more than 14 hours without completing.
-Plan a maintenance window at that scale: the daemon does not serve requests
-until migration finishes, and disk throughput significantly affects duration.
+release testing on a 97 GB frozen snapshot starting at schema v124, migrating
+through to v136 took 10 hours 25 minutes for the full migration chain and 14
+hours 17 minutes from `serve` startup until the service was ready. Migration
+v133 alone took 3 hours 41 minutes (about 3 hours 27 minutes for reclaim scan
+and apply, and about 14 minutes for commit). Plan a maintenance window at that
+scale: the daemon does not serve requests until migration finishes, and duration
+varies with database size, starting schema, and disk throughput.
 
 - **Before upgrading:** Stop the daemon and copy `$HOLON_HOME` (`~/.holon` by
   default) to a separate location. At minimum, copy the runtime database
@@ -130,9 +132,17 @@ until migration finishes, and disk throughput significantly affects duration.
   applies pending migrations and backfills, after which you can start the
   daemon. Other offline CLI inspection commands do not implicitly migrate an
   existing schema; they fail with an upgrade hint instead.
-- **Monitoring:** `holon daemon logs` shows which migration starts and when it
-  finishes, but does not show row-level progress. Long-running steps can look
-  idle; do not interrupt them.
+- **Monitoring:** `holon daemon logs` records when each migration starts and
+  finishes. The slow v133 migration also logs every phase as it starts
+  (`reclaim`, `reclaim_identities`, `current_scan`, `current_apply`,
+  `cold_scan`, `cold_apply`, `cold_check_index`, `cold_create_index`,
+  `drop_view`, `drop_table`, `register`, and `commit`), naming the table,
+  index, agent, or family it is working on and the time elapsed since the
+  migration started. Phases that process rows log a matching
+  `finished v133 phase` line with `processed_candidates` and `reclaimed_rows`,
+  and the heartbeat repeats the current phase about every 30 seconds. Neither
+  kind of line estimates a completion percentage or remaining time. At this
+  scale, a single phase taking several hours is normal; do not interrupt it.
 - **Rolling back:** Stop the daemon, restore your pre-upgrade backup, and run
   the previous binary. An older binary cannot open a database whose schema is
   newer than it supports, so replacing the binary alone is not a rollback.
