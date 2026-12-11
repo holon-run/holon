@@ -1062,17 +1062,7 @@ async fn both_deletion_policies_remove_clean_owned_git_worktrees() {
             "cleanup-fixture",
             worktree.to_str().unwrap(),
         ]);
-        let identity = git_worktree_identity_json(&worktree);
-        let root: crate::types::ExecutionRootEntry = serde_json::from_value(json!({
-            "execution_root_id":format!("root-{}",child.agent_id),
-            "workspace_id":format!("workspace-{}",child.agent_id),
-            "filesystem_path":worktree, "root_kind":"git_worktree_root", "created_at":Utc::now(),
-            "worktree":{"provenance":"runtime_created","registered_by_agent_id":child.agent_id,
-                "authorized_agent_ids":[child.agent_id],
-                "branch_ref":identity["branch_ref"],"detached":identity["detached"],
-                "git_dir":identity["git_dir"],"git_common_dir":identity["git_common_dir"]}
-        }))
-        .unwrap();
+        let root = register_deletion_worktree_fixture(&host, &child, &repo, &worktree);
         host.runtime_db()
             .execution_root_entries()
             .upsert(&root)

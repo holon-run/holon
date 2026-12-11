@@ -50,11 +50,13 @@ async fn freeze(
 #[tokio::test]
 async fn actual_spawn_before_running_stop_must_cover_child_and_worktree_facets() -> Result<()> {
     for worktree in [false, true] {
-        let (_home, host, runtime) =
+        let (home, host, runtime) =
             crate::runtime::tests::support::host_backed_test_runtime().await;
         if worktree {
-            let repo = runtime.workspace_root();
-            std::fs::create_dir_all(&repo)?;
+            let repo = crate::runtime::http_test_support::enter_worktree_spawn_test_project(
+                &home, &host, &runtime,
+            )
+            .await?;
             git(&repo, &["init", "--quiet"])?;
             git(
                 &repo,

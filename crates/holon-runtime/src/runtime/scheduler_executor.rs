@@ -1,4 +1,5 @@
 use super::message_dispatch::MessageDispatchPlan;
+use super::workspace_recovery::RecoveryQueueAdmission;
 use super::*;
 use crate::domain::execution_protocol::ExecutionBinding;
 use crate::host::context_resources::ContextResourceWritersActive;
@@ -293,6 +294,14 @@ struct QueueCandidate {
     prior_state: AgentState,
     wait_obligation: bool,
     provider_parked: std::collections::BTreeSet<String>,
+}
+
+struct PreparedMessageSource {
+    persisted_message: MessageEnvelope,
+    recovery_admission: RecoveryQueueAdmission,
+    plain_delivery: bool,
+    isolated_legacy_execution_bindings: bool,
+    interrupted_queue_entry: bool,
 }
 
 struct PreparedMessageClaim {
@@ -1416,7 +1425,13 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             .runtime
             .wait_clock_recovery_dispatch_gate_for_test()
             .await?;
-        let claim = match self.plan_message(candidate).await? {
+        // Reply reconciliation can commit a terminal task transition. Finish
+        // that write before entering the larger claim-planning future.
+        let source = match self.prepare_message_source(&candidate).await? {
+            ControlFlow::Continue(source) => source,
+            ControlFlow::Break(outcome) => return Ok(outcome),
+        };
+        let claim = match self.plan_message(candidate, source).await? {
             ControlFlow::Continue(claim) => claim,
             ControlFlow::Break(outcome) => return Ok(outcome),
         };
@@ -1440,12 +1455,16 @@ impl<'a> SchedulerDecisionExecutor<'a> {
     fn plan_message(
         &self,
         candidate: QueueCandidate,
+        source: PreparedMessageSource,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<MessagePlanning>> + Send + '_>>
     {
-        Box::pin(self.plan_message_inner(candidate))
+        Box::pin(self.plan_message_inner(candidate, source))
     }
 
-    async fn plan_message_inner(&self, candidate: QueueCandidate) -> Result<MessagePlanning> {
+    async fn prepare_message_source(
+        &self,
+        candidate: &QueueCandidate,
+    ) -> Result<ControlFlow<PrepareMessageOutcome, PreparedMessageSource>> {
         let queue_entry = self
             .runtime
             .inner
@@ -1474,7 +1493,6 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         }
         let selection = candidate.selection.as_ref();
         let prior_plain_delivery = selection.and_then(|proof| proof.prior_plain_delivery.as_ref());
-        use super::workspace_recovery::RecoveryQueueAdmission;
         let recovery_admission = super::workspace_recovery::recovery_queue_admission(
             &candidate.prior_state,
             &candidate.message,
@@ -1570,6 +1588,32 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 }
             }
         }
+        Ok(ControlFlow::Continue(PreparedMessageSource {
+            persisted_message,
+            recovery_admission,
+            plain_delivery,
+            isolated_legacy_execution_bindings,
+            interrupted_queue_entry: queue_entry
+                .is_some_and(|entry| entry.status == QueueEntryStatus::Interrupted),
+        }))
+    }
+
+    async fn plan_message_inner(
+        &self,
+        candidate: QueueCandidate,
+        source: PreparedMessageSource,
+    ) -> Result<MessagePlanning> {
+        let PreparedMessageSource {
+            mut persisted_message,
+            recovery_admission,
+            plain_delivery,
+            isolated_legacy_execution_bindings,
+            interrupted_queue_entry,
+        } = source;
+        let prior_plain_delivery = candidate
+            .selection
+            .as_ref()
+            .and_then(|proof| proof.prior_plain_delivery.as_ref());
         // Reply reconciliation can reenter the owner. From this point onward
         // all Work/Wait derivation and the claim reuse one reservation.
         let mut planning_guard = Some(self.runtime.begin_mutation().await?);
@@ -1918,9 +1962,6 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 plan.scenario_class
                     == crate::domain::scheduler::SchedulerScenarioClass::ExactTaskRejoin
             });
-        let interrupted_queue_entry = queue_entry
-            .as_ref()
-            .is_some_and(|entry| entry.status == QueueEntryStatus::Interrupted);
         let replay_source_turn_id = if canonical_task_replay || interrupted_queue_entry {
             let attached_turn = if interrupted_queue_entry
                 && self

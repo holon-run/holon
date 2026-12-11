@@ -12,11 +12,13 @@ async fn registered_host_spawn_keeps_success_and_failure_after_original_monitor_
     for mode in [0, 1, 2, 3] {
         for before_first_poll in [false, true] {
             let fail_worktree = mode > 0;
-            let (_home, host, runtime) =
+            let (home, host, runtime) =
                 crate::runtime::tests::support::host_backed_test_runtime().await;
             if mode >= 2 {
-                let repo = runtime.workspace_root();
-                std::fs::create_dir_all(&repo)?;
+                let repo = crate::runtime::http_test_support::enter_worktree_spawn_test_project(
+                    &home, &host, &runtime,
+                )
+                .await?;
                 fn git(path: &std::path::Path, args: &[&str]) -> Result<()> {
                     let output = std::process::Command::new("git")
                         .args(args)
@@ -730,11 +732,13 @@ async fn cancelled_before_handle_publication_hands_unstarted_task_to_original_bo
 async fn actual_qualified_legacy_child_recovery_keeps_accepted_command_through_unload_reload(
 ) -> Result<()> {
     for worktree in [false, true] {
-        let (_home, host, runtime) =
+        let (home, host, runtime) =
             crate::runtime::tests::support::host_backed_test_runtime().await;
         if worktree {
-            let repo = runtime.workspace_root();
-            std::fs::create_dir_all(&repo)?;
+            let repo = crate::runtime::http_test_support::enter_worktree_spawn_test_project(
+                &home, &host, &runtime,
+            )
+            .await?;
             for args in [
                 vec!["init", "--quiet"],
                 vec!["config", "user.email", "legacy-spawn@localhost"],

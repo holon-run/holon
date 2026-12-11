@@ -72,43 +72,12 @@ impl Repo {
             self._dir.path().join("runtime.db"),
             self._dir.path().join("runtime.lock"),
         )?;
-        let workspace = WorkspaceEntry::new("fixture", self.root.canonicalize()?, None);
-        let common = workspace.workspace_anchor.join(".git");
-        let admin = common.join("worktrees/worktree");
-        let path = self.path.canonicalize()?;
-        let generation =
-            crate::runtime::worktree_evidence::capture_generation(&path, &common, &admin)?;
-        let metadata = serde_json::json!({
-            "worktree_path": path,
-            "worktree_branch": "original-stop",
-            "registration": {"execution_root_id": "fixture-root", "generation_token": generation.token},
-        });
-        db.workspace_entries().upsert(&workspace)?;
-        db.execution_root_entries().upsert(&ExecutionRootEntry {
-            execution_root_id: "fixture-root".into(),
-            workspace_id: workspace.workspace_id,
-            filesystem_path: path,
-            root_kind: WorkspaceProjectionKind::GitWorktreeRoot,
-            worktree: Some(crate::types::WorktreeArtifactMetadata {
-                provenance: WorktreeProvenance::RuntimeCreated,
-                registered_by_agent_id: None,
-                registered_by_incarnation: None,
-                authorized_agent_ids: Vec::new(),
-                branch: Some("original-stop".into()),
-                branch_ref: Some("refs/heads/original-stop".into()),
-                head_commit: None,
-                detached: false,
-                requested_base_ref: None,
-                resolved_base_commit: None,
-                git_common_dir: Some(common),
-                git_dir: Some(admin),
-                generation: Some(generation),
-                removal_intent: None,
-                last_cleanup: None,
-            }),
-            created_at: chrono::Utc::now(),
-            removed_at: None,
-        })?;
+        let metadata = crate::runtime::http_test_support::register_git_worktree_cleanup_fixture(
+            &db,
+            &self.root,
+            &self.path,
+            "original-stop",
+        )?;
         Ok((db, metadata))
     }
 }

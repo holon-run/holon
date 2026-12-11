@@ -36,6 +36,86 @@ pub async fn host_backed_test_runtime() -> (TempDir, RuntimeHost, RuntimeHandle)
     (home, host, runtime)
 }
 
+#[cfg(test)]
+pub(crate) async fn enter_worktree_spawn_test_project(
+    home: &TempDir,
+    host: &RuntimeHost,
+    runtime: &RuntimeHandle,
+) -> Result<std::path::PathBuf> {
+    use crate::system::{WorkspaceAccessMode, WorkspaceProjectionKind};
+
+    // Worktree-mode children inherit the project, not the parent's AgentHome.
+    let path = home.path().join("worktree-spawn-project");
+    std::fs::create_dir(&path)?;
+    let workspace = host.ensure_workspace_entry(path)?;
+    runtime.attach_workspace(&workspace).await?;
+    runtime
+        .enter_workspace(
+            &workspace,
+            WorkspaceProjectionKind::CanonicalRoot,
+            WorkspaceAccessMode::ExclusiveWrite,
+            None,
+            None,
+        )
+        .await?;
+    Ok(workspace.workspace_anchor)
+}
+
+#[cfg(test)]
+pub(crate) fn register_git_worktree_cleanup_fixture(
+    db: &crate::runtime_db::RuntimeDb,
+    root: &std::path::Path,
+    path: &std::path::Path,
+    branch: &str,
+) -> Result<serde_json::Value> {
+    use crate::system::WorkspaceProjectionKind;
+    use crate::types::{
+        ExecutionRootEntry, WorkspaceEntry, WorktreeArtifactMetadata, WorktreeProvenance,
+    };
+
+    let workspace = WorkspaceEntry::new("fixture", root.canonicalize()?, None);
+    let common = workspace.workspace_anchor.join(".git");
+    let path = path.canonicalize()?;
+    // These fixtures create one linked checkout with a unique basename.
+    let admin = common.join("worktrees").join(
+        path.file_name()
+            .ok_or_else(|| anyhow::anyhow!("missing fixture checkout name"))?,
+    );
+    let generation = super::worktree_evidence::capture_generation(&path, &common, &admin)?;
+    let detail = serde_json::json!({
+        "worktree_path": path,
+        "worktree_branch": branch,
+        "registration": {"execution_root_id": "fixture-root", "generation_token": generation.token},
+    });
+    db.workspace_entries().upsert(&workspace)?;
+    db.execution_root_entries().upsert(&ExecutionRootEntry {
+        execution_root_id: "fixture-root".into(),
+        workspace_id: workspace.workspace_id,
+        filesystem_path: path,
+        root_kind: WorkspaceProjectionKind::GitWorktreeRoot,
+        worktree: Some(WorktreeArtifactMetadata {
+            provenance: WorktreeProvenance::RuntimeCreated,
+            registered_by_agent_id: None,
+            registered_by_incarnation: None,
+            authorized_agent_ids: Vec::new(),
+            branch: Some(branch.into()),
+            branch_ref: Some(format!("refs/heads/{branch}")),
+            head_commit: None,
+            detached: false,
+            requested_base_ref: None,
+            resolved_base_commit: None,
+            git_common_dir: Some(common),
+            git_dir: Some(admin),
+            generation: Some(generation),
+            removal_intent: None,
+            last_cleanup: None,
+        }),
+        created_at: chrono::Utc::now(),
+        removed_at: None,
+    })?;
+    Ok(detail)
+}
+
 pub async fn qualified_event_history_fixture() -> Result<(tempfile::TempDir, RuntimeHost)> {
     let home = tempfile::tempdir()?;
     std::fs::write(

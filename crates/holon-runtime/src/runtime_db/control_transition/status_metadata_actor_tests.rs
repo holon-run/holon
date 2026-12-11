@@ -458,7 +458,16 @@ async fn actual_git_completion_survives_audit_sql_failure_and_retries_original_b
             path.to_str().unwrap(),
         ],
     )?;
-    let artifact = json!({"worktree_path":path,"worktree_branch":"original-audit-stop"});
+    let registry = crate::runtime_db::RuntimeDb::open_and_migrate(
+        repo.path().join("registry.db"),
+        repo.path().join("registry.lock"),
+    )?;
+    let artifact = crate::runtime::http_test_support::register_git_worktree_cleanup_fixture(
+        &registry,
+        &root,
+        &path,
+        "original-audit-stop",
+    )?;
     let o = original_with_artifact(Some(artifact.clone()))?;
     let kernel = crate::runtime::FrozenWorktreeCleanup::new(
         EffectiveExecution {
@@ -477,7 +486,8 @@ async fn actual_git_completion_survives_audit_sql_failure_and_retries_original_b
             attached_workspaces: Vec::new(),
         },
         root.clone(),
-    )?;
+    )?
+    .with_registry(registry, None);
     let mut detail = artifact;
     let (status, audits) = crate::runtime::cleanup_completion_worktree_for_test(
         kernel,
