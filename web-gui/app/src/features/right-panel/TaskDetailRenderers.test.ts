@@ -77,4 +77,16 @@ describe("normalizeTaskDetailContent", () => {
       ).result,
     ).toBe("");
   });
+
+  it("keeps the retained reply separate from the existing-agent wait receipt", () => {
+    const receipt = "Agent reply received; see message msg_reply / delivery delivery_reply.";
+    expect(normalizeTaskDetailContent(
+      { id: "task_wait", kind: "agent_message_wait", status: "completed", summary: "Delegated work" },
+      {
+        summary: "Delegated work",
+        output: `${receipt}\n`,
+        task: { result_summary: receipt, output_preview: "The agent's actual reply." },
+      },
+    )).toMatchObject({ result: receipt, rawOutput: "The agent's actual reply." });
+  });
 });

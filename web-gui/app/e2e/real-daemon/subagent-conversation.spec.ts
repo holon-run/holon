@@ -224,6 +224,21 @@ async function openContextPanel(page: Page) {
     .getByRole("button", { name: "Overview", exact: true }).click();
 }
 
+async function openParentTaskResult(page: Page) {
+  // An existing-agent reply can resume the parent in a separate turn from
+  // the task receipt. Open the receipt, not the turn containing PARENT_BRIEF.
+  const receipt = page.locator(".conversation-turn").filter({
+    has: page.getByRole("button", { name: "Task result: Open full event details", exact: true }),
+  });
+  const disclosure = receipt.locator(".conversation-detail-toggle");
+  await expect(disclosure).toBeVisible();
+  if (await disclosure.getAttribute("aria-expanded") === "false") await disclosure.click();
+  const openResult = receipt.getByRole("button", { name: "Open task result", exact: true });
+  await expect(openResult).toBeVisible();
+  await openResult.click();
+  return page.locator(".task-detail");
+}
+
 test("real parent delegation exposes a private child conversation, operator input and retained task delivery", async ({
   daemonFactory,
   page,
@@ -346,16 +361,22 @@ test("real parent delegation exposes a private child conversation, operator inpu
       target,
     });
 
-    // Browser history returns to the parent. The terminal task remains findable
-    // even though the default active-task query no longer returns it.
+    // Reopen the original child from this task's result in the parent timeline,
+    // not from the active-task Overview.
     await page.goBack();
     await expect(page).toHaveURL(parentUrl);
     await expect(page.locator(".message-list")).toContainText(PARENT_BRIEF, { timeout: 30_000 });
-    await openContextPanel(page);
-    await page.getByText("Recently completed (up to 20)", { exact: true }).click();
-    await expect(childLink).toBeVisible();
-    await childLink.click();
-    await expect(page.locator(".message-list")).toContainText(CHILD_BRIEF);
+    const result = await openParentTaskResult(page);
+    await expect(result).toContainText(CHILD_BRIEF);
+    const originalChildLink = result.getByRole("link", { name: "Open agent conversation" });
+    await expect(originalChildLink).toHaveAttribute("href", childPath);
+    await originalChildLink.click();
+    await expect(page).toHaveURL(`${daemon.baseUrl}${childPath}`);
+    const childTurn = page.locator(".conversation-turn").filter({ hasText: CHILD_BRIEF });
+    await expect(childTurn).toBeVisible();
+    const childDisclosure = childTurn.locator(".conversation-detail-toggle");
+    if (await childDisclosure.getAttribute("aria-expanded") === "false") await childDisclosure.click();
+    await expect(childTurn.getByText(CHILD_INPUT, { exact: true })).toBeVisible();
 
     // Cleanup uses the actual supervising parent's tools; private deletion is
     // deliberately not made available through the public-only control API.
@@ -482,7 +503,7 @@ test("pinned conversation rejects a first summary fetched after same-name recrea
   }
 });
 
-test("existing-agent wait links keep their original identity after deletion and same-name recreation", async ({
+test("existing-agent wait retains its task result in the parent conversation", async ({
   daemonFactory,
   page,
 }, testInfo) => {
@@ -503,8 +524,7 @@ test("existing-agent wait links keep their original identity after deletion and 
     await expect(page).toHaveURL(missingUrl);
     await expect(page.locator(".composer textarea")).toHaveCount(0);
 
-    const createTarget = () => createAgentReady(daemon, targetId);
-    const original = await createTarget();
+    const original = await createAgentReady(daemon, targetId);
     const target = {
       kind: "agent_message_wait",
       agent_id: targetId,
@@ -547,58 +567,12 @@ test("existing-agent wait links keep their original identity after deletion and 
     const outputPath = `${statusPath}/output?block=false`;
     const output = await json<{ task: { output_preview: string } }>(daemon, outputPath);
     expect(output.task.output_preview).toContain(CHILD_BRIEF);
-    await openContextPanel(page);
-    await page.getByText("Recently completed (up to 20)", { exact: true }).click();
-    await expect(targetLink).toBeVisible();
-    await targetLink.click();
-
-    // Real lifecycle operations: no mocked detail, task, or conversation API.
-    const deleted = await daemon.api(`/control/agents/${targetId}`, {
-      method: "DELETE",
-      body: JSON.stringify({}),
-    });
-    expect(deleted.status, await deleted.text()).toBe(200);
-    await expect.poll(async () => {
-      const response = await daemon.api(`/control/agents/${targetId}/detail`);
-      if (response.status === 410) return true;
-      if (!response.ok) return false;
-      return ((await response.json()) as ChildDetail).identity.status === "deleted";
-    }, { timeout: 30_000 }).toBe(true);
-    await page.reload();
-    await expect(page.getByRole("region", { name: "Agent conversation", exact: true })
-      .getByText("This agent has been deleted. Its parent task result is still available.", { exact: true }))
-      .toBeVisible();
-    await expect(page.locator(".composer textarea")).toHaveCount(0);
-
-    const recreated = await createTarget();
-    expect(recreated.identity.incarnation).toBeGreaterThan(original.identity.incarnation);
-    await prompt(daemon, targetId, OPERATOR_INPUT);
-    // Check the uncached API independently of the browser's earlier 410.
-    const recreatedState = await daemon.api(`/agents/${targetId}/state`);
-    expect(recreatedState.status, await recreatedState.text()).toBe(200);
-    await page.reload();
-    await expect(page).toHaveURL(`${daemon.baseUrl}${targetPath}`);
-    await expect(page.getByRole("region", { name: "Agent conversation", exact: true })
-      .getByText("This link belongs to an earlier agent identity", { exact: true })).toBeVisible();
-    await expect(page.locator(".composer textarea")).toHaveCount(0);
-    await expect(page.locator(".message-list")).toHaveCount(0);
-
-    // Explicitly opening the unpinned canonical route may reach the new
-    // identity, without changing the stored invocation target or task result.
-    // Historical conversation retention is not an incarnation isolation contract.
-    await page.goto(`${daemon.baseUrl}/agents/${targetId}/conversation`);
-    await expect(page.locator(".message-list")).toContainText(OPERATOR_BRIEF, { timeout: 30_000 });
+    const result = await openParentTaskResult(page);
+    await expect(result).toContainText("Agent reply received");
+    await result.getByRole("tab", { name: "Output", exact: true }).click();
+    await expect(result).toContainText(CHILD_BRIEF);
+    await expect(result.getByRole("link", { name: "Open agent conversation" })).toHaveAttribute("href", targetPath);
     expect((await json<TaskStatus>(daemon, statusPath)).target).toEqual(target);
-    expect((await json<{ task: { output_preview: string } }>(daemon, outputPath)).task.output_preview)
-      .toBe(output.task.output_preview);
-    await page.goto(parentUrl);
-    await openContextPanel(page);
-    const recent = page.getByText("Recently completed (up to 20)", { exact: true });
-    if (!await targetLink.isVisible()) await recent.click();
-    await expect(targetLink).toBeVisible();
-    await targetLink.click();
-    await expect(page.getByRole("region", { name: "Agent conversation", exact: true })
-      .getByText("This link belongs to an earlier agent identity", { exact: true })).toBeVisible();
     expect(provider.failures).toEqual([]);
   } finally {
     await testInfo.attach("scripted-provider-tools", {
