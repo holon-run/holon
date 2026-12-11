@@ -29,7 +29,7 @@ impl Drop for EnvVarGuard {
 /// Serializes the tests that override process-wide environment variables.
 #[test]
 fn oauth_refresh_http_classification_requires_rejected_grant_status() {
-    for status in [400, 401, 403, 429, 500, 503] {
+    for status in [400, 401, 403, 408, 418, 429, 500, 502, 503, 504] {
         for (code, rejected_kind) in [
             (
                 "refresh_token_expired",
@@ -43,10 +43,13 @@ fn oauth_refresh_http_classification_requires_rejected_grant_status() {
             ("invalid_grant", CodexOAuthRefreshFailureKind::Rejected),
         ] {
             let body = json!({"error": {"code": code}}).to_string();
-            let expected = if matches!(status, 400 | 401 | 403) {
-                rejected_kind
-            } else {
-                CodexOAuthRefreshFailureKind::Other
+            // Transport statuses win over body-reported credential errors so
+            // upstream error pages cannot forge a credential rejection.
+            let expected = match status {
+                429 => CodexOAuthRefreshFailureKind::Throttled,
+                500 | 502 | 503 | 504 => CodexOAuthRefreshFailureKind::Transport,
+                400 | 401 | 403 => rejected_kind,
+                _ => CodexOAuthRefreshFailureKind::Other,
             };
             assert_eq!(
                 classify_refresh_failure_kind(
@@ -198,6 +201,7 @@ fn oauth_refresh_non_grant_failures_have_safe_phase_reasons() {
         ),
         (CodexOAuthRefreshFailureKind::Transport, "transport"),
         (CodexOAuthRefreshFailureKind::InvalidResponse, "response"),
+        (CodexOAuthRefreshFailureKind::Throttled, "rate limited"),
         (CodexOAuthRefreshFailureKind::Other, "refresh failed"),
     ] {
         let expected_transient = matches!(
@@ -205,6 +209,7 @@ fn oauth_refresh_non_grant_failures_have_safe_phase_reasons() {
             CodexOAuthRefreshFailureKind::Discovery
                 | CodexOAuthRefreshFailureKind::Transport
                 | CodexOAuthRefreshFailureKind::InvalidResponse
+                | CodexOAuthRefreshFailureKind::Throttled
         );
         let failure = CodexOAuthRefreshFailure {
             kind: kind.clone(),
@@ -212,8 +217,9 @@ fn oauth_refresh_non_grant_failures_have_safe_phase_reasons() {
             message: "private-upstream-value".into(),
         };
         assert!(!failure.credentials_rejected());
-        // Discovery/transport/invalid-response are transient, not credential
-        // rejection: the refresh caller maps them to a retryable class.
+        // Discovery/transport/invalid-response/throttling are transient, not
+        // credential rejection: the refresh caller maps them to a retryable
+        // class.
         assert_eq!(failure.refresh_transport_transient(), expected_transient);
         let summary = failure.safe_summary();
         assert!(summary.contains(reason));

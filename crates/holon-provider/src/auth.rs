@@ -393,6 +393,7 @@ pub enum CodexOAuthRefreshFailureKind {
     Discovery,
     Transport,
     InvalidResponse,
+    Throttled,
     Other,
 }
 
@@ -406,6 +407,7 @@ impl CodexOAuthRefreshFailureKind {
             | Self::Discovery
             | Self::Transport
             | Self::InvalidResponse
+            | Self::Throttled
             | Self::Other => "refresh_failed",
         }
     }
@@ -430,15 +432,17 @@ impl CodexOAuthRefreshFailure {
     }
 
     /// Whether this failure is a transient refresh-time transport condition
-    /// (endpoint discovery, network transport, or malformed refresh response)
-    /// rather than a rejected credential. Transient conditions are retryable;
-    /// rejected credentials stay fail-fast.
+    /// (endpoint discovery, network transport, malformed refresh response)
+    /// or token-endpoint throttling/server error rather than a rejected
+    /// credential. Transient conditions are retryable; rejected credentials
+    /// stay fail-fast.
     pub fn refresh_transport_transient(&self) -> bool {
         matches!(
             self.kind,
             CodexOAuthRefreshFailureKind::Discovery
                 | CodexOAuthRefreshFailureKind::Transport
                 | CodexOAuthRefreshFailureKind::InvalidResponse
+                | CodexOAuthRefreshFailureKind::Throttled
         )
     }
 
@@ -452,6 +456,7 @@ impl CodexOAuthRefreshFailure {
             CodexOAuthRefreshFailureKind::Discovery => "endpoint discovery failed",
             CodexOAuthRefreshFailureKind::Transport => "transport failed",
             CodexOAuthRefreshFailureKind::InvalidResponse => "invalid refresh response",
+            CodexOAuthRefreshFailureKind::Throttled => "token endpoint rate limited",
             CodexOAuthRefreshFailureKind::Other => "refresh failed",
         };
         let status = self
@@ -1869,6 +1874,14 @@ fn classify_refresh_failure_kind(
     status: reqwest::StatusCode,
     body: &str,
 ) -> CodexOAuthRefreshFailureKind {
+    // Transport status wins over body-reported credential errors: upstream
+    // error pages must not forge a credential rejection for transient states.
+    if status.as_u16() == 429 {
+        return CodexOAuthRefreshFailureKind::Throttled;
+    }
+    if status.is_server_error() {
+        return CodexOAuthRefreshFailureKind::Transport;
+    }
     if !matches!(status.as_u16(), 400 | 401 | 403) {
         return CodexOAuthRefreshFailureKind::Other;
     }
