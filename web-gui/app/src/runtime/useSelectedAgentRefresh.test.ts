@@ -27,6 +27,7 @@ vi.mock("./runtime-store", () => ({
 }));
 vi.mock("./selected-agent-refresh", () => ({ createSelectedAgentRefreshScheduler: mocks.factory }));
 
+import { RuntimeHttpError } from "./client";
 import { useConversationScopeStore } from "./conversation-scope-store";
 import { refreshSelectedAgentResources, useSelectedAgentRefresh } from "./useSelectedAgentRefresh";
 import { useSelectedAgentRefreshContext } from "./selected-agent-refresh-context";
@@ -37,8 +38,8 @@ let root: Root;
 let container: HTMLDivElement;
 const rejected = vi.fn();
 function Probe({ id = "a", incarnation = 1, enabled = true }: { id?: string; incarnation?: number; enabled?: boolean }) {
-  useSelectedAgentRefresh({ id, incarnation } as AgentSummary, "scope", enabled, rejected);
-  return null;
+  const delayed = useSelectedAgentRefresh({ id, incarnation } as AgentSummary, "scope", enabled, rejected);
+  return delayed ? "delayed" : null;
 }
 function seed(seq: number, version: number, status: "ready" | "reconnecting" = "ready") {
   const view = { through_seq: seq, scope: { runtime_id: "r", visibility_scope_id: "v", event_log_epoch: "e" },
@@ -146,10 +147,57 @@ describe("selected Agent refresh wiring", () => {
     await render({ enabled: false });
     expect(mocks.factory).not.toHaveBeenCalled();
     await render();
-    const { RuntimeHttpError } = await import("./client");
     const error = new RuntimeHttpError("GET", "/state", 403);
     mocks.factory.mock.calls[0][0].onError("state", error);
     expect(mocks.scheduler.setActive).toHaveBeenLastCalledWith(false);
     expect(rejected).toHaveBeenCalledWith(error);
+  });
+
+  it("reports a transient delay without revoking admission and clears it on a successful state read", async () => {
+    await render();
+    const options = mocks.factory.mock.lastCall![0];
+    const unavailable = new RuntimeHttpError("GET", "/state", 503);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      act(() => options.onError("state", unavailable));
+      expect(container.textContent).toBe("delayed");
+    }
+    expect(rejected).not.toHaveBeenCalled();
+    expect(mocks.scheduler.setActive).toHaveBeenLastCalledWith(true);
+
+    await act(async () => { await options.resources.state.refresh(); });
+    expect(container.textContent).toBe("");
+
+    act(() => options.onError("state", unavailable));
+    const denial = new RuntimeHttpError("GET", "/state", 403);
+    act(() => options.onError("state", denial));
+    expect(container.textContent).toBe("");
+    expect(rejected).toHaveBeenCalledExactlyOnceWith(denial);
+  });
+
+  it("ignores delayed results from a replaced incarnation and drops the notice on a client change", async () => {
+    await render();
+    const first = mocks.factory.mock.lastCall![0];
+    const unavailable = new RuntimeHttpError("GET", "/state", 503);
+    act(() => first.onError("state", unavailable));
+    expect(container.textContent).toBe("delayed");
+    let resolveOldRead!: () => void;
+    mocks.state.refreshAgentState.mockImplementationOnce(() => new Promise<void>((resolve) => { resolveOldRead = resolve; }));
+    const oldRead = first.resources.state.refresh();
+
+    await render({ incarnation: 2 });
+    expect(container.textContent).toBe("");
+    const second = mocks.factory.mock.lastCall![0];
+    act(() => second.onError("state", unavailable));
+    await act(async () => { resolveOldRead(); await oldRead; });
+    expect(container.textContent).toBe("delayed");
+
+    mocks.clientGeneration += 1;
+    await render({ incarnation: 2 });
+    act(() => {
+      first.onError("state", new RuntimeHttpError("GET", "/state", 403));
+      second.onError("state", unavailable);
+    });
+    expect(container.textContent).toBe("");
+    expect(rejected).not.toHaveBeenCalled();
   });
 });

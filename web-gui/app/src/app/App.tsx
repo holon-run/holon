@@ -324,7 +324,7 @@ export function App() {
     agentAccess.status !== "available",
     agentAccess.historyRead !== undefined,
   );
-  useSelectedAgentRefresh(
+  const stateRefreshDelayed = useSelectedAgentRefresh(
     route === "agent" ? agentAccess.agent : undefined,
     conversationSession.scopeKey,
     route === "agent" && agentAccess.status === "available",
@@ -1131,7 +1131,7 @@ export function App() {
                     model: conversationSession.model,
                     scopeKey: conversationSession.scopeKey,
                     backgroundAccessCheck: agentAccess.status === "revalidating",
-                    accessRefreshNotice: agentAccess.error
+                    accessRefreshNotice: agentAccess.error || stateRefreshDelayed
                       ? t("agentAccess.refreshDelayed") : undefined,
                     onRetryAccess: agentAccess.status === "error" ? agentAccess.retry : undefined,
                     location: conversationSession.location,
