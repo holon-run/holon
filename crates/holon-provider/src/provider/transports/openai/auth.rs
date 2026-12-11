@@ -478,21 +478,28 @@ pub(super) fn is_openai_codex_auth_status_error(error: &anyhow::Error) -> bool {
         })
 }
 
-fn codex_refresh_error(
+pub(super) fn codex_refresh_error(
     provider: &str,
     profile: &str,
     failure: CodexOAuthRefreshFailure,
 ) -> anyhow::Error {
+    // Rejected credentials are fail-fast auth errors; transient refresh-time
+    // transport conditions (discovery, network, malformed refresh response)
+    // are retryable so a single blip does not abort the whole turn.
     let kind = if failure.credentials_rejected() {
         ProviderFailureKind::AuthError
+    } else if failure.refresh_transport_transient() {
+        ProviderFailureKind::Connection
     } else {
         ProviderFailureKind::Unknown
     };
+    let disposition = if kind == ProviderFailureKind::Connection {
+        RetryDisposition::Retryable
+    } else {
+        RetryDisposition::FailFast
+    };
     crate::provider::provider_transport_error_with_code(
-        ProviderFailureClassification {
-            kind,
-            disposition: RetryDisposition::FailFast,
-        },
+        ProviderFailureClassification { kind, disposition },
         None,
         failure.status,
         Some(ProviderTransportDiagnostics {

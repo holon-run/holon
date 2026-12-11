@@ -429,6 +429,19 @@ impl CodexOAuthRefreshFailure {
         )
     }
 
+    /// Whether this failure is a transient refresh-time transport condition
+    /// (endpoint discovery, network transport, or malformed refresh response)
+    /// rather than a rejected credential. Transient conditions are retryable;
+    /// rejected credentials stay fail-fast.
+    pub fn refresh_transport_transient(&self) -> bool {
+        matches!(
+            self.kind,
+            CodexOAuthRefreshFailureKind::Discovery
+                | CodexOAuthRefreshFailureKind::Transport
+                | CodexOAuthRefreshFailureKind::InvalidResponse
+        )
+    }
+
     /// Only controlled labels belong in operator briefs, never upstream text.
     pub fn safe_summary(&self) -> String {
         let reason = match self.kind {

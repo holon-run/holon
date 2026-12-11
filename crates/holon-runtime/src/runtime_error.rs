@@ -387,7 +387,7 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
                 diagnostics,
                 &safe_context,
             ),
-            recovery_hint: provider_recovery_hint(kind),
+            recovery_hint: provider_recovery_hint(kind, diagnostics),
             safe_context,
             source_chain: merge_source_chains(provider_chain, source_chain),
         };
@@ -771,7 +771,7 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
                 attempt.transport_diagnostics.as_ref(),
                 &safe_context,
             ),
-            recovery_hint: provider_recovery_hint(kind),
+            recovery_hint: provider_recovery_hint(kind, attempt.transport_diagnostics.as_ref()),
             safe_context,
             source_chain: merge_source_chains(provider_chain, source_chain),
         };
@@ -949,11 +949,19 @@ fn provider_code_hint(code: &str) -> Option<&'static str> {
     }
 }
 
-fn provider_recovery_hint(kind: &str) -> Option<String> {
+fn provider_recovery_hint(
+    kind: &str,
+    diagnostics: Option<&crate::provider::ProviderTransportDiagnostics>,
+) -> Option<String> {
     match kind {
         "auth_error" => Some("check provider authentication and credentials; sign in again if OAuth credentials were rejected".into()),
         "rate_limited" => Some("retry after the provider rate limit resets".into()),
-        "timeout" | "connection" | "server_error" => Some("retry the provider request".into()),
+        "timeout" | "server_error" => Some("retry the provider request".into()),
+        "connection" if diagnostics.is_some_and(|d| d.stage == "oauth_refresh") => Some(
+            "the provider network or OAuth discovery endpoint is temporarily unavailable; retry the request later"
+                .into(),
+        ),
+        "connection" => Some("retry the provider request".into()),
         _ => None,
     }
 }
@@ -1105,6 +1113,56 @@ mod tests {
                 .contains("private-upstream-payload"));
             assert!(descriptor.recovery_hint.unwrap().contains("sign in again"));
         }
+    }
+
+    #[test]
+    fn oauth_refresh_transient_connection_failure_is_retryable_with_staged_hint() {
+        use crate::provider::{
+            provider_transport_error_with_code, ProviderFailureClassification, ProviderFailureKind,
+            ProviderTransportDiagnostics, RetryDisposition,
+        };
+
+        let diagnostics: ProviderTransportDiagnostics = serde_json::from_value(serde_json::json!({
+            "stage": "oauth_refresh",
+            "provider": "xai",
+            "source_chain": ["OAuth refresh failed: endpoint discovery failed (refresh_failed)"]
+        }))
+        .unwrap();
+        let error = provider_transport_error_with_code(
+            ProviderFailureClassification {
+                kind: ProviderFailureKind::Connection,
+                disposition: RetryDisposition::Retryable,
+            },
+            None,
+            None,
+            Some(diagnostics),
+            "xai Holon credential profile operator-oauth: OAuth refresh failed",
+        );
+        let descriptor = describe_runtime_error(&error);
+        assert_eq!(descriptor.domain, RuntimeErrorDomain::Provider);
+        assert_eq!(descriptor.code, "connection");
+        assert!(descriptor.retryable);
+        let hint = descriptor.recovery_hint.unwrap();
+        assert!(hint.contains("temporarily unavailable"));
+        // Transient and rejected refresh failures carry different guidance.
+        assert!(!hint.contains("sign in again"));
+
+        // Away from the refresh stage the generic connection guidance applies.
+        let plain = provider_transport_error_with_code(
+            ProviderFailureClassification {
+                kind: ProviderFailureKind::Connection,
+                disposition: RetryDisposition::Retryable,
+            },
+            None,
+            None,
+            None,
+            "connection failed",
+        );
+        let descriptor = describe_runtime_error(&plain);
+        assert_eq!(
+            descriptor.recovery_hint.as_deref(),
+            Some("retry the provider request")
+        );
     }
 
     #[test]
