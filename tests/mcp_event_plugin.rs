@@ -25,7 +25,7 @@ use futures_util::stream;
 use holon::config::{
     credential_store_path, persisted_config_path, save_credential_store_at,
     save_persisted_config_at, ConnectorBindingConfigFile, ConnectorConfigFile,
-    ConnectorInstanceConfigFile, ConnectorTransportConfigFile, CredentialKind,
+    ConnectorInstanceConfigFile, ConnectorTransportConfigFile, ControlAuthMode, CredentialKind,
     CredentialProfileFile, CredentialStoreFile, HolonConfigFile, McpEventBindingConfigFile,
     McpSessionScope, OAuthCredentialState,
 };
@@ -34,6 +34,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     convert::Infallible,
+    path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -44,6 +45,24 @@ use support::{spawn_server_with_config, TestConfigBuilder};
 use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
 
 const CONTROL_TOKEN: &str = "mcp-plugin-test-control-token";
+
+fn config_connector_command(home: &Path, base: &str) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_holon"));
+    command
+        .env_clear()
+        .env("HOLON_HOME", home)
+        .env("HOME", home)
+        .env("HOLON_MODEL", "openai/gpt-5.4")
+        .env(
+            "HOLON_HTTP_ADDR",
+            base.strip_prefix("http://").expect("local HTTP base"),
+        )
+        .env("HOLON_CONTROL_AUTH_MODE", "required")
+        .env("HOLON_CONTROL_TOKEN", CONTROL_TOKEN)
+        .args(["config", "connector"])
+        .kill_on_drop(true);
+    command
+}
 
 #[derive(Clone)]
 struct MockMcpState {
@@ -396,27 +415,31 @@ async fn spawn_mock_mcp(state: MockMcpState) -> Result<(String, JoinHandle<()>)>
     Ok((format!("http://{addr}"), handle))
 }
 
-#[test]
-fn operator_mcp_crud_and_invalid_edits_are_atomic() -> Result<()> {
-    let home = tempfile::tempdir()?;
-    let path = persisted_config_path(home.path());
+#[tokio::test]
+async fn operator_mcp_crud_and_invalid_edits_are_atomic() -> Result<()> {
+    let config = TestConfigBuilder::new()
+        .with_control_auth_mode(ControlAuthMode::Required)
+        .with_control_token(CONTROL_TOKEN)
+        .build();
+    let home = &config.config().home_dir;
+    let path = persisted_config_path(home);
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
     let run = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_holon"))
-            .env_clear()
-            .env("HOLON_HOME", home.path())
-            .env("HOME", home.path())
-            .args(["config", "mcp"])
-            .args(args)
-            .output()
+        let mut command = config_connector_command(home, &base);
+        command.args(args);
+        async move { command.output().await }
     };
-    let read = |args: &[&str]| -> Result<Value> {
-        let output = run(args)?;
-        anyhow::ensure!(output.status.success(), "MCP command failed: {args:?}");
-        Ok(serde_json::from_slice(&output.stdout)?)
+    let read = |args: &[&str]| {
+        let output = run(args);
+        async move {
+            let output = output.await?;
+            anyhow::ensure!(output.status.success(), "connector command failed");
+            Ok::<Value, anyhow::Error>(serde_json::from_slice(&output.stdout)?)
+        }
     };
 
-    read(&["add", "one", "--stdio", "mock-plugin"])?;
-    read(&["bind", "default", "one", "--tool", "echo"])?;
+    read(&["add", "one", "--stdio", "mock-plugin"]).await?;
+    read(&["bind", "default", "one", "--tool", "echo"]).await?;
     let before = std::fs::read(&path)?;
     for args in [
         &["add", "one", "--http", "file:///invalid"][..],
@@ -432,7 +455,7 @@ fn operator_mcp_crud_and_invalid_edits_are_atomic() -> Result<()> {
         &["unbind", "default", "one", "--tool", "missing"],
     ] {
         assert!(
-            !run(args)?.status.success(),
+            !run(args).await?.status.success(),
             "accepted invalid edit: {args:?}"
         );
         assert!(
@@ -441,15 +464,15 @@ fn operator_mcp_crud_and_invalid_edits_are_atomic() -> Result<()> {
         );
     }
 
-    read(&["disable", "one"])?;
-    let shown = read(&["show", "one"])?;
+    read(&["disable", "one"]).await?;
+    let shown = read(&["show", "one"]).await?;
     assert_eq!(shown["instance"]["enabled"], false);
     assert_eq!(shown["bindings"][0]["tools"], json!(["echo"]));
-    read(&["enable", "one"])?;
-    assert_eq!(read(&["show", "one"])?["instance"]["enabled"], true);
-    assert_eq!(read(&["remove", "one"])?["removed_bindings"], 1);
-    assert_eq!(read(&["list"])?["instances"], json!([]));
-    assert!(!run(&["show", "one"])?.status.success());
+    read(&["enable", "one"]).await?;
+    assert_eq!(read(&["show", "one"]).await?["instance"]["enabled"], true);
+    assert_eq!(read(&["remove", "one"]).await?["removed_bindings"], 1);
+    assert_eq!(read(&["list"]).await?["instances"], json!([]));
+    assert!(!run(&["show", "one"]).await?.status.success());
     Ok(())
 }
 
@@ -461,20 +484,20 @@ async fn operator_mcp_catalog_add_sync_and_remove() -> Result<()> {
         ..Default::default()
     };
     let (base, server) = spawn_mock_mcp(state).await?;
-    let home = tempfile::tempdir()?;
+    let config = TestConfigBuilder::new()
+        .with_control_auth_mode(ControlAuthMode::Required)
+        .with_control_token(CONTROL_TOKEN)
+        .build();
+    let home = &config.config().home_dir;
+    let (_host, control_base, _server) = spawn_server_with_config(config.config().clone()).await?;
     let run = |args: &[&str]| {
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_holon"));
-        command
-            .env_clear()
-            .env("HOLON_HOME", home.path())
-            .env("HOME", home.path())
-            .args(["config", "mcp"])
-            .args(args);
+        let mut command = config_connector_command(home, &control_base);
+        command.args(args);
         async move {
             let result = command.output().await?;
             anyhow::ensure!(
                 result.status.success(),
-                "config mcp failed: {}",
+                "config connector failed: {}",
                 String::from_utf8_lossy(&result.stderr)
             );
             Ok::<Value, anyhow::Error>(serde_json::from_slice(&result.stdout)?)
@@ -485,7 +508,7 @@ async fn operator_mcp_catalog_add_sync_and_remove() -> Result<()> {
         "catalog-test".into(),
         CredentialProfileFile::new(CredentialKind::BearerToken, token.into()),
     );
-    save_credential_store_at(&credential_store_path(home.path()), &store)?;
+    save_credential_store_at(&credential_store_path(home), &store)?;
     let url = format!("{base}/mcp");
     run(&[
         "add",
@@ -498,7 +521,7 @@ async fn operator_mcp_catalog_add_sync_and_remove() -> Result<()> {
         "catalog-test",
     ])
     .await?;
-    let catalog = home.path().join("connectors/catalog");
+    let catalog = home.join("connectors/catalog");
     let manifest: Value = serde_json::from_slice(&std::fs::read(catalog.join("manifest.json"))?)?;
     assert_eq!(manifest["events_state"], "complete");
     assert_eq!(manifest["events"].as_array().unwrap().len(), 2);
@@ -527,7 +550,7 @@ async fn operator_mcp_catalog_add_sync_and_remove() -> Result<()> {
     std::fs::write(&stale, b"{}")?;
     assert_eq!(run(&["sync"]).await?["instances"][0]["synced"], true);
     assert!(!stale.exists());
-    let legacy = home.path().join("mcp/catalog");
+    let legacy = home.join("mcp/catalog");
     std::fs::create_dir_all(&legacy)?;
     run(&["remove", "catalog"]).await?;
     assert!(!catalog.exists());
@@ -559,18 +582,14 @@ async fn operator_revoke_fences_already_running_poll_and_stream() -> Result<()> 
     ]);
     let (mock_base, mock_server) = spawn_mock_mcp(upstream.clone()).await?;
     let config = TestConfigBuilder::new()
+        .with_control_auth_mode(ControlAuthMode::Required)
         .with_control_token(CONTROL_TOKEN)
-        .build_retained();
-    let home = config.home_dir.clone();
+        .build();
+    let home = &config.config().home_dir;
+    let (host, base, server) = spawn_server_with_config(config.config().clone()).await?;
     let edit = |args: &[&str]| {
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_holon"));
-        command
-            .env_clear()
-            .env("HOLON_HOME", &home)
-            .env("HOME", &home)
-            .args(["config", "mcp"])
-            .args(args)
-            .kill_on_drop(true);
+        let mut command = config_connector_command(home, &base);
+        command.args(args);
         async move {
             let result = tokio::time::timeout(Duration::from_secs(10), command.output()).await??;
             anyhow::ensure!(
@@ -602,7 +621,6 @@ async fn operator_revoke_fences_already_running_poll_and_stream() -> Result<()> 
         "feishu.mentions",
     ];
     edit(&grant).await?;
-    let (host, base, server) = spawn_server_with_config(config).await?;
     host.mount_inbox().await?;
     let client = Client::new();
     let root = format!("{base}/api/control/agents/default");
@@ -708,7 +726,7 @@ async fn operator_revoke_fences_already_running_poll_and_stream() -> Result<()> 
     .await?;
     assert_eq!(entries["entries"].as_array().unwrap().len(), 0);
 
-    let tools = format!("{root}/mcp/connectors/hot/tools");
+    let tools = format!("{root}/connectors/hot/tools");
     for request in [
         client.get(&tools),
         client
@@ -834,9 +852,7 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
     // Cross-agent caller fails closed before any MCP call.
     let denied_caller = expect_json(
         client
-            .get(format!(
-                "{base}/api/control/agents/default/mcp/installations"
-            ))
+            .get(format!("{base}/api/control/agents/default/connectors"))
             .bearer_auth(CONTROL_TOKEN)
             .header("x-holon-caller-agent-id", "other-agent")
             .send()
@@ -849,9 +865,7 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
     // Listing granted instances returns sanitized metadata.
     let listed = expect_json(
         client
-            .get(format!(
-                "{base}/api/control/agents/default/mcp/installations"
-            ))
+            .get(format!("{base}/api/control/agents/default/connectors"))
             .bearer_auth(CONTROL_TOKEN)
             .send()
             .await?,
@@ -867,7 +881,7 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
     let denied_tool = expect_json(
         client
             .post(format!(
-                "{base}/api/control/agents/default/mcp/connectors/mock-http/tools/call"
+                "{base}/api/control/agents/default/connectors/mock-http/tools/call"
             ))
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({ "tool_name": "secret_tool" }))
@@ -884,7 +898,7 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
     let tools = expect_json(
         client
             .get(format!(
-                "{base}/api/control/agents/default/mcp/connectors/mock-http/tools"
+                "{base}/api/control/agents/default/connectors/mock-http/tools"
             ))
             .bearer_auth(CONTROL_TOKEN)
             .send()
@@ -902,7 +916,7 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
     let called = expect_json(
         client
             .post(format!(
-                "{base}/api/control/agents/default/mcp/connectors/mock-http/tools/call"
+                "{base}/api/control/agents/default/connectors/mock-http/tools/call"
             ))
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({ "tool_name": "echo", "arguments": { "hello": "world" } }))
@@ -932,6 +946,106 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
     host.shutdown().await?;
     server.abort();
     mock_server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn agent_can_bind_another_agents_connector_and_only_unbind_that_agent() -> Result<()> {
+    let upstream = MockMcpState::default();
+    upstream.poll_pages.lock().unwrap().push_back(json!({
+        "events": [{
+            "eventId": "delegated-event",
+            "name": "github.pr.checks",
+            "timestamp": "2026-12-03T12:00:00Z",
+            "data": {"repo": "example/example"},
+            "_meta": {"io.holon.inbox": {"summary": "Delegated connector event"}}
+        }],
+        "cursor": "delegated-cursor",
+        "hasMore": false,
+        "nextPollMs": 100
+    }));
+    let (upstream_base, upstream_server) = spawn_mock_mcp(upstream).await?;
+    let config = TestConfigBuilder::new()
+        .with_control_auth_mode(ControlAuthMode::Required)
+        .with_control_token(CONTROL_TOKEN)
+        .build();
+    let (host, base, server) = spawn_server_with_config(config.config().clone()).await?;
+    host.create_named_agent("worker-b", None).await?;
+    host.mount_inbox().await?;
+    let mut add = config_connector_command(&config.config().home_dir, &base);
+    add.args(["add", "ci", "--http", &format!("{upstream_base}/mcp")]);
+    let output = tokio::time::timeout(Duration::from_secs(10), add.output()).await??;
+    anyhow::ensure!(
+        output.status.success(),
+        "connector setup failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let client = Client::new();
+    let root = |agent: &str| format!("{base}/api/control/agents/{agent}");
+    let declared = |request: reqwest::RequestBuilder, caller: &str| {
+        request
+            .bearer_auth(CONTROL_TOKEN)
+            .header("x-holon-caller-agent-id", caller)
+    };
+    let binding = |agent: &str| format!("{}/connectors/ci/binding", root(agent));
+    for agent in ["default", "worker-b"] {
+        let bind = client.put(binding(agent)).json(&json!({
+            "tools": [],
+            "events": [{"event_name": "github.pr.checks", "allowed_delivery": ["poll"]}]
+        }));
+        expect_json(declared(bind, "default").send().await?, StatusCode::OK).await?;
+    }
+
+    let list = |agent: &str| declared(client.get(format!("{}/connectors", root(agent))), agent);
+    let listed = expect_json(list("worker-b").send().await?, StatusCode::OK).await?;
+    assert_eq!(listed["items"][0]["connector_id"], "ci");
+
+    let subscribe = |agent: &str| {
+        declared(
+            client
+                .post(format!("{}/inbox/subscriptions", root(agent)))
+                .json(&json!({
+                    "connector_id": "ci",
+                    "event_name": "github.pr.checks",
+                    "delivery": "poll",
+                    "arguments": {"repo": "example/example"}
+                })),
+            agent,
+        )
+    };
+    expect_json(subscribe("worker-b").send().await?, StatusCode::OK).await?;
+    let entries =
+        |agent: &str| declared(client.get(format!("{}/inbox/entries", root(agent))), agent);
+    let entry_id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let page = expect_json(entries("worker-b").send().await?, StatusCode::OK).await?;
+            if let Some(id) = page["entries"][0]["latest"]["entry"]["entry_id"].as_str() {
+                return Ok::<_, anyhow::Error>(id.to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    let ack = client
+        .post(format!("{}/inbox/ack", root("worker-b")))
+        .json(&json!({"entry_ids": [entry_id]}));
+    let ack = expect_json(declared(ack, "worker-b").send().await?, StatusCode::OK).await?;
+    assert_eq!(ack["acked_count"], 1);
+    let a_entries = expect_json(entries("default").send().await?, StatusCode::OK).await?;
+    assert_eq!(a_entries["entries"], json!([]));
+
+    let delete = client
+        .delete(binding("worker-b"))
+        .json(&json!({"tools": [], "events": []}));
+    expect_json(declared(delete, "default").send().await?, StatusCode::OK).await?;
+    let b_after = expect_json(list("worker-b").send().await?, StatusCode::OK).await?;
+    assert_eq!(b_after["items"], json!([]));
+    let a_after = expect_json(list("default").send().await?, StatusCode::OK).await?;
+    assert_eq!(a_after["items"][0]["connector_id"], "ci");
+    expect_json(subscribe("default").send().await?, StatusCode::OK).await?;
+    server.abort();
+    upstream_server.abort();
     Ok(())
 }
 
@@ -1440,7 +1554,7 @@ for line in sys.stdin:
     let called = expect_json(
         client
             .post(format!(
-                "{base}/api/control/agents/default/mcp/connectors/py-stdio/tools/call"
+                "{base}/api/control/agents/default/connectors/py-stdio/tools/call"
             ))
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({ "tool_name": "check_env" }))
@@ -1552,7 +1666,7 @@ for line in sys.stdin:
     let called = expect_json(
         client
             .post(format!(
-                "{base}/api/control/agents/default/mcp/connectors/py-fields/tools/call"
+                "{base}/api/control/agents/default/connectors/py-fields/tools/call"
             ))
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({ "tool_name": "check_fields" }))
@@ -1616,9 +1730,7 @@ async fn persisted_empty_mcp_config_overrides_startup_grants() -> Result<()> {
 
     let instances = expect_json(
         client
-            .get(format!(
-                "{base}/api/control/agents/default/mcp/installations"
-            ))
+            .get(format!("{base}/api/control/agents/default/connectors"))
             .bearer_auth(CONTROL_TOKEN)
             .send()
             .await?,
@@ -1629,7 +1741,7 @@ async fn persisted_empty_mcp_config_overrides_startup_grants() -> Result<()> {
 
     let denied = client
         .post(format!(
-            "{base}/api/control/agents/default/mcp/connectors/github-work/tools/call"
+            "{base}/api/control/agents/default/connectors/github-work/tools/call"
         ))
         .bearer_auth(CONTROL_TOKEN)
         .json(&json!({ "tool_name": "list_issues" }))
@@ -1973,7 +2085,7 @@ async fn mcp_stdio_session_pool_reuses_state_enforces_scope_and_evicts_on_stop()
     let eph1 = expect_json(
         client
             .post(format!(
-                "{base}/api/control/agents/default/mcp/connectors/ephemeral-stdio/tools/call"
+                "{base}/api/control/agents/default/connectors/ephemeral-stdio/tools/call"
             ))
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({ "tool_name": "bump" }))
@@ -1985,7 +2097,7 @@ async fn mcp_stdio_session_pool_reuses_state_enforces_scope_and_evicts_on_stop()
     let eph2 = expect_json(
         client
             .post(format!(
-                "{base}/api/control/agents/default/mcp/connectors/ephemeral-stdio/tools/call"
+                "{base}/api/control/agents/default/connectors/ephemeral-stdio/tools/call"
             ))
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({ "tool_name": "bump" }))
@@ -2192,7 +2304,7 @@ async fn mcp_session_pool_evicts_on_credential_rotation_exclusive_key_and_disabl
 
     let denied = client
         .post(format!(
-            "{base}/api/control/agents/default/mcp/connectors/pooled-b/tools/call"
+            "{base}/api/control/agents/default/connectors/pooled-b/tools/call"
         ))
         .bearer_auth(CONTROL_TOKEN)
         .json(&json!({ "tool_name": "bump" }))

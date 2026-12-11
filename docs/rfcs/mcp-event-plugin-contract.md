@@ -4,6 +4,7 @@ date: 2026-12-03
 status: draft
 issue:
   - 4772
+  - 5140
 ---
 
 # RFC: MCP Event Plugin Contract and UXC Embedded Host
@@ -340,6 +341,38 @@ ability to configure a local schema file. GraphQL calls require a grant for
 the named operation and accept structured variables, not raw selection
 overrides.
 Only MCP installations support inbox event subscriptions.
+
+---
+
+## HTTP Control-Plane Connector Surface (`#5140`)
+
+The connector model is exposed over the HTTP control plane with the same
+boundaries as the CLI (`/api/control/connectors` shared routes and
+`/api/control/agents/:id/connectors` per-agent routes; see the
+[HTTP control plane reference](../website/reference/http-control-plane.md)):
+
+- **One-shot path migration.** `GET /api/control/agents/:id/mcp/installations`,
+  `GET /api/control/agents/:id/mcp/connectors/:connector_id/tools`, and
+  `POST /api/control/agents/:id/mcp/connectors/:connector_id/tools/call` move
+  to connector-spelled paths with no compatibility aliases; retired paths fail
+  closed with `404` rather than deprecating gradually.
+- **Shared writes require trusted management admission.** Instance
+  ensure/delete, enable/disable, and shared sync require a trusted Unix
+  socket, a valid control token, or an authenticated session. Unauthenticated
+  loopback TCP is not sufficient. Reads, per-agent bindings, and per-agent
+  sync retain generic control admission.
+- **Caller identity is audit, not authentication.** The declared caller
+  (`x-holon-caller-agent-id` over HTTP) is recorded for audit and never
+  substitutes for admission or widens access.
+- **No deferred writes while the daemon is offline.** Connector configuration
+  writes commit synchronously; an unreachable daemon fails the request
+  immediately instead of queueing it for replay on the next start.
+- **Sync semantics.** `POST /api/control/connectors/sync` runs in the daemon
+  and returns per-instance results. A request without a connector selector
+  syncs all enabled instances. The optional `connector_id` restricts it to
+  one enabled instance. `POST /api/control/agents/:id/connectors/:connector_id/sync`
+  refreshes exactly one enabled connector already bound to that agent;
+  it never registers instances or creates bindings.
 
 ---
 

@@ -1,4 +1,6 @@
+use super::{config_connector_command, spawn_server_with_config, TestConfigBuilder, CONTROL_TOKEN};
 use anyhow::{ensure, Context, Result};
+use holon::config::ControlAuthMode;
 use serde_json::Value;
 use std::{fs, io::ErrorKind, path::Path};
 use tokio::process::Command;
@@ -20,24 +22,19 @@ async fn operator_stdio_mcp_managed_temp_dir_lifecycle() -> Result<()> {
     let node = String::from_utf8(node.stdout)?;
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mcp_event_plugin/stdio_temp_dir.cjs");
-    let home = tempfile::tempdir()?;
+    let config = TestConfigBuilder::new()
+        .with_control_auth_mode(ControlAuthMode::Required)
+        .with_control_token(CONTROL_TOKEN)
+        .build();
+    let home = &config.config().home_dir;
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
     let scratch = tempfile::tempdir()?;
     let probe_path = scratch.path().join("probe.json");
-    let inherited = scratch.path().join("inherited");
     let explicit = scratch.path().join("explicit");
-    fs::create_dir(&inherited)?;
     fs::create_dir(&explicit)?;
     let run = |args: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_holon"));
-        command
-            .env_clear()
-            .env("HOLON_HOME", home.path())
-            .env("HOME", home.path())
-            .env("TMPDIR", &inherited)
-            .env("TMP", &inherited)
-            .env("TEMP", &inherited)
-            .args(["config", "connector"])
-            .args(args);
+        let mut command = config_connector_command(home, &base);
+        command.args(args);
         async move {
             let result = command.output().await?;
             ensure!(
@@ -64,18 +61,14 @@ async fn operator_stdio_mcp_managed_temp_dir_lifecycle() -> Result<()> {
         ]
     };
 
-    assert!(!home.path().join("tmp").exists());
+    assert!(!home.join("tmp").exists());
     run(&add("managed")).await?;
-    let managed = home.path().join("tmp/connectors/managed");
+    let managed = home.join("tmp/connectors/managed");
     assert!(managed.is_dir());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for path in [
-            &managed,
-            managed.parent().unwrap(),
-            &home.path().join("tmp"),
-        ] {
+        for path in [&managed, managed.parent().unwrap(), &home.join("tmp")] {
             assert_eq!(fs::metadata(path)?.permissions().mode() & 0o7777, 0o700);
         }
     }
@@ -91,7 +84,7 @@ async fn operator_stdio_mcp_managed_temp_dir_lifecycle() -> Result<()> {
     // Catalog replacement itself is only supported on Linux and macOS.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let catalog = home.path().join("connectors/managed");
+        let catalog = home.join("connectors/managed");
         fs::write(catalog.join("old-catalog-marker"), "discard")?;
         fs::write(managed.join("saved-path"), "retain")?;
         run(&["sync", "managed"]).await?;
@@ -105,7 +98,7 @@ async fn operator_stdio_mcp_managed_temp_dir_lifecycle() -> Result<()> {
     let override_env = format!("{key}={}", explicit.display());
     args.extend(["--env", &override_env]);
     run(&args).await?;
-    let overridden = home.path().join("tmp/connectors/overridden");
+    let overridden = home.join("tmp/connectors/overridden");
     let probe = read_probe()?;
     assert_eq!(probe["tmpdir"], explicit.to_str().unwrap());
     if cfg!(windows) {

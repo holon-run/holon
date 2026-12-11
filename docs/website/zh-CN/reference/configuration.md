@@ -853,7 +853,7 @@ Holon 对 HTTP 端点实施会话超时控制与可选的 CSRF 跨站请求防�
 <a id="connectors"></a>
 ## 连接器
 
-连接器实例与按 Agent 划分的绑定配置在 `$HOLON_HOME/config.json` 的 `connectors` 下。请使用 `holon config connector`（别名 `config mcp`）进行管理，它使用 CLI 进程自身既有的本地配置访问权限，无论是否声明 Agent 调用方，且不经过 daemon 控制平面；读取时仍兼容既有的 `installations` 和 `grants` 键。设置会话池字段（`idle_ttl_secs`、`session_scope` 和 `exclusive_keys`）时可直接编辑配置文件。runtime 会在工具操作和订阅投递时重新校验绑定。MCP 操作流程见[接入 MCP 事件源与工具](/zh-CN/guides/connect-mcp-event-sources.md)。
+连接器实例与按 Agent 划分的绑定配置在 `$HOLON_HOME/config.json` 的 `connectors` 下。使用 `holon config connector`（别名 `config mcp`）通过运行中的 daemon 管理；读取时仍兼容既有的 `installations` 和 `grants` 键。会话池字段（`idle_ttl_secs`、`session_scope` 和 `exclusive_keys`）可通过 `add` 的对应参数配置。runtime 会在工具操作和订阅投递时重新校验绑定。MCP 操作流程见[接入 MCP 事件源与工具](/zh-CN/guides/connect-mcp-event-sources.md)。
 
 ### `connectors.instances.<id>`
 

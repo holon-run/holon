@@ -875,7 +875,7 @@ pub enum ConfigCommands {
         #[command(subcommand)]
         command: ConfigCredentialCommands,
     },
-    /// Manage connector instances and bindings in the local configuration.
+    /// Manage connector instances and bindings through the running daemon.
     ///
     /// JSON responses identify connectors by `connector_id`.
     #[command(visible_alias = "mcp")]
@@ -1050,7 +1050,7 @@ pub enum ConfigConnectorCommands {
         #[arg(long = "exclusive-key", value_name = "KEY", conflicts_with_all = ["openapi", "graphql", "jsonrpc"])]
         exclusive_keys: Vec<String>,
     },
-    /// Refresh local connector schemas outside the runtime session pool.
+    /// Ask the daemon to refresh connector schemas outside the session pool.
     Sync {
         connector_id: Option<String>,
     },

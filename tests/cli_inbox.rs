@@ -748,21 +748,21 @@ async fn mcp_list_tools_and_call_hit_expected_routes_with_caller_context() {
     assert_request(
         &requests[0],
         Method::GET,
-        "/api/control/agents/fixture-agent/mcp/installations",
+        "/api/control/agents/fixture-agent/connectors",
         Some(CALLER),
         None,
     );
     assert_request(
         &requests[1],
         Method::GET,
-        "/api/control/agents/fixture-agent/mcp/connectors/github-work/tools",
+        "/api/control/agents/fixture-agent/connectors/github-work/tools",
         Some(CALLER),
         None,
     );
     assert_request(
         &requests[2],
         Method::POST,
-        "/api/control/agents/fixture-agent/mcp/connectors/github-work/tools/call",
+        "/api/control/agents/fixture-agent/connectors/github-work/tools/call",
         Some(CALLER),
         Some(json!({
             "tool_name": "get_pr",
