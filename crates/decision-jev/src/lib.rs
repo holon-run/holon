@@ -433,28 +433,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_choice_to_select() {
-        let result = map_response(
-            JevResponse {
-                answers: BTreeMap::from([(
-                    "decision".into(),
-                    JevAnswer::Choice {
-                        choice: "candidate_0".into(),
-                        probabilities: BTreeMap::from([("candidate_0".into(), 0.9)]),
-                    },
-                )]),
-                provider_metadata: None,
-            },
-            &request(),
-            Duration::from_millis(4),
-        )
-        .expect("mapping");
-        assert!(matches!(result.outcome, DecisionOutcome::Select { .. }));
-        assert_eq!(result.provenance.provider, "jev");
-    }
-
-    #[test]
-    fn maps_selected_choice_probability_to_confidence() {
+    fn maps_choice_to_select_with_selected_confidence() {
         let result = map_response(
             JevResponse {
                 answers: BTreeMap::from([(
@@ -470,10 +449,16 @@ mod tests {
                 provider_metadata: None,
             },
             &request(),
-            Duration::ZERO,
+            Duration::from_millis(4),
         )
         .expect("mapping");
+        assert!(matches!(
+            &result.outcome,
+            DecisionOutcome::Select { value } if value == &serde_json::json!("greeting")
+        ));
+        // confidence is the selected candidate's probability, not the maximum.
         assert_eq!(result.confidence, Some(0.4));
+        assert_eq!(result.provenance.provider, "jev");
     }
 
     #[test]

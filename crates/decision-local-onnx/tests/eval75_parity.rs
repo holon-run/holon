@@ -13,6 +13,7 @@ use std::{fs, path::PathBuf, time::Duration};
 
 const QUESTION: &str = "判断：仅就展示的上下文，这条新输入是否承接该上下文（回应其内容/建议/问题，应绑定到上述工作项）？";
 
+#[ignore = "requires EVAL75_JSONL and local ONNX model"]
 #[test]
 fn eval75_rust_end_to_end() {
     let rows_path = match std::env::var("EVAL75_JSONL") {

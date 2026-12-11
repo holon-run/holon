@@ -388,13 +388,10 @@ mod tests {
     }
 
     #[test]
-    fn content_parser_rejects_empty_choices() {
+    fn content_parser_rejects_empty_choices_and_extracts_json_envelope() {
         let error = parse_content(r#"{"choices":[]}"#).expect_err("must fail");
         assert!(matches!(error, DecisionError::InvalidResponse(_)));
-    }
 
-    #[test]
-    fn content_parser_extracts_json_envelope() {
         let body = r#"{"choices":[{"message":{"content":"{\"schema_version\":\"1\"}"}}]}"#;
         assert_eq!(
             parse_content(body).expect("content"),

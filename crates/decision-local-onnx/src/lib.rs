@@ -585,15 +585,36 @@ mod tests {
         let tokenizer = directory.path().join(DEFAULT_TOKENIZER);
         fs::write(&model, b"model").expect("model");
         fs::write(&tokenizer, b"{}").expect("tokenizer");
-        let digest = format!("{:x}", Sha256::digest(b"model"));
+        // sha256("model"), hard-coded so this test no longer recomputes the
+        // production `verify_sha256` formula.
         let config = LocalOnnxConfig {
             model_dir: directory.path().into(),
             variant: "q4f16".into(),
             num_threads: 1,
-            checksum: Some(digest),
+            checksum: Some(
+                "9372c470eeadd5ecd9c3c74c2b3cb633f8e2f2fad799250a0f70d652b6b825e4".into(),
+            ),
         };
         let files = config.validate().expect("valid files");
         assert_eq!(files.model_path, model.canonicalize().expect("canonical"));
+        // No manifest file: validate falls back to `ModelManifest::default()`
+        // with the open-jev names (folded from the former
+        // `manifest_is_optional_and_defaults_to_open_jev_names`).
+        assert_eq!(
+            files.tokenizer_path,
+            tokenizer.canonicalize().expect("canonical")
+        );
+        assert_eq!(files.manifest.model, DEFAULT_MODEL);
+        assert_eq!(files.manifest.input_ids, "input_ids");
+
+        let mismatched = LocalOnnxConfig {
+            checksum: Some("deadbeef".into()),
+            ..config
+        };
+        assert!(matches!(
+            mismatched.validate(),
+            Err(LocalOnnxError::ChecksumMismatch { .. })
+        ));
     }
 
     #[test]
@@ -608,13 +629,6 @@ mod tests {
             config.validate(),
             Err(LocalOnnxError::InvalidConfig(message)) if message.contains("num_threads")
         ));
-    }
-
-    #[test]
-    fn manifest_is_optional_and_defaults_to_open_jev_names() {
-        let manifest = ModelManifest::default();
-        assert_eq!(manifest.model, DEFAULT_MODEL);
-        assert_eq!(manifest.input_ids, "input_ids");
     }
 
     #[test]
