@@ -1,4 +1,6 @@
+import http from "node:http";
 import type { Page } from "@playwright/test";
+import type { ConversationSummaryResponse } from "@holon/conversation-sdk";
 
 import { captureFailedPromptSends, createAgentReady, expect, test } from "./daemon-fixture";
 
@@ -8,6 +10,7 @@ const BOOTSTRAP_URL = /\/api\/(?:handshake|agents\/list)(?:\?|$)/;
 const IDENTITY_URL = /\/api\/control\/agents\/default\/detail(?:\?|$)/;
 const STATE_URL = /\/api\/agents\/default\/state(?:\?|$)/;
 const SESSION_URL = /\/api\/auth\/session\/me(?:\?|$)/;
+const PROMPT_URL = /\/api\/control\/agents\/default\/prompt(?:\?|$)/;
 
 interface CacheDaemon {
   baseUrl: string;
@@ -18,6 +21,182 @@ interface CacheDaemon {
 
 function conversationStatus(page: Page) {
   return page.evaluate(() => window.__HOLON_E2E__?.snapshot().conversationStatus?.kind);
+}
+
+// Only this case replaces the fixture's rejecting model provider. The prompt,
+// execution lifecycle, and committed history all come from the real daemon.
+const admissionTest = test.extend<{ completingProvider: string }>({
+  completingProvider: async ({}, use) => {
+    let sequence = 0;
+    const server = http.createServer((request, response) => {
+      request.resume();
+      const id = ++sequence;
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({
+        id: `resp_cache_first_${id}`,
+        status: "completed",
+        output: [{
+          id: `msg_cache_first_${id}`,
+          type: "message",
+          status: "completed",
+          role: "assistant",
+          content: [{ type: "output_text", text: "Cache-first seed completed." }],
+        }],
+        usage: { input_tokens: 1, output_tokens: 1 },
+      }));
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("seed provider port unavailable");
+      await use(`http://127.0.0.1:${address.port}/v1`);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  },
+});
+
+async function readJson<T>(daemon: CacheDaemon, path: string): Promise<T> {
+  const response = await daemon.api(path);
+  expect(response.status, `real daemon GET ${path}`).toBe(200);
+  return await response.json() as T;
+}
+
+function admissionIdentity(daemon: CacheDaemon) {
+  return Promise.all([
+    readJson<{ user_id: string; auth_method: string }>(daemon, "/auth/session/me")
+      .then(({ user_id, auth_method }) => ({ user_id, auth_method })),
+    readJson<{ identity: { agent_id: string; incarnation: number } }>(
+      daemon, "/control/agents/default/detail",
+    ).then(({ identity }) => ({ agentId: identity.agent_id, incarnation: identity.incarnation })),
+  ]);
+}
+
+function historyScope(summary: ConversationSummaryResponse) {
+  return [summary.runtime_id, summary.event_log_epoch, summary.visibility_scope_id];
+}
+
+function completedOperatorTurn(summary: ConversationSummaryResponse, messageId: string) {
+  return summary.turns.find((turn) =>
+    turn.execution.kind === "terminal" && turn.execution.outcome === "completed" &&
+    turn.brief_ids.length > 0 && !turn.content_deleted && turn.presentation_class === "operator" &&
+    turn.inputs.some((input) =>
+      input.message_id === messageId && input.presentation_class === "operator" && !input.interjected &&
+      (input.preview === MARKER || (input.preview.startsWith("{") && JSON.parse(input.preview).text === MARKER))));
+}
+
+function readPersistedSummary(page: Page, remoteKey: string, agentId: string) {
+  return page.evaluate(async ({ remoteKey, agentId }) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open("holon-webgui-cache");
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    try {
+      if (!db.objectStoreNames.contains("snapshots")) return null;
+      return await new Promise<ConversationSummaryResponse | null>((resolve, reject) => {
+        const request = db.transaction("snapshots", "readonly").objectStore("snapshots").get([remoteKey, agentId]);
+        request.onsuccess = () => resolve(request.result?.summary ?? null);
+        request.onerror = () => reject(request.error);
+      });
+    } finally {
+      db.close();
+    }
+  }, { remoteKey, agentId });
+}
+
+async function seedCommittedOperatorMessage(page: Page, daemon: CacheDaemon) {
+  await page.addInitScript((token) => {
+    sessionStorage.setItem("holon.webGui.activeRuntimeConnection.v1", JSON.stringify({
+      mode: "local", token,
+    }));
+  }, daemon.token);
+  await page.goto(`${daemon.baseUrl}/agents/default/conversation`);
+  const composer = page.locator(".composer textarea");
+  await expect(composer).toBeEnabled();
+  await expect.poll(() => conversationStatus(page)).toBe("ready");
+  await expect.poll(async () => (
+    await readJson<{ agent: { agent: { current_run_id: string | null; pending: number } } }>(
+      daemon, "/agents/default/state",
+    )).agent.agent, { message: "agent must be idle before sending the seed" })
+    .toMatchObject({ current_run_id: null, pending: 0 });
+
+  const identity = await admissionIdentity(daemon);
+  const [user, agent] = identity;
+  expect(user.user_id).toBeTruthy();
+  expect(user.auth_method).toBeTruthy();
+  expect(agent).toEqual({ agentId: "default", incarnation: expect.any(Number) });
+  const readHistory = () => readJson<ConversationSummaryResponse>(daemon, "/agents/default/conversation?limit=30");
+  const scope = historyScope(await readHistory());
+
+  await composer.fill(MARKER);
+  const [sent] = await Promise.all([
+    page.waitForResponse((response) =>
+      PROMPT_URL.test(response.url()) && response.request().method() === "POST"),
+    page.locator(".composer .send-button").click(),
+  ]);
+  expect(sent.status()).toBe(200);
+  expect(sent.request().postDataJSON()).toMatchObject({ text: MARKER, expected_incarnation: agent.incarnation });
+  const { message_id: messageId } = await sent.json() as { message_id: string };
+  expect(messageId).toBeTruthy();
+
+  const readCommittedTurnId = async () => {
+    const summary = await readHistory();
+    expect(historyScope(summary), "same daemon conversation scope").toEqual(scope);
+    return completedOperatorTurn(summary, messageId)?.turn_id;
+  };
+  let turnId: string | undefined;
+  await expect.poll(async () => {
+    turnId = await readCommittedTurnId();
+    return turnId;
+  }, { message: "operator seed must complete in daemon history" }).toEqual(expect.any(String));
+
+  const row = page.locator(`[data-turn-id=${JSON.stringify(turnId)}]`);
+  const anchor = JSON.stringify(`input:${messageId}`);
+  const bubble = row.locator(`.conversation-input-line[data-conversation-anchor=${anchor}]`);
+  const body = bubble.getByText(MARKER, { exact: true });
+
+  // Read only the persistent partition for the confirmed local user and agent generation.
+  const remoteKey = `local#${JSON.stringify([user.auth_method, user.user_id])}#incarnation:${agent.incarnation}`;
+  await expect.poll(async () => {
+    const summary = await readPersistedSummary(page, remoteKey, agent.agentId);
+    return summary && completedOperatorTurn(summary, messageId)?.turn_id === turnId
+      ? historyScope(summary) : null;
+  }, { message: "identity-scoped snapshot must persist the completed operator input" }).toEqual(scope);
+  expect(await admissionIdentity(daemon)).toEqual(identity);
+  await expect(body, "committed operator body is visible without expanding details").toBeVisible();
+
+  const observe = async () => ({
+    projection: await page.evaluate(() => window.__HOLON_E2E__?.conversation("default")),
+    rowCount: await row.count(),
+    bubbleCount: await bubble.count(),
+    bodyVisible: await body.isVisible(),
+  });
+  const before = await observe();
+  return {
+    body,
+    async attachRetentionEvidence() {
+      // Keep authority and DOM evidence distinct; a failed read is not proof of DOM clearing.
+      const [afterIdentity, afterTurn, after] = await Promise.allSettled([
+        admissionIdentity(daemon), readCommittedTurnId(), observe(),
+      ]);
+      await test.info().attach("committed-operator-retention", {
+        contentType: "application/json",
+        body: JSON.stringify({
+          messageId, turnId, before, after,
+          identity: afterIdentity.status === "fulfilled"
+            ? JSON.stringify(afterIdentity.value) === JSON.stringify(identity) ? "same" : "changed"
+            : String(afterIdentity.reason),
+          history: afterTurn.status === "fulfilled" ? afterTurn.value ?? "input missing or replaced"
+            : String(afterTurn.reason),
+        }),
+      });
+    },
+  };
 }
 
 async function warmPersistentCache(page: Page, daemon: CacheDaemon): Promise<void> {
@@ -234,12 +413,16 @@ test("reload keeps private caches hidden until session confirmation even while b
   }
 });
 
-test("verified admission survives transient background state failures but not identity denial", async ({
-  daemonFactory, page,
+admissionTest("verified admission survives transient background state failures but not identity denial", async ({
+  daemonFactory, page, completingProvider,
 }) => {
   test.setTimeout(60_000);
-  const daemon = await daemonFactory({ webDist: "dist-e2e" });
-  await warmPersistentCache(page, daemon);
+  const daemon = await daemonFactory({
+    webDist: "dist-e2e",
+    env: { HOLON_OPENAI_BASE_URL: completingProvider },
+  });
+  const seed = await test.step("prepare a committed operator message and its persisted snapshot",
+    () => seedCommittedOperatorMessage(page, daemon));
   let failures = 0;
   await page.route(STATE_URL, async (route) => {
     failures++;
@@ -257,7 +440,12 @@ test("verified admission survives transient background state failures but not id
     await expect(delayed).toBeVisible({ timeout: 15_000 });
     await expect(page.locator(".composer textarea")).toBeEnabled();
     await expect(page.getByText("Access could not be verified", { exact: false })).toHaveCount(0);
-    await expect(page.locator(".message-list")).toContainText(MARKER);
+    try {
+      await expect(seed.body).toBeVisible();
+    } catch (error) {
+      await seed.attachRetentionEvidence();
+      throw error;
+    }
 
     const recovered = page.waitForResponse(
       (response) => STATE_URL.test(response.url()) && response.status() === 200,
@@ -268,6 +456,7 @@ test("verified admission survives transient background state failures but not id
     await expect(delayed).toHaveCount(0, { timeout: 15_000 });
     await expect(page.locator(".composer textarea")).toBeEnabled();
     await expect.poll(() => conversationStatus(page)).toBe("ready");
+    await expect(seed.body).toBeVisible();
 
     let denials = 0;
     await page.route(IDENTITY_URL, async (route) => {
