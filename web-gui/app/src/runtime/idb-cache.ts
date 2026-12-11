@@ -22,9 +22,12 @@ const SNAPSHOTS_STORE = "snapshots";
 const AGENT_PRESENTATIONS_STORE = "agentPresentations";
 // Keep in sync with the SDK readCache limit (1500ms in
 // packages/conversation-sdk/src/controller.ts): open and transaction budgets
-// match the bound the session controller already applies to cache reads, so a
-// slow IndexedDB never blocks network recovery.
+// Bound each IndexedDB stage independently. The snapshot adapter's outer
+// budget below covers the stages that can run in sequence.
 const CACHE_TIMEOUT_MS = 1500;
+const SNAPSHOT_OPEN_ATTEMPTS = 2;
+// Allow two opens (one retry after a timeout), one transaction, and decode.
+export const SNAPSHOT_CACHE_READ_TIMEOUT_MS = (SNAPSHOT_OPEN_ATTEMPTS + 1) * CACHE_TIMEOUT_MS + 500;
 export const CONVERSATION_CACHE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 export const CONVERSATION_CACHE_MAX_BYTES = 20 * 1024 * 1024;
 export const CONVERSATION_CACHE_MAX_ENTRIES = 500;
@@ -63,34 +66,43 @@ export interface CachedConversationSnapshot {
   cachedAt: number;
 }
 
-let dbPromise: Promise<IDBDatabase | null> | null = null;
+type OpenResult =
+  | { db: IDBDatabase }
+  | { db: null; reason: "timeout" | "unavailable" };
+let dbPromise: Promise<OpenResult> | null = null;
 let database: IDBDatabase | null = null;
 
-function openDB(): Promise<IDBDatabase | null> {
+async function openDB(): Promise<IDBDatabase | null> {
+  return (await openDatabase()).db;
+}
+
+function openDatabase(): Promise<OpenResult> {
   if (dbPromise) return dbPromise;
 
-  const attempt = new Promise<IDBDatabase | null>((resolve) => {
+  const attempt = new Promise<OpenResult>((resolve) => {
     if (typeof indexedDB === "undefined") {
-      resolve(null);
+      resolve({ db: null, reason: "unavailable" });
       return;
     }
     let settled = false;
-    const finish = (db: IDBDatabase | null) => {
+    const finish = (result: OpenResult) => {
+      const { db } = result;
       if (settled) { db?.close(); return; }
       settled = true;
       database = db;
       clearTimeout(timer);
-      resolve(db);
+      resolve(result);
     };
-    const timer = setTimeout(() => finish(null), CACHE_TIMEOUT_MS);
+    const unavailable = () => finish({ db: null, reason: "unavailable" });
+    const timer = setTimeout(() => finish({ db: null, reason: "timeout" }), CACHE_TIMEOUT_MS);
     let request: IDBOpenDBRequest;
     try {
       request = indexedDB.open(DB_NAME, DB_VERSION);
     } catch {
-      finish(null);
+      unavailable();
       return;
     }
-    request.onblocked = () => finish(null);
+    request.onblocked = unavailable;
     request.onupgradeneeded = (event) => {
       const db = request.result;
       // Retire snapshots/briefs written before authenticated cache namespaces.
@@ -122,16 +134,16 @@ function openDB(): Promise<IDBDatabase | null> {
     request.onsuccess = () => {
       const db = request.result;
       db.onversionchange = () => { db.close(); database = null; dbPromise = null; };
-      finish(db);
+      finish({ db });
     };
-    request.onerror = () => finish(null);
+    request.onerror = unavailable;
   });
   // A failed attempt (timeout, error, blocked upgrade) must not disable this
   // page's cache permanently: drop the memoized promise once it resolves to
   // null so the next cache operation retries the open. A success that arrives
   // after the attempt already gave up is closed by finish().
   dbPromise = attempt;
-  void attempt.then((db) => {
+  void attempt.then(({ db }) => {
     if (!db && dbPromise === attempt) dbPromise = null;
   });
 
@@ -143,10 +155,12 @@ function runRequest<T>(
   storeName: string,
   mode: IDBTransactionMode,
   fn: (store: IDBObjectStore) => IDBRequest,
+  onTimeout?: () => void,
 ): Promise<T | undefined> {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, mode);
     const timer = setTimeout(() => {
+      onTimeout?.();
       try { tx.abort(); } catch { /* already finished */ }
       resolve(undefined);
     }, CACHE_TIMEOUT_MS);
@@ -314,21 +328,40 @@ export async function cachePutConversationSnapshot(
   }
 }
 
+export type SnapshotStorageTrace = (
+  stage: "open" | "transaction",
+  start: number,
+  outcome: string,
+) => void;
+
 export async function cacheGetConversationSnapshot(
   remoteKey: string,
   agentId: string,
+  trace?: SnapshotStorageTrace,
 ): Promise<CachedConversationSnapshot | undefined> {
-  const db = await openDB();
+  let db: IDBDatabase | null = null;
+  for (let attempt = 0; attempt < SNAPSHOT_OPEN_ATTEMPTS; attempt += 1) {
+    const openStart = trace ? performance.now() : 0;
+    const result = await openDatabase();
+    trace?.("open", openStart, result.db === null ? result.reason : "ready");
+    db = result.db;
+    if (result.db !== null || result.reason !== "timeout") break;
+  }
   if (!db) return undefined;
+  const transactionStart = trace ? performance.now() : 0;
+  let timedOut = false;
   try {
     const entry = await runRequest<CachedConversationSnapshot>(
       db,
       SNAPSHOTS_STORE,
       "readonly",
       (store) => store.get([remoteKey, agentId]),
+      () => { timedOut = true; },
     );
+    trace?.("transaction", transactionStart, timedOut ? "timeout" : entry === undefined ? "miss" : "read");
     return entry && Date.now() - entry.cachedAt <= CONVERSATION_CACHE_MAX_AGE_MS ? entry : undefined;
   } catch {
+    trace?.("transaction", transactionStart, "error");
     return undefined;
   }
 }
