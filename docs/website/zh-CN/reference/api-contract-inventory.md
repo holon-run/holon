@@ -291,6 +291,7 @@ SSE 连接，而不是跨越隐藏的间隙继续；客户端从每个 agent 最
 | 方法 | 路径 | 请求体 | 成功响应 | 稳定性 | 备注 |
 |--------|------|--------------|------------------|-----------|-------|
 | `POST` | `/api/control/agents/:agent_id/workspace/attach` | `{ path, authority_class? }` | `{ ok, agent_id, workspace_id, workspace_anchor }` | 候选稳定 | `path` 会转换为工作区条目。 |
+| `GET` | `/api/control/workspaces` | 无 | `WorkspaceListResponse` | 候选稳定 | 要求控制面授权。声明了调用方 Agent 时只能列出自身绑定；未声明时须选择 `?agent=<id>` 或 `?all=true`。全量清单包含未绑定条目，不标记活动工作区。 |
 | `POST` | `/api/control/workspaces/repair` | `{ path }`（绝对路径） | `WorkspaceRepairResponse` | 实验性 | 要求控制面授权。返回 `repaired`、`unchanged` 或 `blocked`；只有 `repaired` 会修改一条登记。不绑定工作区，也不切换任何 agent 的工作区。 |
 | `POST` | `/api/control/agents/:agent_id/workspace/exit` | `{ authority_class? }` | `{ ok, agent_id }` | 候选稳定 | 让 agent 回到默认工作区行为。 |
 | `POST` | `/api/control/agents/:agent_id/workspace/detach` | `{ workspace_id, authority_class? }` | `{ ok, agent_id, workspace_id }` | 候选稳定 | 使用前会去除 `workspace_id` 两端空白。 |

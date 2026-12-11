@@ -32,6 +32,19 @@ order: 30
 
 ## Workspace 命令
 
+### 列表（list）
+
+`holon workspace list [--agent <id> | --all]` 读取 daemon 的工作区登记，
+不更改绑定或活动投影。
+
+- 有当前调用方 Agent 时，省略选项会列出自身的有效绑定，并标记其活动工作区。
+  没有当前调用方 Agent 时，须显式选择视图。
+- `--agent <id>` 列出指定 Agent 的绑定及其活动工作区。
+- `--all` 列出全部登记，每条只出现一次，包括未绑定的工作区。没有全局活动工作区。
+
+选项只选择视图，不改变调用方身份。控制面读取权限仍然适用；越权或指定了未知
+Agent 时不会退回全局视图。列表查询既不授予工作区访问权限，也不依赖记忆索引。
+
 ### 附加（attach）
 
 `holon workspace attach [--agent <id>] <path>`

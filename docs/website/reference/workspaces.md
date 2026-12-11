@@ -35,6 +35,22 @@ See [Workspaces](/concepts/workspaces.md) for the scope distinction.
 
 ## Workspace Commands
 
+### List
+
+`holon workspace list [--agent <id> | --all]` reads the daemon's workspace
+registry without changing any binding or projection.
+
+- In agent mode, omitting both options lists the caller's effective bindings
+  and marks its active workspace. Without an ambient agent, choose a view
+  explicitly.
+- `--agent <id>` shows the specified agent's bindings and active workspace.
+- `--all` shows each visible registration once, including unbound workspaces.
+  There is no global active workspace.
+
+The options select a view, not a caller identity. Control-plane read permissions
+still apply; an unauthorized or unknown target never falls back to the global
+view. Listing neither grants workspace access nor depends on the memory index.
+
 ### Attach
 
 `holon workspace attach [--agent <id>] <path>`

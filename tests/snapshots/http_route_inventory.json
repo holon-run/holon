@@ -1719,6 +1719,33 @@
   },
   {
     "method": "get",
+    "path": "/api/control/workspaces",
+    "handler": "list_workspaces",
+    "operation_id": "listWorkspaces",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "all",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/desktop/capabilities",
     "handler": "capabilities",
     "operation_id": "desktopCapabilities",

@@ -2813,6 +2813,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/workspaces": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List registered workspaces
+         * @description Read the caller's own workspace bindings, an explicitly selected agent's bindings, or the complete registry. A declared agent caller may only read its own bindings. Without a declared caller, select exactly one of agent or all=true.
+         */
+        get: operations["listWorkspaces"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/workspaces/repair": {
         parameters: {
             query?: never;
@@ -10942,6 +10962,17 @@ export interface components {
         };
         /** @enum {string} */
         WorkspaceAccessMode: "shared_read" | "exclusive_write";
+        /** WorkspaceListResponse */
+        WorkspaceListResponse: {
+            agent_id?: string | null;
+            workspaces: {
+                active: boolean;
+                repo_name?: string | null;
+                workspace_alias?: string | null;
+                workspace_anchor: string;
+                workspace_id: string;
+            }[];
+        };
         /** @enum {string} */
         WorkspaceProjectionKind: "canonical_root" | "git_worktree_root";
         /**
@@ -17341,6 +17372,49 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listWorkspaces: {
+        parameters: {
+            query?: {
+                /** @description Exact agent ID whose bindings to list. Cannot be combined with all=true. */
+                agent?: string;
+                /** @description Set to true to list the entire registry, including unbound workspaces, without an active workspace. Requires operator access and cannot be combined with agent. */
+                all?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceListResponse"];
                 };
             };
             /** @description Client error JSON response. */

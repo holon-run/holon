@@ -19,7 +19,7 @@ use clap::ValueEnum;
 use holon::{
     client::{
         local_config::LocalConfigClient, normalize_control_base_url,
-        wire::RuntimeProviderHeaderUpdate, LocalClient, LocalHttpError,
+        wire::RuntimeProviderHeaderUpdate, LocalClient, LocalHttpError, WorkspaceListView,
     },
     config::{
         built_in_provider_default_config, config_schema, credential_store_path, default_holon_home,
@@ -7535,6 +7535,12 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
             }
             Ok(())
         }
+        WorkspaceCommands::List { agent, all } => {
+            let caller = cli_invocation_context()?.map(|context| context.caller_agent_id);
+            let view = workspace_list_view(agent.as_deref(), all, caller.as_deref())?;
+            let client = client.with_caller_agent_id(caller)?;
+            print_json(&serde_json::to_value(client.list_workspaces(view).await?)?)
+        }
         WorkspaceCommands::Attach { agent, path } => {
             let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
             print_json(&serde_json::to_value(
@@ -7584,6 +7590,39 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
             )?)
         }
     }
+}
+
+fn workspace_list_view<'a>(
+    agent: Option<&'a str>,
+    all: bool,
+    caller: Option<&str>,
+) -> Result<WorkspaceListView<'a>> {
+    match (agent, all) {
+        (Some(_), true) => anyhow::bail!("--agent and --all are mutually exclusive"),
+        (Some(agent), false) => Ok(WorkspaceListView::Agent(agent)),
+        (None, true) => Ok(WorkspaceListView::All),
+        (None, false) if caller.is_some() => Ok(WorkspaceListView::Caller),
+        (None, false) => anyhow::bail!("no current agent; choose --agent <ID> or --all"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn workspace_list_requires_an_explicit_view_without_a_caller() {
+    let error = workspace_list_view(None, false, None).unwrap_err();
+    assert!(error.to_string().contains("choose --agent <ID> or --all"));
+    assert!(matches!(
+        workspace_list_view(None, false, Some("a")).unwrap(),
+        WorkspaceListView::Caller
+    ));
+    assert!(matches!(
+        workspace_list_view(Some("b"), false, Some("a")).unwrap(),
+        WorkspaceListView::Agent("b")
+    ));
+    assert!(matches!(
+        workspace_list_view(None, true, None).unwrap(),
+        WorkspaceListView::All
+    ));
 }
 
 async fn handle_task_command(config: &AppConfig, command: TaskCommands) -> Result<()> {

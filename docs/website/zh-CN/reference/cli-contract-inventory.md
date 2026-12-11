@@ -196,6 +196,7 @@ CLI 只通过 Unix socket 或回环 HTTP 发送凭据材料。
 | 命令 | 参数 | 选项 | 输出 | 初始稳定性 | 备注 |
 |---|---|---|---|---:|---|
 | `holon workspace attach` | `<PATH>` | `--agent <AGENT>` | JSON attach 响应 | `stable` 候选 | Workspace 身份/投影契约是运行时稳定性的核心。 |
+| `holon workspace list` | 无 | `--agent <AGENT>` 或 `--all` | JSON 工作区清单 | `stable` 候选 | 默认列出当前调用方 Agent 的绑定；operator 模式下须显式选择视图。 |
 | `holon workspace repair` | `<PATH>` | 无 | JSON `WorkspaceRepairResponse` | `experimental` | 仅供 operator 修复一条现有登记；相对路径以 CLI 的工作目录为准。不绑定或切换工作区。`blocked` 会输出诊断并以退出码 1 结束。 |
 | `holon workspace exit` | none | `--agent <AGENT>` | JSON exit 响应 | `stable` 候选 | 应与 workspace 绑定 RFC 对齐。 |
 | `holon workspace detach` | `<WORKSPACE_ID>` | `--agent <AGENT>` | JSON detach 响应 | `stable` 候选 | `WORKSPACE_ID` 的稳定性属于 API/运行时清册。 |
