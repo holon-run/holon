@@ -1,23 +1,43 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, test } from "./daemon-fixture";
 
 test("Markdown App URLs open real authenticated static apps without file resolution", async ({ daemonFactory, page, context }) => {
   test.setTimeout(60_000);
   const daemon = await daemonFactory({ webDist: "dist" });
-  const workspace = `agent_home:${daemon.agentId}`;
-  const info = await daemon.api(`/workspaces/${workspace}/files`).then((response) => response.json());
+  const agentHome = path.join(daemon.home, "agents", daemon.agentId);
+  // The daemon accepts creation before background provisioning finishes.
+  await expect.poll(async () => (await stat(agentHome, { throwIfNoEntry: false }))?.isDirectory() ?? false, {
+    message: "The daemon must create the fixture AgentHome before files are seeded",
+  }).toBe(true);
   const appId = "markdown-links";
-  const appDir = path.join(info.absolute_path, "apps", appId);
+  const appDir = path.join(agentHome, "apps", appId);
   await mkdir(appDir, { recursive: true });
   await writeFile(path.join(appDir, "manifest.json"), JSON.stringify({ id: appId, name: "Markdown links", version: "1", entry: "index.html" }));
   await writeFile(path.join(appDir, "index.html"), "<!doctype html><title>App navigation fixture</title><h1>Real App destination</h1>");
   const app = `/apps/${daemon.agentId}/${appId}/?mode=audition#sample`;
-  await writeFile(path.join(info.absolute_path, "app-links.md"), `[Open App](${app} "Audition")\n\n[Reference][app]\n\n[app]: ${app}\n\n${app}，结束。\n\n\`${app}\`\n\n\`\`\`\n${app}\n\`\`\``);
-  const resolution = await daemon.api("/file-references/resolve", { method: "POST", body: JSON.stringify({ references: [{ type: "workspace_uri", workspace_uri: `workspace://${workspace}/app-links.md` }] }) }).then((response) => response.json());
-  expect(resolution.results[0].status).toBe("resolved");
-  const root = resolution.results[0].location.execution_root_id;
+  const markdownDir = path.join(daemon.home, "markdown-workspace");
+  await mkdir(markdownDir);
+  await writeFile(path.join(markdownDir, "app-links.md"), `[Open App](${app} "Audition")\n\n[Reference][app]\n\n[app]: ${app}\n\n${app}，结束。\n\n\`${app}\`\n\n\`\`\`\n${app}\n\`\`\``);
+  // App assets live in AgentHome; the file browser reads a registered workspace.
+  const attached = await daemon.api(`/control/agents/${daemon.agentId}/workspace/attach`, {
+    method: "POST",
+    body: JSON.stringify({ path: markdownDir, authority_class: "operator_instruction" }),
+  });
+  expect(attached.status, `Attach the Markdown workspace: ${await attached.clone().text()}`).toBe(200);
+  const { workspace_id: workspace } = await attached.json();
+  expect(workspace).toEqual(expect.any(String));
+  const directory = await daemon.api(`/workspaces/${workspace}/files`);
+  expect(directory.status, `Directory GET for the attached Markdown workspace: ${await directory.clone().text()}`).toBe(200);
+  const listing = await directory.json();
+  expect(listing).toMatchObject({
+    type: "directory",
+    workspace_id: workspace,
+    execution_root_id: expect.any(String),
+    entries: expect.arrayContaining([expect.objectContaining({ name: "app-links.md", type: "file" })]),
+  });
+  const root = listing.execution_root_id;
   let resolverRequests = 0;
   let appRequests = 0;
   page.on("request", (request) => {
