@@ -424,6 +424,53 @@ async fn bind_migrates_config_and_unbind_invalidates_only_affected_indexes() -> 
     Ok(())
 }
 
+#[tokio::test]
+async fn connector_bind_cli_keeps_exact_grant_on_invalid_argument_values() -> Result<()> {
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
+    edit(home, &base, &["add", "demo", "--mcp-stdio", "printf"]).await?;
+    let binding = [
+        "bind",
+        "--agent",
+        "events",
+        "--connector",
+        "demo",
+        "--event",
+        "changed",
+        "--allow-arg",
+    ];
+    edit(
+        home,
+        &base,
+        &[binding.as_slice(), &["repo=demo?literal"]].concat(),
+    )
+    .await?;
+    let path = home.join("config.json");
+    let before = fs::read(&path)?;
+    let persisted: Value = serde_json::from_slice(&before)?;
+    assert_eq!(
+        persisted["connectors"]["bindings"][0]["events"][0]["allowed_arguments"]["repo"],
+        "demo?literal"
+    );
+
+    for (arg, reason) in [
+        ("repo=*", "must not contain '*'"),
+        ("repo=", "must not be an empty string"),
+        ("repo={}", "must not be an empty object"),
+        ("repo=[]", "must not be an empty array"),
+        ("repo=null", "must not be null"),
+    ] {
+        let command = [&["config", "connector"][..], &binding, &[arg]].concat();
+        let output = cli(home, &command, Some(Control::Authenticated(&base))).await?;
+        assert!(!output.status.success());
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains("repo") && message.contains(reason));
+        assert_eq!(fs::read(&path)?, before);
+    }
+    Ok(())
+}
+
 fn fixture_config() -> Result<TestConfig> {
     let config = TestConfigBuilder::new()
         .with_control_auth_mode(ControlAuthMode::Required)

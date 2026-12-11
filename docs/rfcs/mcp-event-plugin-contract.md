@@ -129,8 +129,8 @@ local HTTP:
    - An argument schema of `"type": "string"` for `repo` is **not** permission
      to subscribe to arbitrary repositories.
    - A grant for `repo = "holon-run/holon"` admits `{ "repo": "holon-run/holon" }`
-     and rejects `{ "repo": "other/repo" }`, wildcards, or omitted required
-     scopes.
+     and fails closed on a different value (including `"*"` in place of the
+     exact value) or a missing key. Subscription matching never expands wildcards.
    - Exact-agent and wildcard-agent grants are additive. A delivery mode is
      allowed only if one applicable grant allows both the supplied arguments
      and that mode; grant order does not affect authorization.
@@ -313,8 +313,11 @@ validation.
   them on the host without publishing them to agents, and keeps secret
   values out of credential diagnostics. For schema-based HTTP connectors,
   credentialed dispatch is same-origin and does not follow redirects.
-  MCP `events[].allowed_arguments` separately requires an exact match for
-  every configured key/value; missing keys and mismatches fail closed.
+  Both the CLI and the daemon binding API reject `*` anywhere in a string,
+  empty strings, empty arrays or objects, and `null` in
+  `events[].allowed_arguments` values, including nested values. `?` is literal.
+  Subscription matching still requires strict JSON equality for every
+  constrained key; missing keys and mismatches fail closed.
   Operators can register the same service as independent
   instances (`github-ro`, `github-rw`), each using a least-privilege
   `credential_profile`, and bind only the needed instance to each agent.

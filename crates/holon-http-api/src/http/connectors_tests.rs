@@ -219,6 +219,49 @@ async fn caller_declaration_changes_audit_but_not_the_outcome() {
 }
 
 #[tokio::test]
+async fn binding_api_rejects_invalid_event_argument_values_without_writing_config() {
+    let home = tempdir().unwrap();
+    let state = connector_test_state(&home, AppState::for_unix, None);
+    let app = router(state);
+    let (status, _) = put_definition(&app, "alpha", None, DEFINITION_BODY).await;
+    assert_eq!(status, StatusCode::OK);
+    let uri = "/api/control/agents/agent-a/connectors/alpha/binding";
+    let binding = |value| {
+        json!({
+            "tools": [],
+            "events": [{
+                "event_name": "changed",
+                "allowed_arguments": {"repo": value}
+            }]
+        })
+        .to_string()
+    };
+    let valid = json!("owner/repo?literal");
+    let (status, body) = request_json(&app, "PUT", uri, Some(&binding(valid.clone()))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored = load_persisted_config_at(&home.path().join("config.json")).unwrap();
+    assert_eq!(
+        stored.connectors.bindings[0].events[0].allowed_arguments["repo"],
+        valid
+    );
+    let before = config_bytes(&home);
+
+    for (value, reason) in [
+        (json!("*"), "must not contain '*'"),
+        (json!(""), "must not be an empty string"),
+        (json!({}), "must not be an empty object"),
+        (json!([]), "must not be an empty array"),
+        (Value::Null, "must not be null"),
+    ] {
+        let (status, body) = request_json(&app, "PUT", uri, Some(&binding(value))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let message = body["error"].as_str().unwrap_or_default();
+        assert!(message.contains(&format!("\"repo\" {reason}")), "{message}");
+        assert_eq!(config_bytes(&home), before);
+    }
+}
+
+#[tokio::test]
 async fn unbinding_one_agent_leaves_other_bindings_intact() {
     let home = tempdir().unwrap();
     let state = connector_test_state(&home, AppState::for_unix, None);

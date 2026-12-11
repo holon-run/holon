@@ -272,10 +272,12 @@ Binding rules:
   constraint for that event (both allowed arguments and delivery modes).
   `--allow-arg` and `--delivery` require `--event`.
 - **Exact argument matching:** each `--allow-arg KEY=VALUE` parses `VALUE` as
-  JSON when valid and otherwise as a plain string. Every constrained key must
-  appear in the subscription arguments with strict JSON equality; omitted keys
-  or wildcard values such as `"*"` are rejected with `403 mcp_grant_denied`
-  before contacting the server.
+  JSON when valid and otherwise as a plain string. Both the CLI and the daemon
+  control API reject a binding write if a constraint contains `*` in a string,
+  an empty string, an empty array or object, or `null`, even in nested values.
+  `?` is literal. At subscription time, every constrained key must match with
+  strict JSON equality. An omitted or mismatched value (including `"*"` in
+  place of an exact value) still fails closed with `403 mcp_grant_denied`.
 - **Delivery modes:** omit `--delivery` to allow both `poll` and `stream`, or
   pass `--delivery poll` and/or `--delivery stream`.
 - **Quoting wildcards:** quote `'*'` in your shell so it is not expanded to

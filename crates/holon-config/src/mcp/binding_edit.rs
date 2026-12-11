@@ -51,6 +51,43 @@ mod tests {
     }
 
     #[test]
+    fn upsert_rejects_invalid_event_argument_values_before_mutating_bindings() {
+        let mut config = config();
+        let mut valid = event("owner/repo?literal", "poll");
+        valid.allowed_arguments.insert(
+            "options".into(),
+            json!({"branches": ["main", "release?"], "previous": false, "limit": 0}),
+        );
+        config
+            .upsert_binding("agent", "plugin", &[], std::slice::from_ref(&valid))
+            .unwrap();
+        assert_eq!(config.bindings[0].events, [valid]);
+        let before = config.clone();
+
+        for (value, reason) in [
+            (json!("*"), "must not contain '*'"),
+            (json!("*repo"), "must not contain '*'"),
+            (json!("owner/*/repo"), "must not contain '*'"),
+            (json!("owner/*"), "must not contain '*'"),
+            (json!(""), "must not be an empty string"),
+            (json!({}), "must not be an empty object"),
+            (json!([]), "must not be an empty array"),
+            (Value::Null, "must not be null"),
+            (json!({"branches": ["release/*"]}), "must not contain '*'"),
+            (json!([{"limit": null}]), "must not be null"),
+        ] {
+            let mut invalid = event("owner/repo", "stream");
+            invalid.allowed_arguments.insert("options".into(), value);
+            let error = config
+                .upsert_binding("agent", "plugin", &["first".into()], &[invalid])
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("\"options\" {reason}")), "{error}");
+            assert_eq!(config, before);
+        }
+    }
+
+    #[test]
     fn overlapping_or_missing_revoke_is_atomic_and_clear_prunes_empty_grants() {
         let mut config = config();
         config
@@ -104,6 +141,14 @@ impl ConnectorConfigFile {
         }
         for event in events {
             check_name(&event.event_name, "event", false)?;
+            for (key, value) in &event.allowed_arguments {
+                if let Some(reason) = invalid_argument_value(value) {
+                    bail!(
+                        "MCP event grant {:?}: argument {key:?} {reason}",
+                        event.event_name
+                    );
+                }
+            }
             if event
                 .allowed_delivery
                 .iter()
@@ -270,6 +315,19 @@ fn check_name(value: &str, kind: &str, allow_wildcard: bool) -> Result<()> {
         bail!("invalid MCP {kind}");
     }
     Ok(())
+}
+
+fn invalid_argument_value(value: &Value) -> Option<&'static str> {
+    match value {
+        Value::String(value) if value.is_empty() => Some("must not be an empty string"),
+        Value::String(value) if value.contains('*') => Some("must not contain '*'"),
+        Value::Array(values) if values.is_empty() => Some("must not be an empty array"),
+        Value::Array(values) => values.iter().find_map(invalid_argument_value),
+        Value::Object(values) if values.is_empty() => Some("must not be an empty object"),
+        Value::Object(values) => values.values().find_map(invalid_argument_value),
+        Value::Null => Some("must not be null"),
+        _ => None,
+    }
 }
 
 fn is_empty(binding: &ConnectorBindingConfigFile) -> bool {

@@ -1045,14 +1045,17 @@ with custom header templates.
 | `events` | array | MCP event bindings; each item has `event_name` (string), optional `allowed_arguments` (object), and optional `allowed_delivery` (string list) |
 | `tools` | string_list | Allowed tool names on this instance, or `"*"` for all exposed tools; omitting `--tool` (and `--event`) when creating a binding is equivalent to `["*"]` |
 
-Every key in `allowed_arguments` must be present in the subscription arguments
-and match with strict JSON equality; omitted keys and wildcard values are
-rejected. When `allowed_delivery` is omitted or empty, both `poll` and `stream`
-are allowed. Access is fail-closed: without a matching binding, event
-subscriptions and tool calls are rejected without contacting the connector. If
-multiple bound MCP instances offer the same `event_name` and the caller omits
-`connector_id`, the host returns `ambiguous_source` with candidate instance
-IDs rather than choosing implicitly.
+The connector CLI and daemon control API reject binding writes whose
+`allowed_arguments` values contain `*` in a string, an empty string, an empty
+array or object, or `null`, including nested values. `?` is literal.
+At subscription time, every constrained key must be present and match with
+strict JSON equality. Missing or mismatched values fail closed; a subscription
+cannot use `*` as a wildcard to match an exact grant. When `allowed_delivery`
+is omitted or empty, both `poll` and `stream` are allowed. Without a matching
+binding, event subscriptions and tool calls are rejected without contacting the
+connector. If multiple bound MCP instances offer the same `event_name` and the
+caller omits `connector_id`, the host returns `ambiguous_source` with candidate
+instance IDs rather than choosing implicitly.
 
 ### Example
 

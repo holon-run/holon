@@ -586,8 +586,8 @@ impl ConnectorBindingConfigFile {
 pub struct McpEventBindingConfigFile {
     pub event_name: String,
     /// Required exact argument constraints. Every constrained key must be
-    /// present and equal in the subscription arguments; omitted keys or
-    /// wildcard strings are rejected fail-closed.
+    /// present and equal in the subscription arguments. Binding writes reject
+    /// `*` in string values, empty strings/arrays/objects, and null.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub allowed_arguments: BTreeMap<String, Value>,
     /// Allowed delivery modes for this grant. When empty, allows `poll` and `stream`.
