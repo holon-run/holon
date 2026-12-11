@@ -374,7 +374,7 @@ function FileBrowserPanelView({ identity, agentId, workspaceId, executionRootId,
   }, [currentRevision, selectedFile]);
   const fileMayHaveChanged = Boolean(currentRevision && selectedFile?.revisionHash && currentRevision !== selectedFile.revisionHash);
   const [showHidden, setShowHidden] = useState(snapshot?.showHidden ?? false);
-  const [copiedValue, setCopiedValue] = useState<"absolute" | "markdown" | "web" | null>(null);
+  const [copiedValue, setCopiedValue] = useState<"absolute" | "directory" | "markdown" | "web" | null>(null);
   const autoOpenedRef = useRef(Boolean(snapshot?.selectedFile) && !pendingRestorePath);
   const contentScrollRef = useRef<HTMLDivElement>(null);
   const [showRendered, setShowRendered] = useState(snapshot?.showRendered ?? true);
@@ -710,8 +710,8 @@ function FileBrowserPanelView({ identity, agentId, workspaceId, executionRootId,
     );
   };
 
-  const copySelectedFileValue = async (
-    kind: "absolute" | "markdown" | "web",
+  const copyBrowserValue = async (
+    kind: NonNullable<typeof copiedValue>,
     value: string | undefined,
   ) => {
     if (!value) return;
@@ -825,7 +825,7 @@ function FileBrowserPanelView({ identity, agentId, workspaceId, executionRootId,
           {onOpenFloating ? <button type="button" aria-label={t("fileBrowser.openInFloatingWindow")} title={t("fileBrowser.openInFloatingWindow")} onClick={onOpenFloating}><Maximize2 size={16} /></button> : null}
           {selectedFile && (viewMode === "preview" || split) ? <button type="button" aria-label={t("fileBrowser.openInNewTab")} title={t("fileBrowser.openInNewTab")} disabled={!selectedWebUrl} onClick={openSelectedFileInNewTab}><ExternalLink size={16} /></button> : null}
           <div className="file-browser-popover" ref={menuRef}>
-            <button type="button" aria-label={t("fileBrowser.fileActions")} aria-expanded={menuOpen} onClick={() => setMenuOpen(!menuOpen)}><MoreHorizontal size={18} /></button>
+            <button type="button" aria-label={t(split ? "fileBrowser.browserActions" : previewVisible ? "fileBrowser.fileActions" : "fileBrowser.directoryActions")} aria-expanded={menuOpen} onClick={() => setMenuOpen(!menuOpen)}><MoreHorizontal size={18} /></button>
             {menuOpen ? <FileBrowserPopover anchorRef={menuRef}>
               {selectedFile && (viewMode === "preview" || split) ? <>
                 {browserIsLocal && canReveal ? <button type="button" disabled={revealing || selectedFile.loading || Boolean(selectedFile.error) || !effectiveRootId} onClick={() => {
@@ -834,11 +834,12 @@ function FileBrowserPanelView({ identity, agentId, workspaceId, executionRootId,
                     .then(() => setMenuOpen(false)).catch((cause: unknown) => setActionError(cause instanceof Error ? cause.message : t("fileBrowser.revealFailed")))
                     .finally(() => setRevealing(false));
                 }}>{t("fileBrowser.revealInFinder")}</button> : null}
-                <button type="button" disabled={!selectedFile.absolutePath} onClick={() => void copySelectedFileValue("absolute", selectedFile.absolutePath)}>{copiedValue === "absolute" ? t("fileBrowser.pathCopied") : t("fileBrowser.copyAbsolutePath")}</button>
-                <button type="button" onClick={() => void copySelectedFileValue("markdown", selectedMarkdownReference)}>{copiedValue === "markdown" ? t("fileBrowser.markdownCopied") : t("fileBrowser.copyMarkdownReference")}</button>
-                <button type="button" disabled={!selectedWebUrl} onClick={() => void copySelectedFileValue("web", selectedWebUrl)}>{copiedValue === "web" ? t("fileBrowser.linkCopied") : t("fileBrowser.copyWebLink")}</button>
+                <button type="button" disabled={!selectedFile.absolutePath} onClick={() => void copyBrowserValue("absolute", selectedFile.absolutePath)}>{copiedValue === "absolute" ? t("fileBrowser.pathCopied") : t("fileBrowser.copyAbsolutePath")}</button>
+                <button type="button" onClick={() => void copyBrowserValue("markdown", selectedMarkdownReference)}>{copiedValue === "markdown" ? t("fileBrowser.markdownCopied") : t("fileBrowser.copyMarkdownReference")}</button>
+                <button type="button" disabled={!selectedWebUrl} onClick={() => void copyBrowserValue("web", selectedWebUrl)}>{copiedValue === "web" ? t("fileBrowser.linkCopied") : t("fileBrowser.copyWebLink")}</button>
                 <button type="button" onClick={() => { setMenuOpen(false); void downloadSelectedFile(); }}>{t("fileBrowser.download")}</button>
               </> : null}
+              {(!previewVisible || split) ? <button type="button" disabled={loading || !listing?.absolutePath} onClick={() => void copyBrowserValue("directory", listing?.absolutePath)}>{copiedValue === "directory" ? t("fileBrowser.pathCopied") : t(split ? "fileBrowser.copyDirectoryAbsolutePath" : "fileBrowser.copyAbsolutePath")}</button> : null}
               <button type="button" onClick={() => { setMenuOpen(false); void (viewMode === "preview" && selectedFile ? reloadFile() : loadDir(currentPath)); }}>{viewMode === "preview" && selectedFile ? t("fileBrowser.refreshFile") : t("fileBrowser.refreshDir")}</button>
             </FileBrowserPopover> : null}
           </div>
