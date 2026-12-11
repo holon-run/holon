@@ -32,6 +32,12 @@ pub(crate) struct WorkspaceCleanupLeaseGuard {
     execution_root_id: String,
 }
 
+impl WorkspaceCleanupLeaseGuard {
+    pub(crate) fn execution_root_id(&self) -> &str {
+        &self.execution_root_id
+    }
+}
+
 impl Drop for WorkspaceCleanupLeaseGuard {
     fn drop(&mut self) {
         self.registry

@@ -379,7 +379,7 @@ pub(super) fn prepare_physical_removal_with_task(
     workspace: &WorkspaceEntry,
     root: &ExecutionRootEntry,
     deletion_job: bool,
-    finishing_task: Option<(&str, &str)>,
+    finishing_task: Option<crate::runtime_db::repositories::WorktreeCleanupTask<'_>>,
 ) -> Result<ExecutionRootEntry> {
     verify_live_generation(workspace, root)?;
     let intent = db
@@ -401,7 +401,7 @@ pub(super) fn archive_absent_with_task(
     db: &crate::runtime_db::RuntimeDb,
     workspace: &WorkspaceEntry,
     root: &ExecutionRootEntry,
-    finishing_task: Option<(&str, &str)>,
+    finishing_task: Option<crate::runtime_db::repositories::WorktreeCleanupTask<'_>>,
 ) -> Result<()> {
     require_double_absent(workspace, root)?;
     db.execution_root_entries()

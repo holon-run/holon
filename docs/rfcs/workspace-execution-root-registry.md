@@ -106,6 +106,13 @@ registration by deleting the generation marker or infer identity from a branch
 name or path alone. This manual Git operation does not authorize Holon to
 archive an unproven historical registration.
 
+For an original task Stop, retiring the child identity is not sufficient to
+remove its checkout. Under the root cleanup lease, the same Stop must also
+prove that the original child exited before it can detach that child's exact
+projection and release its occupancy. A child already retired by another
+operation does not supply that proof; other live references still block
+removal.
+
 This registry is the durable artifact lookup used by `GetWorkspaceState`,
 `SwitchWorkspace`, `CreateWorktree`, and `RemoveWorktree`. Retained entries
 remain discoverable after switching away or detaching a workspace binding.

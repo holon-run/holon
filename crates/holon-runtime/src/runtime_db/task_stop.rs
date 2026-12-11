@@ -33,7 +33,8 @@ pub(crate) use child::{
 
 mod worktree;
 pub(crate) use worktree::{
-    prepare_original_task_stop_worktree_tx, OriginalTaskStopWorktreeDisposition,
+    detach_original_stop_projection_tx, prepare_original_task_stop_worktree_tx,
+    require_original_stop_worktree_cleanup_tx, OriginalTaskStopWorktreeDisposition,
     OriginalTaskStopWorktreeRead,
 };
 mod memory_binding;

@@ -847,6 +847,28 @@ impl WorkspaceOccupancyRepository<'_> {
             .transaction(|tx| upsert_workspace_occupancy_tx(tx, record))
     }
 
+    pub(crate) fn sole_active_for_root(
+        &self,
+        execution_root_id: &str,
+    ) -> Result<Option<WorkspaceOccupancyRecord>> {
+        self.db.with_read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT payload_json FROM workspace_occupancies
+                 WHERE execution_root_id = ?1 AND released_at IS NULL LIMIT 2",
+            )?;
+            let mut rows = statement.query([execution_root_id])?;
+            let Some(first) = rows.next()? else {
+                return Ok(None);
+            };
+            let record = decode_workspace_occupancy_payload(borrowed_sql_text(first, 0)?)?;
+            anyhow::ensure!(
+                rows.next()?.is_none(),
+                "worktree has multiple active occupancies"
+            );
+            Ok(Some(record))
+        })
+    }
+
     pub fn latest_all(&self) -> Result<Vec<WorkspaceOccupancyRecord>> {
         self.db.with_read(|connection| {
             let mut statement = connection.prepare(
@@ -864,6 +886,30 @@ impl WorkspaceOccupancyRepository<'_> {
             records.reverse();
             Ok(records)
         })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WorktreeCleanupTask<'a> {
+    Completion {
+        task_id: &'a str,
+        owner: &'a str,
+    },
+    OriginalStop {
+        record: &'a super::task_stop::TaskStopRecord,
+        exit: &'a crate::host::TaskStopWorktreeProducerExit,
+    },
+}
+
+impl<'a> WorktreeCleanupTask<'a> {
+    fn key(self) -> (&'a str, &'a str) {
+        match self {
+            Self::Completion { task_id, owner } => (task_id, owner),
+            Self::OriginalStop { record, .. } => (
+                &record.intent.task.key.id,
+                &record.intent.task.scope.agent_id,
+            ),
+        }
     }
 }
 
@@ -887,10 +933,11 @@ impl ExecutionRootEntryRepository<'_> {
         &self,
         expected: &ExecutionRootEntry,
         deletion_job: bool,
-        finishing_task: Option<(&str, &str)>,
+        finishing_task: Option<WorktreeCleanupTask<'_>>,
     ) -> Result<ExecutionRootEntry> {
         self.db.write_workspace_context(|tx, ready| {
-            Self::require_retirable_on(tx, expected, finishing_task)?;
+            Self::require_task_cleanup_authority(tx, expected, finishing_task)?;
+            Self::require_retirable_on(tx, expected, finishing_task.map(WorktreeCleanupTask::key))?;
             let mut record = expected.clone();
             let worktree = record
                 .worktree
@@ -927,10 +974,49 @@ impl ExecutionRootEntryRepository<'_> {
             .with_read(|connection| Self::require_retirable_on(&connection, expected, None))
     }
 
+    pub(crate) fn handoff_original_stop_with_occupancy(
+        &self,
+        root: &ExecutionRootEntry,
+        record: &super::task_stop::TaskStopRecord,
+        exit: &crate::host::TaskStopWorktreeProducerExit,
+        expected: &WorkspaceOccupancyRecord,
+    ) -> Result<()> {
+        self.db.transaction(|tx| {
+            super::task_stop::detach_original_stop_projection_tx(tx, record, exit, root, expected)?;
+            Self::require_retirable_on(
+                tx,
+                root,
+                Some(WorktreeCleanupTask::OriginalStop { record, exit }.key()),
+            )
+        })
+    }
+
+    fn require_task_cleanup_authority(
+        tx: &Transaction<'_>,
+        expected: &ExecutionRootEntry,
+        finishing_task: Option<WorktreeCleanupTask<'_>>,
+    ) -> Result<()> {
+        match finishing_task {
+            Some(WorktreeCleanupTask::Completion { task_id, owner }) => {
+                anyhow::ensure!(
+                    !original_task_deletion_fenced_on(tx, owner, task_id)?,
+                    "task worktree cleanup authority changed"
+                );
+            }
+            Some(WorktreeCleanupTask::OriginalStop { record, exit }) => {
+                super::task_stop::require_original_stop_worktree_cleanup_tx(
+                    tx, record, exit, expected,
+                )?;
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
     fn require_retirable_on(
         connection: &Connection,
         expected: &ExecutionRootEntry,
-        finishing_task: Option<(&str, &str)>,
+        finishing_key: Option<(&str, &str)>,
     ) -> Result<()> {
         let current = Self::get_on(connection, &expected.execution_root_id)?;
         anyhow::ensure!(
@@ -962,8 +1048,8 @@ impl ExecutionRootEntryRepository<'_> {
             params![
                 expected.execution_root_id,
                 expected.filesystem_path.to_str().context("non-UTF-8 worktree path")?,
-                finishing_task.map(|(task, _)| task),
-                finishing_task.map(|(_, owner)| owner),
+                finishing_key.map(|(task, _)| task),
+                finishing_key.map(|(_, owner)| owner),
                 expected.worktree.as_ref().and_then(|artifact| artifact.generation.as_ref()).map(|generation| generation.token.as_str()),
             ],
             |row| row.get(0),
@@ -978,10 +1064,11 @@ impl ExecutionRootEntryRepository<'_> {
     pub(crate) fn archive_worktree_if_current_with_task(
         &self,
         expected: &ExecutionRootEntry,
-        finishing_task: Option<(&str, &str)>,
+        finishing_task: Option<WorktreeCleanupTask<'_>>,
     ) -> Result<()> {
         self.db.write_workspace_context(|tx, ready| {
-            Self::require_retirable_on(tx, expected, finishing_task)?;
+            Self::require_task_cleanup_authority(tx, expected, finishing_task)?;
+            Self::require_retirable_on(tx, expected, finishing_task.map(WorktreeCleanupTask::key))?;
             let mut archived = expected.clone();
             archived.removed_at = Some(Utc::now());
             let previous = upsert_execution_root_entry_tx(tx, &archived)?;
@@ -1026,27 +1113,6 @@ impl ExecutionRootEntryRepository<'_> {
 
     /// Soft-delete: mark an execution root entry as removed.
     pub fn mark_removed(&self, execution_root_id: &str) -> Result<bool> {
-        self.mark_removed_checked(execution_root_id, None, |_| Ok(true))
-    }
-
-    pub(crate) fn mark_removed_if_current(
-        &self,
-        expected: &ExecutionRootEntry,
-        still_authorized: impl Fn(&Connection) -> Result<bool>,
-    ) -> Result<bool> {
-        self.mark_removed_checked(
-            &expected.execution_root_id,
-            Some(expected),
-            still_authorized,
-        )
-    }
-
-    fn mark_removed_checked(
-        &self,
-        execution_root_id: &str,
-        expected: Option<&ExecutionRootEntry>,
-        still_authorized: impl Fn(&Connection) -> Result<bool>,
-    ) -> Result<bool> {
         let now = crate::runtime_db::migrations::timestamp(Utc::now());
         self.db.write_workspace_context(|tx, ready| {
             // Read the current payload, set removed_at, and write it back
@@ -1062,13 +1128,6 @@ impl ExecutionRootEntryRepository<'_> {
             let Some((workspace_id, payload)) = existing else {
                 return Ok((false, None));
             };
-            if let Some(expected) = expected {
-                if decode_execution_root_entry_payload(&payload)? != *expected
-                    || !still_authorized(tx)?
-                {
-                    return Ok((false, None));
-                }
-            }
             let mut json: serde_json::Value = serde_json::from_str(&payload)?;
             json["removed_at"] = serde_json::Value::String(now.clone());
             let updated_payload = serde_json::to_string(&json)?;
@@ -7393,6 +7452,37 @@ fn upsert_operator_delivery_record_tx(
 #[derive(Debug, thiserror::Error)]
 #[error("task target was deleted before terminal publication")]
 pub(crate) struct TaskTargetDeleted;
+
+pub(crate) fn original_task_deletion_fenced_on(
+    connection: &Connection,
+    agent_id: &str,
+    task_id: &str,
+) -> Result<bool> {
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT payload_json FROM tasks WHERE task_id=?1 AND owner_agent_id=?2",
+            params![task_id, agent_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    let task = decode_task_payload(&raw)?;
+    anyhow::ensure!(
+        task.id == task_id && task.agent_id == agent_id,
+        "worktree deletion Task projection mismatch"
+    );
+    if task.detail.as_ref().is_some_and(|detail| {
+        detail["worktree"]["cleanup_reason"].as_str() == Some("agent_deleted")
+    }) {
+        return Ok(true);
+    }
+    let Some(target) = task.target() else {
+        return Ok(false);
+    };
+    task_target_is_deleted(connection, &target)
+}
 
 /// Historical target identity is resolved by generation, never rebound by name.
 pub(crate) fn task_target_is_deleted(

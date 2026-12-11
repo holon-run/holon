@@ -249,7 +249,7 @@ impl TaskWorktreeSettlementRepository<'_> {
     }
 }
 
-fn ensure_unique_active_occupancy_on(
+pub(super) fn ensure_unique_active_occupancy_on(
     conn: &Connection,
     expected: &WorkspaceOccupancyRecord,
 ) -> Result<()> {

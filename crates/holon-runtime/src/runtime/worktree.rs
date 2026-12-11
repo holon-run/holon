@@ -67,6 +67,53 @@ pub(crate) struct TaskWorktreeGeneration {
     pub(crate) registered_at: chrono::DateTime<chrono::Utc>,
     pub(crate) git_dir: PathBuf,
     pub(crate) nonce: uuid::Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registration_token: Option<String>,
+}
+
+impl TaskWorktreeGeneration {
+    pub(super) fn matches_parent_registrar(
+        &self,
+        artifact: &crate::types::WorktreeArtifactMetadata,
+        parent: (&str, u64),
+    ) -> bool {
+        self.registration_token.is_some() && self.matches_registrar(artifact, parent)
+    }
+
+    pub(super) fn matches_registrar(
+        &self,
+        artifact: &crate::types::WorktreeArtifactMetadata,
+        parent: (&str, u64),
+    ) -> bool {
+        let (registrar, incarnation) = if let Some(token) = self.registration_token.as_ref() {
+            if !artifact
+                .generation
+                .as_ref()
+                .is_some_and(|generation| &generation.token == token)
+            {
+                return false;
+            }
+            parent
+        } else {
+            // Before registry-backed spawn, the child itself registered the checkout.
+            (self.child_id.as_str(), self.child_incarnation)
+        };
+        artifact.registered_by_agent_id.as_deref() == Some(registrar)
+            && artifact.registered_by_incarnation == Some(incarnation)
+    }
+
+    fn matches_task_registration(&self, metadata: &serde_json::Value) -> bool {
+        match self.registration_token.as_ref() {
+            Some(token) => {
+                serde_json::from_value::<TaskWorktreeRegistration>(metadata["registration"].clone())
+                    .is_ok_and(|registration| {
+                        registration.execution_root_id == self.execution_root_id
+                            && &registration.generation_token == token
+                    })
+            }
+            None => metadata["registration"].is_null(),
+        }
+    }
 }
 
 const TASK_WORKTREE_GENERATION_MARKER: &str = "holon-task-worktree-generation";
@@ -358,6 +405,7 @@ impl RuntimeHandle {
     /// before the child prompt is enqueued. Never reconstruct this from a task path.
     pub(crate) async fn bind_new_task_worktree_generation(
         &self,
+        parent: &RuntimeHandle,
         task_id: &str,
         seed: &ManagedWorktreeSeed,
     ) -> Result<serde_json::Value> {
@@ -374,18 +422,28 @@ impl RuntimeHandle {
             .context("new task worktree has no execution root registration")?;
         let child_id = self.instance_agent_id();
         let child_incarnation = self.instance_incarnation();
+        let expected = seed
+            .registration
+            .as_ref()
+            .context("new task worktree has no spawn registration")?;
         let registration = entry
             .worktree
             .filter(|registration| {
                 registration.provenance == crate::types::WorktreeProvenance::RuntimeCreated
-                    && registration.registered_by_agent_id.as_deref() == Some(child_id)
-                    && registration.registered_by_incarnation == Some(child_incarnation)
+                    && registration.registered_by_agent_id.as_deref()
+                        == Some(parent.instance_agent_id())
+                    && registration.registered_by_incarnation == Some(parent.instance_incarnation())
+                    && registration
+                        .generation
+                        .as_ref()
+                        .is_some_and(|generation| generation.token == expected.generation_token)
                     && registration.branch.as_deref() == Some(seed.worktree_branch.as_str())
                     && !registration.detached
             })
             .context("new task worktree has no trusted Git registration")?;
         anyhow::ensure!(
             entry.removed_at.is_none()
+                && entry.execution_root_id == expected.execution_root_id
                 && entry.filesystem_path == seed.worktree_path
                 && active.execution_root == seed.worktree_path
                 && entry.root_kind == WorkspaceProjectionKind::GitWorktreeRoot,
@@ -409,6 +467,7 @@ impl RuntimeHandle {
             registered_at: entry.created_at,
             git_dir,
             nonce: uuid::Uuid::new_v4(),
+            registration_token: Some(expected.generation_token.clone()),
         };
         use std::io::Write;
         let mut marker = std::fs::OpenOptions::new()
@@ -435,6 +494,14 @@ impl RuntimeHandle {
         let registration = entry
             .worktree
             .context("task worktree Git registration is missing")?;
+        anyhow::ensure!(
+            generation.matches_task_registration(metadata)
+                && generation.matches_registrar(
+                    &registration,
+                    (self.instance_agent_id(), self.instance_incarnation()),
+                ),
+            "task worktree registrar or registry generation changed"
+        );
         let path = Path::new(
             metadata["worktree_path"]
                 .as_str()
@@ -457,9 +524,6 @@ impl RuntimeHandle {
                 && entry.created_at == generation.registered_at
                 && entry.filesystem_path == path
                 && registration.provenance == crate::types::WorktreeProvenance::RuntimeCreated
-                && registration.registered_by_agent_id.as_deref()
-                    == Some(generation.child_id.as_str())
-                && registration.registered_by_incarnation == Some(generation.child_incarnation)
                 && registration.branch.as_deref() == Some(branch)
                 && registration.branch_ref.as_deref()
                     == Some(format!("refs/heads/{branch}").as_str())

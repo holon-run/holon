@@ -449,6 +449,20 @@ async fn assert_task_stop_child_worktree_cleanup(deleted_before_stop: bool) -> R
         .context("original child identity")?;
     assert_eq!(child.status, AgentRegistryStatus::Active);
     assert_eq!(Some(child.incarnation), target.incarnation);
+    let root_id = running
+        .detail
+        .as_ref()
+        .and_then(|detail| detail["worktree"]["registration"]["execution_root_id"].as_str())
+        .context("original task worktree registration")?;
+    let original_occupancy = host
+        .workspace_occupancies()?
+        .into_iter()
+        .find(|entry| {
+            entry.execution_root_id == root_id
+                && entry.holder_agent_id == child.agent_id
+                && entry.released_at.is_none()
+        })
+        .context("original child worktree occupancy")?;
     let incarnation = ready_agent_summary(&runtime).await?.identity.incarnation;
     assert!(expected_worktree.exists());
     assert!(!git(
@@ -570,6 +584,22 @@ async fn assert_task_stop_child_worktree_cleanup(deleted_before_stop: bool) -> R
         );
     }
     assert_eq!(settled["progress"]["child"], "retired_joined", "{settled}");
+    let cleanup_failures = if settled["progress"]["worktree"] == "failed" {
+        host.runtime_db()
+            .audit_events()
+            .range(Some("default"), None, Some(audit_cursor), false, 100)?
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event.kind.as_str(),
+                    "task_worktree_cleanup_failed" | "worktree_auto_cleanup_failed"
+                ) && event.data["task_id"] == task.id
+            })
+            .map(|event| event.data)
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     assert_eq!(
         settled["progress"]["worktree"],
         if deleted_before_stop {
@@ -577,7 +607,7 @@ async fn assert_task_stop_child_worktree_cleanup(deleted_before_stop: bool) -> R
         } else {
             "removed"
         },
-        "{settled}"
+        "{settled}; cleanup errors: {cleanup_failures:?}"
     );
     assert_eq!(settled["progress"]["result"], "completed", "{settled}");
     let after_stop = identities
@@ -590,6 +620,16 @@ async fn assert_task_stop_child_worktree_cleanup(deleted_before_stop: bool) -> R
     } else {
         assert!(after_stop.revision > before_stop.revision);
     }
+    let settled_occupancy = host
+        .workspace_occupancies()?
+        .into_iter()
+        .find(|entry| entry.occupancy_id == original_occupancy.occupancy_id)
+        .context("original child worktree occupancy after Stop")?;
+    assert_eq!(
+        settled_occupancy.released_at.is_some(),
+        !deleted_before_stop,
+        "only the Stop that retired and drained the original child may release its occupancy"
+    );
 
     let audit_head = runtime.storage().latest_event_seq()?.unwrap_or(0);
     let cleanup_kind = if deleted_before_stop {

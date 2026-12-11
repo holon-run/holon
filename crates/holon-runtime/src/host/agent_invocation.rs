@@ -153,7 +153,7 @@ impl RuntimeHost {
                     )
                 ) {
                     task_detail["worktree"]["generation"] = child_runtime
-                        .bind_new_task_worktree_generation(&task.id, &seed)
+                        .bind_new_task_worktree_generation(&parent_runtime, &task.id, &seed)
                         .await?;
                 }
             }
