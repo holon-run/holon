@@ -98,6 +98,15 @@ impl RuntimeHost {
             .acquire_workspace_cleanup_lease(execution_root_id)
     }
 
+    pub(crate) fn acquire_workspace_reconciliation_lease(
+        &self,
+        execution_root_id: &str,
+    ) -> Result<WorkspaceCleanupLeaseGuard> {
+        self.inner
+            .registry
+            .acquire_workspace_reconciliation_lease(execution_root_id)
+    }
+
     pub fn ensure_workspace_entry(&self, workspace_anchor: PathBuf) -> Result<WorkspaceEntry> {
         self.inner.registry.ensure_workspace_entry(workspace_anchor)
     }

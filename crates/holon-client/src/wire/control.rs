@@ -351,6 +351,8 @@ pub struct WorkspaceRepairResponse {
 #[serde(deny_unknown_fields)]
 pub struct ExitWorkspaceRequest {
     pub authority_class: Option<AuthorityClass>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirm_agent_home_recovery: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

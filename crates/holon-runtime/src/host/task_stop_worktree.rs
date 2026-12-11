@@ -255,7 +255,9 @@ impl RuntimeHost {
                         &self.inner.input_evidence_budget,
                     )?
                 } else {
-                    let frozen = FrozenWorktreeCleanup::new(facts.execution, facts.repo_root)?;
+                    let frozen = FrozenWorktreeCleanup::new(facts.execution, facts.repo_root)?
+                        .with_registry(self.inner.runtime_db.clone(), Some(self.bridge()))
+                        .with_finishing_task_owner(current.intent.task.scope.agent_id.clone());
                     let actual = cleanup_frozen_worktree(
                         frozen,
                         &current.intent.task.key.id,

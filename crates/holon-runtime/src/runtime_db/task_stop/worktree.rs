@@ -70,6 +70,7 @@ pub(crate) fn prepare_original_task_stop_worktree_tx(
     if metadata.get("worktree_path").and_then(|v| v.as_str()) != Some(target.path.as_str())
         || metadata.get("worktree_branch").and_then(|v| v.as_str()) != Some(target.branch.as_str())
         || metadata.get("original_cwd").and_then(|v| v.as_str()) != Some(root)
+        || metadata.get("registration") != original_metadata.and_then(|v| v.get("registration"))
         || !std::path::Path::new(root).is_absolute()
         || !std::path::Path::new(&target.path).is_absolute()
     {

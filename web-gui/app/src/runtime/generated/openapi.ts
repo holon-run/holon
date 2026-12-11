@@ -2833,6 +2833,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/workspaces/{workspace_id}/reconcile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reconcile worktree registrations
+         * @description Preview stale registrations for one workspace. With apply=true, independently recheck and archive eligible registrations without changing Git or files.
+         */
+        post: operations["reconcileWorkspaceRoots"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/desktop/capabilities": {
         parameters: {
             query?: never;
@@ -7200,9 +7220,13 @@ export interface components {
         ExistingGitWorktreeProjectionMetadata: {
             worktree_root: string;
         };
-        /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         ExitWorkspaceRequest: {
-            [key: string]: unknown;
+            authority_class?: string | null;
+            /**
+             * @description Operator-only. Resume control turns in verified AgentHome without resuming pending work for a lost project execution root.
+             * @default false
+             */
+            confirm_agent_home_recovery: boolean;
         };
         /** ExternalTriggerEnsureResponse */
         ExternalTriggerEnsureResponse: {
@@ -10925,6 +10949,50 @@ export interface components {
          *      Uses `untagged` serde for backward compatibility with previously serialized JSON.
          */
         WorkspaceProjectionMetadata: components["schemas"]["ManagedWorktreeProjectionMetadata"] | components["schemas"]["ExistingGitWorktreeProjectionMetadata"];
+        /** WorkspaceReconcileReport */
+        WorkspaceReconcileReport: {
+            applied: boolean;
+            batch_id: string;
+            roots: {
+                evidence: string;
+                execution_root_id: string;
+                next_step: string;
+                /** @enum {string} */
+                outcome: "eligible" | "archived" | "already_removed" | "present" | "referenced" | "repository_identity_unproven" | "uncertain" | "failed";
+                released_occupancy_ids?: string[];
+            }[];
+            summary: {
+                /** Format: uint */
+                already_removed: number;
+                /** Format: uint */
+                archived: number;
+                /** Format: uint */
+                eligible: number;
+                /** Format: uint */
+                failed: number;
+                /** Format: uint */
+                present: number;
+                /** Format: uint */
+                referenced: number;
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                repository_identity_unproven: number;
+                /** Format: uint */
+                uncertain: number;
+            };
+            workspace_id: string;
+        };
+        /**
+         * WorkspaceReconcileRequest
+         * @description One workspace, with a read-only default. The wire request deliberately has
+         *      no field for a previous preview or a caller-selected list of roots.
+         */
+        WorkspaceReconcileRequest: {
+            /** @default false */
+            apply: boolean;
+        };
         /** WorkspaceRepairResponse */
         WorkspaceRepairResponse: {
             /** Format: uint32 */
@@ -17315,6 +17383,51 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WorkspaceRepairResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    reconcileWorkspaceRoots: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Workspace id. */
+                workspace_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkspaceReconcileRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceReconcileReport"];
                 };
             };
             /** @description Client error JSON response. */

@@ -797,6 +797,22 @@ impl AgentStateRepository<'_> {
 }
 
 impl WorkspaceEntryRepository<'_> {
+    pub(crate) fn get(&self, workspace_id: &str) -> Result<Option<WorkspaceEntry>> {
+        self.db.with_read(|connection| {
+            let payload: Option<String> = connection
+                .query_row(
+                    "SELECT payload_json FROM workspace_entries WHERE workspace_id = ?1",
+                    [workspace_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            payload
+                .as_deref()
+                .map(holon_storage::workspace_context::decode_workspace_entry_payload)
+                .transpose()
+        })
+    }
+
     pub fn upsert(&self, record: &WorkspaceEntry) -> Result<()> {
         self.upsert_with_index_changes(record, &[])
     }
@@ -864,14 +880,114 @@ impl ExecutionRootEntryRepository<'_> {
         })
     }
 
-    /// Deletion-job authoritative removal-intent write (#4770 rule 4).
-    /// Skips admission fences because the running deletion job is the writer.
-    pub fn upsert_deletion_intent(&self, record: &ExecutionRootEntry) -> Result<()> {
+    /// Begin removal only for the exact registration that was inspected.
+    /// The deletion job may bypass its own admission fence, but not the
+    /// expected registration or live-reference checks.
+    pub(crate) fn begin_worktree_removal_with_task(
+        &self,
+        expected: &ExecutionRootEntry,
+        deletion_job: bool,
+        finishing_task: Option<(&str, &str)>,
+    ) -> Result<ExecutionRootEntry> {
         self.db.write_workspace_context(|tx, ready| {
-            let previous = upsert_execution_root_entry_unchecked_tx(tx, record)?;
+            Self::require_retirable_on(tx, expected, finishing_task)?;
+            let mut record = expected.clone();
+            let worktree = record
+                .worktree
+                .as_mut()
+                .context("missing worktree metadata")?;
+            let token = &worktree
+                .generation
+                .as_ref()
+                .context("unknown worktree generation")?
+                .token;
+            match worktree.removal_intent.as_ref() {
+                Some(intent) => {
+                    anyhow::ensure!(intent == token, "removal intent generation mismatch");
+                    return Ok((record, None));
+                }
+                None => worktree.removal_intent = Some(token.clone()),
+            }
+            let previous = if deletion_job {
+                upsert_execution_root_entry_unchecked_tx(tx, &record)?
+            } else {
+                upsert_execution_root_entry_tx(tx, &record)?
+            };
             let change = ready
                 .then(|| {
                     WorkspaceContextChange::roots(tx, &record.workspace_id, previous.as_deref())
+                })
+                .transpose()?;
+            Ok((record, change))
+        })
+    }
+
+    pub(crate) fn check_worktree_retirable(&self, expected: &ExecutionRootEntry) -> Result<()> {
+        self.db
+            .with_read(|connection| Self::require_retirable_on(&connection, expected, None))
+    }
+
+    fn require_retirable_on(
+        connection: &Connection,
+        expected: &ExecutionRootEntry,
+        finishing_task: Option<(&str, &str)>,
+    ) -> Result<()> {
+        let current = Self::get_on(connection, &expected.execution_root_id)?;
+        anyhow::ensure!(
+            current.as_ref() == Some(expected) && expected.removed_at.is_none(),
+            "execution root registration changed during cleanup"
+        );
+        let referenced: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspace_occupancies
+                 WHERE execution_root_id = ?1 AND released_at IS NULL)
+              OR EXISTS(SELECT 1 FROM agent_states
+                 WHERE json_extract(payload_json, '$.active_workspace_entry.execution_root_id') = ?1)
+              OR EXISTS(SELECT 1 FROM tasks
+                 WHERE status NOT IN ('completed','failed','cancelled')
+                   AND (
+                     json_extract(payload_json, '$.detail.execution_root_id') = ?1
+                     OR (
+                       json_extract(payload_json, '$.detail.worktree.registration.execution_root_id') = ?1
+                       AND NOT COALESCE(
+                         task_id = ?3 AND owner_agent_id = ?4
+                         AND json_extract(payload_json, '$.detail.worktree.registration.generation_token') = ?5,
+                         0
+                       )
+                     )
+                     OR (
+                       SELECT wd = ?2 OR substr(wd, 1, length(?2) + 1) = (?2 || '/')
+                       FROM (SELECT json_extract(tasks.payload_json, '$.detail.workdir') AS wd)
+                     )
+                   ))",
+            params![
+                expected.execution_root_id,
+                expected.filesystem_path.to_str().context("non-UTF-8 worktree path")?,
+                finishing_task.map(|(task, _)| task),
+                finishing_task.map(|(_, owner)| owner),
+                expected.worktree.as_ref().and_then(|artifact| artifact.generation.as_ref()).map(|generation| generation.token.as_str()),
+            ],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            !referenced,
+            "execution root still has a live projection, task or occupancy"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn archive_worktree_if_current_with_task(
+        &self,
+        expected: &ExecutionRootEntry,
+        finishing_task: Option<(&str, &str)>,
+    ) -> Result<()> {
+        self.db.write_workspace_context(|tx, ready| {
+            Self::require_retirable_on(tx, expected, finishing_task)?;
+            let mut archived = expected.clone();
+            archived.removed_at = Some(Utc::now());
+            let previous = upsert_execution_root_entry_tx(tx, &archived)?;
+            let change = ready
+                .then(|| {
+                    WorkspaceContextChange::roots(tx, &archived.workspace_id, previous.as_deref())
                 })
                 .transpose()?;
             Ok(((), change))

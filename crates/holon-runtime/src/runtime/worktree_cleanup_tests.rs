@@ -66,11 +66,57 @@ impl Repo {
             attached_workspaces: Vec::new(),
         })
     }
+
+    fn register(&self) -> Result<(crate::runtime_db::RuntimeDb, serde_json::Value)> {
+        let db = crate::runtime_db::RuntimeDb::open_and_migrate(
+            self._dir.path().join("runtime.db"),
+            self._dir.path().join("runtime.lock"),
+        )?;
+        let workspace = WorkspaceEntry::new("fixture", self.root.canonicalize()?, None);
+        let common = workspace.workspace_anchor.join(".git");
+        let admin = common.join("worktrees/worktree");
+        let path = self.path.canonicalize()?;
+        let generation =
+            crate::runtime::worktree_evidence::capture_generation(&path, &common, &admin)?;
+        let metadata = serde_json::json!({
+            "worktree_path": path,
+            "worktree_branch": "original-stop",
+            "registration": {"execution_root_id": "fixture-root", "generation_token": generation.token},
+        });
+        db.workspace_entries().upsert(&workspace)?;
+        db.execution_root_entries().upsert(&ExecutionRootEntry {
+            execution_root_id: "fixture-root".into(),
+            workspace_id: workspace.workspace_id,
+            filesystem_path: path,
+            root_kind: WorkspaceProjectionKind::GitWorktreeRoot,
+            worktree: Some(crate::types::WorktreeArtifactMetadata {
+                provenance: WorktreeProvenance::RuntimeCreated,
+                registered_by_agent_id: None,
+                registered_by_incarnation: None,
+                authorized_agent_ids: Vec::new(),
+                branch: Some("original-stop".into()),
+                branch_ref: Some("refs/heads/original-stop".into()),
+                head_commit: None,
+                detached: false,
+                requested_base_ref: None,
+                resolved_base_commit: None,
+                git_common_dir: Some(common),
+                git_dir: Some(admin),
+                generation: Some(generation),
+                removal_intent: None,
+                last_cleanup: None,
+            }),
+            created_at: chrono::Utc::now(),
+            removed_at: None,
+        })?;
+        Ok((db, metadata))
+    }
 }
 #[tokio::test]
 async fn frozen_cleanup_preserves_clean_dirty_branch_and_missing_policies() -> Result<()> {
     for mode in ["clean", "dirty", "branch", "missing"] {
         let repo = Repo::new()?;
+        let (db, mut metadata) = repo.register()?;
         match mode {
             "dirty" => std::fs::write(repo.path.join("tracked"), "uncommitted\n")?,
             "branch" => git(&repo.path, &["checkout", "--quiet", "-b", "another-branch"])?,
@@ -80,9 +126,8 @@ async fn frozen_cleanup_preserves_clean_dirty_branch_and_missing_policies() -> R
             )?,
             _ => {}
         }
-        let frozen = FrozenWorktreeCleanup::new(repo.execution()?, repo.root.clone())?;
-        let mut metadata =
-            serde_json::json!({"worktree_path":repo.path,"worktree_branch":"original-stop"});
+        let frozen = FrozenWorktreeCleanup::new(repo.execution()?, repo.root.clone())?
+            .with_registry(db.clone(), None);
         let result =
             cleanup_frozen_worktree(frozen, "original-task", &mut metadata, "task_stop").await?;
         assert_eq!(
@@ -91,9 +136,15 @@ async fn frozen_cleanup_preserves_clean_dirty_branch_and_missing_policies() -> R
                 "clean" => TaskOwnedWorktreeCleanupStatus::Cleaned,
                 "missing" => TaskOwnedWorktreeCleanupStatus::AlreadyRemoved,
                 _ => TaskOwnedWorktreeCleanupStatus::Retained,
-            }
+            },
+            "{mode}: {metadata}"
         );
         assert_eq!(repo.path.exists(), matches!(mode, "dirty" | "branch"));
+        let root = db.execution_root_entries().get("fixture-root")?.unwrap();
+        assert_eq!(
+            root.removed_at.is_some(),
+            matches!(mode, "clean" | "missing")
+        );
         assert!(!result.audits.is_empty());
         if mode == "dirty" {
             assert_eq!(metadata["cleanup_reason"], "changed_files");
@@ -109,21 +160,76 @@ async fn frozen_cleanup_preserves_clean_dirty_branch_and_missing_policies() -> R
     Ok(())
 }
 #[tokio::test]
+async fn frozen_cleanup_does_not_report_success_until_registration_is_archived() -> Result<()> {
+    let repo = Repo::new()?;
+    let (db, mut metadata) = repo.register()?;
+    db.transaction(|tx| {
+        tx.execute_batch(
+            "CREATE TRIGGER fail_archive BEFORE UPDATE OF removed_at ON execution_root_entries
+             WHEN NEW.execution_root_id = 'fixture-root' AND NEW.removed_at IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'fixture archive failure'); END;",
+        )?;
+        Ok(())
+    })?;
+    let frozen = || -> Result<_> {
+        Ok(
+            FrozenWorktreeCleanup::new(repo.execution()?, repo.root.clone())?
+                .with_registry(db.clone(), None),
+        )
+    };
+    let result =
+        cleanup_frozen_worktree(frozen()?, "original-task", &mut metadata, "task_stop").await?;
+    assert!(!repo.path.exists());
+    assert_eq!(result.status, TaskOwnedWorktreeCleanupStatus::Failed);
+    assert_eq!(metadata["auto_cleaned_up"], false);
+    assert!(result
+        .audits
+        .iter()
+        .any(|event| event.kind == "worktree_auto_cleanup_failed"));
+    drop(result);
+    let root = db.execution_root_entries().get("fixture-root")?.unwrap();
+    assert!(root.removed_at.is_none());
+    assert!(root.worktree.unwrap().removal_intent.is_some());
+
+    db.transaction(|tx| {
+        tx.execute_batch("DROP TRIGGER fail_archive;")?;
+        Ok(())
+    })?;
+    let retry =
+        cleanup_frozen_worktree(frozen()?, "original-task", &mut metadata, "task_stop").await?;
+    assert_eq!(retry.status, TaskOwnedWorktreeCleanupStatus::AlreadyRemoved);
+    assert!(db
+        .execution_root_entries()
+        .get("fixture-root")?
+        .unwrap()
+        .removed_at
+        .is_some());
+    Ok(())
+}
+
+#[tokio::test]
 async fn frozen_cleanup_keeps_a_registered_worktree_when_git_remove_fails() -> Result<()> {
     let repo = Repo::new()?;
+    let (db, mut metadata) = repo.register()?;
     // A locked clean worktree passes branch/status checks, but ordinary remove
     // must fail. The existing policy must never introduce --force.
     git(
         &repo.root,
         &["worktree", "lock", repo.path.to_str().unwrap()],
     )?;
-    let frozen = FrozenWorktreeCleanup::new(repo.execution()?, repo.root.clone())?;
-    let mut metadata =
-        serde_json::json!({"worktree_path":repo.path,"worktree_branch":"original-stop"});
+    let frozen = FrozenWorktreeCleanup::new(repo.execution()?, repo.root.clone())?
+        .with_registry(db.clone(), None);
     let result =
         cleanup_frozen_worktree(frozen, "original-task", &mut metadata, "task_stop").await?;
-    assert_eq!(result.status, TaskOwnedWorktreeCleanupStatus::Failed);
+    assert_eq!(
+        result.status,
+        TaskOwnedWorktreeCleanupStatus::Failed,
+        "{metadata}"
+    );
     assert!(repo.path.exists());
+    let root = db.execution_root_entries().get("fixture-root")?.unwrap();
+    assert!(root.removed_at.is_none());
+    assert!(root.worktree.unwrap().removal_intent.is_some());
     assert!(result
         .audits
         .iter()

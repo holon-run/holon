@@ -15,7 +15,7 @@ pub(crate) use holon_tools::builtins::switch_workspace::*;
 pub(crate) async fn execute(
     runtime: &RuntimeHandle,
     _agent_id: &str,
-    _authority_class: &AuthorityClass,
+    authority_class: &AuthorityClass,
     input: &Value,
 ) -> Result<crate::tool::ToolResult> {
     let args: SwitchWorkspaceArgs = parse_tool_args(NAME, input)?;
@@ -56,5 +56,14 @@ pub(crate) async fn execute(
         WorkspaceSwitchTarget::Path(path)
     };
     let cwd = normalize_optional_non_empty(args.cwd).map(PathBuf::from);
-    serialize_success(NAME, &runtime.switch_workspace_target(target, cwd).await?)
+    serialize_success(
+        NAME,
+        &runtime
+            .switch_workspace_target_with_project_recovery(
+                target,
+                cwd,
+                *authority_class == AuthorityClass::OperatorInstruction,
+            )
+            .await?,
+    )
 }

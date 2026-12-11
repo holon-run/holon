@@ -34,6 +34,31 @@ enum IdleTickTrigger {
     WakeHint(PendingWakeHint),
 }
 
+fn filter_idle_tick_projection(
+    state: &crate::types::AgentState,
+    projection: &mut scheduler::SchedulerProjection,
+) -> Option<PendingWakeHint> {
+    if state.projection_recovery_pause.is_none() {
+        return state.pending_wake_hint.clone();
+    }
+    let allowed = |work: &crate::types::WorkItemRecord| {
+        super::workspace_recovery::is_new_agent_home_work(state, work)
+    };
+    if projection
+        .current_work_item
+        .as_ref()
+        .is_some_and(|work| !allowed(work))
+    {
+        projection.current_work_item = None;
+        projection.current_work_item_scheduling_state = None;
+    }
+    projection.queued_runnable_work_items.retain(allowed);
+    // A standalone wake hint doesn't establish ownership of a new AgentHome
+    // WorkItem. Keep it durable for the verified project switch.
+    projection.pending_wake_hint = false;
+    None
+}
+
 fn idle_tick_trigger_from_state(
     pending_wake_hint: Option<PendingWakeHint>,
     work_reactivation: Option<(
@@ -169,7 +194,7 @@ impl RuntimeHandle {
             waiting.token = Some(mutation.capture_published_root()?.token);
             read.projection.queue_len = 0;
         }
-        let mut pending_wake_hint = read.state.pending_wake_hint.clone();
+        let mut pending_wake_hint = filter_idle_tick_projection(&read.state, &mut read.projection);
         // The hook can invoke runtime APIs. Only selected owned observations,
         // never the owner reservation, survive its await.
         drop(mutation);
@@ -214,7 +239,7 @@ impl RuntimeHandle {
                 waiting.token = Some(mutation.capture_published_root()?.token);
             }
             drop(mutation);
-            pending_wake_hint = read.state.pending_wake_hint.clone();
+            pending_wake_hint = filter_idle_tick_projection(&read.state, &mut read.projection);
             scheduler_projection = read.projection;
             queued_retry_statuses = self
                 .filter_suppressed_queued_available_work_items(&mut scheduler_projection)
@@ -1159,6 +1184,11 @@ impl RuntimeHandle {
                     ));
                 }
                 let mut guard = self.begin_mutation().await?;
+                if guard.state.projection_recovery_pause.is_some()
+                    && !super::workspace_recovery::is_new_agent_home_work(&guard.state, work_item)
+                {
+                    return Ok(false);
+                }
                 if !waiting.ids.is_empty()
                     && (!waiting.is_current(&guard)? || waiting.has_eligible_input(&guard))
                 {

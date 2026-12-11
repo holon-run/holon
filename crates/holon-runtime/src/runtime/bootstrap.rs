@@ -2984,10 +2984,16 @@ fn prepare_runtime_storage_owned(
         )?;
     }
 
-    if state
-        .worktree_session
+    // Preserve a registered active worktree for the common pre-claim gate.
+    // A missing session path alone is never permission to switch projections.
+    if !state
+        .active_workspace_entry
         .as_ref()
-        .is_some_and(|worktree| !worktree.worktree_path.exists())
+        .is_some_and(|entry| entry.projection_kind == WorkspaceProjectionKind::GitWorktreeRoot)
+        && state
+            .worktree_session
+            .as_ref()
+            .is_some_and(|worktree| !worktree.worktree_path.exists())
     {
         append_bootstrap_audit_event(
             &storage,
@@ -3009,30 +3015,6 @@ fn prepare_runtime_storage_owned(
             ),
         )?;
         state.worktree_session = None;
-        if state
-            .active_workspace_entry
-            .as_ref()
-            .is_some_and(|entry| entry.projection_kind == WorkspaceProjectionKind::GitWorktreeRoot)
-        {
-            let data_dir = storage.data_dir();
-            let workspace_entry = workspace::agent_home_workspace_entry(&data_dir, &agent_id);
-            let kind = WorkspaceProjectionKind::CanonicalRoot;
-            state.active_workspace_entry = Some(ActiveWorkspaceEntry {
-                workspace_id: workspace_entry.workspace_id.clone(),
-                workspace_anchor: workspace_entry.workspace_anchor.clone(),
-                execution_root_id: workspace::build_execution_root_id(
-                    &workspace_entry.workspace_id,
-                    kind,
-                    &workspace_entry.workspace_anchor,
-                )?,
-                execution_root: workspace_entry.workspace_anchor.clone(),
-                projection_kind: kind,
-                access_mode: WorkspaceAccessMode::ExclusiveWrite,
-                cwd: workspace_entry.workspace_anchor.clone(),
-                occupancy_id: None,
-                projection_metadata: None,
-            });
-        }
     }
 
     state

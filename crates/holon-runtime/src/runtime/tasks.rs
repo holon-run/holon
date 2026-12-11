@@ -1548,6 +1548,7 @@ impl RuntimeHandle {
                         "worktree_path": result.worktree_path,
                         "worktree_branch": result.worktree_branch,
                         "changed_files": result.changed_files,
+                        "registration": result.registration,
                     });
                     (
                         worktree::format_worktree_task_result(&result),
@@ -2612,6 +2613,28 @@ impl RuntimeHandle {
                         }
                     }
                     task_detail["worktree"] = original;
+                } else if let Some(observed) = task_detail
+                    .get_mut("worktree")
+                    .and_then(|v| v.as_object_mut())
+                {
+                    // The terminal observation reports what the child used, not
+                    // the generation the parent registered before admission.
+                    observed.remove("registration");
+                    if let Some(registration) = task_detail_for_result
+                        .get("worktree")
+                        .filter(|registered| {
+                            ["worktree_path", "worktree_branch"].into_iter().all(|key| {
+                                let expected =
+                                    registered.get(key).and_then(serde_json::Value::as_str);
+                                expected.is_some()
+                                    && expected
+                                        == observed.get(key).and_then(serde_json::Value::as_str)
+                            })
+                        })
+                        .and_then(|registered| registered.get("registration"))
+                    {
+                        observed.insert("registration".into(), registration.clone());
+                    }
                 } else if task_detail.get("worktree").is_none() {
                     if let Some(original) = task_detail_for_result.get("worktree") {
                         task_detail["worktree"] = original.clone();
@@ -2665,6 +2688,7 @@ impl RuntimeHandle {
                             worktree_branch: branch.clone(),
                             changed_files: changed_files.clone(),
                             failed: status == TaskStatus::Failed,
+                            registration: None,
                         });
                     }
                 }

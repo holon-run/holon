@@ -329,6 +329,19 @@ pub fn upsert_workspace_occupancy_tx(
     if record.released_at.is_none() {
         crate::reclamation::ensure_work_admission_tx(tx, &record.holder_agent_id)?;
         crate::reclamation::ensure_root_admission_tx(tx, &record.execution_root_id)?;
+        let retiring: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM execution_root_entries
+               WHERE execution_root_id = ?1
+                 AND (removed_at IS NOT NULL
+                   OR json_extract(payload_json, '$.worktree.removal_intent') IS NOT NULL
+                   OR json_extract(payload_json, '$.worktree.last_cleanup.status') = 'removing'))",
+            [&record.execution_root_id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !retiring,
+            "execution root is removed or has a pending removal"
+        );
     }
     let payload_json = serde_json::to_string(record)?;
     let access_mode = enum_string(&record.access_mode)?;

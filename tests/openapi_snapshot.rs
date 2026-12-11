@@ -110,6 +110,23 @@ fn timezone_clear_uses_a_dedicated_request_schema() {
 }
 
 #[test]
+fn workspace_reconciliation_requires_a_string_workspace_path_parameter() {
+    let openapi = holon::openapi::generate_openapi_json();
+    let operation = &openapi["paths"]["/api/control/workspaces/{workspace_id}/reconcile"]["post"];
+    assert_eq!(operation["operationId"], "reconcileWorkspaceRoots");
+    let parameters = operation["parameters"]
+        .as_array()
+        .expect("reconciliation operation parameters");
+    let workspace_id = parameters
+        .iter()
+        .find(|parameter| parameter["name"] == "workspace_id")
+        .expect("workspace_id parameter");
+    assert_eq!(workspace_id["in"], "path");
+    assert_eq!(workspace_id["required"], true);
+    assert_eq!(workspace_id["schema"]["type"], "string");
+}
+
+#[test]
 fn openapi_snapshot_matches_generated_schema() {
     let live = serde_json::to_string_pretty(&holon::openapi::generate_openapi_json())
         .expect("serialize generated OpenAPI");

@@ -357,6 +357,7 @@ enum PrepareMessageOutcome {
     /// The parking event belongs to the original writer, so it travels with
     /// the outcome instead of being appended outside the qualified Audit.
     ProviderParked(Option<AuditEvent>),
+    ProjectionRecoveryHeld,
     DeferredUntilRunnable,
     WaitingReply,
 }
@@ -770,6 +771,60 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         )
     }
 
+    /// Contract 5080/4 pre-claim gate: validate the active workspace projection
+    /// before claiming queued work. A confirmed-missing root (filesystem and
+    /// Git both absent, no in-flight business) is recovered transactionally
+    /// back to AgentHome with a durable pause; anything ambiguous, unreadable,
+    /// or busy blocks dispatch and keeps the persisted state untouched.
+    async fn reconcile_projection_recovery_gate(
+        &self,
+        guard: &mut super::state_mutation::RuntimeMutation,
+    ) -> Result<Option<RunLoopPoll>> {
+        let state = guard.committed_state();
+        if matches!(state.status, AgentStatus::Stopped)
+            || self.runtime.inner.shutdown_requested.load(Ordering::SeqCst)
+        {
+            return Ok(None);
+        }
+        let decision =
+            super::workspace_recovery::claim_projection_gate(self.runtime, state).await?;
+        match decision {
+            super::workspace_recovery::ProjectionGateDecision::Proceed => Ok(None),
+            super::workspace_recovery::ProjectionGateDecision::Blocked { reason, detail } => {
+                tracing::warn!(
+                    agent_id = %state.id,
+                    reason = %reason,
+                    detail = %detail,
+                    "projection gate blocked dispatch before claim"
+                );
+                Ok(Some(RunLoopPoll::Idle))
+            }
+            super::workspace_recovery::ProjectionGateDecision::Recover(evidence) => {
+                let state = state.clone();
+                let agent_id = state.id.clone();
+                match super::workspace_recovery::recover_to_agent_home(
+                    self.runtime,
+                    guard,
+                    &state,
+                    &evidence,
+                )
+                .await
+                {
+                    Ok(()) => tracing::info!(
+                        agent_id = %agent_id,
+                        "agent recovered to AgentHome after confirmed projection loss"
+                    ),
+                    Err(error) => tracing::warn!(
+                        agent_id = %agent_id,
+                        error = %error,
+                        "projection recovery commit failed; state retained for retry"
+                    ),
+                }
+                Ok(Some(RunLoopPoll::Idle))
+            }
+        }
+    }
+
     pub(super) async fn reconcile_stale_run_projection(
         &self,
         boundary: StaleRunProjectionBoundary,
@@ -1176,6 +1231,16 @@ impl<'a> SchedulerDecisionExecutor<'a> {
 
     async fn poll_inner(&self, waiting: &mut WaitingReplyQueue) -> Result<RunLoopPoll> {
         let started_at = std::time::Instant::now();
+        // Contract 5080/4: the active workspace projection must validate
+        // before any queue claim, for cold wakes and loaded dispatch alike.
+        let projection_gate = {
+            let mut guard = self.runtime.begin_mutation().await?;
+            self.reconcile_projection_recovery_gate(&mut guard).await?
+        };
+        if let Some(poll) = projection_gate {
+            crate::diagnostics::record_scheduler_poll(poll.outcome_name(), started_at.elapsed());
+            return Ok(poll);
+        }
         self.reconcile_stale_run_projection(StaleRunProjectionBoundary::RunLoopPoll)
             .await?;
         self.runtime.reconcile_context_budget_stops().await?;
@@ -1303,6 +1368,12 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 PrepareMessageOutcome::DeferredUntilRunnable => {
                     provider_parked.insert(candidate.message.id.clone());
                 }
+                PrepareMessageOutcome::ProjectionRecoveryHeld => {
+                    // This is an eligibility hold, not a disposition. Keep the
+                    // original queue entry and its canonical execution intact.
+                    waiting.ids.insert(candidate.message.id.clone());
+                    provider_parked.insert(candidate.message.id.clone());
+                }
                 PrepareMessageOutcome::Poll(poll) => {
                     crate::diagnostics::record_scheduler_poll(
                         poll.outcome_name(),
@@ -1403,8 +1474,29 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         }
         let selection = candidate.selection.as_ref();
         let prior_plain_delivery = selection.and_then(|proof| proof.prior_plain_delivery.as_ref());
-        let plain_delivery = prior_plain_delivery.is_some()
+        use super::workspace_recovery::RecoveryQueueAdmission;
+        let recovery_admission = super::workspace_recovery::recovery_queue_admission(
+            &candidate.prior_state,
+            &candidate.message,
+            queue_entry
+                .as_ref()
+                .expect("pending queue entry was validated"),
+        );
+        if recovery_admission == RecoveryQueueAdmission::Hold {
+            return Ok(ControlFlow::Break(
+                PrepareMessageOutcome::ProjectionRecoveryHeld,
+            ));
+        }
+        let plain_delivery = recovery_admission == RecoveryQueueAdmission::IsolatedOperator
+            || prior_plain_delivery.is_some()
             || selection.is_some_and(|proof| proof.plain_delivery_reason.is_some());
+        if recovery_admission == RecoveryQueueAdmission::AgentHomeWork && plain_delivery {
+            // Degrading the source to lifecycle delivery erases the binding
+            // that made it eligible for AgentHome in the first place.
+            return Ok(ControlFlow::Break(
+                PrepareMessageOutcome::ProjectionRecoveryHeld,
+            ));
+        }
         let mut persisted_message = candidate.message.clone();
         if plain_delivery {
             // This is a dispatch copy, never the canonical message or its CAS.
@@ -1467,7 +1559,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             {
                 super::tasks::ReplyReconciliation::Ready => {}
                 super::tasks::ReplyReconciliation::Changed => {
-                    return Ok(ControlFlow::Break(PrepareMessageOutcome::Replan))
+                    return Ok(ControlFlow::Break(PrepareMessageOutcome::Replan));
                 }
                 // Receipt attachment notifies the scheduler. This is an in-flight
                 // producer, not a failed canonical claim or a poison queue head.
@@ -1532,6 +1624,26 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         {
             return Ok(ControlFlow::Break(PrepareMessageOutcome::Replan));
         }
+        if recovery_admission == RecoveryQueueAdmission::AgentHomeWork {
+            let id = candidate
+                .message
+                .work_item_id
+                .as_deref()
+                .expect("classified WorkItem source");
+            let local_work = read.work.work_item(id)?.is_some_and(|work| {
+                super::workspace_recovery::is_new_agent_home_work(&read.state, work)
+            });
+            let only_local_waits = read
+                .work
+                .waits_triggered_by(&candidate.message.id)?
+                .into_iter()
+                .all(|wait| wait.work_item_id.as_deref() == Some(id));
+            if !local_work || !only_local_waits {
+                return Ok(ControlFlow::Break(
+                    PrepareMessageOutcome::ProjectionRecoveryHeld,
+                ));
+            }
+        }
         require_interrupted_source_allocations(inputs, &persisted_message.id)?;
         let projection = &read.projection;
         let prior_closure =
@@ -1586,6 +1698,14 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 &read.recovered_replies,
             )
         };
+        if recovery_admission == RecoveryQueueAdmission::AgentHomeWork
+            && !matches!(&claim, Ok(CanonicalClaimOutcome::Plan(plan))
+                if plan.work_item_id == candidate.message.work_item_id)
+        {
+            return Ok(ControlFlow::Break(
+                PrepareMessageOutcome::ProjectionRecoveryHeld,
+            ));
+        }
         let mut canonical_claim = match claim {
             Ok(CanonicalClaimOutcome::ReduceOnly) => None,
             Ok(CanonicalClaimOutcome::ConsumeSettledRecoverySource) => {
@@ -2251,6 +2371,12 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                         guard.state.clone(),
                         guard.queue.len(),
                     )));
+                }
+                // Planning may yield to filesystem changes or a workspace
+                // switch after the poll-time check. Revalidate under the
+                // reservation used to commit the claim.
+                if let Some(poll) = self.reconcile_projection_recovery_gate(&mut guard).await? {
+                    return Ok(PrepareMessageOutcome::Poll(poll));
                 }
                 let scheduling_request =
                     matches!(persisted_message.origin, MessageOrigin::Timer { .. }).then(|| {
@@ -3021,7 +3147,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                     return Ok(CanonicalClaimOutcome::RejectQueued {
                         scenario_class,
                         reason: "canonical_execution_work_item_pruned",
-                    })
+                    });
                 }
             }
         }
@@ -3671,7 +3797,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 return Ok(CanonicalClaimOutcome::RejectQueued {
                     scenario_class,
                     reason: "canonical_lifecycle_binding_mismatch",
-                })
+                });
             }
         };
         let provider_source = if matches!(
@@ -4148,7 +4274,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                             Err(error)
                                 if super::provider_recovery::is_preparation_error(&error) =>
                             {
-                                return Err(error)
+                                return Err(error);
                             }
                             Err(error) => error.to_string(),
                         },
@@ -4156,16 +4282,24 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                     }
                 };
                 Some(crate::types::BriefRecord::new(
-                &message.agent_id,
-                crate::types::BriefKind::Failure,
-                format!(
-                    "Provider recovery rejected; no model request or unrelated focused task was executed. Reason: {detail}. source turn={}, source message={}.",
-                    message.source_refs.get("source_turn_id").map(String::as_str).unwrap_or("missing"),
-                    message.source_refs.get("source_message_id").map(String::as_str).unwrap_or("missing"),
-                ),
-                Some(message.id.clone()),
-                None,
-            ))
+                    &message.agent_id,
+                    crate::types::BriefKind::Failure,
+                    format!(
+                        "Provider recovery rejected; no model request or unrelated focused task was executed. Reason: {detail}. source turn={}, source message={}.",
+                        message
+                            .source_refs
+                            .get("source_turn_id")
+                            .map(String::as_str)
+                            .unwrap_or("missing"),
+                        message
+                            .source_refs
+                            .get("source_message_id")
+                            .map(String::as_str)
+                            .unwrap_or("missing"),
+                    ),
+                    Some(message.id.clone()),
+                    None,
+                ))
             } else {
                 None
             };
@@ -4706,7 +4840,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             match super::provider_recovery::resolve_from_captured(inputs, message, execution) {
                 Ok(source) => source,
                 Err(error) if super::provider_recovery::is_preparation_error(&error) => {
-                    return Err(error)
+                    return Err(error);
                 }
                 Err(_) => return Ok(None),
             };
@@ -7464,6 +7598,7 @@ mod tests {
                     panic!("selected non-head message was unexpectedly provider parked");
                 }
                 PrepareMessageOutcome::DeferredUntilRunnable
+                | PrepareMessageOutcome::ProjectionRecoveryHeld
                 | PrepareMessageOutcome::WaitingReply => {
                     panic!("selected non-head message was unexpectedly deferred");
                 }

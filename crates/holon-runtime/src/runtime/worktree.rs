@@ -47,6 +47,7 @@ impl TaskOwnedWorktreeCleanupStatus {
 struct TaskOwnedWorktreeArtifact {
     worktree_path: PathBuf,
     worktree_branch: String,
+    registration: Option<TaskWorktreeRegistration>,
 }
 
 #[derive(Debug, Clone)]
@@ -174,6 +175,7 @@ impl RuntimeHandle {
             original_branch,
             worktree_path,
             worktree_branch: branch_name.to_string(),
+            registration: None,
         })
     }
 
@@ -184,6 +186,24 @@ impl RuntimeHandle {
         worktree_path: PathBuf,
         worktree_branch: String,
     ) -> Result<()> {
+        self.enter_managed_worktree(ManagedWorktreeSeed {
+            original_cwd,
+            original_branch,
+            worktree_path,
+            worktree_branch,
+            registration: None,
+        })
+        .await
+    }
+
+    pub(crate) async fn enter_managed_worktree(&self, seed: ManagedWorktreeSeed) -> Result<()> {
+        let ManagedWorktreeSeed {
+            original_cwd,
+            original_branch,
+            worktree_path,
+            worktree_branch,
+            registration,
+        } = seed;
         let agent_id = self.agent_id().await?;
         let worktree_session = WorktreeSession {
             original_cwd,
@@ -200,11 +220,39 @@ impl RuntimeHandle {
                 .ok_or_else(|| anyhow!("agent has no active workspace attachment"))?;
             (entry.workspace_id.clone(), entry.workspace_anchor.clone())
         };
-        let execution_root_id = Self::build_execution_root_id(
-            &workspace_id,
-            WorkspaceProjectionKind::GitWorktreeRoot,
-            &worktree_path,
-        )?;
+        let execution_root_id = match registration {
+            Some(registration) => {
+                let entry = self
+                    .inner
+                    .runtime_db
+                    .execution_root_entries()
+                    .get(&registration.execution_root_id)?
+                    .context("missing task worktree registration")?;
+                let workspace = self
+                    .workspace_entry_for_use(&workspace_id)
+                    .await?
+                    .context("missing task workspace")?;
+                anyhow::ensure!(
+                    entry.workspace_id == workspace_id
+                        && entry.filesystem_path == worktree_path
+                        && entry
+                            .worktree
+                            .as_ref()
+                            .and_then(|artifact| artifact.generation.as_ref())
+                            .is_some_and(
+                                |generation| generation.token == registration.generation_token
+                            ),
+                    "task worktree registration changed before entry"
+                );
+                super::worktree_evidence::verify_live_generation(&workspace, &entry)?;
+                entry.execution_root_id
+            }
+            None => Self::build_execution_root_id(
+                &workspace_id,
+                WorkspaceProjectionKind::GitWorktreeRoot,
+                &worktree_path,
+            )?,
+        };
         let occupancy = if let Some(bridge) = self.inner.host_bridge.as_ref() {
             bridge
                 .acquire_workspace_occupancy(
@@ -572,7 +620,7 @@ impl RuntimeHandle {
 
     /// Capture the durable Git identity of a freshly created managed worktree
     /// for the execution-root registration (#4770 rule 4).
-    async fn worktree_registration_identity(
+    pub(super) async fn worktree_registration_identity(
         &self,
         session: &WorktreeSession,
     ) -> Result<Option<crate::types::WorktreeArtifactMetadata>> {
@@ -619,6 +667,9 @@ impl RuntimeHandle {
             })
         };
         let agent_id = self.agent_id().await?;
+        let common_dir = normalize(git_common_dir_text)?;
+        let git_dir = normalize(git_dir_text)?;
+        let generation = super::worktree_evidence::capture_generation(path, &common_dir, &git_dir)?;
         Ok(Some(crate::types::WorktreeArtifactMetadata {
             provenance: crate::types::WorktreeProvenance::RuntimeCreated,
             registered_by_agent_id: Some(agent_id.clone()),
@@ -630,93 +681,21 @@ impl RuntimeHandle {
             detached: false,
             requested_base_ref: None,
             resolved_base_commit: None,
-            git_common_dir: Some(normalize(git_common_dir_text)?),
-            git_dir: Some(normalize(git_dir_text)?),
+            git_common_dir: Some(common_dir),
+            git_dir: Some(git_dir),
+            generation: Some(generation),
+            removal_intent: None,
             last_cleanup: None,
         }))
     }
 
-    pub(crate) async fn discard_managed_worktree(&self, worktree: &WorktreeSession) -> Result<()> {
-        let execution = self
-            .effective_execution(ExecutionScopeKind::AgentTurn)
-            .await?;
-        let remove_output = self
-            .system()
-            .run(
-                &execution,
-                ProcessRequest {
-                    program: ProgramInvocation::Argv {
-                        program: "git".into(),
-                        args: vec![
-                            OsString::from("worktree"),
-                            OsString::from("remove"),
-                            OsString::from("--force"),
-                            worktree.worktree_path.as_os_str().to_os_string(),
-                        ],
-                    },
-                    cwd: Some(worktree.original_cwd.clone()),
-                    env: vec![],
-                    stdin: StdioSpec::Null,
-                    tty: false,
-                    capture: CaptureSpec::BOTH,
-                    timeout: None,
-                    purpose: ProcessPurpose::WorktreeSetup,
-                },
-            )
-            .await
-            .context("failed to remove git worktree")?;
-        if !remove_output.exit_status.success() {
-            let stderr = String::from_utf8_lossy(&remove_output.stderr)
-                .trim()
-                .to_string();
-            return Err(anyhow!("git worktree remove failed: {stderr}"));
-        }
-
-        let branch_output = self
-            .system()
-            .run(
-                &execution,
-                ProcessRequest {
-                    program: ProgramInvocation::Argv {
-                        program: "git".into(),
-                        args: vec![
-                            OsString::from("branch"),
-                            OsString::from("-D"),
-                            OsString::from(&worktree.worktree_branch),
-                        ],
-                    },
-                    cwd: Some(worktree.original_cwd.clone()),
-                    env: vec![],
-                    stdin: StdioSpec::Null,
-                    tty: false,
-                    capture: CaptureSpec::BOTH,
-                    timeout: None,
-                    purpose: ProcessPurpose::InternalGit,
-                },
-            )
-            .await
-            .context("failed to remove worktree branch")?;
-        if !branch_output.exit_status.success() {
-            let stderr = String::from_utf8_lossy(&branch_output.stderr)
-                .trim()
-                .to_string();
-            return Err(anyhow!("git branch -D failed: {stderr}"));
-        }
-        Ok(())
-    }
-
     pub async fn exit_worktree(&self, original_cwd: PathBuf, removed: bool) -> Result<()> {
-        let (occupancy_id, prev_execution_root_id) = {
+        let occupancy_id = {
             let mut guard = self.begin_mutation().await?;
             let session = guard.state.worktree_session.take();
             if session.is_none() {
                 return Err(anyhow!("no active managed worktree to exit"));
             }
-            let prev_execution_root_id = guard
-                .state
-                .active_workspace_entry
-                .as_ref()
-                .map(|entry| entry.execution_root_id.clone());
             let occupancy_id = guard
                 .state
                 .active_workspace_entry
@@ -752,28 +731,10 @@ impl RuntimeHandle {
                     }),
                 ))
                 .await?;
-            (occupancy_id, prev_execution_root_id)
+            occupancy_id
         };
-        // Soft-delete the worktree execution root entry from the registry
-        // when the worktree was physically removed.
-        if removed {
-            if let Some(root_id) = prev_execution_root_id.as_deref() {
-                if !root_id.starts_with("canonical_root:") {
-                    if let Err(error) = self
-                        .inner
-                        .runtime_db
-                        .execution_root_entries()
-                        .mark_removed(root_id)
-                    {
-                        tracing::warn!(
-                            execution_root_id = root_id,
-                            error = %error,
-                            "failed to mark execution root as removed"
-                        );
-                    }
-                }
-            }
-        }
+        // The caller's `removed` observation is audit information only. The
+        // removal transaction owns the exact-generation registry tombstone.
         if let Some(occupancy_id) = occupancy_id.as_deref() {
             if let Some(bridge) = self.inner.host_bridge.as_ref() {
                 let _ = bridge.release_workspace_occupancy(occupancy_id).await?;
@@ -812,16 +773,7 @@ impl RuntimeHandle {
         if let Some(detail) = detail.as_object_mut() {
             detail.insert("workspace_mode".into(), serde_json::json!("worktree"));
             detail.insert("task_status".into(), serde_json::json!("running"));
-            detail.insert(
-                "worktree".into(),
-                serde_json::json!({
-                    "worktree_path": seed.worktree_path,
-                    "worktree_branch": seed.worktree_branch,
-                    "projection_kind": "git_worktree_root",
-                    "original_cwd": seed.original_cwd,
-                    "original_branch": seed.original_branch,
-                }),
-            );
+            detail.insert("worktree".into(), seed.task_worktree_detail());
         }
         let status = if matches!(task.status, TaskStatus::Queued) {
             TaskStatus::Running
@@ -1209,6 +1161,12 @@ fn parse_task_owned_worktree_artifact(
     Ok(TaskOwnedWorktreeArtifact {
         worktree_path: PathBuf::from(worktree_path),
         worktree_branch: worktree_branch.to_string(),
+        registration: worktree
+            .get("registration")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .flatten(),
     })
 }
 

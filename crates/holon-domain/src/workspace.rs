@@ -169,6 +169,15 @@ pub struct WorktreeCleanupEvidence {
     pub inspected_at: DateTime<Utc>,
 }
 
+/// Identity collected when registering both the checkout and its Git
+/// administrative state. A Git path or branch can be reused by a new checkout.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorktreeGeneration {
+    pub token: String,
+    pub checkout_birth: DateTime<Utc>,
+    pub repository_birth: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorktreeArtifactMetadata {
     pub provenance: WorktreeProvenance,
@@ -197,6 +206,11 @@ pub struct WorktreeArtifactMetadata {
     pub git_common_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<WorktreeGeneration>,
+    /// The generation for which runtime durably began physical removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal_intent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_cleanup: Option<WorktreeCleanupEvidence>,
 }

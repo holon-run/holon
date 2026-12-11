@@ -149,6 +149,36 @@ impl RuntimeHandle {
             entry.root_kind == WorkspaceProjectionKind::GitWorktreeRoot
                 && entry.removed_at.is_none()
         }) {
+            let repository_identity_proven =
+                super::worktree_evidence::has_registered_repository_identity(entry);
+            let worktree = entry
+                .worktree
+                .get_or_insert_with(|| WorktreeArtifactMetadata {
+                    provenance: WorktreeProvenance::Discovered,
+                    registered_by_agent_id: Some(state.id.clone()),
+                    registered_by_incarnation: Some(self.instance_incarnation()),
+                    authorized_agent_ids: vec![state.id.clone()],
+                    branch: None,
+                    branch_ref: None,
+                    head_commit: None,
+                    detached: false,
+                    requested_base_ref: None,
+                    resolved_base_commit: None,
+                    git_common_dir: None,
+                    git_dir: None,
+                    generation: None,
+                    removal_intent: None,
+                    last_cleanup: None,
+                });
+            if !repository_identity_proven {
+                worktree.last_cleanup = Some(WorktreeCleanupEvidence {
+                    status: "repository_identity_unproven".into(),
+                    changed_files: Vec::new(),
+                    error: Some(super::worktree_evidence::REPOSITORY_IDENTITY_UNPROVEN.into()),
+                    inspected_at: chrono::Utc::now(),
+                });
+                continue;
+            }
             let Some(workspace) = workspaces
                 .iter()
                 .find(|workspace| workspace.workspace_id == entry.workspace_id)
@@ -181,21 +211,6 @@ impl RuntimeHandle {
             .await;
             match inspection {
                 Ok((record, changed_files)) => {
-                    let worktree = entry.worktree.get_or_insert(WorktreeArtifactMetadata {
-                        provenance: WorktreeProvenance::Discovered,
-                        registered_by_agent_id: Some(state.id.clone()),
-                        registered_by_incarnation: Some(self.instance_incarnation()),
-                        authorized_agent_ids: vec![state.id.clone()],
-                        branch: None,
-                        branch_ref: None,
-                        head_commit: None,
-                        detached: false,
-                        requested_base_ref: None,
-                        resolved_base_commit: None,
-                        git_common_dir: None,
-                        git_dir: None,
-                        last_cleanup: None,
-                    });
                     worktree.branch = record
                         .branch_ref
                         .as_deref()
@@ -219,21 +234,6 @@ impl RuntimeHandle {
                     });
                 }
                 Err(error) => {
-                    let worktree = entry.worktree.get_or_insert(WorktreeArtifactMetadata {
-                        provenance: WorktreeProvenance::Discovered,
-                        registered_by_agent_id: Some(state.id.clone()),
-                        registered_by_incarnation: Some(self.instance_incarnation()),
-                        authorized_agent_ids: vec![state.id.clone()],
-                        branch: None,
-                        branch_ref: None,
-                        head_commit: None,
-                        detached: false,
-                        requested_base_ref: None,
-                        resolved_base_commit: None,
-                        git_common_dir: None,
-                        git_dir: None,
-                        last_cleanup: None,
-                    });
                     worktree.last_cleanup = Some(WorktreeCleanupEvidence {
                         status: "inspection_failed".into(),
                         changed_files: Vec::new(),
@@ -414,8 +414,25 @@ impl RuntimeHandle {
         target: WorkspaceSwitchTarget,
         requested_cwd: Option<PathBuf>,
     ) -> Result<SwitchWorkspaceResult> {
+        self.switch_workspace_target_with_project_recovery(target, requested_cwd, false)
+            .await
+    }
+
+    pub(crate) async fn switch_workspace_target_with_project_recovery(
+        &self,
+        target: WorkspaceSwitchTarget,
+        requested_cwd: Option<PathBuf>,
+        operator_instruction: bool,
+    ) -> Result<SwitchWorkspaceResult> {
         let _admission = self.execution_admission_lease()?;
         let state = self.agent_state().await?;
+        if state.projection_recovery_pause.is_some() {
+            anyhow::ensure!(
+                operator_instruction
+                    && super::workspace_recovery::confirmed_agent_home(&state).is_some(),
+                "select a valid project root with SwitchWorkspace in an operator turn after confirming AgentHome recovery"
+            );
+        }
         let (workspace, execution_root, projection_kind, default_cwd, selected_root_id) =
             match target {
                 WorkspaceSwitchTarget::WorkspaceId(workspace_id) => {
@@ -523,12 +540,18 @@ impl RuntimeHandle {
 
         match projection_kind {
             WorkspaceProjectionKind::CanonicalRoot => {
-                self.enter_workspace(
+                if state.projection_recovery_pause.is_some() {
+                    // A directory alone is not evidence that an attached
+                    // canonical project is still a usable repository.
+                    self.git_worktree_records(&workspace).await?;
+                }
+                self.enter_workspace_with_project_switch(
                     &workspace,
                     WorkspaceProjectionKind::CanonicalRoot,
                     WorkspaceAccessMode::SharedRead,
                     cwd,
                     None,
+                    operator_instruction,
                 )
                 .await?;
             }
@@ -548,12 +571,13 @@ impl RuntimeHandle {
                         None,
                     )
                     .await?;
-                self.enter_existing_git_worktree_with_id(
+                self.enter_existing_git_worktree_with_project_switch(
                     &workspace,
                     execution_root,
                     WorkspaceAccessMode::ExclusiveWrite,
                     cwd,
                     registered.execution_root_id,
+                    operator_instruction,
                 )
                 .await?;
             }
@@ -961,6 +985,38 @@ impl RuntimeHandle {
         .await
     }
 
+    /// Cleanup of a newly registered checkout after activation is known not
+    /// to have committed. Unlike operator removal, this never switches roots
+    /// or touches the branch.
+    pub(super) async fn rollback_unactivated_worktree(
+        &self,
+        workspace: &WorkspaceEntry,
+        execution_root_id: &str,
+    ) -> Result<()> {
+        let _lease = match self.inner.host_bridge.as_ref() {
+            Some(bridge) => Some(
+                bridge
+                    .acquire_workspace_cleanup_lease(execution_root_id)
+                    .await?,
+            ),
+            None => None,
+        };
+        let db = &self.inner.runtime_db;
+        let root = db
+            .execution_root_entries()
+            .get(execution_root_id)?
+            .context("unactivated worktree registration is missing")?;
+        let evidence =
+            &super::worktree_evidence::prepare_physical_removal(db, workspace, &root, false)?;
+        let path = root
+            .filesystem_path
+            .to_str()
+            .context("worktree path is not UTF-8")?;
+        self.git_stdout(workspace, &["worktree", "remove", path])
+            .await?;
+        super::worktree_evidence::archive_absent(db, workspace, evidence)
+    }
+
     pub(crate) async fn remove_registered_worktree_selector(
         &self,
         execution_root_id: Option<&str>,
@@ -1035,6 +1091,38 @@ impl RuntimeHandle {
             .workspace_entry_for_use(&entry.workspace_id)
             .await?
             .ok_or_else(|| anyhow!("workspace `{}` was not found", entry.workspace_id))?;
+        if super::worktree_evidence::path_is_absent(&entry)? {
+            anyhow::ensure!(
+                execution_root_id.is_some(),
+                "missing worktrees may only be retired by execution_root_id"
+            );
+            anyhow::ensure!(
+                branch_policy == WorktreeBranchPolicy::Keep,
+                "registry-only retirement cannot delete a branch"
+            );
+            let _lease = match self.inner.host_bridge.as_ref() {
+                Some(bridge) => Some(
+                    bridge
+                        .acquire_workspace_cleanup_lease(&resolved_execution_root_id)
+                        .await?,
+                ),
+                None => None,
+            };
+            super::worktree_evidence::archive_absent(&self.inner.runtime_db, &workspace, &entry)?;
+            return Ok(RemoveWorktreeResult {
+                execution_root_id: resolved_execution_root_id,
+                disposition: "retired_registration".into(),
+                switched: false,
+                removed: false,
+                branch_deleted: false,
+                branch: None,
+                branch_tip: None,
+                changed_files: Vec::new(),
+                error: None,
+                branch_retained_reason: None,
+                summary_text: Some("only the registration was retired; no filesystem, Git metadata or branch changes".into()),
+            });
+        }
         let worktree_metadata = entry
             .worktree
             .as_ref()
@@ -1245,6 +1333,12 @@ impl RuntimeHandle {
             ),
             None => None,
         };
+        let intent = super::worktree_evidence::prepare_physical_removal(
+            &self.inner.runtime_db,
+            &workspace,
+            &entry,
+            false,
+        )?;
         let remove = self
             .run_git(
                 &workspace,
@@ -1257,16 +1351,6 @@ impl RuntimeHandle {
             )
             .await?;
         if !remove.success {
-            update_cleanup_evidence(
-                &mut entry,
-                "failed",
-                Vec::new(),
-                Some(remove.stderr.clone()),
-            );
-            self.inner
-                .runtime_db
-                .execution_root_entries()
-                .upsert(&entry)?;
             return Ok(RemoveWorktreeResult {
                 execution_root_id: resolved_execution_root_id.clone(),
                 disposition: "failed".into(),
@@ -1282,10 +1366,7 @@ impl RuntimeHandle {
             });
         }
 
-        self.inner
-            .runtime_db
-            .execution_root_entries()
-            .mark_removed(&resolved_execution_root_id)?;
+        super::worktree_evidence::archive_absent(&self.inner.runtime_db, &workspace, &intent)?;
         let mut branch_deleted = false;
         if branch_policy == WorktreeBranchPolicy::DeleteIfMerged && branch_retained_reason.is_none()
         {
@@ -1414,6 +1495,48 @@ impl RuntimeHandle {
         Ok(None)
     }
 
+    pub(super) async fn register_new_task_worktree(
+        &self,
+        state: &AgentState,
+        path: &Path,
+        branch: &str,
+    ) -> Result<super::TaskWorktreeRegistration> {
+        let binding = state
+            .active_workspace_entry
+            .as_ref()
+            .context("missing task workspace")?;
+        let workspace = self
+            .workspace_entry_for_use(&binding.workspace_id)
+            .await?
+            .context("task workspace is not registered")?;
+        let path = crate::system::workspace::normalize_path(path)?;
+        let branch_ref = format!("refs/heads/{branch}");
+        let record = self
+            .git_worktree_records(&workspace)
+            .await?
+            .into_iter()
+            .find(|record| record.path == path && record.branch_ref.as_deref() == Some(&branch_ref))
+            .context("new task worktree is not registered with its Git repository")?;
+        let entry = self
+            .register_worktree_artifact(
+                &state.id,
+                &workspace,
+                &record,
+                WorktreeProvenance::RuntimeCreated,
+                None,
+                None,
+            )
+            .await?;
+        let generation = entry
+            .worktree
+            .and_then(|artifact| artifact.generation)
+            .context("task worktree has no trusted registration generation")?;
+        Ok(super::TaskWorktreeRegistration {
+            execution_root_id: entry.execution_root_id,
+            generation_token: generation.token,
+        })
+    }
+
     async fn register_worktree_artifact(
         &self,
         agent_id: &str,
@@ -1449,28 +1572,40 @@ impl RuntimeHandle {
             })?;
         let repository = self.inner.runtime_db.execution_root_entries();
         let active_entries = repository.active_for_workspace(&workspace.workspace_id)?;
-        let existing = active_entries
+        let mut matches = active_entries
             .iter()
-            .find(|entry| {
-                entry.filesystem_path == record.path
-                    && entry.worktree.as_ref().is_none_or(|worktree| {
-                        worktree
-                            .git_dir
-                            .as_ref()
-                            .is_none_or(|registered| registered == &git_dir)
-                    })
-            })
-            .cloned();
-        for stale in active_entries.iter().filter(|entry| {
-            entry.filesystem_path == record.path
-                && entry.execution_root_id
-                    != existing
-                        .as_ref()
-                        .map(|entry| entry.execution_root_id.as_str())
-                        .unwrap_or_default()
-        }) {
-            repository.mark_removed(&stale.execution_root_id)?;
-        }
+            .filter(|entry| entry.filesystem_path == record.path);
+        let existing = matches.next().cloned();
+        anyhow::ensure!(
+            matches.next().is_none(),
+            "multiple registrations for linked worktree"
+        );
+        let generation = match existing.as_ref() {
+            Some(existing) => {
+                let metadata = existing
+                    .worktree
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("existing worktree registration has no Git identity"))?;
+                anyhow::ensure!(
+                    metadata.git_dir.as_ref() == Some(&git_dir)
+                        && metadata.git_common_dir.as_ref() == Some(&common_dir)
+                        && metadata.removal_intent.is_none()
+                        && !super::worktree_evidence::has_legacy_removal_intent(metadata),
+                    "existing worktree registration changed or has pending removal"
+                );
+                if metadata.generation.is_some() {
+                    super::worktree_evidence::verify_live_generation(workspace, existing)?;
+                }
+                // Never promote historical metadata to a generation proof
+                // just because a worktree presently occupies its path.
+                metadata.generation.clone()
+            }
+            None => Some(super::worktree_evidence::capture_generation(
+                &record.path,
+                &common_dir,
+                &git_dir,
+            )?),
+        };
         let execution_root_id = existing
             .as_ref()
             .map(|entry| entry.execution_root_id.clone())
@@ -1535,6 +1670,8 @@ impl RuntimeHandle {
                 }),
                 git_common_dir: Some(common_dir),
                 git_dir: Some(git_dir),
+                generation,
+                removal_intent: None,
                 last_cleanup: existing
                     .and_then(|entry| entry.worktree)
                     .and_then(|worktree| worktree.last_cleanup),
