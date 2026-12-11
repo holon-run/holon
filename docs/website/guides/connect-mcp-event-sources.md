@@ -100,12 +100,9 @@ For username/password, custom headers, or other credential kinds, see
 ## 1. Register a connector instance
 
 Register connector instances with `holon config connector`
-(`holon config mcp` is an alias). All `config connector` subcommands—including
-`list` and `show` as well as `add`, `sync`, `enable`, `disable`, `remove`,
-`bind`, and `unbind`—use the local configuration with the CLI process's
-existing access, whether or not an agent caller is declared. They do not use
-daemon control. For an MCP server, pass either `--http` or `--stdio`, not
-both.
+(`holon config mcp` is an alias). These commands require a running daemon.
+Shared connector registration requires trusted management access. For an MCP
+server, pass either `--http` or `--stdio`, not both.
 
 For a remote server using `streamable_http`:
 
@@ -482,11 +479,10 @@ Use the cleanup command that matches how much access you want to remove:
 
 - **Operator-owned registry and credentials:** Connector instances
   (`connectors.instances`), bindings (`connectors.bindings`), and credential
-  profiles (`$HOLON_HOME/credentials.json`) live under `$HOLON_HOME`. All
-  `holon config connector` subcommands use the local configuration with the CLI
-  process's existing access, whether or not an agent caller is declared, and do
-  not use daemon control. The daemon API does not let agents supply arbitrary
-  executable paths, HTTP URLs, or credential profile names.
+  profiles (`$HOLON_HOME/credentials.json`) live under `$HOLON_HOME`. Only
+  trusted management requests can register or modify shared definitions,
+  including their executable paths, HTTP URLs, and credential profile names.
+  Agent bindings use ordinary control-plane admission.
 - **Agent isolation:** Agent subprocesses (`HOLON_CALLER_*`) can only inspect
   or manage their own subscriptions and call tools bound to themselves.
   Cross-agent access fails with `403 agent_scope_denied`; missing bindings fail

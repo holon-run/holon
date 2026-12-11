@@ -1530,6 +1530,19 @@ impl LocalClient {
             .with_context(|| format!("failed to decode response body for DELETE {}", path))
     }
 
+    pub async fn put_control_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        payload: &B,
+    ) -> Result<T> {
+        let path = api_path(path);
+        let body = self
+            .send(RequestSpec::put_json(&path, payload)?, true)
+            .await?;
+        serde_json::from_slice(&body)
+            .with_context(|| format!("failed to decode response body for PUT {}", path))
+    }
+
     pub async fn patch_control_json<B: Serialize, T: DeserializeOwned>(
         &self,
         path: &str,
@@ -1856,6 +1869,14 @@ impl RequestSpec {
     fn patch_json<B: Serialize>(path: &str, payload: &B) -> Result<Self> {
         Ok(Self {
             method: HttpMethod::Patch,
+            path: path.to_string(),
+            body: Some(serde_json::to_vec(payload)?),
+        })
+    }
+
+    fn put_json<B: Serialize>(path: &str, payload: &B) -> Result<Self> {
+        Ok(Self {
+            method: HttpMethod::Put,
             path: path.to_string(),
             body: Some(serde_json::to_vec(payload)?),
         })

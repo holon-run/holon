@@ -1,3 +1,10 @@
+use crate::http::connectors::{
+    ConnectorBindingRemoveRequest, ConnectorBindingRemoveResponse, ConnectorBindingUpsertRequest,
+    ConnectorBindingWriteResponse, ConnectorDefinitionListResponse,
+    ConnectorDefinitionRemoveResponse, ConnectorDefinitionShowResponse,
+    ConnectorDefinitionWriteResponse, ConnectorEnabledRequest, ConnectorSyncRequest,
+    ConnectorSyncResponse,
+};
 use crate::http::inbox::{
     InboxAckRequest, InboxAckResponse, InboxAgentStatus, InboxEntryDetail, InboxReadPage,
 };
@@ -91,6 +98,54 @@ fn component_schemas() -> Map<String, Value> {
     schemas.insert(
         "InboxNotificationList".into(),
         component_schema::<crate::http::InboxNotificationList>(),
+    );
+    schemas.insert(
+        "ConnectorInstanceConfigFile".into(),
+        component_schema::<crate::config::ConnectorInstanceConfigFile>(),
+    );
+    schemas.insert(
+        "ConnectorDefinitionListResponse".into(),
+        component_schema::<ConnectorDefinitionListResponse>(),
+    );
+    schemas.insert(
+        "ConnectorDefinitionShowResponse".into(),
+        component_schema::<ConnectorDefinitionShowResponse>(),
+    );
+    schemas.insert(
+        "ConnectorDefinitionWriteResponse".into(),
+        component_schema::<ConnectorDefinitionWriteResponse>(),
+    );
+    schemas.insert(
+        "ConnectorDefinitionRemoveResponse".into(),
+        component_schema::<ConnectorDefinitionRemoveResponse>(),
+    );
+    schemas.insert(
+        "ConnectorEnabledRequest".into(),
+        component_schema::<ConnectorEnabledRequest>(),
+    );
+    schemas.insert(
+        "ConnectorBindingUpsertRequest".into(),
+        component_schema::<ConnectorBindingUpsertRequest>(),
+    );
+    schemas.insert(
+        "ConnectorBindingRemoveRequest".into(),
+        component_schema::<ConnectorBindingRemoveRequest>(),
+    );
+    schemas.insert(
+        "ConnectorBindingWriteResponse".into(),
+        component_schema::<ConnectorBindingWriteResponse>(),
+    );
+    schemas.insert(
+        "ConnectorBindingRemoveResponse".into(),
+        component_schema::<ConnectorBindingRemoveResponse>(),
+    );
+    schemas.insert(
+        "ConnectorSyncRequest".into(),
+        component_schema::<ConnectorSyncRequest>(),
+    );
+    schemas.insert(
+        "ConnectorSyncResponse".into(),
+        component_schema::<ConnectorSyncResponse>(),
     );
     schemas.insert(
         "HandshakeResponse".into(),

@@ -74,6 +74,9 @@ mod auth;
 #[cfg(test)]
 mod authentication_tests;
 mod avatar;
+pub(crate) mod connectors;
+#[cfg(test)]
+mod connectors_tests;
 mod content_reports;
 mod control;
 mod conversation;
@@ -739,17 +742,45 @@ pub fn router(state: AppState) -> Router {
             "/control/agents/{agent_id}/inbox/subscriptions/{binding_id}",
             get(mcp::subscriptions_status).delete(mcp::subscriptions_remove),
         )
+        // Connector management (#5140): the agent-scoped read/call routes
+        // moved from /mcp/ to /connectors/ in one step with no compatibility
+        // alias.
         .route(
-            "/control/agents/{agent_id}/mcp/installations",
+            "/control/agents/{agent_id}/connectors",
             get(mcp::installations_list),
         )
         .route(
-            "/control/agents/{agent_id}/mcp/connectors/{connector_id}/tools",
+            "/control/agents/{agent_id}/connectors/{connector_id}/tools",
             get(mcp::tools_list),
         )
         .route(
-            "/control/agents/{agent_id}/mcp/connectors/{connector_id}/tools/call",
+            "/control/agents/{agent_id}/connectors/{connector_id}/tools/call",
             post(mcp::tools_call),
+        )
+        // Per-agent connector bindings and sync triggers: generic control
+        // admission; the declared caller is audit provenance only.
+        .route(
+            "/control/agents/{agent_id}/connectors/{connector_id}/binding",
+            put(connectors::binding_upsert).delete(connectors::binding_remove),
+        )
+        .route(
+            "/control/agents/{agent_id}/connectors/{connector_id}/sync",
+            post(connectors::sync_agent),
+        )
+        // Shared connector definitions: reads use generic control
+        // admission; writes require trusted management admission and a
+        // fail-closed single-change audit.
+        .route("/control/connectors", get(connectors::definitions_list))
+        .route("/control/connectors/sync", post(connectors::sync_shared))
+        .route(
+            "/control/connectors/{connector_id}",
+            get(connectors::definition_show)
+                .put(connectors::definition_put)
+                .delete(connectors::definition_remove),
+        )
+        .route(
+            "/control/connectors/{connector_id}/enabled",
+            put(connectors::definition_set_enabled),
         )
         .route(
             "/control/agents/{agent_id}/external-triggers",

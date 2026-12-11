@@ -155,7 +155,7 @@ holon config connector remove billing
 
 ## 安全边界
 
-- **本地配置访问：** `holon config connector` 使用 CLI 进程自身既有的本地配置访问权限来注册、修改或绑定连接器，无论是否声明 Agent 调用方；它不经过 daemon 控制平面，也不改变 daemon 认证、准入或 grants 边界。
+- **daemon 控制面：** `holon config connector` 将请求转发给运行中的 daemon。修改共享定义须走受信管理入口；Agent 绑定使用通用控制平面准入。
 - **fail-closed 绑定：** 未绑定的调用在发送任何上游 HTTP 请求之前即失败并返回 `403 mcp_grant_denied`。
 - **宿主侧凭据：** 来自 `$HOLON_HOME/credentials.json` 的凭据 profile 在宿主侧生效，不会向 Agent 的 shell 暴露密钥。HTTP 连接器拒绝使用自定义请求头模板的凭据 profile。
 - **匿名、同源 schema 拉取：** 远程 OpenAPI 和 OpenRPC schema 在不带凭据的情况下拉取，且必须与连接器 URL 的协议、主机和端口匹配；此后 Holon 使用校验通过的本地快照。

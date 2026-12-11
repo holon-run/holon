@@ -542,7 +542,7 @@ holon config connector unbind --agent main --connector team-events --tool lookup
 holon config connector remove team-events
 ```
 
-所有 `config connector` 命令（别名 `config mcp`）都使用 CLI 进程自身既有的本地配置访问权限，无论是否声明 Agent 调用方。它们不经过 daemon 控制平面。`config connector` 管理所有连接器类型；执行 `add` 时需选择一种传输方式：
+所有 `config connector` 命令（别名 `config mcp`）都通过运行中的 daemon。daemon 不可达时，写命令直接失败，不会改写本机配置，也不会排队补写。准入规则见[控制平面参考](./http-control-plane.md)。执行 `add` 时需选择一种传输方式：
 
 - `--stdio <PROGRAM>` 或 `--http <URL>`（用于 MCP）
 - `--openapi <BASE_URL>`（可选 `--schema-url` 和 `--header KEY=VALUE`）
