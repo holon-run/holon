@@ -62,7 +62,7 @@ Holon 本身不捆绑具体的连接器插件。事件名称、投递模式和�
 
 ## 1. 注册连接器实例
 
-以操作者身份在本地使用 `holon config connector`（`holon config mcp` 为别名）注册连接器实例。所有 `config connector` 子命令——包括 `list`、`show`，以及 `add`、`sync`、`enable`、`disable`、`remove`、`bind` 和 `unbind`——均仅限本地操作者使用，在 Agent CLI 上下文中会被拒绝。对于 MCP 服务器，`--http` 与 `--stdio` 只能二选一。
+使用 `holon config connector`（`holon config mcp` 为别名）注册连接器实例。所有 `config connector` 子命令——包括 `list`、`show`，以及 `add`、`sync`、`enable`、`disable`、`remove`、`bind` 和 `unbind`——都使用 CLI 进程自身既有的本地配置访问权限，无论是否声明 Agent 调用方；它们不经过 daemon 控制平面。对于 MCP 服务器，`--http` 与 `--stdio` 只能二选一。
 
 远程服务器使用 `streamable_http`：
 
@@ -311,7 +311,7 @@ printf '{"repo":"example/project","include_history":true}\n' | \
 
 ## 安全边界
 
-- **由操作者掌管的注册表与凭据：** 只有本地操作者能定义连接器实例（`connectors.instances`）、绑定（`connectors.bindings`）以及凭据 profile（`$HOLON_HOME/credentials.json`）。所有 `holon config connector` 子命令都会在 Agent CLI 上下文中被拒绝，Agent 无法自行指定任意可执行路径、HTTP URL 或凭据 profile 名称。
+- **由操作者掌管的注册表与凭据：** 连接器实例（`connectors.instances`）、绑定（`connectors.bindings`）以及凭据 profile（`$HOLON_HOME/credentials.json`）存放在 `$HOLON_HOME` 下。所有 `holon config connector` 子命令都使用 CLI 进程自身既有的本地配置访问权限，无论是否声明 Agent 调用方，也不经过 daemon 控制平面。Agent 无法通过 daemon API 自行指定任意可执行路径、HTTP URL 或凭据 profile 名称。
 - **Agent 隔离：** Agent 子进程（`HOLON_CALLER_*`）只能查看或管理自己的订阅，并只能调用绑定给自身的工具。跨 Agent 访问返回 `403 agent_scope_denied`；缺少绑定时 fail-closed 返回 `403 mcp_grant_denied` 或 `404 source_unavailable`。
 - **宿主侧凭据实体化：** 凭据模板展开与 OAuth token 刷新都在 runtime 宿主进程内部完成，刷新后的 OAuth 状态会原子写回 `$HOLON_HOME/credentials.json`。Agent 的 shell 环境始终接触不到原始密钥。
 - **按绑定裁剪的提示词目录与 schema 缓存：** 注入 Agent 提示词的连接器目录会按该 Agent 已启用的绑定裁剪；`$HOLON_HOME/connectors/<connector-id>/` 下的物化文件只包含公开的工具与事件 schema，不会包含凭据或密钥。

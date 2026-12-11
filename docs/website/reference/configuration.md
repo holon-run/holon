@@ -986,9 +986,11 @@ When your deployment serves cookie-authenticated sessions across origins, popula
 
 Connector instances and per-agent bindings live under `connectors` in
 `$HOLON_HOME/config.json`. Manage them with `holon config connector` (alias
-`config mcp`, local operator only). Existing `installations` and `grants` keys
-are accepted on read. Edit configuration directly when setting session-pooling
-fields (`idle_ttl_secs`, `session_scope`, and `exclusive_keys`). The runtime
+`config mcp`); it uses the local configuration with the CLI process's existing
+access, whether or not an agent caller is declared, and does not use daemon
+control. Existing `installations` and `grants` keys are accepted on read. Edit
+configuration directly when setting session-pooling fields (`idle_ttl_secs`,
+`session_scope`, and `exclusive_keys`). The runtime
 rechecks bindings for tool operations and subscription delivery. See
 [Connect MCP event sources and tools](/guides/connect-mcp-event-sources.md) for
 the MCP operator workflow.
