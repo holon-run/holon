@@ -112,7 +112,7 @@ function terminal(status: AgentAccessStatus): boolean {
 function retryable(status: AgentAccessStatus): boolean {
   return !terminal(status) || status === "missing" || status === "unauthorized";
 }
-function transientRefreshFailure(error: unknown): boolean {
+export function isTransientAgentRefreshFailure(error: unknown): boolean {
   if (error instanceof RuntimeHttpError) {
     return [408, 425, 429].includes(error.status) || error.status >= 500 && error.status <= 599;
   }
@@ -271,7 +271,7 @@ function load(record: AccessRecord, preview: boolean, force = false): Promise<vo
         ? error.status === 401 || error.status === 403 ? "unauthorized" : error.status === 404 ? "missing" : "error"
         : "error";
       if (terminal(status)) revoke(record);
-      const keepAvailable = status === "error" && retainAdmission && transientRefreshFailure(error);
+      const keepAvailable = status === "error" && retainAdmission && isTransientAgentRefreshFailure(error);
       record.retryAttempt += 1;
       retryDelay = Math.max(
         Math.min(30_000, 5000 * 2 ** Math.min(record.retryAttempt - 1, 3)),

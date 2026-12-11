@@ -1,6 +1,6 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
-import { agentAccessRejection } from "./agent-access-records";
+import { agentAccessRejection, isTransientAgentRefreshFailure } from "./agent-access-records";
 import { conversationScopeSnapshot, subscribeConversationScope, useConversationScopeStore } from "./conversation-scope-store";
 import { createSelectedAgentRefreshScheduler } from "./selected-agent-refresh";
 import { getRuntimeClientGeneration, getRuntimeConnectionConfig, useRuntimeStore } from "./runtime-store";
@@ -16,7 +16,7 @@ export function useSelectedAgentRefresh(
   scopeKey: string | null,
   enabled: boolean,
   onAccessError: (error: unknown) => void,
-): void {
+): boolean {
   const connection = useRuntimeStore((state) => state.bootstrap.connection);
   const clientGeneration = useRuntimeStore(getRuntimeClientGeneration);
   const user = useRuntimeStore((state) => state.currentUser);
@@ -35,6 +35,12 @@ export function useSelectedAgentRefresh(
   errorHandler.current = onAccessError;
   const agentId = agent?.id;
   const incarnation = agent?.incarnation;
+  const canRefresh = enabled && userLoaded && !unauthorized && !connection.authRequired;
+  // A new admission owns a new notice, even when revisiting the same route.
+  const refreshScope = useMemo(() => ({}), [
+    agentId, incarnation, scopeKey, canRefresh, contextKey, clientGeneration, onAccessError,
+  ]);
+  const [delayedScope, setDelayedScope] = useState<object | null>(null);
   useEffect(() => {
     if (!enabled || !agentId || incarnation === undefined || !scopeKey
       || !userLoaded || unauthorized || connection.authRequired) return;
@@ -48,14 +54,18 @@ export function useSelectedAgentRefresh(
     enabled && userLoaded && !unauthorized && !connection.authRequired, contextKey, onAccessError);
 
   useEffect(() => {
-    if (!enabled || !agentId || incarnation === undefined || !scopeKey
-      || !userLoaded || unauthorized || connection.authRequired) return;
+    if (!canRefresh || !agentId || incarnation === undefined || !scopeKey) return;
     const abort = new AbortController();
+    const current = () => !abort.signal.aborted && getRuntimeClientGeneration() === clientGeneration;
+    const clearDelay = () => setDelayedScope((previous) => previous === refreshScope ? null : previous);
     const options = { incarnation, signal: abort.signal, throwOnError: true };
     const scheduler = createSelectedAgentRefreshScheduler({
       resources: {
         state: {
-          refresh: () => useRuntimeStore.getState().refreshAgentState(agentId, options),
+          refresh: async () => {
+            await useRuntimeStore.getState().refreshAgentState(agentId, options);
+            if (current()) clearDelay();
+          },
           intervalMs: () => {
             const state = useRuntimeStore.getState();
             const current = state.sessionsByAgentId[agentId]?.detail?.agent
@@ -65,9 +75,13 @@ export function useSelectedAgentRefresh(
         },
       },
       onError: (_resource, error) => {
+        if (!current()) return;
         if (agentAccessRejection(error) || (error as { status?: number })?.status === 410) {
           scheduler.setActive(false);
-          errorHandler.current(error);
+          clearDelay();
+          onAccessError(error);
+        } else if (isTransientAgentRefreshFailure(error)) {
+          setDelayedScope(refreshScope);
         }
       },
     });
@@ -110,5 +124,6 @@ export function useSelectedAgentRefresh(
       window.removeEventListener("pageshow", restore);
       window.removeEventListener("focus", restore);
     };
-  }, [agentId, incarnation, scopeKey, enabled, contextKey]);
+  }, [agentId, incarnation, scopeKey, canRefresh, clientGeneration, onAccessError, refreshScope]);
+  return delayedScope === refreshScope;
 }
