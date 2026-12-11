@@ -44,7 +44,11 @@ export function normalizeTaskDetailContent(task: TaskSummary, output?: RuntimeTa
   const hasSplitStreams = stdout !== "" || stderr !== "";
   const resultCandidate = firstText(taskRecord?.result_summary, output?.summary);
   const result = sameText(resultCandidate, summary) ? "" : resultCandidate;
-  const rawOutputCandidate = hasSplitStreams ? "" : firstText(output?.output, taskRecord?.output_preview);
+  // An existing-agent wait's top-level output may be only the delivery
+  // receipt. The task record retains the reply separately.
+  const rawOutputCandidate = hasSplitStreams ? "" : task.kind === "agent_message_wait"
+    ? firstText(taskRecord?.output_preview, output?.output)
+    : firstText(output?.output, taskRecord?.output_preview);
   const rawOutput =
     sameText(rawOutputCandidate, result) || sameText(rawOutputCandidate, summary)
       ? ""

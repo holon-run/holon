@@ -60,8 +60,9 @@ export function TaskDetailPanel({ task, detailState, agentId, onOpenWorkItem, on
   const status = detailState?.status;
   const taskRecord = output?.task;
   const effectiveStatus = status?.status ?? taskRecord?.status ?? output?.status ?? task.status;
+  const effectiveKind = status?.kind ?? taskRecord?.kind ?? task.kind;
   const isRunning = !TERMINAL_STATUSES.has(effectiveStatus);
-  const detail = normalizeTaskDetailContent(task, output);
+  const detail = normalizeTaskDetailContent({ ...task, kind: effectiveKind }, output);
   const summary = detail.summary || task.summary;
 
   const handleRefresh = useCallback(() => {
@@ -79,7 +80,7 @@ export function TaskDetailPanel({ task, detailState, agentId, onOpenWorkItem, on
       <TaskDetailHeader
         summary={summary}
         status={effectiveStatus}
-        kind={status?.kind ?? task.kind}
+        kind={effectiveKind}
         createdAt={status?.created_at}
         updatedAt={status?.updated_at}
         isRunning={isRunning}

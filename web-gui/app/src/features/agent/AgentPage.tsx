@@ -1037,6 +1037,7 @@ export function AgentPage({
                   revealTarget={location?.kind === "ready" && location.anchor && positionedRequest !== location.requestId
                     ? { anchor: location.anchor, turnId: location.turnId } : undefined}
                   onOpenWorkItemId={conversation.onOpenWorkItemId}
+                  onOpenTask={onOpenTask}
                   toolDetails={conversation.toolDetails}
                   selectedActivityId={conversation.selectedActivityId}
                   onLoadToolDetail={conversation.onLoadToolDetail}

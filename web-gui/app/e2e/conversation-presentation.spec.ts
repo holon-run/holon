@@ -14,6 +14,86 @@ const activity = (index: number, summary: string): ConversationActivity => ({
   revision: 1, summary,
 });
 
+for (const targetState of ["deleted", "replaced"] as const) {
+  test(`retained parent task output does not open a ${targetState} target conversation`, async ({ page, context, request }, info) => {
+    const session = sessionFor(info, "parent-task-result");
+    const control = (path: string) => `${path}?session=${encodeURIComponent(session)}`;
+    await context.addCookies([{ name: "holon_e2e_session", value: session, domain: "127.0.0.1", path: "/" }]);
+    const taskId = "historical-delegation";
+    const targetId = "e2e-agent";
+    const originalIncarnation = 7;
+    const targetHref = `/agents/${targetId}/conversation?incarnation=${originalIncarnation}&from=${agentId}`;
+    const retainedOutput = "This output belongs to the original delegation.";
+    const deliveryReceipt = "Agent reply received; see message original-reply.";
+    const replacementText = "This message belongs to the replacement agent.";
+    expect((await request.post(control("/__e2e__/conversation"), { data: { agentId, turns: [
+      turn("delegation-result", 1, {
+        presentation_class: "task",
+        inputs: [{
+          message_id: "task-delivered", preview: "", presentation_class: "task",
+          task_result: { task_id: taskId, status: "completed", summary: "Delegated work", preview: "", response_message_id: "original-reply" },
+        }],
+        execution: { kind: "terminal", outcome: "completed" }, settled: true,
+        result: { kind: "none", reason: { kind: "reducer_only", reason: "task_result_without_model_reentry" } },
+      }),
+    ] } })).ok()).toBe(true);
+    expect((await request.post(control("/__e2e__/conversation"), { data: { agentId: targetId, turns: [
+      turn("replacement-message", 1, { inputs: [{ message_id: "replacement-input", preview: replacementText }] }),
+    ] } })).ok()).toBe(true);
+
+    const taskPath = `/api/agents/${agentId}/tasks/${taskId}`;
+    await page.route((url) => url.pathname === taskPath, (route) => route.fulfill({ json: {
+      task_id: taskId, status: "completed", kind: "agent_message_wait",
+      target: { kind: "agent_message_wait", agent_id: targetId, incarnation: originalIncarnation },
+    } }));
+    await page.route((url) => url.pathname === `${taskPath}/output`, (route) => route.fulfill({ json: {
+      status: "completed",
+      output: `${deliveryReceipt}\n`,
+      task: { id: taskId, status: "completed", result_summary: deliveryReceipt, output_preview: retainedOutput },
+    } }));
+    await page.route(`**/api/control/agents/${targetId}/detail`, (route) => route.fulfill({ json: {
+      identity: {
+        agent_id: targetId,
+        incarnation: targetState === "deleted" ? originalIncarnation : originalIncarnation + 1,
+        status: targetState === "deleted" ? "deleted" : "active",
+      },
+    } }));
+    const targetContentRequests: string[] = [];
+    page.on("request", (outgoing) => {
+      const path = new URL(outgoing.url()).pathname;
+      if (path.startsWith(`/api/agents/${targetId}/`)
+        && (path.includes("/conversation") || outgoing.method() === "POST")) {
+        targetContentRequests.push(path);
+      }
+    });
+
+    const parentUrl = `/agents/${agentId}/conversation`;
+    const openResult = async () => {
+      const turn = page.locator('[data-turn-id="delegation-result"]');
+      await turn.getByRole("button", { name: "Execution details", exact: true }).click();
+      await turn.getByRole("button", { name: "Open task result", exact: true }).click();
+      const result = page.locator(".task-detail");
+      await expect(result).toContainText(deliveryReceipt);
+      await result.getByRole("tab", { name: "Output", exact: true }).click();
+      await expect(result).toContainText(retainedOutput);
+      await expect(result.getByRole("link", { name: "Open agent conversation" })).toHaveAttribute("href", targetHref);
+    };
+    await page.goto(parentUrl);
+    await openResult();
+    await page.locator(".task-detail").getByRole("link", { name: "Open agent conversation" }).click();
+    await expect(page).toHaveURL(targetHref);
+    await expect(page.getByRole("region", { name: "Agent conversation", exact: true }))
+      .toContainText(targetState === "deleted"
+        ? "This agent has been deleted. Its parent task result is still available."
+        : "This link belongs to an earlier agent identity");
+    await expect(page.locator(".message-list, .composer")).toHaveCount(0);
+    await expect(page.getByText(replacementText, { exact: true })).toHaveCount(0);
+    await page.goto(parentUrl);
+    await openResult();
+    expect(targetContentRequests).toEqual([]);
+  });
+}
+
 test("live process folds only after a readable result; manual expansion and failure remain visible", async ({ page, context, request }, info) => {
   const session = sessionFor(info, "presentation");
   const control = (path: string) => `${path}?session=${encodeURIComponent(session)}`;

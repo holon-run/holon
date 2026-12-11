@@ -43,7 +43,7 @@ import { TurnDeleteDialog } from "./TurnDeleteDialog";
 import type { LocalPendingOperatorPrompt } from "../../runtime/conversation-view-model";
 import { MarkdownContent } from "../../components/MarkdownContent";
 import { EmptyState } from "../../components/ui/EmptyState";
-import type { AgentTimelineActivity, ToolExecutionDetailState } from "../../runtime/types";
+import type { AgentTimelineActivity, TaskSummary, ToolExecutionDetailState } from "../../runtime/types";
 import { toolExecutionPresentation } from "../../runtime/tool-execution-presentation";
 import {
   turnResultPresentation,
@@ -59,6 +59,7 @@ export interface ConversationTimelineActions {
   /** Expand the precise target before the parent attempts DOM positioning. */
   revealTarget?: { readonly anchor: string; readonly turnId?: string };
   onOpenWorkItemId?: (workItemId: string) => void;
+  onOpenTask?: (task: TaskSummary) => void;
   onLoadBrief: (briefId: string) => void;
   onLoadDetail: (turnId: string) => void;
   onLoadOlderActivities: (turnId: string) => void;
@@ -100,11 +101,11 @@ export const ConversationTimeline = memo(function ConversationTimeline({
     <div className="conversation-timeline" aria-label={t("agent.conversationAria")}>
       {model.turns.map((turn, index) => (
         <Fragment key={`${model.view?.scope?.remote_id}:${model.view?.scope?.agent_id}:${model.view?.scope?.event_log_epoch}:${turn.turnId}`}>
-          {index === model.turns.length - 1 ? <PendingEvents inputs={backgroundInputs} onInspectActivity={actions.onInspectActivity} /> : null}
+          {index === model.turns.length - 1 ? <PendingEvents inputs={backgroundInputs} actions={actions} /> : null}
           <ConversationTurnCard turn={turn} syncing={status.kind !== "ready" || model.view?.reset_reason != null} {...actions} />
         </Fragment>
       ))}
-      {model.turns.length === 0 ? <PendingEvents inputs={backgroundInputs} onInspectActivity={actions.onInspectActivity} /> : null}
+      {model.turns.length === 0 ? <PendingEvents inputs={backgroundInputs} actions={actions} /> : null}
       {/* Server-queued operator inputs come first; local echoes stay below them so
           the newest submission never reorders above older queued prompts. */}
       {operatorInputs.length > 0 ? (
@@ -180,7 +181,9 @@ export function ConversationSyncStatus({ model, onRetry, backgroundAccessCheck =
   );
 }
 
-function PendingEvents({ inputs, onInspectActivity }: { inputs: readonly PendingInput[]; onInspectActivity?: ConversationTimelineActions["onInspectActivity"] }) {
+type TaskResultActions = Pick<ConversationTimelineActions, "onInspectActivity" | "onOpenTask">;
+
+function PendingEvents({ inputs, actions }: { inputs: readonly PendingInput[]; actions: TaskResultActions }) {
   const { t } = useTranslation();
   if (inputs.length === 0) return null;
   return (
@@ -205,8 +208,8 @@ function PendingEvents({ inputs, onInspectActivity }: { inputs: readonly Pending
                 {t(input.state === "assigning" ? "agentPage.pendingAssigning" : "agentPage.pendingQueued")}
                 {input.created_at ? <time dateTime={input.created_at}>{new Date(input.created_at).toLocaleString()}</time> : null}
               </div>
-              {input.task_result ? <TaskResultRow input={input} timestamp={input.created_at} onInspectActivity={onInspectActivity} />
-                : <ConversationEventInput input={input} source={input.presentation_class ?? "external"} onInspectActivity={onInspectActivity} />}
+              {input.task_result ? <TaskResultRow input={input} timestamp={input.created_at} actions={actions} />
+                : <ConversationEventInput input={input} source={input.presentation_class ?? "external"} onInspectActivity={actions.onInspectActivity} />}
             </details>
           );
         })}
@@ -216,9 +219,9 @@ function PendingEvents({ inputs, onInspectActivity }: { inputs: readonly Pending
 }
 
 /** A client process row: the canonical record remains a turn input. */
-export function TaskResultRow({ input, timestamp, onInspectActivity }: {
+export function TaskResultRow({ input, timestamp, actions = {} }: {
   input: TurnInputSummary; timestamp?: string | null;
-  onInspectActivity?: ConversationTimelineActions["onInspectActivity"];
+  actions?: TaskResultActions;
 }) {
   const { t } = useTranslation();
   const result = input.task_result;
@@ -232,8 +235,14 @@ export function TaskResultRow({ input, timestamp, onInspectActivity }: {
       <TaskResultLabel input={input} /><InputTimestamp timestamp={timestamp} />
     </div>
     {!result.response_message_id && result.preview ? <p className="conversation-task-result-preview">{taskResultPreview(result.preview)}</p> : null}
-    <button type="button" className="conversation-event-link" disabled={!onInspectActivity}
-      onClick={() => onInspectActivity?.(inputInspectorActivity(source, "task"))}>
+    {result.task_id && actions.onOpenTask ? <button type="button" className="conversation-event-link"
+      onClick={() => actions.onOpenTask?.({
+        id: result.task_id, kind: "", status: result.status, summary: result.summary ?? "",
+      })}>
+      {t("agentPage.openTaskResult")}
+    </button> : null}
+    <button type="button" className="conversation-event-link" disabled={!actions.onInspectActivity}
+      onClick={() => actions.onInspectActivity?.(inputInspectorActivity(source, "task"))}>
       {t(result.response_message_id ? "agentPage.viewOriginalReply" : "agentPage.openEventDetail")}<ExternalLink size={13} />
     </button>
   </div>;
@@ -947,14 +956,14 @@ function ConversationDetailPanel({
     const source = input.presentation_class ?? (input.interjected ? "operator" : turn.presentationClass);
     return (
       <li className="conversation-interjection" key={input.message_id} data-conversation-anchor={`input:${input.message_id}`}>
-        {input.task_result ? <TaskResultRow input={input} onInspectActivity={actions.onInspectActivity} /> : source === "operator"
+        {input.task_result ? <TaskResultRow input={input} actions={actions} /> : source === "operator"
           ? <ConversationInputLine input={input} onLoadMessageText={actions.onLoadMessageText} />
           : <ConversationEventInput input={input} source={source} onInspectActivity={actions.onInspectActivity} />}
       </li>
     );
   };
   const taskRows = expanded ? taskInputs.map((input) => <li key={input.message_id}>
-    <TaskResultRow input={input} timestamp={turn.startedAt} onInspectActivity={actions.onInspectActivity} />
+    <TaskResultRow input={input} timestamp={turn.startedAt} actions={actions} />
   </li>) : null;
   // A folded process keeps only operator interjections visible; machine event
   // inputs and task receipts stay behind the disclosure until it is opened.
