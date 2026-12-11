@@ -221,6 +221,7 @@ pub struct PendingSourceSnapshot {
 }
 
 pub enum PreparedPendingSource {
+    Ignore,
     Delete,
     Upsert(MemoryDocument),
 }
@@ -229,13 +230,14 @@ fn has_stale_source_states_for_agent_tx(connection: &Connection, agent_id: &str)
     connection
         .query_row(
             "SELECT 1 FROM memory_index_source_state
-             WHERE agent_id = ?1
+             WHERE agent_id = ?1 AND source_kind <> ?4
                AND (index_schema_version != ?2 OR projection_version != ?3)
              LIMIT 1",
             params![
                 agent_id,
                 MEMORY_INDEX_DOCUMENT_SCHEMA_VERSION,
-                MEMORY_INDEX_DOCUMENT_PROJECTION_VERSION
+                MEMORY_INDEX_DOCUMENT_PROJECTION_VERSION,
+                REGISTRY_WORKSPACE_PROFILE_KIND
             ],
             |_| Ok(true),
         )
@@ -250,6 +252,7 @@ fn apply_prepared_pending_source_tx(
     prepared: &PreparedPendingSource,
 ) -> Result<()> {
     match prepared {
+        PreparedPendingSource::Ignore => Ok(()),
         PreparedPendingSource::Upsert(document) => {
             let hash = projection_hash(document)?;
             let existing_state = connection
@@ -640,10 +643,15 @@ fn rebuild_intent_source_ref(agent_id: &str) -> String {
     format!("{MEMORY_INDEX_REBUILD_SOURCE_REF_PREFIX}:{agent_id}")
 }
 
+/// Legacy index rows of this kind describe a registry entry, not memory.
+pub const REGISTRY_WORKSPACE_PROFILE_KIND: &str = "workspace_profile";
+
 pub fn all_backfill_source_kinds() -> &'static [&'static str] {
     &[
         "agent_memory_markdown",
-        "workspace_profile",
+        // Existing rebuild jobs persist an ordinal into this list. Keep the
+        // retired slot, but don't scan it or require a checkpoint for it.
+        REGISTRY_WORKSPACE_PROFILE_KIND,
         "message",
         "brief",
         "context_episode",
@@ -651,6 +659,13 @@ pub fn all_backfill_source_kinds() -> &'static [&'static str] {
         "task",
         "tool_command_receipt",
     ]
+}
+
+fn active_backfill_source_kinds() -> impl Iterator<Item = &'static str> {
+    all_backfill_source_kinds()
+        .iter()
+        .copied()
+        .filter(|&kind| kind != REGISTRY_WORKSPACE_PROFILE_KIND)
 }
 
 fn source_id_from_ref(source_ref: &str) -> &str {
@@ -1934,7 +1949,7 @@ impl IndexStore {
         let mut statement = self.connection.prepare(
             "SELECT document_key, source_ref, source_kind, source_id
              FROM memory_index_source_state
-             WHERE agent_id = ?1
+             WHERE agent_id = ?1 AND source_kind <> ?5
                AND (index_schema_version != ?2 OR projection_version != ?3)
              ORDER BY indexed_at ASC, document_key ASC
              LIMIT ?4",
@@ -1945,7 +1960,8 @@ impl IndexStore {
                 agent_id,
                 MEMORY_INDEX_DOCUMENT_SCHEMA_VERSION,
                 MEMORY_INDEX_DOCUMENT_PROJECTION_VERSION,
-                limit
+                limit,
+                REGISTRY_WORKSPACE_PROFILE_KIND
             ],
             |row| {
                 Ok(PendingSource {
@@ -1965,7 +1981,7 @@ impl IndexStore {
     }
 
     pub fn has_backfill_checkpoints_for_agent(&self, agent_id: &str) -> Result<bool> {
-        for source_kind in all_backfill_source_kinds() {
+        for source_kind in active_backfill_source_kinds() {
             let exists = self
                 .connection
                 .query_row(
@@ -2087,6 +2103,7 @@ impl IndexStore {
                 JOIN memory_documents d ON d.document_key = memory_documents_fts.document_key
                 WHERE memory_documents_fts MATCH ?1
                   AND d.agent_id IN ({agent_filter})
+                  AND d.source_kind <> ?
                   {source_kind_clause}
                   AND (? OR d.scope_kind = 'agent' OR (? IS NOT NULL AND d.workspace_id = ?))
                 ORDER BY score ASC, d.updated_at DESC
@@ -2104,9 +2121,10 @@ impl IndexStore {
             .as_ref()
             .map(|value| SqlValue::Text(value.clone()))
             .unwrap_or(SqlValue::Null);
-        let mut sql_params = Vec::with_capacity(agent_ids.len() + source_kinds.len() + 5);
+        let mut sql_params = Vec::with_capacity(agent_ids.len() + source_kinds.len() + 6);
         sql_params.push(SqlValue::Text(query));
         sql_params.extend(agent_ids.iter().cloned().map(SqlValue::Text));
+        sql_params.push(SqlValue::Text(REGISTRY_WORKSPACE_PROFILE_KIND.into()));
         sql_params.extend(source_kinds.iter().cloned().map(SqlValue::Text));
         sql_params.push(SqlValue::Integer(include_all_workspaces));
         sql_params.push(workspace_value.clone());
@@ -2152,9 +2170,9 @@ impl IndexStore {
                 SELECT source_ref, source_kind, scope_kind, workspace_id, agent_id, source_path,
                        title, body, metadata_json, updated_at
                 FROM memory_documents
-                WHERE source_ref = ?1 AND agent_id = ?2
+                WHERE source_ref = ?1 AND agent_id = ?2 AND source_kind <> ?3
                 "#,
-                params![source_ref, agent_id],
+                params![source_ref, agent_id, REGISTRY_WORKSPACE_PROFILE_KIND],
                 |row| {
                     let content: String = row.get(7)?;
                     let metadata_json: String = row.get(8)?;
@@ -2284,7 +2302,7 @@ impl IndexStore {
     ) -> Result<()> {
         self.run_maintenance_write_transaction("memory_index.rebuild_finalize", |transaction| {
             anyhow::ensure!(rebuild_job_matches_tx(transaction, job)?, "memory index rebuild job changed before finalize");
-            for source_kind in all_backfill_source_kinds() {
+            for source_kind in active_backfill_source_kinds() {
                 transaction.execute(
                     "INSERT INTO memory_index_checkpoints (agent_id, source_kind, cursor, updated_at)
                      VALUES (?1, ?2, ?3, ?4)

@@ -556,6 +556,31 @@ impl RuntimeHost {
         })
     }
 
+    /// Read the target's bindings without activating it or inspecting Git.
+    pub async fn agent_workspace_bindings(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<(Vec<WorkspaceEntry>, Option<String>), PublicAgentError> {
+        let identity = self.active_agent_identity(agent_id)?;
+        let db = self.runtime_db();
+        let state = match self.try_get_loaded_runtime(agent_id).await {
+            Some(runtime) => runtime
+                .agent_state()
+                .await
+                .map_err(PublicAgentError::Runtime)?,
+            None => db
+                .agent_states()
+                .latest_for_incarnation(agent_id, identity.incarnation)
+                .map_err(PublicAgentError::Runtime)?
+                .unwrap_or_else(|| stopped_unloaded_agent(agent_id)),
+        };
+        let entries = db
+            .agent_workspace_registry_entries(&state)
+            .map_err(PublicAgentError::Runtime)?;
+        let active_id = state.active_workspace_entry.map(|entry| entry.workspace_id);
+        Ok((entries, active_id))
+    }
+
     /// Model-only read: never builds a full/compact summary, never activates a
     /// runtime, and for unloaded agents reads only the persisted model
     /// material through the same shared resolver as the cold summary path.

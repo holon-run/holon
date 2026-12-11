@@ -333,10 +333,14 @@ records and curated projections only:
 
 - `agent_home/memory/self.md`;
 - `agent_home/memory/operator.md`;
-- workspace profile records;
 - briefs;
 - context episodes;
 - work items.
+
+The workspace registry is not a memory source. Registering or updating a
+workspace does not enqueue index work, and search and exact reads do not
+expose legacy `workspace_profile` projections derived from the registry.
+Workspace IDs still scope runtime records that already use workspace visibility.
 
 The derived SQLite index stores both original source text and indexed text.
 Search uses the indexed projection, including CJK bigram expansion. `MemoryGet`

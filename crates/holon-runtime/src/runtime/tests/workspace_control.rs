@@ -505,7 +505,8 @@ async fn create_worktree_reports_branch_only_and_strict_existing_conflicts_witho
 
 #[tokio::test]
 async fn active_detach_falls_back_to_agent_home_and_retains_artifact() {
-    let (_home, _host, runtime) = host_backed_test_runtime().await;
+    let (_home, host, runtime) = host_backed_test_runtime().await;
+    runtime.wait_for_bootstrap().await.unwrap();
     let repo = init_git_repo();
     let workspace = runtime
         .attach_workspace_path(repo.path().to_path_buf())
@@ -544,13 +545,42 @@ async fn active_detach_falls_back_to_agent_home_and_retains_artifact() {
         .attached_workspaces
         .iter()
         .any(|workspace_id| workspace_id == &workspace.workspace_id));
-    assert!(runtime
-        .workspace_state_result()
-        .await
-        .unwrap()
+    let workspace_state = runtime.workspace_state_result().await.unwrap();
+    assert!(workspace_state
         .execution_roots
         .iter()
         .any(|entry| Some(&entry.execution_root_id) == created.execution_root_id.as_ref()));
+    assert!(workspace_state
+        .workspaces
+        .iter()
+        .any(|entry| entry.workspace_id == workspace.workspace_id));
+
+    use std::collections::BTreeSet;
+    let (bindings, active_id) = host.agent_workspace_bindings(&state.id).await.unwrap();
+    assert!(!bindings
+        .iter()
+        .any(|entry| entry.workspace_id == workspace.workspace_id));
+    let list_ids = bindings
+        .iter()
+        .map(|entry| &entry.workspace_id)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        list_ids,
+        workspace_state
+            .attached_workspace_ids
+            .iter()
+            .chain(
+                workspace_state
+                    .active
+                    .iter()
+                    .map(|entry| &entry.workspace_id)
+            )
+            .collect::<BTreeSet<_>>()
+    );
+    assert_eq!(
+        active_id,
+        workspace_state.active.map(|entry| entry.workspace_id)
+    );
 }
 
 #[tokio::test]

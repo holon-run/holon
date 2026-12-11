@@ -1206,6 +1206,15 @@ impl ModelOperationArg {
 pub enum WorkspaceCommands {
     /// Repair a single unreferenced legacy workspace registration through the daemon.
     Repair { path: PathBuf },
+    /// List workspace bindings or the visible daemon registry without changing state
+    List {
+        /// Show this agent's bindings and active workspace (default: current agent)
+        #[arg(long, value_name = "ID", conflicts_with = "all")]
+        agent: Option<String>,
+        /// Show all visible registrations, including unbound workspaces
+        #[arg(long)]
+        all: bool,
+    },
     Attach {
         #[arg(long)]
         agent: Option<String>,
@@ -2488,6 +2497,28 @@ mod tests {
             json: false,
         };
         assert!(audit.validate().is_ok());
+    }
+
+    #[test]
+    fn workspace_list_parses_each_view_and_rejects_conflicting_options() {
+        for (options, expected) in [
+            (vec![], (None, false)),
+            (vec!["--agent", "b"], (Some("b"), false)),
+            (vec!["--all"], (None, true)),
+        ] {
+            let args = ["holon", "workspace", "list"].into_iter().chain(options);
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Commands::Workspace {
+                command: WorkspaceCommands::List { agent, all },
+            } = cli.command
+            else {
+                panic!("expected workspace list");
+            };
+            assert_eq!((agent.as_deref(), all), expected);
+        }
+        let error = Cli::try_parse_from(["holon", "workspace", "list", "--agent", "b", "--all"])
+            .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

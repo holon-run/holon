@@ -766,6 +766,7 @@ pub fn router(state: AppState) -> Router {
             "/control/agents/{agent_id}/external-triggers/{external_trigger_id}/reveal",
             post(control::reveal_external_trigger),
         )
+        .route("/control/workspaces", get(control::list_workspaces))
         .route(
             "/control/workspaces/repair",
             post(control::repair_workspace),

@@ -20,6 +20,7 @@ use crate::{
 use anyhow::Context as _;
 use holon_client::wire::{
     RuntimeCredentialMutationResponse, RuntimeProviderHeaderUpdate, SetRuntimeCredentialRequest,
+    WorkspaceListEntry, WorkspaceListQuery, WorkspaceListResponse,
 };
 use holon_domain::{
     CallbackDeliveryMode, ExternalTriggerRecord, ExternalTriggerStatus,
@@ -2267,6 +2268,63 @@ pub async fn abort_current_run(
         "admission_context": admission_context,
         "provided_trust": provided_trust,
     })))
+}
+
+pub async fn list_workspaces(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<WorkspaceListQuery>,
+) -> Result<Json<WorkspaceListResponse>, (StatusCode, Json<Value>)> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let caller = declared_control_caller(&headers)?;
+    let target = query.agent.as_deref();
+    if query.all && target.is_some() {
+        return Err(bad_request("--agent and --all cannot be used together"));
+    }
+    if target.is_some_and(|id| id.trim().is_empty()) {
+        return Err(bad_request("--agent requires a non-empty agent ID"));
+    }
+    // The target selector cannot elevate a declared caller. Check before
+    // looking up the target so denials reveal neither existence nor paths.
+    if caller.is_some_and(|caller| query.all || target.is_some_and(|id| id != caller)) {
+        return Err(http_error(
+            StatusCode::FORBIDDEN,
+            HttpErrorEnvelope::new(
+                "agent_scope_denied",
+                "agent callers may only list their own workspace bindings",
+            ),
+        ));
+    }
+    let agent_id = target.or(caller);
+    let (mut entries, active_id) = if query.all {
+        (
+            state.host.workspace_entries().map_err(error_response)?,
+            None,
+        )
+    } else {
+        let agent_id = agent_id
+            .ok_or_else(|| bad_request("no current agent; select --agent <id> or --all"))?;
+        state
+            .host
+            .agent_workspace_bindings(agent_id)
+            .await
+            .map_err(agent_access_error)?
+    };
+    entries.sort_by(|left, right| left.workspace_id.cmp(&right.workspace_id));
+    entries.dedup_by(|left, right| left.workspace_id == right.workspace_id);
+    Ok(Json(WorkspaceListResponse {
+        agent_id: agent_id.map(str::to_owned),
+        workspaces: entries
+            .into_iter()
+            .map(|entry| WorkspaceListEntry {
+                active: active_id.as_deref() == Some(entry.workspace_id.as_str()),
+                workspace_id: entry.workspace_id,
+                workspace_anchor: entry.workspace_anchor,
+                workspace_alias: entry.workspace_alias,
+                repo_name: entry.repo_name,
+            })
+            .collect(),
+    }))
 }
 
 pub async fn repair_workspace(

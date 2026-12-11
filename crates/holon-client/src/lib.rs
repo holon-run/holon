@@ -109,6 +109,13 @@ pub struct WorkspaceDetachResponse {
     pub workspace_id: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum WorkspaceListView<'a> {
+    Caller,
+    Agent(&'a str),
+    All,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DebugPromptResponse {
     pub ok: bool,
@@ -1131,6 +1138,24 @@ impl LocalClient {
             },
         )
         .await
+    }
+
+    pub async fn list_workspaces(
+        &self,
+        view: WorkspaceListView<'_>,
+    ) -> Result<wire::WorkspaceListResponse> {
+        let path = "/control/workspaces";
+        let path = match view {
+            WorkspaceListView::Caller => path.to_owned(),
+            WorkspaceListView::Agent(agent) => {
+                let query = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("agent", agent)
+                    .finish();
+                format!("{path}?{query}")
+            }
+            WorkspaceListView::All => format!("{path}?all=true"),
+        };
+        self.get_control_json(&path).await
     }
 
     pub async fn attach_workspace(

@@ -20,7 +20,7 @@ use crate::{
     tool::helpers::{command_output_source_ref, command_receipt_source_ref},
     types::{
         BriefKind, BriefRecord, ContextEpisodeRecord, MessageEnvelope, TaskRecord,
-        ToolExecutionRecord, WorkItemRecord, WorkspaceEntry,
+        ToolExecutionRecord, WorkItemRecord,
     },
 };
 
@@ -180,27 +180,6 @@ impl RuntimeIndexOutbox {
         )]
     }
 
-    pub(crate) fn changes_for_workspace_entry(
-        &self,
-        entry: &WorkspaceEntry,
-    ) -> Vec<RuntimeIndexChange> {
-        let Some(agent_id) = entry
-            .owner_agent_id
-            .clone()
-            .or_else(|| self.storage_agent_id().ok())
-        else {
-            return Vec::new();
-        };
-        vec![self.upsert(
-            agent_id,
-            "workspace_profile",
-            entry.workspace_id.clone(),
-            format!("workspace_profile:{}", entry.workspace_id),
-            Some(entry.updated_at),
-            "workspace_profile_written",
-        )]
-    }
-
     pub(crate) fn changes_for_tool_execution(
         &self,
         record: &ToolExecutionRecord,
@@ -279,11 +258,6 @@ impl RuntimeIndexOutbox {
     ) -> Result<()> {
         let source_ref = format!("episode:{}", record.id);
         self.enqueue_best_effort("context_episode", &record.id, &source_ref)
-    }
-
-    pub(crate) fn enqueue_workspace_entry_best_effort(&self, entry: &WorkspaceEntry) -> Result<()> {
-        let source_ref = format!("workspace_profile:{}", entry.workspace_id);
-        self.enqueue_best_effort("workspace_profile", &entry.workspace_id, &source_ref)
     }
 
     pub(crate) fn enqueue_tool_execution_best_effort(

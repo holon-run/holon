@@ -360,6 +360,32 @@ pub struct DetachWorkspaceRequest {
     pub authority_class: Option<AuthorityClass>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceListQuery {
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct WorkspaceListResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub workspaces: Vec<WorkspaceListEntry>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct WorkspaceListEntry {
+    pub workspace_id: String,
+    pub workspace_anchor: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_alias: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_name: Option<String>,
+    pub active: bool,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct SetAgentModelRequest {
     pub model: String,

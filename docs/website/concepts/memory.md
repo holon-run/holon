@@ -109,6 +109,13 @@ initial build or while changes are being indexed. A missing match does not
 prove that the underlying record or file does not exist. Check reported index
 freshness and use known source references or file reads when appropriate.
 
+Workspace registry entries are not memory sources. Creating or updating one
+does not enqueue index work or count as an indexing failure. `MemorySearch`
+does not return registry-generated `workspace_profile` results, and `MemoryGet`
+does not resolve their old references, even if an older index still contains a
+copy. Use `holon workspace list` to inspect the registry. Workspace scoping of
+messages, briefs, and work items is unchanged.
+
 ## Memory and work items
 
 WorkItems preserve the state needed to resume an objective. Completion reports
