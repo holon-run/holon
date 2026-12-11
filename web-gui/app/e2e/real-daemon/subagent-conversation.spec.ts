@@ -3,6 +3,7 @@ import { withRouteTeardown } from "../test-session";
 import type { Page } from "@playwright/test";
 
 import { createAgentReady, expect, test } from "./daemon-fixture";
+import { readDaemonJsonWithRetry } from "./read-daemon-json";
 
 const PARENT_INPUT = "e2e-parent-delegate-private-child";
 const CHILD_INPUT = "e2e-private-child-delegated-input";
@@ -189,12 +190,6 @@ async function startDelegationProvider(existingAgentId?: string) {
   };
 }
 
-async function json<T>(daemon: DaemonApi, pathname: string): Promise<T> {
-  const response = await daemon.api(pathname);
-  expect(response.ok, `${pathname}: HTTP ${response.status}${response.ok ? "" : ` ${await response.text()}`}`).toBe(true);
-  return await response.json() as T;
-}
-
 async function prompt(daemon: DaemonApi, agentId: string, text: string) {
   const response = await daemon.api(`/control/agents/${agentId}/prompt`, {
     method: "POST",
@@ -259,16 +254,16 @@ test("real parent delegation exposes a private child conversation, operator inpu
 
     let task: TaskRecord | undefined;
     await expect.poll(async () => {
-      const tasks = await json<TaskRecord[]>(daemon, `/agents/${daemon.agentId}/tasks`);
+      const tasks = await readDaemonJsonWithRetry<TaskRecord[]>(daemon, `/agents/${daemon.agentId}/tasks`);
       task = tasks.find((candidate) => candidate.kind === "actor_invocation");
       return task?.target?.agent_id;
     }, { timeout: 30_000 }).toBeTruthy();
     const statusPath = `/agents/${daemon.agentId}/tasks/${task!.id}`;
-    const activeTask = await json<TaskStatus>(daemon, statusPath);
+    const activeTask = await readDaemonJsonWithRetry<TaskStatus>(daemon, statusPath);
     const childId = activeTask.target?.agent_id;
     expect(childId).toBeTruthy();
     if (!childId) throw new Error("child task is missing its typed target");
-    const detail = await json<ChildDetail>(daemon, `/control/agents/${childId}/detail`);
+    const detail = await readDaemonJsonWithRetry<ChildDetail>(daemon, `/control/agents/${childId}/detail`);
     const incarnation = detail.identity.incarnation;
     expect(incarnation).toBeGreaterThan(0);
     const target = { kind: "child_agent", agent_id: childId, incarnation };
@@ -277,7 +272,7 @@ test("real parent delegation exposes a private child conversation, operator inpu
     provider.setChildTarget(childId, incarnation);
 
     // A real private child must not be promoted into the public sidebar roster.
-    const roster = await json<Array<{ agent_id: string }>>(daemon, "/agents/list");
+    const roster = await readDaemonJsonWithRetry<Array<{ agent_id: string }>>(daemon, "/agents/list");
     expect(JSON.stringify(roster)).not.toContain(childId);
     const childPath = `/agents/${encodeURIComponent(childId)}/conversation?incarnation=${incarnation}&from=${encodeURIComponent(daemon.agentId)}`;
     const bareChildPath = `/agents/${encodeURIComponent(childId)}/conversation?incarnation=${incarnation}`;
@@ -328,14 +323,14 @@ test("real parent delegation exposes a private child conversation, operator inpu
     await expect(delegatedInput.getByText(CHILD_INPUT, { exact: true })).toBeVisible();
     await expect(cold.locator(".conversation-activity").filter({ hasText: "ExecCommand" }).first()).toBeVisible();
     await expect(cold.locator(".message-list")).toContainText(CHILD_PROGRESS);
-    expect((await json<TaskStatus>(daemon, statusPath)).status).not.toBe("completed");
+    expect((await readDaemonJsonWithRetry<TaskStatus>(daemon, statusPath)).status).not.toBe("completed");
 
     provider.release();
     await expect(cold.locator(".message-list")).toContainText(CHILD_BRIEF, { timeout: 30_000 });
-    await expect.poll(async () => (await json<TaskStatus>(daemon, statusPath)).status).toBe("completed");
-    const completedTask = await json<TaskStatus>(daemon, statusPath);
+    await expect.poll(async () => (await readDaemonJsonWithRetry<TaskStatus>(daemon, statusPath)).status).toBe("completed");
+    const completedTask = await readDaemonJsonWithRetry<TaskStatus>(daemon, statusPath);
     const taskOutputPath = `${statusPath}/output?block=false`;
-    const completedOutput = await json<{ task: { output_preview: string } }>(daemon, taskOutputPath);
+    const completedOutput = await readDaemonJsonWithRetry<{ task: { output_preview: string } }>(daemon, taskOutputPath);
     expect(completedOutput.task.output_preview).toContain(CHILD_BRIEF);
 
     // Send from the real child composer, not through TaskInput or parent relay.
@@ -345,7 +340,7 @@ test("real parent delegation exposes a private child conversation, operator inpu
     await expect(operatorInput).toBeVisible();
     // Operator inputs use the normal message line, not an agent-message source
     // disclosure. Check persisted provenance too; actor names are optional.
-    const childConversation = await json<{
+    const childConversation = await readDaemonJsonWithRetry<{
       turns: Array<{ inputs: Array<{ preview: string; presentation_class: string }> }>;
       active_turns: Array<{ inputs: Array<{ preview: string; presentation_class: string }> }>;
     }>(daemon, `/agents/${childId}/conversation`);
@@ -355,7 +350,7 @@ test("real parent delegation exposes a private child conversation, operator inpu
     await expect(cold.locator(".message-list")).toContainText(OPERATOR_BRIEF, { timeout: 30_000 });
     await cold.reload();
     await expect(cold.locator(".message-list")).toContainText(OPERATOR_INPUT);
-    expect(await json<TaskStatus>(daemon, statusPath)).toMatchObject({
+    expect(await readDaemonJsonWithRetry<TaskStatus>(daemon, statusPath)).toMatchObject({
       task_id: completedTask.task_id,
       status: "completed",
       target,
@@ -394,8 +389,8 @@ test("real parent delegation exposes a private child conversation, operator inpu
     await expect(page.locator(".composer .send-button")).toHaveCount(0);
     await page.goto(parentUrl);
     await expect(page.locator(".message-list")).toContainText(PARENT_BRIEF);
-    expect((await json<TaskStatus>(daemon, statusPath)).status).toBe("completed");
-    expect((await json<{ task: { output_preview: string } }>(daemon, taskOutputPath)).task.output_preview)
+    expect((await readDaemonJsonWithRetry<TaskStatus>(daemon, statusPath)).status).toBe("completed");
+    expect((await readDaemonJsonWithRetry<{ task: { output_preview: string } }>(daemon, taskOutputPath)).task.output_preview)
       .toBe(completedOutput.task.output_preview);
     expect(provider.calls).toEqual(expect.arrayContaining([
       "InvokeAgent", "ExecCommand", "WaitFor", "GetAgent", "DeleteAgent",
@@ -535,13 +530,13 @@ test("existing-agent wait retains its task result in the parent conversation", a
     await prompt(daemon, daemon.agentId, PARENT_INPUT);
     let task: TaskRecord | undefined;
     await expect.poll(async () => {
-      const tasks = await json<TaskRecord[]>(daemon, `/agents/${daemon.agentId}/tasks`);
+      const tasks = await readDaemonJsonWithRetry<TaskRecord[]>(daemon, `/agents/${daemon.agentId}/tasks`);
       task = tasks.find((candidate) => candidate.kind === "agent_message_wait");
       return task?.target;
     }, { timeout: 30_000 }).toEqual(target);
     expect(task!.target).toEqual(target);
     const statusPath = `/agents/${daemon.agentId}/tasks/${task!.id}`;
-    expect((await json<TaskStatus>(daemon, statusPath)).target).toEqual(target);
+    expect((await readDaemonJsonWithRetry<TaskStatus>(daemon, statusPath)).target).toEqual(target);
     const targetPath = `/agents/${targetId}/conversation?incarnation=${target.incarnation}&from=${encodeURIComponent(daemon.agentId)}`;
     await openContextPanel(page);
     const targetLink = page.locator(`a[href="${targetPath}"]`).first();
@@ -559,20 +554,20 @@ test("existing-agent wait retains its task result in the parent conversation", a
 
     provider.release();
     await expect(page.locator(".message-list")).toContainText(CHILD_BRIEF, { timeout: 30_000 });
-    await expect.poll(async () => (await json<TaskStatus>(daemon, statusPath)).status).toBe("completed");
+    await expect.poll(async () => (await readDaemonJsonWithRetry<TaskStatus>(daemon, statusPath)).status).toBe("completed");
     // Check the actual parent continuation, not just durable task completion,
     // before asserting that its retained delivery is available.
     await page.goto(parentUrl);
     await expect(page.locator(".message-list")).toContainText(PARENT_BRIEF, { timeout: 30_000 });
     const outputPath = `${statusPath}/output?block=false`;
-    const output = await json<{ task: { output_preview: string } }>(daemon, outputPath);
+    const output = await readDaemonJsonWithRetry<{ task: { output_preview: string } }>(daemon, outputPath);
     expect(output.task.output_preview).toContain(CHILD_BRIEF);
     const result = await openParentTaskResult(page);
     await expect(result).toContainText("Agent reply received");
     await result.getByRole("tab", { name: "Output", exact: true }).click();
     await expect(result).toContainText(CHILD_BRIEF);
     await expect(result.getByRole("link", { name: "Open agent conversation" })).toHaveAttribute("href", targetPath);
-    expect((await json<TaskStatus>(daemon, statusPath)).target).toEqual(target);
+    expect((await readDaemonJsonWithRetry<TaskStatus>(daemon, statusPath)).target).toEqual(target);
     expect(provider.failures).toEqual([]);
   } finally {
     await testInfo.attach("scripted-provider-tools", {
