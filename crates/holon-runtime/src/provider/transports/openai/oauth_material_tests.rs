@@ -108,13 +108,13 @@ async fn oauth_refresh_rejection_is_classified_and_safely_explained() {
         (
             reqwest::StatusCode::TOO_MANY_REQUESTS,
             json!({"error": "invalid_grant", "error_description": "private-upstream-value"}),
-            ProviderFailureKind::Unknown,
+            ProviderFailureKind::Connection,
             "HTTP 429",
         ),
         (
             reqwest::StatusCode::SERVICE_UNAVAILABLE,
             json!({"error": {"code": "refresh_token_expired", "message": "private-upstream-value"}}),
-            ProviderFailureKind::Unknown,
+            ProviderFailureKind::Connection,
             "HTTP 503",
         ),
         (

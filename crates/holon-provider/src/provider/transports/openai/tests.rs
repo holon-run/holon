@@ -1274,6 +1274,7 @@ fn oauth_refresh_transient_failures_are_retryable_connection_errors() {
         CodexOAuthRefreshFailureKind::Discovery,
         CodexOAuthRefreshFailureKind::Transport,
         CodexOAuthRefreshFailureKind::InvalidResponse,
+        CodexOAuthRefreshFailureKind::Throttled,
     ] {
         let failure = CodexOAuthRefreshFailure {
             kind,
