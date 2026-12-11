@@ -498,7 +498,8 @@ test("directory and open-file contents change only after explicit refresh, not c
   await ui.advance(60_000);
   expect((await ui.counts()).files).toBe(opened.files);
   await expect(browser.getByRole("button", { name: "external.md", exact: false })).toHaveCount(0);
-  await browser.getByRole("button", { name: "File actions", exact: true }).click();
+  // Directory view without a selected file names the menu trigger "Directory actions".
+  await browser.getByRole("button", { name: "Directory actions", exact: true }).click();
   await page.getByRole("button", { name: "Refresh directory", exact: true }).click();
   await ui.settle();
   await expect(browser.getByRole("button", { name: "external.md", exact: false })).toBeVisible();

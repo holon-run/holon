@@ -103,8 +103,13 @@ describe("FileBrowserPanel explicit refresh", () => {
     expect(button, text).toBeDefined();
     await act(async () => button!.click());
   }
-  async function refreshFromMenu(text: string) {
-    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="fileBrowser.fileActions"]')!.click());
+  async function openActions(label = "fileBrowser.fileActions") {
+    const button = host.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`);
+    expect(button, label).not.toBeNull();
+    await act(async () => button!.click());
+  }
+  async function refreshFromMenu(text: string, label?: string) {
+    await openActions(label);
     await clickButton(text);
   }
 
@@ -336,11 +341,49 @@ describe("FileBrowserPanel explicit refresh", () => {
     mocks.browse.mockImplementation(async (target) => ({
       ...saved.listing!, ...target, entries: [{ name: "new-file.md", type: "file", size: 1 }],
     }));
-    await refreshFromMenu("fileBrowser.refreshDir");
+    await refreshFromMenu("fileBrowser.refreshDir", "fileBrowser.directoryActions");
     expect(mocks.browse).toHaveBeenCalledTimes(2);
     expect(mocks.browse).toHaveBeenLastCalledWith({ ...location, path: "work-items/wi" });
     expect(host.textContent).toContain("new-file.md");
     expect(mocks.read).not.toHaveBeenCalled();
+  });
+
+  it("copies the server-provided absolute path of the current directory", async () => {
+    const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+    try {
+      await render({ initialFilePath: undefined, initialPath: "work-items/wi" });
+      await openActions("fileBrowser.directoryActions");
+      await clickButton("fileBrowser.copyDirectoryAbsolutePath");
+      expect(writeText).toHaveBeenCalledExactlyOnceWith("/roots/root-a/work-items/wi");
+      expect(host.textContent).toContain("fileBrowser.pathCopied");
+      expect(host.textContent).not.toContain("fileBrowser.download");
+    } finally {
+      writeText.mockRestore();
+    }
+  });
+
+  it("distinguishes file and directory paths when both panes are visible", async () => {
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private readonly callback: ResizeObserverCallback) {}
+      observe() {
+        this.callback([{ contentRect: { width: 1000 } } as ResizeObserverEntry], this);
+      }
+      disconnect() {}
+      unobserve() {}
+    });
+    const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+    try {
+      await render();
+      await openActions("fileBrowser.browserActions");
+      await clickButton("fileBrowser.copyAbsolutePath");
+      await clickButton("fileBrowser.copyDirectoryAbsolutePath");
+      expect(writeText.mock.calls).toEqual([
+        ["/roots/root-a/work-items/wi/plan.md"],
+        ["/roots/root-a/work-items/wi"],
+      ]);
+    } finally {
+      writeText.mockRestore();
+    }
   });
 
   it("remounts an image only for explicit refresh, not metadata updates", async () => {
