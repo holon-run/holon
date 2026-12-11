@@ -2,6 +2,7 @@ import http from "node:http";
 import type { Locator, Page } from "@playwright/test";
 
 import { expect, test as daemonTest } from "./daemon-fixture";
+import { readDaemonJsonWithRetry } from "./read-daemon-json";
 
 interface Provider {
   baseUrl: string;
@@ -92,12 +93,6 @@ const test = daemonTest.extend<{ locationProvider: Provider }>({
   },
 });
 
-async function json<T>(daemon: ConversationDaemon, pathname: string): Promise<T> {
-  const response = await daemon.api(pathname);
-  expect(response.ok, `${pathname}: HTTP ${response.status}`).toBe(true);
-  return await response.json() as T;
-}
-
 async function enqueueCompleted(daemon: ConversationDaemon, text: string): Promise<{
   messageId: string;
   turn: Turn;
@@ -107,7 +102,7 @@ async function enqueueCompleted(daemon: ConversationDaemon, text: string): Promi
   let summary: Summary | undefined;
   let turn: Turn | undefined;
   await expect.poll(async () => {
-    summary = await json<Summary>(daemon, "/agents/default/conversation?limit=30");
+    summary = await readDaemonJsonWithRetry<Summary>(daemon, "/agents/default/conversation?limit=30");
     turn = summary.turns.find((candidate) =>
       candidate.inputs.some((input) => input.message_id === messageId));
     // Delivery finality (`settled`) is independent of execution completion.
@@ -271,13 +266,13 @@ test("historical location pages both ways in one chat without consuming unread B
   });
   // A principal's initial read cursor starts at the current event head.
   // Establish it before creating the Briefs whose unread state we protect.
-  await json<ReadState>(daemon, "/agents/default/brief-read-state");
+  await readDaemonJsonWithRetry<ReadState>(daemon, "/agents/default/brief-read-state");
   const data = await seed(daemon);
-  const readBefore = await json<ReadState>(daemon, "/agents/default/brief-read-state");
+  const readBefore = await readDaemonJsonWithRetry<ReadState>(daemon, "/agents/default/brief-read-state");
   expect(readBefore.unread_count).toBeGreaterThanOrEqual(3);
   // The default agent can already have an initialization turn. Use the real
   // history to prove when pagination should stop, not the size of our seed.
-  const history = await json<Summary>(daemon, "/agents/default/conversation?limit=30");
+  const history = await readDaemonJsonWithRetry<Summary>(daemon, "/agents/default/conversation?limit=30");
   expect(history.coverage.has_older).toBe(false);
   const historyIds = [...history.turns].sort((a, b) => a.turn_index - b.turn_index).map((turn) => turn.turn_id);
   const seededIds = data.turns.map((turn) => turn.turn_id);
@@ -323,7 +318,7 @@ test("historical location pages both ways in one chat without consuming unread B
   await expect(page.locator(TARGET)).toHaveAttribute("data-conversation-anchor", `input:${data.messages[1]}`);
   await expect(earlier).toHaveCount(0);
   await expect(newer).toHaveCount(0);
-  const readAfter = await json<ReadState>(daemon, "/agents/default/brief-read-state");
+  const readAfter = await readDaemonJsonWithRetry<ReadState>(daemon, "/agents/default/brief-read-state");
   expect(readAfter.read_through_event_seq).toBe(readBefore.read_through_event_seq);
   expect(readAfter.unread_count).toBe(readBefore.unread_count);
   expect(readWrites).toEqual([]);
