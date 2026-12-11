@@ -11,7 +11,7 @@ use holon_domain::{
     runtime_ref::{ToolExecutionRefSelector, ToolOutputSelector},
     BriefRecord, CommandTaskStatusSnapshot, ContextEpisodeRecord, MessageBody, MessageEnvelope,
     TaskRecord, TaskStatus, TodoItemState, ToolExecutionRecord, TurnRecord, WorkItemPlanStatus,
-    WorkItemRecord, WorkspaceEntry,
+    WorkItemRecord,
 };
 use serde_json::{json, Value};
 
@@ -59,37 +59,6 @@ pub fn agent_memory_markdown_document(
             "trust_class": "agent_curated",
         }),
         updated_at,
-    }
-}
-
-pub fn workspace_profile_document(entry: WorkspaceEntry, agent_id: &str) -> MemoryDocument {
-    let title = entry
-        .repo_name
-        .clone()
-        .unwrap_or_else(|| format!("Workspace {}", entry.workspace_id));
-    let body = format!(
-        "{}\nworkspace_id: {}\nworkspace_anchor: {}",
-        title,
-        entry.workspace_id,
-        entry.workspace_anchor.display()
-    );
-    MemoryDocument {
-        source_ref: format!("workspace_profile:{}", entry.workspace_id),
-        source_kind: "workspace_profile".into(),
-        scope_kind: "workspace".into(),
-        workspace_id: Some(entry.workspace_id.clone()),
-        agent_id: agent_id.to_string(),
-        source_path: Some(entry.workspace_anchor.clone()),
-        title,
-        sanitized_excerpt: excerpt(&body),
-        body,
-        metadata: json!({
-            "workspace_anchor": entry.workspace_anchor,
-            "governance_surface": "workspace_profile_projection",
-            "provenance_class": "workspace_registry",
-            "trust_class": "runtime_projection",
-        }),
-        updated_at: entry.updated_at,
     }
 }
 

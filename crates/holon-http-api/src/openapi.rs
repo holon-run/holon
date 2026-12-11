@@ -69,6 +69,10 @@ fn component_schemas() -> Map<String, Value> {
     }));
     schemas.insert("ErrorResponse".into(), error_response_schema());
     schemas.insert(
+        "WorkspaceListResponse".into(),
+        component_schema::<holon_client::wire::WorkspaceListResponse>(),
+    );
+    schemas.insert(
         "RepairWorkspaceRequest".into(),
         component_schema::<holon_client::wire::RepairWorkspaceRequest>(),
     );

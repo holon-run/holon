@@ -76,6 +76,14 @@ not result persistence or provider consumption. Timers include
 failed/cancelled attempts, nested durations overlap, and counts are cumulative
 non-transactional diagnostics rather than per-request latency percentiles.
 
+`holon workspace list` is a separate, read-only control-plane registry query.
+It reads workspace entries, bindings and the active workspace without inspecting
+Git or the memory index. The default view is the caller's own binding set;
+`--agent <id>` requests an authorized target's bindings and active workspace.
+`--all` requests the authorized daemon-wide registry, including unbound entries,
+with no active workspace. The flags are mutually exclusive, do not change caller
+identity, and do not broaden the `GetWorkspaceState` tool's scope.
+
 ## Binding Surface
 
 `AttachWorkspace { path }` discovers the stable workspace anchor and creates an

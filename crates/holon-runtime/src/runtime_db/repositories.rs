@@ -798,17 +798,8 @@ impl AgentStateRepository<'_> {
 
 impl WorkspaceEntryRepository<'_> {
     pub fn upsert(&self, record: &WorkspaceEntry) -> Result<()> {
-        self.upsert_with_index_changes(record, &[])
-    }
-
-    pub fn upsert_with_index_changes(
-        &self,
-        record: &WorkspaceEntry,
-        changes: &[RuntimeIndexChange],
-    ) -> Result<()> {
         self.db.write_workspace_context(|tx, ready| {
             let changed = upsert_workspace_entry_tx(tx, record)?;
-            insert_runtime_index_changes_tx(tx, changes)?;
             let change = (ready && changed).then(|| WorkspaceContextChange::Entry(record.clone()));
             Ok(((), change))
         })

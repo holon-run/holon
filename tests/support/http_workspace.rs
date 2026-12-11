@@ -63,6 +63,186 @@ pub async fn workspace_enter_control_route_is_not_exposed() -> Result<()> {
     Ok(())
 }
 
+pub async fn workspace_list_reads_only_the_authorized_registry_view() -> Result<()> {
+    use std::collections::BTreeSet;
+
+    use holon::client::{wire::WorkspaceListResponse, LocalHttpError, WorkspaceListView};
+
+    const A: &str = "workspace-a";
+    const B: &str = "workspace-b";
+    let (host, base, server) = spawn_server().await?;
+    let fixture = tempdir()?;
+    let register = |name| -> Result<_> {
+        let path = fixture.path().join(name);
+        std::fs::create_dir(&path)?;
+        host.ensure_workspace_entry(path)
+    };
+    let only_a = register("only-a")?;
+    let only_b = register("only-b")?;
+    let shared = register("shared")?;
+    let unbound = register("unbound")?;
+    host.create_named_agent(A, None).await?;
+    host.create_named_agent(B, None).await?;
+    let a = host.get_or_create_agent(A).await?;
+    let b = host.get_or_create_agent(B).await?;
+    a.attach_workspace(&only_a).await?;
+    a.attach_workspace(&shared).await?;
+    b.attach_workspace(&only_b).await?;
+    b.attach_workspace(&shared).await?;
+    a.enter_workspace(
+        &only_a,
+        WorkspaceProjectionKind::CanonicalRoot,
+        WorkspaceAccessMode::SharedRead,
+        None,
+        None,
+    )
+    .await?;
+    b.enter_workspace(
+        &only_b,
+        WorkspaceProjectionKind::CanonicalRoot,
+        WorkspaceAccessMode::SharedRead,
+        None,
+        None,
+    )
+    .await?;
+
+    let mut config = host.config().as_ref().clone();
+    config.http_addr = base.trim_start_matches("http://").to_owned();
+    let operator = LocalClient::new(config.clone())?;
+    let as_a = LocalClient::new(config)?.with_caller_agent_id(Some(A.into()))?;
+    let ids = |response: &WorkspaceListResponse| {
+        response
+            .workspaces
+            .iter()
+            .map(|entry| entry.workspace_id.clone())
+            .collect::<BTreeSet<_>>()
+    };
+    let active = |response: &WorkspaceListResponse| {
+        response
+            .workspaces
+            .iter()
+            .filter(|entry| entry.active)
+            .map(|entry| entry.workspace_id.clone())
+            .collect::<Vec<_>>()
+    };
+
+    let before_a = a.agent_state().await?;
+    let before_b = b.agent_state().await?;
+    let before_registry = host
+        .workspace_entries()?
+        .into_iter()
+        .map(|entry| entry.workspace_id)
+        .collect::<BTreeSet<_>>();
+    for (response, before, own, other) in [
+        (
+            as_a.list_workspaces(WorkspaceListView::Caller).await?,
+            &before_a,
+            &only_a,
+            &only_b,
+        ),
+        (
+            operator
+                .list_workspaces(WorkspaceListView::Agent(B))
+                .await?,
+            &before_b,
+            &only_b,
+            &only_a,
+        ),
+    ] {
+        assert_eq!(response.agent_id.as_deref(), Some(before.id.as_str()));
+        assert_eq!(active(&response), [own.workspace_id.clone()]);
+        let scoped_ids = ids(&response);
+        assert_eq!(scoped_ids.len(), response.workspaces.len());
+        assert_eq!(
+            scoped_ids,
+            before
+                .attached_workspaces
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        );
+        assert!(scoped_ids.contains(&own.workspace_id));
+        assert!(scoped_ids.contains(&shared.workspace_id));
+        assert!(!scoped_ids.contains(&other.workspace_id));
+        assert!(!scoped_ids.contains(&unbound.workspace_id));
+    }
+
+    let all = operator.list_workspaces(WorkspaceListView::All).await?;
+    assert!(all.agent_id.is_none());
+    assert!(active(&all).is_empty());
+    assert_eq!(ids(&all), before_registry);
+    assert_eq!(all.workspaces.len(), before_registry.len());
+    assert!(ids(&all).contains(&unbound.workspace_id));
+    assert!(ids(&all).contains(&shared.workspace_id));
+
+    let assert_status = |error: anyhow::Error, status| {
+        let http = error.downcast_ref::<LocalHttpError>().expect("HTTP error");
+        assert_eq!(http.status_code, status, "{error:#}");
+        for workspace in [&only_b, &unbound] {
+            assert!(!http
+                .message
+                .contains(&*workspace.workspace_anchor.to_string_lossy()));
+        }
+    };
+    for view in [WorkspaceListView::Agent(B), WorkspaceListView::All] {
+        assert_status(as_a.list_workspaces(view).await.unwrap_err(), 403);
+    }
+    assert_status(
+        operator
+            .list_workspaces(WorkspaceListView::Agent("workspace-missing"))
+            .await
+            .unwrap_err(),
+        404,
+    );
+    assert_status(
+        operator
+            .list_workspaces(WorkspaceListView::Caller)
+            .await
+            .unwrap_err(),
+        400,
+    );
+    let conflict = Client::new()
+        .get(format!("{base}/api/control/workspaces?agent={B}&all=true"))
+        .send()
+        .await?;
+    assert_eq!(conflict.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    for (after, before) in [
+        (a.agent_state().await?, before_a),
+        (b.agent_state().await?, before_b),
+    ] {
+        assert_eq!(after.attached_workspaces, before.attached_workspaces);
+        assert_eq!(after.active_workspace_entry, before.active_workspace_entry);
+    }
+    assert_eq!(
+        host.workspace_entries()?
+            .into_iter()
+            .map(|entry| entry.workspace_id)
+            .collect::<BTreeSet<_>>(),
+        before_registry
+    );
+
+    a.enter_workspace(
+        &shared,
+        WorkspaceProjectionKind::CanonicalRoot,
+        WorkspaceAccessMode::SharedRead,
+        None,
+        None,
+    )
+    .await?;
+    a.detach_workspace(&only_a.workspace_id).await?;
+    let updated = as_a.list_workspaces(WorkspaceListView::Caller).await?;
+    assert_eq!(active(&updated), [shared.workspace_id]);
+    assert!(!ids(&updated).contains(&only_a.workspace_id));
+    assert!(
+        ids(&operator.list_workspaces(WorkspaceListView::All).await?)
+            .contains(&only_a.workspace_id)
+    );
+
+    server.abort();
+    Ok(())
+}
+
 pub async fn detach_workspace_route_removes_stale_non_active_binding() -> Result<()> {
     let (host, base, server) = spawn_server().await?;
     let runtime = host.default_runtime().await?;

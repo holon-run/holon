@@ -324,11 +324,7 @@ impl RuntimeStore {
     }
 
     pub fn append_workspace_entry(&self, entry: &WorkspaceEntry) -> Result<()> {
-        let changes = self.index_outbox.changes_for_workspace_entry(entry);
-        self.runtime_db
-            .workspace_entries()
-            .upsert_with_index_changes(entry, &changes)?;
-        self.index_outbox.enqueue_workspace_entry_best_effort(entry)
+        self.runtime_db.workspace_entries().upsert(entry)
     }
 
     pub fn append_workspace_occupancy(&self, entry: &WorkspaceOccupancyRecord) -> Result<()> {

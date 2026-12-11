@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -20,14 +20,17 @@ use crate::{
     tool::helpers::command_preview,
     types::{
         BriefKind, BriefRecord, ContextEpisodeRecord, MessageEnvelope, TaskRecord,
-        ToolExecutionRecord, WorkItemRecord, WorkspaceEntry,
+        ToolExecutionRecord, WorkItemRecord,
     },
 };
+
+#[cfg(all(test, holon_lib_test_shard = "c"))]
+use crate::types::WorkspaceEntry;
 
 use holon_memory_index::projection::{
     self, command_execution_record_document_count, command_execution_record_documents_slice,
     episode_document, memory_get_result, message_document, message_document_body_with_limit,
-    task_document, turn_document, work_item_document, workspace_profile_document,
+    task_document, turn_document, work_item_document,
 };
 use holon_memory_index::{
     all_backfill_source_kinds, document_key_for,
@@ -38,6 +41,7 @@ use holon_memory_index::{
     status::{aggregate_index_status, IndexOutboxStatus},
     IndexStore, MemoryDocument, PendingSource, PreparedPendingSource, RebuildJob, WriterMetrics,
     INDEX_FILENAME, MEMORY_INDEX_OUTBOX_CURSOR, MEMORY_INDEX_REBUILD_SOURCE_KIND,
+    REGISTRY_WORKSPACE_PROFILE_KIND,
 };
 pub use holon_memory_index::{
     status::{MemorySearchIndexStatus, MemorySearchQueryResult},
@@ -629,6 +633,10 @@ fn prepare_pending_source(
     storage: &AppStorage,
     source: &PendingSource,
 ) -> Result<PreparedPendingSource> {
+    if source.source_kind == REGISTRY_WORKSPACE_PROFILE_KIND {
+        tracing::debug!(source_kind = %source.source_kind, "skipping retired registry projection: not a memory source");
+        return Ok(PreparedPendingSource::Ignore);
+    }
     if source.operation == RuntimeIndexOperation::Delete.as_str() {
         return Ok(PreparedPendingSource::Delete);
     }
@@ -646,6 +654,9 @@ fn rebuild_source_records(
     source_offset: usize,
     limit: usize,
 ) -> Result<Vec<RebuildSourceRecord>> {
+    if source_kind == REGISTRY_WORKSPACE_PROFILE_KIND {
+        return Ok(Vec::new());
+    }
     let runtime_db = storage
         .runtime_db()?
         .context("runtime database is required for memory index rebuild")?;
@@ -672,23 +683,6 @@ fn rebuild_source_records(
                 })
                 .collect())
         }
-        "workspace_profile" => Ok(runtime_payload_page::<WorkspaceEntry>(
-            &runtime_db,
-            "workspace_entries",
-            "workspace_id",
-            None,
-            cursor,
-            inclusive,
-            limit,
-        )?
-        .into_iter()
-        .map(|(cursor, entry)| RebuildSourceRecord {
-            cursor,
-            documents: vec![workspace_profile_document(entry, &agent_id)],
-            document_offset: 0,
-            total_documents: 1,
-        })
-        .collect()),
         "message" => Ok(runtime_payload_page::<MessageEnvelope>(
             &runtime_db,
             "messages",
@@ -883,7 +877,6 @@ fn document_for_pending_source(
             .map(|known| known.read_document(&storage_agent_id(storage)))
             .transpose()
             .map(|value| value.flatten()),
-        "workspace_profile" => workspace_profile_document_by_id(storage, &source.source_id),
         "message" => message_document_by_id(storage, &source.source_id, false),
         "brief" => brief_document_by_id(storage, &source.source_id),
         "context_episode" => context_episode_document_by_id(storage, &source.source_id),
@@ -911,9 +904,7 @@ fn document_for_runtime_ref(
             .map(|known| known.read_document(&storage_agent_id(storage)))
             .transpose()
             .map(|value| value.flatten()),
-        RuntimeRef::WorkspaceProfile { workspace_id } => {
-            workspace_profile_document_by_id(storage, workspace_id)
-        }
+        RuntimeRef::WorkspaceProfile { .. } => Ok(None),
         RuntimeRef::Brief { id } => brief_document_by_id(storage, id),
         RuntimeRef::Message { id } => message_document_by_id(storage, id, any_agent_message),
         RuntimeRef::Turn { id } => turn_document_by_id(storage, id),
@@ -945,26 +936,6 @@ fn agent_memory_documents(storage: &AppStorage) -> Result<Vec<MemoryDocument>> {
         }
     }
     Ok(documents)
-}
-
-fn workspace_profile_documents(storage: &AppStorage) -> Result<Vec<MemoryDocument>> {
-    let mut latest = BTreeMap::<String, WorkspaceEntry>::new();
-    for entry in storage.read_recent_workspace_entries(usize::MAX)? {
-        latest.insert(entry.workspace_id.clone(), entry);
-    }
-    Ok(latest
-        .into_values()
-        .map(|entry| workspace_profile_document(entry, &storage_agent_id(storage)))
-        .collect())
-}
-
-fn workspace_profile_document_by_id(
-    storage: &AppStorage,
-    workspace_id: &str,
-) -> Result<Option<MemoryDocument>> {
-    Ok(workspace_profile_documents(storage)?
-        .into_iter()
-        .find(|document| document.workspace_id.as_deref() == Some(workspace_id)))
 }
 
 fn semantic_brief_is_retrievable(brief: &BriefRecord) -> bool {
@@ -2740,7 +2711,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_search_indexes_workspace_profile_briefs_episodes_and_work_items() {
+    fn memory_search_indexes_workspace_scoped_briefs_episodes_and_work_items() {
         let dir = tempdir().unwrap();
         let storage = AppStorage::new_for_agent_for_test(dir.path(), "default").unwrap();
         storage
@@ -2850,9 +2821,9 @@ mod tests {
 
         rebuild_memory_index(&storage, Some("ws-holon")).unwrap();
         let results = search_memory(&storage, "holon", 10, Some("ws-holon"), false).unwrap();
-        assert!(results
+        assert!(!results
             .iter()
-            .any(|result| result.kind == "workspace_profile"));
+            .any(|result| result.kind == REGISTRY_WORKSPACE_PROFILE_KIND));
         let brief_result = results
             .iter()
             .find(|result| result.kind == "brief")
