@@ -1,0 +1,1025 @@
+/// Register the real Git identity of a fixture linked worktree so the
+/// reclamation stage can verify the same object before removal (#4770
+/// rule 4).
+fn git_worktree_identity_json(worktree: &std::path::Path) -> serde_json::Value {
+    let git_text = |args: &[&str]| -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let worktree_text = worktree.to_str().unwrap();
+    let normalize = |text: &str| -> std::path::PathBuf {
+        let path = std::path::PathBuf::from(text);
+        crate::system::workspace::normalize_path(&if path.is_absolute() {
+            path
+        } else {
+            worktree.join(path)
+        })
+        .unwrap()
+    };
+    let git_dir = normalize(&git_text(&["-C", worktree_text, "rev-parse", "--git-dir"]));
+    let git_common_dir = normalize(&git_text(&[
+        "-C",
+        worktree_text,
+        "rev-parse",
+        "--git-common-dir",
+    ]));
+    let branch_ref = git_text(&["-C", worktree_text, "symbolic-ref", "--quiet", "HEAD"]);
+    serde_json::json!({
+        "branch_ref": branch_ref,
+        "detached": false,
+        "git_dir": git_dir,
+        "git_common_dir": git_common_dir,
+    })
+}
+
+fn retained_cleanup_fixture(host: &RuntimeHost, child_id: &str) -> AgentIdentityRecord {
+    let parent_id = host.config().default_agent_id.clone();
+    let task_id = format!("task-{child_id}");
+    let child = AgentIdentityRecord::new(
+        child_id,
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some(parent_id.clone()),
+        Some(task_id.clone()),
+    );
+    let relations = supervised_creation_records(&child, &parent_id, &task_id, None);
+    host.runtime_db()
+        .agent_identities()
+        .create_with_relations(&child, &relations)
+        .unwrap();
+    host.cache_agent_identity(&child).unwrap();
+    let mut state = AgentState::new(child_id.to_string());
+    state.status = AgentStatus::AwakeIdle;
+    host.runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&state)
+        .unwrap();
+    child
+}
+
+async fn completed_retained_child(
+    host: &RuntimeHost,
+) -> (RuntimeHandle, crate::types::AgentInvocationReceipt) {
+    let parent = host.default_runtime().await.unwrap();
+    let created = parent
+        .agent_invocation_service()
+        .invoke(InvokeAgentRequest {
+            target: InvokeAgentTarget::NewSubagent {
+                template: None,
+                workspace_mode: ChildAgentWorkspaceMode::Inherit,
+                model_resolution: Some(inherited_model_resolution("openai", "gpt-5.4")),
+            },
+            message: "retirement fixture".into(),
+            authority_class: AuthorityClass::OperatorInstruction,
+        })
+        .await
+        .unwrap();
+    wait_for_terminal_task(&parent, &created.task_handle.task_id).await;
+    (parent, created)
+}
+
+async fn observe_idle_candidate(host: &RuntimeHost, agent_id: &str) -> u64 {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut cursor = None;
+            let candidates = host
+                .scan_idle_runtime_candidates(&mut cursor, 16, Duration::ZERO, true)
+                .await
+                .unwrap();
+            if let Some((_, generation)) = candidates.into_iter().find(|(id, _)| id == agent_id) {
+                break generation;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|error| {
+        let state = host.runtime_db().agent_states().latest(agent_id).unwrap();
+        let events = host
+            .agent_storage_read_only(agent_id)
+            .unwrap()
+            .read_recent_events(100)
+            .unwrap();
+        panic!("idle candidate did not appear: {error:?}, state={state:?}, events={events:?}")
+    })
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn resource_revision_loaded_ready_child_idle_retirement_and_parent_cleanup() {
+    let (_home, host) = test_host();
+    let parent = host.default_runtime().await.unwrap();
+    for cleanup in [false, true] {
+        let child = retained_cleanup_fixture(
+            &host,
+            if cleanup {
+                "resource-parent-cleanup"
+            } else {
+                "resource-idle-retirement"
+            },
+        );
+        let runtime = host.get_or_create_agent(&child.agent_id).await.unwrap();
+        runtime.wait_for_bootstrap().await.unwrap();
+        runtime
+            .preview_prompt(
+                "Ready before cleanup".into(),
+                AuthorityClass::OperatorInstruction,
+            )
+            .await
+            .unwrap();
+        if cleanup {
+            let job = host
+                .begin_parent_agent_deletion(&parent, &child.agent_id, child.incarnation)
+                .await
+                .unwrap();
+            assert_eq!(job.mode, AgentDeletionMode::ParentCleanup);
+        } else {
+            let generation = observe_idle_candidate(&host, &child.agent_id).await;
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                host.try_retire_idle_runtime(&child.agent_id, generation),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(host.try_get_loaded_runtime(&child.agent_id).await.is_none());
+        }
+        assert!(!runtime.accepts_execution_admission());
+    }
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn resource_revision_cleanup_refuses_physical_refresh_then_exits_after_completion() {
+    let (_home, host) = test_host();
+    let parent = host.default_runtime().await.unwrap();
+    for cleanup in [false, true] {
+        let child = retained_cleanup_fixture(
+            &host,
+            if cleanup {
+                "resource-paused-cleanup"
+            } else {
+                "resource-paused-retirement"
+            },
+        );
+        let runtime = host.get_or_create_agent(&child.agent_id).await.unwrap();
+        runtime.wait_for_bootstrap().await.unwrap();
+        runtime
+            .preview_prompt(
+                "Ready before physical I/O".into(),
+                AuthorityClass::OperatorInstruction,
+            )
+            .await
+            .unwrap();
+        let generation = observe_idle_candidate(&host, &child.agent_id).await;
+        let pause = runtime.pause_next_resource_refresh();
+        let refresh = tokio::spawn({
+            let runtime = runtime.clone();
+            async move { runtime.refresh_context_resources().await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), pause.wait())
+            .await
+            .unwrap();
+        let error = if cleanup {
+            host.begin_parent_agent_deletion(&parent, &child.agent_id, child.incarnation)
+                .await
+                .unwrap_err()
+        } else {
+            host.try_retire_idle_runtime(&child.agent_id, generation)
+                .await
+                .unwrap_err()
+        };
+        assert!(error.to_string().contains("exit_pending"), "{error:#}");
+        assert!(runtime.accepts_execution_admission());
+        assert!(host.try_get_loaded_runtime(&child.agent_id).await.is_some());
+        assert!(!refresh.is_finished());
+        assert!(host
+            .scan_idle_runtime_candidates(&mut None, 16, Duration::ZERO, true)
+            .await
+            .unwrap()
+            .iter()
+            .all(|(agent_id, _)| agent_id != &child.agent_id));
+        pause.release();
+        refresh.await.unwrap().unwrap();
+        if cleanup {
+            host.begin_parent_agent_deletion(&parent, &child.agent_id, child.incarnation)
+                .await
+                .unwrap();
+        } else {
+            let generation = observe_idle_candidate(&host, &child.agent_id).await;
+            host.try_retire_idle_runtime(&child.agent_id, generation)
+                .await
+                .unwrap();
+            assert!(host.try_get_loaded_runtime(&child.agent_id).await.is_none());
+        }
+    }
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn resource_revision_failed_cleanup_admission_keeps_refresh_available() {
+    let (_home, host) = test_host();
+    let child = retained_cleanup_fixture(&host, "resource-cleanup-rollback");
+    let runtime = host.get_or_create_agent(&child.agent_id).await.unwrap();
+    runtime.wait_for_bootstrap().await.unwrap();
+    runtime
+        .preview_prompt(
+            "Ready before rejected cleanup".into(),
+            AuthorityClass::OperatorInstruction,
+        )
+        .await
+        .unwrap();
+    let error = runtime
+        .admit_idle_cleanup::<()>(|| anyhow::bail!("resource_test_admission_rejected"))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("resource_test_admission_rejected"),
+        "{error:#}"
+    );
+    assert!(runtime.accepts_execution_admission());
+    runtime.refresh_context_resources().await.unwrap();
+    runtime
+        .preview_prompt(
+            "Ready after rejected cleanup".into(),
+            AuthorityClass::OperatorInstruction,
+        )
+        .await
+        .unwrap();
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn idle_retirement_preserves_identity_and_reloads_one_new_generation() {
+    let (_home, host) = test_host();
+    let (parent, child) = completed_retained_child(&host).await;
+    let old = host.try_get_loaded_runtime(&child.agent_id).await.unwrap();
+    let identity = host
+        .agent_identity_record(&child.agent_id)
+        .unwrap()
+        .unwrap();
+    let before = host
+        .agent_storage_read_only(&child.agent_id)
+        .unwrap()
+        .count_messages()
+        .unwrap();
+    let generation = observe_idle_candidate(&host, &child.agent_id).await;
+    host.try_retire_idle_runtime(&child.agent_id, generation)
+        .await
+        .unwrap();
+    assert!(!host
+        .inner
+        .runtimes
+        .read()
+        .await
+        .agents
+        .contains_key(&child.agent_id));
+    assert_eq!(
+        host.agent_identity_record(&child.agent_id)
+            .unwrap()
+            .unwrap(),
+        identity
+    );
+    assert!(host.agent_data_dir(&child.agent_id).exists());
+    assert!(host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(&child.agent_id)
+        .unwrap()
+        .is_none());
+    assert!(old.execution_admission_lease().is_err());
+    parent.agent_summary_for(&child.agent_id).await.unwrap();
+    assert!(
+        !host
+            .inner
+            .runtimes
+            .read()
+            .await
+            .agents
+            .contains_key(&child.agent_id),
+        "durable inspection must not activate"
+    );
+    assert_eq!(
+        host.agent_storage_read_only(&child.agent_id)
+            .unwrap()
+            .count_messages()
+            .unwrap(),
+        before
+    );
+    let new = host.get_or_create_agent(&child.agent_id).await.unwrap();
+    new.wait_for_bootstrap().await.unwrap();
+    assert!(new.execution_admission_lease().is_ok());
+    let current_generation = host.inner.runtimes.read().await.agents[&child.agent_id].generation;
+    assert!(current_generation > generation);
+    host.try_retire_idle_runtime(&child.agent_id, generation)
+        .await
+        .unwrap();
+    assert_eq!(
+        host.inner.runtimes.read().await.agents[&child.agent_id].generation,
+        current_generation,
+        "stale retirement must not remove a replacement"
+    );
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn idle_retirement_cannot_overtake_an_admitted_operation() {
+    let (_home, host) = test_host();
+    let (_parent, child) = completed_retained_child(&host).await;
+    let old = host.try_get_loaded_runtime(&child.agent_id).await.unwrap();
+    let generation = observe_idle_candidate(&host, &child.agent_id).await;
+    let lease = old.execution_admission_lease().unwrap();
+    assert!(host
+        .try_retire_idle_runtime(&child.agent_id, generation)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("in_flight_admission"));
+    assert!(old.accepts_execution_admission());
+    drop(lease);
+    host.try_retire_idle_runtime(&child.agent_id, generation)
+        .await
+        .unwrap();
+    assert!(!old.accepts_execution_admission());
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn subagent_reminder_observation_is_durable_bounded_and_read_only() {
+    let (_home, host) = test_host();
+    let parent = host.default_runtime().await.unwrap();
+    let child = retained_cleanup_fixture(&host, "reminder-child");
+    let db = host.runtime_db();
+    let now = Utc::now();
+    let grace = chrono::Duration::minutes(10);
+    let first = db
+        .scan_subagent_cleanup(None, 16, now, grace, true)
+        .unwrap();
+    assert_eq!(first.changed, 1);
+    assert!(
+        db.pending_subagent_reminders(None, 16).unwrap().is_empty(),
+        "legacy age is not an expiry"
+    );
+    assert_eq!(
+        ready_observer(|| parent.list_subagents(None, None, false))
+            .await
+            .subagents[0]
+            .agent_id,
+        child.agent_id
+    );
+    let cleanup = crate::tool::tools::execute_builtin_tool(
+        &parent,
+        parent.instance_agent_id(),
+        &AuthorityClass::OperatorInstruction,
+        &crate::tool::ToolCall {
+            id: "list-cleanup".into(),
+            name: "ListSubagentCleanup".into(),
+            input: json!({"include_cleanup": true}),
+        },
+    )
+    .await
+    .unwrap();
+    let candidates = ready_observer(|| parent.list_subagents(None, None, true)).await;
+    assert_eq!(
+        cleanup.envelope.result.unwrap()["subagents"],
+        json!(candidates.subagents)
+    );
+    assert!(host.try_get_loaded_runtime(&child.agent_id).await.is_none());
+    let again = db
+        .scan_subagent_cleanup(None, 16, now + grace, grace, true)
+        .unwrap();
+    assert_eq!(
+        again.changed, 0,
+        "scanning must not refresh activity or rewrite unchanged observations"
+    );
+    let pending = db.pending_subagent_reminders(None, 16).unwrap();
+    assert_eq!(pending.len(), 1);
+    let message = &pending[0];
+    assert!(message.work_item_id.is_none());
+    assert!(message.task_id.is_none());
+    assert_eq!(
+        message.admission_context,
+        Some(AdmissionContext::RuntimeOwned)
+    );
+    assert!(db.subagent_reminder_is_current(message).unwrap());
+    // Simulate a crash after enqueue and before the outbox acknowledgement.
+    parent.enqueue(message.clone()).await.unwrap();
+    parent.enqueue(message.clone()).await.unwrap();
+    assert!(db.queue_entries().latest(&message.id).unwrap().is_some());
+    db.acknowledge_subagent_reminder(&message.id).unwrap();
+    assert!(db.pending_subagent_reminders(None, 16).unwrap().is_empty());
+    db.scan_subagent_cleanup(
+        None,
+        16,
+        now + grace + chrono::Duration::hours(1),
+        grace,
+        true,
+    )
+    .unwrap();
+    assert!(
+        db.pending_subagent_reminders(None, 16).unwrap().is_empty(),
+        "one standalone batch per parent per day"
+    );
+    assert!(db
+        .agent_deletions()
+        .latest_for_agent(&child.agent_id)
+        .unwrap()
+        .is_none());
+    let config = host.config().as_ref().clone();
+    host.shutdown().await.unwrap();
+    let reopened =
+        RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
+    assert_eq!(
+        reopened
+            .runtime_db()
+            .subagent_cleanup_candidates(&message.agent_id, 16)
+            .unwrap()[0]
+            .observed_since
+            .as_deref(),
+        Some(crate::runtime_db::migrations::timestamp(now).as_str())
+    );
+    assert!(reopened
+        .runtime_db()
+        .pending_subagent_reminders(None, 16)
+        .unwrap()
+        .is_empty());
+    reopened.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn subagent_reminder_defers_stopped_and_exhausted_parent_without_losing_outbox() {
+    let (_home, host) = test_host();
+    let parent = host.default_runtime().await.unwrap();
+    let child = retained_cleanup_fixture(&host, "reminder-stopped");
+    let now = Utc::now();
+    host.runtime_db()
+        .scan_subagent_cleanup(None, 16, now, chrono::Duration::zero(), true)
+        .unwrap();
+    let message = host
+        .runtime_db()
+        .pending_subagent_reminders(None, 16)
+        .unwrap()
+        .pop()
+        .unwrap();
+    parent
+        .control(crate::types::ControlAction::Stop)
+        .await
+        .unwrap();
+    assert!(!host
+        .runtime_db()
+        .subagent_reminder_is_current(&message)
+        .unwrap());
+    assert!(parent
+        .enqueue(message.clone())
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("parent_stopped"));
+    assert!(host
+        .runtime_db()
+        .queue_entries()
+        .latest(&message.id)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        host.runtime_db()
+            .pending_subagent_reminders(None, 16)
+            .unwrap()[0]
+            .id,
+        message.id
+    );
+    let mut state = parent.agent_state().await.unwrap();
+    state.status = AgentStatus::AwakeIdle;
+    state.turn_budget = Some(crate::types::TurnBudget {
+        max_turns: 0,
+        run_start_turn_index: state.turn_index,
+    });
+    host.runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&state)
+        .unwrap();
+    assert!(!host
+        .runtime_db()
+        .subagent_reminder_is_current(&message)
+        .unwrap());
+    assert!(host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(&child.agent_id)
+        .unwrap()
+        .is_none());
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn subagent_reminder_revalidates_activity_and_scans_beyond_first_batch() {
+    let (_home, host) = test_host();
+    let _parent = host.default_runtime().await.unwrap();
+    for n in 0..19 {
+        retained_cleanup_fixture(&host, &format!("reminder-page-{n:02}"));
+    }
+    let now = Utc::now();
+    let first = host
+        .runtime_db()
+        .scan_subagent_cleanup(None, 16, now, chrono::Duration::zero(), true)
+        .unwrap();
+    assert_eq!(first.observed, 16);
+    let last = host
+        .runtime_db()
+        .scan_subagent_cleanup(
+            first.cursor.as_deref(),
+            16,
+            now,
+            chrono::Duration::zero(),
+            true,
+        )
+        .unwrap();
+    assert_eq!(last.observed, 3);
+    assert!(last.cursor.is_none());
+    let message = host
+        .runtime_db()
+        .pending_subagent_reminders(None, 16)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let activity = MessageEnvelope::new(
+        "reminder-page-00",
+        MessageKind::InternalFollowup,
+        MessageOrigin::System {
+            subsystem: "reclamation-test".into(),
+        },
+        AuthorityClass::RuntimeInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "new activity without a queue entry".into(),
+        },
+    );
+    host.agent_storage("reminder-page-00")
+        .unwrap()
+        .append_message(&activity)
+        .unwrap();
+    assert!(
+        !host
+            .runtime_db()
+            .subagent_reminder_is_current(&message)
+            .unwrap(),
+        "fresh activity invalidates stale idle evidence"
+    );
+    assert!(host
+        .runtime_db()
+        .pending_subagent_reminders(None, 16)
+        .unwrap()
+        .is_empty());
+    assert!(host
+        .runtime_db()
+        .agent_deletions()
+        .due_jobs(now, 32)
+        .unwrap()
+        .is_empty());
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn subagent_reminder_orphan_notice_retries_same_brief_without_activation() {
+    let (_home, host) = test_host();
+    let parent = host.default_runtime().await.unwrap();
+    let child = retained_cleanup_fixture(&host, "reminder-orphan");
+    let mut parent_identity = host
+        .runtime_db()
+        .agent_identities()
+        .latest(&host.config().default_agent_id)
+        .unwrap()
+        .unwrap();
+    parent_identity.status = AgentRegistryStatus::Deleted;
+    host.runtime_db()
+        .agent_identities()
+        .upsert(&parent_identity)
+        .unwrap();
+    host.runtime_db()
+        .scan_subagent_cleanup(None, 16, Utc::now(), chrono::Duration::zero(), false)
+        .unwrap();
+    assert_eq!(
+        host.runtime_db()
+            .agent_canonical_relations()
+            .latest(&child.agent_id)
+            .unwrap()
+            .unwrap()
+            .supervision
+            .unwrap()
+            .state,
+        AgentSupervisionState::CleanupRequired
+    );
+    let brief = host
+        .runtime_db()
+        .orphan_cleanup_notice(&parent_identity.agent_id, 16)
+        .unwrap()
+        .unwrap();
+    let replay = host
+        .runtime_db()
+        .orphan_cleanup_notice(&parent_identity.agent_id, 16)
+        .unwrap()
+        .unwrap();
+    assert_eq!(brief.id, replay.id);
+    let storage = host.agent_storage(&parent_identity.agent_id).unwrap();
+    let event = crate::types::brief_created_event_for(&brief).unwrap();
+    storage
+        .append_brief_with_created_event(&brief, &event)
+        .unwrap();
+    storage
+        .append_brief_with_created_event(&brief, &event)
+        .unwrap();
+    host.runtime_db()
+        .acknowledge_subagent_reminder(&brief.id)
+        .unwrap();
+    assert!(host
+        .runtime_db()
+        .orphan_cleanup_notice(&parent_identity.agent_id, 16)
+        .unwrap()
+        .is_none());
+    assert!(host.try_get_loaded_runtime(&child.agent_id).await.is_none());
+    assert_eq!(
+        host.runtime_db()
+            .agent_identities()
+            .latest(&child.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Active
+    );
+    drop(parent);
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn both_deletion_policies_preserve_unsafe_worktrees() {
+    let (_home, host) = test_host();
+    let parent = host.default_runtime().await.unwrap();
+    for case in ["dirty", "shared", "occupied", "foreign", "git-refusal"] {
+        for parent_cleanup in [true, false] {
+            let child = retained_cleanup_fixture(
+                &host,
+                &format!("cleanup-worktree-{case}-{parent_cleanup}"),
+            );
+            let dir = tempdir().unwrap();
+            let git = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir.path())
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+            git(&["init", "--quiet"]);
+            if case == "git-refusal" {
+                // A refusal the runtime must survive: this root is the
+                // repo's main working tree, so `git worktree remove`
+                // refuses it even though it is clean and identity matches.
+                git(&[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "--allow-empty",
+                    "--quiet",
+                    "-m",
+                    "fixture",
+                ]);
+            }
+            let artifact = dir.path().join(if case == "git-refusal" {
+                ".git/valuable.txt"
+            } else {
+                "valuable.txt"
+            });
+            std::fs::write(&artifact, "keep").unwrap();
+            let worktree_json = if case == "git-refusal" {
+                let identity = git_worktree_identity_json(dir.path());
+                serde_json::json!({
+                    "provenance":"runtime_created","registered_by_agent_id":&child.agent_id,
+                    "authorized_agent_ids":vec![child.agent_id.clone()],
+                    "branch_ref":identity["branch_ref"],"detached":identity["detached"],
+                    "git_dir":identity["git_dir"],"git_common_dir":identity["git_common_dir"]
+                })
+            } else {
+                serde_json::json!({
+                    "provenance":"runtime_created",
+                    "registered_by_agent_id":if case=="foreign"{"peer"}else{&child.agent_id},
+                    "authorized_agent_ids":if case=="shared"{vec![child.agent_id.clone(),"peer".into()]}else{vec![child.agent_id.clone()]}
+                })
+            };
+            let root: crate::types::ExecutionRootEntry=serde_json::from_value(serde_json::json!({
+                "execution_root_id":format!("root-{}",child.agent_id),"workspace_id":format!("workspace-{}",child.agent_id),
+                "filesystem_path":dir.path(),"root_kind":"git_worktree_root","created_at":Utc::now(),
+                "worktree":worktree_json
+            })).unwrap();
+            host.runtime_db()
+                .execution_root_entries()
+                .upsert(&root)
+                .unwrap();
+            if case == "occupied" {
+                host.runtime_db()
+                    .workspace_occupancies()
+                    .upsert(&crate::types::WorkspaceOccupancyRecord {
+                        occupancy_id: format!("occupancy-{}", child.agent_id),
+                        execution_root_id: root.execution_root_id.clone(),
+                        workspace_id: root.workspace_id.clone(),
+                        holder_agent_id: "peer".into(),
+                        access_mode: crate::system::WorkspaceAccessMode::SharedRead,
+                        acquired_at: Utc::now(),
+                        released_at: None,
+                    })
+                    .unwrap();
+            }
+            let result = if parent_cleanup {
+                host.begin_parent_agent_deletion(&parent, &child.agent_id, child.incarnation)
+                    .await
+            } else {
+                Ok(host
+                    .begin_public_agent_deletion(&child.agent_id, false, "operator")
+                    .await
+                    .unwrap()
+                    .1)
+            };
+            let error = if !parent_cleanup || case == "git-refusal" {
+                let job = result.unwrap();
+                host.execute_deletion_job(job).await.unwrap_err()
+            } else {
+                result.unwrap_err()
+            };
+            let expected = match case {
+                "dirty" => "dirty_or_unknown_worktree",
+                "shared" => "shared_worktree",
+                "foreign" => "foreign_or_unowned_worktree",
+                "git-refusal" => "git refused safe worktree removal",
+                _ => "active occupancy",
+            };
+            assert!(error.to_string().contains(expected), "{case}: {error:#}");
+            assert_eq!(
+                host.runtime_db()
+                    .agent_identities()
+                    .latest(&child.agent_id)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                if parent_cleanup && case != "git-refusal" {
+                    AgentRegistryStatus::Active
+                } else {
+                    AgentRegistryStatus::Deleting
+                }
+            );
+            assert_eq!(std::fs::read_to_string(&artifact).unwrap(), "keep");
+            let job = host
+                .runtime_db()
+                .agent_deletions()
+                .latest_for_agent(&child.agent_id)
+                .unwrap();
+            if parent_cleanup && case != "git-refusal" {
+                assert!(job.is_none());
+            } else if case == "git-refusal" {
+                assert_eq!(
+                    job.expect("retryable job should remain").status,
+                    AgentDeletionStatus::RetryableFailed
+                );
+            } else {
+                let job = job.expect("terminal job should remain");
+                assert_eq!(job.status, AgentDeletionStatus::NeedsAttention);
+                assert_eq!(
+                    job.failure_kind,
+                    Some(crate::types::AgentDeletionFailureKind::TerminalInvariant)
+                );
+                assert!(job.next_attempt_at.is_none());
+            }
+        }
+    }
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn idle_retirement_reloads_through_callback_and_blocks_old_process_start() {
+    let (_home, host) = test_host();
+    let (_parent, child) = completed_retained_child(&host).await;
+    let old = host.try_get_loaded_runtime(&child.agent_id).await.unwrap();
+    let capability = old
+        .default_external_trigger(crate::types::CallbackDeliveryMode::WakeHint)
+        .await
+        .unwrap();
+    let trigger = host
+        .runtime_db()
+        .external_triggers()
+        .latest(&capability.external_trigger_id)
+        .unwrap()
+        .unwrap();
+    let generation = observe_idle_candidate(&host, &child.agent_id).await;
+    host.try_retire_idle_runtime(&child.agent_id, generation)
+        .await
+        .unwrap();
+    let marker = host
+        .agent_data_dir(&child.agent_id)
+        .join("old-handle-started");
+    let error = old
+        .schedule_command_task(
+            "must not start".into(),
+            crate::types::CommandTaskSpec {
+                cmd: format!("touch '{}'", marker.display()),
+                workdir: None,
+                shell: None,
+                login: false,
+                tty: false,
+                yield_time_ms: 100,
+                max_output_tokens: None,
+                accepts_input: false,
+                terminal_reentry: false,
+            },
+            AuthorityClass::RuntimeInstruction,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        describe_runtime_error(&error).code,
+        "runtime_instance_retiring"
+    );
+    assert!(!marker.exists());
+    let (target, descriptor) = host
+        .resolve_external_trigger_record(trigger.token.as_ref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(target, child.agent_id);
+    assert!(
+        host.try_get_loaded_runtime(&child.agent_id).await.is_none(),
+        "token lookup is read-only"
+    );
+    host.deliver_external_callback(
+        &target,
+        host.active_agent_identity(&target).unwrap().incarnation,
+        &descriptor.external_trigger_id,
+        crate::types::CallbackDeliveryPayload {
+            body: None,
+            content_type: None,
+            correlation_id: None,
+            causation_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(host.inner.runtimes.read().await.agents[&child.agent_id].generation > generation);
+    assert_eq!(
+        host.runtime_db()
+            .external_triggers()
+            .latest(&descriptor.external_trigger_id)
+            .unwrap()
+            .unwrap()
+            .delivery_count,
+        1
+    );
+    assert_eq!(
+        host.runtime_db()
+            .agent_identities()
+            .latest(&child.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Active
+    );
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn parent_cleanup_follows_transferred_supervision_not_lineage() {
+    let (_home, host) = test_host();
+    let parent = host.default_runtime().await.unwrap();
+    let child = retained_cleanup_fixture(&host, "cleanup-transferred");
+    let peer = AgentIdentityRecord::new(
+        "new-supervisor",
+        AgentKind::Named,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    let records = independent_creation_records(&peer, None, AgentCanonicalDurability::Persistent);
+    host.runtime_db()
+        .agent_identities()
+        .create_with_relations(&peer, &records)
+        .unwrap();
+    let mut edge = host
+        .runtime_db()
+        .agent_canonical_relations()
+        .latest(&child.agent_id)
+        .unwrap()
+        .unwrap()
+        .supervision
+        .unwrap();
+    edge.supervisor_agent_id = peer.agent_id.clone();
+    edge.delegated_from_task_id = None;
+    edge.revision += 1;
+    // The existing transfer contract also updates legacy current-owner
+    // fields while keeping the creation lineage explicit.
+    let mut transferred = child
+        .clone()
+        .with_lineage_parent_agent_id(child.parent_agent_id.clone());
+    transferred.parent_agent_id = Some(peer.agent_id.clone());
+    transferred.delegated_from_task_id = None;
+    transferred.revision += 1;
+    host.runtime_db()
+        .agent_identities()
+        .upsert(&transferred)
+        .unwrap();
+    host.runtime_db()
+        .agent_canonical_relations()
+        .upsert_supervision(&edge)
+        .unwrap();
+    let error = host
+        .begin_parent_agent_deletion(&parent, &child.agent_id, child.incarnation)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("parent_not_authorized"));
+    let (_, job, _) = host
+        .runtime_db()
+        .agent_deletions()
+        .begin_parent_cleanup(&child.agent_id, &peer.agent_id, child.incarnation, 1)
+        .unwrap();
+    assert_eq!(job.mode, AgentDeletionMode::ParentCleanup);
+    assert_eq!(
+        host.runtime_db()
+            .agent_identities()
+            .latest(&child.agent_id)
+            .unwrap()
+            .unwrap()
+            .lineage_parent_agent_id,
+        Some(host.config().default_agent_id.clone()),
+        "lineage stays historical"
+    );
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn subagent_reminder_repeated_cleanup_failure_notifies_only_changed_reason() {
+    let (_home, host) = test_host();
+    let parent = host.default_runtime().await.unwrap();
+    let child = retained_cleanup_fixture(&host, "cleanup-repeated-failure");
+    let mut job = host
+        .begin_parent_agent_deletion(&parent, &child.agent_id, child.incarnation)
+        .await
+        .unwrap();
+    job.status = AgentDeletionStatus::RetryableFailed;
+    job.attempts = 3;
+    job.last_error = Some("protected resource unavailable".into());
+    host.runtime_db().agent_deletions().update(&job).unwrap();
+    let brief = host
+        .runtime_db()
+        .orphan_cleanup_notice(&host.config().default_agent_id, 16)
+        .unwrap()
+        .unwrap();
+    assert!(brief.text.contains(&child.agent_id));
+    host.runtime_db()
+        .acknowledge_subagent_reminder(&brief.id)
+        .unwrap();
+    job.attempts += 1;
+    host.runtime_db().agent_deletions().update(&job).unwrap();
+    assert!(host
+        .runtime_db()
+        .orphan_cleanup_notice(&host.config().default_agent_id, 16)
+        .unwrap()
+        .is_none());
+    job.last_error = Some("different protected resource".into());
+    host.runtime_db().agent_deletions().update(&job).unwrap();
+    assert_ne!(
+        host.runtime_db()
+            .orphan_cleanup_notice(&host.config().default_agent_id, 16)
+            .unwrap()
+            .unwrap()
+            .id,
+        brief.id
+    );
+    host.shutdown().await.unwrap();
+}

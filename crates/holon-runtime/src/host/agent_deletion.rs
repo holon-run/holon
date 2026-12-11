@@ -1,0 +1,649 @@
+use super::*;
+
+impl RuntimeHost {
+    /// Signal the deletion coordinator to stop.
+    pub async fn shutdown_daemon_deletion_coordinator(&self) {
+        self.inner.daemon_deletion_token.cancel();
+        let handle = self.inner.daemon_deletion_handle.lock().unwrap().take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+    }
+
+    /// Parent cleanup uses current supervision and never cancels accepted work.
+    pub(crate) async fn begin_parent_agent_deletion(
+        &self,
+        caller: &RuntimeHandle,
+        agent_id: &str,
+        expected_incarnation: u64,
+    ) -> Result<AgentDeletionJob> {
+        let host = self.clone();
+        let caller = caller.clone();
+        let agent_id = agent_id.to_string();
+        self.run_owned_external_mutation(async move {
+            host.begin_parent_agent_deletion_owned(&caller, &agent_id, expected_incarnation)
+                .await
+        })
+        .await
+    }
+
+    async fn begin_parent_agent_deletion_owned(
+        &self,
+        caller: &RuntimeHandle,
+        agent_id: &str,
+        expected_incarnation: u64,
+    ) -> Result<AgentDeletionJob> {
+        self.validate_agent_id(agent_id)?;
+        let parent_agent_id = caller.agent_state().await?.id;
+        anyhow::ensure!(
+            parent_agent_id != agent_id && agent_id != self.config().default_agent_id,
+            "agent_cleanup_target_forbidden"
+        );
+        self.active_agent_identity(&parent_agent_id)
+            .map_err(anyhow::Error::new)?;
+        let bootstrap_lock = self.agent_bootstrap_lock(agent_id);
+        let _bootstrap_guard = bootstrap_lock.lock().await;
+        let mut reservations = self
+            .reserve_mutation_scopes(&[
+                (parent_agent_id.clone(), caller.instance_incarnation()),
+                (agent_id.to_string(), expected_incarnation),
+            ])
+            .await?;
+        self.runtime_db().transaction(|tx| {
+            crate::runtime_db::repositories::validate_parent_cleanup_tx(
+                tx,
+                agent_id,
+                &parent_agent_id,
+                expected_incarnation,
+                caller.instance_incarnation(),
+            )
+        })?;
+        let identity_active = self
+            .runtime_db()
+            .agent_identities()
+            .latest(agent_id)
+            .map_err(PublicAgentError::Runtime)?
+            .is_some_and(|identity| identity.status == AgentRegistryStatus::Active);
+        let policy = crate::deletion::AgentDeletionPolicy::PreserveProtectedResources;
+        if identity_active {
+            crate::deletion::ensure_agent_home_deletion_safe(
+                &self.agent_data_dir(agent_id),
+                &self.config().data_dir.join("agents"),
+                policy,
+            )?;
+            self.check_agent_deletion_workspaces(agent_id, false)
+                .await?;
+        }
+        let _home_guard = self.inner.agent_home_cleanup_lock.lock().await;
+        let mut facts = self.external_identity_facts(&reservations)?;
+        let admit = || {
+            if identity_active {
+                crate::deletion::ensure_agent_home_deletion_safe(
+                    &self.agent_data_dir(agent_id),
+                    &self.config().data_dir.join("agents"),
+                    policy,
+                )?;
+            }
+            self.acknowledge_external_metadata(&mut reservations, ids::audit_event_id(), || {
+                let admitted = self.runtime_db().agent_deletions().begin_parent_cleanup(
+                    agent_id,
+                    &parent_agent_id,
+                    expected_incarnation,
+                    caller.instance_incarnation(),
+                )?;
+                for fact in &mut facts {
+                    if fact
+                        .identity
+                        .as_ref()
+                        .is_some_and(|identity| identity.agent_id == agent_id)
+                    {
+                        fact.identity = Some(Arc::new(admitted.0.clone()));
+                    }
+                }
+                Ok((admitted, facts))
+            })
+        };
+        let loaded = if identity_active {
+            self.try_get_loaded_runtime(agent_id).await
+        } else {
+            None
+        };
+        let admitted = if let Some(runtime) = loaded {
+            runtime.admit_idle_cleanup_reserved(admit).await?
+        } else {
+            admit()?
+        };
+        drop(_home_guard);
+        self.reconcile_external_mutations(&mut reservations).await?;
+        drop(reservations);
+        self.notify_deletion_coordinator();
+        Ok(admitted.1)
+    }
+
+    /// Control-plane safe subagent cleanup admission (#4770 rule 1): the same
+    /// admission blockers, target and incarnation checks, persistent job, and
+    /// idempotency as the `DeleteAgent` tool entry, with authorization from the
+    /// existing control-plane authentication instead of a runtime-bound
+    /// caller. The declared caller context is advisory only: a mismatch with
+    /// the target's current supervision is reported as a warning and never
+    /// changes the authorization outcome.
+    pub async fn begin_control_plane_agent_cleanup(
+        &self,
+        agent_id: &str,
+        expected_incarnation: u64,
+        requested_by: &str,
+        declared_caller_agent_id: Option<&str>,
+    ) -> std::result::Result<
+        (AgentIdentityRecord, AgentDeletionJob, bool, Option<String>),
+        PublicAgentError,
+    > {
+        let host = self.clone();
+        let agent_id = agent_id.to_string();
+        let requested_by = requested_by.to_string();
+        let declared_caller = declared_caller_agent_id.map(str::to_string);
+        self.run_owned_external_mutation(async move {
+            Ok(host
+                .begin_control_plane_agent_cleanup_owned(
+                    &agent_id,
+                    expected_incarnation,
+                    &requested_by,
+                    declared_caller.as_deref(),
+                )
+                .await)
+        })
+        .await
+        .map_err(PublicAgentError::Runtime)?
+    }
+
+    async fn begin_control_plane_agent_cleanup_owned(
+        &self,
+        agent_id: &str,
+        expected_incarnation: u64,
+        requested_by: &str,
+        declared_caller_agent_id: Option<&str>,
+    ) -> std::result::Result<
+        (AgentIdentityRecord, AgentDeletionJob, bool, Option<String>),
+        PublicAgentError,
+    > {
+        let forbidden = |reason: String| PublicAgentError::DeleteForbidden {
+            agent_id: agent_id.to_string(),
+            reason,
+        };
+        self.validate_agent_id(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        if agent_id == self.config().default_agent_id {
+            return Err(forbidden(
+                "the configured default agent cannot be deleted".into(),
+            ));
+        }
+        let identity = self
+            .agent_identity_record(agent_id)
+            .map_err(PublicAgentError::Runtime)?
+            .ok_or_else(|| PublicAgentError::NotFound {
+                agent_id: agent_id.to_string(),
+            })?;
+        if !(identity.kind == AgentKind::Child
+            && identity.visibility == AgentVisibility::Private
+            && identity.ownership() == AgentOwnership::ParentSupervised)
+        {
+            return Err(forbidden(
+                "safe cleanup only applies to private parent-supervised child agents".into(),
+            ));
+        }
+        // Advisory caller-context check (#4770 rule 1): declarations never
+        // authorize or reject, so the warning is computed before admission.
+        let supervision_warning = declared_caller_agent_id
+            .map(|declared| self.control_plane_caller_supervision_warning(agent_id, declared))
+            .transpose()
+            .map_err(PublicAgentError::Runtime)?
+            .flatten();
+        let bootstrap_lock = self.agent_bootstrap_lock(agent_id);
+        let _bootstrap_guard = bootstrap_lock.lock().await;
+        let mut reservations = self
+            .reserve_mutation_scopes(&[(agent_id.to_string(), expected_incarnation)])
+            .await
+            .map_err(PublicAgentError::Runtime)?;
+        self.runtime_db()
+            .transaction(|tx| {
+                crate::runtime_db::repositories::validate_control_plane_cleanup_tx(
+                    tx,
+                    agent_id,
+                    expected_incarnation,
+                )
+            })
+            .map_err(|error| forbidden(format!("{error:#}")))?;
+        let identity_active = self
+            .runtime_db()
+            .agent_identities()
+            .latest(agent_id)
+            .map_err(PublicAgentError::Runtime)?
+            .is_some_and(|identity| identity.status == AgentRegistryStatus::Active);
+        let policy = crate::deletion::AgentDeletionPolicy::PreserveProtectedResources;
+        if identity_active {
+            crate::deletion::ensure_agent_home_deletion_safe(
+                &self.agent_data_dir(agent_id),
+                &self.config().data_dir.join("agents"),
+                policy,
+            )
+            .map_err(|error| forbidden(format!("{error:#}")))?;
+            self.check_agent_deletion_workspaces(agent_id, false)
+                .await
+                .map_err(|error| forbidden(format!("{error:#}")))?;
+        }
+        let _home_guard = self.inner.agent_home_cleanup_lock.lock().await;
+        let mut facts = self
+            .external_identity_facts(&reservations)
+            .map_err(PublicAgentError::Runtime)?;
+        let admit = || {
+            if identity_active {
+                crate::deletion::ensure_agent_home_deletion_safe(
+                    &self.agent_data_dir(agent_id),
+                    &self.config().data_dir.join("agents"),
+                    policy,
+                )?;
+            }
+            self.acknowledge_external_metadata(&mut reservations, ids::audit_event_id(), || {
+                let admitted = self
+                    .runtime_db()
+                    .agent_deletions()
+                    .begin_control_plane_cleanup(agent_id, expected_incarnation, requested_by)?;
+                for fact in &mut facts {
+                    if fact
+                        .identity
+                        .as_ref()
+                        .is_some_and(|identity| identity.agent_id == agent_id)
+                    {
+                        fact.identity = Some(Arc::new(admitted.0.clone()));
+                    }
+                }
+                Ok((admitted, facts))
+            })
+        };
+        let loaded = if identity_active {
+            self.try_get_loaded_runtime(agent_id).await
+        } else {
+            None
+        };
+        let admitted = if let Some(runtime) = loaded {
+            runtime
+                .admit_idle_cleanup_reserved(admit)
+                .await
+                .map_err(PublicAgentError::Runtime)?
+        } else {
+            admit().map_err(PublicAgentError::Runtime)?
+        };
+        drop(_home_guard);
+        self.reconcile_external_mutations(&mut reservations)
+            .await
+            .map_err(PublicAgentError::Runtime)?;
+        drop(reservations);
+        self.notify_deletion_coordinator();
+        let (identity, job, created) = admitted;
+        Ok((identity, job, created, supervision_warning))
+    }
+
+    /// Read-only supervision check for a declared control-plane caller
+    /// (#4770 rule 1). Returns a visible warning when the declared source
+    /// cannot be the target's current supervisor; it never changes the
+    /// authorization outcome.
+    fn control_plane_caller_supervision_warning(
+        &self,
+        agent_id: &str,
+        declared_caller_agent_id: &str,
+    ) -> Result<Option<String>> {
+        let supervisor: Option<(String, String)> = self.runtime_db().with_read(|connection| {
+            use rusqlite::OptionalExtension;
+            Ok(connection
+                .query_row(
+                    "SELECT supervisor_agent_id, state FROM agent_supervisions
+                         WHERE child_agent_id = ?1 AND state != 'closed'
+                         ORDER BY updated_at DESC LIMIT 1",
+                    [agent_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?)
+        })?;
+        let mismatch = match &supervisor {
+            None => true,
+            Some((supervisor_agent_id, _)) => supervisor_agent_id != declared_caller_agent_id,
+        };
+        if !mismatch {
+            return Ok(None);
+        }
+        let target = match &supervisor {
+            Some((supervisor_agent_id, state)) => {
+                format!("current supervisor is {supervisor_agent_id} ({state})")
+            }
+            None => "no active supervision is registered".to_string(),
+        };
+        Ok(Some(format!(
+            "declared caller agent {declared_caller_agent_id} does not match the target: {target}; target agent is {agent_id}"
+        )))
+    }
+
+    pub async fn begin_public_agent_deletion(
+        &self,
+        agent_id: &str,
+        cascade_private_children: bool,
+        requested_by: &str,
+    ) -> std::result::Result<(AgentIdentityRecord, AgentDeletionJob, bool), PublicAgentError> {
+        self.begin_public_agent_deletion_with_archive(
+            agent_id,
+            cascade_private_children,
+            requested_by,
+            false,
+        )
+        .await
+    }
+
+    pub async fn begin_public_agent_deletion_with_archive(
+        &self,
+        agent_id: &str,
+        cascade_private_children: bool,
+        requested_by: &str,
+        archive: bool,
+    ) -> std::result::Result<(AgentIdentityRecord, AgentDeletionJob, bool), PublicAgentError> {
+        let host = self.clone();
+        let agent_id = agent_id.to_string();
+        let requested_by = requested_by.to_string();
+        self.run_owned_external_mutation(async move {
+            Ok(host
+                .begin_public_agent_deletion_owned(
+                    &agent_id,
+                    cascade_private_children,
+                    &requested_by,
+                    archive,
+                )
+                .await)
+        })
+        .await
+        .map_err(PublicAgentError::Runtime)?
+    }
+
+    async fn begin_public_agent_deletion_owned(
+        &self,
+        agent_id: &str,
+        cascade_private_children: bool,
+        requested_by: &str,
+        archive: bool,
+    ) -> std::result::Result<(AgentIdentityRecord, AgentDeletionJob, bool), PublicAgentError> {
+        self.validate_agent_id(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        let bootstrap_lock = self.agent_bootstrap_lock(agent_id);
+        let _bootstrap_guard = bootstrap_lock.lock().await;
+        let mut reservations = self
+            .reserve_agent_mutations(&[agent_id.to_string()])
+            .await
+            .map_err(PublicAgentError::Runtime)?;
+        let identity = self
+            .agent_identity_record(agent_id)
+            .map_err(PublicAgentError::Runtime)?
+            .ok_or_else(|| PublicAgentError::NotFound {
+                agent_id: agent_id.to_string(),
+            })?;
+        if agent_id == self.config().default_agent_id {
+            return Err(PublicAgentError::DeleteForbidden {
+                agent_id: agent_id.to_string(),
+                reason: "the configured default agent cannot be deleted".into(),
+            });
+        }
+        if !identity.has_operator_delete_surface() {
+            return Err(PublicAgentError::DeleteForbidden {
+                agent_id: agent_id.to_string(),
+                reason: "only public self-owned agents and private parent-supervised child agents have an operator delete surface".into(),
+            });
+        }
+        let _home_guard = self.inner.agent_home_cleanup_lock.lock().await;
+        let archive_root = self.config().data_dir.join("archives");
+        let mut facts = self
+            .external_identity_facts(&reservations)
+            .map_err(PublicAgentError::Runtime)?;
+        let mut acknowledged = None;
+        let committed = self
+            .commit_external_metadata(&mut reservations, ids::audit_event_id(), || {
+                let admitted = self.runtime_db().agent_deletions().begin_with_archive(
+                    agent_id,
+                    identity.revision,
+                    requested_by,
+                    cascade_private_children,
+                    archive.then_some(archive_root.as_path()),
+                )?;
+                for fact in &mut facts {
+                    fact.identity = Some(Arc::new(admitted.0.clone()));
+                }
+                acknowledged = Some(admitted.clone());
+                Ok((admitted, facts))
+            })
+            .await;
+        let (updated_identity, job, created) = match committed {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                let Some(admitted) = acknowledged else {
+                    return Err(PublicAgentError::Runtime(error));
+                };
+                self.reconcile_external_mutations(&mut reservations)
+                    .await
+                    .map_err(PublicAgentError::Runtime)?;
+                admitted
+            }
+        };
+        drop(_home_guard);
+        drop(reservations);
+        if crate::deletion::AgentDeletionPolicy::from(job.mode)
+            == crate::deletion::AgentDeletionPolicy::DeleteAgentData
+        {
+            self.drain_retired_runtime(agent_id, identity.incarnation)
+                .await
+                .map_err(PublicAgentError::Runtime)?;
+        }
+        // Coalesce new work into the single daemon deletion coordinator.
+        if created {
+            self.notify_deletion_coordinator();
+        }
+        Ok((updated_identity, job, created))
+    }
+
+    pub fn public_agent_deletion_status(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<(AgentIdentityRecord, Option<AgentDeletionJob>), PublicAgentError>
+    {
+        self.validate_agent_id(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        let identity = self
+            .agent_identity_record(agent_id)
+            .map_err(PublicAgentError::Runtime)?
+            .ok_or_else(|| PublicAgentError::NotFound {
+                agent_id: agent_id.to_string(),
+            })?;
+        if !identity.has_operator_delete_surface() {
+            return Err(PublicAgentError::Private {
+                agent_id: agent_id.to_string(),
+            });
+        }
+        let job = self
+            .runtime_db()
+            .agent_deletions()
+            .latest_for_agent(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        Ok((identity, job))
+    }
+
+    /// Operator-scoped deletion status read.
+    ///
+    /// Unlike [`Self::public_agent_deletion_status`], this does not require
+    /// the identity to have an operator *delete* surface. It exists so a stuck
+    /// job stays readable after the agent stopped being a supervised child,
+    /// which is exactly when the abandon entry point must remain reachable.
+    pub fn operator_agent_deletion_status(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<(AgentIdentityRecord, Option<AgentDeletionJob>), PublicAgentError>
+    {
+        self.validate_agent_id(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        let identity = self
+            .agent_identity_record(agent_id)
+            .map_err(PublicAgentError::Runtime)?
+            .ok_or_else(|| PublicAgentError::NotFound {
+                agent_id: agent_id.to_string(),
+            })?;
+        let job = self
+            .runtime_db()
+            .agent_deletions()
+            .latest_for_agent(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        Ok((identity, job))
+    }
+
+    /// List deletion jobs parked in `needs_attention` for operator triage
+    /// (#4711). Read-only; resolution stays on the explicit per-job path.
+    pub fn operator_agent_deletions_needing_attention(
+        &self,
+    ) -> std::result::Result<Vec<AgentDeletionJob>, PublicAgentError> {
+        self.runtime_db()
+            .agent_deletions()
+            .needs_attention_jobs()
+            .map_err(PublicAgentError::Runtime)
+    }
+
+    /// Agents currently quarantined in this boot's in-memory generation
+    /// (#4711). This is a live per-boot count, distinct from the persisted
+    /// quarantine-boot report and from the DB-persisted quarantined
+    /// generations surfaced by runtime db protection.
+    pub async fn quarantined_agent_count(&self) -> usize {
+        self.inner.runtimes.read().await.quarantines.count()
+    }
+
+    /// Live quarantined agents in this boot's in-memory generation, from
+    /// one snapshot read: sorted by agent_id, bounded like the persisted
+    /// quarantine report, with the omitted remainder reported alongside so
+    /// `quarantined_agent_count == quarantined_agents.len()` stays
+    /// explainable (#4711, #4976). Never an admission input.
+    pub async fn quarantined_agent_activity(
+        &self,
+    ) -> (
+        Vec<holon_client::wire::RuntimeActivityQuarantinedAgent>,
+        usize,
+    ) {
+        self.inner
+            .runtimes
+            .read()
+            .await
+            .quarantines
+            .activity_wire_snapshot()
+    }
+
+    /// Operator-scoped explicit resolution for a stopped deletion job.
+    ///
+    /// Only a `NeedsAttention` job is resolvable. Abandoning returns the
+    /// identity to `Active`, moves the job to `Abandoned`, and reports the
+    /// cleanup scope that remains. Agents have no self-service path here.
+    pub async fn resolve_agent_deletion(
+        &self,
+        agent_id: &str,
+        resolution: AgentDeletionResolution,
+        requested_by: &str,
+    ) -> std::result::Result<
+        (
+            AgentIdentityRecord,
+            AgentDeletionJob,
+            AgentDeletionAbandonCleanup,
+        ),
+        PublicAgentError,
+    > {
+        let host = self.clone();
+        let agent_id = agent_id.to_string();
+        let requested_by = requested_by.to_string();
+        self.run_owned_external_mutation(async move {
+            Ok(host
+                .resolve_agent_deletion_owned(&agent_id, resolution, &requested_by)
+                .await)
+        })
+        .await
+        .map_err(PublicAgentError::Runtime)?
+    }
+
+    async fn resolve_agent_deletion_owned(
+        &self,
+        agent_id: &str,
+        resolution: AgentDeletionResolution,
+        requested_by: &str,
+    ) -> std::result::Result<
+        (
+            AgentIdentityRecord,
+            AgentDeletionJob,
+            AgentDeletionAbandonCleanup,
+        ),
+        PublicAgentError,
+    > {
+        self.validate_agent_id(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        let AgentDeletionResolution::Abandon = resolution;
+        let bootstrap_lock = self.agent_bootstrap_lock(agent_id);
+        let _bootstrap_guard = bootstrap_lock.lock().await;
+        let mut reservations = self
+            .reserve_agent_mutations(&[agent_id.to_string()])
+            .await
+            .map_err(PublicAgentError::Runtime)?;
+        let identity = self
+            .agent_identity_record(agent_id)
+            .map_err(PublicAgentError::Runtime)?
+            .ok_or_else(|| PublicAgentError::NotFound {
+                agent_id: agent_id.to_string(),
+            })?;
+        if identity.status != AgentRegistryStatus::Deleting {
+            return Err(PublicAgentError::DeleteForbidden {
+                agent_id: agent_id.to_string(),
+                reason: format!(
+                    "agent is {:?}, not deleting; only a stopped deletion can be resolved",
+                    identity.status
+                ),
+            });
+        }
+        let mut facts = self
+            .external_identity_facts(&reservations)
+            .map_err(PublicAgentError::Runtime)?;
+        let mut acknowledged = None;
+        let committed = self
+            .commit_external_metadata(&mut reservations, ids::audit_event_id(), || {
+                let abandoned = self
+                    .runtime_db()
+                    .agent_deletions()
+                    .abandon(agent_id, requested_by)?;
+                for fact in &mut facts {
+                    fact.identity = Some(Arc::new(abandoned.0.clone()));
+                }
+                acknowledged = Some(abandoned.clone());
+                Ok((abandoned, facts))
+            })
+            .await;
+        match committed {
+            Ok(abandoned) => Ok(abandoned),
+            Err(error) => {
+                let Some(abandoned) = acknowledged else {
+                    if let Some(conflict) =
+                        crate::runtime_db::repositories::agent_deletion_abandon_conflict(&error)
+                    {
+                        return Err(match conflict {
+                            crate::runtime_db::repositories::AgentDeletionAbandonConflict::IdentityNotFound {
+                                agent_id,
+                            } => PublicAgentError::NotFound {
+                                agent_id: agent_id.clone(),
+                            },
+                            conflict => PublicAgentError::DeleteForbidden {
+                                agent_id: agent_id.to_string(),
+                                reason: conflict.to_string(),
+                            },
+                        });
+                    }
+                    return Err(PublicAgentError::Runtime(error));
+                };
+                self.reconcile_external_mutations(&mut reservations)
+                    .await
+                    .map_err(PublicAgentError::Runtime)?;
+                Ok(abandoned)
+            }
+        }
+    }
+}
