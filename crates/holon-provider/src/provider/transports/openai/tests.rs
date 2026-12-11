@@ -1,6 +1,7 @@
 #[path = "oauth_timeout_tests.rs"]
 mod oauth_timeout_tests;
 
+use super::auth::codex_refresh_error;
 use super::{
     build_images_request, build_openai_codex_image_generation_request,
     build_openai_responses_request, choose_openai_codex_credential, consume_openai_sse_event,
@@ -17,6 +18,7 @@ use super::{
     OpenAiResponsesRemoteCompactionContract, OpenAiResponsesTransportContract, ToolSchemaContract,
 };
 use crate::auth::CodexCliCredential;
+use crate::auth::{CodexOAuthRefreshFailure, CodexOAuthRefreshFailureKind};
 use crate::config::{
     load_credential_store_at, save_credential_store_at, CredentialKind, CredentialProfileFile,
     CredentialSource, CredentialStoreFile, ProviderAuthConfig, ProviderEndpointId, ProviderId,
@@ -1264,6 +1266,66 @@ fn oauth_refresh_lock_contention_is_typed_retryable_and_contextual() {
     assert!(!message.contains("OpenAI Codex"));
 
     drop(lock);
+}
+
+#[test]
+fn oauth_refresh_transient_failures_are_retryable_connection_errors() {
+    for kind in [
+        CodexOAuthRefreshFailureKind::Discovery,
+        CodexOAuthRefreshFailureKind::Transport,
+        CodexOAuthRefreshFailureKind::InvalidResponse,
+    ] {
+        let failure = CodexOAuthRefreshFailure {
+            kind,
+            status: None,
+            message: "private-upstream-value".into(),
+        };
+        let error = codex_refresh_error("xai", "operator-oauth", failure);
+        let classification = classify_provider_error(&error);
+        assert_eq!(classification.kind, ProviderFailureKind::Connection);
+        assert_eq!(classification.disposition, RetryDisposition::Retryable);
+        let transport = error.downcast_ref::<ProviderTransportError>().unwrap();
+        let diagnostics = transport.diagnostics.as_ref().unwrap();
+        assert_eq!(diagnostics.stage, "oauth_refresh");
+        assert_eq!(diagnostics.provider.as_deref(), Some("xai"));
+        // Operator-facing text stays locally authored; upstream detail is dropped.
+        assert!(!error.to_string().contains("private-upstream-value"));
+    }
+}
+
+#[test]
+fn oauth_refresh_rejected_credentials_stay_fail_fast_auth_errors() {
+    for kind in [
+        CodexOAuthRefreshFailureKind::Expired,
+        CodexOAuthRefreshFailureKind::Reused,
+        CodexOAuthRefreshFailureKind::Revoked,
+        CodexOAuthRefreshFailureKind::Rejected,
+    ] {
+        let failure = CodexOAuthRefreshFailure {
+            kind,
+            status: Some(400),
+            message: "private-upstream-value".into(),
+        };
+        let error = codex_refresh_error("xai", "operator-oauth", failure);
+        let classification = classify_provider_error(&error);
+        assert_eq!(classification.kind, ProviderFailureKind::AuthError);
+        assert_eq!(classification.disposition, RetryDisposition::FailFast);
+        let transport = error.downcast_ref::<ProviderTransportError>().unwrap();
+        let diagnostics = transport.diagnostics.as_ref().unwrap();
+        assert_eq!(diagnostics.stage, "oauth_refresh");
+        assert!(!error.to_string().contains("private-upstream-value"));
+    }
+
+    // Unclassified refresh failures stay unknown and fail-fast.
+    let failure = CodexOAuthRefreshFailure {
+        kind: CodexOAuthRefreshFailureKind::Other,
+        status: None,
+        message: "private-upstream-value".into(),
+    };
+    let error = codex_refresh_error("xai", "operator-oauth", failure);
+    let classification = classify_provider_error(&error);
+    assert_eq!(classification.kind, ProviderFailureKind::Unknown);
+    assert_eq!(classification.disposition, RetryDisposition::FailFast);
 }
 
 #[test]

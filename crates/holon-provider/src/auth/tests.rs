@@ -200,16 +200,40 @@ fn oauth_refresh_non_grant_failures_have_safe_phase_reasons() {
         (CodexOAuthRefreshFailureKind::InvalidResponse, "response"),
         (CodexOAuthRefreshFailureKind::Other, "refresh failed"),
     ] {
+        let expected_transient = matches!(
+            kind,
+            CodexOAuthRefreshFailureKind::Discovery
+                | CodexOAuthRefreshFailureKind::Transport
+                | CodexOAuthRefreshFailureKind::InvalidResponse
+        );
+        let failure = CodexOAuthRefreshFailure {
+            kind: kind.clone(),
+            status: None,
+            message: "private-upstream-value".into(),
+        };
+        assert!(!failure.credentials_rejected());
+        // Discovery/transport/invalid-response are transient, not credential
+        // rejection: the refresh caller maps them to a retryable class.
+        assert_eq!(failure.refresh_transport_transient(), expected_transient);
+        let summary = failure.safe_summary();
+        assert!(summary.contains(reason));
+        assert!(summary.contains("refresh_failed"));
+        assert!(!summary.contains("private-upstream-value"));
+    }
+
+    for kind in [
+        CodexOAuthRefreshFailureKind::Expired,
+        CodexOAuthRefreshFailureKind::Reused,
+        CodexOAuthRefreshFailureKind::Revoked,
+        CodexOAuthRefreshFailureKind::Rejected,
+    ] {
         let failure = CodexOAuthRefreshFailure {
             kind,
             status: None,
             message: "private-upstream-value".into(),
         };
-        assert!(!failure.credentials_rejected());
-        let summary = failure.safe_summary();
-        assert!(summary.contains(reason));
-        assert!(summary.contains("refresh_failed"));
-        assert!(!summary.contains("private-upstream-value"));
+        assert!(failure.credentials_rejected());
+        assert!(!failure.refresh_transport_transient());
     }
 }
 
