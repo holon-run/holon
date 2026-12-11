@@ -120,7 +120,7 @@ test("real roots, literal filenames, authenticated images/download, login restor
   await page.reload();
   await expect(content).toContainText("Only worktree");
   const downloadPromise = page.waitForEvent("download");
-  await page.getByRole("button", { name: "File actions", exact: true }).click();
+  await page.getByRole("button", { name: "File and directory actions", exact: true }).click();
   await page.getByRole("button", { name: "Download", exact: true }).click();
   const download = await downloadPromise;
   expect(await readFile((await download.path())!, "utf8")).toContain("Only worktree");
@@ -148,7 +148,7 @@ test("real roots, literal filenames, authenticated images/download, login restor
     await login.reload();
     await expect(login.locator(".file-browser-markdown")).toContainText("Only worktree");
     const cookieDownload = login.waitForEvent("download");
-    await login.getByRole("button", { name: "File actions", exact: true }).click();
+    await login.getByRole("button", { name: "File and directory actions", exact: true }).click();
     await login.getByRole("button", { name: "Download", exact: true }).click();
     expect(await readFile((await (await cookieDownload).path())!, "utf8")).toContain("Only worktree");
   } finally { await fresh.close(); }
