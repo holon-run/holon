@@ -222,6 +222,8 @@ export interface ConversationBriefCache {
  * into the controller lifecycle.
  */
 export interface ConversationSnapshotCache {
+  /** Total read budget for adapters with multiple bounded storage stages. Defaults to 1500 ms. */
+  readonly loadTimeoutMs?: number;
   load(): Promise<ConversationSnapshotCacheEntry | null | undefined>;
   store(entry: ConversationSnapshotCacheEntry): Promise<void>;
   clear?(): Promise<void>;
@@ -373,6 +375,7 @@ export class ConversationController {
   // is never streamed from without a server-confirmed 304.
   #pendingRevalidate: { readonly etag: string | null } | undefined;
   #hydrateAttempted = false;
+  #hydrateRead: Promise<ConversationSnapshotCacheEntry | null | undefined> | undefined;
   #snapshotBase: ConversationSummaryResponse | undefined;
   #snapshotTimer: ReturnType<typeof setTimeout> | undefined;
   #snapshotWrites: Promise<void> = Promise.resolve();
@@ -550,12 +553,11 @@ export class ConversationController {
   /**
    * Restore presentation while the owner is still validating online access.
    * Performs no network requests and does not mark the controller ready.
-   * start(), pause(), and dispose() fence late cache results as usual.
+   * An admitted run can await the same read; only the current run may apply it.
    */
   async restoreCachedSnapshot(): Promise<void> {
     if (this.#disposed || this.#starting || this.#hydrateAttempted
       || this.#state.reconnectCheckpoint() !== null) return;
-    this.#hydrateAttempted = true;
     await this.#hydrateCachedSnapshot(this.#runToken);
   }
 
@@ -1027,7 +1029,6 @@ export class ConversationController {
           // handshake. Hydration validates schema/query versions locally,
           // and every network step below still runs after the handshake.
           this.#setStatus({ kind: "loading" });
-          this.#hydrateAttempted = true;
           await this.#hydrateCachedSnapshot(runToken);
           if (!this.#alive(runToken)) {
             return;
@@ -1160,18 +1161,20 @@ export class ConversationController {
   }
 
   async #hydrateCachedSnapshot(runToken: number): Promise<void> {
-    if (this.#snapshotCache === undefined) {
+    const cache = this.#snapshotCache;
+    if (cache === undefined) {
+      this.#hydrateAttempted = true;
       return;
     }
-    let entry: ConversationSnapshotCacheEntry | null | undefined;
-    try {
-      entry = await readCache(() => this.#snapshotCache!.load());
-    } catch {
-      return; // Cache read failure falls through to a network bootstrap.
-    }
-    if (!this.#alive(runToken) || entry == null) {
-      return;
-    }
+    // Admission may replace the preview run while IndexedDB is opening.
+    // Reuse the in-flight read without letting the old run publish its result.
+    const read = this.#hydrateRead ??= readCache(() => cache.load(), cache.loadTimeoutMs)
+      .catch(() => undefined);
+    const entry = await read;
+    if (this.#hydrateRead === read) this.#hydrateRead = undefined;
+    if (!this.#alive(runToken) || this.#hydrateAttempted) return;
+    this.#hydrateAttempted = true;
+    if (entry == null) return;
     const snapshot = entry.summary;
     if (
       snapshot.schema_version !== CONVERSATION_SCHEMA_VERSION ||
@@ -1451,11 +1454,17 @@ export class ConversationController {
 }
 
 /** Cache availability must never gate network recovery indefinitely. */
-async function readCache<T>(read: () => Promise<T>): Promise<T | undefined> {
+const DEFAULT_CACHE_READ_TIMEOUT_MS = 1500;
+
+async function readCache<T>(
+  read: () => Promise<T>,
+  timeoutMs = DEFAULT_CACHE_READ_TIMEOUT_MS,
+): Promise<T | undefined> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) timeoutMs = DEFAULT_CACHE_READ_TIMEOUT_MS;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([read(), new Promise<undefined>((resolve) => {
-      timer = setTimeout(() => resolve(undefined), 1500);
+      timer = setTimeout(() => resolve(undefined), timeoutMs);
     })]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);

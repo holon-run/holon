@@ -127,21 +127,29 @@ describe("conversation cache lifecycle", () => {
     await pruneConversationCaches();
     expect(await cacheGetConversationSnapshot("local#user-A", "agent")).toBeUndefined();
   });
-  it("recovers the warm cache after a slow open instead of disabling it for the page", async () => {
+  it("recovers the warm snapshot on the same read after one open times out", async () => {
     await cachePutConversationSnapshot(snapshot());
     // A reload starts a new page with cold in-memory state over warm data.
     _resetDbPromise();
     const factory = globalThis.indexedDB;
     const originalOpen = factory.open.bind(factory);
-    let openDelayMs = 2_500; // Beyond the cache budget: the first attempt must give up.
+    let opens = 0;
+    let finishLateOpen!: () => void;
+    const lateOpen = new Promise<void>((resolve) => { finishLateOpen = resolve; });
     factory.open = (name: string, version?: number) => {
+      opens += 1;
+      const first = opens === 1;
+      const openDelayMs = first ? 2_000 : 100;
       const request = version === undefined ? originalOpen(name) : originalOpen(name, version);
       return new Proxy(request, {
         set(target, prop, value) {
           if (prop === "onsuccess" && typeof value === "function") {
             const handler = value;
             Reflect.set(target, prop, (event: unknown) => {
-              setTimeout(() => handler.call(target, event), openDelayMs);
+              setTimeout(() => {
+                handler.call(target, event);
+                if (first) finishLateOpen();
+              }, openDelayMs);
             });
             return true;
           }
@@ -151,15 +159,13 @@ describe("conversation cache lifecycle", () => {
       });
     };
     try {
-      // First read gives up on the slow open and returns empty.
-      expect(await cacheGetConversationSnapshot("local#user-A", "agent")).toBeUndefined();
-      // A CI-cold-start open (700ms) now fits the budget, and the retry
-      // restores the warm snapshot instead of a permanently poisoned cache.
-      openDelayMs = 700;
       expect(await cacheGetConversationSnapshot("local#user-A", "agent")).toMatchObject({ etag: "cached-etag" });
-      // The write path also recovers after the timed-out attempt.
+      expect(opens).toBe(2);
+      // The late result must not replace the good connection.
+      await lateOpen;
       await cachePutConversationSnapshot({ ...snapshot(), etag: "recovered-etag" });
       expect(await cacheGetConversationSnapshot("local#user-A", "agent")).toMatchObject({ etag: "recovered-etag" });
+      expect(opens).toBe(2);
     } finally {
       factory.open = originalOpen;
     }

@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import {
+  ConversationHttpError,
+  CONVERSATION_QUERY_VERSION,
+  CONVERSATION_SCHEMA_VERSION,
+  decodeConversationSummaryResponse,
+  type ConversationSnapshotCacheEntry,
+} from "@holon/conversation-sdk";
 import type {
   ConversationClientLike,
   ConversationStreamItem,
@@ -167,6 +174,45 @@ describe("conversation scope store", () => {
     await waitFor(() => useConversationScopeStore.getState().scopes["history-stream-failure"]?.status.kind === "recoverable_error");
     const snapshot = useConversationScopeStore.getState().scopes["history-stream-failure"];
     expect(snapshot.displayView?.turns[0].turn_id).toBe("turn-10");
+    expect(calls.summary).toBe(1);
+  });
+
+  it("retains a pending cache restore across access admission when the summary is unavailable", async () => {
+    const { client, calls } = fakeClient();
+    client.summary = async () => {
+      calls.summary += 1;
+      throw new ConversationHttpError(503, { ok: false, error: "unavailable" });
+    };
+    let finishRead!: (entry: ConversationSnapshotCacheEntry) => void;
+    const pending = new Promise<ConversationSnapshotCacheEntry>((resolve) => { finishRead = resolve; });
+    const load = vi.fn(() => pending);
+    const key = "pending-preview";
+    const options = { key, agentId: "child", baseUrl: client.baseUrl, clientFactory: () => client,
+      controllerOptions: {
+        snapshotCache: { load, store: async () => {} },
+        sleep: () => new Promise<void>(() => {}),
+      } };
+    const preview = acquireConversationScope({ ...options, readOnly: true });
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(calls.capability).toBe(0);
+    releaseConversationScope(key, true);
+    expect(preview.controller.status.kind).toBe("paused");
+    const admitted = acquireConversationScope(options);
+    expect(admitted.controller).toBe(preview.controller);
+    const snapshot = summarySnapshot();
+    finishRead({
+      summary: decodeConversationSummaryResponse({
+        ...snapshot,
+        schema_version: CONVERSATION_SCHEMA_VERSION,
+        query_version: CONVERSATION_QUERY_VERSION,
+        turns: snapshot.turns.map((turn) => ({ ...turn, inputs: [] })),
+      }),
+      etag: null,
+    });
+    await waitFor(() => admitted.controller.status.kind === "reconnecting");
+    expect(useConversationScopeStore.getState().scopes[key].displayView?.turns.map((turn) => turn.turn_id))
+      .toEqual(["turn-10"]);
+    expect(load).toHaveBeenCalledTimes(1);
     expect(calls.summary).toBe(1);
   });
 
