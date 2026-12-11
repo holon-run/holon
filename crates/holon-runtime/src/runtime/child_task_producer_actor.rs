@@ -305,14 +305,18 @@ impl RuntimeHandle {
                                     .and_then(|v| v.get("worktree_path"))
                                     .and_then(serde_json::Value::as_str)
                                     .map(PathBuf::from);
-                                if let Ok(Some(cleanup)) = self
-                                    .cleanup_original_control_worktree_in_detail(
-                                        &task.id,
-                                        detail,
-                                        "terminal_task_result",
+                                let cleanup = if observed.deletion.is_some() {
+                                    self.settle_original_task_worktree(&source, &task.id, detail)
+                                        .await?
+                                } else {
+                                    self.cleanup_original_control_worktree_in_detail(
+                                        &task.id, detail, "terminal_task_result",
                                     )
                                     .await
-                                {
+                                    .ok()
+                                    .flatten()
+                                };
+                                if let Some(cleanup) = cleanup {
                                     if let (Some(path), MessageBody::Text { text }) =
                                         (path, message.body.clone())
                                     {

@@ -8,6 +8,7 @@ pub(crate) struct FrozenWorktreeCleanup {
     execution: EffectiveExecution,
     repo_root: PathBuf,
     audits: Vec<AuditEvent>,
+    require_merged_branch: bool,
 }
 pub(in crate::runtime) struct ObservedOriginalControlCleanup {
     pub(in crate::runtime) cleanup: TaskOwnedWorktreeCleanup,
@@ -18,38 +19,45 @@ pub(crate) struct ObservedWorktreeCleanup {
     pub(crate) audits: Vec<AuditEvent>,
 }
 
-pub(super) fn original_task_deletion_fenced(
+pub(in crate::runtime) fn original_task_deletion_fenced(
     runtime: &RuntimeHandle,
     task_id: &str,
 ) -> Result<bool> {
-    use rusqlite::OptionalExtension;
-    let agent_id = runtime.inner.mutation_owner.agent_id();
     runtime.inner.runtime_db.transaction(|tx| {
-        let raw: Option<String> = tx
-            .query_row(
-                "SELECT payload_json FROM tasks WHERE task_id=?1 AND owner_agent_id=?2",
-                rusqlite::params![task_id, agent_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(raw) = raw else {
-            return Ok(false);
-        };
-        let task = crate::runtime_db::repositories::decode_task_payload(&raw)?;
-        anyhow::ensure!(
-            task.id == task_id && task.agent_id == agent_id,
-            "worktree deletion Task projection mismatch"
-        );
-        if task.detail.as_ref().is_some_and(|detail| {
-            detail["worktree"]["cleanup_reason"].as_str() == Some("agent_deleted")
-        }) {
-            return Ok(true);
-        }
-        let Some(target) = task.target() else {
-            return Ok(false);
-        };
-        crate::runtime_db::repositories::task_target_is_deleted(tx, &target)
+        original_task_deletion_fenced_on(tx, runtime.inner.mutation_owner.agent_id(), task_id)
     })
+}
+
+pub(in crate::runtime) fn original_task_deletion_fenced_on(
+    connection: &rusqlite::Connection,
+    agent_id: &str,
+    task_id: &str,
+) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT payload_json FROM tasks WHERE task_id=?1 AND owner_agent_id=?2",
+            rusqlite::params![task_id, agent_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    let task = crate::runtime_db::repositories::decode_task_payload(&raw)?;
+    anyhow::ensure!(
+        task.id == task_id && task.agent_id == agent_id,
+        "worktree deletion Task projection mismatch"
+    );
+    if task.detail.as_ref().is_some_and(|detail| {
+        detail["worktree"]["cleanup_reason"].as_str() == Some("agent_deleted")
+    }) {
+        return Ok(true);
+    }
+    let Some(target) = task.target() else {
+        return Ok(false);
+    };
+    crate::runtime_db::repositories::task_target_is_deleted(connection, &target)
 }
 
 pub(super) fn retain_deleted_target_metadata(
@@ -86,6 +94,7 @@ impl FrozenWorktreeCleanup {
             execution,
             repo_root,
             audits: Vec::new(),
+            require_merged_branch: false,
         })
     }
     async fn git(
@@ -143,10 +152,47 @@ pub(super) async fn cleanup_original_control_metadata(
     metadata: &mut serde_json::Value,
     reason: &str,
 ) -> Result<ObservedOriginalControlCleanup> {
+    observe_original_control_cleanup(
+        runtime,
+        runtime.workspace_root(),
+        task_id,
+        metadata,
+        reason,
+        false,
+    )
+    .await
+}
+
+pub(in crate::runtime) async fn cleanup_fenced_original_control_metadata(
+    runtime: &RuntimeHandle,
+    origin: PathBuf,
+    task_id: &str,
+    metadata: &mut serde_json::Value,
+) -> Result<ObservedOriginalControlCleanup> {
+    observe_original_control_cleanup(
+        runtime,
+        origin,
+        task_id,
+        metadata,
+        "terminal_task_result",
+        true,
+    )
+    .await
+}
+
+async fn observe_original_control_cleanup(
+    runtime: &RuntimeHandle,
+    origin: PathBuf,
+    task_id: &str,
+    metadata: &mut serde_json::Value,
+    reason: &str,
+    require_merged_branch: bool,
+) -> Result<ObservedOriginalControlCleanup> {
     let execution = runtime
         .effective_execution(ExecutionScopeKind::AgentTurn)
         .await?;
-    let mut frozen = FrozenWorktreeCleanup::new(execution, runtime.workspace_root())?;
+    let mut frozen = FrozenWorktreeCleanup::new(execution, origin)?;
+    frozen.require_merged_branch = require_merged_branch;
     let cleanup = cleanup_metadata(&mut frozen, task_id, metadata, reason).await?;
     Ok(ObservedOriginalControlCleanup {
         cleanup,
@@ -218,8 +264,7 @@ impl FrozenWorktreeCleanup {
         )
         .await?;
         let branch_ref = format!("refs/heads/{}", artifact.worktree_branch);
-        // show-ref absence is the original AlreadyRemoved branch outcome.
-        let output = self
+        let output = match self
             .system
             .run(
                 &self.execution,
@@ -241,18 +286,39 @@ impl FrozenWorktreeCleanup {
                 },
             )
             .await
-            .context("failed to inspect worktree branch ref")?;
+        {
+            Ok(output) => output,
+            Err(error) => {
+                return Ok(TaskOwnedWorktreeRemoveOutcome {
+                    branch_deleted: false,
+                    branch_delete_error: Some(format!(
+                        "failed to inspect worktree branch ref: {error:#}"
+                    )),
+                });
+            }
+        };
         if !output.exit_status.success() {
             return Ok(TaskOwnedWorktreeRemoveOutcome {
                 branch_deleted: false,
-                branch_delete_error: None,
+                branch_delete_error: (output.exit_status.code() != Some(1)).then(|| {
+                    format!(
+                        "failed to inspect worktree branch ref ({}): {}",
+                        output.exit_status,
+                        String::from_utf8_lossy(&output.stderr).trim(),
+                    )
+                }),
             });
         }
+        let delete_flag = if self.require_merged_branch {
+            "-d"
+        } else {
+            "-D"
+        };
         match self
             .git(
                 &repo,
-                &["branch", "-D", &artifact.worktree_branch],
-                "git branch -D failed",
+                &["branch", delete_flag, "--", &artifact.worktree_branch],
+                "git branch deletion failed",
                 ProcessPurpose::InternalGit,
             )
             .await

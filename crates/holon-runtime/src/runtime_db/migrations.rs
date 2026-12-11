@@ -119,10 +119,12 @@ pub(crate) fn rewind_canonical_input_evidence_schema_for_test(
 }
 
 /// Remove schema objects added after v134; the fixture owns the ledger rewind.
+/// Keep this in sync with later migrations that add schema objects.
 #[cfg(test)]
 pub(crate) fn rewind_queue_disposition_schema_for_test(connection: &Connection) -> Result<()> {
     connection.execute_batch(
-        "DROP TRIGGER queue_dispatch_order_insert;
+        "DROP TABLE task_worktree_settlements;
+         DROP TRIGGER queue_dispatch_order_insert;
          DROP TRIGGER queue_dispatch_order_update;
          DROP TRIGGER queue_dispatch_order_finish;
          DROP TRIGGER queue_dispatch_order_delete;

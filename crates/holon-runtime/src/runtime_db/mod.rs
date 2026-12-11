@@ -70,6 +70,7 @@ mod storage_diagnostics;
 pub(crate) mod subagents;
 pub(crate) mod task_result_queue;
 pub(crate) mod task_result_settlement;
+pub(crate) mod task_worktree_settlement;
 pub(crate) mod transitions;
 pub use transitions::WorkCommandLane;
 pub mod turn_content_deletion;
@@ -826,6 +827,19 @@ impl RuntimeDb {
                 Ok(value)
             })
         })
+    }
+
+    /// Check a preparation fact without blocking an async worker or requiring
+    /// an ordinary reader. Use `read_for_preparation` for multi-query snapshots.
+    #[track_caller]
+    pub(crate) fn with_preparation_read_async_labeled<T: Send + 'static>(
+        &self,
+        label: &'static str,
+        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> impl std::future::Future<Output = Result<T>> + Send + '_ {
+        let origin =
+            read_block::ReadOrigin::from_location(std::panic::Location::caller()).with_label(label);
+        self.preparation_readers.with_read_async_at(origin, f)
     }
 
     pub fn protection_status(&self) -> RuntimeDbProtectionStatus {

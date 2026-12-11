@@ -1,0 +1,346 @@
+//! Durable admission fence and cleanup decision for one-shot task worktrees.
+//! An existing intent is not proof of process exit or Git removal.
+
+use anyhow::{ensure, Context, Result};
+use chrono::Utc;
+use holon_storage::agent_registry::agent_identity_on;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::types::{ActiveWorkspaceEntry, AgentRegistryStatus, WorkspaceOccupancyRecord};
+
+use super::{
+    evidence::{upsert_agent_state_at_tx, upsert_workspace_occupancy_tx},
+    repositories::{decode_workspace_occupancy_payload, projected_agent_state_on},
+    RuntimeDb,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskWorktreeSettlementBinding {
+    pub(crate) parent_id: String,
+    pub(crate) parent_incarnation: u64,
+    pub(crate) task_id: String,
+    pub(crate) child_id: String,
+    pub(crate) child_incarnation: u64,
+    pub(crate) execution_root_id: String,
+    pub(crate) nonce: Uuid,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TaskWorktreeSettlement {
+    pub(crate) binding: TaskWorktreeSettlementBinding,
+    pub(crate) outcome: Option<Value>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TaskWorktreeIntentWrite {
+    Inserted,
+    ExistingIntent,
+    ExistingOutcome(Value),
+}
+
+pub(crate) struct TaskWorktreeSettlementRepository<'a> {
+    db: &'a RuntimeDb,
+}
+
+impl RuntimeDb {
+    pub(crate) fn task_worktree_settlements(&self) -> TaskWorktreeSettlementRepository<'_> {
+        TaskWorktreeSettlementRepository { db: self }
+    }
+}
+
+impl TaskWorktreeSettlementRepository<'_> {
+    /// Only `Inserted` starts a new cleanup attempt. In particular, recovery
+    /// from `ExistingIntent` must not repeat Git effects.
+    pub(crate) fn write_intent(
+        &self,
+        binding: &TaskWorktreeSettlementBinding,
+    ) -> Result<TaskWorktreeIntentWrite> {
+        binding.validate()?;
+        self.db.transaction(|tx| {
+            if let Some(record) = find_by_parent_task_on(
+                tx,
+                &binding.parent_id,
+                binding.parent_incarnation,
+                &binding.task_id,
+            )? {
+                ensure!(
+                    record.binding == *binding,
+                    "task worktree settlement binding conflict"
+                );
+                return Ok(match record.outcome {
+                    Some(outcome) => TaskWorktreeIntentWrite::ExistingOutcome(outcome),
+                    None => TaskWorktreeIntentWrite::ExistingIntent,
+                });
+            }
+
+            tx.execute(
+                "INSERT INTO task_worktree_settlements (
+                    parent_id, parent_incarnation, task_id, child_id, child_incarnation,
+                    execution_root_id, nonce
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    binding.parent_id,
+                    binding.parent_incarnation,
+                    binding.task_id,
+                    binding.child_id,
+                    binding.child_incarnation,
+                    binding.execution_root_id,
+                    binding.nonce.to_string(),
+                ],
+            )
+            .context("inserting task worktree settlement intent")?;
+            Ok(TaskWorktreeIntentWrite::Inserted)
+        })
+    }
+
+    pub(crate) fn find_by_parent_task(
+        &self,
+        parent_id: &str,
+        parent_incarnation: u64,
+        task_id: &str,
+    ) -> Result<Option<TaskWorktreeSettlement>> {
+        self.db
+            .with_read(|conn| find_by_parent_task_on(conn, parent_id, parent_incarnation, task_id))
+    }
+
+    /// A cleanup outcome does not release the fenced child incarnation.
+    pub(crate) fn has_for_child(&self, child_id: &str, child_incarnation: u64) -> Result<bool> {
+        self.db
+            .with_read(|conn| has_for_child_on(conn, child_id, child_incarnation))
+    }
+
+    pub(crate) async fn has_for_child_async(
+        &self,
+        child_id: &str,
+        child_incarnation: u64,
+    ) -> Result<bool> {
+        let child_id = child_id.to_owned();
+        self.db
+            .with_read_async_labeled("task_worktree_admission", move |conn| {
+                has_for_child_on(conn, &child_id, child_incarnation)
+            })
+            .await
+    }
+
+    pub(crate) async fn has_for_activating_child(
+        &self,
+        child_id: &str,
+        child_incarnation: u64,
+    ) -> Result<bool> {
+        let child_id = child_id.to_owned();
+        self.db
+            .with_preparation_read_async_labeled("task_worktree_activation", move |conn| {
+                has_for_child_on(conn, &child_id, child_incarnation)
+            })
+            .await
+    }
+
+    /// Transfer the exact child projection into its caller's cleanup lease.
+    /// The caller holds the root's lease mutex and owns all non-DB checks.
+    pub(crate) fn detach_child_projection(
+        &self,
+        binding: &TaskWorktreeSettlementBinding,
+        expected_projection: &ActiveWorkspaceEntry,
+        expected_occupancy: &WorkspaceOccupancyRecord,
+    ) -> Result<()> {
+        binding.validate()?;
+        ensure!(
+            expected_projection.execution_root_id == binding.execution_root_id
+                && expected_occupancy.execution_root_id == binding.execution_root_id
+                && expected_occupancy.holder_agent_id == binding.child_id
+                && expected_projection.workspace_id == expected_occupancy.workspace_id
+                && expected_projection.access_mode == expected_occupancy.access_mode
+                && expected_projection.occupancy_id.as_deref()
+                    == Some(expected_occupancy.occupancy_id.as_str())
+                && expected_occupancy.released_at.is_none(),
+            "task worktree handoff snapshots do not match the binding"
+        );
+        self.db.transaction(|tx| {
+            let settlement = find_by_parent_task_on(
+                tx,
+                &binding.parent_id,
+                binding.parent_incarnation,
+                &binding.task_id,
+            )?
+            .context("task worktree handoff has no settlement intent")?;
+            ensure!(
+                settlement.binding == *binding && settlement.outcome.is_none(),
+                "task worktree handoff requires the exact in-progress intent"
+            );
+            let identity = agent_identity_on(tx, &binding.child_id)?
+                .context("task worktree handoff child identity is missing")?;
+            ensure!(
+                identity.agent_id == binding.child_id
+                    && identity.incarnation == binding.child_incarnation
+                    && identity.status == AgentRegistryStatus::Active,
+                "task worktree handoff child incarnation is not active"
+            );
+            let mut state = projected_agent_state_on(tx, &binding.child_id)?
+                .context("task worktree handoff child state is missing")?;
+            ensure!(
+                state.id == binding.child_id
+                    && state.active_workspace_entry.as_ref() == Some(expected_projection),
+                "task worktree handoff child projection changed"
+            );
+            ensure_unique_active_occupancy_on(tx, expected_occupancy)?;
+
+            let now = Utc::now();
+            state.active_workspace_entry = None;
+            upsert_agent_state_at_tx(tx, &state, now)?;
+            let mut released = expected_occupancy.clone();
+            released.released_at = Some(now);
+            upsert_workspace_occupancy_tx(tx, &released)?;
+            Ok(())
+        })
+    }
+
+    /// Persist the exact terminal payload before the parent acknowledges it.
+    /// A retry may verify the same decision but may never replace it.
+    pub(crate) fn write_outcome(
+        &self,
+        binding: &TaskWorktreeSettlementBinding,
+        outcome: &Value,
+    ) -> Result<()> {
+        binding.validate()?;
+        ensure!(
+            outcome.is_object(),
+            "task worktree settlement outcome must be an object"
+        );
+        let payload = serde_json::to_string(outcome)?;
+        self.db.transaction(|tx| {
+            let record = find_by_parent_task_on(
+                tx,
+                &binding.parent_id,
+                binding.parent_incarnation,
+                &binding.task_id,
+            )?
+            .context("task worktree settlement outcome has no intent")?;
+            ensure!(
+                record.binding == *binding,
+                "task worktree settlement binding conflict"
+            );
+            if let Some(stored_outcome) = record.outcome {
+                ensure!(
+                    stored_outcome == *outcome,
+                    "task worktree settlement outcome conflict"
+                );
+                return Ok(());
+            }
+
+            let changed = tx.execute(
+                "UPDATE task_worktree_settlements SET outcome_json = ?4
+                 WHERE parent_id = ?1 AND parent_incarnation = ?2 AND task_id = ?3
+                   AND outcome_json IS NULL",
+                params![
+                    binding.parent_id,
+                    binding.parent_incarnation,
+                    binding.task_id,
+                    payload
+                ],
+            )?;
+            ensure!(
+                changed == 1,
+                "task worktree settlement outcome was not recorded"
+            );
+            Ok(())
+        })
+    }
+}
+
+fn ensure_unique_active_occupancy_on(
+    conn: &Connection,
+    expected: &WorkspaceOccupancyRecord,
+) -> Result<()> {
+    let mut statement = conn.prepare(
+        "SELECT occupancy_id, payload_json FROM workspace_occupancies
+         WHERE execution_root_id = ?1 AND released_at IS NULL LIMIT 2",
+    )?;
+    let mut rows = statement.query([&expected.execution_root_id])?;
+    let first = rows
+        .next()?
+        .context("task worktree handoff active occupancy is missing")?;
+    ensure!(
+        first.get_ref(0)?.as_str()? == expected.occupancy_id
+            && decode_workspace_occupancy_payload(first.get_ref(1)?.as_str()?)? == *expected
+            && rows.next()?.is_none(),
+        "task worktree handoff requires the exact sole active occupancy"
+    );
+    Ok(())
+}
+
+impl TaskWorktreeSettlementBinding {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.parent_id.trim().is_empty()
+                && self.parent_incarnation > 0
+                && !self.task_id.trim().is_empty()
+                && !self.child_id.trim().is_empty()
+                && self.child_incarnation > 0
+                && !self.execution_root_id.trim().is_empty()
+                && !self.nonce.is_nil(),
+            "incomplete task worktree settlement binding"
+        );
+        Ok(())
+    }
+}
+
+fn has_for_child_on(conn: &Connection, child_id: &str, child_incarnation: u64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_worktree_settlements
+                       WHERE child_id = ?1 AND child_incarnation = ?2)",
+        params![child_id, child_incarnation],
+        |row| row.get(0),
+    )?)
+}
+
+fn find_by_parent_task_on(
+    conn: &Connection,
+    parent_id: &str,
+    parent_incarnation: u64,
+    task_id: &str,
+) -> Result<Option<TaskWorktreeSettlement>> {
+    let row = conn
+        .query_row(
+            "SELECT child_id, child_incarnation, execution_root_id, nonce, outcome_json
+             FROM task_worktree_settlements
+             WHERE parent_id = ?1 AND parent_incarnation = ?2 AND task_id = ?3",
+            params![parent_id, parent_incarnation, task_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(
+        |(child_id, child_incarnation, execution_root_id, nonce, outcome_json)| {
+            Ok(TaskWorktreeSettlement {
+                binding: TaskWorktreeSettlementBinding {
+                    parent_id: parent_id.to_owned(),
+                    parent_incarnation,
+                    task_id: task_id.to_owned(),
+                    child_id,
+                    child_incarnation,
+                    execution_root_id,
+                    nonce: Uuid::parse_str(&nonce)
+                        .context("invalid task worktree settlement nonce")?,
+                },
+                outcome: outcome_json
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .context("invalid task worktree settlement outcome")?,
+            })
+        },
+    )
+    .transpose()
+}
+
+#[cfg(all(test, holon_lib_test_shard = "b"))]
+mod tests;

@@ -912,6 +912,61 @@ pub async fn worktree_subagent_task_returns_metadata_to_parent_session() -> Resu
 
     Ok(())
 }
+pub async fn worktree_subagent_task_persists_cleanup_before_publishing_completed() -> Result<()> {
+    let config = test_config();
+    let workspace = config.workspace_dir.clone();
+    let db_path = config.runtime_db_path();
+    std::fs::create_dir_all(&workspace)?;
+    init_git_repo(&workspace)?;
+    let host =
+        RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("no changes made")))?;
+    attach_default_workspace(&host).await?;
+    let runtime = host.default_runtime().await?;
+
+    // Sample the outcome at the first terminal write, not after a polling loop
+    // has given a misplaced cleanup step time to catch up.
+    rusqlite::Connection::open(&db_path)?.execute_batch(
+        "CREATE TABLE test_completion_observations (
+            task_id TEXT PRIMARY KEY, cleanup_status TEXT
+         );
+         CREATE TRIGGER test_observe_first_completion AFTER UPDATE OF status ON tasks
+         WHEN OLD.status <> 'completed' AND NEW.status = 'completed'
+         BEGIN
+            INSERT INTO test_completion_observations (task_id, cleanup_status)
+            VALUES (NEW.task_id, (
+                SELECT json_extract(outcome_json, '$.metadata.cleanup_status')
+                FROM task_worktree_settlements
+                WHERE task_id = NEW.task_id AND parent_id = NEW.owner_agent_id
+            ));
+         END;",
+    )?;
+
+    let task = runtime
+        .schedule_child_agent_task(
+            "do nothing in worktree".into(),
+            "return a result without making changes".into(),
+            AuthorityClass::OperatorInstruction,
+            holon::types::ChildAgentWorkspaceMode::Worktree,
+        )
+        .await?;
+    wait_until_async_for(Duration::from_secs(10), || async {
+        Ok(runtime
+            .storage()
+            .latest_task_records()?
+            .iter()
+            .any(|record| record.id == task.id && record.status == TaskStatus::Completed))
+    })
+    .await?;
+
+    let observed: Option<String> = rusqlite::Connection::open(&db_path)?.query_row(
+        "SELECT cleanup_status FROM test_completion_observations WHERE task_id = ?1",
+        [&task.id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(observed.as_deref(), Some("cleaned"));
+    Ok(())
+}
+
 pub async fn worktree_subagent_task_auto_removes_worktree_when_no_changes_wt104() -> Result<()> {
     let config = test_config();
     let workspace = config.workspace_dir.clone();

@@ -10,10 +10,16 @@ const CLOSED: usize = 1 << (usize::BITS - 1);
 const FORCED: usize = 1 << (usize::BITS - 2);
 
 #[derive(Default)]
-pub(super) struct ExecutionAdmission(Arc<AtomicUsize>);
-pub(crate) struct ExecutionLease(Arc<AtomicUsize>);
+struct AdmissionState {
+    count_and_flags: AtomicUsize,
+    quiescent: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+pub(super) struct ExecutionAdmission(Arc<AdmissionState>);
+pub(crate) struct ExecutionLease(Arc<AdmissionState>);
 pub(super) struct ClosedAdmission {
-    gate: Arc<AtomicUsize>,
+    gate: Arc<AdmissionState>,
     committed: bool,
 }
 
@@ -30,19 +36,19 @@ pub(crate) fn closed_error() -> anyhow::Error {
 
 impl ExecutionAdmission {
     pub(super) fn is_closed_and_quiescent(&self) -> bool {
-        let state = self.0.load(Ordering::Acquire);
+        let state = self.0.count_and_flags.load(Ordering::Acquire);
         state & CLOSED != 0 && state & !(CLOSED | FORCED) == 0
     }
     pub(super) fn is_open(&self) -> bool {
-        self.0.load(Ordering::Acquire) & CLOSED == 0
+        self.0.count_and_flags.load(Ordering::Acquire) & CLOSED == 0
     }
     pub(super) fn lease(&self) -> Result<ExecutionLease> {
-        let mut state = self.0.load(Ordering::Acquire);
+        let mut state = self.0.count_and_flags.load(Ordering::Acquire);
         loop {
             if state >= FORCED - 1 {
                 return Err(closed_error());
             }
-            match self.0.compare_exchange_weak(
+            match self.0.count_and_flags.compare_exchange_weak(
                 state,
                 state + 1,
                 Ordering::AcqRel,
@@ -54,10 +60,13 @@ impl ExecutionAdmission {
         }
     }
     pub(super) fn force_close(&self) {
-        self.0.fetch_or(CLOSED | FORCED, Ordering::AcqRel);
+        self.0
+            .count_and_flags
+            .fetch_or(CLOSED | FORCED, Ordering::AcqRel);
     }
     pub(super) fn try_close(&self) -> Result<ClosedAdmission> {
         self.0
+            .count_and_flags
             .compare_exchange(0, CLOSED, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| anyhow!("agent_cleanup_blocked: in_flight_admission"))?;
         Ok(ClosedAdmission {
@@ -68,7 +77,10 @@ impl ExecutionAdmission {
 }
 impl Drop for ExecutionLease {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+        let before = self.0.count_and_flags.fetch_sub(1, Ordering::Release);
+        if before & CLOSED != 0 && before & !(CLOSED | FORCED) == 1 {
+            self.0.quiescent.notify_waiters();
+        }
     }
 }
 impl ClosedAdmission {
@@ -80,9 +92,12 @@ impl Drop for ClosedAdmission {
     fn drop(&mut self) {
         if !self.committed {
             // A concurrent forced unload must survive failed cleanup admission.
-            let _ = self
-                .gate
-                .compare_exchange(CLOSED, 0, Ordering::AcqRel, Ordering::Acquire);
+            let _ = self.gate.count_and_flags.compare_exchange(
+                CLOSED,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
     }
 }
@@ -169,11 +184,60 @@ impl super::RuntimeHandle {
     pub(crate) fn strong_handle_count(&self) -> usize {
         Arc::strong_count(&self.inner)
     }
-    pub(crate) fn execution_admission_lease(&self) -> Result<ExecutionLease> {
+    // For immutable resident snapshots only: no mutation, execution, or
+    // preparation may proceed under this lease alone.
+    pub(super) fn resident_snapshot_lease(&self) -> Result<ExecutionLease> {
         if self.inner.shutdown_requested.load(Ordering::Acquire) {
             return Err(closed_error());
         }
         self.inner.execution_admission.lease()
+    }
+
+    pub(crate) fn execution_admission_lease(&self) -> Result<ExecutionLease> {
+        // Take the lease before checking the durable fence: if the check wins
+        // the race, retirement must still account for this admitted work.
+        let lease = self.resident_snapshot_lease()?;
+        if self.task_worktree_admission_closed()? {
+            return Err(closed_error());
+        }
+        Ok(lease)
+    }
+
+    pub(super) async fn execution_admission_lease_async(&self) -> Result<ExecutionLease> {
+        let lease = self.resident_snapshot_lease()?;
+        if self
+            .inner
+            .runtime_db
+            .task_worktree_settlements()
+            .has_for_child_async(self.instance_agent_id(), self.instance_incarnation())
+            .await?
+        {
+            return Err(closed_error());
+        }
+        Ok(lease)
+    }
+
+    pub(super) fn task_worktree_admission_closed(&self) -> Result<bool> {
+        self.inner
+            .runtime_db
+            .task_worktree_settlements()
+            .has_for_child(self.instance_agent_id(), self.instance_incarnation())
+    }
+
+    pub(crate) fn notify_task_worktree_admission_closed(&self) {
+        self.inner.notify.notify_one();
+    }
+    pub(crate) async fn wait_for_closed_execution_leases(&self) {
+        let admission = &self.inner.execution_admission;
+        loop {
+            // `notify_waiters` reaches futures created before the final
+            // lease drops, even if they have not been polled yet.
+            let quiescent = admission.0.quiescent.notified();
+            if admission.is_closed_and_quiescent() {
+                return;
+            }
+            quiescent.await;
+        }
     }
     pub fn accepts_execution_admission(&self) -> bool {
         !self.inner.shutdown_requested.load(Ordering::Acquire)

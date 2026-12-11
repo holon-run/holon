@@ -191,7 +191,7 @@ impl RuntimeHandle {
             return Err(ContextNeedsPreparation::Resources.into());
         }
         let _admission = if root.state.status != AgentStatus::Stopped {
-            Some(self.execution_admission_lease()?)
+            Some(self.resident_snapshot_lease()?)
         } else {
             None
         };

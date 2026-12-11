@@ -114,6 +114,21 @@ impl AgentProvider for DelayedTextProvider {
 
 struct PendingTextProvider;
 
+#[derive(Default)]
+struct GatedTextProvider {
+    started: tokio::sync::Notify,
+    finish: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl AgentProvider for GatedTextProvider {
+    async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
+        self.started.notify_one();
+        self.finish.notified().await;
+        DelayedTextProvider.complete_turn(request).await
+    }
+}
+
 #[async_trait]
 impl AgentProvider for PendingTextProvider {
     async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
@@ -227,8 +242,8 @@ async fn wt203_task_owned_cleanup_treats_already_removed_worktree_as_completed()
     std::fs::create_dir_all(&workspace)?;
     init_git_repo(&workspace)?;
 
-    let host =
-        RuntimeHost::new_with_provider(config.config().clone(), Arc::new(DelayedTextProvider))?;
+    let provider = Arc::new(GatedTextProvider::default());
+    let host = RuntimeHost::new_with_provider(config.config().clone(), provider.clone())?;
     attach_default_workspace(&host).await?;
     let runtime = host.default_runtime().await?;
 
@@ -241,6 +256,11 @@ async fn wt203_task_owned_cleanup_treats_already_removed_worktree_as_completed()
         )
         .await?;
     let expected_worktree = wait_for_worktree(&runtime, &workspace, &task.id).await?;
+    // The creation audit precedes child admission. Remove the checkout only
+    // after the child has entered it, but before the task can settle.
+    tokio::time::timeout(Duration::from_secs(10), provider.started.notified())
+        .await
+        .context("child did not start its turn")?;
 
     let output = Command::new("git")
         .args(["worktree", "remove", "--force"])
@@ -251,6 +271,7 @@ async fn wt203_task_owned_cleanup_treats_already_removed_worktree_as_completed()
         output.status.success(),
         "manual worktree removal should succeed"
     );
+    provider.finish.notify_one();
 
     wait_for_task_status(&runtime, &task.id, TaskStatus::Completed).await?;
 
@@ -267,6 +288,63 @@ async fn wt203_task_owned_cleanup_treats_already_removed_worktree_as_completed()
             && event.data["task_id"] == task.id
     ));
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn wt203_missing_worktree_path_with_git_registration_is_retained() -> Result<()> {
+    let config = test_config();
+    let workspace = config.workspace_dir().to_path_buf();
+    std::fs::create_dir_all(&workspace)?;
+    init_git_repo(&workspace)?;
+    let provider = Arc::new(GatedTextProvider::default());
+    let host = RuntimeHost::new_with_provider(config.config().clone(), provider.clone())?;
+    attach_default_workspace(&host).await?;
+    let runtime = host.default_runtime().await?;
+    let task = runtime
+        .schedule_child_agent_task(
+            "Create a checkout with a lingering Git registration".into(),
+            "Return once the checkout directory is removed".into(),
+            AuthorityClass::OperatorInstruction,
+            holon::types::ChildAgentWorkspaceMode::Worktree,
+        )
+        .await?;
+    let path = wait_for_worktree(&runtime, &workspace, &task.id).await?;
+    tokio::time::timeout(Duration::from_secs(10), provider.started.notified())
+        .await
+        .context("child did not start its turn")?;
+    let checkout_entry = format!("worktree {}", path.display());
+    std::fs::remove_dir_all(&path)?;
+    assert!(git(&workspace, &["worktree", "list", "--porcelain"])?
+        .lines()
+        .any(|line| line == checkout_entry));
+    provider.finish.notify_one();
+    wait_for_task_status(&runtime, &task.id, TaskStatus::Completed).await?;
+
+    let metadata = task_worktree_metadata(&runtime, &task.id)?;
+    assert_eq!(metadata["cleanup_status"], "retained");
+    assert_eq!(metadata["cleanup_reason"], "worktree_cleanup_unproven");
+    assert_eq!(metadata["auto_cleaned_up"], false);
+    assert!(metadata["cleanup_error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("still registered"));
+    let root_id = metadata["generation"]["execution_root_id"]
+        .as_str()
+        .context("missing execution root id")?;
+    let root = runtime
+        .runtime_db()
+        .execution_root_entries()
+        .get(root_id)?
+        .context("missing execution root registration")?;
+    assert!(root.removed_at.is_none());
+    assert!(git(&workspace, &["worktree", "list", "--porcelain"])?
+        .lines()
+        .any(|line| line == checkout_entry));
+    let events = runtime.storage().read_recent_events(100)?;
+    assert!(!events.iter().any(|event| {
+        event.kind == "task_worktree_cleanup_already_removed" && event.data["task_id"] == task.id
+    }));
     Ok(())
 }
 

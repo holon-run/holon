@@ -138,9 +138,65 @@ impl HostRuntimeRegistry {
     }
 }
 impl RuntimeHost {
+    pub(super) async fn ensure_task_worktree_activation_open(
+        &self,
+        agent_id: &str,
+        incarnation: u64,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !self
+                .runtime_db()
+                .task_worktree_settlements()
+                .has_for_activating_child(agent_id, incarnation)
+                .await?,
+            RuntimeError::policy(
+                "task_worktree_settling",
+                "one-shot child execution admission is closed for worktree settlement",
+            )
+        );
+        Ok(())
+    }
+
+    pub(super) async fn drain_task_worktree_child(
+        &self,
+        child_id: &str,
+        child_incarnation: u64,
+    ) -> Result<bool> {
+        let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
+            agent_id: child_id.to_owned(),
+            identity_incarnation: child_incarnation,
+        };
+        // A constructor that passed admission may still need to register.
+        let _activation = self.cold_activation_gate(child_id).lock_owned().await;
+        anyhow::ensure!(
+            self.runtime_db()
+                .task_worktree_settlements()
+                .has_for_child(child_id, child_incarnation)?,
+            "task worktree drain requires a durable admission fence"
+        );
+        Ok(self
+            .drain_original_child_producers(&scope, true)
+            .await?
+            .is_some())
+    }
+
     pub(super) fn drain_original_task_stop_child_producers<'a>(
         &'a self,
         scope: &'a crate::runtime::resident_input_evidence::InputEvidenceScope,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<CompleteOriginalChildProducerExit>>>
+                + Send
+                + 'a,
+        >,
+    > {
+        self.drain_original_child_producers(scope, false)
+    }
+
+    fn drain_original_child_producers<'a>(
+        &'a self,
+        scope: &'a crate::runtime::resident_input_evidence::InputEvidenceScope,
+        graceful: bool,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = Result<Option<CompleteOriginalChildProducerExit>>>
@@ -191,7 +247,9 @@ impl RuntimeHost {
                 };
                 let mut main_task = None;
                 if let Some(entry) = current {
-                    entry.runtime.close_execution_admission();
+                    if !graceful {
+                        entry.runtime.close_execution_admission();
+                    }
                     registry
                         .unloading_mutations
                         .insert(entry.generation, entry.runtime.clone());
@@ -208,7 +266,11 @@ impl RuntimeHost {
                     .iter()
                     .filter(|(_, runtime)| matches(runtime))
                 {
-                    runtime.close_execution_admission();
+                    if graceful {
+                        runtime.notify_task_worktree_admission_closed();
+                    } else {
+                        runtime.close_execution_admission();
+                    }
                     let id = runtime.original_process_registry_id();
                     expected
                         .entry(id)
@@ -228,7 +290,11 @@ impl RuntimeHost {
                     .values()
                     .filter(|entry| matches(&entry.runtime))
                 {
-                    entry.runtime.close_execution_admission();
+                    if graceful {
+                        entry.runtime.notify_task_worktree_admission_closed();
+                    } else {
+                        entry.runtime.close_execution_admission();
+                    }
                     let id = entry.runtime.original_process_registry_id();
                     expected
                         .entry(id)
@@ -254,13 +320,46 @@ impl RuntimeHost {
             let mut all_proved = true;
             let mut observations = BTreeMap::new();
             for (id, mut instance) in instances {
+                if graceful {
+                    let Some((_, phase)) = instance.monitor.as_mut() else {
+                        all_proved = false;
+                        continue;
+                    };
+                    let exited = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        while *phase.borrow_and_update() != AgentRuntimePhase::Terminated {
+                            if phase.changed().await.is_err() {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !exited {
+                        all_proved = false;
+                        continue;
+                    }
+                }
                 instance
                     .runtime
                     .retire_instance_locally("runtime_unloaded")
                     .await;
+                if graceful
+                    && tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        instance.runtime.wait_for_closed_execution_leases(),
+                    )
+                    .await
+                    .is_err()
+                {
+                    all_proved = false;
+                    continue;
+                }
                 let monitor_known = instance.monitor.is_some();
                 if let Some((abort, mut phase)) = instance.monitor.take() {
-                    abort.abort();
+                    if !graceful {
+                        abort.abort();
+                    }
                     if let Some(task) = instance.main_task.take() {
                         let _ = task.await;
                     } else {
@@ -309,8 +408,8 @@ impl RuntimeHost {
                     all_proved = false;
                 }
             }
-            // Original child identity is already tombstoned. A concurrent preexisting
-            // construction nevertheless cannot add an unobserved instance to this set.
+            // TaskStop uses the identity tombstone; completion uses the durable
+            // fence and cold-activation gate. In either case recheck the fleet.
             let registry = self.inner.runtimes.read().await;
             let unexpected = registry
                 .agents
@@ -377,6 +476,55 @@ mod tests {
         };
         Ok((runtime, scope))
     }
+
+    #[tokio::test]
+    async fn task_worktree_fence_blocks_new_admission_and_drains_existing_lease() -> Result<()> {
+        use crate::runtime_db::task_worktree_settlement::{
+            TaskWorktreeIntentWrite, TaskWorktreeSettlementBinding,
+        };
+        let (_home, host) = host();
+        let (runtime, scope) = loaded(&host, "fleet-worktree").await?;
+        let lease = runtime.execution_admission_lease()?;
+        let binding = TaskWorktreeSettlementBinding {
+            parent_id: "parent".into(),
+            parent_incarnation: 1,
+            task_id: "task-worktree-fleet".into(),
+            child_id: scope.agent_id.clone(),
+            child_incarnation: scope.identity_incarnation,
+            execution_root_id: "root-worktree-fleet".into(),
+            nonce: uuid::Uuid::new_v4(),
+        };
+        assert_eq!(
+            host.runtime_db()
+                .task_worktree_settlements()
+                .write_intent(&binding)?,
+            TaskWorktreeIntentWrite::Inserted
+        );
+        assert!(runtime.execution_admission_lease().is_err());
+        let mut drain =
+            Box::pin(host.drain_task_worktree_child(&scope.agent_id, scope.identity_incarnation));
+        tokio::select! {
+            result = &mut drain => panic!("drain returned with an outstanding lease: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while runtime.accepts_execution_admission() {
+                    tokio::task::yield_now().await;
+                }
+            }) => result?,
+        }
+        // After closing local admission, a second poll must still not settle.
+        // The outstanding pre-fence lease is released only after this check.
+        tokio::select! {
+            biased;
+            result = &mut drain => panic!("drain returned before releasing the lease: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(lease);
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(5), drain).await??);
+        assert!(host.get_public_agent(&scope.agent_id).await.is_err());
+        host.shutdown().await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn actual_host_complete_fleet_rejects_subset_and_changed_registration_revision(
     ) -> Result<()> {

@@ -4815,6 +4815,28 @@ CREATE TABLE queue_message_dispositions (
 ) WITHOUT ROWID;
 "#,
     },
+    Migration {
+        version: 137,
+        name: "task_worktree_settlements",
+        sql: r#"
+-- An intent is an admission fence even after its cleanup outcome is recorded.
+-- Do not cascade it away with a Task or an agent state snapshot.
+CREATE TABLE task_worktree_settlements (
+    parent_id TEXT NOT NULL CHECK (length(parent_id) > 0),
+    parent_incarnation INTEGER NOT NULL CHECK (parent_incarnation > 0),
+    task_id TEXT NOT NULL CHECK (length(task_id) > 0),
+    child_id TEXT NOT NULL CHECK (length(child_id) > 0),
+    child_incarnation INTEGER NOT NULL CHECK (child_incarnation > 0),
+    execution_root_id TEXT NOT NULL CHECK (length(execution_root_id) > 0),
+    nonce TEXT NOT NULL UNIQUE,
+    outcome_json TEXT CHECK (
+        outcome_json IS NULL OR (json_valid(outcome_json) AND json_type(outcome_json) = 'object')
+    ),
+    PRIMARY KEY (parent_id, parent_incarnation, task_id),
+    UNIQUE (child_id, child_incarnation)
+) WITHOUT ROWID;
+"#,
+    },
 ];
 
 // Snapshot ordering hints at admission, while the Message is still available.

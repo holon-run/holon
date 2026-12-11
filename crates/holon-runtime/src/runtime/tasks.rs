@@ -2490,6 +2490,28 @@ impl RuntimeHandle {
                     for (key, value) in staged {
                         detail.entry(key.clone()).or_insert_with(|| value.clone());
                     }
+                    // Spawn preparation writes the worktree paths before the
+                    // child registers its exact root. Bind the later proof to
+                    // those same paths before sealing Running.
+                    if let Some(generation) = staged
+                        .get("worktree")
+                        .and_then(|worktree| worktree.get("generation"))
+                    {
+                        let worktree = detail
+                            .get_mut("worktree")
+                            .and_then(serde_json::Value::as_object_mut)
+                            .context("registered worktree metadata missing from Running task")?;
+                        anyhow::ensure!(
+                            ["worktree_path", "worktree_branch"]
+                                .into_iter()
+                                .all(|key| { worktree.get(key) == staged["worktree"].get(key) })
+                                && worktree
+                                    .get("generation")
+                                    .is_none_or(|value| value == generation),
+                            "registered worktree differs from the original Running task"
+                        );
+                        worktree.insert("generation".into(), generation.clone());
+                    }
                 }
                 if latest.detail.as_ref() != Some(&detail) {
                     latest.detail = Some(detail.clone());
@@ -2570,9 +2592,30 @@ impl RuntimeHandle {
             if let Some(detail) = task_detail.as_object_mut() {
                 detail.remove("recovery_diagnostic");
             }
-            if worktree && task_detail.get("worktree").is_none() {
-                if let Some(worktree_detail) = task_detail_for_result.get("worktree").cloned() {
-                    task_detail["worktree"] = worktree_detail;
+            if worktree {
+                let running = producer
+                    .frozen_running()?
+                    .context("terminal child observation requires sealed Running")?;
+                let owned_worktree = running.task.detail.as_ref().and_then(|d| d.get("worktree"));
+                if let Some(original) = owned_worktree.filter(|w| w.get("generation").is_some()) {
+                    // Result metadata describes the child's current session.
+                    // It may contribute observations, never replace ownership.
+                    let mut original = original.clone();
+                    if let Some(current) = task_detail.get("worktree") {
+                        if ["worktree_path", "worktree_branch"]
+                            .into_iter()
+                            .all(|key| current.get(key) == original.get(key))
+                        {
+                            if let Some(changed_files) = current.get("changed_files") {
+                                original["changed_files"] = changed_files.clone();
+                            }
+                        }
+                    }
+                    task_detail["worktree"] = original;
+                } else if task_detail.get("worktree").is_none() {
+                    if let Some(original) = task_detail_for_result.get("worktree") {
+                        task_detail["worktree"] = original.clone();
+                    }
                 }
             }
             if task_detail.get("workspace_mode").is_none() {

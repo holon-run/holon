@@ -53,4 +53,5 @@ serial_worktree_child_agent_tests!(
     worktree_subagent_task_returns_metadata_to_parent_session,
     worktree_subagent_task_auto_removes_worktree_when_no_changes_wt104,
     worktree_subagent_task_retains_worktree_when_changes_detected_wt105,
+    worktree_subagent_task_persists_cleanup_before_publishing_completed,
 );
