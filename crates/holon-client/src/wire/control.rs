@@ -368,14 +368,14 @@ pub struct WorkspaceListQuery {
     pub all: bool,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct WorkspaceListResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     pub workspaces: Vec<WorkspaceListEntry>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct WorkspaceListEntry {
     pub workspace_id: String,
     pub workspace_anchor: PathBuf,

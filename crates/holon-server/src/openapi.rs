@@ -174,6 +174,7 @@ const ROUTES: &[RouteSpec] = &[
     route_with_response("post", "/control/agents/{agent_id}/external-triggers/revoke", "revokeExternalTrigger", "control", "Revoke external trigger", "Revoke the target agent's current active default external trigger, or one explicit external trigger owned by the agent. An omitted body or empty JSON object revokes the current default and returns revoked: null when no active default remains. An explicit unknown or foreign external_trigger_id returns 404. A later ensure provisions a fresh token.", Some("ExternalTriggerRevokeRequest"), "ExternalTriggerRevokeResponse", AuthKind::Control),
     route("post", "/control/agents/{agent_id}/external-triggers/{external_trigger_id}/reveal", "revealExternalTrigger", "control", "Reveal external trigger token", "Read the stored plain-text callback token for one active external trigger. Requires the independent static control token credential; trusted-local admission, browser sessions, and bearer session credentials are rejected. Responses use Cache-Control: no-store. Answers 404 when the target or trigger is absent, 409 trigger_not_active when revoked, and 409 token_unavailable when no stored token can be safely verified against its hash.", None, AuthKind::Control),
     route("post", "/control/agents/{agent_id}/workspace/attach", "attachWorkspace", "control", "Attach workspace", "Attach a workspace path to an agent.", Some("AttachWorkspaceRequest"), AuthKind::Control),
+    route_with_response("get", "/control/workspaces", "listWorkspaces", "control", "List registered workspaces", "Read the caller's own workspace bindings, an explicitly selected agent's bindings, or the complete registry. A declared agent caller may only read its own bindings. Without a declared caller, select exactly one of agent or all=true.", None, "WorkspaceListResponse", AuthKind::Control),
     route_with_response("post", "/control/workspaces/repair", "repairWorkspace", "control", "Repair workspace registration", "Repair one unreferenced legacy workspace registration, without attaching or switching any agent.", Some("RepairWorkspaceRequest"), "WorkspaceRepairResponse", AuthKind::Control),
     route("post", "/control/agents/{agent_id}/workspace/exit", "exitWorkspace", "control", "Exit workspace", "Return an agent to its default AgentHome workspace.", Some("ExitWorkspaceRequest"), AuthKind::Control),
     route("post", "/control/agents/{agent_id}/workspace/detach", "detachWorkspace", "control", "Detach workspace", "Detach a workspace binding by workspace id.", Some("DetachWorkspaceRequest"), AuthKind::Control),
@@ -547,6 +548,24 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
                 "required": false,
                 "description": "Active tasks default to 50; terminal tasks default to and are capped at 20.",
                 "schema": { "type": "integer", "minimum": 0 }
+            }),
+        ]);
+    }
+    if spec.operation_id == "listWorkspaces" {
+        parameters.extend([
+            json!({
+                "name": "agent",
+                "in": "query",
+                "required": false,
+                "description": "Exact agent ID whose bindings to list. Cannot be combined with all=true.",
+                "schema": { "type": "string", "minLength": 1 }
+            }),
+            json!({
+                "name": "all",
+                "in": "query",
+                "required": false,
+                "description": "Set to true to list the entire registry, including unbound workspaces, without an active workspace. Requires operator access and cannot be combined with agent.",
+                "schema": { "type": "boolean", "default": false }
             }),
         ]);
     }

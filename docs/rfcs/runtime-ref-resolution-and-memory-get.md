@@ -129,7 +129,7 @@ General rules:
 | Namespace | Example | Source of truth | Notes |
 | --- | --- | --- | --- |
 | `agent_memory:` | `agent_memory:self` | curated agent memory file | Agent-scoped durable memory, not runtime evidence. |
-| `workspace_profile:` | `workspace_profile:ws-holon` | workspace profile store | Workspace-scoped profile content. |
+| `workspace_profile:` | `workspace_profile:ws-holon` | Retired | Legacy refs parse for compatibility, but `MemoryGet` returns not found. Use `holon workspace list` to inspect the registry. |
 | `brief:` | `brief:brief_123` | semantic brief evidence | Only semantic user-facing delivery such as result or failure. Ordinary Ack is not a brief ref target. |
 | `tool_execution:` | `tool_execution:tool_123:stdout` | tool execution evidence | Supports selected command input/output subresources. |
 | `turn:` | `turn:turn_123` | turn record store | Returns bounded turn metadata and linked evidence refs, not raw transcript replay. |

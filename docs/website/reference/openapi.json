@@ -25917,6 +25917,55 @@
         ],
         "type": "string"
       },
+      "WorkspaceListResponse": {
+        "properties": {
+          "agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspaces": {
+            "items": {
+              "properties": {
+                "active": {
+                  "type": "boolean"
+                },
+                "repo_name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "workspace_alias": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "workspace_anchor": {
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "workspace_id",
+                "workspace_anchor",
+                "active"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "workspaces"
+        ],
+        "title": "WorkspaceListResponse",
+        "type": "object"
+      },
       "WorkspaceProjectionKind": {
         "enum": [
           "canonical_root",
@@ -35533,6 +35582,75 @@
         "summary": "Remove template",
         "tags": [
           "templates"
+        ]
+      }
+    },
+    "/api/control/workspaces": {
+      "get": {
+        "description": "Read the caller's own workspace bindings, an explicitly selected agent's bindings, or the complete registry. A declared agent caller may only read its own bindings. Without a declared caller, select exactly one of agent or all=true.",
+        "operationId": "listWorkspaces",
+        "parameters": [
+          {
+            "description": "Exact agent ID whose bindings to list. Cannot be combined with all=true.",
+            "in": "query",
+            "name": "agent",
+            "required": false,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Set to true to list the entire registry, including unbound workspaces, without an active workspace. Requires operator access and cannot be combined with agent.",
+            "in": "query",
+            "name": "all",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceListResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List registered workspaces",
+        "tags": [
+          "control"
         ]
       }
     },
