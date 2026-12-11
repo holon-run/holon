@@ -353,7 +353,7 @@ describe("FileBrowserPanel explicit refresh", () => {
     try {
       await render({ initialFilePath: undefined, initialPath: "work-items/wi" });
       await openActions("fileBrowser.directoryActions");
-      await clickButton("fileBrowser.copyAbsolutePath");
+      await clickButton("fileBrowser.copyDirectoryAbsolutePath");
       expect(writeText).toHaveBeenCalledExactlyOnceWith("/roots/root-a/work-items/wi");
       expect(host.textContent).toContain("fileBrowser.pathCopied");
       expect(host.textContent).not.toContain("fileBrowser.download");

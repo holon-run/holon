@@ -839,7 +839,7 @@ function FileBrowserPanelView({ identity, agentId, workspaceId, executionRootId,
                 <button type="button" disabled={!selectedWebUrl} onClick={() => void copyBrowserValue("web", selectedWebUrl)}>{copiedValue === "web" ? t("fileBrowser.linkCopied") : t("fileBrowser.copyWebLink")}</button>
                 <button type="button" onClick={() => { setMenuOpen(false); void downloadSelectedFile(); }}>{t("fileBrowser.download")}</button>
               </> : null}
-              {(!previewVisible || split) ? <button type="button" disabled={loading || !listing?.absolutePath} onClick={() => void copyBrowserValue("directory", listing?.absolutePath)}>{copiedValue === "directory" ? t("fileBrowser.pathCopied") : t(split ? "fileBrowser.copyDirectoryAbsolutePath" : "fileBrowser.copyAbsolutePath")}</button> : null}
+              {(!previewVisible || split) ? <button type="button" disabled={loading || !listing?.absolutePath} onClick={() => void copyBrowserValue("directory", listing?.absolutePath)}>{copiedValue === "directory" ? t("fileBrowser.pathCopied") : t("fileBrowser.copyDirectoryAbsolutePath")}</button> : null}
               <button type="button" onClick={() => { setMenuOpen(false); void (viewMode === "preview" && selectedFile ? reloadFile() : loadDir(currentPath)); }}>{viewMode === "preview" && selectedFile ? t("fileBrowser.refreshFile") : t("fileBrowser.refreshDir")}</button>
             </FileBrowserPopover> : null}
           </div>
