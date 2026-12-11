@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 
-import { expect, test } from "./daemon-fixture";
+import { captureFailedPromptSends, createAgentReady, expect, test } from "./daemon-fixture";
 
 const MARKER = "real daemon persisted reload cache-first marker";
 const BUDDY_ID = "persisted-reload-buddy";
@@ -26,11 +26,9 @@ async function warmPersistentCache(page: Page, daemon: CacheDaemon): Promise<voi
       mode: "local", token,
     }));
   }, daemon.token);
-  const created = await daemon.api(`/control/agents/${BUDDY_ID}/create`, {
-    method: "POST",
-    body: JSON.stringify({ authority_class: "operator_instruction", template: null }),
+  await createAgentReady(daemon, BUDDY_ID, {
+    authority_class: "operator_instruction", template: null,
   });
-  expect(created.ok).toBe(true);
   await daemon.enqueue(MARKER);
   await page.goto(`${daemon.baseUrl}/agents/default/conversation`);
   await expect(page.locator(".message-list")).toContainText(MARKER);
@@ -103,7 +101,9 @@ async function expectReadonlyCache(page: Page): Promise<void> {
   await expect(page.getByText("Loading agent…", { exact: true })).toHaveCount(0);
   await expect(page.locator(".composer textarea")).toBeEnabled();
   await page.locator(".composer textarea").fill("Draft while real access is pending");
-  await expect(page.locator(".composer .send-button")).toBeDisabled();
+  // A cached summary for the confirmed subject keeps the composer usable; the
+  // send itself is the server's decision and is covered by the callers below.
+  await expect(page.locator(".composer .send-button")).toBeEnabled();
 }
 
 test("reload restores persisted roster and conversation before real bootstrap and access responses", async ({
@@ -111,6 +111,7 @@ test("reload restores persisted roster and conversation before real bootstrap an
 }, testInfo) => {
   const daemon = await daemonFactory({ webDist: "dist-e2e" });
   await warmPersistentCache(page, daemon);
+  const sends = await captureFailedPromptSends(page);
   const bootstrap = await holdRealResponse(page, BOOTSTRAP_URL);
   const identity = await holdRealResponse(page, IDENTITY_URL);
   const state = await holdRealResponse(page, STATE_URL);
@@ -125,6 +126,19 @@ test("reload restores persisted roster and conversation before real bootstrap an
     await expect.poll(() => identity.requests).toBeGreaterThan(0);
     await expect.poll(() => state.requests).toBeGreaterThan(0);
     expect([bootstrap.responses, identity.responses, state.responses]).toEqual([0, 0, 0]);
+    expect(readWrites).toEqual([]);
+    // The draft alone neither submits nor marks the conversation read.
+    expect(sends).toEqual([]);
+    // An explicit send from the cached preview is allowed and asks the server
+    // to decide for the pinned generation; the failure keeps the draft.
+    await page.locator(".composer .send-button").click();
+    await expect(page.locator(".composer-status[role='alert']")).toBeVisible();
+    expect(sends).toHaveLength(1);
+    expect(sends[0]).toMatchObject({
+      text: "Draft while real access is pending",
+      expected_incarnation: 1,
+    });
+    await expect(page.locator(".composer textarea")).toHaveValue("Draft while real access is pending");
     expect(readWrites).toEqual([]);
     await testInfo.attach("persisted-reload-preview", {
       body: JSON.stringify({
@@ -148,6 +162,9 @@ test("reload restores persisted roster and conversation before real bootstrap an
     await expect(page.locator(".composer textarea")).toHaveValue("Draft while real access is pending");
     await expect.poll(() => conversationStatus(page)).toBe("ready");
     await expect(page.locator(".message-list")).toContainText(MARKER);
+    // The failed send is not retried on its own after real admission arrives.
+    expect(sends).toHaveLength(1);
+    await expect(page.locator(".composer textarea")).toHaveValue("Draft while real access is pending");
   } finally {
     bootstrap.release();
     identity.release();
@@ -160,6 +177,7 @@ test("reload keeps private caches hidden until session confirmation even while b
 }) => {
   const daemon = await daemonFactory({ webDist: "dist-e2e" });
   await warmPersistentCache(page, daemon);
+  const sends = await captureFailedPromptSends(page);
   const session = await holdRealResponse(page, SESSION_URL);
   const bootstrap = await holdRealResponse(page, BOOTSTRAP_URL);
   const identity = await holdRealResponse(page, IDENTITY_URL);
@@ -176,6 +194,7 @@ test("reload keeps private caches hidden until session confirmation even while b
     expect(session.responses).toBe(0);
     expect(bootstrap.requests).toBe(0);
     expect(readWrites).toEqual([]);
+    expect(sends).toEqual([]);
 
     session.release();
     await expect.poll(() => session.responses).toBeGreaterThan(0);
@@ -185,6 +204,18 @@ test("reload keeps private caches hidden until session confirmation even while b
     await expect.poll(() => state.requests).toBeGreaterThan(0);
     expect([bootstrap.responses, identity.responses, state.responses]).toEqual([0, 0, 0]);
     expect(readWrites).toEqual([]);
+    // Confirmed admission revalidates in the background; the composer stays
+    // usable and a draft only sends when the operator explicitly submits it.
+    expect(sends).toEqual([]);
+    await page.locator(".composer .send-button").click();
+    await expect(page.locator(".composer-status[role='alert']")).toBeVisible();
+    expect(sends).toHaveLength(1);
+    expect(sends[0]).toMatchObject({
+      text: "Draft while real access is pending",
+      expected_incarnation: 1,
+    });
+    await expect(page.locator(".composer textarea")).toHaveValue("Draft while real access is pending");
+    expect(readWrites).toEqual([]);
 
     bootstrap.release();
     identity.release();
@@ -193,6 +224,8 @@ test("reload keeps private caches hidden until session confirmation even while b
     await expect(page.locator(".composer textarea")).toHaveValue("Draft while real access is pending");
     await expect.poll(() => conversationStatus(page)).toBe("ready");
     await expect(page.locator(".message-list")).toContainText(MARKER);
+    expect(sends).toHaveLength(1);
+    await expect(page.locator(".composer textarea")).toHaveValue("Draft while real access is pending");
   } finally {
     session.release();
     bootstrap.release();
