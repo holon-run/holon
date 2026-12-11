@@ -285,6 +285,7 @@ export function AgentPage({
   const userScrollIntentTimerRef = useRef<number | null>(null);
   const scheduledBottomScrollRef = useRef<number | null>(null);
   const positionedRequestRef = useRef<number | null>(null);
+  const positionedElementRef = useRef<HTMLElement | null>(null);
   const [positionedRequest, setPositionedRequest] = useState<number | null>(null);
   const location = conversation?.location;
   const locationRef = useRef(location);
@@ -535,24 +536,41 @@ export function AgentPage({
   }
 
   useLayoutEffect(() => {
-    const list = messageListRef.current;
-    if (!list) return;
+    const element = positionedElementRef.current;
+    if (element) delete element.dataset.locationTarget;
+    positionedElementRef.current = null;
     positionedRequestRef.current = null;
     setPositionedRequest(null);
-    for (const element of list.querySelectorAll<HTMLElement>("[data-location-target]")) {
-      delete element.dataset.locationTarget;
-    }
   }, [activeAgent.id, location?.requestId]);
 
   useLayoutEffect(() => {
     const list = messageListRef.current;
     const content = messageContentRef.current;
-    if (!list || !content || location?.kind !== "ready" || !location.anchor) return;
+    const anchor = location?.anchor;
+    if (!list || !content || location?.kind !== "ready" || !anchor) return;
     const position = () => {
-      if (positionedRequestRef.current === location.requestId) return;
-      const element = revealConversationAnchor(list, location.anchor!);
-      if (!element || !positionConversationAnchor(list, element)) return;
+      if (locationRef.current !== location || messageListRef.current !== list) return;
+      const previous = positionedElementRef.current;
+      if (previous && list.contains(previous) && previous.dataset.conversationAnchor === anchor) return;
+      if (previous) delete previous.dataset.locationTarget;
+      positionedElementRef.current = null;
+      const element = revealConversationAnchor(list, anchor);
+      if (!element) return;
+      const initial = positionedRequestRef.current !== location.requestId;
+      if (initial ? !positionConversationAnchor(list, element) : element.getBoundingClientRect().height <= 0) return;
       element.dataset.locationTarget = "true";
+      positionedElementRef.current = element;
+      if (!initial) {
+        // Detail hydration can replace the DOM node without changing its source
+        // or request. Keep the reading offset and restore lost, not moved, focus.
+        restoreReadingAnchor();
+        const { activeElement, body } = list.ownerDocument;
+        if (!activeElement?.isConnected || activeElement === body || activeElement === previous) {
+          element.tabIndex = -1;
+          element.focus({ preventScroll: true });
+        }
+        return;
+      }
       positionedRequestRef.current = location.requestId;
       setPositionedRequest(location.requestId);
       stickToBottomRef.current = false;
@@ -1050,7 +1068,7 @@ export function AgentPage({
               ) : null}
             </div>
           </div>
-          <div className="conversation-jump-anchor">
+          <div className={browsing ? "conversation-jump-anchor is-browsing" : "conversation-jump-anchor"}>
             {showJumpToLatest || browsing ? (
               <button type="button" className="conversation-jump" onClick={() => {
                 if (location || browsing) conversation?.onReturnToLatest?.();

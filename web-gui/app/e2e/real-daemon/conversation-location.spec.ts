@@ -17,6 +17,7 @@ interface ConversationDaemon {
 
 interface Turn {
   turn_id: string;
+  turn_index: number;
   inputs: Array<{ message_id: string }>;
   brief_ids: string[];
   execution: { kind: string; outcome?: string };
@@ -274,6 +275,13 @@ test("historical location pages both ways in one chat without consuming unread B
   const data = await seed(daemon);
   const readBefore = await json<ReadState>(daemon, "/agents/default/brief-read-state");
   expect(readBefore.unread_count).toBeGreaterThanOrEqual(3);
+  // The default agent can already have an initialization turn. Use the real
+  // history to prove when pagination should stop, not the size of our seed.
+  const history = await json<Summary>(daemon, "/agents/default/conversation?limit=30");
+  expect(history.coverage.has_older).toBe(false);
+  const historyIds = [...history.turns].sort((a, b) => a.turn_index - b.turn_index).map((turn) => turn.turn_id);
+  const seededIds = data.turns.map((turn) => turn.turn_id);
+  expect(historyIds.slice(-seededIds.length)).toEqual(seededIds);
   const readWrites: string[] = [];
   const directions: string[] = [];
   page.on("request", (request) => {
@@ -296,15 +304,25 @@ test("historical location pages both ways in one chat without consuming unread B
   await expectTarget(page, `input:${data.messages[1]}`);
   await expect.poll(() => turnIds(page)).toEqual([data.turns[1].turn_id]);
 
-  await page.getByRole("button", { name: /^(Load earlier|加载更早的消息)$/ }).click();
-  await expect.poll(() => turnIds(page)).toEqual(data.turns.slice(0, 2).map((turn) => turn.turn_id));
-  await page.getByRole("button", { name: /^(Load newer conversation|加载更新的会话)$/ }).click();
-  await expect.poll(() => turnIds(page)).toEqual(data.turns.map((turn) => turn.turn_id));
+  const earlier = page.getByRole("button", { name: /^(Load earlier|加载更早的消息)$/ });
+  const newer = page.getByRole("button", { name: /^(Load newer conversation|加载更新的会话)$/ });
+  await earlier.click();
+  await expect.poll(() => turnIds(page)).toEqual(seededIds.slice(0, 2));
+  await newer.click();
+  await expect.poll(() => turnIds(page)).toEqual(seededIds);
   expect(directions).toEqual(["before", "after"]);
-  expect(new Set(await turnIds(page)).size).toBe(3);
+  await expect(newer).toHaveCount(0);
+  const earlierCount = historyIds.length - seededIds.length;
+  for (let index = earlierCount - 1; index >= 0; index--) {
+    await earlier.click();
+    await expect.poll(() => turnIds(page)).toEqual(historyIds.slice(index));
+  }
+  expect(directions).toEqual(["before", "after", ...Array(earlierCount).fill("before")]);
+  expect(new Set(await turnIds(page)).size).toBe(historyIds.length);
+  await expect(page.locator(TARGET)).toHaveCount(1);
   await expect(page.locator(TARGET)).toHaveAttribute("data-conversation-anchor", `input:${data.messages[1]}`);
-  await expect(page.getByRole("button", { name: /^(Load earlier|加载更早的消息)$/ })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: /^(Load newer conversation|加载更新的会话)$/ })).toHaveCount(0);
+  await expect(earlier).toHaveCount(0);
+  await expect(newer).toHaveCount(0);
   const readAfter = await json<ReadState>(daemon, "/agents/default/brief-read-state");
   expect(readAfter.read_through_event_seq).toBe(readBefore.read_through_event_seq);
   expect(readAfter.unread_count).toBe(readBefore.unread_count);
