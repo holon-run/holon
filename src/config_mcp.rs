@@ -16,9 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub(super) async fn handle(command: ConfigConnectorCommands) -> Result<()> {
-    if super::cli_invocation_context()?.is_some() {
-        bail!("holon config connector is a local operator-only command");
-    }
+    // Validate explicit provenance without using it to gate local file access.
+    let _ = super::cli_invocation_context()?;
     let path = super::config_file_path();
     let home = path
         .parent()
