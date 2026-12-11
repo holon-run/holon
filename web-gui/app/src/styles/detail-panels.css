@@ -1111,6 +1111,20 @@
   background: var(--surface);
 }
 
+/* Keep the return action off the historical window's bottom paging control. */
+.conversation-jump-anchor.is-browsing {
+  display: flex;
+  justify-content: center;
+  flex-shrink: 0;
+  height: auto;
+  padding-block: 4px;
+}
+
+.conversation-jump-anchor.is-browsing>.conversation-jump {
+  position: static;
+  transform: none;
+}
+
 .conversation-turn:first-child {
   border-top: 0;
   margin-top: 0;

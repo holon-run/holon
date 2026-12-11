@@ -19,7 +19,7 @@ vi.mock("./ConversationTimeline", () => ({
       <section key={turn.turnId} data-conversation-anchor={`turn:${turn.turnId}`}>
         {turn.turnId === "located" ? <>
           <div data-conversation-anchor="input:earlier" />
-          <article data-conversation-anchor="brief:target" />
+          <article key={turn.revision} data-conversation-anchor="brief:target" />
         </> : <div data-conversation-anchor="input:next" />}
       </section>
     ))}</>
@@ -254,6 +254,29 @@ describe("AgentPage reading-position lifecycle", () => {
     expect(list.scrollTop).toBe(950);
     expect(target.getBoundingClientRect().top).toBe(250);
     expect(onRead).not.toHaveBeenCalled();
+  });
+
+  it("transfers the highlight and lost focus when hydration replaces the located node", async () => {
+    const conversation = bundle();
+    const list = await render(conversation);
+    const first = list.querySelector<HTMLElement>("[data-location-target]")!;
+    expect(document.activeElement).toBe(first);
+    await render({ ...conversation, model: model(2) });
+    const replacement = list.querySelector<HTMLElement>('[data-conversation-anchor="brief:target"]')!;
+    expect(replacement).not.toBe(first);
+    expect([...list.querySelectorAll("[data-location-target]")]).toEqual([replacement]);
+    expect(document.activeElement).toBe(replacement);
+    expect(replacement.getBoundingClientRect().top).toBe(250);
+  });
+
+  it("does not steal focus from the composer when hydration replaces the located node", async () => {
+    const conversation = bundle();
+    const list = await render(conversation);
+    const composer = host.querySelector<HTMLTextAreaElement>("textarea")!;
+    await act(async () => composer.focus());
+    await render({ ...conversation, model: model(2) });
+    expect(list.querySelector("[data-location-target]")?.getAttribute("data-conversation-anchor")).toBe("brief:target");
+    expect(document.activeElement).toBe(composer);
   });
 
   it("restores a fast scroll-triggered older page commit while user intent is active", async () => {
