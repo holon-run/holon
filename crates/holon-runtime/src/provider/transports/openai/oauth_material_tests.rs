@@ -120,7 +120,7 @@ async fn oauth_refresh_rejection_is_classified_and_safely_explained() {
         (
             reqwest::StatusCode::OK,
             json!({"refresh_token": "private-upstream-value"}),
-            ProviderFailureKind::Unknown,
+            ProviderFailureKind::Connection,
             "response",
         ),
     ] {
@@ -205,13 +205,25 @@ async fn oauth_refresh_rejection_is_classified_and_safely_explained() {
         );
         let classification = classify_provider_error(&error);
         assert_eq!(classification.kind, expected_kind, "{error:#}");
-        assert_eq!(classification.disposition, RetryDisposition::FailFast);
+        // A malformed refresh response is a transient refresh-time transport
+        // condition: retryable, while rejected credentials stay fail-fast.
+        let transient = expected_kind == ProviderFailureKind::Connection;
+        let expected_disposition = if transient {
+            RetryDisposition::Retryable
+        } else {
+            RetryDisposition::FailFast
+        };
+        assert_eq!(classification.disposition, expected_disposition);
         assert_eq!(
             crate::provider::retry::provider_fallback_disposition(classification.kind),
-            crate::provider::ProviderFallbackDisposition::Immediate
+            if transient {
+                crate::provider::ProviderFallbackDisposition::Deferred
+            } else {
+                crate::provider::ProviderFallbackDisposition::Immediate
+            }
         );
         let descriptor = crate::runtime_error::describe_runtime_error(&error);
-        assert!(!descriptor.retryable);
+        assert_eq!(descriptor.retryable, transient);
         assert!(descriptor.operator_message.contains("openai-codex"));
         assert!(
             descriptor.operator_message.contains(reason),
@@ -223,9 +235,12 @@ async fn oauth_refresh_rejection_is_classified_and_safely_explained() {
         assert!(!descriptor
             .operator_message
             .contains("private-refresh-value"));
+        // Both rejected credentials and transient refresh conditions carry a
+        // kind-specific safe recovery hint; unknown/status-only failures do not.
         assert_eq!(
             descriptor.recovery_hint.is_some(),
             expected_kind == ProviderFailureKind::AuthError
+                || expected_kind == ProviderFailureKind::Connection
         );
         assert_eq!(
             load_credential_store_at(&store_path).unwrap().profiles
