@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
-  "revision": "models-dev-8134896cbe6226b484d0833b5b0de4313fcb1d2eb489368c4fcbd8570faabf89",
+  "revision": "models-dev-52ebbfcc4bd94f029517c195da9d5666531e51dd38395bb48d9d078bcff2cb5f",
   "upstream": {
     "source": "models.dev",
-    "revision": "8134896cbe6226b484d0833b5b0de4313fcb1d2eb489368c4fcbd8570faabf89",
-    "fetched_at": "2026-12-09T20:38:48.971694244+00:00",
-    "content_sha256": "8134896cbe6226b484d0833b5b0de4313fcb1d2eb489368c4fcbd8570faabf89",
-    "adapter_version": "0.64.0 (ad0919ff3)"
+    "revision": "52ebbfcc4bd94f029517c195da9d5666531e51dd38395bb48d9d078bcff2cb5f",
+    "fetched_at": "2026-12-12T00:52:58.557843665+00:00",
+    "content_sha256": "52ebbfcc4bd94f029517c195da9d5666531e51dd38395bb48d9d078bcff2cb5f",
+    "adapter_version": "0.64.0 (1fc6288f4)"
   },
   "models": [
     {
@@ -1176,27 +1176,6 @@
       "source": "remote_discovered"
     },
     {
-      "model_ref": "chutes/Qwen/Qwen3.5-397B-A17B-TEE",
-      "display_name": "Qwen3.5 397B A17B TEE",
-      "description": "Large open Qwen multimodal MoE for visual agents and long technical tasks",
-      "context_window_tokens": 262144,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 249036,
-      "default_max_output_tokens": 65536,
-      "max_output_tokens_upper_limit": 65536,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": true,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "source": "remote_discovered"
-    },
-    {
       "model_ref": "chutes/Qwen/Qwen3.6-27B-TEE",
       "display_name": "Qwen3.6 27B TEE",
       "description": "Qwen vision-language model for visual reasoning, documents, and agent tasks",
@@ -1401,48 +1380,6 @@
       "source": "remote_discovered"
     },
     {
-      "model_ref": "chutes/deepseek-ai/DeepSeek-V3.2-TEE",
-      "display_name": "DeepSeek V3.2 TEE",
-      "description": "DeepSeek chat model for instruction following, coding, and analysis",
-      "context_window_tokens": 131072,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 124518,
-      "default_max_output_tokens": 65536,
-      "max_output_tokens_upper_limit": 65536,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "source": "remote_discovered"
-    },
-    {
-      "model_ref": "chutes/deepseek-ai/DeepSeek-V4-Flash-0731-TEE",
-      "display_name": "DeepSeek V4 Flash 0731 TEE",
-      "description": "Official DeepSeek V4 Flash release with enhanced agentic capabilities and integrated DSpark speculative decoding",
-      "context_window_tokens": 1048576,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 996147,
-      "default_max_output_tokens": 131072,
-      "max_output_tokens_upper_limit": 131072,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "source": "remote_discovered"
-    },
-    {
       "model_ref": "chutes/deepseek-ai/DeepSeek-V4-Pro-0813",
       "display_name": "DeepSeek V4 Pro 0813",
       "description": "DeepSeek V4 Pro snapshot with million-token context and support for thinking and non-thinking modes",
@@ -1537,27 +1474,6 @@
       "source": "remote_discovered"
     },
     {
-      "model_ref": "chutes/moonshotai/Kimi-K2.6-TEE",
-      "display_name": "Kimi K2.6 TEE",
-      "description": "Multimodal Kimi workhorse for agent loops, coding tasks, and visual context",
-      "context_window_tokens": 262144,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 249036,
-      "default_max_output_tokens": 65535,
-      "max_output_tokens_upper_limit": 65535,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": true,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "source": "remote_discovered"
-    },
-    {
       "model_ref": "chutes/moonshotai/Kimi-K2.7-Code",
       "display_name": "Kimi K2.7 Code",
       "description": "Kimi coding model for software agents, refactors, and repository reasoning",
@@ -1628,7 +1544,7 @@
     {
       "model_ref": "chutes/thinkingmachines/Inkling-2-Mini-TEE",
       "display_name": "Inkling 2 Mini TEE",
-      "description": "Looped MoE reasoning model (26.4B total, 3.4B active) for agentic coding, vision, and knowledge work",
+      "description": "Looped MoE reasoning model (26.4B total, 5.4B active with looping) for agentic coding, vision, and knowledge work",
       "context_window_tokens": 262144,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": 249036,
@@ -3131,7 +3047,7 @@
     {
       "model_ref": "fireworks/accounts/fireworks/models/inkling-2-mini",
       "display_name": "Inkling 2 Mini",
-      "description": "Looped MoE reasoning model (26.4B total, 3.4B active) for agentic coding, vision, and knowledge work",
+      "description": "Looped MoE reasoning model (26.4B total, 5.4B active with looping) for agentic coding, vision, and knowledge work",
       "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": 996147,
@@ -3529,6 +3445,32 @@
       "source": "remote_discovered"
     },
     {
+      "model_ref": "fireworks/accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex-spot",
+      "display_name": "DeepSeek V4.1 Flash 1017 Flex Spot",
+      "description": "October 17 update of DeepSeek V4.1 Flash with improved reasoning, coding, agentic tasks, and visual understanding",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 384000,
+      "max_output_tokens_upper_limit": 384000,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "high",
+        "max"
+      ],
+      "source": "remote_discovered"
+    },
+    {
       "model_ref": "fireworks/accounts/fireworks/routers/deepseek-v4p1-flash-1017-spot",
       "display_name": "DeepSeek V4.1 Flash 1017 Spot",
       "description": "October 17 update of DeepSeek V4.1 Flash with improved reasoning, coding, agentic tasks, and visual understanding",
@@ -3607,6 +3549,32 @@
       "source": "remote_discovered"
     },
     {
+      "model_ref": "fireworks/accounts/fireworks/routers/deepseek-v4p1-flash-1017-us-spot",
+      "display_name": "DeepSeek V4.1 Flash 1017 Spot (US)",
+      "description": "October 17 update of DeepSeek V4.1 Flash with improved reasoning, coding, agentic tasks, and visual understanding",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 384000,
+      "max_output_tokens_upper_limit": 384000,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "high",
+        "max"
+      ],
+      "source": "remote_discovered"
+    },
+    {
       "model_ref": "fireworks/accounts/fireworks/routers/deepseek-v4p1-flash-spot",
       "display_name": "DeepSeek V4.1 Flash Spot",
       "description": "DeepSeek V4.1 Flash model for reasoning and agentic coding",
@@ -3653,6 +3621,59 @@
       },
       "reasoning_effort_options": [
         "low",
+        "high",
+        "max"
+      ],
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "fireworks/accounts/fireworks/routers/deepseek-v4p1-flash-us-spot",
+      "display_name": "DeepSeek V4.1 Flash Spot (US)",
+      "description": "DeepSeek V4.1 Flash model for reasoning and agentic coding",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 384000,
+      "max_output_tokens_upper_limit": 384000,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "high",
+        "max"
+      ],
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "fireworks/accounts/fireworks/routers/ember-1-spot",
+      "display_name": "Ember-1 Spot",
+      "description": "Specialized model from Fireworks built on Kimi K3, producing shorter reasoning traces with approximately 40% fewer tokens while maintaining comparable quality",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 131072,
+      "max_output_tokens_upper_limit": 131072,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "medium",
         "high",
         "max"
       ],
@@ -3711,8 +3732,86 @@
       "source": "remote_discovered"
     },
     {
+      "model_ref": "fireworks/accounts/fireworks/routers/glm-5p3-flash-flex-spot",
+      "display_name": "GLM 5.3 Flash Flex Spot",
+      "description": "Native multimodal GLM model for efficient coding and long-horizon agent tasks",
+      "context_window_tokens": 1048573,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996144,
+      "default_max_output_tokens": 131072,
+      "max_output_tokens_upper_limit": 131072,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "high",
+        "max"
+      ],
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "fireworks/accounts/fireworks/routers/glm-5p3-flash-spot",
+      "display_name": "GLM 5.3 Flash Spot",
+      "description": "Native multimodal GLM model for efficient coding and long-horizon agent tasks",
+      "context_window_tokens": 1048573,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996144,
+      "default_max_output_tokens": 131072,
+      "max_output_tokens_upper_limit": 131072,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "high",
+        "max"
+      ],
+      "source": "remote_discovered"
+    },
+    {
       "model_ref": "fireworks/accounts/fireworks/routers/glm-5p3-flash-us",
       "display_name": "GLM 5.3 Flash (US)",
+      "description": "Native multimodal GLM model for efficient coding and long-horizon agent tasks",
+      "context_window_tokens": 1048573,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996144,
+      "default_max_output_tokens": 131072,
+      "max_output_tokens_upper_limit": 131072,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "high",
+        "max"
+      ],
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "fireworks/accounts/fireworks/routers/glm-5p3-flash-us-spot",
+      "display_name": "GLM 5.3 Flash Spot (US)",
       "description": "Native multimodal GLM model for efficient coding and long-horizon agent tasks",
       "context_window_tokens": 1048573,
       "effective_context_window_percent": 95,
@@ -3841,6 +3940,32 @@
       "source": "remote_discovered"
     },
     {
+      "model_ref": "fireworks/accounts/fireworks/routers/glm-5p3-us-spot",
+      "display_name": "GLM 5.3 Spot (US)",
+      "description": "Flagship GLM model for long-horizon coding, agents, and complex project delivery",
+      "context_window_tokens": 1048573,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996144,
+      "default_max_output_tokens": 262144,
+      "max_output_tokens_upper_limit": 262144,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": false,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "high",
+        "max"
+      ],
+      "source": "remote_discovered"
+    },
+    {
       "model_ref": "fireworks/accounts/fireworks/routers/glm-fast-latest",
       "display_name": "GLM 5.3 Fast (Latest)",
       "description": "Flagship GLM model for long-horizon coding, agents, and complex project delivery",
@@ -3914,6 +4039,60 @@
       "reasoning_effort_options": [
         "low",
         "high",
+        "max"
+      ],
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "fireworks/accounts/fireworks/routers/hy4-flash-spot",
+      "display_name": "Hy4 flash Spot",
+      "description": "Tencent's lower-cost Hy4 tier for everyday agent and productivity tasks, with image understanding and a 1M-token context window.",
+      "context_window_tokens": 524288,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 498073,
+      "default_max_output_tokens": 65536,
+      "max_output_tokens_upper_limit": 65536,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "none",
+        "high"
+      ],
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "fireworks/accounts/fireworks/routers/inkling-2-mini-spot",
+      "display_name": "Inkling 2 Mini Spot",
+      "description": "Looped MoE reasoning model (26.4B total, 5.4B active with looping) for agentic coding, vision, and knowledge work",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 65536,
+      "max_output_tokens_upper_limit": 65536,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
         "max"
       ],
       "source": "remote_discovered"
@@ -4027,6 +4206,60 @@
       "source": "remote_discovered"
     },
     {
+      "model_ref": "fireworks/accounts/fireworks/routers/kimi-k3-us-spot",
+      "display_name": "Kimi K3 Spot (US)",
+      "description": "Multimodal Kimi model with 1M context and always-on thinking for long-horizon agent work",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 1048576,
+      "max_output_tokens_upper_limit": 1048576,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "medium",
+        "high",
+        "max"
+      ],
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "fireworks/accounts/fireworks/routers/kimi-k3p1-pro-spot",
+      "display_name": "Kimi K3.1 Pro Spot",
+      "description": "Multimodal Kimi model with a 1M-token context window and always-on reasoning, for coding, 3D creation and financial research",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 1048576,
+      "max_output_tokens_upper_limit": 1048576,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "medium",
+        "high",
+        "max"
+      ],
+      "source": "remote_discovered"
+    },
+    {
       "model_ref": "fireworks/accounts/fireworks/routers/kimi-k3p1-pro-ultrafast",
       "display_name": "Kimi K3.1 Pro Ultra-fast",
       "description": "Multimodal Kimi model with a 1M-token context window and always-on reasoning, for coding, 3D creation and financial research",
@@ -4056,6 +4289,33 @@
     {
       "model_ref": "fireworks/accounts/fireworks/routers/kimi-k3p1-pro-us",
       "display_name": "Kimi K3.1 Pro (US)",
+      "description": "Multimodal Kimi model with a 1M-token context window and always-on reasoning, for coding, 3D creation and financial research",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 1048576,
+      "max_output_tokens_upper_limit": 1048576,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "medium",
+        "high",
+        "max"
+      ],
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "fireworks/accounts/fireworks/routers/kimi-k3p1-pro-us-spot",
+      "display_name": "Kimi K3.1 Pro Spot (US)",
       "description": "Multimodal Kimi model with a 1M-token context window and always-on reasoning, for coding, 3D creation and financial research",
       "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
@@ -4134,6 +4394,80 @@
       "source": "remote_discovered"
     },
     {
+      "model_ref": "fireworks/accounts/fireworks/routers/muse-spark-open-spot",
+      "display_name": "Muse Spark Open Spot",
+      "description": "Muse Spark Open is an 816B total / 42B active open-weight multimodal reasoning model from Meta for coding and long-horizon agentic work, with 1M-token context.",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 131072,
+      "max_output_tokens_upper_limit": 131072,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "fireworks/accounts/fireworks/routers/nemotron-3-ultra-nvfp4-spot",
+      "display_name": "Nemotron 3 Ultra 550B A55B Spot",
+      "description": "Largest Nemotron 3 model for maximum open-weight reasoning and agent accuracy",
+      "context_window_tokens": 262144,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 249036,
+      "default_max_output_tokens": 128000,
+      "max_output_tokens_upper_limit": 128000,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": false,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "none",
+        "medium",
+        "high"
+      ],
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "fireworks/accounts/fireworks/routers/nemotron-lightning-3p5-30b-a3b-spot",
+      "display_name": "Nemotron 3.5 Lightning 30B A3B Spot",
+      "description": "Fast NVIDIA Nemotron MoE for reliable agentic tasks across enterprise workloads",
+      "context_window_tokens": 262144,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 249036,
+      "default_max_output_tokens": 262144,
+      "max_output_tokens_upper_limit": 262144,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": false,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "source": "remote_discovered"
+    },
+    {
       "model_ref": "fireworks/accounts/fireworks/routers/qwen-max-latest",
       "display_name": "Qwen Max Latest (Qwen3.8 Max)",
       "description": "2.4-trillion-parameter MoE flagship for coding, professional work, multimodal understanding, and long-horizon agentic workflows",
@@ -4156,6 +4490,33 @@
         "none",
         "low",
         "medium",
+        "xhigh"
+      ],
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "fireworks/accounts/fireworks/routers/qwen4-max-spot",
+      "display_name": "Qwen4 Max Spot",
+      "description": "Flagship multimodal model for coding, office productivity, frontend design, and complex agentic tasks",
+      "context_window_tokens": 262144,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 249036,
+      "default_max_output_tokens": 262144,
+      "max_output_tokens_upper_limit": 262144,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "none",
+        "low",
+        "high",
         "xhigh"
       ],
       "source": "remote_discovered"
@@ -7209,7 +7570,7 @@
     {
       "model_ref": "huggingface/thinkingmachines/Inkling-2-Mini",
       "display_name": "Inkling 2 Mini",
-      "description": "Looped MoE reasoning model (26.4B total, 3.4B active) for agentic coding, vision, and knowledge work",
+      "description": "Looped MoE reasoning model (26.4B total, 5.4B active with looping) for agentic coding, vision, and knowledge work",
       "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": 996147,
@@ -8978,6 +9339,27 @@
       "source": "remote_discovered"
     },
     {
+      "model_ref": "nearai/google/gemini-3.5-flash-lite",
+      "display_name": "Gemini 3.5 Flash Lite",
+      "description": "Fast Gemini model balancing multimodal reasoning, tool use, and cost",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 65536,
+      "max_output_tokens_upper_limit": 65536,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "source": "remote_discovered"
+    },
+    {
       "model_ref": "nearai/google/gemini-3.8-flash",
       "display_name": "Gemini 3.8 Flash",
       "description": "Google's most intelligent Flash model, engineered for long-horizon software engineering, autonomous agents, and complex enterprise workflows",
@@ -9174,60 +9556,6 @@
         "supports_reasoning": false,
         "interactive_exec": false
       },
-      "source": "remote_discovered"
-    },
-    {
-      "model_ref": "nearai/openai/gpt-5",
-      "display_name": "GPT-5",
-      "description": "Original GPT-5 workhorse for reasoning, coding, writing, and tool workflows",
-      "context_window_tokens": 400000,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 380000,
-      "default_max_output_tokens": 128000,
-      "max_output_tokens_upper_limit": 128000,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": true,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "reasoning_effort_options": [
-        "minimal",
-        "low",
-        "medium",
-        "high"
-      ],
-      "source": "remote_discovered"
-    },
-    {
-      "model_ref": "nearai/openai/gpt-5-mini",
-      "display_name": "GPT-5 Mini",
-      "description": "Small GPT-5 for responsive agents, coding help, and everyday automation",
-      "context_window_tokens": 400000,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 380000,
-      "default_max_output_tokens": 128000,
-      "max_output_tokens_upper_limit": 128000,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": true,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "reasoning_effort_options": [
-        "minimal",
-        "low",
-        "medium",
-        "high"
-      ],
       "source": "remote_discovered"
     },
     {
@@ -9682,32 +10010,6 @@
       "source": "remote_discovered"
     },
     {
-      "model_ref": "nearai/openai/o3",
-      "display_name": "o3",
-      "description": "Deliberate o-series reasoner for hard math, coding, and multi-step analysis",
-      "context_window_tokens": 200000,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 190000,
-      "default_max_output_tokens": 100000,
-      "max_output_tokens_upper_limit": 100000,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": true,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "reasoning_effort_options": [
-        "low",
-        "medium",
-        "high"
-      ],
-      "source": "remote_discovered"
-    },
-    {
       "model_ref": "nearai/openai/whisper-large-v3",
       "display_name": "Whisper Large v3",
       "description": "Speech transcription model for accurate audio-to-text and captioning workflows",
@@ -9922,9 +10224,9 @@
       "model_ref": "nvidia/google/google-paligemma",
       "display_name": "paligemma",
       "description": "Vision-language model for answering questions about images and text",
-      "context_window_tokens": 128000,
+      "context_window_tokens": 8192,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 121600,
+      "auto_compact_token_limit": 7782,
       "default_max_output_tokens": 8192,
       "max_output_tokens_upper_limit": 8192,
       "default_verbosity": null,
@@ -10464,6 +10766,35 @@
       },
       "reasoning_effort_options": [
         "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "nvidia/thinkingmachines/inkling-2-mini",
+      "display_name": "Inkling 2 Mini",
+      "description": "Looped MoE reasoning model (26.4B total, 5.4B active with looping) for agentic coding, vision, and knowledge work",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 65536,
+      "max_output_tokens_upper_limit": 65536,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": false,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
         "minimal",
         "low",
         "medium",
@@ -11436,6 +11767,34 @@
       "model_ref": "openai/gpt-6.2-sol-healthcare",
       "display_name": "GPT-6.2 Sol Healthcare",
       "description": "GPT-6.2 Sol paired with a harness tailored to clinical questions; its web search uses a dedicated index of medical sources.",
+      "context_window_tokens": 1050000,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 997500,
+      "default_max_output_tokens": 128000,
+      "max_output_tokens_upper_limit": 128000,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "openai/gpt-6.3-astra",
+      "display_name": "GPT-6.3 Astra",
+      "description": "OpenAI's flagship reasoning model for complex coding, visual design, research and professional work, with native audio understanding.",
       "context_window_tokens": 1050000,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": 997500,
@@ -12920,8 +13279,8 @@
       "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": 996147,
-      "default_max_output_tokens": 393216,
-      "max_output_tokens_upper_limit": 393216,
+      "default_max_output_tokens": 384000,
+      "max_output_tokens_upper_limit": 384000,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -15457,8 +15816,8 @@
       "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": 996147,
-      "default_max_output_tokens": 32768,
-      "max_output_tokens_upper_limit": 32768,
+      "default_max_output_tokens": 262144,
+      "max_output_tokens_upper_limit": 262144,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -15751,27 +16110,6 @@
       "source": "remote_discovered"
     },
     {
-      "model_ref": "openrouter/openai/gpt-5-image",
-      "display_name": "GPT-5 Image",
-      "description": "Image model for prompt-driven generation, editing, and visual design workflows",
-      "context_window_tokens": 400000,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 380000,
-      "default_max_output_tokens": 128000,
-      "max_output_tokens_upper_limit": 128000,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": true,
-        "image_generation": true,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "source": "remote_discovered"
-    },
-    {
       "model_ref": "openrouter/openai/gpt-5-mini",
       "display_name": "GPT-5 Mini",
       "description": "Small GPT-5 for responsive agents, coding help, and everyday automation",
@@ -15821,30 +16159,6 @@
         "minimal",
         "low",
         "medium",
-        "high"
-      ],
-      "source": "remote_discovered"
-    },
-    {
-      "model_ref": "openrouter/openai/gpt-5-pro",
-      "display_name": "GPT-5 Pro",
-      "description": "Higher-accuracy GPT-5 tier for tough analysis, coding reviews, and planning",
-      "context_window_tokens": 400000,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 380000,
-      "default_max_output_tokens": 128000,
-      "max_output_tokens_upper_limit": 128000,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": true,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "reasoning_effort_options": [
         "high"
       ],
       "source": "remote_discovered"
@@ -16969,48 +17283,6 @@
       "source": "remote_discovered"
     },
     {
-      "model_ref": "openrouter/openai/o3",
-      "display_name": "o3",
-      "description": "Deliberate o-series reasoner for hard math, coding, and multi-step analysis",
-      "context_window_tokens": 200000,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 190000,
-      "default_max_output_tokens": 100000,
-      "max_output_tokens_upper_limit": 100000,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": true,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "source": "remote_discovered"
-    },
-    {
-      "model_ref": "openrouter/openai/o3-pro",
-      "display_name": "o3-pro",
-      "description": "High-effort o3 tier for difficult technical reasoning and careful answers",
-      "context_window_tokens": 200000,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 190000,
-      "default_max_output_tokens": 100000,
-      "max_output_tokens_upper_limit": 100000,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": true,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "source": "remote_discovered"
-    },
-    {
       "model_ref": "openrouter/openrouter/auto",
       "display_name": "Auto Router",
       "description": "Image model for prompt-driven generation, editing, and visual design workflows",
@@ -17097,36 +17369,6 @@
     {
       "model_ref": "openrouter/particle-ai/particle-1",
       "display_name": "Particle-1",
-      "description": "Multimodal reasoning model for visual analysis, planning, and tool use",
-      "context_window_tokens": 1048576,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 996147,
-      "default_max_output_tokens": 131072,
-      "max_output_tokens_upper_limit": 131072,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": true,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "reasoning_effort_options": [
-        "none",
-        "minimal",
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max"
-      ],
-      "source": "remote_discovered"
-    },
-    {
-      "model_ref": "openrouter/particle-ai/particle-1:free",
-      "display_name": "Particle-1 (free)",
       "description": "Multimodal reasoning model for visual analysis, planning, and tool use",
       "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
@@ -17635,8 +17877,8 @@
       "context_window_tokens": 262144,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": 249036,
-      "default_max_output_tokens": 32768,
-      "max_output_tokens_upper_limit": 32768,
+      "default_max_output_tokens": 16384,
+      "max_output_tokens_upper_limit": 16384,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -17803,8 +18045,8 @@
       "context_window_tokens": 262144,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": 249036,
-      "default_max_output_tokens": 65536,
-      "max_output_tokens_upper_limit": 65536,
+      "default_max_output_tokens": 81920,
+      "max_output_tokens_upper_limit": 81920,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -18102,8 +18344,8 @@
       "context_window_tokens": 1024000,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": 972800,
-      "default_max_output_tokens": 131072,
-      "max_output_tokens_upper_limit": 131072,
+      "default_max_output_tokens": 65536,
+      "max_output_tokens_upper_limit": 65536,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -18729,8 +18971,8 @@
       "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": 996147,
-      "default_max_output_tokens": 65536,
-      "max_output_tokens_upper_limit": 65536,
+      "default_max_output_tokens": 64000,
+      "max_output_tokens_upper_limit": 64000,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -18811,32 +19053,6 @@
         "supports_reasoning": false,
         "interactive_exec": false
       },
-      "source": "remote_discovered"
-    },
-    {
-      "model_ref": "openrouter/tencent/hy3",
-      "display_name": "Hy3",
-      "description": "Tencent Hy reasoning model for coding, instruction following, and agent tasks",
-      "context_window_tokens": 262144,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 249036,
-      "default_max_output_tokens": 128000,
-      "max_output_tokens_upper_limit": 128000,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "reasoning_effort_options": [
-        "none",
-        "low",
-        "high"
-      ],
       "source": "remote_discovered"
     },
     {
@@ -20560,8 +20776,8 @@
       "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": 996147,
-      "default_max_output_tokens": 131072,
-      "max_output_tokens_upper_limit": 131072,
+      "default_max_output_tokens": 943718,
+      "max_output_tokens_upper_limit": 943718,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -20603,7 +20819,7 @@
     {
       "model_ref": "stepfun/step-3.5-flash",
       "display_name": "Step 3.5 Flash",
-      "description": "StepFun flash lane for quick multimodal reasoning and coding assistance",
+      "description": "StepFun flash lane for quick reasoning and coding assistance",
       "context_window_tokens": 256000,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": 243200,
@@ -20628,7 +20844,7 @@
     {
       "model_ref": "stepfun/step-3.5-flash-2603",
       "display_name": "Step 3.5 Flash 2603",
-      "description": "StepFun flash model for efficient multimodal reasoning, coding, and tool use",
+      "description": "StepFun flash model for efficient reasoning, coding, and tool use",
       "context_window_tokens": 256000,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": 243200,
@@ -20974,31 +21190,6 @@
       "source": "remote_discovered"
     },
     {
-      "model_ref": "together/deepseek-ai/DeepSeek-V4-Pro-0813",
-      "display_name": "DeepSeek V4 Pro 0813",
-      "description": "DeepSeek V4 Pro snapshot with million-token context and support for thinking and non-thinking modes",
-      "context_window_tokens": 1048576,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 996147,
-      "default_max_output_tokens": 384000,
-      "max_output_tokens_upper_limit": 384000,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "reasoning_effort_options": [
-        "high",
-        "max"
-      ],
-      "source": "remote_discovered"
-    },
-    {
       "model_ref": "together/deepseek-ai/DeepSeek-V4.1-Flash",
       "display_name": "DeepSeek V4.1 Flash",
       "description": "DeepSeek V4.1 Flash model for reasoning and agentic coding",
@@ -21055,6 +21246,33 @@
     {
       "model_ref": "together/deepseek-ai/DeepSeek-V4.1-Flash-1017-fast",
       "display_name": "DeepSeek V4.1 Flash 1017 Fast",
+      "description": "October 17 update of DeepSeek V4.1 Flash with improved reasoning, coding, agentic tasks, and visual understanding",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 384000,
+      "max_output_tokens_upper_limit": 384000,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "none",
+        "low",
+        "high",
+        "max"
+      ],
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "together/deepseek-ai/DeepSeek-V4.1-Flash-1017-spot",
+      "display_name": "DeepSeek V4.1 Flash 1017 Spot",
       "description": "October 17 update of DeepSeek V4.1 Flash with improved reasoning, coding, agentic tasks, and visual understanding",
       "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
@@ -21238,32 +21456,6 @@
       "source": "remote_discovered"
     },
     {
-      "model_ref": "together/openai/gpt-oss-120b",
-      "display_name": "GPT OSS 120B",
-      "description": "Open GPT reasoning model for self-hosted agents and controllable deployments",
-      "context_window_tokens": 131072,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 124518,
-      "default_max_output_tokens": 131072,
-      "max_output_tokens_upper_limit": 131072,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "reasoning_effort_options": [
-        "low",
-        "medium",
-        "high"
-      ],
-      "source": "remote_discovered"
-    },
-    {
       "model_ref": "together/reflection/Beam-1.0-501B-A23B",
       "display_name": "Beam 1.0 501B A23B",
       "description": "Sparse mixture-of-experts reasoning model with 23B active parameters for coding and agentic workflows",
@@ -21363,36 +21555,6 @@
       "reasoning_effort_options": [
         "none",
         "high"
-      ],
-      "source": "remote_discovered"
-    },
-    {
-      "model_ref": "together/thinkingmachines/Inkling",
-      "display_name": "Inkling",
-      "description": "Multimodal MoE reasoning model (975B total, 41B active) for text, image, and audio",
-      "context_window_tokens": 524288,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 498073,
-      "default_max_output_tokens": 131072,
-      "max_output_tokens_upper_limit": 131072,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": true,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "reasoning_effort_options": [
-        "none",
-        "minimal",
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max"
       ],
       "source": "remote_discovered"
     },
@@ -22932,7 +23094,7 @@
     {
       "model_ref": "venice/inkling-2-mini",
       "display_name": "Inkling 2 Mini",
-      "description": "Looped MoE reasoning model (26.4B total, 3.4B active) for agentic coding, vision, and knowledge work",
+      "description": "Looped MoE reasoning model (26.4B total, 5.4B active with looping) for agentic coding, vision, and knowledge work",
       "context_window_tokens": 524288,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": 498073,
@@ -25485,10 +25647,10 @@
     {
       "model_ref": "xai/grok-imagine-video",
       "display_name": "Grok Imagine Video",
-      "description": "Image model for prompt-driven generation, editing, and visual design workflows",
-      "context_window_tokens": 1024,
+      "description": "Video model for text-to-video, image-to-video, video editing and extension with native synchronized audio",
+      "context_window_tokens": null,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 972,
+      "auto_compact_token_limit": null,
       "default_max_output_tokens": null,
       "max_output_tokens_upper_limit": null,
       "default_verbosity": null,

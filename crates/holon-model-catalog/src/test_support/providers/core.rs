@@ -35,7 +35,11 @@ fn codex_62_models_keep_reviewed_defaults_separate_from_api_limits() {
         BuiltInModelCatalog::from_legacy_definitions(),
         BuiltInModelCatalog::new(),
     ] {
-        for (model, context) in [("gpt-6.2-sol", 500_000), ("gpt-6.2-astra", 272_000)] {
+        for (model, context) in [
+            ("gpt-6.2-sol", 500_000),
+            ("gpt-6.2-astra", 272_000),
+            ("gpt-6.3-astra", 272_000),
+        ] {
             let codex = catalog
                 .get(&ModelRef::new(ProviderId::openai_codex(), model))
                 .unwrap();
@@ -56,7 +60,7 @@ fn codex_62_models_keep_reviewed_defaults_separate_from_api_limits() {
         assert_eq!(sol.context_window_tokens, Some(500_000));
     }
     let catalog = BuiltInModelCatalog::new();
-    for model in ["gpt-6.2-sol", "gpt-6.2-astra"] {
+    for model in ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"] {
         let api = catalog
             .get(&ModelRef::new(ProviderId::openai(), model))
             .unwrap();
@@ -381,6 +385,7 @@ pub(super) fn entries() -> Vec<BuiltInModelMetadata> {
         codex_reviewed_model("gpt-daybreak-red-latest", "Daybreak Red (Codex)", 372_000),
         codex_reviewed_model("gpt-6.2-sol", "GPT-6.2-Sol (Codex)", 500_000),
         codex_reviewed_model("gpt-6.2-astra", "GPT-6.2-Astra (Codex)", 272_000),
+        codex_reviewed_model("gpt-6.3-astra", "GPT-6.3-Astra (Codex)", 272_000),
         BuiltInModelMetadata {
             advertised_metadata: None,
             model_ref: ModelRef::new(ProviderId::openai(), "gpt-image-2"),

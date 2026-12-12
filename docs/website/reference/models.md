@@ -7,7 +7,7 @@ generated: auto-generated from holon source — do not edit directly
 # Supported Models
 
 Holon includes built-in configuration for **40 provider accounts**
-across **54 endpoints** and **432 models**.
+across **54 endpoints** and **433 models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -298,6 +298,7 @@ and capabilities.
 | `openai` | `gpt-6.1-terra` | `openai/gpt-6.1-terra` | 1050000 | 128000 | ✅ | ✅ |
 | `openai` | `gpt-6.2-astra` | `openai/gpt-6.2-astra` | 1050000 | 128000 | ✅ | ✅ |
 | `openai` | `gpt-6.2-sol` | `openai/gpt-6.2-sol` | 1050000 | 128000 | ✅ | ✅ |
+| `openai` | `gpt-6.3-astra` | `openai/gpt-6.3-astra` | 1050000 | 128000 | ✅ | ✅ |
 | `openai` | `gpt-daybreak-blue-latest` | `openai/gpt-daybreak-blue-latest` | 1050000 | 128000 | ✅ | ✅ |
 | `openai` | `gpt-daybreak-red-latest` | `openai/gpt-daybreak-red-latest` | 400000 | 128000 | ✅ | ✅ |
 | `openai` | `gpt-image-2` | `openai/gpt-image-2` | — | — | — | — |
@@ -313,6 +314,7 @@ and capabilities.
 | `openai-codex` | `gpt-6.1-terra` | `openai-codex/gpt-6.1-terra` | 500000 | — | ✅ | ✅ |
 | `openai-codex` | `gpt-6.2-astra` | `openai-codex/gpt-6.2-astra` | 272000 | — | ✅ | ✅ |
 | `openai-codex` | `gpt-6.2-sol` | `openai-codex/gpt-6.2-sol` | 500000 | — | ✅ | ✅ |
+| `openai-codex` | `gpt-6.3-astra` | `openai-codex/gpt-6.3-astra` | 272000 | — | ✅ | ✅ |
 | `openai-codex` | `gpt-daybreak-blue-latest` | `openai-codex/gpt-daybreak-blue-latest` | 272000 | — | ✅ | ✅ |
 | `openai-codex` | `gpt-daybreak-red-latest` | `openai-codex/gpt-daybreak-red-latest` | 372000 | — | ✅ | ✅ |
 <!-- opencode-go membership, limits, and capabilities are derived at runtime from the official https://opencode.ai/inference/go/v1/models listing; the static table below intentionally carries no OpenCode Go model rows. Translated text routes exist only for reviewed (model, endpoint) pairs. -->

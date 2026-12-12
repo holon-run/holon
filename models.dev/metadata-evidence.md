@@ -5,6 +5,29 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-12
+
+Pinned payload: SHA-256
+`52ebbfcc4bd94f029517c195da9d5666531e51dd38395bb48d9d078bcff2cb5f`,
+6,927,287 bytes, sampled December 11, 2026 20:31 UTC, against main
+`1fc6288f4`. Pinned refresh (with `--supplement-path`): 11 drafted / 60
+retained / 1 removed / 139 deferred.
+
+Adopted: `openai/gpt-6.3-astra` adds two routes — `openai@default`
+(API context 1050000) and `openai-codex@default` (Codex-bundle default
+context 272000, conservative per the astra pattern). Both metadata
+ledger entries carry reviewed facts only from the official OpenAI index
+and Codex `models.json`; no experimental maximums were recorded. Coverage
+gate re-passed at 579 routes (577 + 2), stale=0.
+
+Declined metadata signals: the ten repeat drafted candidates carry no new
+official listing evidence; `openai/gpt-realtime-2.1` MissingUpstream
+removal rejected a fifth time (OpenAI index re-verified this cycle still
+lists GPT-Realtime-2.1 and 2.1 mini). Retained model-field drift written
+by the pinned refresh (kimi/gemini/qwen descriptions and capacities,
+volcengine plan rows) was again reverted to HEAD per the standing
+decline decisions.
+
 ## Incremental review: 2026-12-11
 
 Pinned payload: SHA-256
