@@ -146,6 +146,7 @@ export interface components {
                         /** Format: uint64 */
                         binding_generation: number;
                         binding_id: string;
+                        entity_key?: string | null;
                         entry: {
                             entry_id: string;
                             /** Format: uint64 */
@@ -156,6 +157,7 @@ export interface components {
                         group_key?: string | null;
                         /** Format: date-time */
                         occurred_at: string;
+                        operation_key?: string | null;
                         owner_agent_id: string;
                         /** Format: uint64 */
                         payload_size: number;
@@ -224,6 +226,7 @@ export interface components {
                 /** Format: uint64 */
                 binding_generation: number;
                 binding_id: string;
+                entity_key?: string | null;
                 entry: {
                     entry_id: string;
                     /** Format: uint64 */
@@ -234,6 +237,7 @@ export interface components {
                 group_key?: string | null;
                 /** Format: date-time */
                 occurred_at: string;
+                operation_key?: string | null;
                 owner_agent_id: string;
                 /** Format: uint64 */
                 payload_size: number;
@@ -274,6 +278,7 @@ export interface components {
                     /** Format: uint64 */
                     binding_generation: number;
                     binding_id: string;
+                    entity_key?: string | null;
                     entry: {
                         entry_id: string;
                         /** Format: uint64 */
@@ -284,6 +289,7 @@ export interface components {
                     group_key?: string | null;
                     /** Format: date-time */
                     occurred_at: string;
+                    operation_key?: string | null;
                     owner_agent_id: string;
                     /** Format: uint64 */
                     payload_size: number;

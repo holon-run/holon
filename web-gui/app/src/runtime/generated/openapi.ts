@@ -1625,6 +1625,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/agents/{agent_id}/inbox/lookup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Look up inbox deliveries by business key
+         * @description Requires exactly one of entity_key and operation_key. Returns read-only metadata in ascending position order, including acknowledged deliveries. A miss does not establish that an operation was never processed.
+         */
+        get: operations["lookupInboxBusinessKey"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/agents/{agent_id}/inbox/status": {
         parameters: {
             query?: never;
@@ -7708,6 +7728,7 @@ export interface components {
                         /** Format: uint64 */
                         binding_generation: number;
                         binding_id: string;
+                        entity_key?: string | null;
                         entry: {
                             entry_id: string;
                             /** Format: uint64 */
@@ -7718,6 +7739,7 @@ export interface components {
                         group_key?: string | null;
                         /** Format: date-time */
                         occurred_at: string;
+                        operation_key?: string | null;
                         owner_agent_id: string;
                         /** Format: uint64 */
                         payload_size: number;
@@ -7778,14 +7800,15 @@ export interface components {
             /** Format: date-time */
             wake_window_started_at?: string | null;
         };
-        /** InboxEntryDetail */
-        InboxEntryDetail: {
-            metadata: {
+        /** BusinessKeyPage */
+        InboxBusinessKeyPage: {
+            entries: {
                 /** Format: date-time */
                 acked_at?: string | null;
                 /** Format: uint64 */
                 binding_generation: number;
                 binding_id: string;
+                entity_key?: string | null;
                 entry: {
                     entry_id: string;
                     /** Format: uint64 */
@@ -7796,6 +7819,49 @@ export interface components {
                 group_key?: string | null;
                 /** Format: date-time */
                 occurred_at: string;
+                operation_key?: string | null;
+                owner_agent_id: string;
+                /** Format: uint64 */
+                payload_size: number;
+                provenance: unknown;
+                /** Format: date-time */
+                received_at: string;
+                source: string;
+                subject?: string | null;
+                summary: string;
+                /** @enum {string} */
+                wake_class: "immediate" | "windowed" | "record_only";
+            }[];
+            has_more: boolean;
+            /** Format: uint64 */
+            next_after_position: number;
+            /**
+             * Format: uint64
+             * @description Earlier deliveries can have been pruned; a miss is not durable proof
+             *      that an event was never delivered or processed.
+             */
+            retained_floor_position: number;
+        };
+        /** InboxEntryDetail */
+        InboxEntryDetail: {
+            metadata: {
+                /** Format: date-time */
+                acked_at?: string | null;
+                /** Format: uint64 */
+                binding_generation: number;
+                binding_id: string;
+                entity_key?: string | null;
+                entry: {
+                    entry_id: string;
+                    /** Format: uint64 */
+                    position: number;
+                };
+                event_name: string;
+                external_event_id?: string | null;
+                group_key?: string | null;
+                /** Format: date-time */
+                occurred_at: string;
+                operation_key?: string | null;
                 owner_agent_id: string;
                 /** Format: uint64 */
                 payload_size: number;
@@ -7947,6 +8013,7 @@ export interface components {
                     /** Format: uint64 */
                     binding_generation: number;
                     binding_id: string;
+                    entity_key?: string | null;
                     entry: {
                         entry_id: string;
                         /** Format: uint64 */
@@ -7957,6 +8024,7 @@ export interface components {
                     group_key?: string | null;
                     /** Format: date-time */
                     occurred_at: string;
+                    operation_key?: string | null;
                     owner_agent_id: string;
                     /** Format: uint64 */
                     payload_size: number;
@@ -14920,6 +14988,65 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["InboxEntryDetail"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    lookupInboxBusinessKey: {
+        parameters: {
+            query?: {
+                entity_key?: string;
+                operation_key?: string;
+                /** @description Exclusive position. Defaults to the current retained floor. */
+                after_position?: number;
+                limit?: number;
+            };
+            header?: {
+                /** @description Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxBusinessKeyPage"];
+                };
+            };
+            /** @description gap_detected (includes retained_floor_position): the cursor is below the retained floor. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             /** @description Client error JSON response. */
