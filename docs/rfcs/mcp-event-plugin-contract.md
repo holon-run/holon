@@ -201,7 +201,17 @@ authentication failure, respectively. These hints are not a general plugin
 error protocol or observed HTTP status. Errors that only describe a cause in
 free text, or have an unrecognized category, show `unknown cause`. A local
 transport or decode failure has no JSON-RPC code. The summary never includes raw
-plugin error text or data. These diagnostics do not affect retries or backoff.
+plugin error text or data.
+
+On `events/poll` over stdio, a validated `GET_UPDATES_CONFLICT` in a `-32000`
+response is retryable without reconnecting. Holon marks the subscription
+`degraded`, retains the client and checkpoint, and does not commit a page or
+wake the agent. For the nth consecutive conflict (starting at 1), it waits a
+random duration in `[B, min(C, B × 2ⁿ)]`, where `B` is the larger of the minimum
+poll interval and one second, and `C` is the larger of `B` and 60 seconds. The
+wait is interruptible by cancellation. Committing the next successful page,
+even an empty one, clears the error and resets conflict backoff. Other errors,
+including actual transport disconnects, retain the existing retry behavior.
 
 ### 2. Optional Plugin Hints (`_meta` -> Wake Gate & Lifecycle)
 
