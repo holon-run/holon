@@ -590,6 +590,45 @@ When structured subscriptions are enabled in Phase 2:
   `webhook` challenge verification succeeds on a dedicated MCP Events webhook
   route (separate from `/api/callbacks/wake/{token}`).
 
+#### Business identity and delivery identity
+
+The authenticated event plugin can supply optional `entityKey` and
+`operationKey` beside `eventId`. An entity key identifies the object:
+`v1:<provider>:<instance>:<scope>:<kind>:<id>`. An operation key identifies one
+change to that object and appends `:<action>:<revision>` to its exact entity
+key. Each key is at most 512 encoded bytes. Encode UTF-8 bytes outside ASCII
+letters, digits and `-._~` using uppercase `%HH`. Neither key may contain
+credentials. Unknown versions, noncanonical encoding and overlong keys are
+treated as absent. An operation requires a valid, matching entity. Never infer
+a key from the payload text, arrival time, delivery ID or subscription.
+
+The plugin is responsible for a trustworthy source mapping. For example,
+`v1:github:github.com:42:pr:7:opened:1` can identify the initial opening of PR 7
+from either a webhook or a compensating poll. `42` is the immutable repository
+ID. An edit without a reliable revision can carry an entity key only. Neither
+key grants access. The delivery fence `(binding_id, binding_generation,
+external_event_id)` still controls intake deduplication; business keys never
+discard another subscription's copy, change wakes, or link acknowledgments.
+
+The built-in Holon webhook accepts opaque payloads; a matching field in its
+body or a `group_key` never supplies a business key. The currently pinned MCP
+decoder drops the optional top-level fields on both poll and push, so events
+from those live paths still arrive without business keys. Synthetic plugin
+intake fixtures exercise the ledger and lookup contract independently of
+that decoder.
+
+Use `holon inbox lookup --entity-key KEY` or `--operation-key KEY` (HTTP
+`GET /control/agents/{agent_id}/inbox/lookup` with one `entity_key` or
+`operation_key` query parameter) to look up retained deliveries in the
+authorized inbox. This metadata-only read includes source, position and
+`acked_at` and never acknowledges entries. Pages are ordered by position; use
+`next_after_position` as the exclusive cursor. If omitted, the cursor starts
+at the retained floor. An explicit cursor below the floor reports a gap;
+neither an empty result nor an acknowledgment proves that a side effect
+occurred. When the source mapping is trusted, consumers can use the
+[idempotent consumer example](../../examples/inbox-idempotent-consumer/) to
+record a local side effect atomically with the operation key.
+
 ---
 
 ## Retention, Backpressure, and Failure Visibility

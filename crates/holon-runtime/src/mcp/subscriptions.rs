@@ -1113,6 +1113,7 @@ async fn commit_mcp_items(
                 .iter()
                 .map(|ev| IncomingEvent {
                     external_event_id: ev.external_event_id.as_deref(),
+                    business_keys: Default::default(),
                     source: &ev.source,
                     event_name: &ev.event_name,
                     subject: ev.subject.as_deref(),

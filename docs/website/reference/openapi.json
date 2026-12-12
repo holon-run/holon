@@ -14671,6 +14671,12 @@
                         "binding_id": {
                           "type": "string"
                         },
+                        "entity_key": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
                         "entry": {
                           "properties": {
                             "entry_id": {
@@ -14706,6 +14712,12 @@
                         "occurred_at": {
                           "format": "date-time",
                           "type": "string"
+                        },
+                        "operation_key": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
                         },
                         "owner_agent_id": {
                           "type": "string"
@@ -14940,6 +14952,150 @@
         "title": "AgentStatus",
         "type": "object"
       },
+      "InboxBusinessKeyPage": {
+        "properties": {
+          "entries": {
+            "items": {
+              "properties": {
+                "acked_at": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "binding_generation": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "binding_id": {
+                  "type": "string"
+                },
+                "entity_key": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "entry": {
+                  "properties": {
+                    "entry_id": {
+                      "type": "string"
+                    },
+                    "position": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "entry_id",
+                    "position"
+                  ],
+                  "type": "object"
+                },
+                "event_name": {
+                  "type": "string"
+                },
+                "external_event_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "group_key": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "occurred_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "operation_key": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "owner_agent_id": {
+                  "type": "string"
+                },
+                "payload_size": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provenance": true,
+                "received_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "subject": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "summary": {
+                  "type": "string"
+                },
+                "wake_class": {
+                  "enum": [
+                    "immediate",
+                    "windowed",
+                    "record_only"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "owner_agent_id",
+                "entry",
+                "binding_id",
+                "binding_generation",
+                "source",
+                "event_name",
+                "wake_class",
+                "summary",
+                "payload_size",
+                "provenance",
+                "occurred_at",
+                "received_at"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_after_position": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retained_floor_position": {
+            "description": "Earlier deliveries can have been pruned; a miss is not durable proof\n that an event was never delivered or processed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "entries",
+          "next_after_position",
+          "has_more",
+          "retained_floor_position"
+        ],
+        "title": "BusinessKeyPage",
+        "type": "object"
+      },
       "InboxEntryDetail": {
         "properties": {
           "metadata": {
@@ -14958,6 +15114,12 @@
               },
               "binding_id": {
                 "type": "string"
+              },
+              "entity_key": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "entry": {
                 "properties": {
@@ -14994,6 +15156,12 @@
               "occurred_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "operation_key": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "owner_agent_id": {
                 "type": "string"
@@ -15559,6 +15727,12 @@
                     "binding_id": {
                       "type": "string"
                     },
+                    "entity_key": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
                     "entry": {
                       "properties": {
                         "entry_id": {
@@ -15594,6 +15768,12 @@
                     "occurred_at": {
                       "format": "date-time",
                       "type": "string"
+                    },
+                    "operation_key": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     },
                     "owner_agent_id": {
                       "type": "string"
@@ -32370,6 +32550,118 @@
           }
         ],
         "summary": "Get inbox entry",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/inbox/lookup": {
+      "get": {
+        "description": "Requires exactly one of entity_key and operation_key. Returns read-only metadata in ascending position order, including acknowledged deliveries. A miss does not establish that an operation was never processed.",
+        "operationId": "lookupInboxBusinessKey",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "entity_key",
+            "schema": {
+              "maxLength": 512,
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "operation_key",
+            "schema": {
+              "maxLength": 512,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exclusive position. Defaults to the current retained floor.",
+            "in": "query",
+            "name": "after_position",
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required.",
+            "in": "header",
+            "name": "x-holon-caller-agent-id",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxBusinessKeyPage"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "gap_detected (includes retained_floor_position): the cursor is below the retained floor."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Look up inbox deliveries by business key",
         "tags": [
           "control"
         ]

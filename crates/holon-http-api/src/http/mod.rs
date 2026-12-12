@@ -721,6 +721,10 @@ pub fn router(state: AppState) -> Router {
             "/control/agents/{agent_id}/inbox/entries/{entry_id}",
             get(inbox::entry_detail),
         )
+        .route(
+            "/control/agents/{agent_id}/inbox/lookup",
+            get(inbox::lookup),
+        )
         .route("/control/agents/{agent_id}/inbox/ack", post(inbox::ack))
         .route(
             "/control/agents/{agent_id}/inbox/webhooks",

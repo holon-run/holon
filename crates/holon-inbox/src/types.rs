@@ -257,6 +257,7 @@ pub struct BindingScope<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct IncomingEvent<'a> {
     pub external_event_id: Option<&'a str>,
+    pub business_keys: crate::BusinessKeys<'a>,
     pub source: &'a str,
     pub event_name: &'a str,
     pub subject: Option<&'a str>,
@@ -301,6 +302,10 @@ pub struct InboxEntry {
     pub binding_id: String,
     pub binding_generation: u64,
     pub external_event_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entity_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_key: Option<String>,
     pub source: String,
     pub event_name: String,
     pub subject: Option<String>,
@@ -354,6 +359,16 @@ pub struct ReadPage {
     pub last_position: Option<u64>,
     pub next_after_position: u64,
     pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BusinessKeyPage {
+    pub entries: Vec<InboxEntry>,
+    pub next_after_position: u64,
+    pub has_more: bool,
+    /// Earlier deliveries can have been pruned; a miss is not durable proof
+    /// that an event was never delivered or processed.
+    pub retained_floor_position: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]

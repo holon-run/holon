@@ -1,8 +1,9 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use holon_inbox::{
     AgentStatus, ArmWait, Backpressure, BatchProgress, BindingKind, BindingScope, BindingSpec,
-    BindingStatus, DueWake, EntryRef, InboxConfig, InboxError, InboxStore, IncomingEvent,
-    IncomingPayload, NotifyPolicy, ReadQuery, Receipt, WaitKey, WaitStatus, WakeClass,
+    BindingStatus, BusinessKey, BusinessKeys, DueWake, EntryRef, InboxConfig, InboxError,
+    InboxStore, IncomingEvent, IncomingPayload, NotifyPolicy, ReadQuery, Receipt, WaitKey,
+    WaitStatus, WakeClass,
 };
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -10,6 +11,176 @@ use std::sync::OnceLock;
 
 fn at(ms: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(1_770_000_000, 0).unwrap() + TimeDelta::milliseconds(ms)
+}
+
+#[test]
+fn business_key_lookup_keeps_each_delivery_and_ack_in_its_own_inbox() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let push = bind(&mut store, "alice", "repository");
+    let poll = bind_with(
+        &mut store,
+        "alice",
+        "pull-request",
+        BindingKind::McpSubscription,
+        NotifyPolicy::Coalesced,
+    );
+    let bob = bind(&mut store, "bob", "other-owner");
+    let entity = "v1:github:github.com:42:review_comment:99";
+    let operation = "v1:github:github.com:42:review_comment:99:created:1";
+    let delivery = IncomingEvent {
+        business_keys: BusinessKeys::from_plugin(Some(entity), Some(operation)),
+        source: "mcp:webhook",
+        group_key: Some("review_comment"),
+        ..event(Some("push-id"), Some(b"accepted body"))
+    };
+    let first = inserted(store.ingest(push, delivery, at(1)).unwrap());
+    assert_eq!(
+        store.ingest(push, delivery, at(2)).unwrap(),
+        Receipt::Duplicate(first.clone())
+    );
+    let copy = IncomingEvent {
+        external_event_id: Some("poll-id"),
+        source: "mcp:poll",
+        ..delivery
+    };
+    let second = inserted(
+        store
+            .ingest_poll_page(poll, &[copy], Some("cursor"), false, at(3))
+            .unwrap()
+            .remove(0),
+    );
+    let next = store
+        .bump_or_revoke_binding_generation(push, BindingStatus::Active, at(4))
+        .unwrap();
+    let third = inserted(
+        store
+            .ingest(
+                BindingScope {
+                    generation: next.generation,
+                    ..push
+                },
+                delivery,
+                at(5),
+            )
+            .unwrap(),
+    );
+    // Sharing a grouping hint neither grants a business identity nor causes
+    // unrelated, keyless deliveries from different sources to collide.
+    let invalid = IncomingEvent {
+        business_keys: BusinessKeys::from_plugin(Some("v2:invalid"), Some(operation)),
+        external_event_id: Some("invalid-keys"),
+        ..delivery
+    };
+    let missing = IncomingEvent {
+        business_keys: BusinessKeys::default(),
+        external_event_id: Some("missing-keys"),
+        ..copy
+    };
+    let invalid_ref = inserted(store.ingest(poll, invalid, at(6)).unwrap());
+    let missing_ref = inserted(store.ingest(poll, missing, at(6)).unwrap());
+    assert_ne!(invalid_ref, missing_ref);
+    for (reference, source) in [(invalid_ref, "mcp:webhook"), (missing_ref, "mcp:poll")] {
+        let detail = store
+            .read_entry_detail("alice", &reference.entry_id)
+            .unwrap();
+        assert_eq!(detail.metadata.source, source);
+        assert_eq!(detail.metadata.group_key.as_deref(), Some("review_comment"));
+        assert!(detail.metadata.entity_key.is_none());
+        assert!(detail.metadata.operation_key.is_none());
+    }
+    store.ingest(bob, delivery, at(6)).unwrap();
+    store.ack_ids("alice", &[&first.entry_id], at(7)).unwrap();
+    let before = store.agent_status("alice").unwrap();
+
+    let key = BusinessKey::Operation(operation);
+    let first_page = store
+        .lookup_business_key("alice", key, None, Some(1))
+        .unwrap();
+    assert!(first_page.has_more);
+    let row = &first_page.entries[0];
+    assert_eq!(row.entry, first);
+    assert_eq!(row.entity_key.as_deref(), Some(entity));
+    assert_eq!(row.operation_key.as_deref(), Some(operation));
+    assert_eq!(row.source, "mcp:webhook");
+    assert_eq!(row.acked_at, Some(at(7)));
+    let rest = store
+        .lookup_business_key("alice", key, Some(first_page.next_after_position), Some(2))
+        .unwrap();
+    assert!(!rest.has_more);
+    assert_eq!(rest.entries[0].entry, second);
+    assert_eq!(rest.entries[0].source, "mcp:poll");
+    assert_eq!(rest.entries[1].entry, third);
+    assert_eq!(rest.entries[1].binding_generation, next.generation);
+    assert!(rest.entries.iter().all(|row| row.acked_at.is_none()));
+    assert_eq!(store.agent_status("alice").unwrap(), before);
+    let other = store.lookup_business_key("bob", key, None, None).unwrap();
+    assert_eq!(other.entries.len(), 1);
+    assert_eq!(other.entries[0].binding_id, "other-owner");
+}
+
+#[test]
+fn exact_business_keys_distinguish_edits_reruns_repositories_instances_and_chats() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let scope = bind(&mut store, "alice", "fixtures");
+    let pr = "v1:github:github.com:42:pr:7";
+    let comment = "v1:github:github.com:42:review_comment:99";
+    let run = "v1:github:github.com:42:workflow_run:123";
+    let telegram = "v1:telegram:telegram.org:bot-9%3Achat-100:message:21";
+    let vectors = [
+        (pr, Some("opened:1"), 2),
+        (comment, Some("created:1"), 3),
+        (comment, None, 1),
+        (comment, Some("edited:change-1"), 1),
+        (comment, Some("edited:change-2"), 1),
+        (run, Some("completed:1"), 1),
+        (run, Some("completed:2"), 1),
+        ("v1:github:github.com:43:pr:7", Some("opened:1"), 1),
+        (
+            "v1:github:github.example%3A8443:42:pr:7",
+            Some("opened:1"),
+            1,
+        ),
+        (telegram, Some("created:1"), 1),
+        (
+            "v1:telegram:telegram.org:bot-9%3Achat-200:message:21",
+            Some("created:1"),
+            1,
+        ),
+    ];
+    let mut position = 0;
+    for (entity, suffix, copies) in vectors {
+        let operation = suffix.map(|suffix| format!("{entity}:{suffix}"));
+        for _ in 0..copies {
+            position += 1;
+            let id = position.to_string();
+            let input = IncomingEvent {
+                business_keys: BusinessKeys::from_plugin(Some(entity), operation.as_deref()),
+                ..event(Some(&id), None)
+            };
+            inserted(store.ingest(scope, input, at(position)).unwrap());
+        }
+    }
+    for (entity, suffix, copies) in vectors {
+        if let Some(suffix) = suffix {
+            let key = format!("{entity}:{suffix}");
+            let page = store
+                .lookup_business_key("alice", BusinessKey::Operation(&key), None, None)
+                .unwrap();
+            assert_eq!(page.entries.len(), copies, "{key}");
+        }
+    }
+    let comments = store
+        .lookup_business_key("alice", BusinessKey::Entity(comment), None, None)
+        .unwrap();
+    assert_eq!(comments.entries.len(), 6);
+    assert_eq!(
+        comments
+            .entries
+            .iter()
+            .filter(|entry| entry.operation_key.is_none())
+            .count(),
+        1
+    );
 }
 
 fn bind_with(
@@ -55,6 +226,7 @@ fn event<'a>(id: Option<&'a str>, bytes: Option<&'a [u8]>) -> IncomingEvent<'a> 
     static PROVENANCE: OnceLock<Value> = OnceLock::new();
     IncomingEvent {
         external_event_id: id,
+        business_keys: Default::default(),
         source: "fixture",
         event_name: "delivery",
         subject: Some("subject"),

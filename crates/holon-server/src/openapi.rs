@@ -157,6 +157,7 @@ const ROUTES: &[RouteSpec] = &[
     route_with_response("get", "/control/agents/{agent_id}/inbox/status", "getInboxStatus", "control", "Get inbox status", "Returns the watermarks, unread counters, wake hold and binding health for the target agent. Does not start the agent or modify its inbox.", None, "InboxAgentStatus", AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/inbox/entries", "listInboxEntries", "control", "Read inbox entries", "Reads a bounded page of entry metadata without acknowledging entries. Grouping applies within the page only.", None, "InboxReadPage", AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/inbox/entries/{entry_id}", "getInboxEntry", "control", "Get inbox entry", "Reads an entry owned by the target agent. If present, the payload has exactly one of payload_json, payload_text or payload_base64. Returns 404 for an unknown or foreign entry ID.", None, "InboxEntryDetail", AuthKind::Control),
+    route_with_response("get", "/control/agents/{agent_id}/inbox/lookup", "lookupInboxBusinessKey", "control", "Look up inbox deliveries by business key", "Requires exactly one of entity_key and operation_key. Returns read-only metadata in ascending position order, including acknowledged deliveries. A miss does not establish that an operation was never processed.", None, "InboxBusinessKeyPage", AuthKind::Control),
     route_with_response("post", "/control/agents/{agent_id}/inbox/ack", "ackInboxEntries", "control", "Acknowledge inbox entries", "Idempotently acknowledges explicit entry IDs or the unfiltered prefix through a position. In prefix mode, read_next optionally reads a page in the same transaction. The page cursor defaults to through_position; its filters never restrict the acknowledgement.", Some("InboxAckRequest"), "InboxAckResponse", AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/inbox/webhooks", "listInboxWebhooks", "control", "List inbox webhooks", "Sanitized listing of the target agent's dedicated inbox webhook bindings: binding IDs, names, status, generation, window policy, token fingerprints, and health. Never returns tokens or webhook URLs.", None, "InboxWebhookListResponse", AuthKind::Control),
     route_with_response("post", "/control/agents/{agent_id}/inbox/webhooks/ensure", "ensureInboxWebhook", "control", "Ensure inbox webhook", "Idempotently create or update a named inbox webhook binding and return its capability webhook_url. A previously revoked binding is reactivated with a generation bump and a fresh token. The response contains the sensitive webhook_url and uses Cache-Control: no-store.", Some("InboxWebhookEnsureRequest"), "InboxWebhookEnsureResponse", AuthKind::Control),
@@ -774,9 +775,21 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
             json!({"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}}),
         ]);
     }
+    if spec.operation_id == "lookupInboxBusinessKey" {
+        parameters.extend([
+            json!({"name": "entity_key", "in": "query", "schema": {"type": "string", "maxLength": 512}}),
+            json!({"name": "operation_key", "in": "query", "schema": {"type": "string", "maxLength": 512}}),
+            json!({"name": "after_position", "in": "query", "description": "Exclusive position. Defaults to the current retained floor.", "schema": {"type": "integer", "minimum": 0}}),
+            json!({"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}}),
+        ]);
+    }
     if matches!(
         spec.operation_id,
-        "getInboxStatus" | "listInboxEntries" | "getInboxEntry" | "ackInboxEntries"
+        "getInboxStatus"
+            | "listInboxEntries"
+            | "getInboxEntry"
+            | "ackInboxEntries"
+            | "lookupInboxBusinessKey"
     ) {
         parameters.push(json!({
             "name": "x-holon-caller-agent-id",
@@ -815,7 +828,7 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
             json!({"required": true, "schema": {"type": "string", "const": "no-store"}});
     }
     let inbox_conflict = match spec.operation_id {
-        "listInboxEntries" => Some("gap_detected (includes retained_floor_position): the cursor is below the retained floor."),
+        "listInboxEntries" | "lookupInboxBusinessKey" => Some("gap_detected (includes retained_floor_position): the cursor is below the retained floor."),
         "ackInboxEntries" => Some("position_beyond_head (includes head_position), or gap_detected (includes retained_floor_position) if read_next starts below the retained floor. No entries are acknowledged on conflict."),
         _ => None,
     };
