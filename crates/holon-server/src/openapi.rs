@@ -792,6 +792,19 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
             json!({"name": "fingerprint", "in": "query", "schema": {"type": "string", "pattern": "^[0-9a-f]{16}$"}}),
         ]);
     }
+    let diagnostic_response = match spec.operation_id {
+        "listInboxSubscriptions" => Some("InboxMcpSubscriptionDiagnosticListResponse"),
+        "getInboxSubscriptionStatus" => Some("InboxMcpSubscriptionDiagnosticStatusResponse"),
+        _ => None,
+    };
+    if diagnostic_response.is_some() {
+        parameters.push(json!({
+            "name": "view",
+            "in": "query",
+            "description": "Use diagnosis for read-only health evidence and recovery guidance without subscription arguments, checkpoint tokens, or worker error messages. Omit for the original subscription representation.",
+            "schema": {"type": "string", "enum": ["diagnosis"]}
+        }));
+    }
     let mut op = json!({
         "operationId": spec.operation_id,
         "tags": [spec.tag],
@@ -800,6 +813,12 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
         "parameters": parameters,
         "responses": responses(spec.response_kind, spec.response_schema),
     });
+    if let Some(schema) = diagnostic_response {
+        let response = &mut op["responses"]["200"]["content"]["application/json"]["schema"];
+        *response = json!({
+            "anyOf": [response.take(), {"$ref": format!("#/components/schemas/{schema}")}]
+        });
+    }
     if let Some(schema) = spec.request_schema {
         op["requestBody"] = json!({
             "required": spec.operation_id != "revokeExternalTrigger",

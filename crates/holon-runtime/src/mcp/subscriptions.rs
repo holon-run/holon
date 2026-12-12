@@ -2,9 +2,10 @@
 //! `_meta["io.holon.inbox"]` wake-gate normalization, and auto-retirement.
 
 use super::{
-    credentials::build_connect_options, load_effective_mcp_config, ActiveWorker,
+    credentials::build_connect_options, diagnosis, load_effective_mcp_config, ActiveWorker,
     McpDeliveryPreference, McpHostError, McpSubscriptionAddRequest, McpSubscriptionAddResult,
-    McpSubscriptionRemoveResult, McpSubscriptionSummary, PersistedMcpSubscriptionConfig,
+    McpSubscriptionDiagnosticItem, McpSubscriptionRemoveResult, McpSubscriptionSummary,
+    PersistedMcpSubscriptionConfig,
 };
 use crate::host::RuntimeHost;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -14,8 +15,8 @@ use holon_config::{
 };
 use holon_inbox::{
     mcp_subscription_binding_id, BatchProgress, BindingKind, BindingScope, BindingStatus,
-    InboxBinding, InboxError, IncomingEvent, IncomingPayload, McpSubscriptionOptions, NotifyPolicy,
-    Receipt, WakeClass,
+    InboxBinding, InboxError, IncomingEvent, IncomingPayload, McpSubscriptionFailureKind,
+    McpSubscriptionOptions, NotifyPolicy, Receipt, WakeClass,
 };
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeMap, time::Duration};
@@ -186,6 +187,29 @@ pub(crate) async fn subscription_status(
         )));
     };
     Ok(summary_from_binding(binding))
+}
+
+pub(crate) async fn diagnostics(
+    host: &RuntimeHost,
+    agent_id: &str,
+    binding_id: Option<&str>,
+) -> Result<Vec<McpSubscriptionDiagnosticItem>, McpHostError> {
+    let owner = agent_id.to_string();
+    let id = binding_id.map(str::to_owned);
+    let rows = host
+        .with_inbox(move |store| store.mcp_subscription_diagnostic_rows(&owner, id.as_deref()))
+        .await
+        .map_err(McpHostError::Storage)?;
+    if let Some(binding_id) = binding_id.filter(|_| rows.is_empty()) {
+        return Err(McpHostError::SubscriptionNotFound(format!(
+            "subscription '{binding_id}' not found"
+        )));
+    }
+    let connectors = load_effective_mcp_config(host).ok();
+    Ok(rows
+        .into_iter()
+        .map(|row| diagnosis::summarize(row, connectors.as_ref()))
+        .collect())
 }
 
 /// Fence `inbox_bindings.generation` and cancel armed `WaitClaim`s **before**
@@ -370,6 +394,7 @@ async fn run_subscription_worker(
                 &binding_id,
                 generation,
                 "invalid MCP subscription config",
+                Some(McpSubscriptionFailureKind::InvalidConfiguration),
             )
             .await;
             return;
@@ -463,6 +488,7 @@ async fn run_poll_worker(
                         &binding_id,
                         generation,
                         &summary,
+                        diagnosis::host_failure(&err, &transport_kind),
                     )
                     .await;
                     if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
@@ -488,6 +514,7 @@ async fn run_poll_worker(
                         &binding_id,
                         generation,
                         &summary,
+                        diagnosis::client_failure(&err, &transport_kind),
                     )
                     .await;
                     if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
@@ -614,6 +641,7 @@ async fn run_poll_worker(
                         &binding_id,
                         generation,
                         &summary,
+                        diagnosis::client_failure(&err, &transport_kind),
                     )
                     .await;
                     failed_transport = true;
@@ -743,6 +771,7 @@ async fn run_stream_worker(
                     &binding_id,
                     generation,
                     &err.to_string(),
+                    diagnosis::host_failure(&err, &transport_kind),
                 )
                 .await;
                 if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
@@ -762,6 +791,7 @@ async fn run_stream_worker(
                     &binding_id,
                     generation,
                     &err.to_string(),
+                    diagnosis::client_failure(&err, &transport_kind),
                 )
                 .await;
                 if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
@@ -786,6 +816,7 @@ async fn run_stream_worker(
                     &binding_id,
                     generation,
                     &err.to_string(),
+                    diagnosis::client_failure(&err, &transport_kind),
                 )
                 .await;
                 if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
@@ -972,8 +1003,15 @@ async fn run_stream_worker(
                 }
                 Some(EventStreamMessage::Error { code, .. }) => {
                     let msg = format!("MCP stream occurrence error (code: {code})");
-                    record_health_degraded(&host, &owner_agent_id, &binding_id, generation, &msg)
-                        .await;
+                    record_health_degraded(
+                        &host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        &msg,
+                        None,
+                    )
+                    .await;
                 }
                 Some(EventStreamMessage::Terminated) | None => {
                     break;
@@ -1061,6 +1099,7 @@ async fn check_worker_authorization(
                 binding_id,
                 generation,
                 AUTHORIZATION_UNAVAILABLE,
+                None,
             )
             .await;
             Err(CommitError::Retryable)
@@ -1197,6 +1236,7 @@ async fn commit_mcp_items(
                     binding_id,
                     generation,
                     "MCP inbox batch commit failed",
+                    None,
                 )
                 .await;
                 Err(CommitError::Retryable)
@@ -1334,6 +1374,7 @@ async fn record_health_degraded(
     binding_id: &str,
     generation: u64,
     error_message: &str,
+    evidence: Option<McpSubscriptionFailureKind>,
 ) {
     let owner = owner_agent_id.to_string();
     let bid = binding_id.to_string();
@@ -1345,7 +1386,7 @@ async fn record_health_degraded(
                 binding_id: &bid,
                 generation,
             };
-            store.set_binding_health(scope, BindingStatus::Degraded, Some(&sanitized), Utc::now())
+            store.set_mcp_subscription_failure(scope, &sanitized, evidence, Utc::now())
         })
         .await;
 }

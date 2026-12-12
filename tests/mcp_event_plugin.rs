@@ -6,6 +6,8 @@ mod poll_checkpoint;
 mod poll_diagnostics;
 #[path = "mcp_event_plugin/stdio_temp_dir.rs"]
 mod stdio_temp_dir;
+#[path = "mcp_event_plugin/subscription_diagnosis.rs"]
+mod subscription_diagnosis;
 mod support;
 #[path = "mcp_event_plugin/waiting_work_items.rs"]
 mod waiting_work_items;

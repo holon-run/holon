@@ -267,6 +267,12 @@ unchanged):
     not a `WaitFor` argument.
   - `holon inbox sub list [--agent <id>]`
   - `holon inbox sub status <binding_id> [--agent <id>]`
+  - `holon inbox sub doctor [<binding_id>] [--json] [--agent <id>]`
+    Read-only diagnosis that reuses the existing GET list/detail subscription
+    routes and the same agent/permission admission; it adds no REST route.
+    Without `--json` it prints compact human-readable diagnostics; with
+    `--json` it prints the route JSON unchanged. `list`/`status` CLI output
+    modes are unchanged.
   - `holon inbox sub remove <binding_id> [--agent <id>]`
     Fences `inbox_bindings.generation` **before** stopping the worker or
     calling remote unsubscribe so cleanup retries never re-admit late events.
@@ -281,6 +287,49 @@ unchanged):
 Under `HOLON_CALLER_*` / `x-holon-caller-agent-id`, an agent subprocess may
 manage subscriptions and invoke plugin tools **only** for `self` and only within
 operator-bound connector instances (fail closed).
+
+#### Subscription Diagnosis and Manual Rebuild (`holon inbox sub doctor`)
+
+`doctor` is the read-only surface for #5185: when an MCP event subscription
+stops delivering, an operator or agent needs one command that says what broke,
+whether the runtime will recover it by itself, and what a human must verify
+before rebuilding. It reuses the `list`/`status` GET routes and opts into
+the diagnosis view with `?view=diagnosis` on both collection and detail
+requests. Without that query parameter, `list` and `status` retain their
+existing response contracts. No worker state is mutated.
+
+Each diagnosed binding reports `binding_id`, `generation`, `status`,
+`has_checkpoint`, `gap_detected`, and a `diagnosis` object with:
+
+- `reason_code` — `healthy` when the binding is healthy; otherwise one of
+  `opening`, `unknown`, `invalid_configuration`, `missing_reference`,
+  `credentials_unavailable`, `temporary_network_failure`, `upstream_conflict`.
+  `last_error` is not a fallback classifier: old or unclassified failures
+  report `unknown`, not a guessed code.
+- `automatic_recovery` — `not_needed` / `possible` / `not_possible` / `unknown`.
+- `next_step` — a single human-readable sentence.
+- `rebuild_guidance` — optional; when present, a single human-readable string.
+
+The diagnosis view omits `arguments`, `remote_checkpoint`, and `last_error`
+from the GET response, so neither the human-readable nor JSON `doctor` output
+includes them. Subscription arguments are operator-scoped configuration,
+checkpoints are opaque upstream values, and raw error text may carry
+credential material.
+
+Manual rebuild guidance (what `rebuild_guidance` conveys and what an operator
+must do before re-creating a subscription):
+
+- Check configuration and authorization first: the connector instance, the
+  agent binding, and the credential profile. A rebuild over a broken
+  configuration reproduces the same failure.
+- Check whether a new subscription for the same event already exists before
+  creating another one; the degraded binding may already have been replaced.
+- An identity or `generation` change must not assume it inherits the old
+  checkpoint. Provider defaults may replay or skip events across a rebuild.
+- Reconcile manually against verified upstream history or the provider's
+  cursor/resumption mechanism. Do not guess coverage from local state alone.
+- Unknown stays `unknown`: without evidence, a diagnosis must not upgrade
+  itself to `healthy` or promise automatic recovery.
 
 `holon connector` and `holon config connector` are the protocol-neutral
 spellings; the legacy `mcp` spellings remain aliases. Agent discovery requires

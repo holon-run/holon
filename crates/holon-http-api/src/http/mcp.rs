@@ -5,14 +5,15 @@ use super::{
     error_response, http_error, inbox::authorize_inbox_target, ApiJson, AppState, HttpErrorEnvelope,
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use holon_runtime::mcp::{
     McpClientErrorKind, McpHostError, McpInstallationListResult, McpSubscriptionAddRequest,
-    McpSubscriptionAddResult, McpSubscriptionRemoveResult, McpSubscriptionSummary,
-    McpToolCallOutcome, McpToolListResult,
+    McpSubscriptionAddResult, McpSubscriptionDiagnosticItem, McpSubscriptionRemoveResult,
+    McpSubscriptionSummary, McpToolCallOutcome, McpToolListResult,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -94,6 +95,30 @@ pub struct InboxMcpSubscriptionListResponse {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
+pub struct InboxMcpSubscriptionDiagnosticListResponse {
+    pub ok: bool,
+    pub agent_id: String,
+    pub items: Vec<McpSubscriptionDiagnosticItem>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InboxMcpSubscriptionDiagnosticStatusResponse {
+    pub ok: bool,
+    pub subscription: McpSubscriptionDiagnosticItem,
+}
+
+#[derive(Deserialize)]
+pub(super) struct SubscriptionQuery {
+    view: Option<SubscriptionView>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum SubscriptionView {
+    Diagnosis,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct InboxMcpSubscriptionAddResponse {
     pub ok: bool,
     pub agent_id: String,
@@ -118,8 +143,22 @@ pub(super) async fn subscriptions_list(
     State(state): State<Arc<AppState>>,
     Path(agent_id): Path<String>,
     headers: HeaderMap,
-) -> HttpResult<Json<InboxMcpSubscriptionListResponse>> {
+    Query(query): Query<SubscriptionQuery>,
+) -> HttpResult<Response> {
     authorize_inbox_target(&headers, &state, &agent_id)?;
+    if query.view == Some(SubscriptionView::Diagnosis) {
+        let items = state
+            .host
+            .mcp_subscription_diagnostics(&agent_id, None)
+            .await
+            .map_err(mcp_error)?;
+        return Ok(Json(InboxMcpSubscriptionDiagnosticListResponse {
+            ok: true,
+            agent_id,
+            items,
+        })
+        .into_response());
+    }
     let items = state
         .host
         .mcp_list_subscriptions(&agent_id)
@@ -129,7 +168,8 @@ pub(super) async fn subscriptions_list(
         ok: true,
         agent_id,
         items,
-    }))
+    })
+    .into_response())
 }
 
 pub(super) async fn subscriptions_add(
@@ -155,8 +195,28 @@ pub(super) async fn subscriptions_status(
     State(state): State<Arc<AppState>>,
     Path((agent_id, binding_id)): Path<(String, String)>,
     headers: HeaderMap,
-) -> HttpResult<Json<InboxMcpSubscriptionStatusResponse>> {
+    Query(query): Query<SubscriptionQuery>,
+) -> HttpResult<Response> {
     authorize_inbox_target(&headers, &state, &agent_id)?;
+    if query.view == Some(SubscriptionView::Diagnosis) {
+        let subscription = state
+            .host
+            .mcp_subscription_diagnostics(&agent_id, Some(&binding_id))
+            .await
+            .map_err(mcp_error)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                mcp_error(McpHostError::SubscriptionNotFound(
+                    "subscription not found".into(),
+                ))
+            })?;
+        return Ok(Json(InboxMcpSubscriptionDiagnosticStatusResponse {
+            ok: true,
+            subscription,
+        })
+        .into_response());
+    }
     let subscription = state
         .host
         .mcp_subscription_status(&agent_id, &binding_id)
@@ -165,7 +225,8 @@ pub(super) async fn subscriptions_status(
     Ok(Json(InboxMcpSubscriptionStatusResponse {
         ok: true,
         subscription,
-    }))
+    })
+    .into_response())
 }
 
 pub(super) async fn subscriptions_remove(

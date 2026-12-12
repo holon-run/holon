@@ -7837,6 +7837,49 @@ export interface components {
             /** @enum {string} */
             status: "opening" | "active" | "paused" | "revoked" | "degraded";
         };
+        /** InboxMcpSubscriptionDiagnosticListResponse */
+        InboxMcpSubscriptionDiagnosticListResponse: {
+            agent_id: string;
+            items: {
+                binding_id: string;
+                diagnosis: {
+                    /** @enum {string} */
+                    automatic_recovery: "not_needed" | "possible" | "not_possible" | "unknown";
+                    next_step: string;
+                    /** @enum {string} */
+                    reason_code: "healthy" | "opening" | "invalid_configuration" | "missing_reference" | "credentials_unavailable" | "temporary_network_failure" | "upstream_conflict" | "unknown";
+                    rebuild_guidance?: string | null;
+                };
+                gap_detected: boolean;
+                /** Format: uint64 */
+                generation: number;
+                has_checkpoint: boolean;
+                /** @enum {string} */
+                status: "opening" | "active" | "paused" | "revoked" | "degraded";
+            }[];
+            ok: boolean;
+        };
+        /** InboxMcpSubscriptionDiagnosticStatusResponse */
+        InboxMcpSubscriptionDiagnosticStatusResponse: {
+            ok: boolean;
+            subscription: {
+                binding_id: string;
+                diagnosis: {
+                    /** @enum {string} */
+                    automatic_recovery: "not_needed" | "possible" | "not_possible" | "unknown";
+                    next_step: string;
+                    /** @enum {string} */
+                    reason_code: "healthy" | "opening" | "invalid_configuration" | "missing_reference" | "credentials_unavailable" | "temporary_network_failure" | "upstream_conflict" | "unknown";
+                    rebuild_guidance?: string | null;
+                };
+                gap_detected: boolean;
+                /** Format: uint64 */
+                generation: number;
+                has_checkpoint: boolean;
+                /** @enum {string} */
+                status: "opening" | "active" | "paused" | "revoked" | "degraded";
+            };
+        };
         /** InboxMcpSubscriptionListResponse */
         InboxMcpSubscriptionListResponse: {
             agent_id: string;
@@ -14988,7 +15031,10 @@ export interface operations {
     };
     listInboxSubscriptions: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Use diagnosis for read-only health evidence and recovery guidance without subscription arguments, checkpoint tokens, or worker error messages. Omit for the original subscription representation. */
+                view?: "diagnosis";
+            };
             header?: never;
             path: {
                 /** @description Agent id. */
@@ -15004,7 +15050,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["InboxMcpSubscriptionListResponse"];
+                    "application/json": components["schemas"]["InboxMcpSubscriptionListResponse"] | components["schemas"]["InboxMcpSubscriptionDiagnosticListResponse"];
                 };
             };
             /** @description Client error JSON response. */
@@ -15074,7 +15120,10 @@ export interface operations {
     };
     getInboxSubscriptionStatus: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Use diagnosis for read-only health evidence and recovery guidance without subscription arguments, checkpoint tokens, or worker error messages. Omit for the original subscription representation. */
+                view?: "diagnosis";
+            };
             header?: never;
             path: {
                 /** @description Agent id. */
@@ -15092,7 +15141,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["InboxMcpSubscriptionStatusResponse"];
+                    "application/json": components["schemas"]["InboxMcpSubscriptionStatusResponse"] | components["schemas"]["InboxMcpSubscriptionDiagnosticStatusResponse"];
                 };
             };
             /** @description Client error JSON response. */

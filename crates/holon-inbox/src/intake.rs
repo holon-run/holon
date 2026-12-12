@@ -137,7 +137,8 @@ impl InboxStore {
                     || (binding.spec.status == BindingStatus::Degraded && !receipts.is_empty());
                 if should_activate {
                     page.execute(
-                        "UPDATE inbox_bindings SET status='active',last_error=NULL,updated_at=?2
+                        "UPDATE inbox_bindings SET status='active',last_error=NULL,
+                         mcp_failure_kind=NULL,updated_at=?2
                          WHERE binding_id=?1",
                         params![scope.binding_id, stamp(now)],
                     )?;
@@ -152,7 +153,8 @@ impl InboxStore {
                 match &error {
                     InboxError::Backpressure(limit) => {
                         tx.execute(
-                            "UPDATE inbox_bindings SET status='degraded',last_error=?2,updated_at=?3
+                            "UPDATE inbox_bindings SET status='degraded',last_error=?2,
+                             mcp_failure_kind=NULL,updated_at=?3
                              WHERE binding_id=?1",
                             params![scope.binding_id, backpressure_reason(*limit), stamp(now)],
                         )?;
@@ -175,7 +177,7 @@ impl InboxStore {
                         )?;
                         tx.execute(
                             "UPDATE inbox_bindings SET last_error='external_event_id payload conflict',
-                                  updated_at=?2 WHERE binding_id=?1",
+                                  mcp_failure_kind=NULL,updated_at=?2 WHERE binding_id=?1",
                             params![scope.binding_id, stamp(now)],
                         )?;
                         if quarantined == 0 {

@@ -15172,6 +15172,195 @@
         "title": "InboxMcpSubscriptionAddResponse",
         "type": "object"
       },
+      "InboxMcpSubscriptionDiagnosticListResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "properties": {
+                "binding_id": {
+                  "type": "string"
+                },
+                "diagnosis": {
+                  "properties": {
+                    "automatic_recovery": {
+                      "enum": [
+                        "not_needed",
+                        "possible",
+                        "not_possible",
+                        "unknown"
+                      ],
+                      "type": "string"
+                    },
+                    "next_step": {
+                      "type": "string"
+                    },
+                    "reason_code": {
+                      "enum": [
+                        "healthy",
+                        "opening",
+                        "invalid_configuration",
+                        "missing_reference",
+                        "credentials_unavailable",
+                        "temporary_network_failure",
+                        "upstream_conflict",
+                        "unknown"
+                      ],
+                      "type": "string"
+                    },
+                    "rebuild_guidance": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "reason_code",
+                    "automatic_recovery",
+                    "next_step"
+                  ],
+                  "type": "object"
+                },
+                "gap_detected": {
+                  "type": "boolean"
+                },
+                "generation": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "has_checkpoint": {
+                  "type": "boolean"
+                },
+                "status": {
+                  "enum": [
+                    "opening",
+                    "active",
+                    "paused",
+                    "revoked",
+                    "degraded"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "binding_id",
+                "generation",
+                "status",
+                "has_checkpoint",
+                "gap_detected",
+                "diagnosis"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "agent_id",
+          "items"
+        ],
+        "title": "InboxMcpSubscriptionDiagnosticListResponse",
+        "type": "object"
+      },
+      "InboxMcpSubscriptionDiagnosticStatusResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "subscription": {
+            "properties": {
+              "binding_id": {
+                "type": "string"
+              },
+              "diagnosis": {
+                "properties": {
+                  "automatic_recovery": {
+                    "enum": [
+                      "not_needed",
+                      "possible",
+                      "not_possible",
+                      "unknown"
+                    ],
+                    "type": "string"
+                  },
+                  "next_step": {
+                    "type": "string"
+                  },
+                  "reason_code": {
+                    "enum": [
+                      "healthy",
+                      "opening",
+                      "invalid_configuration",
+                      "missing_reference",
+                      "credentials_unavailable",
+                      "temporary_network_failure",
+                      "upstream_conflict",
+                      "unknown"
+                    ],
+                    "type": "string"
+                  },
+                  "rebuild_guidance": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "reason_code",
+                  "automatic_recovery",
+                  "next_step"
+                ],
+                "type": "object"
+              },
+              "gap_detected": {
+                "type": "boolean"
+              },
+              "generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "has_checkpoint": {
+                "type": "boolean"
+              },
+              "status": {
+                "enum": [
+                  "opening",
+                  "active",
+                  "paused",
+                  "revoked",
+                  "degraded"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "binding_id",
+              "generation",
+              "status",
+              "has_checkpoint",
+              "gap_detected",
+              "diagnosis"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "ok",
+          "subscription"
+        ],
+        "title": "InboxMcpSubscriptionDiagnosticStatusResponse",
+        "type": "object"
+      },
       "InboxMcpSubscriptionListResponse": {
         "properties": {
           "agent_id": {
@@ -32455,6 +32644,17 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Use diagnosis for read-only health evidence and recovery guidance without subscription arguments, checkpoint tokens, or worker error messages. Omit for the original subscription representation.",
+            "in": "query",
+            "name": "view",
+            "schema": {
+              "enum": [
+                "diagnosis"
+              ],
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -32462,7 +32662,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/InboxMcpSubscriptionListResponse"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/InboxMcpSubscriptionListResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InboxMcpSubscriptionDiagnosticListResponse"
+                    }
+                  ]
                 }
               }
             },
@@ -32653,6 +32860,17 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Use diagnosis for read-only health evidence and recovery guidance without subscription arguments, checkpoint tokens, or worker error messages. Omit for the original subscription representation.",
+            "in": "query",
+            "name": "view",
+            "schema": {
+              "enum": [
+                "diagnosis"
+              ],
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -32660,7 +32878,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/InboxMcpSubscriptionStatusResponse"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/InboxMcpSubscriptionStatusResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InboxMcpSubscriptionDiagnosticStatusResponse"
+                    }
+                  ]
                 }
               }
             },

@@ -3029,6 +3029,30 @@
     "aliases": []
   },
   {
+    "path": "inbox.sub.doctor",
+    "positionals": [
+      {
+        "name": "binding_id",
+        "value_name": "BINDING_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "json",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "inbox.sub.list",
     "positionals": [],
     "flags": [],

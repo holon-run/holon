@@ -1458,6 +1458,11 @@
         "name": "agent_id",
         "location": "path",
         "required": true
+      },
+      {
+        "name": "view",
+        "location": "query",
+        "required": false
       }
     ],
     "request_schema": null,

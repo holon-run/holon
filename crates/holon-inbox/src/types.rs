@@ -141,6 +141,50 @@ sql_enum!(BindingStatus {
     Degraded => "degraded",
 });
 sql_enum!(NotifyPolicy { Coalesced => "coalesced", Quiet => "quiet" });
+
+/// Typed worker evidence for the current degraded generation. Old or
+/// unclassified failures have no evidence; `last_error` is not a fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpSubscriptionFailureKind {
+    InvalidConfiguration,
+    CredentialsUnavailable,
+    TemporaryNetworkFailure,
+    UpstreamConflict,
+}
+
+impl McpSubscriptionFailureKind {
+    pub(crate) fn sql(self) -> &'static str {
+        match self {
+            Self::InvalidConfiguration => "invalid_configuration",
+            Self::CredentialsUnavailable => "credentials_unavailable",
+            Self::TemporaryNetworkFailure => "temporary_network_failure",
+            Self::UpstreamConflict => "upstream_conflict",
+        }
+    }
+
+    pub(crate) fn from_sql(value: &str) -> Option<Self> {
+        match value {
+            "invalid_configuration" => Some(Self::InvalidConfiguration),
+            "credentials_unavailable" => Some(Self::CredentialsUnavailable),
+            "temporary_network_failure" => Some(Self::TemporaryNetworkFailure),
+            "upstream_conflict" => Some(Self::UpstreamConflict),
+            _ => None,
+        }
+    }
+}
+
+/// Internal owner-scoped read projection. Config parsing is left to the
+/// diagnostic caller so an invalid config cannot abort the rest of the list.
+pub struct McpSubscriptionDiagnosticRow {
+    pub binding_id: String,
+    pub generation: u64,
+    pub status: BindingStatus,
+    pub config_json: Option<String>,
+    pub has_checkpoint: bool,
+    pub gap_detected: bool,
+    pub failure_kind: Option<McpSubscriptionFailureKind>,
+}
+
 sql_enum!(WakeClass {
     Immediate => "immediate",
     Windowed => "windowed",

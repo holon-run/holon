@@ -1,0 +1,126 @@
+//! Read-only projection of local subscription evidence. No client or
+//! credential provider is opened by a diagnostic query.
+
+use super::{
+    McpHostError, McpSubscriptionDiagnosis, McpSubscriptionDiagnosticItem,
+    McpSubscriptionReasonCode as Reason, McpSubscriptionRecovery as Recovery,
+    PersistedMcpSubscriptionConfig,
+};
+use holon_config::ConnectorConfigFile;
+use holon_inbox::{
+    BindingStatus, McpSubscriptionDiagnosticRow, McpSubscriptionFailureKind as Failure,
+};
+use uxc_mcp::McpError;
+
+const REBUILD: &str = "Check that the connector exists, the owner is granted this event and delivery mode, and the original arguments are still valid. Recreate manually only after fixing those prerequisites. Do not assume a new binding or generation inherits the old checkpoint; a new subscription can replay or miss events depending on the upstream start policy. Verify the new binding ID, generation, and active state, then compare received events against known upstream history. If the upstream start or history cannot be verified, continuity is unknown.";
+
+pub(super) fn host_failure(error: &McpHostError, transport: &str) -> Option<Failure> {
+    match error {
+        McpHostError::InvalidArguments(_) => Some(Failure::InvalidConfiguration),
+        McpHostError::Client(error) => client_failure(error, transport),
+        _ => None,
+    }
+}
+
+pub(super) fn client_failure(error: &McpError, transport: &str) -> Option<Failure> {
+    match error {
+        error if error.is_authentication() => Some(Failure::CredentialsUnavailable),
+        error if error.http_status() == Some(409) => Some(Failure::UpstreamConflict),
+        McpError::Configuration => Some(Failure::InvalidConfiguration),
+        McpError::Timeout | McpError::Disconnected if transport == "streamable_http" => {
+            Some(Failure::TemporaryNetworkFailure)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn summarize(
+    row: McpSubscriptionDiagnosticRow,
+    connectors: Option<&ConnectorConfigFile>,
+) -> McpSubscriptionDiagnosticItem {
+    let config = row
+        .config_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<PersistedMcpSubscriptionConfig>(raw).ok())
+        .filter(|cfg| {
+            !cfg.connector_id.trim().is_empty()
+                && !cfg.event_name.trim().is_empty()
+                && matches!(cfg.delivery_mode.as_str(), "poll" | "stream")
+        });
+    let reason = match (&config, row.status) {
+        (None, _) => Reason::InvalidConfiguration,
+        (Some(cfg), _)
+            if connectors.is_some_and(|c| !c.instances.contains_key(&cfg.connector_id)) =>
+        {
+            Reason::MissingReference
+        }
+        (_, BindingStatus::Active) => Reason::Healthy,
+        (_, BindingStatus::Opening) => Reason::Opening,
+        (_, BindingStatus::Degraded) => match row.failure_kind {
+            Some(Failure::InvalidConfiguration) => Reason::InvalidConfiguration,
+            Some(Failure::CredentialsUnavailable) => Reason::CredentialsUnavailable,
+            Some(Failure::TemporaryNetworkFailure) => Reason::TemporaryNetworkFailure,
+            Some(Failure::UpstreamConflict) => Reason::UpstreamConflict,
+            None => Reason::Unknown,
+        },
+        (_, BindingStatus::Paused | BindingStatus::Revoked) => Reason::Unknown,
+    };
+    let diagnosis = guidance(reason, row.status);
+
+    McpSubscriptionDiagnosticItem {
+        binding_id: row.binding_id,
+        status: row.status,
+        generation: row.generation,
+        has_checkpoint: row.has_checkpoint,
+        gap_detected: row.gap_detected,
+        diagnosis,
+    }
+}
+
+fn guidance(reason: Reason, status: BindingStatus) -> McpSubscriptionDiagnosis {
+    let (recovery, next, rebuild) = match reason {
+        Reason::Healthy => (Recovery::NotNeeded, "No action needed.", false),
+        Reason::Opening => (Recovery::Possible, "Wait for the existing worker to open the subscription, then check status again.", false),
+        Reason::InvalidConfiguration => (
+            Recovery::NotPossible,
+            "Check the saved subscription and connector settings. Correct the settings first; recreate the subscription if the saved subscription itself is invalid.",
+            true,
+        ),
+        Reason::MissingReference => (
+            Recovery::NotPossible,
+            "Check that the referenced connector still exists and is granted to the owner. Restore it or choose a replacement before manually recreating a stopped subscription.",
+            true,
+        ),
+        Reason::CredentialsUnavailable => (
+            Recovery::Possible,
+            "Check or renew the connector's credentials. The existing worker can retry after usable credentials are restored; check status before rebuilding.",
+            false,
+        ),
+        Reason::TemporaryNetworkFailure => (
+            Recovery::Possible,
+            "Wait for the existing retry and check status again; if it persists, check connectivity to the connector.",
+            false,
+        ),
+        Reason::UpstreamConflict => (
+            Recovery::Unknown,
+            "Check the conflict in the upstream service. Do not discard the checkpoint or recreate the subscription until the upstream owner confirms the correct restart point.",
+            true,
+        ),
+        Reason::Unknown if matches!(status, BindingStatus::Paused | BindingStatus::Revoked) => (
+            Recovery::NotPossible,
+            "This subscription is stopped. Check why it stopped and verify the connector and grant before recreating it if still needed.",
+            true,
+        ),
+        Reason::Unknown => (
+            Recovery::Unknown,
+            "There is not enough structured evidence. Check connector settings and worker status before deciding whether to wait or rebuild.",
+            false,
+        ),
+    };
+    McpSubscriptionDiagnosis {
+        reason_code: reason,
+        automatic_recovery: recovery,
+        next_step: next.into(),
+        rebuild_guidance: rebuild.then(|| REBUILD.into()),
+    }
+}
