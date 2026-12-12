@@ -107,7 +107,6 @@ impl InboxStore {
                     return Err(InboxError::Invalid("not an empty inbox database"));
                 }
                 tx.execute_batch(include_str!("schema.sql"))?;
-                tx.execute_batch(V4_MIGRATION)?;
                 tx.pragma_update(None, "application_id", APPLICATION_ID)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
