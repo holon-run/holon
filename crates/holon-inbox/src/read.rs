@@ -13,6 +13,54 @@ const ENTRY_COLUMNS: &str = "e.owner_agent_id, e.position, e.entry_id, e.binding
     e.acked_at";
 
 impl InboxStore {
+    /// Read the owner's total unread count and up to `limit` newest groups
+    /// through the wake watermark, from the same read-only snapshot.
+    pub fn read_wake_preview(
+        &mut self,
+        owner: &str,
+        through_position: u64,
+        limit: usize,
+    ) -> Result<(u64, Vec<EntrySummary>)> {
+        let tx = self.conn.transaction()?;
+        let unread_count = tx
+            .query_row(
+                "SELECT unread_count FROM inbox_agent_state WHERE owner_agent_id = ?1",
+                [owner],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let entries = {
+            // Group before limiting so a busy conversation gets one row and
+            // an exact count. Entries without a group key remain separate.
+            let mut stmt = tx.prepare(&format!(
+                "WITH groups AS (
+                    SELECT MIN(position) AS first_position,
+                           MAX(position) AS last_position, COUNT(*) AS entry_count
+                    FROM inbox_entries
+                    WHERE owner_agent_id = ?1 AND acked_at IS NULL AND position <= ?2
+                    GROUP BY source, group_key, CASE WHEN group_key IS NULL THEN position END
+                    ORDER BY last_position DESC LIMIT ?3
+                 )
+                 SELECT {ENTRY_COLUMNS}, g.first_position, g.last_position, g.entry_count
+                 FROM groups g JOIN inbox_entries e
+                   ON e.owner_agent_id = ?1 AND e.position = g.last_position
+                 ORDER BY g.last_position DESC"
+            ))?;
+            let groups = stmt.query_map(params![owner, through_position, limit], |row| {
+                Ok(EntrySummary {
+                    first_position: row.get(17)?,
+                    last_position: row.get(18)?,
+                    count: row.get(19)?,
+                    latest: entry_metadata(row)?,
+                })
+            })?;
+            groups.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.commit()?;
+        Ok((unread_count, entries))
+    }
+
     /// Fetch one bounded metadata page. A requested ACK affects the owner's
     /// unfiltered prefix, regardless of the filters applied to the page.
     pub fn read_entries(
