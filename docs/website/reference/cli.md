@@ -185,7 +185,9 @@ holon (v0.61.0)
 │   └── show       Show one template catalog entry with full detail
 ├── run          One-shot agent interaction
 ├── solve        Solve a GitHub issue or similar target
-├── workspace    Workspace management (attach, exit, detach)
+├── workspace    Workspace management (list, repair, attach, exit, detach)
+│   ├── list     List bindings or the visible daemon registry
+│   ├── repair   Repair one unreferenced legacy workspace registration
 │   ├── attach   Attach to an existing workspace
 │   ├── exit     Exit current workspace
 │   └── detach   Detach from a workspace
