@@ -3510,6 +3510,34 @@
       "source": "built_in_catalog"
     },
     {
+      "model_ref": "openai-codex/gpt-6.3-astra",
+      "display_name": "GPT-6.3-Astra (Codex)",
+      "description": "Codex default context reviewed independently of the API and experimental maximum context.",
+      "context_window_tokens": 272000,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": true,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "source": "built_in_catalog"
+    },
+    {
       "model_ref": "openai-codex/gpt-daybreak-blue-latest",
       "display_name": "Daybreak Blue (Codex)",
       "description": "Codex default context reviewed independently of the API and experimental maximum context.",
@@ -9609,6 +9637,16 @@
       }
     },
     {
+      "route_ref": "openai-codex@default/gpt-6.3-astra",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
       "route_ref": "openai-codex@default/gpt-daybreak-blue-latest",
       "policy": {
         "display_name": null,
@@ -14954,6 +14992,10 @@
     {
       "model_ref": "openai-codex/gpt-6.2-sol",
       "route_ref": "openai-codex@default/gpt-6.2-sol"
+    },
+    {
+      "model_ref": "openai-codex/gpt-6.3-astra",
+      "route_ref": "openai-codex@default/gpt-6.3-astra"
     },
     {
       "model_ref": "openai-codex/gpt-daybreak-blue-latest",

@@ -9,6 +9,45 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-12 incremental review
+
+The December 12 Beijing cycle pinned the live `models.dev` payload
+(SHA-256 `52ebbfcc4bd94f029517c195da9d5666531e51dd38395bb48d9d078bcff2cb5f`,
+6,927,287 bytes, sampled **December 11, 2026 20:31 UTC**) against main
+`1fc6288f4`. The pinned refresh (with `--supplement-path`) reported 11
+drafted, 60 retained, 1 removed, 139 deferred.
+
+One adoption: **`openai/gpt-6.3-astra`** (OpenAI flagship released
+2026-12-11), adding `openai@default/gpt-6.3-astra` and
+`openai-codex@default/gpt-6.3-astra` (coverage 577→579 routes, docs
+432→433 models), mirroring the 2026-11 gpt-6.2-astra adoption (#4242).
+Evidence: the OpenAI API model index (Group B, re-fetched this cycle)
+lists GPT-6.3 Astra as the flagship for complex reasoning and coding; the
+official Codex `models.json` lists the `gpt-6.3-astra` slug with
+text/image/audio input modalities and the Codex-bundle default context of
+272000 tokens (Fast service tier, efforts low–max), so the Codex route's
+272000 default context is recorded independently of the API
+1050000 maximum, per the existing astra pattern.
+
+Declined: the other ten drafted candidates repeat the multi-cycle
+declined classes (3 macaron v1.1, 4 openai healthcare, stepfun step-5,
+volcengine dated internal ids aliasing already-routed models) with no new
+official listing evidence; the `openai/gpt-realtime-2.1` MissingUpstream
+removal is rejected a fifth consecutive cycle (the OpenAI API index,
+re-verified via independent Group B fetch, still lists GPT-Realtime-2.1
+and 2.1 mini).
+
+Independent evidence re-sampling (Groups A and B, 2026-12-12 00:42–00:47
+UTC, read-only, archived under the cycle evidence directories) confirmed:
+Alibaba Model Studio still lists glm-5.4 (in-book since 2026-12-08); the
+Tencent TokenHub and Token Plan pages still list `deepseek-v4-pro` /
+`deepseek-v4-pro-0813` without retirement markers (retained, recheck next
+cycle); the TokenHub model list still shows no MiniMax-M2.7. Mistral and
+Venice were unreachable again (TLS reset after ClientHello, fifth
+consecutive cycle). Forward schedule unchanged: Tencent Hy3 goes offline
+2026-12-30; the OpenAI Codex gpt-5.6-sol/terra picker auto-switch lands
+2026-12-23 (API-key sessions unaffected); Kimi K2.7 Code 2027-01-07.
+
 ## 2026-12-11 incremental review
 
 The December 11 Beijing cycle pinned the live `models.dev` payload
