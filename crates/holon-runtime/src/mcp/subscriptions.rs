@@ -31,6 +31,7 @@ const MAX_BURST_POLL_PAGES: usize = 8;
 const DEFAULT_POLL_MAX_EVENTS: u64 = 100;
 const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(60);
+const GET_UPDATES_CONFLICT: &str = "GET_UPDATES_CONFLICT";
 const STREAM_AUTHORIZATION_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_SUMMARY_CHARS: usize = 240;
 const MAX_LABEL_CHARS: usize = 128;
@@ -393,6 +394,7 @@ async fn run_poll_worker(
 ) {
     let mut client: Option<McpClient> = None;
     let mut backoff = INITIAL_RETRY_BACKOFF;
+    let mut conflict_backoff = PollConflictBackoff::default();
 
     loop {
         if cancel.is_cancelled() {
@@ -566,6 +568,7 @@ async fn run_poll_worker(
                     match commit_res {
                         Ok(outcome) => {
                             backoff = INITIAL_RETRY_BACKOFF;
+                            conflict_backoff = PollConflictBackoff::default();
                             if page.cursor.as_deref() != Some("") {
                                 cursor = page.cursor;
                             }
@@ -602,7 +605,22 @@ async fn run_poll_worker(
                         }
                     }
                 }
+                Err(err) if transport_kind == "stdio" && is_get_updates_conflict(&err) => {
+                    record_health_degraded(
+                        &host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        &stdio_poll_error_summary("events/poll", &err),
+                    )
+                    .await;
+                    next_delay = conflict_backoff
+                        .next_delay(min_poll_ms, uuid::Uuid::new_v4().as_u128() as u32);
+                    // This is a plugin response on a healthy transport, not a page or disconnect.
+                    break;
+                }
                 Err(err) => {
+                    conflict_backoff = PollConflictBackoff::default();
                     let summary = if transport_kind == "stdio" {
                         stdio_poll_error_summary("events/poll", &err)
                     } else {
@@ -643,10 +661,95 @@ async fn run_poll_worker(
     debug!(binding_id = %binding_id, generation, "MCP poll worker exited");
 }
 
+fn is_get_updates_conflict(error: &McpError) -> bool {
+    error.json_rpc_code() == Some(-32000)
+        && error.remote_category(&[GET_UPDATES_CONFLICT]) == Some(GET_UPDATES_CONFLICT)
+}
+
+#[derive(Default)]
+struct PollConflictBackoff(u32);
+
+impl PollConflictBackoff {
+    fn next_delay(&mut self, min_poll_ms: u64, sample: u32) -> Duration {
+        self.0 = self.0.saturating_add(1);
+        let base_ms = min_poll_ms.max(1_000);
+        let cap_ms = base_ms.max(60_000);
+        let upper_ms = base_ms
+            .saturating_mul(2u64.saturating_pow(self.0))
+            .min(cap_ms);
+        // Scale uniform random bits to the inclusive interval (width at most 59,001 ms).
+        let offset_ms = (u64::from(sample) * (upper_ms - base_ms + 1)) >> u32::BITS;
+        Duration::from_millis(base_ms + offset_ms)
+    }
+}
+
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+mod poll_conflict_tests {
+    use super::*;
+
+    #[test]
+    fn jitter_respects_floor_growth_and_saturation() {
+        let mut low = PollConflictBackoff::default();
+        let mut high = PollConflictBackoff::default();
+        for upper in [2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000] {
+            assert_eq!(low.next_delay(100, 0), Duration::from_secs(1));
+            assert_eq!(high.next_delay(100, u32::MAX), Duration::from_millis(upper));
+        }
+        assert_eq!(
+            PollConflictBackoff::default().next_delay(3_000, u32::MAX),
+            Duration::from_secs(6)
+        );
+        for (min, expected) in [(0, 60_000), (90_000, 90_000), (u64::MAX, u64::MAX)] {
+            let mut saturated = PollConflictBackoff(u32::MAX);
+            assert_eq!(
+                saturated.next_delay(min, u32::MAX),
+                Duration::from_millis(expected)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cooldown_is_independent_cancellable_and_resettable() {
+        use futures_util::poll;
+        use std::{pin::pin, task::Poll};
+        use tokio::time::advance;
+
+        let cancel = CancellationToken::new();
+        let mut conflict = PollConflictBackoff::default();
+        let mut first = pin!(sleep_or_cancel(
+            conflict.next_delay(100, u32::MAX),
+            None,
+            &cancel
+        ));
+        let mut other = pin!(sleep_or_cancel(Duration::from_secs(1), None, &cancel));
+        assert!(poll!(first.as_mut()).is_pending());
+        assert!(poll!(other.as_mut()).is_pending());
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(poll!(other.as_mut()), Poll::Ready(false));
+        assert!(poll!(first.as_mut()).is_pending());
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(poll!(first.as_mut()), Poll::Ready(false));
+
+        let mut retry = pin!(sleep_or_cancel(
+            conflict.next_delay(100, u32::MAX),
+            None,
+            &cancel
+        ));
+        assert!(poll!(retry.as_mut()).is_pending());
+        advance(Duration::from_secs(2)).await;
+        assert!(poll!(retry.as_mut()).is_pending());
+        cancel.cancel();
+        assert_eq!(poll!(retry.as_mut()), Poll::Ready(true));
+
+        // The worker discards the streak after committing a successful page.
+        conflict = PollConflictBackoff::default();
+        assert_eq!(conflict.next_delay(100, u32::MAX), Duration::from_secs(2));
+    }
+}
+
 // Do not format the underlying error on the stdio poll path. Only known
 // categories, fixed operation names, and a numeric JSON-RPC code are safe here.
 fn stdio_poll_error_summary(operation: &'static str, error: &McpError) -> String {
-    const GET_UPDATES_CONFLICT: &str = "GET_UPDATES_CONFLICT";
     const AUTHENTICATION_FAILED: &str = "AUTHENTICATION_FAILED";
     if let Some(code) = error.json_rpc_code() {
         // These are diagnostic hints, not observed HTTP transport statuses.
