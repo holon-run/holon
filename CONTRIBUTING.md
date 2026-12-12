@@ -2,6 +2,8 @@
 
 Thanks for contributing to Holon. This file captures the baseline expectations for PRs and validation.
 
+Joining through Winter of Code 6.0? Start with the [WoC contributor guide](docs/contributing/winter-of-code.md) to find a task, set up your fork, and ask a mentor for review.
+
 ## Pull Requests
 
 - Link the relevant issue or clearly describe the motivation.
