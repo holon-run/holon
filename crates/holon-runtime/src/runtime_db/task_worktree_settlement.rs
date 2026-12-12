@@ -8,7 +8,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::types::{ActiveWorkspaceEntry, AgentRegistryStatus, WorkspaceOccupancyRecord};
+use crate::types::{
+    ActiveWorkspaceEntry, AgentRegistryStatus, WorkspaceOccupancyRecord, WorktreeSession,
+};
 
 use super::{
     evidence::{upsert_agent_state_at_tx, upsert_workspace_occupancy_tx},
@@ -137,26 +139,28 @@ impl TaskWorktreeSettlementRepository<'_> {
             .await
     }
 
-    /// Transfer the exact child projection into its caller's cleanup lease.
+    /// Retire the drained child's exact projection and/or matching legacy
+    /// session before removing the checkout.
     /// The caller holds the root's lease mutex and owns all non-DB checks.
     pub(crate) fn detach_child_projection(
         &self,
         binding: &TaskWorktreeSettlementBinding,
-        expected_projection: &ActiveWorkspaceEntry,
-        expected_occupancy: &WorkspaceOccupancyRecord,
+        expected: Option<(&ActiveWorkspaceEntry, &WorkspaceOccupancyRecord)>,
+        legacy_session: Option<&WorktreeSession>,
     ) -> Result<()> {
         binding.validate()?;
-        ensure!(
-            expected_projection.execution_root_id == binding.execution_root_id
-                && expected_occupancy.execution_root_id == binding.execution_root_id
-                && expected_occupancy.holder_agent_id == binding.child_id
-                && expected_projection.workspace_id == expected_occupancy.workspace_id
-                && expected_projection.access_mode == expected_occupancy.access_mode
-                && expected_projection.occupancy_id.as_deref()
-                    == Some(expected_occupancy.occupancy_id.as_str())
-                && expected_occupancy.released_at.is_none(),
-            "task worktree handoff snapshots do not match the binding"
-        );
+        if let Some((projection, occupancy)) = expected {
+            ensure!(
+                projection.execution_root_id == binding.execution_root_id
+                    && occupancy.execution_root_id == binding.execution_root_id
+                    && occupancy.holder_agent_id == binding.child_id
+                    && projection.workspace_id == occupancy.workspace_id
+                    && projection.access_mode == occupancy.access_mode
+                    && projection.occupancy_id.as_deref() == Some(occupancy.occupancy_id.as_str())
+                    && occupancy.released_at.is_none(),
+                "task worktree handoff snapshots do not match the binding"
+            );
+        }
         self.db.transaction(|tx| {
             let settlement = find_by_parent_task_on(
                 tx,
@@ -181,17 +185,35 @@ impl TaskWorktreeSettlementRepository<'_> {
                 .context("task worktree handoff child state is missing")?;
             ensure!(
                 state.id == binding.child_id
-                    && state.active_workspace_entry.as_ref() == Some(expected_projection),
+                    && state.active_workspace_entry.as_ref()
+                        == expected.map(|(projection, _)| projection),
                 "task worktree handoff child projection changed"
             );
-            ensure_unique_active_occupancy_on(tx, expected_occupancy)?;
+            if let Some(session) = legacy_session {
+                ensure!(
+                    state.worktree_session.as_ref() == Some(session),
+                    "task worktree handoff child session changed"
+                );
+                state.worktree_session = None;
+            }
 
             let now = Utc::now();
-            state.active_workspace_entry = None;
+            if let Some((_, occupancy)) = expected {
+                ensure_unique_active_occupancy_on(tx, occupancy)?;
+                state.active_workspace_entry = None;
+                let mut released = occupancy.clone();
+                released.released_at = Some(now);
+                upsert_workspace_occupancy_tx(tx, &released)?;
+            } else {
+                let occupied: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workspace_occupancies
+                     WHERE execution_root_id = ?1 AND released_at IS NULL)",
+                    [&binding.execution_root_id],
+                    |row| row.get(0),
+                )?;
+                ensure!(!occupied, "task worktree handoff found a new occupancy");
+            }
             upsert_agent_state_at_tx(tx, &state, now)?;
-            let mut released = expected_occupancy.clone();
-            released.released_at = Some(now);
-            upsert_workspace_occupancy_tx(tx, &released)?;
             Ok(())
         })
     }

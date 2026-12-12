@@ -128,6 +128,10 @@ transaction as the audited release.
 Removal and reconciliation also block on legacy sessions and nonterminal
 tasks that name the checkout or a descendant by path. A path protects a
 checkout from cleanup but cannot prove a registration match for an exemption.
+During one-shot child completion or an original Stop that retires and drains
+its child, the cleanup lease may retire that child's own legacy session for
+the verified checkout. The session must match the checkout's exact path and
+branch; other live references still block removal.
 Registrations without recorded evidence of the original repository instance
 are reported as `repository_identity_unproven` and cannot be archived, even
 when the path and the current repository's Git inventory both show absence.

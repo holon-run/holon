@@ -271,6 +271,12 @@ impl RuntimeHandle {
                 expected_occupancy,
             } => Some((expected_projection, expected_occupancy)),
         };
+        // An older child can have a session without a registered projection.
+        // Retire only the drained child's session for this exact checkout.
+        let legacy_session = child.worktree_session.as_ref().filter(|session| {
+            session.worktree_path == root.filesystem_path
+                && Some(session.worktree_branch.as_str()) == metadata["worktree_branch"].as_str()
+        });
         let lease = host.reserve_task_worktree_cleanup_lease(
             &binding.execution_root_id,
             expected.map(|(_, occupancy)| occupancy),
@@ -280,9 +286,12 @@ impl RuntimeHandle {
                     "task worktree owner was deletion fenced before handoff"
                 );
                 self.ensure_task_worktree_has_no_competing_reference(binding, generation, &root)?;
-                if let Some((projection, occupancy)) = expected {
-                    db.task_worktree_settlements()
-                        .detach_child_projection(binding, projection, occupancy)?;
+                if expected.is_some() || legacy_session.is_some() {
+                    db.task_worktree_settlements().detach_child_projection(
+                        binding,
+                        expected,
+                        legacy_session,
+                    )?;
                 }
                 Ok(())
             },

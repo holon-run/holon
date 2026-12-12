@@ -96,7 +96,7 @@ fn handoff_clears_projection_and_releases_only_exact_occupancy() -> Result<()> {
     ledger.write_intent(&binding)?;
     let (_, revision) = stored_child_projection(db, &binding)?;
 
-    ledger.detach_child_projection(&binding, &projection, &occupancy)?;
+    ledger.detach_child_projection(&binding, Some((&projection, &occupancy)), None)?;
     assert_eq!(stored_child_projection(db, &binding)?, (None, revision + 1));
     let records = db.workspace_occupancies().latest_all()?;
     assert!(records.contains(&unrelated));
@@ -117,7 +117,7 @@ fn handoff_clears_projection_and_releases_only_exact_occupancy() -> Result<()> {
         TaskWorktreeIntentWrite::ExistingIntent
     );
     assert!(ledger
-        .detach_child_projection(&binding, &projection, &occupancy)
+        .detach_child_projection(&binding, Some((&projection, &occupancy)), None)
         .is_err());
     assert_eq!(stored_child_projection(db, &binding)?, (None, revision + 1));
     Ok(())
@@ -161,13 +161,61 @@ fn handoff_conflicts_leave_projection_revision_and_occupancies_unchanged() -> Re
         let before_occupancy = db.workspace_occupancies().latest_all()?;
         assert!(
             ledger
-                .detach_child_projection(&binding, &projection, &occupancy)
+                .detach_child_projection(&binding, Some((&projection, &occupancy)), None)
                 .is_err(),
             "handoff accepted {conflict} conflict"
         );
         assert_eq!(stored_child_projection(db, &binding)?, before_state);
         assert_eq!(db.workspace_occupancies().latest_all()?, before_occupancy);
     }
+    Ok(())
+}
+
+#[test]
+fn legacy_session_handoff_rechecks_session_and_absence_of_occupancy() -> Result<()> {
+    let fixture = TempRuntimeDb::new()?;
+    let db = &fixture.db;
+    let binding = binding();
+    let (_, mut occupancy) = seed_handoff(db, &binding, binding.child_incarnation)?;
+    let mut child = AgentState::new(&binding.child_id);
+    let session = WorktreeSession {
+        original_cwd: "/workspace".into(),
+        original_branch: "main".into(),
+        worktree_path: "/task-worktree".into(),
+        worktree_branch: "task-branch".into(),
+    };
+    child.worktree_session = Some(session.clone());
+    db.agent_states().upsert_for_fixture(&child)?;
+    let ledger = db.task_worktree_settlements();
+    ledger.write_intent(&binding)?;
+    let (_, revision) = stored_child_projection(db, &binding)?;
+
+    assert!(ledger
+        .detach_child_projection(&binding, None, Some(&session))
+        .unwrap_err()
+        .to_string()
+        .contains("new occupancy"));
+    occupancy.released_at = Some(Utc::now());
+    db.workspace_occupancies().upsert(&occupancy)?;
+    let stale = WorktreeSession {
+        worktree_branch: "other-branch".into(),
+        ..session.clone()
+    };
+    assert!(ledger
+        .detach_child_projection(&binding, None, Some(&stale))
+        .unwrap_err()
+        .to_string()
+        .contains("session changed"));
+    assert_eq!(stored_child_projection(db, &binding)?, (None, revision));
+
+    ledger.detach_child_projection(&binding, None, Some(&session))?;
+    db.with_read(|conn| {
+        let state = projected_agent_state_on(conn, &binding.child_id)?.unwrap();
+        assert!(state.worktree_session.is_none());
+        Ok(())
+    })?;
+    assert_eq!(stored_child_projection(db, &binding)?, (None, revision + 1));
+    assert_eq!(db.workspace_occupancies().latest_all()?, vec![occupancy]);
     Ok(())
 }
 

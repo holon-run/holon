@@ -54,7 +54,7 @@ pub(crate) fn require_original_stop_worktree_cleanup_tx(
     Ok(())
 }
 
-/// Transfer only the original, fully drained Stop child's exact occupancy.
+/// Transfer only the original, fully drained Stop child's checkout references.
 /// The caller holds root admission closed and rolls back on competing references.
 pub(crate) fn detach_original_stop_projection_tx(
     tx: &Transaction<'_>,
@@ -98,6 +98,20 @@ pub(crate) fn detach_original_stop_projection_tx(
 
     let now = Utc::now();
     state.active_workspace_entry = None;
+    // The global reference check still protects any other session, including
+    // one at a descendant path or for a different branch at this path.
+    let target = original
+        .intent
+        .worktree
+        .as_ref()
+        .context("missing Stop worktree")?;
+    if state.worktree_session.as_ref().is_some_and(|session| {
+        session.worktree_path == root.filesystem_path
+            && session.worktree_path == target.path
+            && session.worktree_branch == target.branch
+    }) {
+        state.worktree_session = None;
+    }
     upsert_agent_state_at_tx(tx, &state, now)?;
     let mut released = expected.clone();
     released.released_at = Some(now);
