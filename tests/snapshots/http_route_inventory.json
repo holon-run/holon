@@ -2056,7 +2056,13 @@
     "handler": "workspace_files_root",
     "operation_id": "workspaceFilesRoot",
     "tag": "workspaces",
-    "parameters": [],
+    "parameters": [
+      {
+        "name": "workspace_id",
+        "location": "path",
+        "required": true
+      }
+    ],
     "request_schema": null,
     "request_strict": null,
     "response_content_types": [
@@ -2072,7 +2078,13 @@
     "handler": "workspace_files",
     "operation_id": "workspaceFiles",
     "tag": "workspaces",
-    "parameters": [],
+    "parameters": [
+      {
+        "name": "workspace_id",
+        "location": "path",
+        "required": true
+      }
+    ],
     "request_schema": null,
     "request_strict": null,
     "response_content_types": [
