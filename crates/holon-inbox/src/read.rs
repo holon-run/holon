@@ -1,6 +1,6 @@
 use crate::{
     date, opt_date, parse_column, stamp, AgentStatus, BindingHealth, BindingKind, BindingStatus,
-    ContextBoundary, ContextScope, ContextWindow, EntryDetail, EntryRef, EntrySummary, InboxEntry,
+    BusinessKey, BusinessKeyPage, ContextBoundary, ContextScope, ContextWindow, EntryDetail, EntryRef, EntrySummary, InboxEntry,
     InboxError, InboxPayload, InboxStore, ReadPage, ReadQuery, Result, WakeClass,
     MAX_CONTEXT_LIMIT, MCP_GROUP_KEY_MAX_CHARS,
 };
@@ -11,7 +11,7 @@ use std::collections::HashMap;
 const ENTRY_COLUMNS: &str = "e.owner_agent_id, e.position, e.entry_id, e.binding_id, \
     e.binding_generation, e.external_event_id, e.source, e.event_name, e.subject, e.group_key, \
     e.wake_class, e.summary, e.payload_size, e.provenance_json, e.occurred_at, e.received_at, \
-    e.acked_at";
+    e.acked_at, e.entity_key, e.operation_key";
 
 impl InboxStore {
     /// Read one owner-scoped conversation window from a single read-only snapshot.
@@ -122,9 +122,9 @@ impl InboxStore {
             ))?;
             let groups = stmt.query_map(params![owner, through_position, limit], |row| {
                 Ok(EntrySummary {
-                    first_position: row.get(17)?,
-                    last_position: row.get(18)?,
-                    count: row.get(19)?,
+                    first_position: row.get("first_position")?,
+                    last_position: row.get("last_position")?,
+                    count: row.get("entry_count")?,
                     latest: entry_metadata(row)?,
                 })
             })?;
@@ -224,6 +224,60 @@ impl InboxStore {
         Ok((acked_count, page))
     }
 
+    /// Fetch matching deliveries (including acknowledged ones) in position
+    /// order, using only metadata. An omitted cursor starts at the retained
+    /// floor; a supplied cursor below the floor still reports a gap.
+    pub fn lookup_business_key(
+        &mut self,
+        owner: &str,
+        key: BusinessKey<'_>,
+        after_position: Option<u64>,
+        limit: Option<u64>,
+    ) -> Result<BusinessKeyPage> {
+        if !key.is_valid() {
+            return Err(InboxError::Invalid("invalid inbox business key"));
+        }
+        let limit = limit.unwrap_or(self.config.default_page_limit);
+        if limit == 0 || limit > self.config.max_page_limit {
+            return Err(InboxError::Invalid("inbox page limit out of range"));
+        }
+        let tx = self.conn.transaction()?;
+        let (head, floor) = positions(&tx, owner)?;
+        let after = after_position.unwrap_or(floor);
+        validate_floor(after, floor)?;
+        let mut page = BusinessKeyPage {
+            entries: Vec::new(),
+            next_after_position: after,
+            has_more: false,
+            retained_floor_position: floor,
+        };
+        if after < head {
+            let (column, index, value) = match key {
+                BusinessKey::Entity(key) => ("entity_key", "idx_inbox_entries_entity_key", key),
+                BusinessKey::Operation(key) => {
+                    ("operation_key", "idx_inbox_entries_operation_key", key)
+                }
+            };
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {ENTRY_COLUMNS} FROM inbox_entries e INDEXED BY {index}
+                 WHERE e.owner_agent_id = ?1 AND e.{column} = ?2 AND e.position > ?3
+                 ORDER BY e.position LIMIT ?4"
+            ))?;
+            let mut rows = stmt.query(params![owner, value, after, limit + 1])?;
+            for _ in 0..limit {
+                let Some(row) = rows.next()? else {
+                    break;
+                };
+                let entry = entry_metadata(row)?;
+                page.next_after_position = entry.entry.position;
+                page.entries.push(entry);
+            }
+            page.has_more = rows.next()?.is_some();
+        }
+        tx.commit()?;
+        Ok(page)
+    }
+
     /// Load one owner-scoped entry and its optional payload in one snapshot.
     pub fn read_entry_detail(&self, owner: &str, entry_id: &str) -> Result<EntryDetail> {
         self.conn
@@ -236,11 +290,11 @@ impl InboxStore {
                 params![owner, entry_id],
                 |row| {
                     let metadata = entry_metadata(row)?;
-                    let payload = if let Some(content_type) = row.get(17)? {
+                    let payload = if let Some(content_type) = row.get("content_type")? {
                         Some(InboxPayload {
                             content_type,
-                            payload_sha256: row.get(18)?,
-                            bytes: row.get(19)?,
+                            payload_sha256: row.get("payload_sha256")?,
+                            bytes: row.get("payload_blob")?,
                         })
                     } else {
                         None
@@ -424,6 +478,8 @@ fn entry_metadata(row: &Row<'_>) -> rusqlite::Result<InboxEntry> {
         binding_id: row.get(3)?,
         binding_generation: row.get(4)?,
         external_event_id: row.get(5)?,
+        entity_key: row.get(17)?,
+        operation_key: row.get(18)?,
         source: row.get(6)?,
         event_name: row.get(7)?,
         subject: row.get(8)?,

@@ -22,6 +22,7 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
         InboxCommands::Status { agent }
         | InboxCommands::Read { agent, .. }
         | InboxCommands::Context { agent, .. }
+        | InboxCommands::Lookup { agent, .. }
         | InboxCommands::Ack { agent, .. }
         | InboxCommands::Webhook { agent, .. }
         | InboxCommands::Subscribe { agent, .. }
@@ -110,6 +111,30 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
                     url.path(),
                     url.query().unwrap_or_default()
                 ))
+                .await?
+        }
+        InboxCommands::Lookup {
+            entity_key,
+            operation_key,
+            after_position,
+            limit,
+            ..
+        } => {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            if let Some(key) = entity_key {
+                query.append_pair("entity_key", &key);
+            }
+            if let Some(key) = operation_key {
+                query.append_pair("operation_key", &key);
+            }
+            if let Some(position) = after_position {
+                query.append_pair("after_position", &position.to_string());
+            }
+            if let Some(limit) = limit {
+                query.append_pair("limit", &limit.to_string());
+            }
+            client
+                .get_control_json(&format!("{}/lookup?{}", url.path(), query.finish()))
                 .await?
         }
         InboxCommands::Ack {

@@ -61,6 +61,7 @@ fn separate_connections_serialize_intake_and_wait_registration() {
     let provenance = json!({});
     let event = IncomingEvent {
         external_event_id: Some("occurrence"),
+        business_keys: Default::default(),
         source: "fixture",
         event_name: "complete",
         subject: Some("build-7"),

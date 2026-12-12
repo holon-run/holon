@@ -19,6 +19,7 @@ fn event(external_event_id: Option<&'static str>) -> IncomingEvent<'static> {
     static PROVENANCE: OnceLock<serde_json::Value> = OnceLock::new();
     IncomingEvent {
         external_event_id,
+        business_keys: Default::default(),
         source: "webhook",
         event_name: "webhook",
         subject: None,
@@ -224,6 +225,15 @@ fn webhook_purge_agent_clears_tokens_and_bindings() {
 
 #[test]
 fn v1_database_upgrades_in_place_with_webhook_support() {
+    legacy_database_upgrades_in_place_with_webhook_support(1);
+}
+
+#[test]
+fn v3_database_upgrades_in_place_preserving_webhooks() {
+    legacy_database_upgrades_in_place_with_webhook_support(3);
+}
+
+fn legacy_database_upgrades_in_place_with_webhook_support(version: i64) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inbox.db");
     {
@@ -238,18 +248,28 @@ fn v1_database_upgrades_in_place_with_webhook_support() {
             )
             .unwrap();
     }
-    // Simulate a pre-v2 ledger: no webhook table, version 1.
+    // Simulate a v1 ledger: no webhook table or business keys.
     {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP TABLE inbox_webhook_tokens;
-             ALTER TABLE inbox_bindings DROP COLUMN mcp_failure_kind;
-             DELETE FROM inbox_bindings WHERE kind = 'webhook';
-             PRAGMA user_version = 1;",
+            "DROP INDEX idx_inbox_entries_entity_key;
+             DROP INDEX idx_inbox_entries_operation_key;
+             ALTER TABLE inbox_entries DROP COLUMN entity_key;
+             ALTER TABLE inbox_entries DROP COLUMN operation_key;",
         )
         .unwrap();
+        if version == 1 {
+            conn.execute_batch(
+                "DROP TABLE inbox_webhook_tokens;
+                 ALTER TABLE inbox_bindings DROP COLUMN mcp_failure_kind;
+                 DELETE FROM inbox_bindings WHERE kind = 'webhook';",
+            )
+            .unwrap();
+        }
+        conn.pragma_update(None, "user_version", version).unwrap();
     }
     let mut store = InboxStore::open(&path, InboxConfig::default()).unwrap();
+    let expected_token = token(if version == 1 { 2 } else { 1 });
     let migrated = store
         .ensure_webhook_binding(
             "alice",
@@ -259,9 +279,14 @@ fn v1_database_upgrades_in_place_with_webhook_support() {
             at(10),
         )
         .unwrap();
-    assert_eq!(migrated.token, token(2));
+    assert_eq!(migrated.token, expected_token);
     assert!(store
-        .resolve_active_webhook_by_token(&token(2))
+        .resolve_active_webhook_by_token(&expected_token)
         .unwrap()
         .is_some());
+    let conn = Connection::open(&path).unwrap();
+    conn.prepare("SELECT entity_key, operation_key FROM inbox_entries")
+        .unwrap();
+    conn.prepare("SELECT mcp_failure_kind FROM inbox_bindings")
+        .unwrap();
 }
