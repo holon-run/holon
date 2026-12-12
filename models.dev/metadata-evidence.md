@@ -5,6 +5,34 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-13
+
+Pinned payload: SHA-256 `fc101841dea5`, 6,948,779 bytes, sampled
+December 12, 2026 20:31 UTC, against main `56ba7b836`. Pinned refresh
+(with `--supplement-path`): 13 drafted / 61 retained / 1 removed / 131
+deferred. No route changes were adopted this cycle; the refresh products
+were restored to HEAD after review and the coverage gate re-passed at the
+unchanged 579-route baseline.
+
+Declined metadata signals: the thirteen drafted candidates repeat the
+multi-cycle declined classes (macaron, openai healthcare, stepfun step-5,
+volcengine dated internal ids) with no new official listing evidence; the
+`openai/gpt-realtime-2.1` MissingUpstream removal is rejected a sixth
+time (the OpenAI API model index, re-verified this cycle via independent
+Group B fetch, still lists GPT-Realtime-2.1 and 2.1 mini). Retained
+model-field drift written by the pinned refresh was again reverted to
+HEAD per the standing decline decisions.
+
+Re-verified listings (Group A evidence, sampled 2026-12-12 20:34–20:42
+UTC): Tencent TokenHub/Token Plan pages still list `deepseek-v4-pro`
+and `deepseek-v4-pro-0813` with no retirement marker (retained,
+rechecked next cycle); MiniMax-M2.7 confirmed offline 2026-11-17 with no
+in-book Tencent route; Xiaomi Token Plan confirms
+`mimo-v2.6-pro-ultraspeed` on Pro/Max tiers (in-book); MiniMax
+coding-plan mentions M3/M4 (M4 in-book). Mistral and Venice remained
+unreachable (DNS pollution pattern, sixth consecutive cycle); no
+metadata change is made without official evidence.
+
 ## Incremental review: 2026-12-12
 
 Pinned payload: SHA-256
