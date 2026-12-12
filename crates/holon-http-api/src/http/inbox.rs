@@ -16,10 +16,13 @@ use holon_domain::{
     ids::{capability_id, validate_agent_id_format},
     AgentRegistryStatus,
 };
-pub use holon_inbox::{AgentStatus as InboxAgentStatus, ReadPage as InboxReadPage};
+pub use holon_inbox::{
+    AgentStatus as InboxAgentStatus, BusinessKeyPage as InboxBusinessKeyPage,
+    ReadPage as InboxReadPage,
+};
 use holon_inbox::{
-    BindingScope, EntryDetail, InboxEntry, InboxError, IncomingEvent, IncomingPayload, ReadQuery,
-    Receipt, WakeClass,
+    BindingScope, BusinessKey, EntryDetail, InboxEntry, InboxError, IncomingEvent, IncomingPayload,
+    ReadQuery, Receipt, WakeClass,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -191,9 +194,9 @@ fn authorize(headers: &HeaderMap, state: &AppState, target: &str) -> HttpResult<
 fn ledger_error(error: anyhow::Error) -> (StatusCode, Json<Value>) {
     match error.downcast_ref::<InboxError>() {
         Some(InboxError::EntryNotFound) => not_found("inbox entry not found"),
-        Some(InboxError::Invalid(reason)) if *reason == "inbox page limit out of range" => {
-            bad_request(*reason)
-        }
+        Some(InboxError::Invalid(
+            reason @ ("inbox page limit out of range" | "invalid inbox business key"),
+        )) => bad_request(*reason),
         Some(InboxError::GapDetected {
             retained_floor_position,
         }) => http_error(
@@ -239,6 +242,43 @@ pub(super) async fn entries(
         .host
         .with_inbox(move |store| {
             store.read_entries(&agent_id, query.ledger_query(None), Utc::now())
+        })
+        .await
+        .map(Json)
+        .map_err(ledger_error)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InboxBusinessKeyQuery {
+    entity_key: Option<String>,
+    operation_key: Option<String>,
+    after_position: Option<u64>,
+    limit: Option<u64>,
+}
+
+pub(super) async fn lookup(
+    State(state): State<Arc<AppState>>,
+    Path(agent_id): Path<String>,
+    headers: HeaderMap,
+    query: Result<Query<InboxBusinessKeyQuery>, QueryRejection>,
+) -> HttpResult<Json<InboxBusinessKeyPage>> {
+    authorize(&headers, &state, &agent_id)?;
+    let Query(query) = query.map_err(|_| bad_request("invalid inbox business key query"))?;
+    let (key, is_entity) = match (query.entity_key, query.operation_key) {
+        (Some(key), None) => (key, true),
+        (None, Some(key)) => (key, false),
+        _ => return Err(bad_request("supply exactly one inbox business key")),
+    };
+    state
+        .host
+        .with_inbox(move |store| {
+            let key = if is_entity {
+                BusinessKey::Entity(&key)
+            } else {
+                BusinessKey::Operation(&key)
+            };
+            store.lookup_business_key(&agent_id, key, query.after_position, query.limit)
         })
         .await
         .map(Json)
@@ -489,6 +529,7 @@ pub(super) async fn webhook_ingress(
         .with_inbox(move |store| {
             let event = IncomingEvent {
                 external_event_id: external_event_id.as_deref(),
+                business_keys: Default::default(),
                 source: "webhook",
                 event_name: event_name.as_str(),
                 subject: subject.as_deref(),

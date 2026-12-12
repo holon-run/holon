@@ -1422,6 +1422,53 @@
   },
   {
     "method": "get",
+    "path": "/api/control/agents/{agent_id}/inbox/lookup",
+    "handler": "lookup",
+    "operation_id": "lookupInboxBusinessKey",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "after_position",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "entity_key",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "limit",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "operation_key",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/agents/{agent_id}/inbox/status",
     "handler": "status",
     "operation_id": "getInboxStatus",

@@ -136,6 +136,20 @@ pub enum InboxCommands {
         #[command(flatten)]
         query: InboxReadOptions,
     },
+    /// Look up retained deliveries by one exact business key (read-only)
+    #[command(group(ArgGroup::new("business_key").required(true).args(["entity_key", "operation_key"])))]
+    Lookup {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long, value_name = "KEY")]
+        entity_key: Option<String>,
+        #[arg(long, value_name = "KEY")]
+        operation_key: Option<String>,
+        #[arg(long = "after", value_name = "POSITION")]
+        after_position: Option<u64>,
+        #[arg(long, value_name = "N")]
+        limit: Option<u64>,
+    },
     /// Acknowledge explicit entry IDs or all entries through a position
     #[command(group(ArgGroup::new("ack_target").required(true).args(["entry_ids", "through"])))]
     Ack {

@@ -299,8 +299,8 @@ fn ingest_one(
     conn.execute(
         "INSERT INTO inbox_entries (owner_agent_id,position,entry_id,binding_id,binding_generation,
             external_event_id,source,event_name,subject,group_key,wake_class,summary,payload_size,
-            provenance_json,occurred_at,received_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+            provenance_json,occurred_at,received_at,entity_key,operation_key)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
         params![
             owner,
             position,
@@ -318,6 +318,8 @@ fn ingest_one(
             event.provenance.to_string(),
             stamp(event.occurred_at),
             received_at,
+            event.business_keys.entity(),
+            event.business_keys.operation(),
         ],
     )?;
     if let Some(payload) = event.payload {
