@@ -894,7 +894,7 @@ Holon 对 HTTP 端点实施会话超时控制与可选的 CSRF 跨站请求防�
 | `events` | array | MCP 事件绑定列表；每项包含 `event_name`（string）、可选的 `allowed_arguments`（object）以及可选的 `allowed_delivery`（string list） |
 | `tools` | string_list | 该实例上允许调用的工具名称列表，或用 `"*"` 允许全部已暴露工具；创建绑定时省略 `--tool`（和 `--event`）等价于 `["*"]` |
 
-`allowed_arguments` 中的每个键都必须出现在订阅参数中并满足严格 JSON 相等校验；遗漏键或通配值都会被拒绝。省略 `allowed_delivery` 或留空时，同时允许 `poll` 和 `stream`。访问控制遵循 fail-closed 原则：没有匹配的绑定时，事件订阅和工具调用会直接被拒绝，不会访问连接器。若多个已绑定的 MCP 实例提供同一个 `event_name` 且调用方省略了 `connector_id`，宿主会返回 `ambiguous_source` 及候选实例 ID，不会隐式择一。
+`allowed_arguments` 仅为兼容和操作者查看保留，不决定订阅准入或持续投递。订阅参数是否必填、是否合法，由事件源的 `inputSchema` 判断。已有绑定会保留其字段值，但升级后写入 `repo=A` 的绑定不再把该 Agent 限于 `A`（例如共享的安装级凭据能够读取 `B` 时，它可以订阅 `repo=B`）。省略 `allowed_delivery` 或留空时，同时允许 `poll` 和 `stream`。未绑定的事件与工具仍遵循 fail-closed 原则：没有匹配的绑定时，事件订阅和工具调用会直接被拒绝，不会访问连接器。若多个已绑定的 MCP 实例提供同一个 `event_name` 且调用方省略了 `connector_id`，宿主会返回 `ambiguous_source` 及候选实例 ID，不会隐式择一。
 
 ### 示例
 

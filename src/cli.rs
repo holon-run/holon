@@ -1080,6 +1080,7 @@ pub enum ConfigConnectorCommands {
         /// Bind a named MCP event; repeat for multiple events.
         #[arg(long = "event")]
         events: Vec<String>,
+        /// Record advisory event argument hints; these do not gate subscriptions.
         #[arg(
             long = "allow-arg",
             requires = "events",

@@ -82,6 +82,36 @@ mod tests {
             .unwrap();
         assert!(config.bindings.is_empty());
     }
+
+    #[test]
+    fn event_remove_honors_wildcard_coverage_regardless_of_advisory_hints() {
+        for with_hint in [true, false] {
+            let mut config = config();
+            config
+                .upsert_binding("agent", "plugin", &[], &[event("one", "stream")])
+                .unwrap();
+            let mut wildcard = event("other", "stream");
+            if !with_hint {
+                wildcard.allowed_arguments.clear();
+            }
+            config
+                .upsert_binding("*", "plugin", &[], &[wildcard])
+                .unwrap();
+
+            let err = config
+                .remove_binding("agent", "plugin", &[], &["event.sample".into()])
+                .expect_err("wildcard grant still covers the event");
+            assert!(err.to_string().contains("remain covered"));
+            assert_eq!(config.bindings.len(), 2);
+
+            // Coverage is mode-based: once the wildcard grant no longer
+            // allows the stream delivery mode, the revoke can proceed.
+            config.bindings[1].events[0].allowed_delivery = vec!["poll".into()];
+            config
+                .remove_binding("agent", "plugin", &[], &["event.sample".into()])
+                .unwrap();
+        }
+    }
 }
 use anyhow::bail;
 
@@ -277,13 +307,10 @@ fn is_empty(binding: &ConnectorBindingConfigFile) -> bool {
 }
 
 fn event_grants_overlap(a: &McpEventBindingConfigFile, b: &McpEventBindingConfigFile) -> bool {
+    // Argument hints are advisory and do not gate subscription admission, so
+    // coverage depends only on the event and its intersecting delivery modes.
     a.event_name == b.event_name
         && ["poll", "stream"]
             .iter()
             .any(|mode| a.allows_delivery(mode) && b.allows_delivery(mode))
-        && a.allowed_arguments.iter().all(|(key, value)| {
-            b.allowed_arguments
-                .get(key)
-                .is_none_or(|other| other == value)
-        })
 }

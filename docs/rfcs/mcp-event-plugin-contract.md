@@ -97,7 +97,7 @@ spawning a `uxc` CLI wrapper or requiring the `uxc` background daemon:
 | :--- | :--- | :--- |
 | **Credential storage & configuration UX** | **Holon (`$HOLON_HOME/credentials.json`, Holon CLI & Web GUI)** | Keeps `$HOLON_HOME` completely self-contained for Docker volumes, multi-instance isolation, and single-binary installs where `uxc` CLI is absent. Extends `holon-config` `credentials.json` to support multi-field secrets and OAuth2 token/refresh state alongside LLM and web-provider profiles. |
 | **Protocol signing & OAuth2 token refresh execution** | **Embedded `uxc` library (via host `CredentialProvider` callback)** | Reuses `uxc`'s battle-tested HTTP auth headers, request signers, child env template materialization, and OAuth2 refresh flow in memory; refreshed token state is persisted back to `$HOLON_HOME/credentials.json` through Holon's callback—never touching `~/.uxc/` and eliminating refresh-token split-brain across inbound `events/*` and outbound `tools/call`. |
-| **Plugin installation, credential binding & per-agent grants** | **Holon Control Plane** | Operators register trusted plugin installations, bind an installation to a named Holon credential profile, and grant concrete `(agent_id, connector_id, allowed_events, allowed_arguments, allowed_tools)` scopes. |
+| **Plugin installation, credential binding & per-agent grants** | **Holon Control Plane** | Operators register trusted plugin installations, bind an installation to a named Holon credential profile, and grant concrete `(agent_id, connector_id, allowed_events, allowed_tools)` scopes; `allowed_arguments` remains advisory binding metadata. |
 
 Agent subprocesses (`HOLON_CALLER_*`) interact only with `RuntimeHost` over
 local HTTP:
@@ -124,16 +124,20 @@ local HTTP:
    and advertised `delivery` modes (`poll`, `stream`, `webhook`), plus tool
    schemas.
 3. Before opening any subscription or executing `tools/call`, Holon validates
-   arguments against both the descriptor's `inputSchema` and the **local
-   operator grant**:
-   - An argument schema of `"type": "string"` for `repo` is **not** permission
-     to subscribe to arbitrary repositories.
-   - A grant for `repo = "holon-run/holon"` admits `{ "repo": "holon-run/holon" }`
-     and rejects `{ "repo": "other/repo" }`, wildcards, or omitted required
-     scopes.
-   - Exact-agent and wildcard-agent grants are additive. A delivery mode is
-     allowed only if one applicable grant allows both the supplied arguments
-     and that mode; grant order does not affect authorization.
+   arguments against the descriptor's `inputSchema`. Binding grants authorize
+   the installation, event or tool name, and delivery mode, not individual
+   argument values:
+   - `events[].allowed_arguments` is advisory metadata retained for
+     compatibility and operator inspection. It is readable and writable, but
+     it never blocks subscription admission or ongoing delivery. A binding
+     written with `repo = "holon-run/holon"` therefore admits
+     `{ "repo": "other/repo" }`, wildcard strings, or an omitted key that the
+     event contract marks optional.
+   - Exact-agent and wildcard-agent event grants are additive. A delivery mode
+     is allowed if any applicable grant for the event allows that mode; grant
+     order does not affect authorization.
+   - The event source's `inputSchema` remains authoritative for required and
+     invalid subscription arguments.
    - An upstream `401`/`403` refusal is recorded and surfaced as an
      authentication/permission error—never a trigger to silently try another
      credential profile.
@@ -157,8 +161,10 @@ and its `position`. Regrants or incompatible schema changes fence the previous
 `inbox_bindings.generation`.
 
 Poll workers recheck the grant on each poll, and stream workers recheck it
-before committing events or heartbeat progress. Loss of authorization retires
-the binding with a revocation reason, including when its pinned delivery mode
+before committing events or heartbeat progress. The recheck covers the event
+grant, installation availability, and delivery mode; advisory
+`allowed_arguments` does not participate. Loss of authorization retires the
+binding with a revocation reason, including when its pinned delivery mode
 is no longer allowed but another mode still is. There is no automatic delivery
 mode switch. If the authorization check cannot complete, the worker commits
 nothing, records degraded health, and retries with backoff instead of retiring.
@@ -313,8 +319,11 @@ validation.
   them on the host without publishing them to agents, and keeps secret
   values out of credential diagnostics. For schema-based HTTP connectors,
   credentialed dispatch is same-origin and does not follow redirects.
-  MCP `events[].allowed_arguments` separately requires an exact match for
-  every configured key/value; missing keys and mismatches fail closed.
+  MCP `events[].allowed_arguments` is advisory metadata retained for
+  compatibility and operator inspection. It does not gate subscription
+  admission or ongoing delivery authorization: a binding written with
+  `repo=A` still lets that agent subscribe to `repo=B`, and the event
+  source's `inputSchema` decides which arguments are required or valid.
   Operators can register the same service as independent
   instances (`github-ro`, `github-rw`), each using a least-privilege
   `credential_profile`, and bind only the needed instance to each agent.
@@ -454,7 +463,7 @@ decoded into `$AGENT_HOME/tmp/mcp-<uuid>.<ext>` and replaced with
 
 | Case | Required Behavior |
 | :--- | :--- |
-| **Capability & grant enforcement** | Server without `io.modelcontextprotocol/events` is rejected on event ops without calling `events/*`; ungranted `repo`, ungranted tool, or ungranted `connector_id` fails closed with zero network traffic to upstream. |
+| **Capability & grant enforcement** | Server without `io.modelcontextprotocol/events` is rejected on event ops without calling `events/*`; ungranted event, ungranted tool, or ungranted `connector_id` fails closed with zero network traffic to upstream. Advisory `allowed_arguments` values never deny a subscription; the event `inputSchema` decides argument validity. |
 | **Self-contained `$HOLON_HOME` credentials** | Embedded `uxc::mcp` never reads or creates `~/.uxc/`; OAuth token refreshes persist atomically into `$HOLON_HOME/credentials.json` and are shared across `events/*` and `holon connector call`; agent subprocess environments never contain raw plugin secrets. |
 | **Overlapping installations** | Two granted installations offering the same `event_name` return `ambiguous_source` with candidate handles when `--connector` is omitted; explicit `--connector` binds deterministically. |
 | **Atomic `poll` page + checkpoint** | The host commits all page entries, checkpoint changes, and successful health transitions in one `inbox.db` transaction after validating current binding generation, status, and authorization. A rejected page or failed commit preserves the checkpoint and cannot mark the binding healthy; `truncated = true` sets `gap_detected = 1`. |
