@@ -5830,9 +5830,10 @@ export interface components {
             /** @description Granted MCP event bindings with argument and delivery constraints. */
             events: {
                 /**
-                 * @description Required exact argument constraints. Every constrained key must be
-                 *      present and equal in the subscription arguments; omitted keys or
-                 *      wildcard strings are rejected fail-closed.
+                 * @description Advisory argument hints retained for compatibility and operator
+                 *      inspection. They do not gate subscription admission or runtime
+                 *      re-authorization; the event source's input schema decides which
+                 *      arguments are required or valid.
                  */
                 allowed_arguments?: {
                     [key: string]: unknown;
