@@ -1126,6 +1126,12 @@ async fn child_actual_git_cleanup_is_saved_before_audit_failure_and_never_repeat
             path.to_str().unwrap(),
         ],
     )?;
+    let worktree = crate::runtime::http_test_support::register_git_worktree_cleanup_fixture(
+        runtime.runtime_db(),
+        &repo,
+        &path,
+        "child-original-result",
+    )?;
     let at = runtime.now();
     let task = TaskRecord {
         id: crate::ids::task_id(),
@@ -1137,9 +1143,7 @@ async fn child_actual_git_cleanup_is_saved_before_audit_failure_and_never_repeat
         parent_message_id: None,
         work_item_id: None,
         summary: Some("real Git child completion".into()),
-        detail: Some(
-            serde_json::json!({"workspace_mode":"worktree","worktree":{"worktree_path":path,"worktree_branch":"child-original-result"}}),
-        ),
+        detail: Some(serde_json::json!({"workspace_mode":"worktree","worktree":worktree})),
         recovery: Some(TaskRecoverySpec::ChildAgentTask {
             summary: "real Git child completion".into(),
             prompt: "accepted".into(),

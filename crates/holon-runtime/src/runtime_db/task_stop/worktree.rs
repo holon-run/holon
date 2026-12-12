@@ -1,11 +1,123 @@
 //! Qualified original association and execution facts for the held FS interval.
 use super::*;
 use crate::{
-    runtime_db::task_snapshot,
-    system::{EffectiveExecution, ExecutionScopeKind},
-    types::TaskTargetKind,
+    runtime_db::{
+        evidence::{upsert_agent_state_at_tx, upsert_workspace_occupancy_tx},
+        repositories::projected_agent_state_on,
+        task_snapshot,
+        task_worktree_settlement::ensure_unique_active_occupancy_on,
+    },
+    system::{EffectiveExecution, ExecutionScopeKind, WorkspaceProjectionKind},
+    types::{ExecutionRootEntry, TaskTargetKind, WorkspaceOccupancyRecord},
 };
 use std::path::PathBuf;
+
+/// Stop may clean up only the exact checkout of the child it retired itself.
+pub(crate) fn require_original_stop_worktree_cleanup_tx(
+    tx: &Transaction<'_>,
+    original: &TaskStopRecord,
+    exit: &crate::host::TaskStopWorktreeProducerExit,
+    root: &ExecutionRootEntry,
+) -> Result<()> {
+    let stops =
+        load_task_stop_by_sequence_tx(tx, &original.intent.task.scope, original.effect_seq)?;
+    let current = stops
+        .records
+        .first()
+        .context("original worktree Stop missing")?;
+    ensure!(
+        current.prepared == original.prepared
+            && current.receipt_binding() == original.receipt_binding()
+            && current.progress.worktree == TaskStopWorktreeState::Pending,
+        "original worktree Stop binding changed"
+    );
+    let facts = prepare_original_task_stop_worktree_tx(tx, current)?
+        .context("original Stop worktree association changed")?;
+    let OriginalTaskStopWorktreeDisposition::RequireOriginalChildTeardown { identity_revision } =
+        facts.disposition
+    else {
+        anyhow::bail!("original Stop worktree cleanup authority changed");
+    };
+    let registration = &facts.metadata["registration"];
+    let token = root
+        .worktree
+        .as_ref()
+        .and_then(|artifact| artifact.generation.as_ref());
+    ensure!(
+        exit.proves_original_child_teardown(current, identity_revision)
+            && registration["execution_root_id"].as_str() == Some(root.execution_root_id.as_str())
+            && token.is_some_and(
+                |token| registration["generation_token"].as_str() == Some(token.token.as_str())
+            ),
+        "original Stop no longer proves teardown for this worktree"
+    );
+    Ok(())
+}
+
+/// Transfer only the original, fully drained Stop child's checkout references.
+/// The caller holds root admission closed and rolls back on competing references.
+pub(crate) fn detach_original_stop_projection_tx(
+    tx: &Transaction<'_>,
+    original: &TaskStopRecord,
+    exit: &crate::host::TaskStopWorktreeProducerExit,
+    root: &ExecutionRootEntry,
+    expected: &WorkspaceOccupancyRecord,
+) -> Result<()> {
+    require_original_stop_worktree_cleanup_tx(tx, original, exit, root)?;
+    let child = original
+        .intent
+        .child
+        .as_ref()
+        .context("missing Stop child")?;
+    let owner = &original.intent.task.scope;
+    ensure!(
+        root.worktree.as_ref().is_some_and(|worktree| {
+            worktree.registered_by_agent_id.as_deref() == Some(owner.agent_id.as_str())
+                && worktree.registered_by_incarnation == Some(owner.identity_incarnation)
+        }) && expected.execution_root_id == root.execution_root_id
+            && expected.workspace_id == root.workspace_id
+            && expected.holder_agent_id == child.scope.agent_id
+            && expected.released_at.is_none(),
+        "Stop worktree occupancy does not belong to the original child and registration"
+    );
+    let mut state = projected_agent_state_on(tx, &child.scope.agent_id)?
+        .context("missing Stop child projection state")?;
+    ensure!(
+        state.id == child.scope.agent_id
+            && state.active_workspace_entry.as_ref().is_some_and(|entry| {
+                entry.execution_root_id == root.execution_root_id
+                    && entry.workspace_id == root.workspace_id
+                    && entry.execution_root == root.filesystem_path
+                    && entry.projection_kind == WorkspaceProjectionKind::GitWorktreeRoot
+                    && entry.occupancy_id.as_deref() == Some(expected.occupancy_id.as_str())
+                    && entry.access_mode == expected.access_mode
+            }),
+        "original Stop child projection changed"
+    );
+    ensure_unique_active_occupancy_on(tx, expected)?;
+
+    let now = Utc::now();
+    state.active_workspace_entry = None;
+    // The global reference check still protects any other session, including
+    // one at a descendant path or for a different branch at this path.
+    let target = original
+        .intent
+        .worktree
+        .as_ref()
+        .context("missing Stop worktree")?;
+    if state.worktree_session.as_ref().is_some_and(|session| {
+        session.worktree_path == root.filesystem_path
+            && session.worktree_path == target.path
+            && session.worktree_branch == target.branch
+    }) {
+        state.worktree_session = None;
+    }
+    upsert_agent_state_at_tx(tx, &state, now)?;
+    let mut released = expected.clone();
+    released.released_at = Some(now);
+    upsert_workspace_occupancy_tx(tx, &released)?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OriginalTaskStopWorktreeDisposition {
@@ -70,6 +182,7 @@ pub(crate) fn prepare_original_task_stop_worktree_tx(
     if metadata.get("worktree_path").and_then(|v| v.as_str()) != Some(target.path.as_str())
         || metadata.get("worktree_branch").and_then(|v| v.as_str()) != Some(target.branch.as_str())
         || metadata.get("original_cwd").and_then(|v| v.as_str()) != Some(root)
+        || metadata.get("registration") != original_metadata.and_then(|v| v.get("registration"))
         || !std::path::Path::new(root).is_absolute()
         || !std::path::Path::new(&target.path).is_absolute()
     {

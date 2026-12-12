@@ -136,21 +136,8 @@ impl RuntimeHost {
                         }),
                     ))
                     .await?;
-                child_runtime
-                    .enter_worktree(
-                        seed.original_cwd.clone(),
-                        seed.original_branch.clone(),
-                        seed.worktree_path.clone(),
-                        seed.worktree_branch.clone(),
-                    )
-                    .await?;
-                task_detail["worktree"] = json!({
-                    "worktree_path": seed.worktree_path,
-                    "worktree_branch": seed.worktree_branch,
-                    "projection_kind": "git_worktree_root",
-                    "original_cwd": seed.original_cwd,
-                    "original_branch": seed.original_branch,
-                });
+                child_runtime.enter_managed_worktree(seed.clone()).await?;
+                task_detail["worktree"] = seed.task_worktree_detail();
                 if matches!(
                     task.recovery.as_ref(),
                     Some(
@@ -166,7 +153,7 @@ impl RuntimeHost {
                     )
                 ) {
                     task_detail["worktree"]["generation"] = child_runtime
-                        .bind_new_task_worktree_generation(&task.id, &seed)
+                        .bind_new_task_worktree_generation(&parent_runtime, &task.id, &seed)
                         .await?;
                 }
             }

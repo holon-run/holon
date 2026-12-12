@@ -65,6 +65,7 @@ pub mod work_item;
 pub mod work_item_scheduling;
 mod workspace;
 mod workspace_identity;
+mod workspace_reconciliation;
 
 pub use agent::*;
 pub use agent_observation::*;
@@ -95,6 +96,7 @@ pub use wake::*;
 pub use work_item::*;
 pub use workspace::*;
 pub use workspace_identity::*;
+pub use workspace_reconciliation::*;
 
 pub use image_contract::{
     parse_image_dimensions, ImageConversionMetadata, ImageGenerationApi, ImageGenerationContract,

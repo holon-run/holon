@@ -79,6 +79,7 @@ pub mod web;
 pub mod work_item_plan;
 pub mod work_item_refs;
 pub mod work_item_scheduling;
+mod workspace_reconciliation;
 pub mod x_search;
 
 #[cfg(any(test, feature = "http-test-support"))]

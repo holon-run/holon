@@ -3,7 +3,7 @@ use super::child_task_terminal::OriginalChildTaskProducer;
 use super::task_worktree_settlement_lock::lock_task_worktree_settlement;
 use super::worktree::cleanup::{
     cleanup_fenced_original_control_metadata, original_task_deletion_fenced,
-    original_task_deletion_fenced_on, ObservedOriginalControlCleanup,
+    ObservedOriginalControlCleanup,
 };
 use super::worktree::{
     TaskOwnedWorktreeCleanup, TaskOwnedWorktreeCleanupStatus, TaskWorktreeGeneration,
@@ -11,6 +11,7 @@ use super::worktree::{
 };
 use super::*;
 use crate::host_registry::WorkspaceCleanupLeaseGuard;
+use crate::runtime_db::repositories::WorktreeCleanupTask;
 use crate::runtime_db::task_worktree_settlement::{
     TaskWorktreeIntentWrite, TaskWorktreeSettlementBinding,
 };
@@ -159,13 +160,14 @@ impl RuntimeHandle {
                     let (lease, root, verified) = self
                         .reserve_fenced_task_worktree(binding, generation, &candidate)
                         .await?;
-                    cleanup_lease = Some(lease);
+                    let lease = cleanup_lease.insert(lease);
                     self.cleanup_fenced_task_worktree(
                         binding,
                         generation,
                         &root,
                         verified,
                         &mut candidate,
+                        lease,
                     )
                     .await
                 }
@@ -246,6 +248,7 @@ impl RuntimeHandle {
             generation,
             TaskWorktreeHandoffSnapshot {
                 parent_task_id: &binding.task_id,
+                parent: (&binding.parent_id, binding.parent_incarnation),
                 child_id: &binding.child_id,
                 child_incarnation: binding.child_incarnation,
                 worktree_path: Path::new(
@@ -268,6 +271,12 @@ impl RuntimeHandle {
                 expected_occupancy,
             } => Some((expected_projection, expected_occupancy)),
         };
+        // An older child can have a session without a registered projection.
+        // Retire only the drained child's session for this exact checkout.
+        let legacy_session = child.worktree_session.as_ref().filter(|session| {
+            session.worktree_path == root.filesystem_path
+                && Some(session.worktree_branch.as_str()) == metadata["worktree_branch"].as_str()
+        });
         let lease = host.reserve_task_worktree_cleanup_lease(
             &binding.execution_root_id,
             expected.map(|(_, occupancy)| occupancy),
@@ -276,10 +285,13 @@ impl RuntimeHandle {
                     !original_task_deletion_fenced(self, &binding.task_id)?,
                     "task worktree owner was deletion fenced before handoff"
                 );
-                self.ensure_task_worktree_has_no_competing_reference(binding, &root)?;
-                if let Some((projection, occupancy)) = expected {
-                    db.task_worktree_settlements()
-                        .detach_child_projection(binding, projection, occupancy)?;
+                self.ensure_task_worktree_has_no_competing_reference(binding, generation, &root)?;
+                if expected.is_some() || legacy_session.is_some() {
+                    db.task_worktree_settlements().detach_child_projection(
+                        binding,
+                        expected,
+                        legacy_session,
+                    )?;
                 }
                 Ok(())
             },
@@ -294,6 +306,7 @@ impl RuntimeHandle {
         root: &ExecutionRootEntry,
         verified: VerifiedTaskWorktree,
         metadata: &mut serde_json::Value,
+        lease: &WorkspaceCleanupLeaseGuard,
     ) -> Result<ObservedOriginalControlCleanup> {
         anyhow::ensure!(
             self.verify_task_worktree_generation(generation, metadata)
@@ -301,7 +314,7 @@ impl RuntimeHandle {
                 == verified,
             "task worktree presence changed during handoff"
         );
-        self.ensure_task_worktree_has_no_competing_reference(binding, root)?;
+        self.ensure_task_worktree_has_no_competing_reference(binding, generation, root)?;
         anyhow::ensure!(
             !original_task_deletion_fenced(self, &binding.task_id)?,
             "task worktree cleanup authority changed"
@@ -313,6 +326,7 @@ impl RuntimeHandle {
                     origin,
                     &binding.task_id,
                     metadata,
+                    lease,
                 )
                 .await?;
                 anyhow::ensure!(
@@ -322,6 +336,20 @@ impl RuntimeHandle {
                 cleanup
             }
             VerifiedTaskWorktree::AlreadyRemoved => {
+                let db = &self.inner.runtime_db;
+                let workspace = db
+                    .workspace_entries()
+                    .get(&root.workspace_id)?
+                    .context("missing registered task workspace")?;
+                super::worktree_evidence::archive_absent_with_task(
+                    db,
+                    &workspace,
+                    root,
+                    Some(WorktreeCleanupTask::Completion {
+                        task_id: &binding.task_id,
+                        owner: &binding.parent_id,
+                    }),
+                )?;
                 metadata["cleanup_status"] = serde_json::json!("already_removed");
                 metadata["cleanup_reason"] = serde_json::json!("worktree_path_missing");
                 metadata["auto_cleaned_up"] = serde_json::json!(true);
@@ -342,29 +370,13 @@ impl RuntimeHandle {
                 }
             }
         };
-        if matches!(
-            cleanup.cleanup.status,
-            TaskOwnedWorktreeCleanupStatus::Cleaned
-                | TaskOwnedWorktreeCleanupStatus::AlreadyRemoved
-        ) {
-            anyhow::ensure!(
-                self.inner
-                    .runtime_db
-                    .execution_root_entries()
-                    .mark_removed_if_current(root, |tx| Ok(!original_task_deletion_fenced_on(
-                        tx,
-                        &binding.parent_id,
-                        &binding.task_id,
-                    )?))?,
-                "removed task worktree registration could not be archived"
-            );
-        }
         Ok(cleanup)
     }
 
     fn ensure_task_worktree_has_no_competing_reference(
         &self,
         binding: &TaskWorktreeSettlementBinding,
+        generation: &TaskWorktreeGeneration,
         root: &ExecutionRootEntry,
     ) -> Result<()> {
         let db = &self.inner.runtime_db;
@@ -374,11 +386,18 @@ impl RuntimeHandle {
             .worktree
             .as_ref()
             .context("missing task worktree registration")?;
+        // The parent is the registrar of a registry-backed checkout, not a
+        // competing user. Its live projections and tasks still block cleanup.
+        let parent_is_registrar = generation.matches_parent_registrar(
+            registration,
+            (&binding.parent_id, binding.parent_incarnation),
+        );
         anyhow::ensure!(
             registration
                 .authorized_agent_ids
                 .iter()
-                .all(|id| id == &binding.child_id),
+                .all(|id| id == &binding.child_id
+                    || (parent_is_registrar && id == &binding.parent_id)),
             "task worktree is shared with another agent"
         );
         let points_inside = |candidate: &Path| {

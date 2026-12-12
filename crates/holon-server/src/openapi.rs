@@ -178,6 +178,7 @@ const ROUTES: &[RouteSpec] = &[
     route_with_response("post", "/control/workspaces/repair", "repairWorkspace", "control", "Repair workspace registration", "Repair one unreferenced legacy workspace registration, without attaching or switching any agent.", Some("RepairWorkspaceRequest"), "WorkspaceRepairResponse", AuthKind::Control),
     route("post", "/control/agents/{agent_id}/workspace/exit", "exitWorkspace", "control", "Exit workspace", "Return an agent to its default AgentHome workspace.", Some("ExitWorkspaceRequest"), AuthKind::Control),
     route("post", "/control/agents/{agent_id}/workspace/detach", "detachWorkspace", "control", "Detach workspace", "Detach a workspace binding by workspace id.", Some("DetachWorkspaceRequest"), AuthKind::Control),
+    route_with_response("post", "/control/workspaces/{workspace_id}/reconcile", "reconcileWorkspaceRoots", "control", "Reconcile worktree registrations", "Preview stale registrations for one workspace. With apply=true, independently recheck and archive eligible registrations without changing Git or files.", Some("WorkspaceReconcileRequest"), "WorkspaceReconcileReport", AuthKind::Control),
     route("get", "/control/agents/{agent_id}/timezone", "getAgentTimezone", "control", "Get agent timezone", "Return the effective agent timezone.", None, AuthKind::Control),
     route("post", "/control/agents/{agent_id}/timezone", "setAgentTimezone", "control", "Set agent timezone", "Set an IANA timezone override.", Some("SetAgentTimezoneRequest"), AuthKind::Control),
     route("post", "/control/agents/{agent_id}/timezone/clear", "clearAgentTimezone", "control", "Clear agent timezone", "Restore runtime timezone fallback.", Some("ClearAgentTimezoneRequest"), AuthKind::Control),
@@ -866,6 +867,9 @@ fn path_parameters(path: &str) -> Vec<Value> {
     }
     if path.contains("{work_item_id}") {
         params.push(path_param("work_item_id", "Work item id."));
+    }
+    if path.contains("{workspace_id}") {
+        params.push(path_param("workspace_id", "Workspace id."));
     }
     if path.contains("{brief_id}") {
         params.push(path_param("brief_id", "Brief id."));

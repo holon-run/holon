@@ -175,7 +175,9 @@ pub(crate) mod task_worktree_handoff;
 mod task_worktree_settlement_lock;
 pub(crate) mod workspace;
 pub(crate) mod workspace_control;
+pub(crate) mod workspace_recovery;
 mod worktree;
+pub(crate) mod worktree_evidence;
 #[cfg(test)]
 pub(crate) use worktree::cleanup_completion_worktree_for_test;
 pub(crate) use worktree::{
@@ -465,6 +467,7 @@ struct WorktreeSubagentResult {
     worktree_branch: String,
     changed_files: Vec<String>,
     failed: bool,
+    registration: Option<TaskWorktreeRegistration>,
 }
 
 #[derive(Debug, Clone)]
@@ -473,6 +476,26 @@ pub struct ManagedWorktreeSeed {
     pub original_branch: String,
     pub worktree_path: PathBuf,
     pub worktree_branch: String,
+    pub(crate) registration: Option<TaskWorktreeRegistration>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct TaskWorktreeRegistration {
+    execution_root_id: String,
+    generation_token: String,
+}
+
+impl ManagedWorktreeSeed {
+    pub(crate) fn task_worktree_detail(&self) -> serde_json::Value {
+        serde_json::json!({
+            "worktree_path": self.worktree_path,
+            "worktree_branch": self.worktree_branch,
+            "projection_kind": "git_worktree_root",
+            "original_cwd": self.original_cwd,
+            "original_branch": self.original_branch,
+            "registration": self.registration,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]

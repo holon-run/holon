@@ -100,6 +100,8 @@ pub struct WorkspaceAttachResponse {
 pub struct WorkspaceExitResponse {
     pub ok: bool,
     pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1182,10 +1184,20 @@ impl LocalClient {
     }
 
     pub async fn exit_workspace(&self, agent_id: &str) -> Result<WorkspaceExitResponse> {
+        self.exit_workspace_with_recovery_confirmation(agent_id, false)
+            .await
+    }
+
+    pub async fn exit_workspace_with_recovery_confirmation(
+        &self,
+        agent_id: &str,
+        confirm_agent_home_recovery: bool,
+    ) -> Result<WorkspaceExitResponse> {
         self.post_control_json(
             &format!("/control/agents/{agent_id}/workspace/exit"),
             &ExitWorkspaceRequest {
                 authority_class: Some(AuthorityClass::OperatorInstruction),
+                confirm_agent_home_recovery,
             },
         )
         .await
@@ -1202,6 +1214,26 @@ impl LocalClient {
                 workspace_id: workspace_id.into(),
                 authority_class: Some(AuthorityClass::OperatorInstruction),
             },
+        )
+        .await
+    }
+
+    pub async fn reconcile_workspace_roots(
+        &self,
+        workspace_id: &str,
+        apply: bool,
+    ) -> Result<holon_domain::WorkspaceReconcileReport> {
+        // Only a workspace ID, never a path or a URL fragment.
+        anyhow::ensure!(
+            !workspace_id.is_empty()
+                && workspace_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')),
+            "an exact workspace ID is required"
+        );
+        self.post_control_json(
+            &format!("/control/workspaces/{workspace_id}/reconcile"),
+            &holon_domain::WorkspaceReconcileRequest { apply },
         )
         .await
     }

@@ -386,7 +386,7 @@ async fn recovered_agent_with_none_workspace_initializes_active_entry() {
 }
 
 #[tokio::test]
-async fn recovered_agent_with_missing_worktree_clears_workspace_fields() {
+async fn cold_bootstrap_preserves_missing_projection_without_repository_evidence() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let storage = AppStorage::new_for_test(dir.path()).unwrap();
@@ -414,7 +414,7 @@ async fn recovered_agent_with_missing_worktree_clears_workspace_fields() {
     });
     storage.write_agent_for_fixture(&agent).unwrap();
 
-    // Recover the runtime - should clear missing worktree
+    // Cold start waits without discarding an unverified projection.
     let runtime = RuntimeHandle::new(
         "default",
         dir.path().to_path_buf(),
@@ -426,26 +426,16 @@ async fn recovered_agent_with_missing_worktree_clears_workspace_fields() {
     )
     .unwrap();
 
-    // Verify that worktree_session was cleared and agent_home is activated
-    let state = runtime.inner.agent.lock().await.state.clone();
-    assert!(
-        state.worktree_session.is_none(),
-        "worktree_session should be cleared when worktree is missing"
-    );
-    // Verify agent_home is activated as fallback
-    let entry = state.active_workspace_entry.as_ref();
-    assert!(
-        entry.is_some(),
-        "active_workspace_entry should be set to agent_home when worktree is missing"
-    );
-    assert_eq!(
-        entry.unwrap().workspace_id.starts_with("agent_home"),
-        true,
-        "workspace_id should be agent_home when worktree is missing"
-    );
-    assert_eq!(
-        entry.unwrap().projection_kind,
-        WorkspaceProjectionKind::CanonicalRoot,
-        "projection_kind should be CanonicalRoot when worktree is missing"
-    );
+    use super::super::scheduler_executor::{RunLoopPoll, SchedulerDecisionExecutor};
+    assert!(matches!(
+        SchedulerDecisionExecutor::new(&runtime)
+            .poll()
+            .await
+            .unwrap(),
+        RunLoopPoll::AuthorityBlocked
+    ));
+    let state = runtime.agent_state().await.unwrap();
+    assert_eq!(state.worktree_session, agent.worktree_session);
+    assert_eq!(state.active_workspace_entry, agent.active_workspace_entry);
+    assert!(state.projection_recovery_pause.is_none());
 }

@@ -11,6 +11,7 @@ use crate::types::{
 
 pub(crate) struct TaskWorktreeHandoffSnapshot<'a> {
     pub(crate) parent_task_id: &'a str,
+    pub(crate) parent: (&'a str, u64),
     pub(crate) child_id: &'a str,
     pub(crate) child_incarnation: u64,
     pub(crate) worktree_path: &'a Path,
@@ -62,8 +63,7 @@ pub(crate) fn validate_task_worktree_handoff<'a>(
     let expected_branch_ref = format!("refs/heads/{}", snapshot.worktree_branch);
     ensure!(
         registration.provenance == WorktreeProvenance::RuntimeCreated
-            && registration.registered_by_agent_id.as_deref() == Some(snapshot.child_id)
-            && registration.registered_by_incarnation == Some(snapshot.child_incarnation)
+            && generation.matches_registrar(registration, snapshot.parent)
             && registration.git_dir.as_deref() == Some(generation.git_dir.as_path())
             && registration.branch.as_deref() == Some(snapshot.worktree_branch)
             && registration.branch_ref.as_deref() == Some(expected_branch_ref.as_str())

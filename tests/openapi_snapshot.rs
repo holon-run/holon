@@ -110,6 +110,44 @@ fn timezone_clear_uses_a_dedicated_request_schema() {
 }
 
 #[test]
+fn workspace_routes_declare_one_required_string_workspace_path_parameter() {
+    let openapi = holon::openapi::generate_openapi_json();
+    for (path, method, operation_id) in [
+        (
+            "/api/control/workspaces/{workspace_id}/reconcile",
+            "post",
+            "reconcileWorkspaceRoots",
+        ),
+        (
+            "/api/workspaces/{workspace_id}/files",
+            "get",
+            "workspaceFilesRoot",
+        ),
+        (
+            "/api/workspaces/{workspace_id}/files/{path}",
+            "get",
+            "workspaceFiles",
+        ),
+    ] {
+        let operation = &openapi["paths"][path][method];
+        assert_eq!(operation["operationId"], operation_id);
+        let mut workspace_ids = operation["parameters"]
+            .as_array()
+            .expect("operation parameters")
+            .iter()
+            .filter(|parameter| parameter["name"] == "workspace_id");
+        let workspace_id = workspace_ids.next().expect("workspace_id parameter");
+        assert!(
+            workspace_ids.next().is_none(),
+            "duplicated workspace_id parameter for {operation_id}"
+        );
+        assert_eq!(workspace_id["in"], "path");
+        assert_eq!(workspace_id["required"], true);
+        assert_eq!(workspace_id["schema"]["type"], "string");
+    }
+}
+
+#[test]
 fn openapi_snapshot_matches_generated_schema() {
     let live = serde_json::to_string_pretty(&holon::openapi::generate_openapi_json())
         .expect("serialize generated OpenAPI");

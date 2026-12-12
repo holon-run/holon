@@ -85,11 +85,68 @@ changing the lookup columns:
 - worktree common-directory identity;
 - lifecycle state and latest cleanup evidence.
 
+New managed-worktree registrations record a checkout generation separate from
+branch, HEAD, and Git paths. Those Git values can all be identical after a
+worktree is deleted and replaced. A removal intent records the generation
+being removed, not permission to remove any future checkout at its path.
+Existing registrations without generation evidence are not upgraded from
+whatever checkout happens to occupy their paths.
+
+Generation capture requires filesystem birth times for the checkout and the
+repository's common Git directory, plus a durable marker in the checkout's
+Git administration directory. If this evidence is unavailable, registration
+fails rather than falling back to path identity. A Git checkout created before
+registration failed can remain on disk.
+The same applies to task worktrees from before this registry recorded a task's
+root ID and generation: automated cleanup retains them. An operator can
+inspect the exact checkout in the original repository with `git worktree list
+--porcelain`, verify that no agent or task is using it and that it is clean and
+unlocked, and use ordinary `git worktree remove` without force. Do not retry
+registration by deleting the generation marker or infer identity from a branch
+name or path alone. This manual Git operation does not authorize Holon to
+archive an unproven historical registration.
+
+For an original task Stop, retiring the child identity is not sufficient to
+remove its checkout. Under the root cleanup lease, the same Stop must also
+prove that the original child exited before it can detach that child's exact
+projection and release its occupancy. A child already retired by another
+operation does not supply that proof; other live references still block
+removal.
+
 This registry is the durable artifact lookup used by `GetWorkspaceState`,
 `SwitchWorkspace`, `CreateWorktree`, and `RemoveWorktree`. Retained entries
 remain discoverable after switching away or detaching a workspace binding.
 Removed entries remain tombstoned for audit and return 410 through
 file-resolution surfaces.
+
+Operator reconciliation is a separate, workspace-ID-scoped command. Preview
+does not write; apply takes the root's cleanup lease, rechecks fresh checkout
+and Git absence plus live references, and only archives registrations.
+Applied batches have an audit trail. Occupancies are not treated as expired:
+release requires a terminal holder and no live references, proven in the same
+transaction as the audited release.
+Removal and reconciliation also block on legacy sessions and nonterminal
+tasks that name the checkout or a descendant by path. A path protects a
+checkout from cleanup but cannot prove a registration match for an exemption.
+During one-shot child completion or an original Stop that retires and drains
+its child, the cleanup lease may retire that child's own legacy session for
+the verified checkout. The session must match the checkout's exact path and
+branch; other live references still block removal.
+Registrations without recorded evidence of the original repository instance
+are reported as `repository_identity_unproven` and cannot be archived, even
+when the path and the current repository's Git inventory both show absence.
+If the checkout was removed but final archival failed, retry removal by root
+ID with branch policy `keep`, or use workspace reconciliation. A registry-only
+retry never deletes a branch; verify and handle any leftover branch separately.
+
+After confirmed projection loss, automatic AgentHome recovery pauses dispatch
+without consuming queued inputs. Operator confirmation permits new control
+turns and new AgentHome work. A task reply can reenter only if the queued
+message and a task owned by this agent identify the same AgentHome WorkItem,
+and both the task and WorkItem were created after confirmation. If the
+scheduler grants no reentry and plans only settlement, a reply with the same
+proof can settle without opening a model turn. A reply without that proof
+remains held, as does queued work for the lost project.
 
 ### HTTP File API
 

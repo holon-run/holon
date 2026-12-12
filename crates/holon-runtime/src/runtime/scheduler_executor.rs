@@ -1,4 +1,5 @@
 use super::message_dispatch::MessageDispatchPlan;
+use super::workspace_recovery::RecoveryQueueAdmission;
 use super::*;
 use crate::domain::execution_protocol::ExecutionBinding;
 use crate::host::context_resources::ContextResourceWritersActive;
@@ -295,6 +296,14 @@ struct QueueCandidate {
     provider_parked: std::collections::BTreeSet<String>,
 }
 
+struct PreparedMessageSource {
+    persisted_message: MessageEnvelope,
+    recovery_admission: RecoveryQueueAdmission,
+    plain_delivery: bool,
+    isolated_legacy_execution_bindings: bool,
+    interrupted_queue_entry: bool,
+}
+
 struct PreparedMessageClaim {
     candidate: QueueCandidate,
     planning_guard: super::state_mutation::RuntimeMutation,
@@ -357,6 +366,7 @@ enum PrepareMessageOutcome {
     /// The parking event belongs to the original writer, so it travels with
     /// the outcome instead of being appended outside the qualified Audit.
     ProviderParked(Option<AuditEvent>),
+    ProjectionRecoveryHeld,
     DeferredUntilRunnable,
     WaitingReply,
 }
@@ -770,6 +780,65 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         )
     }
 
+    /// Contract 5080/4 pre-claim gate: validate the active workspace projection
+    /// before claiming queued work. A confirmed-missing root (filesystem and
+    /// Git both absent, no in-flight business) is recovered transactionally
+    /// back to AgentHome with a durable pause; anything ambiguous, unreadable,
+    /// or busy blocks dispatch and keeps the persisted state untouched.
+    async fn reconcile_projection_recovery_gate(
+        &self,
+        guard: &mut super::state_mutation::RuntimeMutation,
+    ) -> Result<Option<RunLoopPoll>> {
+        let state = guard.committed_state();
+        if matches!(state.status, AgentStatus::Stopped)
+            || self.runtime.inner.shutdown_requested.load(Ordering::SeqCst)
+        {
+            return Ok(None);
+        }
+        let decision =
+            super::workspace_recovery::claim_projection_gate(self.runtime, state).await?;
+        match decision {
+            super::workspace_recovery::ProjectionGateDecision::Proceed => Ok(None),
+            super::workspace_recovery::ProjectionGateDecision::Blocked { reason, detail } => {
+                tracing::warn!(
+                    agent_id = %state.id,
+                    reason = %reason,
+                    detail = %detail,
+                    "projection gate blocked dispatch before claim"
+                );
+                Ok(Some(RunLoopPoll::AuthorityBlocked))
+            }
+            super::workspace_recovery::ProjectionGateDecision::Recover(evidence) => {
+                let state = state.clone();
+                let agent_id = state.id.clone();
+                let result = super::workspace_recovery::recover_to_agent_home(
+                    self.runtime,
+                    guard,
+                    &state,
+                    &evidence,
+                )
+                .await;
+                let poll = if result.is_ok() {
+                    RunLoopPoll::Idle
+                } else {
+                    RunLoopPoll::AuthorityBlocked
+                };
+                match result {
+                    Ok(()) => tracing::info!(
+                        agent_id = %agent_id,
+                        "agent recovered to AgentHome after confirmed projection loss"
+                    ),
+                    Err(error) => tracing::warn!(
+                        agent_id = %agent_id,
+                        error = %error,
+                        "projection recovery commit failed; state retained for retry"
+                    ),
+                }
+                Ok(Some(poll))
+            }
+        }
+    }
+
     pub(super) async fn reconcile_stale_run_projection(
         &self,
         boundary: StaleRunProjectionBoundary,
@@ -1176,8 +1245,20 @@ impl<'a> SchedulerDecisionExecutor<'a> {
 
     async fn poll_inner(&self, waiting: &mut WaitingReplyQueue) -> Result<RunLoopPoll> {
         let started_at = std::time::Instant::now();
+        // A stale run ID is not in-flight work. Clear it before the projection
+        // gate can defer the poll, without claiming or dispatching anything.
         self.reconcile_stale_run_projection(StaleRunProjectionBoundary::RunLoopPoll)
             .await?;
+        // Contract 5080/4: the active workspace projection must validate
+        // before any queue claim, for cold wakes and loaded dispatch alike.
+        let projection_gate = {
+            let mut guard = self.runtime.begin_mutation().await?;
+            self.reconcile_projection_recovery_gate(&mut guard).await?
+        };
+        if let Some(poll) = projection_gate {
+            crate::diagnostics::record_scheduler_poll(poll.outcome_name(), started_at.elapsed());
+            return Ok(poll);
+        }
         self.runtime.reconcile_context_budget_stops().await?;
         self.runtime
             .publish_pending_source_revision_repair_briefs(&self.runtime.agent_id().await?)?;
@@ -1303,6 +1384,12 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 PrepareMessageOutcome::DeferredUntilRunnable => {
                     provider_parked.insert(candidate.message.id.clone());
                 }
+                PrepareMessageOutcome::ProjectionRecoveryHeld => {
+                    // This is an eligibility hold, not a disposition. Keep the
+                    // original queue entry and its canonical execution intact.
+                    waiting.ids.insert(candidate.message.id.clone());
+                    provider_parked.insert(candidate.message.id.clone());
+                }
                 PrepareMessageOutcome::Poll(poll) => {
                     crate::diagnostics::record_scheduler_poll(
                         poll.outcome_name(),
@@ -1345,7 +1432,13 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             .runtime
             .wait_clock_recovery_dispatch_gate_for_test()
             .await?;
-        let claim = match self.plan_message(candidate).await? {
+        // Reply reconciliation can commit a terminal task transition. Finish
+        // that write before entering the larger claim-planning future.
+        let source = match self.prepare_message_source(&candidate).await? {
+            ControlFlow::Continue(source) => source,
+            ControlFlow::Break(outcome) => return Ok(outcome),
+        };
+        let claim = match self.plan_message(candidate, source).await? {
             ControlFlow::Continue(claim) => claim,
             ControlFlow::Break(outcome) => return Ok(outcome),
         };
@@ -1369,12 +1462,16 @@ impl<'a> SchedulerDecisionExecutor<'a> {
     fn plan_message(
         &self,
         candidate: QueueCandidate,
+        source: PreparedMessageSource,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<MessagePlanning>> + Send + '_>>
     {
-        Box::pin(self.plan_message_inner(candidate))
+        Box::pin(self.plan_message_inner(candidate, source))
     }
 
-    async fn plan_message_inner(&self, candidate: QueueCandidate) -> Result<MessagePlanning> {
+    async fn prepare_message_source(
+        &self,
+        candidate: &QueueCandidate,
+    ) -> Result<ControlFlow<PrepareMessageOutcome, PreparedMessageSource>> {
         let queue_entry = self
             .runtime
             .inner
@@ -1403,8 +1500,28 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         }
         let selection = candidate.selection.as_ref();
         let prior_plain_delivery = selection.and_then(|proof| proof.prior_plain_delivery.as_ref());
-        let plain_delivery = prior_plain_delivery.is_some()
+        let recovery_admission = super::workspace_recovery::recovery_queue_admission(
+            &candidate.prior_state,
+            &candidate.message,
+            queue_entry
+                .as_ref()
+                .expect("pending queue entry was validated"),
+        );
+        if recovery_admission == RecoveryQueueAdmission::Hold {
+            return Ok(ControlFlow::Break(
+                PrepareMessageOutcome::ProjectionRecoveryHeld,
+            ));
+        }
+        let plain_delivery = recovery_admission == RecoveryQueueAdmission::IsolatedOperator
+            || prior_plain_delivery.is_some()
             || selection.is_some_and(|proof| proof.plain_delivery_reason.is_some());
+        if recovery_admission.requires_agent_home_work() && plain_delivery {
+            // Degrading the source to lifecycle delivery erases the binding
+            // that made it eligible for AgentHome in the first place.
+            return Ok(ControlFlow::Break(
+                PrepareMessageOutcome::ProjectionRecoveryHeld,
+            ));
+        }
         let mut persisted_message = candidate.message.clone();
         if plain_delivery {
             // This is a dispatch copy, never the canonical message or its CAS.
@@ -1467,7 +1584,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             {
                 super::tasks::ReplyReconciliation::Ready => {}
                 super::tasks::ReplyReconciliation::Changed => {
-                    return Ok(ControlFlow::Break(PrepareMessageOutcome::Replan))
+                    return Ok(ControlFlow::Break(PrepareMessageOutcome::Replan));
                 }
                 // Receipt attachment notifies the scheduler. This is an in-flight
                 // producer, not a failed canonical claim or a poison queue head.
@@ -1478,6 +1595,32 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 }
             }
         }
+        Ok(ControlFlow::Continue(PreparedMessageSource {
+            persisted_message,
+            recovery_admission,
+            plain_delivery,
+            isolated_legacy_execution_bindings,
+            interrupted_queue_entry: queue_entry
+                .is_some_and(|entry| entry.status == QueueEntryStatus::Interrupted),
+        }))
+    }
+
+    async fn plan_message_inner(
+        &self,
+        candidate: QueueCandidate,
+        source: PreparedMessageSource,
+    ) -> Result<MessagePlanning> {
+        let PreparedMessageSource {
+            mut persisted_message,
+            recovery_admission,
+            plain_delivery,
+            isolated_legacy_execution_bindings,
+            interrupted_queue_entry,
+        } = source;
+        let prior_plain_delivery = candidate
+            .selection
+            .as_ref()
+            .and_then(|proof| proof.prior_plain_delivery.as_ref());
         // Reply reconciliation can reenter the owner. From this point onward
         // all Work/Wait derivation and the claim reuse one reservation.
         let mut planning_guard = Some(self.runtime.begin_mutation().await?);
@@ -1531,6 +1674,54 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 != Some(&candidate.message)
         {
             return Ok(ControlFlow::Break(PrepareMessageOutcome::Replan));
+        }
+        if recovery_admission.requires_agent_home_work() {
+            let id = candidate
+                .message
+                .work_item_id
+                .as_deref()
+                .expect("classified WorkItem source");
+            let local_work = match read.work.work_item(id)? {
+                Some(work) if recovery_admission == RecoveryQueueAdmission::AgentHomeTask => {
+                    let task_id = candidate
+                        .message
+                        .task_id
+                        .as_deref()
+                        .expect("classified Task source");
+                    match super::task_reads::task_record(&read.tasks, task_id) {
+                        Ok(Some(task)) => super::workspace_recovery::is_new_agent_home_task(
+                            &read.state,
+                            &candidate.message,
+                            task,
+                            work,
+                        ),
+                        Ok(None) => false,
+                        // Planning can exclude a Task with an invalid result
+                        // dependency. Missing proof is a hold, not a bad claim.
+                        Err(error)
+                            if matches!(
+                                error.downcast_ref::<super::resident_task::TaskReadError>(),
+                                Some(super::resident_task::TaskReadError::NeedsPreparation(_))
+                            ) =>
+                        {
+                            false
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Some(work) => super::workspace_recovery::is_new_agent_home_work(&read.state, work),
+                None => false,
+            };
+            let only_local_waits = read
+                .work
+                .waits_triggered_by(&candidate.message.id)?
+                .into_iter()
+                .all(|wait| wait.work_item_id.as_deref() == Some(id));
+            if !local_work || !only_local_waits {
+                return Ok(ControlFlow::Break(
+                    PrepareMessageOutcome::ProjectionRecoveryHeld,
+                ));
+            }
         }
         require_interrupted_source_allocations(inputs, &persisted_message.id)?;
         let projection = &read.projection;
@@ -1586,6 +1777,21 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 &read.recovered_replies,
             )
         };
+        if recovery_admission.requires_agent_home_work() {
+            match &claim {
+                Ok(CanonicalClaimOutcome::Plan(plan))
+                    if plan.work_item_id == candidate.message.work_item_id => {}
+                // The Task, WorkItem, and triggered waits were verified above.
+                // Settlement does not grant another model turn.
+                Ok(CanonicalClaimOutcome::ReduceOnly)
+                    if recovery_admission == RecoveryQueueAdmission::AgentHomeTask => {}
+                _ => {
+                    return Ok(ControlFlow::Break(
+                        PrepareMessageOutcome::ProjectionRecoveryHeld,
+                    ));
+                }
+            }
+        }
         let mut canonical_claim = match claim {
             Ok(CanonicalClaimOutcome::ReduceOnly) => None,
             Ok(CanonicalClaimOutcome::ConsumeSettledRecoverySource) => {
@@ -1798,9 +2004,6 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 plan.scenario_class
                     == crate::domain::scheduler::SchedulerScenarioClass::ExactTaskRejoin
             });
-        let interrupted_queue_entry = queue_entry
-            .as_ref()
-            .is_some_and(|entry| entry.status == QueueEntryStatus::Interrupted);
         let replay_source_turn_id = if canonical_task_replay || interrupted_queue_entry {
             let attached_turn = if interrupted_queue_entry
                 && self
@@ -2251,6 +2454,12 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                         guard.state.clone(),
                         guard.queue.len(),
                     )));
+                }
+                // Planning may yield to filesystem changes or a workspace
+                // switch after the poll-time check. Revalidate under the
+                // reservation used to commit the claim.
+                if let Some(poll) = self.reconcile_projection_recovery_gate(&mut guard).await? {
+                    return Ok(PrepareMessageOutcome::Poll(poll));
                 }
                 let scheduling_request =
                     matches!(persisted_message.origin, MessageOrigin::Timer { .. }).then(|| {
@@ -3021,7 +3230,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                     return Ok(CanonicalClaimOutcome::RejectQueued {
                         scenario_class,
                         reason: "canonical_execution_work_item_pruned",
-                    })
+                    });
                 }
             }
         }
@@ -3671,7 +3880,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 return Ok(CanonicalClaimOutcome::RejectQueued {
                     scenario_class,
                     reason: "canonical_lifecycle_binding_mismatch",
-                })
+                });
             }
         };
         let provider_source = if matches!(
@@ -4148,7 +4357,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                             Err(error)
                                 if super::provider_recovery::is_preparation_error(&error) =>
                             {
-                                return Err(error)
+                                return Err(error);
                             }
                             Err(error) => error.to_string(),
                         },
@@ -4156,16 +4365,24 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                     }
                 };
                 Some(crate::types::BriefRecord::new(
-                &message.agent_id,
-                crate::types::BriefKind::Failure,
-                format!(
-                    "Provider recovery rejected; no model request or unrelated focused task was executed. Reason: {detail}. source turn={}, source message={}.",
-                    message.source_refs.get("source_turn_id").map(String::as_str).unwrap_or("missing"),
-                    message.source_refs.get("source_message_id").map(String::as_str).unwrap_or("missing"),
-                ),
-                Some(message.id.clone()),
-                None,
-            ))
+                    &message.agent_id,
+                    crate::types::BriefKind::Failure,
+                    format!(
+                        "Provider recovery rejected; no model request or unrelated focused task was executed. Reason: {detail}. source turn={}, source message={}.",
+                        message
+                            .source_refs
+                            .get("source_turn_id")
+                            .map(String::as_str)
+                            .unwrap_or("missing"),
+                        message
+                            .source_refs
+                            .get("source_message_id")
+                            .map(String::as_str)
+                            .unwrap_or("missing"),
+                    ),
+                    Some(message.id.clone()),
+                    None,
+                ))
             } else {
                 None
             };
@@ -4706,7 +4923,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             match super::provider_recovery::resolve_from_captured(inputs, message, execution) {
                 Ok(source) => source,
                 Err(error) if super::provider_recovery::is_preparation_error(&error) => {
-                    return Err(error)
+                    return Err(error);
                 }
                 Err(_) => return Ok(None),
             };
@@ -5421,6 +5638,157 @@ mod tests {
     use crate::types::{WaitConditionKind, WakeSource};
     use std::sync::Arc;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn recovery_admits_verified_agent_home_task_result_for_settlement_only() -> Result<()> {
+        use crate::runtime::workspace_recovery::{
+            build_agent_home_recovery_state, RecoveredProjection,
+        };
+        use crate::runtime_db::task_result_settlement::TaskResultSettlementState;
+        use crate::types::{CommandTaskSpec, TaskStatus};
+
+        let dir = tempdir()?;
+        let workspace = tempdir()?;
+        let runtime = RuntimeHandle::new(
+            "default",
+            dir.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            Arc::new(crate::provider::StubProvider::new("unused")),
+            "default".into(),
+            context_config(),
+        )?;
+        let confirmed_at = runtime.now() - chrono::TimeDelta::seconds(1);
+        {
+            let mut guard = runtime.begin_mutation().await?;
+            guard.state = build_agent_home_recovery_state(
+                &guard.state,
+                dir.path(),
+                &RecoveredProjection {
+                    workspace_id: "lost-workspace".into(),
+                    execution_root_id: "lost-root".into(),
+                    execution_root: workspace.path().join("lost-checkout"),
+                },
+                confirmed_at,
+            )?;
+            guard
+                .state
+                .projection_recovery_pause
+                .as_mut()
+                .unwrap()
+                .agent_home_confirmed_at = Some(confirmed_at);
+            guard.persist_state(runtime.storage()).await?;
+        }
+        let work = runtime
+            .create_work_item("New AgentHome work".into(), None, None, vec![])
+            .await?;
+        runtime.pick_work_item(work.id.clone()).await?;
+        // Use the real producer for the creation fence and terminal publication.
+        let task = runtime
+            .schedule_command_task(
+                "AgentHome command".into(),
+                CommandTaskSpec {
+                    cmd: "true".into(),
+                    workdir: None,
+                    shell: Some("sh".into()),
+                    login: false,
+                    tty: false,
+                    yield_time_ms: 10,
+                    max_output_tokens: None,
+                    accepts_input: false,
+                    terminal_reentry: false,
+                },
+                AuthorityClass::RuntimeInstruction,
+            )
+            .await?;
+        assert_eq!(task.work_item_id.as_deref(), Some(work.id.as_str()));
+        let result_id = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(terminal) = runtime.task_record(&task.id).await? {
+                    if super::super::task_state_reducer::is_terminal_task_status(&terminal.status)
+                        && !runtime
+                            .inner
+                            .task_handles
+                            .lock()
+                            .await
+                            .contains_key(&task.id)
+                    {
+                        assert_eq!(terminal.status, TaskStatus::Completed);
+                        return terminal.parent_message_id.context("missing result message");
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("command did not complete terminal publication")??;
+        runtime
+            .complete_work_item_with_report(
+                work.id,
+                crate::runtime::WorkItemCompletionAuthority::Control,
+                "Work completed before the result was dispatched.".into(),
+                vec![],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                vec![],
+            )
+            .await?;
+
+        let scheduled = match SchedulerDecisionExecutor::new(&runtime).poll().await? {
+            RunLoopPoll::Message(scheduled) => scheduled,
+            other => panic!(
+                "verified AgentHome result was not dispatched: {}",
+                other.outcome_name()
+            ),
+        };
+        assert_eq!(scheduled.message.id, result_id);
+        assert!(!scheduled.scheduler_decision.model_reentry);
+        assert_eq!(
+            scheduled.scheduler_decision.kind,
+            scheduler::SchedulerDecisionKind::ReduceMessageOnly
+        );
+        let run = scheduled
+            .running_state
+            .current_run_id
+            .as_deref()
+            .context("reducer dispatch lacks run")?;
+        let started = std::time::Instant::now();
+        let processed = runtime
+            .process_message_with_plan_deferred(
+                scheduled.message.clone(),
+                scheduled.dispatch_plan,
+                &scheduled.scheduler_decision,
+            )
+            .await
+            .context("verified AgentHome reducer dispatch failed")?;
+        runtime
+            .finish_scheduled_message_processing(&scheduled.message, run, started, Ok(processed))
+            .await?;
+        drop(scheduled.run_completion);
+        assert_eq!(
+            runtime
+                .runtime_db()
+                .queue_entries()
+                .latest(&result_id)?
+                .context("task result lacks a queue entry")?
+                .status,
+            QueueEntryStatus::Processed
+        );
+        assert_eq!(
+            runtime
+                .runtime_db()
+                .task_result_settlements()
+                .latest_for_message(&result_id)?
+                .context("task result lacks a settlement")?
+                .state,
+            TaskResultSettlementState::Settled
+        );
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn stop_after_settled_recovery_planning_preserves_source() {
@@ -7464,6 +7832,7 @@ mod tests {
                     panic!("selected non-head message was unexpectedly provider parked");
                 }
                 PrepareMessageOutcome::DeferredUntilRunnable
+                | PrepareMessageOutcome::ProjectionRecoveryHeld
                 | PrepareMessageOutcome::WaitingReply => {
                     panic!("selected non-head message was unexpectedly deferred");
                 }

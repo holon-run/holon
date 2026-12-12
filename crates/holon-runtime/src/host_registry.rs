@@ -32,6 +32,12 @@ pub(crate) struct WorkspaceCleanupLeaseGuard {
     execution_root_id: String,
 }
 
+impl WorkspaceCleanupLeaseGuard {
+    pub(crate) fn execution_root_id(&self) -> &str {
+        &self.execution_root_id
+    }
+}
+
 impl Drop for WorkspaceCleanupLeaseGuard {
     fn drop(&mut self) {
         self.registry
@@ -349,6 +355,31 @@ impl RuntimeRegistry {
         expected_occupancy: Option<&WorkspaceOccupancyRecord>,
         handoff: impl FnOnce() -> Result<()>,
     ) -> Result<WorkspaceCleanupLeaseGuard> {
+        self.acquire_workspace_cleanup_lease_inner(
+            execution_root_id,
+            expected_occupancy,
+            handoff,
+            false,
+        )
+    }
+
+    /// Only reconciliation can examine occupied roots under this fence. The
+    /// database transaction must prove and audit every release; this lease does
+    /// not itself authorize a release or retirement.
+    pub(crate) fn acquire_workspace_reconciliation_lease(
+        &self,
+        execution_root_id: &str,
+    ) -> Result<WorkspaceCleanupLeaseGuard> {
+        self.acquire_workspace_cleanup_lease_inner(execution_root_id, None, || Ok(()), true)
+    }
+
+    fn acquire_workspace_cleanup_lease_inner(
+        &self,
+        execution_root_id: &str,
+        expected_occupancy: Option<&WorkspaceOccupancyRecord>,
+        handoff: impl FnOnce() -> Result<()>,
+        reconcile_occupancy: bool,
+    ) -> Result<WorkspaceCleanupLeaseGuard> {
         let mut cleanup_leases = self
             .inner
             .workspace_cleanup_leases
@@ -360,14 +391,16 @@ impl RuntimeRegistry {
                 execution_root_id
             ));
         }
-        let active = self.active_workspace_occupancies_for_root(execution_root_id)?;
-        if !active.iter().eq(expected_occupancy) {
-            return Err(crate::types::deletion_failure::mark_ownership_unresolved(
-                anyhow!(
-                    "execution root {} still has active occupancy",
-                    execution_root_id
-                ),
-            ));
+        if !reconcile_occupancy {
+            let active = self.active_workspace_occupancies_for_root(execution_root_id)?;
+            if !active.iter().eq(expected_occupancy) {
+                return Err(crate::types::deletion_failure::mark_ownership_unresolved(
+                    anyhow!(
+                        "execution root {} still has active occupancy",
+                        execution_root_id
+                    ),
+                ));
+            }
         }
         handoff()?;
         cleanup_leases.insert(execution_root_id.to_string());

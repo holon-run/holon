@@ -1760,14 +1760,25 @@ impl RuntimeHandle {
         &self,
         entry: &ActiveWorkspaceEntry,
         worktree_session: Option<WorktreeSession>,
+        explicit_project_switch: bool,
     ) -> Result<()> {
         let mut guard = self.begin_mutation().await?;
+        if guard.state.projection_recovery_pause.is_some() {
+            anyhow::ensure!(
+                explicit_project_switch
+                    && super::workspace_recovery::confirmed_agent_home(&guard.state).is_some()
+                    && entry.workspace_id != crate::types::agent_home_workspace_id(&guard.state.id),
+                "projection recovery requires an explicit switch from confirmed AgentHome to a valid project root"
+            );
+            std::fs::read_dir(&entry.cwd).context("project cwd is not readable")?;
+            guard.state.projection_recovery_pause = None;
+        }
         guard.state.active_workspace_entry = Some(entry.clone());
         guard.state.worktree_session = worktree_session;
         if let Err(error) = guard.persist_state(&self.inner.storage).await {
             // Finish only the acknowledged candidate; unknown SQL keeps both
             // the publication fence and its filesystem/occupancy resources.
-            if !matches!(guard.reconcile_known_commit().await, Ok(true)) {
+            if !matches!(Box::pin(guard.reconcile_known_commit()).await, Ok(true)) {
                 return Err(error);
             }
         }
@@ -1782,9 +1793,33 @@ impl RuntimeHandle {
         cwd: Option<PathBuf>,
         branch_name: Option<String>,
     ) -> Result<()> {
+        self.enter_workspace_with_project_switch(
+            workspace,
+            projection_kind,
+            access_mode,
+            cwd,
+            branch_name,
+            false,
+        )
+        .await
+    }
+
+    pub(super) async fn enter_workspace_with_project_switch(
+        &self,
+        workspace: &WorkspaceEntry,
+        projection_kind: WorkspaceProjectionKind,
+        access_mode: WorkspaceAccessMode,
+        cwd: Option<PathBuf>,
+        branch_name: Option<String>,
+        explicit_project_switch: bool,
+    ) -> Result<()> {
         let _admission = self.execution_admission_lease()?;
         let agent_id = self.agent_id().await?;
         let existing_state = self.agent_state().await?;
+        anyhow::ensure!(
+            existing_state.projection_recovery_pause.is_none() || explicit_project_switch,
+            "projection recovery requires an explicit SwitchWorkspace"
+        );
         if !existing_state
             .attached_workspaces
             .iter()
@@ -1844,11 +1879,35 @@ impl RuntimeHandle {
             }
         };
         let selected_cwd = resolve_enter_cwd(&execution_root, cwd.as_deref())?;
-        let execution_root_id = Self::build_execution_root_id(
+        let mut execution_root_id = Self::build_execution_root_id(
             &workspace.workspace_id,
             projection_kind,
             &execution_root,
         )?;
+        if let Some(session) = worktree_session.as_ref() {
+            let repository = self.inner.runtime_db.execution_root_entries();
+            if let Some(previous) = repository.get(&execution_root_id)? {
+                anyhow::ensure!(
+                    previous.removed_at.is_some(),
+                    "worktree path has a live registration"
+                );
+                execution_root_id =
+                    format!("{execution_root_id}:{}", crate::ids::runtime_id("gen"));
+            }
+            let identity = self
+                .worktree_registration_identity(session)
+                .await?
+                .context("new worktree lacks Git identity")?;
+            repository.upsert(&ExecutionRootEntry {
+                execution_root_id: execution_root_id.clone(),
+                workspace_id: workspace.workspace_id.clone(),
+                filesystem_path: execution_root.clone(),
+                root_kind: projection_kind,
+                worktree: Some(identity),
+                created_at: chrono::Utc::now(),
+                removed_at: None,
+            })?;
+        }
         let occupancy = self
             .acquire_workspace_occupancy(
                 &workspace.workspace_id,
@@ -1873,7 +1932,7 @@ impl RuntimeHandle {
             .as_ref()
             .and_then(|existing_entry| existing_entry.occupancy_id.clone());
         let new_occupancy_id = entry.occupancy_id.clone();
-        let worktree_cleanup_session = worktree_session.clone();
+        let created_worktree = worktree_session.is_some();
 
         // Register the execution root in the durable registry so that
         // historical workspace:// URIs with ?root= can resolve even after
@@ -1905,7 +1964,7 @@ impl RuntimeHandle {
         }
 
         let write_result = self
-            .persist_workspace_activation(&entry, worktree_session)
+            .persist_workspace_activation(&entry, worktree_session, explicit_project_switch)
             .await;
         if let Err(error) = write_result {
             if crate::runtime_db::persistence_certainty(&error)
@@ -1918,8 +1977,10 @@ impl RuntimeHandle {
                     let _ = self.release_workspace_occupancy(occupancy_id).await;
                 }
             }
-            if let Some(worktree) = worktree_cleanup_session.as_ref() {
-                let _ = self.discard_managed_worktree(worktree).await;
+            if created_worktree {
+                let _ = self
+                    .rollback_unactivated_worktree(workspace, &execution_root_id)
+                    .await;
             }
             return Err(error);
         }
@@ -1997,8 +2058,32 @@ impl RuntimeHandle {
         cwd: Option<PathBuf>,
         execution_root_id: String,
     ) -> Result<()> {
+        self.enter_existing_git_worktree_with_project_switch(
+            workspace,
+            worktree_root,
+            access_mode,
+            cwd,
+            execution_root_id,
+            false,
+        )
+        .await
+    }
+
+    pub(super) async fn enter_existing_git_worktree_with_project_switch(
+        &self,
+        workspace: &WorkspaceEntry,
+        worktree_root: PathBuf,
+        access_mode: WorkspaceAccessMode,
+        cwd: Option<PathBuf>,
+        execution_root_id: String,
+        explicit_project_switch: bool,
+    ) -> Result<()> {
         let agent_id = self.agent_id().await?;
         let existing_state = self.agent_state().await?;
+        anyhow::ensure!(
+            existing_state.projection_recovery_pause.is_none() || explicit_project_switch,
+            "projection recovery requires an explicit SwitchWorkspace"
+        );
         if !existing_state
             .attached_workspaces
             .iter()
@@ -2088,7 +2173,9 @@ impl RuntimeHandle {
             );
         }
 
-        let write_result = self.persist_workspace_activation(&entry, None).await;
+        let write_result = self
+            .persist_workspace_activation(&entry, None, explicit_project_switch)
+            .await;
         if let Err(error) = write_result {
             if crate::runtime_db::persistence_certainty(&error)
                 != Some(crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted)
@@ -2135,9 +2222,44 @@ impl RuntimeHandle {
         Ok(())
     }
 
+    pub(crate) async fn confirm_agent_home_recovery(
+        &self,
+        operator: String,
+    ) -> Result<&'static str> {
+        let _admission = self.execution_admission_lease()?;
+        let mut guard = self.begin_mutation().await?;
+        let state = guard.committed_state().clone();
+        match state.projection_recovery_pause.as_ref() {
+            None => return Ok("projection_recovery_not_paused"),
+            Some(pause) if pause.agent_home_confirmed_at.is_some() => {
+                return Ok("agent_home_already_confirmed");
+            }
+            Some(_) => {}
+        }
+        anyhow::ensure!(
+            guard.current_run_abort.is_none(),
+            "projection recovery cannot be confirmed while a resident run is in flight"
+        );
+        let db = self.inner.runtime_db.clone();
+        let data_dir = self.inner.storage.data_dir().to_path_buf();
+        let incarnation = self.inner.identity_incarnation;
+        let commit = guard
+            .commit_transition(crate::ids::audit_event_id(), move |_| {
+                db.confirm_projection_recovery(&state, incarnation, &data_dir, &operator)
+                    .map(|(_, commit)| commit)
+            })
+            .await?;
+        self.apply_transition_commit(commit).await;
+        self.inner.notify.notify_one();
+        Ok("agent_home_confirmed")
+    }
+
     pub async fn exit_workspace(&self) -> Result<()> {
         let _admission = self.execution_admission_lease()?;
         let state = self.agent_state().await?;
+        if state.projection_recovery_pause.is_some() {
+            return Ok(());
+        }
         let Some(active_entry) = state.active_workspace_entry.clone() else {
             return Err(anyhow!("agent has no active workspace entry"));
         };

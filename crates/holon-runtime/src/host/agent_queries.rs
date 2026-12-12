@@ -643,6 +643,39 @@ impl RuntimeHost {
         Ok(runtime)
     }
 
+    /// Confirms fallback without activating a cold runtime or claiming work.
+    pub async fn confirm_operator_agent_home_recovery(
+        &self,
+        agent_id: &str,
+        operator: String,
+    ) -> std::result::Result<&'static str, PublicAgentError> {
+        let gate = self.cold_activation_gate(agent_id);
+        let _activation = gate.lock().await;
+        let identity = self.active_agent_identity(agent_id)?;
+        if let Some(runtime) = self.try_get_loaded_runtime(agent_id).await {
+            return runtime
+                .confirm_agent_home_recovery(operator)
+                .await
+                .map_err(PublicAgentError::Runtime);
+        }
+        let db = self.runtime_db();
+        let state = db
+            .agent_states()
+            .latest_for_incarnation(agent_id, identity.incarnation)
+            .map_err(PublicAgentError::Runtime)?;
+        let Some(state) = state else {
+            return Ok("projection_recovery_not_paused");
+        };
+        db.confirm_projection_recovery(
+            &state,
+            identity.incarnation,
+            &self.agent_data_dir(agent_id),
+            &operator,
+        )
+        .map(|(status, _)| status)
+        .map_err(PublicAgentError::Runtime)
+    }
+
     pub async fn set_operator_acp_model_request(
         &self,
         agent_id: &str,

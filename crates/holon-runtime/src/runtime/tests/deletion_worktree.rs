@@ -2,7 +2,7 @@ use super::super::*;
 use super::support::*;
 
 use crate::runtime::workspace_control::{ExistingWorktreePolicy, WorkspaceSwitchTarget};
-use crate::types::AgentIdentityRecord;
+use crate::types::{AgentDeletionPhase, AgentDeletionStatus, AgentIdentityRecord};
 
 #[tokio::test]
 async fn lifecycle_rejections_preserve_agent_receipts_and_state() -> Result<()> {
@@ -137,6 +137,116 @@ fn git(repo: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+#[tokio::test]
+async fn deleting_agent_detaches_only_its_own_worktree_projection() -> Result<()> {
+    for foreign_projection in [false, true] {
+        let (_home, host, _default) = host_backed_test_runtime().await;
+        let files = canonical_tempdir()?;
+        let repo = files.path().join("repo");
+        let checkout = files.path().join("checkout");
+        std::fs::create_dir(&repo)?;
+        git(&repo, &["init", "-b", "main"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Holon Test",
+                "-c",
+                "user.email=holon-test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        );
+        let target = "workspace-deletion-target";
+        host.create_named_agent(target, None).await?;
+        let runtime = host.get_or_create_agent(target).await?;
+        let workspace = runtime.attach_workspace_path(repo).await?;
+        let created = runtime
+            .create_worktree_for_workspace(
+                &workspace.workspace.workspace_id,
+                "deletion-projected",
+                "main",
+                None,
+                true,
+                ExistingWorktreePolicy::Error,
+                Some(checkout.to_str().expect("UTF-8 fixture path")),
+            )
+            .await?;
+        let root_id = created.execution_root_id.expect("registered worktree");
+        let db = host.runtime_db();
+        let root = db
+            .execution_root_entries()
+            .get(&root_id)?
+            .expect("live registration");
+        let own_projection = db
+            .agent_states()
+            .latest(target)?
+            .expect("target state")
+            .active_workspace_entry
+            .expect("persisted active projection");
+        assert_eq!(own_projection.execution_root_id, root_id);
+        assert!(root.filesystem_path.exists());
+
+        let foreign = "workspace-deletion-foreign";
+        if foreign_projection {
+            host.create_named_agent(foreign, None).await?;
+            let mut state = AgentState::new(foreign);
+            let mut projection = own_projection;
+            // Exercise the guard on a persisted projection alone, not
+            // shared ownership or an active foreign occupancy.
+            projection.occupancy_id = None;
+            state.active_workspace_entry = Some(projection);
+            db.agent_states().upsert_for_fixture(&state)?;
+        }
+
+        let (_, job, _) = host
+            .begin_public_agent_deletion(target, false, "test-operator")
+            .await?;
+        let result = host.execute_deletion_job(job).await;
+        let checkpoint = db
+            .agent_deletions()
+            .latest_for_agent(target)?
+            .expect("deletion checkpoint");
+        let registration = db
+            .execution_root_entries()
+            .get(&root_id)?
+            .expect("registration is retained for audit");
+        if foreign_projection {
+            let error = result.expect_err("the foreign projection must block reclamation");
+            assert!(
+                error.to_string().contains("still has a live projection"),
+                "{error:#}"
+            );
+            assert_eq!(checkpoint.phase, AgentDeletionPhase::Workspace);
+            assert!(registration.removed_at.is_none());
+            assert!(registration
+                .worktree
+                .expect("worktree identity")
+                .removal_intent
+                .is_none());
+            assert!(root.filesystem_path.exists());
+            assert_eq!(
+                db.agent_states()
+                    .latest(foreign)?
+                    .expect("foreign state survived")
+                    .active_workspace_entry
+                    .expect("foreign projection survived")
+                    .execution_root_id,
+                root_id
+            );
+        } else {
+            result?;
+            assert_eq!(checkpoint.status, AgentDeletionStatus::Completed);
+            assert!(registration.removed_at.is_some());
+            assert!(!root.filesystem_path.exists());
+        }
+        host.shutdown().await?;
+    }
+    Ok(())
 }
 
 struct WorktreeFixture {

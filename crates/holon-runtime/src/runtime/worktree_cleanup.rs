@@ -1,14 +1,24 @@
 //! One cleanup policy, with explicit runtime and frozen Host execution adapters.
 use super::*;
+use crate::host_registry::WorkspaceCleanupLeaseGuard;
+use crate::runtime_db::repositories::WorktreeCleanupTask;
 use crate::runtime_db::task_snapshot::TaskDomainLoadRequest;
 use crate::system::{EffectiveExecution, LocalSystem};
+use crate::types::{ExecutionRootEntry, WorktreeProvenance};
 
-pub(crate) struct FrozenWorktreeCleanup {
+pub(crate) struct FrozenWorktreeCleanup<'a> {
     system: LocalSystem,
     execution: EffectiveExecution,
-    repo_root: PathBuf,
+    registry: Option<CleanupRegistry>,
+    reserved_lease: Option<&'a WorkspaceCleanupLeaseGuard>,
+    finishing_task: Option<WorktreeCleanupTask<'a>>,
     audits: Vec<AuditEvent>,
     require_merged_branch: bool,
+}
+
+struct CleanupRegistry {
+    db: crate::runtime_db::RuntimeDb,
+    host: Option<crate::host::RuntimeHostBridge>,
 }
 pub(in crate::runtime) struct ObservedOriginalControlCleanup {
     pub(in crate::runtime) cleanup: TaskOwnedWorktreeCleanup,
@@ -24,40 +34,12 @@ pub(in crate::runtime) fn original_task_deletion_fenced(
     task_id: &str,
 ) -> Result<bool> {
     runtime.inner.runtime_db.transaction(|tx| {
-        original_task_deletion_fenced_on(tx, runtime.inner.mutation_owner.agent_id(), task_id)
-    })
-}
-
-pub(in crate::runtime) fn original_task_deletion_fenced_on(
-    connection: &rusqlite::Connection,
-    agent_id: &str,
-    task_id: &str,
-) -> Result<bool> {
-    use rusqlite::OptionalExtension;
-    let raw: Option<String> = connection
-        .query_row(
-            "SELECT payload_json FROM tasks WHERE task_id=?1 AND owner_agent_id=?2",
-            rusqlite::params![task_id, agent_id],
-            |row| row.get(0),
+        crate::runtime_db::repositories::original_task_deletion_fenced_on(
+            tx,
+            runtime.inner.mutation_owner.agent_id(),
+            task_id,
         )
-        .optional()?;
-    let Some(raw) = raw else {
-        return Ok(false);
-    };
-    let task = crate::runtime_db::repositories::decode_task_payload(&raw)?;
-    anyhow::ensure!(
-        task.id == task_id && task.agent_id == agent_id,
-        "worktree deletion Task projection mismatch"
-    );
-    if task.detail.as_ref().is_some_and(|detail| {
-        detail["worktree"]["cleanup_reason"].as_str() == Some("agent_deleted")
-    }) {
-        return Ok(true);
-    }
-    let Some(target) = task.target() else {
-        return Ok(false);
-    };
-    crate::runtime_db::repositories::task_target_is_deleted(connection, &target)
+    })
 }
 
 pub(super) fn retain_deleted_target_metadata(
@@ -87,15 +69,72 @@ pub(super) fn retain_deleted_target_metadata(
     ))
 }
 
-impl FrozenWorktreeCleanup {
-    pub(crate) fn new(execution: EffectiveExecution, repo_root: PathBuf) -> Result<Self> {
+impl<'a> FrozenWorktreeCleanup<'a> {
+    pub(crate) fn new(execution: EffectiveExecution, _repo_root: PathBuf) -> Result<Self> {
         Ok(Self {
             system: LocalSystem::new(),
             execution,
-            repo_root,
+            registry: None,
+            reserved_lease: None,
+            finishing_task: None,
             audits: Vec::new(),
             require_merged_branch: false,
         })
+    }
+
+    pub(crate) fn with_registry(
+        mut self,
+        db: crate::runtime_db::RuntimeDb,
+        host: Option<crate::host::RuntimeHostBridge>,
+    ) -> Self {
+        self.registry = Some(CleanupRegistry { db, host });
+        self
+    }
+
+    // Called only after the control path proved that the original producer
+    // exited. Its pending status publication isn't a separate live consumer.
+    pub(crate) fn with_finishing_task(mut self, task: WorktreeCleanupTask<'a>) -> Self {
+        self.finishing_task = Some(task);
+        self
+    }
+
+    fn registered_root(
+        &self,
+        artifact: &TaskOwnedWorktreeArtifact,
+    ) -> Result<(&CleanupRegistry, WorkspaceEntry, ExecutionRootEntry)> {
+        let registry = self
+            .registry
+            .as_ref()
+            .context("missing worktree registry")?;
+        let registration = artifact
+            .registration
+            .as_ref()
+            .context("task worktree has no trusted registration")?;
+        let root = registry
+            .db
+            .execution_root_entries()
+            .get(&registration.execution_root_id)?
+            .context("task worktree registration was not found")?;
+        let metadata = root
+            .worktree
+            .as_ref()
+            .context("missing task worktree Git metadata")?;
+        anyhow::ensure!(
+            metadata.provenance == WorktreeProvenance::RuntimeCreated
+                && root.filesystem_path == artifact.worktree_path
+                && metadata.branch.as_deref() == Some(&artifact.worktree_branch)
+                && metadata
+                    .generation
+                    .as_ref()
+                    .is_some_and(|generation| generation.token == registration.generation_token),
+            "task worktree does not match the registered Git generation"
+        );
+        let workspace = registry
+            .db
+            .workspace_entries()
+            .get(&root.workspace_id)?
+            .context("missing registered task workspace")?;
+        Ok((registry, workspace, root))
     }
     async fn git(
         &mut self,
@@ -134,7 +173,7 @@ impl FrozenWorktreeCleanup {
     }
 }
 pub(crate) async fn cleanup_frozen_worktree(
-    mut frozen: FrozenWorktreeCleanup,
+    mut frozen: FrozenWorktreeCleanup<'_>,
     task_id: &str,
     metadata: &mut serde_json::Value,
     reason: &str,
@@ -158,7 +197,7 @@ pub(super) async fn cleanup_original_control_metadata(
         task_id,
         metadata,
         reason,
-        false,
+        None,
     )
     .await
 }
@@ -168,6 +207,7 @@ pub(in crate::runtime) async fn cleanup_fenced_original_control_metadata(
     origin: PathBuf,
     task_id: &str,
     metadata: &mut serde_json::Value,
+    lease: &WorkspaceCleanupLeaseGuard,
 ) -> Result<ObservedOriginalControlCleanup> {
     observe_original_control_cleanup(
         runtime,
@@ -175,7 +215,7 @@ pub(in crate::runtime) async fn cleanup_fenced_original_control_metadata(
         task_id,
         metadata,
         "terminal_task_result",
-        true,
+        Some(lease),
     )
     .await
 }
@@ -186,13 +226,23 @@ async fn observe_original_control_cleanup(
     task_id: &str,
     metadata: &mut serde_json::Value,
     reason: &str,
-    require_merged_branch: bool,
+    reserved_lease: Option<&WorkspaceCleanupLeaseGuard>,
 ) -> Result<ObservedOriginalControlCleanup> {
     let execution = runtime
         .effective_execution(ExecutionScopeKind::AgentTurn)
         .await?;
-    let mut frozen = FrozenWorktreeCleanup::new(execution, origin)?;
-    frozen.require_merged_branch = require_merged_branch;
+    let mut frozen = FrozenWorktreeCleanup::new(execution, origin)?.with_registry(
+        runtime.inner.runtime_db.clone(),
+        runtime.inner.host_bridge.clone(),
+    );
+    if reason == "terminal_task_result" {
+        frozen = frozen.with_finishing_task(WorktreeCleanupTask::Completion {
+            task_id,
+            owner: runtime.inner.mutation_owner.agent_id(),
+        });
+    }
+    frozen.reserved_lease = reserved_lease;
+    frozen.require_merged_branch = reserved_lease.is_some();
     let cleanup = cleanup_metadata(&mut frozen, task_id, metadata, reason).await?;
     Ok(ObservedOriginalControlCleanup {
         cleanup,
@@ -201,7 +251,7 @@ async fn observe_original_control_cleanup(
 }
 #[cfg(test)]
 pub(crate) async fn cleanup_completion_worktree_for_test(
-    mut frozen: FrozenWorktreeCleanup,
+    mut frozen: FrozenWorktreeCleanup<'_>,
     task_id: &str,
     metadata: &mut serde_json::Value,
 ) -> Result<(TaskOwnedWorktreeCleanupStatus, Vec<AuditEvent>)> {
@@ -209,7 +259,53 @@ pub(crate) async fn cleanup_completion_worktree_for_test(
     Ok((result.status, frozen.audits))
 }
 
-impl FrozenWorktreeCleanup {
+impl FrozenWorktreeCleanup<'_> {
+    async fn acquire_lease(
+        &self,
+        registry: &CleanupRegistry,
+        workspace: &WorkspaceEntry,
+        root: &ExecutionRootEntry,
+    ) -> Result<Option<WorkspaceCleanupLeaseGuard>> {
+        let execution_root_id = &root.execution_root_id;
+        if let Some(lease) = self.reserved_lease {
+            anyhow::ensure!(
+                lease.execution_root_id() == execution_root_id,
+                "reserved cleanup lease belongs to a different execution root"
+            );
+            return Ok(None);
+        }
+        if let Some(WorktreeCleanupTask::OriginalStop { record, exit }) = self.finishing_task {
+            if let Some(expected) = registry
+                .db
+                .workspace_occupancies()
+                .sole_active_for_root(execution_root_id)?
+            {
+                use crate::runtime::worktree_evidence as evidence;
+                if evidence::path_is_absent(root)? {
+                    evidence::require_double_absent(workspace, root)?;
+                } else {
+                    evidence::verify_live_generation(workspace, root)?;
+                }
+                let host = registry
+                    .host
+                    .as_ref()
+                    .context("missing original Stop host")?;
+                let lease = host.reserve_task_worktree_cleanup_lease(
+                    execution_root_id,
+                    Some(&expected),
+                    || {
+                        registry
+                            .db
+                            .execution_root_entries()
+                            .handoff_original_stop_with_occupancy(root, record, exit, &expected)
+                    },
+                )?;
+                return Ok(Some(lease));
+            }
+        }
+        registry.acquire_lease(execution_root_id).await
+    }
+
     fn audit(&mut self, event: &AuditEvent) -> Result<()> {
         self.audits.push(event.clone());
         Ok(())
@@ -251,7 +347,17 @@ impl FrozenWorktreeCleanup {
         &mut self,
         artifact: &TaskOwnedWorktreeArtifact,
     ) -> Result<TaskOwnedWorktreeRemoveOutcome> {
-        let repo = self.repo_root.clone();
+        let (registry, workspace, root) = self.registered_root(artifact)?;
+        let db = registry.db.clone();
+        let _lease = self.acquire_lease(registry, &workspace, &root).await?;
+        let intent = crate::runtime::worktree_evidence::prepare_physical_removal_with_task(
+            &db,
+            &workspace,
+            &root,
+            false,
+            self.finishing_task,
+        )?;
+        let repo = workspace.workspace_anchor.clone();
         let path = artifact
             .worktree_path
             .to_str()
@@ -263,6 +369,12 @@ impl FrozenWorktreeCleanup {
             ProcessPurpose::WorktreeSetup,
         )
         .await?;
+        crate::runtime::worktree_evidence::archive_absent_with_task(
+            &db,
+            &workspace,
+            &intent,
+            self.finishing_task,
+        )?;
         let branch_ref = format!("refs/heads/{}", artifact.worktree_branch);
         let output = match self
             .system
@@ -335,8 +447,23 @@ impl FrozenWorktreeCleanup {
     }
 }
 
+impl CleanupRegistry {
+    async fn acquire_lease(
+        &self,
+        execution_root_id: &str,
+    ) -> Result<Option<WorkspaceCleanupLeaseGuard>> {
+        match self.host.as_ref() {
+            Some(host) => Ok(Some(
+                host.acquire_workspace_cleanup_lease(execution_root_id)
+                    .await?,
+            )),
+            None => Ok(None),
+        }
+    }
+}
+
 async fn cleanup_metadata(
-    adapter: &mut FrozenWorktreeCleanup,
+    adapter: &mut FrozenWorktreeCleanup<'_>,
     task_id: &str,
     worktree: &mut serde_json::Value,
     reason: &str,
@@ -369,10 +496,51 @@ async fn cleanup_metadata(
         }
     };
 
-    if !artifact.worktree_path.exists() {
+    let preflight = async {
+        use crate::runtime::worktree_evidence as evidence;
+        let (registry, workspace, root) = adapter.registered_root(&artifact)?;
+        if root.removed_at.is_some() {
+            return Ok(true);
+        }
+        if evidence::path_is_absent(&root)? {
+            let _lease = adapter.acquire_lease(registry, &workspace, &root).await?;
+            evidence::archive_absent_with_task(
+                &registry.db,
+                &workspace,
+                &root,
+                adapter.finishing_task,
+            )?;
+            return Ok::<_, anyhow::Error>(true);
+        }
+        evidence::verify_live_generation(&workspace, &root)?;
+        Ok(false)
+    }
+    .await;
+    let already_removed = match preflight {
+        Ok(already_removed) => already_removed,
+        Err(error) => {
+            worktree["cleanup_status"] =
+                serde_json::json!(TaskOwnedWorktreeCleanupStatus::Retained.label());
+            worktree["cleanup_reason"] = serde_json::json!("registration_not_safe_to_remove");
+            worktree["cleanup_error"] = serde_json::json!(error.to_string());
+            adapter.audit(&AuditEvent::legacy(
+                "task_worktree_cleanup_retained",
+                serde_json::json!({
+                    "task_id": task_id, "cleanup_trigger": reason,
+                    "reason": worktree["cleanup_reason"], "error": worktree["cleanup_error"],
+                }),
+            ))?;
+            return Ok(TaskOwnedWorktreeCleanup {
+                changed_files: changed_files_from_metadata(worktree),
+                status: TaskOwnedWorktreeCleanupStatus::Retained,
+            });
+        }
+    };
+
+    if already_removed {
         worktree["cleanup_status"] =
             serde_json::json!(TaskOwnedWorktreeCleanupStatus::AlreadyRemoved.label());
-        worktree["cleanup_reason"] = serde_json::json!("worktree_path_missing");
+        worktree["cleanup_reason"] = serde_json::json!("registration_already_retired");
         worktree["auto_cleaned_up"] = serde_json::json!(true);
         adapter.audit(&AuditEvent::legacy(
             "task_worktree_cleanup_already_removed",
@@ -528,28 +696,9 @@ async fn cleanup_metadata(
                 status: TaskOwnedWorktreeCleanupStatus::Cleaned,
             })
         }
-        Err(err) if !artifact.worktree_path.exists() => {
-            worktree["cleanup_status"] =
-                serde_json::json!(TaskOwnedWorktreeCleanupStatus::AlreadyRemoved.label());
-            worktree["cleanup_reason"] = serde_json::json!("worktree_path_missing_after_remove");
-            worktree["auto_cleaned_up"] = serde_json::json!(true);
-            adapter.audit(&AuditEvent::legacy(
-                "task_worktree_cleanup_already_removed",
-                serde_json::json!({
-                    "task_id": task_id,
-                    "worktree_path": artifact.worktree_path,
-                    "worktree_branch": artifact.worktree_branch,
-                    "reason": reason,
-                    "remove_error": err.to_string(),
-                }),
-            ))?;
-            Ok(TaskOwnedWorktreeCleanup {
-                changed_files,
-                status: TaskOwnedWorktreeCleanupStatus::AlreadyRemoved,
-            })
-        }
         Err(err) => {
             let error = err.to_string();
+            worktree["auto_cleaned_up"] = serde_json::json!(false);
             worktree["cleanup_status"] =
                 serde_json::json!(TaskOwnedWorktreeCleanupStatus::Failed.label());
             worktree["cleanup_error"] = serde_json::json!(error);

@@ -14,9 +14,11 @@ use crate::{
         transitions::{InputMutationExecution, PreparedTaskTransition, TaskTransitionCommand},
         work_snapshot::WorkDomainLoadRequest,
     },
+    system::WorkspaceProjectionKind,
     types::{
-        AdmissionContext, AgentState, AuthorityClass, MessageBody, MessageDeliverySurface,
-        MessageEnvelope, MessageKind, MessageOrigin, Priority, TaskKind, TaskRecord, TaskStatus,
+        AdmissionContext, AgentState, AuthorityClass, ExecutionRootEntry, MessageBody,
+        MessageDeliverySurface, MessageEnvelope, MessageKind, MessageOrigin, Priority, TaskKind,
+        TaskRecord, TaskStatus, WorkspaceEntry, WorktreeArtifactMetadata, WorktreeProvenance,
     },
 };
 use std::process::Command;
@@ -162,6 +164,42 @@ impl Fixture {
                 ],
             )?;
             let at: chrono::DateTime<Utc> = "2026-10-01T00:00:00.123456789Z".parse()?;
+            let workspace = WorkspaceEntry::new(&scope.agent_id, root.canonicalize()?, None);
+            let common = workspace.workspace_anchor.join(".git");
+            let admin = common.join("worktrees/original-worktree");
+            let generation =
+                crate::runtime::worktree_evidence::capture_generation(&path, &common, &admin)?;
+            let registration = json!({
+                "execution_root_id": "original-stop-checkout",
+                "generation_token": generation.token,
+            });
+            let db = host.runtime_db();
+            db.workspace_entries().upsert(&workspace)?;
+            db.execution_root_entries().upsert(&ExecutionRootEntry {
+                execution_root_id: "original-stop-checkout".into(),
+                workspace_id: workspace.workspace_id,
+                filesystem_path: path.clone(),
+                root_kind: WorkspaceProjectionKind::GitWorktreeRoot,
+                worktree: Some(WorktreeArtifactMetadata {
+                    provenance: WorktreeProvenance::RuntimeCreated,
+                    registered_by_agent_id: Some(scope.agent_id.clone()),
+                    registered_by_incarnation: Some(scope.identity_incarnation),
+                    authorized_agent_ids: vec![scope.agent_id.clone()],
+                    branch: Some("original-stop".into()),
+                    branch_ref: Some("refs/heads/original-stop".into()),
+                    head_commit: None,
+                    detached: false,
+                    requested_base_ref: None,
+                    resolved_base_commit: None,
+                    git_common_dir: Some(common),
+                    git_dir: Some(admin),
+                    generation: Some(generation),
+                    removal_intent: None,
+                    last_cleanup: None,
+                }),
+                created_at: at,
+                removed_at: None,
+            })?;
             let mut task = TaskRecord {
                 id: "original-worktree-task".into(),
                 agent_id: scope.agent_id.clone(),
@@ -173,7 +211,8 @@ impl Fixture {
                 work_item_id: None,
                 summary: Some("original worktree fixture".into()),
                 detail: Some(json!({"workspace_mode":"worktree","worktree":{
-                "worktree_path":path,"worktree_branch":"original-stop","original_cwd":root,"original_branch":"original"}})),
+                "worktree_path":path,"worktree_branch":"original-stop","original_cwd":root,
+                "original_branch":"original","registration":registration}})),
                 recovery: None,
             };
             let child = host

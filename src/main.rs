@@ -767,7 +767,9 @@ fn apply_serve_options(config: &mut AppConfig, options: ServeOptions) -> Result<
     let access = options.access.unwrap_or(ServeAccess::Local);
     if access == ServeAccess::Cloudflare {
         if options.cloudflare_token_file.is_none() {
-            anyhow::bail!("--access cloudflare requires --cloudflare-token-file (Named Tunnel connector token, not an API token)");
+            anyhow::bail!(
+                "--access cloudflare requires --cloudflare-token-file (Named Tunnel connector token, not an API token)"
+            );
         }
         holon::daemon::validate_cloudflare_url(options.advertise.as_deref())?;
     } else if options.cloudflare_token_file.is_some() {
@@ -837,7 +839,9 @@ fn apply_serve_options(config: &mut AppConfig, options: ServeOptions) -> Result<
             .parse()
             .context("invalid Cloudflare listener")?;
         if !listen.ip().is_loopback() || listen.port() == 0 {
-            anyhow::bail!("Cloudflare Named Tunnel requires a fixed loopback listener matching its preconfigured ingress");
+            anyhow::bail!(
+                "Cloudflare Named Tunnel requires a fixed loopback listener matching its preconfigured ingress"
+            );
         }
     }
     let non_loopback_tcp = !config.tcp_listener_is_local();
@@ -959,12 +963,12 @@ fn resolve_remote_token(
         (None, None, None) => {
             return Err(anyhow!(
                 "remote TUI requires explicit --token, --token-file, or --token-profile"
-            ))
+            ));
         }
         _ => {
             return Err(anyhow!(
                 "use exactly one of --token, --token-file, or --token-profile for remote TUI"
-            ))
+            ));
         }
     };
     let token = token.trim().to_string();
@@ -1411,7 +1415,9 @@ fn resolve_daemon_serve_plan_with_inputs(
     }
     // A stored requirement is not downgraded just because this listener is local.
     if external_required && options.token.is_none() && options.token_file.is_none() {
-        anyhow::bail!("saved daemon authentication requires --token, --token-file, or HOLON_CONTROL_TOKEN; use --reset-serve-options to explicitly reset all serve intent");
+        anyhow::bail!(
+            "saved daemon authentication requires --token, --token-file, or HOLON_CONTROL_TOKEN; use --reset-serve-options to explicitly reset all serve intent"
+        );
     }
     config.http_addr = "127.0.0.1:7878".into();
     config.control_token = None;
@@ -6457,12 +6463,10 @@ fn handle_runtime_db_debug_command(
                         report.scanned_registrations,
                         report.repairable,
                         report.repaired,
-                        report
-                            .failed
-                            .as_ref()
-                            .map_or_else(|| "-".to_string(), |failure| {
-                                format!("{}/{}", failure.agent_id, failure.work_item_id)
-                            }),
+                        report.failed.as_ref().map_or_else(
+                            || "-".to_string(),
+                            |failure| { format!("{}/{}", failure.agent_id, failure.work_item_id) }
+                        ),
                         report.untried.len()
                     );
                     if let Some(backup_path) = &report.backup_path {
@@ -7545,9 +7549,22 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
                     .await?,
             )?)
         }
-        WorkspaceCommands::Exit { agent } => {
+        WorkspaceCommands::Exit {
+            agent,
+            confirm_agent_home_recovery,
+        } => {
             let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
-            print_json(&serde_json::to_value(client.exit_workspace(&agent).await?)?)
+            if confirm_agent_home_recovery {
+                anyhow::ensure!(
+                    cli_invocation_context()?.is_none(),
+                    "AgentHome recovery confirmation is only available to operators"
+                );
+            }
+            print_json(&serde_json::to_value(
+                client
+                    .exit_workspace_with_recovery_confirmation(&agent, confirm_agent_home_recovery)
+                    .await?,
+            )?)
         }
         WorkspaceCommands::Detach {
             agent,
@@ -7556,6 +7573,20 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
             let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
             print_json(&serde_json::to_value(
                 client.detach_workspace(&agent, workspace_id).await?,
+            )?)
+        }
+        WorkspaceCommands::Reconcile {
+            workspace_id,
+            apply,
+        } => {
+            anyhow::ensure!(
+                cli_invocation_context()?.is_none(),
+                "workspace reconcile is only available to operators"
+            );
+            print_json(&serde_json::to_value(
+                client
+                    .reconcile_workspace_roots(&workspace_id, apply)
+                    .await?,
             )?)
         }
     }

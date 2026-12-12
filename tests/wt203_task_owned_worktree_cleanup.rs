@@ -9,7 +9,10 @@ use holon::{
     host::RuntimeHost,
     provider::{AgentProvider, ModelBlock, ProviderTurnRequest, ProviderTurnResponse},
     system::{WorkspaceAccessMode, WorkspaceProjectionKind},
-    types::{AgentRegistryStatus, AuthorityClass, TaskStatus},
+    types::{
+        AgentRegistryStatus, AuthorityClass, ChildAgentWorkspaceMode, InvokeAgentRequest,
+        InvokeAgentTarget, TaskStatus,
+    },
 };
 use tokio::time::{sleep, Duration};
 
@@ -236,6 +239,113 @@ async fn wt203_task_owned_cleanup_removes_clean_terminal_worktree_and_branch() -
 }
 
 #[tokio::test]
+async fn wt203_hosted_reusable_worktree_terminal_preserves_registration() -> Result<()> {
+    for switch_session in [false, true] {
+        let config = test_config();
+        let workspace = config.workspace_dir().to_path_buf();
+        std::fs::create_dir_all(&workspace)?;
+        init_git_repo(&workspace)?;
+
+        let provider = Arc::new(GatedTextProvider::default());
+        let host = RuntimeHost::new_with_provider(config.config().clone(), provider.clone())?;
+        attach_default_workspace(&host).await?;
+        let runtime = host.default_runtime().await?;
+        let resolution = runtime
+            .resolve_agent_model_request("InvokeAgent", None)
+            .await?;
+        let receipt = runtime
+            .agent_invocation_service()
+            .invoke(InvokeAgentRequest {
+                target: InvokeAgentTarget::NewSubagent {
+                    template: None,
+                    workspace_mode: ChildAgentWorkspaceMode::Worktree,
+                    model_resolution: Some(resolution),
+                },
+                message: "Return after the test releases the provider".into(),
+                authority_class: AuthorityClass::OperatorInstruction,
+            })
+            .await?;
+        let task_id = &receipt.task_handle.task_id;
+        tokio::time::timeout(Duration::from_secs(10), provider.started.notified())
+            .await
+            .context("child did not start its turn")?;
+        wait_for_task_status(&runtime, task_id, TaskStatus::Running).await?;
+        let original = task_worktree_metadata(&runtime, task_id)?;
+        assert!(original["registration"]["execution_root_id"].is_string());
+        assert!(original["registration"]["generation_token"].is_string());
+        // Reusable invocations have a registration without the ephemeral-child binding.
+        assert!(original.get("generation").is_none());
+        let original_path = Path::new(
+            original["worktree_path"]
+                .as_str()
+                .context("missing original checkout path")?,
+        );
+
+        let alternate_dir = support::tempdir()?;
+        let checkout = if switch_session {
+            let path = alternate_dir.path().join("checkout");
+            let branch = "alternate-branch";
+            let path_text = path.to_str().context("alternate checkout path encoding")?;
+            git(&workspace, &["worktree", "add", "-b", branch, path_text])?;
+            let child = host
+                .try_get_loaded_runtime(&receipt.agent_id)
+                .await
+                .context("child runtime not loaded")?;
+            child.exit_worktree(workspace.clone(), false).await?;
+            child
+                .enter_worktree(
+                    workspace.clone(),
+                    git(&workspace, &["branch", "--show-current"])?,
+                    path.clone(),
+                    branch.into(),
+                )
+                .await?;
+            path
+        } else {
+            original_path.to_path_buf()
+        };
+        std::fs::write(checkout.join("observed.txt"), "child change\n")?;
+        provider.finish.notify_one();
+        wait_for_task_status(&runtime, task_id, TaskStatus::Completed).await?;
+
+        let assert_preserved = |worktree: &serde_json::Value| {
+            for key in ["worktree_path", "worktree_branch", "registration"] {
+                assert_eq!(
+                    worktree[key], original[key],
+                    "{key}, switch_session={switch_session}"
+                );
+            }
+            if switch_session {
+                assert!(
+                    worktree.get("changed_files").is_none()
+                        || worktree["changed_files"] == serde_json::json!([]),
+                    "changes from the alternate checkout leaked: {worktree}"
+                );
+            } else {
+                assert_eq!(
+                    worktree["changed_files"],
+                    serde_json::json!(["observed.txt"])
+                );
+            }
+        };
+        assert_preserved(&task_worktree_metadata(&runtime, task_id)?);
+        let message = host
+            .runtime_db()
+            .messages()
+            .by_id(
+                Some("default"),
+                &format!("message:child-invocation-result:{task_id}"),
+            )?
+            .context("missing invocation result message")?;
+        let metadata = message.metadata.context("missing result metadata")?;
+        assert_preserved(&metadata["worktree"]);
+        assert_preserved(&metadata["task_detail"]["worktree"]);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn wt203_task_owned_cleanup_treats_already_removed_worktree_as_completed() -> Result<()> {
     let config = test_config();
     let workspace = config.workspace_dir().to_path_buf();
@@ -449,6 +559,20 @@ async fn assert_task_stop_child_worktree_cleanup(deleted_before_stop: bool) -> R
         .context("original child identity")?;
     assert_eq!(child.status, AgentRegistryStatus::Active);
     assert_eq!(Some(child.incarnation), target.incarnation);
+    let root_id = running
+        .detail
+        .as_ref()
+        .and_then(|detail| detail["worktree"]["registration"]["execution_root_id"].as_str())
+        .context("original task worktree registration")?;
+    let original_occupancy = host
+        .workspace_occupancies()?
+        .into_iter()
+        .find(|entry| {
+            entry.execution_root_id == root_id
+                && entry.holder_agent_id == child.agent_id
+                && entry.released_at.is_none()
+        })
+        .context("original child worktree occupancy")?;
     let incarnation = ready_agent_summary(&runtime).await?.identity.incarnation;
     assert!(expected_worktree.exists());
     assert!(!git(
@@ -570,6 +694,22 @@ async fn assert_task_stop_child_worktree_cleanup(deleted_before_stop: bool) -> R
         );
     }
     assert_eq!(settled["progress"]["child"], "retired_joined", "{settled}");
+    let cleanup_failures = if settled["progress"]["worktree"] == "failed" {
+        host.runtime_db()
+            .audit_events()
+            .range(Some("default"), None, Some(audit_cursor), false, 100)?
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event.kind.as_str(),
+                    "task_worktree_cleanup_failed" | "worktree_auto_cleanup_failed"
+                ) && event.data["task_id"] == task.id
+            })
+            .map(|event| event.data)
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     assert_eq!(
         settled["progress"]["worktree"],
         if deleted_before_stop {
@@ -577,7 +717,7 @@ async fn assert_task_stop_child_worktree_cleanup(deleted_before_stop: bool) -> R
         } else {
             "removed"
         },
-        "{settled}"
+        "{settled}; cleanup errors: {cleanup_failures:?}"
     );
     assert_eq!(settled["progress"]["result"], "completed", "{settled}");
     let after_stop = identities
@@ -590,6 +730,16 @@ async fn assert_task_stop_child_worktree_cleanup(deleted_before_stop: bool) -> R
     } else {
         assert!(after_stop.revision > before_stop.revision);
     }
+    let settled_occupancy = host
+        .workspace_occupancies()?
+        .into_iter()
+        .find(|entry| entry.occupancy_id == original_occupancy.occupancy_id)
+        .context("original child worktree occupancy after Stop")?;
+    assert_eq!(
+        settled_occupancy.released_at.is_some(),
+        !deleted_before_stop,
+        "only the Stop that retired and drained the original child may release its occupancy"
+    );
 
     let audit_head = runtime.storage().latest_event_seq()?.unwrap_or(0);
     let cleanup_kind = if deleted_before_stop {

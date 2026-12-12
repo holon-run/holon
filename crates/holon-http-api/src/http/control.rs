@@ -681,7 +681,9 @@ mod setup_tests {
                 "missing_base_url",
                 json!([{"key":"providers.orphan-gw.transport","value":"openai_chat_completions"}]),
                 "providers.orphan-gw.transport",
-                vec!["provider orphan-gw was created by this update batch but requires providers.orphan-gw.base_url"],
+                vec![
+                    "provider orphan-gw was created by this update batch but requires providers.orphan-gw.base_url",
+                ],
             ),
             (
                 "unknown_provider_non_transport_key",
@@ -2239,7 +2241,7 @@ pub async fn abort_current_run(
         other => {
             return Err(bad_request(format!(
                 "unsupported abort mode {other}; expected stop_after_abort, idle_after_abort, or deprecated alias pause_after_abort"
-            )))
+            )));
         }
     };
     let admission_context = control_admission_context(&state);
@@ -2399,6 +2401,42 @@ pub async fn exit_workspace(
     headers: HeaderMap,
     ApiJson(request): ApiJson<ExitWorkspaceRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    if request.confirm_agent_home_recovery {
+        let operator = if state.uses_trusted_local_admission() {
+            "trusted_local_operator".to_owned()
+        } else {
+            // Do not admit same-origin App requests carrying only a browser
+            // cookie. This requires an explicit control credential.
+            let credential = super::bearer_session_credential(&headers)
+                .ok_or(AuthenticationError::Rejected(
+                    "operator bearer credential required",
+                ))
+                .map_err(authentication_error_response)?;
+            match super::authenticate_session_credential(&credential, &state) {
+                Ok(session) => format!("user:{}", session.user_id),
+                Err(AuthenticationError::Rejected(_))
+                    if state.require_control_token
+                        && state.host.config().auth.mode
+                            == crate::authentication::AuthenticationMode::Local =>
+                {
+                    super::authorize_control_token_credential(&headers, &state)
+                        .map_err(authentication_error_response)?;
+                    "static_control_operator".to_owned()
+                }
+                Err(error) => return Err(authentication_error_response(error)),
+            }
+        };
+        let status = state
+            .host
+            .confirm_operator_agent_home_recovery(&agent_id, operator)
+            .await
+            .map_err(agent_access_error)?;
+        return Ok(Json(json!({
+            "ok": true,
+            "agent_id": agent_id,
+            "recovery_status": status,
+        })));
+    }
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
     let admission_context = control_admission_context(&state);
     let provided_trust = request.authority_class;
@@ -2980,7 +3018,7 @@ pub async fn list_external_triggers(
         Some(_) => {
             return Err(bad_request(format!(
                 "limit must be between 1 and {EXTERNAL_TRIGGER_MAX_PAGE}"
-            )))
+            )));
         }
     };
     let fingerprint = match query.fingerprint.as_deref() {
@@ -2996,7 +3034,7 @@ pub async fn list_external_triggers(
         Some(_) => {
             return Err(bad_request(
                 "fingerprint must be 16 lowercase hex characters",
-            ))
+            ));
         }
     };
     let before = match query.cursor.as_deref() {

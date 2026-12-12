@@ -312,6 +312,11 @@ pub struct AgentState {
     pub active_workspace_entry: Option<ActiveWorkspaceEntry>,
     #[serde(default)]
     pub worktree_session: Option<WorktreeSession>,
+    /// Contract 5080/4: durable pause recorded when a lost workspace
+    /// projection was recovered back to AgentHome. Dispatch stays blocked
+    /// while present; only an explicit root switch may clear it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_recovery_pause: Option<ProjectionRecoveryPause>,
     #[serde(default)]
     pub turn_index: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -453,6 +458,23 @@ pub struct ProviderCooldownWaitEnded {
     pub ended_at: DateTime<Utc>,
 }
 
+/// Durable pause payload for `AgentState::projection_recovery_pause`.
+///
+/// Contract 5080/4: written in the same transaction that recovers an agent
+/// whose registered worktree projection is confirmed absent (filesystem and
+/// Git both missing) back to AgentHome. Kept across restarts so the agent
+/// never runs old project work in a substitute cwd. Operator confirmation
+/// permits control turns in AgentHome but does not clear the project gate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectionRecoveryPause {
+    pub old_workspace_id: String,
+    pub old_execution_root_id: String,
+    pub reason: String,
+    pub paused_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_home_confirmed_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentStateChangedEvent {
     pub agent_id: String,
@@ -584,6 +606,7 @@ impl AgentState {
             attached_workspaces: Vec::new(),
             active_workspace_entry: None,
             worktree_session: None,
+            projection_recovery_pause: None,
             turn_index: 0,
             current_turn_id: None,
             current_turn_work_item_id: None,

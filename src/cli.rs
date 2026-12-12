@@ -1223,11 +1223,21 @@ pub enum WorkspaceCommands {
     Exit {
         #[arg(long)]
         agent: Option<String>,
+        /// Resume control turns in verified AgentHome without resuming pending project work.
+        #[arg(long)]
+        confirm_agent_home_recovery: bool,
     },
     Detach {
         #[arg(long)]
         agent: Option<String>,
         workspace_id: String,
+    },
+    /// Preview or archive stale worktree registrations for one workspace.
+    Reconcile {
+        workspace_id: String,
+        /// Recheck live evidence and archive eligible registrations.
+        #[arg(long)]
+        apply: bool,
     },
 }
 

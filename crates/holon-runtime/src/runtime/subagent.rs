@@ -166,11 +166,24 @@ impl RuntimeHandle {
         ))
         .await?;
 
+        let registration = self
+            .register_new_task_worktree(&state, &worktree_path, &worktree_branch)
+            .await
+            .with_context(|| {
+                format!(
+                    "Git created worktree {} for branch {worktree_branch}, but Holon could not \
+                     confirm its registration; the checkout was retained. Inspect it in the \
+                     original repository before manual cleanup; do not remove it if in use, \
+                     dirty, or locked",
+                    worktree_path.display()
+                )
+            })?;
         let seed = ManagedWorktreeSeed {
             original_cwd,
             original_branch,
             worktree_path,
             worktree_branch,
+            registration: Some(registration),
         };
         self.record_task_owned_worktree_metadata(task_id, &seed)
             .await?;
@@ -258,6 +271,7 @@ impl RuntimeHandle {
             worktree_branch: seed.worktree_branch,
             changed_files,
             failed,
+            registration: seed.registration,
         })
     }
 

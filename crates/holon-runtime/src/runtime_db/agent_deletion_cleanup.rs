@@ -11,14 +11,18 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use super::{
     evidence::upsert_agent_state_tx,
     legacy_scheduler_wire::{ActivationLifecycleState, AdmitActivationCommand},
-    repositories::{upsert_queue_entry_tx, upsert_turn_record_tx, upsert_wait_condition_tx},
+    repositories::{
+        decode_execution_root_entry_payload, upsert_queue_entry_tx, upsert_turn_record_tx,
+        upsert_wait_condition_tx,
+    },
     task_result_settlement::{settle_activation_tx, TaskResultSettlementDisposition},
     transitions::execution_protocol_repository::retire_agent_execution_tx,
     RuntimeDb,
 };
 use crate::types::deletion_failure::mark_ownership_unresolved;
 use crate::types::{
-    AgentIdentityRecord, AgentRegistryStatus, AgentState, AgentStatus, QueueEntryRecord,
+    AgentDeletionJob, AgentDeletionPhase, AgentDeletionStatus, AgentIdentityRecord,
+    AgentRegistryStatus, AgentState, AgentStatus, ExecutionRootEntry, QueueEntryRecord,
     QueueEntryStatus, TurnNoBriefReason, TurnRecord, TurnTerminalKind, TurnTerminalSummary,
     WaitConditionRecord, WaitConditionStatus,
 };
@@ -565,6 +569,76 @@ pub(crate) fn assert_execution_settled(db: &RuntimeDb, agent_id: &str) -> Result
             "deletion execution settlement proof does not match incarnation"
         );
         assert_execution_settled_tx(&tx, agent_id)
+    })
+}
+
+/// Drop only the exact fenced target's passive projection. This is not a
+/// retirement authorization: the normal guard still checks every reference
+/// when recording removal intent and when archiving the registration.
+pub(crate) fn detach_workspace_projection(
+    db: &RuntimeDb,
+    job: &AgentDeletionJob,
+    root: &ExecutionRootEntry,
+) -> Result<()> {
+    let agent_id = job.agent_id.as_str();
+    db.transaction(|tx| {
+        let Some(mut state) = payloads::<AgentState>(tx, "agent_states", agent_id)?.pop() else {
+            return Ok(());
+        };
+        let Some(projection) = &state.active_workspace_entry else {
+            return Ok(());
+        };
+        if projection.execution_root_id != root.execution_root_id {
+            return Ok(());
+        }
+        ensure!(
+            state.id == agent_id
+                && projection.workspace_id == root.workspace_id
+                && projection.execution_root == root.filesystem_path
+                && projection.projection_kind == root.root_kind,
+            "deletion projection does not match the registered execution root"
+        );
+        let proof = proof_tx(tx, agent_id)?.context("deletion execution has not been settled")?;
+        let identity = fenced_identity_tx(tx, agent_id, proof.incarnation)?;
+        ensure!(proof.settled, "deletion execution has not been settled");
+        let payload: String = tx.query_row(
+            "SELECT payload_json FROM agent_deletion_jobs
+             WHERE agent_id = ?1 AND deletion_id = ?2 AND status = 'running' AND phase = 'workspace'",
+            params![agent_id, job.deletion_id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            job.status == AgentDeletionStatus::Running
+                && job.phase == AgentDeletionPhase::Workspace
+                && serde_json::from_str::<AgentDeletionJob>(&payload)? == *job
+                && identity.created_at <= job.created_at,
+            "workspace projection detach requires the current deletion checkpoint"
+        );
+        assert_execution_settled_tx(tx, agent_id)?;
+        ensure!(
+            state.current_run_id.is_none()
+                && state.current_turn_id.is_none()
+                && state.current_execution_binding.is_none(),
+            "workspace projection detach requires inactive agent state"
+        );
+        let current: String = tx.query_row(
+            "SELECT payload_json FROM execution_root_entries WHERE execution_root_id = ?1",
+            [&root.execution_root_id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            decode_execution_root_entry_payload(&current)? == *root && root.removed_at.is_none(),
+            "execution root registration changed before deletion projection detach"
+        );
+        state.active_workspace_entry = None;
+        if state
+            .worktree_session
+            .as_ref()
+            .is_some_and(|session| session.worktree_path == root.filesystem_path)
+        {
+            state.worktree_session = None;
+        }
+        upsert_agent_state_tx(tx, &state)
     })
 }
 

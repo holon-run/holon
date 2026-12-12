@@ -81,6 +81,14 @@ fn component_schemas() -> Map<String, Value> {
         component_schema::<holon_client::wire::WorkspaceRepairResponse>(),
     );
     schemas.insert(
+        "WorkspaceReconcileRequest".into(),
+        component_schema::<holon_domain::WorkspaceReconcileRequest>(),
+    );
+    schemas.insert(
+        "WorkspaceReconcileReport".into(),
+        component_schema::<holon_domain::WorkspaceReconcileReport>(),
+    );
+    schemas.insert(
         "InboxNotificationList".into(),
         component_schema::<crate::http::InboxNotificationList>(),
     );
@@ -882,7 +890,6 @@ fn component_schemas() -> Map<String, Value> {
         "CreateAgentRequest",
         "RenameAgentRequest",
         "AttachWorkspaceRequest",
-        "ExitWorkspaceRequest",
         "DetachWorkspaceRequest",
         "SetAgentModelRequest",
         "SetAgentTimezoneRequest",
@@ -905,6 +912,18 @@ fn component_schemas() -> Map<String, Value> {
     ] {
         schemas.insert(name.into(), request_schema.clone());
     }
+    schemas.insert("ExitWorkspaceRequest".into(), json!({
+        "type": "object",
+        "properties": {
+            "authority_class": { "type": ["string", "null"] },
+            "confirm_agent_home_recovery": {
+                "type": "boolean",
+                "default": false,
+                "description": "Operator-only. Resume control turns in verified AgentHome without resuming pending work for a lost project execution root."
+            }
+        },
+        "additionalProperties": false
+    }));
     schemas.insert(
         "SetCredentialRequest".into(),
         component_schema::<SetRuntimeCredentialRequest>(),

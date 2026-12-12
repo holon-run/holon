@@ -52,6 +52,7 @@ pub use notifications::{InboxNotificationList, NotificationRecipient};
 mod deferred_write_retry_tests;
 pub mod persistence;
 pub(crate) mod prepared_input_evidence;
+pub(crate) mod projection_recovery;
 pub mod provider_admission;
 mod queue_dispositions;
 pub(crate) mod queue_source;
@@ -78,6 +79,7 @@ pub mod turn_content_deletion;
 mod turn_content_deletion_tests;
 pub mod turn_settlement_repair;
 mod turn_start;
+pub(crate) mod workspace_reconciliation;
 pub use input_evidence_snapshot::maintenance::{
     NeedsOfflineInputMaintenance, OfflineInputMaintenance,
 };

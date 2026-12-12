@@ -1,10 +1,15 @@
-/// Register the real Git identity of a fixture linked worktree so the
-/// reclamation stage can verify the same object before removal (#4770
-/// rule 4).
-fn git_worktree_identity_json(worktree: &std::path::Path) -> serde_json::Value {
+fn register_deletion_worktree_fixture(
+    host: &RuntimeHost,
+    child: &AgentIdentityRecord,
+    repo: &std::path::Path,
+    checkout: &std::path::Path,
+) -> crate::types::ExecutionRootEntry {
+    use crate::types::{ExecutionRootEntry, WorkspaceEntry, WorktreeArtifactMetadata};
+
     let git_text = |args: &[&str]| -> String {
         let output = std::process::Command::new("git")
             .args(args)
+            .current_dir(checkout)
             .output()
             .unwrap();
         assert!(
@@ -14,30 +19,44 @@ fn git_worktree_identity_json(worktree: &std::path::Path) -> serde_json::Value {
         );
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     };
-    let worktree_text = worktree.to_str().unwrap();
-    let normalize = |text: &str| -> std::path::PathBuf {
-        let path = std::path::PathBuf::from(text);
-        crate::system::workspace::normalize_path(&if path.is_absolute() {
-            path
-        } else {
-            worktree.join(path)
-        })
-        .unwrap()
-    };
-    let git_dir = normalize(&git_text(&["-C", worktree_text, "rev-parse", "--git-dir"]));
-    let git_common_dir = normalize(&git_text(&[
-        "-C",
-        worktree_text,
-        "rev-parse",
-        "--git-common-dir",
-    ]));
-    let branch_ref = git_text(&["-C", worktree_text, "symbolic-ref", "--quiet", "HEAD"]);
-    serde_json::json!({
-        "branch_ref": branch_ref,
-        "detached": false,
-        "git_dir": git_dir,
-        "git_common_dir": git_common_dir,
-    })
+    let git_path = |key| std::path::PathBuf::from(git_text(&["rev-parse", "--path-format=absolute", key]));
+    let git_dir = git_path("--git-dir");
+    let git_common_dir = git_path("--git-common-dir");
+    let branch_ref = git_text(&["symbolic-ref", "--quiet", "HEAD"]);
+    let filesystem_path = checkout.canonicalize().unwrap();
+    let generation = crate::runtime::worktree_evidence::capture_generation(
+        &filesystem_path,
+        &git_common_dir,
+        &git_dir,
+    )
+    .unwrap();
+    let workspace = WorkspaceEntry::new("deletion fixture", repo.canonicalize().unwrap(), None);
+    host.runtime_db().workspace_entries().upsert(&workspace).unwrap();
+    ExecutionRootEntry {
+        execution_root_id: format!("root-{}", child.agent_id),
+        workspace_id: workspace.workspace_id,
+        filesystem_path,
+        root_kind: crate::system::WorkspaceProjectionKind::GitWorktreeRoot,
+        worktree: Some(WorktreeArtifactMetadata {
+            provenance: crate::types::WorktreeProvenance::RuntimeCreated,
+            registered_by_agent_id: Some(child.agent_id.clone()),
+            registered_by_incarnation: Some(child.incarnation),
+            authorized_agent_ids: vec![child.agent_id.clone()],
+            branch: Some(branch_ref.strip_prefix("refs/heads/").unwrap().into()),
+            branch_ref: Some(branch_ref),
+            head_commit: None,
+            detached: false,
+            requested_base_ref: None,
+            resolved_base_commit: None,
+            git_common_dir: Some(git_common_dir),
+            git_dir: Some(git_dir),
+            generation: Some(generation),
+            removal_intent: None,
+            last_cleanup: None,
+        }),
+        created_at: Utc::now(),
+        removed_at: None,
+    }
 }
 
 fn retained_cleanup_fixture(host: &RuntimeHost, child_id: &str) -> AgentIdentityRecord {
@@ -682,10 +701,13 @@ async fn both_deletion_policies_preserve_unsafe_worktrees() {
                 &format!("cleanup-worktree-{case}-{parent_cleanup}"),
             );
             let dir = tempdir().unwrap();
-            let git = |args: &[&str]| {
+            let repo = dir.path().join("repo");
+            let checkout = dir.path().join("checkout");
+            let git = |cwd: &std::path::Path, args: &[&str]| {
                 let output = std::process::Command::new("git")
+                    .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
                     .args(args)
-                    .current_dir(dir.path())
+                    .current_dir(cwd)
                     .output()
                     .unwrap();
                 assert!(
@@ -694,49 +716,49 @@ async fn both_deletion_policies_preserve_unsafe_worktrees() {
                     String::from_utf8_lossy(&output.stderr)
                 );
             };
-            git(&["init", "--quiet"]);
+            git(dir.path(), &["init", "--quiet", repo.to_str().unwrap()]);
+            git(&repo, &["commit", "--allow-empty", "--quiet", "-m", "fixture"]);
             if case == "git-refusal" {
-                // A refusal the runtime must survive: this root is the
-                // repo's main working tree, so `git worktree remove`
-                // refuses it even though it is clean and identity matches.
-                git(&[
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.com",
-                    "commit",
-                    "--allow-empty",
-                    "--quiet",
-                    "-m",
-                    "fixture",
+                // Git refuses non-forced removal of a linked worktree with
+                // an initialized submodule even when both checkouts are clean.
+                let module = dir.path().join("module-source");
+                git(dir.path(), &["init", "--quiet", module.to_str().unwrap()]);
+                std::fs::write(module.join("valuable.txt"), "keep").unwrap();
+                git(&module, &["add", "valuable.txt"]);
+                git(&module, &["commit", "--quiet", "-m", "submodule fixture"]);
+                git(&repo, &[
+                    "-c", "protocol.file.allow=always", "submodule", "add",
+                    "--quiet", module.to_str().unwrap(), "module",
                 ]);
+                git(&repo, &["commit", "--quiet", "-m", "record submodule"]);
             }
-            let artifact = dir.path().join(if case == "git-refusal" {
-                ".git/valuable.txt"
+            git(&repo, &[
+                "worktree", "add", "--quiet", "-b", "cleanup-fixture", checkout.to_str().unwrap(),
+            ]);
+            let artifact = if case == "git-refusal" {
+                git(&checkout, &[
+                    "-c", "protocol.file.allow=always", "submodule", "update", "--quiet", "--init",
+                ]);
+                checkout.join("module/valuable.txt")
+            } else if case == "dirty" {
+                let artifact = checkout.join("valuable.txt");
+                std::fs::write(&artifact, "keep").unwrap();
+                artifact
             } else {
-                "valuable.txt"
-            });
-            std::fs::write(&artifact, "keep").unwrap();
-            let worktree_json = if case == "git-refusal" {
-                let identity = git_worktree_identity_json(dir.path());
-                serde_json::json!({
-                    "provenance":"runtime_created","registered_by_agent_id":&child.agent_id,
-                    "authorized_agent_ids":vec![child.agent_id.clone()],
-                    "branch_ref":identity["branch_ref"],"detached":identity["detached"],
-                    "git_dir":identity["git_dir"],"git_common_dir":identity["git_common_dir"]
-                })
-            } else {
-                serde_json::json!({
-                    "provenance":"runtime_created",
-                    "registered_by_agent_id":if case=="foreign"{"peer"}else{&child.agent_id},
-                    "authorized_agent_ids":if case=="shared"{vec![child.agent_id.clone(),"peer".into()]}else{vec![child.agent_id.clone()]}
-                })
+                // Store the sentinel in the checkout but keep it out of Git status.
+                let artifact = checkout.join("valuable.txt");
+                std::fs::write(&artifact, "keep").unwrap();
+                std::fs::write(repo.join(".git/info/exclude"), "/valuable.txt\n").unwrap();
+                artifact
             };
-            let root: crate::types::ExecutionRootEntry=serde_json::from_value(serde_json::json!({
-                "execution_root_id":format!("root-{}",child.agent_id),"workspace_id":format!("workspace-{}",child.agent_id),
-                "filesystem_path":dir.path(),"root_kind":"git_worktree_root","created_at":Utc::now(),
-                "worktree":worktree_json
-            })).unwrap();
+            let mut root = register_deletion_worktree_fixture(&host, &child, &repo, &checkout);
+            let metadata = root.worktree.as_mut().unwrap();
+            if case == "foreign" {
+                metadata.registered_by_agent_id = Some("peer".into());
+            }
+            if case == "shared" {
+                metadata.authorized_agent_ids.push("peer".into());
+            }
             host.runtime_db()
                 .execution_root_entries()
                 .upsert(&root)

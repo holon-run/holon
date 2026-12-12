@@ -233,6 +233,7 @@ impl OriginalChildTaskProducer {
             original_branch: original_branch.to_owned(),
             worktree_path: path.to_path_buf(),
             worktree_branch: branch.to_owned(),
+            registration: None,
         }));
         Ok(())
     }

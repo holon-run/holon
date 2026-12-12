@@ -13511,8 +13511,20 @@
         "type": "object"
       },
       "ExitWorkspaceRequest": {
-        "additionalProperties": true,
-        "description": "Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize.",
+        "additionalProperties": false,
+        "properties": {
+          "authority_class": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "confirm_agent_home_recovery": {
+            "default": false,
+            "description": "Operator-only. Resume control turns in verified AgentHome without resuming pending work for a lost project execution root.",
+            "type": "boolean"
+          }
+        },
         "type": "object"
       },
       "ExternalTriggerEnsureResponse": {
@@ -25984,6 +25996,137 @@
         ],
         "description": "Typed metadata for workspace projections, replacing untyped `serde_json::Value`.\n Uses `untagged` serde for backward compatibility with previously serialized JSON."
       },
+      "WorkspaceReconcileReport": {
+        "properties": {
+          "applied": {
+            "type": "boolean"
+          },
+          "batch_id": {
+            "type": "string"
+          },
+          "roots": {
+            "items": {
+              "properties": {
+                "evidence": {
+                  "type": "string"
+                },
+                "execution_root_id": {
+                  "type": "string"
+                },
+                "next_step": {
+                  "type": "string"
+                },
+                "outcome": {
+                  "enum": [
+                    "eligible",
+                    "archived",
+                    "already_removed",
+                    "present",
+                    "referenced",
+                    "repository_identity_unproven",
+                    "uncertain",
+                    "failed"
+                  ],
+                  "type": "string"
+                },
+                "released_occupancy_ids": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "execution_root_id",
+                "outcome",
+                "evidence",
+                "next_step"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "summary": {
+            "properties": {
+              "already_removed": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "archived": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "eligible": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "failed": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "present": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "referenced": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "repository_identity_unproven": {
+                "default": 0,
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "uncertain": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "eligible",
+              "archived",
+              "already_removed",
+              "present",
+              "referenced",
+              "uncertain",
+              "failed"
+            ],
+            "type": "object"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "batch_id",
+          "workspace_id",
+          "applied",
+          "summary",
+          "roots"
+        ],
+        "title": "WorkspaceReconcileReport",
+        "type": "object"
+      },
+      "WorkspaceReconcileRequest": {
+        "additionalProperties": false,
+        "description": "One workspace, with a read-only default. The wire request deliberately has\n no field for a previous preview or a caller-selected list of roots.",
+        "properties": {
+          "apply": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "title": "WorkspaceReconcileRequest",
+        "type": "object"
+      },
       "WorkspaceRepairResponse": {
         "properties": {
           "changed_rows": {
@@ -35712,6 +35855,74 @@
         ]
       }
     },
+    "/api/control/workspaces/{workspace_id}/reconcile": {
+      "post": {
+        "description": "Preview stale registrations for one workspace. With apply=true, independently recheck and archive eligible registrations without changing Git or files.",
+        "operationId": "reconcileWorkspaceRoots",
+        "parameters": [
+          {
+            "description": "Workspace id.",
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceReconcileRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceReconcileReport"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Reconcile worktree registrations",
+        "tags": [
+          "control"
+        ]
+      }
+    },
     "/api/desktop/capabilities": {
       "get": {
         "description": "Explicit desktop integration available on the daemon host for authorized callers. Independent of the caller's network location; does not prove the browser and runtime share a filesystem.",
@@ -37560,7 +37771,17 @@
       "get": {
         "description": "List directory entries at the workspace root. Query parameters: execution_root_id.",
         "operationId": "workspaceFilesRoot",
-        "parameters": [],
+        "parameters": [
+          {
+            "description": "Workspace id.",
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -37608,7 +37829,17 @@
       "get": {
         "description": "List a directory or read a file by path. Supports content negotiation: Accept: application/json returns structured metadata + content, other Accept values return raw body. Query parameters: execution_root_id, download, meta.",
         "operationId": "workspaceFiles",
-        "parameters": [],
+        "parameters": [
+          {
+            "description": "Workspace id.",
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {

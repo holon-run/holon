@@ -64,6 +64,15 @@ persists across sessions.
 
 `holon workspace exit [--agent <id>]` returns to the agent's home workspace.
 
+After confirmed loss of a project worktree, automatic fallback to AgentHome
+does not resume scheduling. An operator can explicitly confirm the fallback
+with `holon workspace exit --agent <id> --confirm-agent-home-recovery`. This
+resumes control turns, not pending work for the lost project root. Provide a
+valid project workspace or path and have the agent verify an explicit
+`SwitchWorkspace` before resuming that work. Repeating the confirmation is a
+no-op. The control API uses `confirm_agent_home_recovery: true` and requires
+trusted local control or an explicit operator bearer credential.
+
 ### Detach
 
 `holon workspace detach [--agent <id>] <workspace-id>` removes the target
@@ -71,6 +80,23 @@ agent's binding. An active target returns to agent home first.
 
 Detaching does not delete project files or retained worktree artifacts.
 Memory and episode records associated with the workspace are preserved.
+
+### Reconcile stale worktree registrations
+
+`holon workspace reconcile <workspace-id> [--apply]` is an operator command for
+one registered project workspace. Without `--apply`, it previews each worktree
+registration without writing anything. Applying checks the live evidence again
+and archives only registrations whose checkout and Git administration are
+proven absent and whose root is not in use. It never removes files, changes
+branches, or runs Git cleanup.
+
+The JSON report includes a batch ID, per-root outcomes with next steps, and a
+summary. Applied batches are audited. If interrupted, rerun the same workspace:
+archived roots are reported as `already_removed`. A live reference or unproven
+occupancy holder blocks archival; resolve the reported blocker before retrying.
+If the registration predates repository-instance evidence, both preview and
+apply report `repository_identity_unproven` and leave it unchanged. An empty
+path and a current Git inventory do not prove which repository owned it.
 
 ## Worktree Isolation
 

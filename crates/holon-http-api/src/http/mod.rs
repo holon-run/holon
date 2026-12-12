@@ -103,6 +103,7 @@ mod types;
 mod unread;
 mod web;
 mod workspace_files;
+mod workspace_reconciliation;
 pub use crate::runtime_db::InboxNotificationList;
 pub use desktop::{DesktopCapabilities, RevealFileRequest};
 pub use startup_queue_degraded::startup_queue_degraded_router;
@@ -782,6 +783,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/control/agents/{agent_id}/workspace/detach",
             post(control::detach_workspace),
+        )
+        .route(
+            "/control/workspaces/{workspace_id}/reconcile",
+            post(workspace_reconciliation::reconcile),
         )
         .route(
             "/control/agents/{agent_id}/model",

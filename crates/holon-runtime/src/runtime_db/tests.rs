@@ -9523,6 +9523,8 @@ CREATE TABLE storage_domains (
                 resolved_base_commit: None,
                 git_common_dir: None,
                 git_dir: None,
+                generation: None,
+                removal_intent: None,
                 last_cleanup: None,
             }),
             created_at: existing_created_at,
