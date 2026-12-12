@@ -1,6 +1,6 @@
 use anyhow::Result;
 use holon_storage::observer_sync::{read_foundations, ObserverSync};
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::sync::atomic::Ordering;
 
 pub(crate) use holon_storage::observer_sync::{parse_work_item_plan_status, parse_work_item_state};
@@ -151,13 +151,21 @@ impl crate::runtime_db::RuntimeDb {
     /// Briefs, and the runtime identity metadata — inside one deferred read
     /// transaction, so all values share one committed database view.
     pub fn agent_roster_snapshot_rows(&self) -> Result<AgentRosterSnapshotRows> {
+        self.read_agent_roster_snapshot(|_, rows| Ok(rows))
+    }
+
+    pub(crate) fn read_agent_roster_snapshot<T>(
+        &self,
+        capture: impl FnOnce(&Transaction<'_>, AgentRosterSnapshotRows) -> Result<T>,
+    ) -> Result<T> {
         let _read = crate::diagnostics::attribution::ROSTER_READ.start();
         self.with_read(|connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
             let rows = OBSERVER_SYNC.collect_agent_roster_rows(&transaction)?;
+            let result = capture(&transaction, rows)?;
             transaction.commit()?;
-            Ok(rows)
+            Ok(result)
         })
     }
 

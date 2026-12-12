@@ -17341,6 +17341,108 @@
             ],
             "type": "object"
           },
+          "projection_snapshot": {
+            "default": {
+              "assembly": {
+                "avg_ms": 0.0,
+                "count": 0,
+                "max_ms": 0,
+                "name": "",
+                "p50_ms": 0,
+                "p95_ms": 0,
+                "p99_ms": 0,
+                "total_ms": 0
+              },
+              "failures": 0,
+              "member_rows": 0
+            },
+            "properties": {
+              "assembly": {
+                "properties": {
+                  "avg_bytes": {
+                    "format": "double",
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "avg_ms": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "count": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "max_ms": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "p50_ms": {
+                    "default": 0,
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "p95_ms": {
+                    "default": 0,
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "p99_ms": {
+                    "default": 0,
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "total_bytes": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "total_ms": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "name",
+                  "count",
+                  "total_ms",
+                  "max_ms",
+                  "avg_ms"
+                ],
+                "type": "object"
+              },
+              "failures": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "member_rows": {
+                "description": "Total members in successfully assembled snapshots.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "assembly",
+              "member_rows",
+              "failures"
+            ],
+            "type": "object"
+          },
           "projections": {
             "items": {
               "properties": {
@@ -17790,6 +17892,108 @@
               "type": "object"
             },
             "type": "array"
+          },
+          "roster_snapshot": {
+            "default": {
+              "assembly": {
+                "avg_ms": 0.0,
+                "count": 0,
+                "max_ms": 0,
+                "name": "",
+                "p50_ms": 0,
+                "p95_ms": 0,
+                "p99_ms": 0,
+                "total_ms": 0
+              },
+              "failures": 0,
+              "member_rows": 0
+            },
+            "properties": {
+              "assembly": {
+                "properties": {
+                  "avg_bytes": {
+                    "format": "double",
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "avg_ms": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "count": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "max_ms": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "p50_ms": {
+                    "default": 0,
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "p95_ms": {
+                    "default": 0,
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "p99_ms": {
+                    "default": 0,
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "total_bytes": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "total_ms": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "name",
+                  "count",
+                  "total_ms",
+                  "max_ms",
+                  "avg_ms"
+                ],
+                "type": "object"
+              },
+              "failures": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "member_rows": {
+                "description": "Total members in successfully assembled snapshots.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "assembly",
+              "member_rows",
+              "failures"
+            ],
+            "type": "object"
           },
           "runtime_db_wal": {
             "default": {
