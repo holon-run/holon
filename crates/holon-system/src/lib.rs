@@ -1,3 +1,4 @@
+pub mod command_output;
 pub mod fd_limit;
 pub mod file;
 pub mod file_location;
