@@ -423,6 +423,16 @@ CREATE INDEX idx_inbox_webhook_tokens_owner
 
 ### 2. Wake Gate State Transitions (`coalesced`, `quiet`, and `wake_class`)
 
+A binding's `receive` filter can reject an event before it becomes an inbox
+entry. A retained entry that fails the `wake` filter keeps its original
+`wake_class`, but cannot trigger an unsolicited wake or appear in an unsolicited
+wake summary, even if another entry triggers one. It remains available to
+matching explicit inbox waits and can be read and acknowledged normally.
+While unread, it counts toward `inbox status` but not toward the unread count
+shown in an unsolicited wake summary.
+Passing a `wake` filter does not override `quiet` policy or a `record_only`
+`wake_class`.
+
 Under `notify_policy = 'quiet'`, `eligible_wake_position` never advances (zero
 unsolicited wake turns). Under `notify_policy = 'coalesced'` (default):
 
@@ -520,6 +530,8 @@ capability. Operators may pass `--agent <id>` (defaulting to `default_agent_id`)
   `holon inbox sub <add|list|status|remove>` managing `InboxBinding::McpSubscription`
   records (`opening` vs. `active` readiness, initial `start_position`, grant
   status, and fenced removal before remote unsubscribe).
+  `holon inbox sub add <event_name>` and `holon inbox subscribe <event_name>`
+  accept `--receive-filter <JSON>` and `--wake-filter <JSON>`.
 
 B2 serves `GET inbox/status`, `GET inbox/entries`, `GET inbox/entries/{entry_id}`
 and `POST inbox/ack` under `/api/control/agents/{agent_id}/`. A declared
@@ -552,23 +564,27 @@ entirely by `inbox.db`:
       `record_only`; defaults to `windowed` when `binding.quiet_window_ms > 0`,
       otherwise `immediate`).
   - Returns `202 Accepted` (`{ "ok": true, "binding_id", "disposition", "entry_id", "position" }`)
-    once `inbox.db` commits; returns `413` on `PayloadBytes` backpressure and
-    `429` on `UnreadCount` / `UnreadBytes` backpressure so upstream senders back
-    off without silent data loss.
+    for committed receipts. An event rejected by the receive filter also returns
+    `202 Accepted`, for example
+    `{"ok":true,"binding_id":"binding_example","disposition":"filtered"}`.
+    No inbox entry is created, and `entry_id` and `position` are absent.
+    Returns `413` on `PayloadBytes` backpressure and `429` on `UnreadCount` /
+    `UnreadBytes` backpressure so upstream senders back off without silent data
+    loss.
 - **Control & CLI management (`holon inbox webhook`)**:
-  - `holon inbox webhook url [--name default] [--agent <id>] [--quiet-window-ms <ms>] [--max-hold-ms <ms>] [--policy coalesced|quiet]`
+  - `holon inbox webhook [--agent <id>] url [--name default] [--quiet-window-ms <ms>] [--max-hold-ms <ms>] [--policy coalesced|quiet] [--receive-filter <JSON>] [--wake-filter <JSON>]`
     (`POST /api/control/agents/{agent_id}/inbox/webhooks/ensure`, `Cache-Control: no-store`):
     idempotently creates or updates the named webhook binding (default name
     `"default"`) and returns its full `webhook_url`.
-  - `holon inbox webhook list [--agent <id>]`
+  - `holon inbox webhook [--agent <id>] list`
     (`GET /api/control/agents/{agent_id}/inbox/webhooks`): lists bindings with
-    `token_fingerprint`, window settings, and health (`GET` never returns plain
-    tokens or URLs).
-  - `holon inbox webhook rotate [--name default] [--agent <id>]`
+    `token_fingerprint`, window settings, health, and configured `filters`
+    (`GET` never returns plain tokens or URLs).
+  - `holon inbox webhook [--agent <id>] rotate [--name default]`
     (`POST /api/control/agents/{agent_id}/inbox/webhooks/rotate`, `Cache-Control: no-store`):
     generates a new token, bumps `inbox_bindings.generation`, and returns the
     new `webhook_url` while keeping previously received entries readable.
-  - `holon inbox webhook revoke [--name default] [--agent <id>]`
+  - `holon inbox webhook [--agent <id>] revoke [--name default]`
     (`POST /api/control/agents/{agent_id}/inbox/webhooks/revoke`): revokes the
     binding and bumps generation so further deliveries fail immediately.
   - Ambient `x-holon-caller-agent-id` / `HOLON_CALLER_*` enforces `self`-only
@@ -589,6 +605,79 @@ When structured subscriptions are enabled in Phase 2:
   the initial `poll` checkpoint commits, `stream` confirms active, or signed
   `webhook` challenge verification succeeds on a dedicated MCP Events webhook
   route (separate from `/api/callbacks/wake/{token}`).
+
+### 4. Per-Binding Receive and Wake Filters
+
+Each optional `receive` or `wake` rule has optional `include` and `exclude`
+match objects. With no `include`, the rule allows any event that does not
+match `exclude`. Exclusions win. A match object compares the normalized
+`group_key` and `event_name` metadata by exact equality; the filter values are
+not trimmed. Values within one field are ORed, and all specified fields must
+match (AND). A missing required field never matches. `{}` as a match object
+matches everything, whereas an empty list for any specified field matches
+nothing. A rule with neither match object has no effect.
+
+The CLI sends `filters` only if a filter flag is passed. The two layers can be
+specified independently; an omitted layer has no rule. Add and ensure requests
+supply the full filter configuration, so omitting both flags (or omitting
+`filters` in HTTP) clears any previous rules. Configured rules are visible
+through the existing authorized reads: `holon inbox webhook list`,
+`holon inbox sub list`, and `holon inbox sub status <binding_id>` (`GET`
+`inbox/webhooks`, `inbox/subscriptions`, and `inbox/subscriptions/{binding_id}`
+under `/api/control/agents/{agent_id}/`).
+
+For example, retain MCP events in the synthetic group `example-release` except
+previews, and only let `example.completed` events in that group trigger wakes:
+
+```sh
+holon inbox sub add example.updates --connector example-connector \
+  --receive-filter '{"include":{"group_key":["example-release"]},"exclude":{"event_name":["example.preview"]}}' \
+  --wake-filter '{"include":{"event_name":["example.completed"]}}'
+```
+
+The same request can be sent to
+`POST /api/control/agents/{agent_id}/inbox/subscriptions` using existing control
+authorization:
+
+```json
+{
+  "connector_id": "example-connector",
+  "event_name": "example.updates",
+  "arguments": {},
+  "filters": {
+    "receive": {
+      "include": { "group_key": ["example-release"] },
+      "exclude": { "event_name": ["example.preview"] }
+    },
+    "wake": { "include": { "event_name": ["example.completed"] } }
+  }
+}
+```
+
+For a webhook with no receive filtering, allow only `example.completed`
+events in `example-release` to trigger wakes:
+
+```sh
+holon inbox webhook url --name example \
+  --wake-filter '{"include":{"group_key":["example-release"],"event_name":["example.completed"]}}'
+```
+
+The corresponding `POST /api/control/agents/{agent_id}/inbox/webhooks/ensure`
+request body is:
+
+```json
+{
+  "name": "example",
+  "filters": {
+    "wake": {
+      "include": {
+        "group_key": ["example-release"],
+        "event_name": ["example.completed"]
+      }
+    }
+  }
+}
+```
 
 ---
 

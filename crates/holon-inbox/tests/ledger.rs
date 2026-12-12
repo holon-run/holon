@@ -12,6 +12,224 @@ fn at(ms: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(1_770_000_000, 0).unwrap() + TimeDelta::milliseconds(ms)
 }
 
+fn bind_filtered(store: &mut InboxStore, config: Value) -> BindingScope<'static> {
+    let binding = store
+        .upsert_binding(
+            &BindingSpec {
+                binding_id: "filtered".into(),
+                owner_agent_id: "alice".into(),
+                kind: BindingKind::McpSubscription,
+                notify_policy: NotifyPolicy::Coalesced,
+                quiet_window_ms: 100,
+                max_hold_ms: 230,
+                status: BindingStatus::Active,
+                config,
+            },
+            at(0),
+        )
+        .unwrap();
+    BindingScope {
+        owner_agent_id: "alice",
+        binding_id: "filtered",
+        generation: binding.generation,
+    }
+}
+
+#[test]
+fn binding_filters_keep_explicit_reads_and_waits_separate_from_active_wakes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox.db");
+    let mut store = InboxStore::open(&path, InboxConfig::default()).unwrap();
+    let scope = bind_filtered(
+        &mut store,
+        json!({"filters": {
+            "receive": {
+                "include": {"group_key": ["keep", "alternate"], "event_name": ["notice", "chat"]},
+                "exclude": {"group_key": ["alternate"], "event_name": ["notice"]}
+            },
+            "wake": {
+                "include": {"group_key": ["keep"], "event_name": ["notice", "chat"]},
+                "exclude": {"event_name": ["chat"]}
+            }
+        }}),
+    );
+    store
+        .arm_wait_claim(wait(scope, "quiet-wait", 0, Some("quiet")), at(1))
+        .unwrap();
+    store
+        .arm_wait_claim(wait(scope, "drop-wait", 0, Some("dropped")), at(1))
+        .unwrap();
+
+    let windowed = IncomingEvent {
+        event_name: "notice",
+        group_key: Some("keep"),
+        wake_class: WakeClass::Windowed,
+        ..event(Some("windowed"), Some(b"windowed"))
+    };
+    let silent = IncomingEvent {
+        event_name: "chat",
+        subject: Some("quiet"),
+        group_key: Some("keep"),
+        ..event(Some("silent"), Some(b"quiet"))
+    };
+    let excluded = IncomingEvent {
+        group_key: Some("alternate"),
+        subject: Some("dropped"),
+        ..windowed
+    };
+    let missing = IncomingEvent {
+        group_key: None,
+        ..windowed
+    };
+    let different_case = IncomingEvent {
+        event_name: "Notice",
+        ..windowed
+    };
+    let mixed = [windowed, silent, excluded, missing, different_case];
+    let receipts = store
+        .ingest_poll_page(scope, &mixed, Some("mixed"), false, at(10))
+        .unwrap();
+    let [accepted, record_only, reject1, reject2, reject3]: [_; 5] = receipts.try_into().unwrap();
+    let accepted = inserted(accepted);
+    let record_only = inserted(record_only);
+    for rejected in [reject1, reject2, reject3] {
+        assert_eq!(rejected, Receipt::Filtered);
+    }
+
+    // Both rows are readable, but even an immediate event that is only
+    // recorded cannot flush an already-open window or join its summary.
+    let read = store
+        .read_entries("alice", ReadQuery::default(), at(11))
+        .unwrap();
+    assert_eq!(read.entries.len(), 2);
+    assert_eq!(read.entries[0].latest.wake_class, WakeClass::Windowed);
+    assert_eq!(read.entries[1].latest.entry, record_only);
+    assert_eq!(read.entries[1].latest.wake_class, WakeClass::Immediate);
+    let claims = store.take_matched_wait_claims("alice", None).unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].matched.as_ref(), Some(&record_only));
+    assert!(store.list_due_agent_wakes(at(109)).unwrap().is_empty());
+
+    // After reopen the persisted decision still excludes silent events from
+    // the count/group and the replay does not add a position or rearm a wake.
+    drop(store);
+    let mut store = InboxStore::open(&path, InboxConfig::default()).unwrap();
+    let replay = store
+        .ingest_poll_page(scope, &mixed, Some("replayed"), false, at(100))
+        .unwrap();
+    assert_eq!(
+        replay,
+        [
+            Receipt::Duplicate(accepted.clone()),
+            Receipt::Duplicate(record_only.clone()),
+            Receipt::Filtered,
+            Receipt::Filtered,
+            Receipt::Filtered,
+        ]
+    );
+    let due = store.list_due_agent_wakes(at(110)).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].eligible_wake_position, accepted.position);
+    let (unread, groups) = store
+        .read_wake_preview("alice", due[0].through_position, 5)
+        .unwrap();
+    assert_eq!(unread, 1);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].count, 1);
+    assert_eq!(groups[0].latest.entry, accepted);
+    store
+        .mark_wake_discharged("alice", due[0].through_position, at(110))
+        .unwrap();
+    assert_eq!(
+        store
+            .ack_ids("alice", &[&record_only.entry_id], at(111))
+            .unwrap(),
+        1
+    );
+    let late_silent = IncomingEvent {
+        external_event_id: Some("only-recorded"),
+        wake_class: WakeClass::Windowed,
+        ..silent
+    };
+    inserted(store.ingest(scope, late_silent, at(120)).unwrap());
+    drop(store);
+    let mut store = InboxStore::open(&path, InboxConfig::default()).unwrap();
+    assert!(store.list_due_agent_wakes(at(1_000)).unwrap().is_empty());
+
+    let immediate = IncomingEvent {
+        // The second allowed group matches the list; the exclude branch
+        // does not match because it requires *both* of its fields.
+        event_name: "chat",
+        group_key: Some("alternate"),
+        ..event(Some("alternate-chat"), Some(b"another group"))
+    };
+    let alternate = inserted(store.ingest(scope, immediate, at(1_001)).unwrap());
+    assert!(store.list_due_agent_wakes(at(1_001)).unwrap().is_empty());
+    let alert = inserted(
+        store
+            .ingest(
+                scope,
+                IncomingEvent {
+                    external_event_id: Some("urgent"),
+                    wake_class: WakeClass::Immediate,
+                    ..windowed
+                },
+                at(1_002),
+            )
+            .unwrap(),
+    );
+    assert!(alert.position > alternate.position);
+    assert_eq!(
+        store.list_due_agent_wakes(at(1_002)).unwrap()[0].eligible_wake_position,
+        alert.position
+    );
+}
+
+#[test]
+fn all_filtered_poll_advances_but_storage_failure_rolls_back_mixed_poll() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox.db");
+    let mut store = InboxStore::open(&path, InboxConfig::default()).unwrap();
+    let scope = bind_filtered(
+        &mut store,
+        json!({"filters": {"receive": {"include": {"event_name": ["delivery"]}}}}),
+    );
+    let dropped = IncomingEvent {
+        event_name: "ignore",
+        ..event(Some("ignored"), Some(b"ignored"))
+    };
+    assert_eq!(
+        store
+            .ingest_poll_page(scope, &[dropped], Some("all-filtered"), false, at(1))
+            .unwrap(),
+        [Receipt::Filtered]
+    );
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_filtered_page_tail BEFORE INSERT ON inbox_entries
+         WHEN NEW.external_event_id = 'cannot-store'
+         BEGIN SELECT RAISE(ABORT, 'fixture storage failure'); END;",
+    )
+    .unwrap();
+    let mixed = [
+        dropped,
+        event(Some("before-error"), Some(b"valid")),
+        event(Some("cannot-store"), Some(b"not stored")),
+        dropped,
+    ];
+    assert!(matches!(
+        store.ingest_poll_page(scope, &mixed, Some("must-not-commit"), true, at(2)),
+        Err(InboxError::Storage(_))
+    ));
+    let binding = store.get_binding("alice", "filtered").unwrap().unwrap();
+    assert_eq!(binding.remote_checkpoint.as_deref(), Some("all-filtered"));
+    assert!(!binding.gap_detected);
+    for table in ["inbox_entries", "inbox_payloads", "inbox_dedup_tombstones"] {
+        assert_eq!(table_count(&db, table), 0, "{table}");
+    }
+    assert!(store.list_due_agent_wakes(at(1_000)).unwrap().is_empty());
+}
+
 fn bind_with(
     store: &mut InboxStore,
     owner: &'static str,

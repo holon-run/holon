@@ -202,6 +202,24 @@ pub struct InboxSubscribeArgs {
     pub retire_on_terminal: Option<bool>,
     #[arg(long, value_name = "DURATION")]
     pub ttl: Option<String>,
+    #[command(flatten)]
+    pub filters: InboxFilterArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct InboxFilterArgs {
+    /// Retain only events matching this include/exclude rule
+    #[arg(long, value_name = "JSON", value_parser = parse_inbox_filter_rule)]
+    pub receive_filter: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Allow retained events matching this include/exclude rule to trigger an unsolicited wake
+    #[arg(long, value_name = "JSON", value_parser = parse_inbox_filter_rule)]
+    pub wake_filter: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+fn parse_inbox_filter_rule(
+    value: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    serde_json::from_str(value).map_err(|_| "expected a JSON object".to_owned())
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum, serde::Serialize)]
@@ -253,6 +271,8 @@ pub enum InboxWebhookCommands {
         quiet_window_ms: Option<u64>,
         #[arg(long, value_name = "MS")]
         max_hold_ms: Option<u64>,
+        #[command(flatten)]
+        filters: InboxFilterArgs,
     },
     /// List webhook bindings (sanitized; no tokens)
     List,

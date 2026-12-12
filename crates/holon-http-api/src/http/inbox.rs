@@ -514,23 +514,24 @@ pub(super) async fn webhook_ingress(
         })
         .await
         .map_err(webhook_ingress_error)?;
-    // One merged bridge wake follows; the response itself stays commit-only.
-    state.host.notify_inbox_wake();
-    let (disposition, entry_id, position) = match &receipt {
-        Receipt::Inserted(entry) => ("inserted", entry.entry_id.clone(), entry.position),
-        Receipt::Duplicate(entry) => ("duplicate", entry.entry_id.clone(), entry.position),
-        Receipt::CoalescedPing(entry) => ("coalesced_ping", entry.entry_id.clone(), entry.position),
+    let (disposition, entry) = match receipt {
+        Receipt::Filtered => ("filtered", None),
+        Receipt::Inserted(entry) => ("inserted", Some(entry)),
+        Receipt::Duplicate(entry) => ("duplicate", Some(entry)),
+        Receipt::CoalescedPing(entry) => ("coalesced_ping", Some(entry)),
     };
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({
-            "ok": true,
-            "binding_id": binding.binding_id,
-            "disposition": disposition,
-            "entry_id": entry_id,
-            "position": position,
-        })),
-    ))
+    let mut response = json!({
+        "ok": true,
+        "binding_id": binding.binding_id,
+        "disposition": disposition,
+    });
+    if let Some(entry) = entry {
+        // The bridge checks the committed wake gate; the response stays commit-only.
+        state.host.notify_inbox_wake();
+        response["entry_id"] = json!(entry.entry_id);
+        response["position"] = json!(entry.position);
+    }
+    Ok((StatusCode::ACCEPTED, Json(response)))
 }
 
 // ── Inbox webhook control-plane endpoints (B3) ─────────────────────────────
@@ -566,6 +567,8 @@ pub struct InboxWebhookMetadata {
     quiet_window_ms: u64,
     max_hold_ms: u64,
     token_fingerprint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filters: Option<holon_inbox::BindingFilters>,
     gap_detected: bool,
     last_error: Option<String>,
     callback_base_url_is_loopback: bool,
@@ -601,6 +604,7 @@ pub(super) async fn webhooks_list(
                 quiet_window_ms: summary.quiet_window_ms,
                 max_hold_ms: summary.max_hold_ms,
                 token_fingerprint: summary.token_fingerprint,
+                filters: summary.filters,
                 gap_detected: summary.gap_detected,
                 last_error: summary.last_error,
                 callback_base_url_is_loopback,
@@ -617,6 +621,7 @@ pub struct InboxWebhookEnsureRequest {
     policy: Option<holon_inbox::NotifyPolicy>,
     quiet_window_ms: Option<u64>,
     max_hold_ms: Option<u64>,
+    filters: Option<holon_inbox::BindingFilters>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -670,6 +675,7 @@ pub(super) async fn webhooks_ensure(
             .unwrap_or(holon_inbox::NotifyPolicy::Coalesced),
         quiet_window_ms: request.quiet_window_ms.unwrap_or(0),
         max_hold_ms: request.max_hold_ms.unwrap_or(0),
+        filters: request.filters,
     };
     let ensure_agent_id = agent_id.clone();
     let outcome = state

@@ -26,7 +26,7 @@ use holon_config::{
     load_persisted_config_at, persisted_config_path, BoundMcpInstanceSummary, ConnectorConfigFile,
     McpBindingError,
 };
-use holon_inbox::{BindingStatus, NotifyPolicy};
+use holon_inbox::{BindingFilters, BindingStatus, NotifyPolicy};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -171,6 +171,8 @@ pub struct McpSubscriptionAddRequest {
     pub retire_on_terminal: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters: Option<BindingFilters>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -186,6 +188,8 @@ pub struct McpSubscriptionSummary {
     pub notify_policy: NotifyPolicy,
     pub quiet_window_ms: u64,
     pub max_hold_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters: Option<BindingFilters>,
     pub retire_on_terminal: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<Utc>>,
@@ -229,6 +233,8 @@ pub(crate) struct PersistedMcpSubscriptionConfig {
     pub retire_on_terminal: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters: Option<BindingFilters>,
 }
 
 fn default_true() -> bool {

@@ -13,8 +13,8 @@ const ENTRY_COLUMNS: &str = "e.owner_agent_id, e.position, e.entry_id, e.binding
     e.acked_at";
 
 impl InboxStore {
-    /// Read the owner's total unread count and up to `limit` newest groups
-    /// through the wake watermark, from the same read-only snapshot.
+    /// Read the owner's unread count and up to `limit` newest groups for a
+    /// wake, excluding entries suppressed by the binding wake filter.
     pub fn read_wake_preview(
         &mut self,
         owner: &str,
@@ -22,14 +22,12 @@ impl InboxStore {
         limit: usize,
     ) -> Result<(u64, Vec<EntrySummary>)> {
         let tx = self.conn.transaction()?;
-        let unread_count = tx
-            .query_row(
-                "SELECT unread_count FROM inbox_agent_state WHERE owner_agent_id = ?1",
-                [owner],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or_default();
+        let unread_count = tx.query_row(
+            "SELECT COUNT(*) FROM inbox_entries
+             WHERE owner_agent_id = ?1 AND acked_at IS NULL AND wake_filter_suppressed = 0",
+            [owner],
+            |row| row.get(0),
+        )?;
         let entries = {
             // Group before limiting so a busy conversation gets one row and
             // an exact count. Entries without a group key remain separate.
@@ -39,6 +37,7 @@ impl InboxStore {
                            MAX(position) AS last_position, COUNT(*) AS entry_count
                     FROM inbox_entries
                     WHERE owner_agent_id = ?1 AND acked_at IS NULL AND position <= ?2
+                      AND wake_filter_suppressed = 0
                     GROUP BY source, group_key, CASE WHEN group_key IS NULL THEN position END
                     ORDER BY last_position DESC LIMIT ?3
                  )

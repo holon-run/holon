@@ -660,6 +660,76 @@ pub async fn inbox_webhook_control_caller_authorization_is_fail_closed() -> Resu
     .await?;
     assert_eq!(cross["code"], "agent_scope_denied");
 
+    let filters = json!({
+        "receive": {"include": {"event_name": ["chat"]}},
+        "wake": {"include": {"group_key": ["priority"]}}
+    });
+    let ensured = expect_json(
+        client
+            .post(format!("{root}/ensure"))
+            .bearer_auth(TOKEN)
+            .json(&json!({"filters": filters}))
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    let listed = expect_json(
+        client.get(&root).bearer_auth(TOKEN).send().await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(listed["items"][0]["filters"], filters);
+    assert_eq!(
+        client
+            .get(&root)
+            .bearer_auth(TOKEN)
+            .header(CALLER, "other")
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let ingress = format!(
+        "{base}/api/inbox/webhooks/{}",
+        ensured["webhook_url"]
+            .as_str()
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+    );
+    let ignored = expect_json(
+        client
+            .post(&ingress)
+            .header("x-holon-event", "other")
+            .body("fixture")
+            .send()
+            .await?,
+        StatusCode::ACCEPTED,
+    )
+    .await?;
+    assert_eq!(ignored["disposition"], "filtered");
+    assert!(ignored.get("entry_id").is_none());
+    assert!(ignored.get("position").is_none());
+    let silent = expect_json(
+        client
+            .post(&ingress)
+            .header("x-holon-event", "chat")
+            .header("x-holon-wake-class", "immediate")
+            .body("fixture")
+            .send()
+            .await?,
+        StatusCode::ACCEPTED,
+    )
+    .await?;
+    assert_eq!(silent["disposition"], "inserted");
+    assert_eq!(silent["position"], 1);
+    let due = host
+        .with_inbox(|store| store.list_due_agent_wakes(Utc::now()))
+        .await?;
+    assert!(due.is_empty());
+
     host.runtime_db()
         .agent_canonical_relations()
         .upsert_capability_policy(&AgentCapabilityPolicyRecord {

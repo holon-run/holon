@@ -119,6 +119,7 @@ pub(crate) async fn add_subscription(
         delivery_mode: delivery_mode.clone(),
         retire_on_terminal: request.retire_on_terminal.unwrap_or(true),
         expires_at,
+        filters: request.filters,
     };
     let config_value =
         serde_json::to_value(&persisted_cfg).map_err(|e| McpHostError::Storage(e.into()))?;
@@ -1197,7 +1198,6 @@ async fn commit_mcp_items(
         .iter()
         .map(|item| normalize_event_item(item, &subscription.connector_id, transport_kind))
         .collect();
-    let saw_terminal = normalized.iter().any(|ev| ev.terminal);
 
     let owner = owner_agent_id.to_string();
     let bid = binding_id.to_string();
@@ -1267,7 +1267,10 @@ async fn commit_mcp_items(
                         }
                     }
                 };
-                Ok(Some(receipts))
+                let saw_terminal = normalized.iter().zip(&receipts).any(|(event, receipt)| {
+                    event.terminal && !matches!(receipt, Receipt::Filtered)
+                });
+                Ok(Some((receipts, saw_terminal)))
             })
             .map_err(|_| InboxError::Invalid("failed to lock MCP configuration for delivery"))?
         })
@@ -1275,7 +1278,7 @@ async fn commit_mcp_items(
 
     match result {
         Ok(None) => Err(CommitError::StopWorker),
-        Ok(Some(receipts)) => {
+        Ok(Some((receipts, saw_terminal))) => {
             let inserted = receipts
                 .iter()
                 .filter(|r| matches!(r, Receipt::Inserted(_)))
@@ -1654,6 +1657,7 @@ fn summary_from_binding(binding: InboxBinding) -> McpSubscriptionSummary {
         notify_policy: binding.spec.notify_policy,
         quiet_window_ms: binding.spec.quiet_window_ms,
         max_hold_ms: binding.spec.max_hold_ms,
+        filters: parsed.as_ref().and_then(|p| p.filters.clone()),
         retire_on_terminal: parsed
             .as_ref()
             .map(|p| p.retire_on_terminal)

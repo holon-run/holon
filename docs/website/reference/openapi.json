@@ -15207,6 +15207,142 @@
                     "null"
                   ]
                 },
+                "filters": {
+                  "additionalProperties": false,
+                  "description": "Independent exact filters on the normalized metadata of one binding.",
+                  "properties": {
+                    "receive": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "exclude": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "event_name": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            },
+                            "group_key": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            }
+                          },
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        },
+                        "include": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "event_name": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            },
+                            "group_key": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            }
+                          },
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        }
+                      },
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "wake": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "exclude": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "event_name": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            },
+                            "group_key": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            }
+                          },
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        },
+                        "include": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "event_name": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            },
+                            "group_key": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            }
+                          },
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        }
+                      },
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
                 "gap_detected": {
                   "type": "boolean"
                 },
@@ -15366,6 +15502,142 @@
                 "format": "date-time",
                 "type": [
                   "string",
+                  "null"
+                ]
+              },
+              "filters": {
+                "additionalProperties": false,
+                "description": "Independent exact filters on the normalized metadata of one binding.",
+                "properties": {
+                  "receive": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "exclude": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "event_name": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": [
+                              "array",
+                              "null"
+                            ]
+                          },
+                          "group_key": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": [
+                              "array",
+                              "null"
+                            ]
+                          }
+                        },
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "include": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "event_name": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": [
+                              "array",
+                              "null"
+                            ]
+                          },
+                          "group_key": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": [
+                              "array",
+                              "null"
+                            ]
+                          }
+                        },
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      }
+                    },
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "wake": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "exclude": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "event_name": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": [
+                              "array",
+                              "null"
+                            ]
+                          },
+                          "group_key": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": [
+                              "array",
+                              "null"
+                            ]
+                          }
+                        },
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "include": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "event_name": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": [
+                              "array",
+                              "null"
+                            ]
+                          },
+                          "group_key": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": [
+                              "array",
+                              "null"
+                            ]
+                          }
+                        },
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      }
+                    },
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  }
+                },
+                "type": [
+                  "object",
                   "null"
                 ]
               },
@@ -15684,6 +15956,143 @@
       "InboxWebhookEnsureRequest": {
         "additionalProperties": false,
         "properties": {
+          "filters": {
+            "additionalProperties": false,
+            "default": null,
+            "description": "Independent exact filters on the normalized metadata of one binding.",
+            "properties": {
+              "receive": {
+                "additionalProperties": false,
+                "properties": {
+                  "exclude": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "event_name": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      },
+                      "group_key": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      }
+                    },
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "include": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "event_name": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      },
+                      "group_key": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      }
+                    },
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  }
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "wake": {
+                "additionalProperties": false,
+                "properties": {
+                  "exclude": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "event_name": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      },
+                      "group_key": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      }
+                    },
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "include": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "event_name": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      },
+                      "group_key": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      }
+                    },
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  }
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "max_hold_ms": {
             "default": null,
             "format": "uint64",
@@ -15794,6 +16203,142 @@
                 },
                 "callback_base_url_is_loopback": {
                   "type": "boolean"
+                },
+                "filters": {
+                  "additionalProperties": false,
+                  "description": "Independent exact filters on the normalized metadata of one binding.",
+                  "properties": {
+                    "receive": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "exclude": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "event_name": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            },
+                            "group_key": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            }
+                          },
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        },
+                        "include": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "event_name": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            },
+                            "group_key": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            }
+                          },
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        }
+                      },
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "wake": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "exclude": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "event_name": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            },
+                            "group_key": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            }
+                          },
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        },
+                        "include": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "event_name": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            },
+                            "group_key": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            }
+                          },
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        }
+                      },
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
                 },
                 "gap_detected": {
                   "type": "boolean"
@@ -16198,6 +16743,142 @@
           "event_name": {
             "default": "",
             "type": "string"
+          },
+          "filters": {
+            "additionalProperties": false,
+            "description": "Independent exact filters on the normalized metadata of one binding.",
+            "properties": {
+              "receive": {
+                "additionalProperties": false,
+                "properties": {
+                  "exclude": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "event_name": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      },
+                      "group_key": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      }
+                    },
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "include": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "event_name": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      },
+                      "group_key": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      }
+                    },
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  }
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "wake": {
+                "additionalProperties": false,
+                "properties": {
+                  "exclude": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "event_name": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      },
+                      "group_key": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      }
+                    },
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "include": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "event_name": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      },
+                      "group_key": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      }
+                    },
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  }
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "max_hold_ms": {
             "format": "uint64",
