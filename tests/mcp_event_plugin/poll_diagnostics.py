@@ -1,9 +1,12 @@
 import json
 import pathlib
 import sys
+import time
+import uuid
 
 mode, connected_flag = sys.argv[1:]
 connected_flag = pathlib.Path(connected_flag)
+process_id = uuid.uuid4().hex
 taint = (
     "SYNTHETIC_5028_TOKEN https://example.invalid/poll?secret=SYNTHETIC_5028_QUERY "
     "Authorization: Bearer SYNTHETIC_5028_HEADER SYNTHETIC_5028_FREE_TEXT"
@@ -33,7 +36,19 @@ for line in sys.stdin:
             }],
         }
     elif method == "events/poll":
-        if mode == "decode":
+        if mode == "scripted":
+            polls = connected_flag.with_suffix(".polls")
+            index = len(polls.read_text().splitlines()) if polls.exists() else 0
+            with polls.open("a") as log:
+                print(json.dumps({"process": process_id, "cursor": request["params"]["cursor"]}), file=log)
+            reply = connected_flag.with_suffix(f".reply-{index}")
+            while not reply.exists():
+                time.sleep(0.01)
+            outcome = json.loads(reply.read_text())
+            if outcome == "disconnect":
+                sys.exit(0)
+            response.update(outcome)
+        elif mode == "decode":
             response["result"] = {"events": {"unexpected": taint}}
         else:
             print(taint, file=sys.stderr, flush=True)
@@ -42,6 +57,7 @@ for line in sys.stdin:
                 "authentication": "AUTHENTICATION_FAILED",
                 "unknown": "UNRECOGNIZED_FAILURE",
                 "uncategorized": None,
+                "invalid": "GET_UPDATES_CONFLICT ",
             }[mode]
             data = {"message": taint}
             if category is not None:

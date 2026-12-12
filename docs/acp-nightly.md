@@ -40,11 +40,37 @@ probe job independently rejects partial reruns, which can reuse prior gate
 outputs. An upstream manifest change is informational, not an automatic pin
 change.
 
-Only the allowlisted summary is published; no raw output or artifacts are
-uploaded. A `PASS` requires one test, the locked version, resume verification,
-and successful cleanup. Do not count skips or redacted fixture results as
-live acceptance; retain the link to the first successful scheduled Actions
-run on `main` with `resume_ok=true` and `cleanup_ok=true`.
+Only the allowlisted result and numeric build progress are logged; no raw
+child output or artifacts are uploaded. A `PASS` requires one test, the
+locked version, resume verification, and successful cleanup. Do not count
+skips or redacted fixture results as live acceptance; retain the link to the
+first successful scheduled Actions run on `main` with `resume_ok=true` and
+`cleanup_ok=true`.
+
+## Identifying the last reported prepare step
+
+The probe job shows four prepare steps: download and checksum, isolated
+install and version check, Rust toolchain, then build and exact discovery.
+They run on one runner with one 45-minute prepare deadline. Each privileged
+install command has at most 30 seconds; the build has at most 2,400 seconds.
+The build logs start, end, and at most one heartbeat every 60 seconds,
+even when Cargo is silent. An unchanged artifact count is not evidence of
+forward progress. Only successful exact discovery permits the smoke step.
+
+If logs or artifacts are unavailable, inspect the Jobs API for the **specific
+attempt** (use the run ID and attempt number from Actions):
+
+```sh
+gh api --paginate --slurp \
+  "repos/holon-run/holon/actions/runs/${RUN_ID}/attempts/${ATTEMPT}/jobs" \
+  | python3 -B scripts/acp_nightly.py prepare-evidence
+```
+
+The command reports the last started prepare step recorded by GitHub and
+its reported status. `in_progress` is not completion; `unknown` means no
+prepare step was reported. Neither result identifies the runner's failure
+cause or supplies a final smoke verdict. Do not retry to replace a missing
+natural sample.
 
 ## Offline acceptance
 
@@ -58,5 +84,7 @@ The command uses the workflow's gate, digest check, and summary code against
 fixed local fixtures. It checks the missing-key skip, rejection of a
 broader-scope credential, denied manual, rerun, non-main and fork paths,
 valid and tampered digests, authentication failure, missing/duplicate/zero-test
-reports, and summary redaction. It does not need a GitHub runner, agy,
-Cargo, credentials, or network access.
+reports, and summary redaction. It also checks each install timeout, the
+shared deadline, exact test discovery, safe heartbeat output, the workflow
+credential boundary, and last-step evidence from synthetic Jobs API pages.
+It does not need a GitHub runner, agy, Cargo, credentials, or network access.

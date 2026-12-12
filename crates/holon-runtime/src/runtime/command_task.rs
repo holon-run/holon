@@ -1,9 +1,8 @@
-use std::{io::SeekFrom, path::PathBuf, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::json;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     sync::{mpsc, oneshot},
     task::JoinHandle,
 };
@@ -11,9 +10,13 @@ use uuid::Uuid;
 
 use crate::{
     system::{
-        process::ProcessNotStarted, CaptureSpec, ExecutionScopeKind, ExecutionSnapshot,
-        ProcessHost, ProcessPurpose, ProcessRequest, ProgramInvocation, RunningProcess,
-        RunningProcessExitStatus, StdioSpec, StopSignal,
+        command_output::{
+            read_output, BoundedOutputBuffer, BoundedOutputFile, OutputChunk, OutputStream,
+        },
+        process::ProcessNotStarted,
+        CaptureSpec, ExecutionScopeKind, ExecutionSnapshot, ProcessHost, ProcessPurpose,
+        ProcessRequest, ProgramInvocation, RunningProcess, RunningProcessExitStatus, StdioSpec,
+        StopSignal,
     },
     tool::helpers::{
         command_cost_diagnostics, command_digest, command_display, command_preview,
@@ -30,7 +33,6 @@ use crate::{
         HOLON_CALLER_SOURCE_ACTIVATION_ID_ENV, HOLON_CALLER_SOURCE_TASK_ID_ENV,
         HOLON_CALLER_SOURCE_TURN_ID_ENV, HOLON_CALLER_SOURCE_WORK_ITEM_ID_ENV,
     },
-    utf8::IncrementalUtf8LossyDecoder,
 };
 
 use super::{task_state_reducer, RuntimeHandle};
@@ -50,8 +52,6 @@ const OUTPUT_CHANNEL_CAPACITY: usize = 64;
 const INPUT_CHANNEL_CAPACITY: usize = 16;
 const STREAM_TAIL_CHAR_LIMIT: usize = 128_000;
 const COMBINED_TAIL_CHAR_LIMIT: usize = 256_000;
-const PERSISTED_TAIL_BYTE_LIMIT: usize = 256 * 1024;
-const PERSISTED_TRUNCATION_MARKER_RESERVE: u64 = 256;
 const PROCESS_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 // After the main process exits, only give readers a short grace period to
 // deliver already-buffered output. Background children may inherit stdout/stderr
@@ -146,19 +146,7 @@ struct CommandTaskRunOutcome {
     output_failure: Option<CommandTaskOutputFailure>,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum OutputStream {
-    Stdout,
-    Stderr,
-}
-
-struct OutputChunk {
-    stream: OutputStream,
-    text: String,
-    bytes: Vec<u8>,
-}
-
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 struct CapturedOutput {
     stdout: String,
     stderr: String,
@@ -171,9 +159,7 @@ struct CapturedOutput {
     retention_limit_bytes: u64,
     execution_quota_bytes: u64,
     truncated: bool,
-    raw_retained: Vec<u8>,
-    raw_tail: Vec<u8>,
-    raw_truncated: bool,
+    pending_output: Option<BoundedOutputBuffer>,
     output_failure: Option<CommandTaskOutputFailure>,
 }
 
@@ -181,16 +167,6 @@ struct CapturedOutput {
 struct CommandTaskOutputFailure {
     code: CommandTaskOutputFailureCode,
     message: String,
-}
-
-struct BoundedOutputFile {
-    file: tokio::fs::File,
-    retention_bytes: u64,
-    tail_limit: usize,
-    head_limit: u64,
-    retained_bytes: u64,
-    rolling_tail: Vec<u8>,
-    truncated: bool,
 }
 
 struct CommandTaskMatch {
@@ -204,6 +180,7 @@ struct CommandTaskMatch {
 impl CapturedOutput {
     fn new(policy: CommandTaskOutputPolicy) -> Self {
         Self {
+            pending_output: Some(BoundedOutputBuffer::new(policy.retention_bytes)),
             retention_limit_bytes: policy.retention_bytes,
             execution_quota_bytes: policy.execution_quota_bytes,
             ..Self::default()
@@ -222,19 +199,8 @@ impl CapturedOutput {
                 push_tail(&mut self.stderr, &chunk.text, STREAM_TAIL_CHAR_LIMIT)
             }
         }
-        let tail_limit = persisted_tail_limit(self.retention_limit_bytes);
-        push_rolling_bytes(&mut self.raw_tail, &chunk.bytes, tail_limit);
-        if !self.raw_truncated {
-            let remaining = self
-                .retention_limit_bytes
-                .saturating_sub(self.raw_retained.len() as u64);
-            let retain = remaining.min(chunk.bytes.len() as u64) as usize;
-            self.raw_retained.extend_from_slice(&chunk.bytes[..retain]);
-            if retain < chunk.bytes.len() {
-                self.raw_truncated = true;
-                self.raw_retained
-                    .truncate(persisted_head_limit(self.retention_limit_bytes));
-            }
+        if let Some(pending) = &mut self.pending_output {
+            pending.push(&chunk.bytes);
         }
     }
 
@@ -300,121 +266,6 @@ impl CapturedOutput {
             truncate_output_with_flag(&content, max_output_tokens.map(|value| value as usize));
         (Some(summary), truncated)
     }
-}
-
-impl BoundedOutputFile {
-    fn new(file: tokio::fs::File, retention_bytes: u64) -> Self {
-        let tail_limit = persisted_tail_limit(retention_bytes);
-        let head_limit = persisted_head_limit(retention_bytes) as u64;
-        Self {
-            file,
-            retention_bytes,
-            tail_limit,
-            head_limit,
-            retained_bytes: 0,
-            rolling_tail: Vec::with_capacity(tail_limit),
-            truncated: false,
-        }
-    }
-
-    async fn write_chunk(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        push_rolling_bytes(&mut self.rolling_tail, bytes, self.tail_limit);
-        if self.truncated {
-            return Ok(());
-        }
-
-        let remaining = self.retention_bytes.saturating_sub(self.retained_bytes);
-        let write_len = remaining.min(bytes.len() as u64) as usize;
-        if write_len > 0 {
-            self.file.write_all(&bytes[..write_len]).await?;
-            self.retained_bytes = self.retained_bytes.saturating_add(write_len as u64);
-        }
-        if write_len < bytes.len() {
-            self.activate_truncation().await?;
-        }
-        Ok(())
-    }
-
-    async fn seed_capture(&mut self, captured: &CapturedOutput) -> std::io::Result<()> {
-        if captured.raw_retained.is_empty() {
-            return Ok(());
-        }
-        self.write_chunk(&captured.raw_retained).await?;
-        if captured.raw_truncated {
-            self.rolling_tail.clone_from(&captured.raw_tail);
-            self.activate_truncation().await?;
-        }
-        Ok(())
-    }
-
-    async fn activate_truncation(&mut self) -> std::io::Result<()> {
-        self.truncated = true;
-        self.file.set_len(self.head_limit).await?;
-        self.retained_bytes = self.head_limit;
-        self.file.seek(SeekFrom::Start(self.head_limit)).await?;
-        self.file
-            .write_all(b"\n\n[holon: command output truncated; final dropped_bytes are recorded in task metadata]\n\n")
-            .await?;
-        Ok(())
-    }
-
-    async fn finalize(&mut self, emitted_bytes: u64) -> std::io::Result<(u64, bool)> {
-        if self.truncated {
-            let retained_bytes = self
-                .head_limit
-                .saturating_add(self.rolling_tail.len() as u64);
-            let dropped_bytes = emitted_bytes.saturating_sub(retained_bytes);
-            let marker = format!(
-                "\n\n[holon: command output truncated; dropped_bytes={dropped_bytes}; retained bounded head and tail]\n\n"
-            );
-            self.file.set_len(self.head_limit).await?;
-            self.file.seek(SeekFrom::Start(self.head_limit)).await?;
-            self.file.write_all(marker.as_bytes()).await?;
-            self.file.write_all(&self.rolling_tail).await?;
-            self.file
-                .set_len(
-                    self.head_limit
-                        .saturating_add(marker.len() as u64)
-                        .saturating_add(self.rolling_tail.len() as u64),
-                )
-                .await?;
-            self.file.flush().await?;
-            return Ok((retained_bytes, true));
-        }
-        self.file.flush().await?;
-        Ok((self.retained_bytes, self.truncated))
-    }
-}
-
-fn persisted_tail_limit(retention_bytes: u64) -> usize {
-    let quarter = usize::try_from(retention_bytes / 4).unwrap_or(usize::MAX);
-    PERSISTED_TAIL_BYTE_LIMIT.min(quarter).max(1)
-}
-
-fn persisted_head_limit(retention_bytes: u64) -> usize {
-    let tail_limit = persisted_tail_limit(retention_bytes) as u64;
-    usize::try_from(
-        retention_bytes
-            .saturating_sub(tail_limit)
-            .saturating_sub(PERSISTED_TRUNCATION_MARKER_RESERVE),
-    )
-    .unwrap_or(usize::MAX)
-}
-
-fn push_rolling_bytes(buffer: &mut Vec<u8>, bytes: &[u8], limit: usize) {
-    if bytes.len() >= limit {
-        buffer.clear();
-        buffer.extend_from_slice(&bytes[bytes.len() - limit..]);
-        return;
-    }
-    let overflow = buffer
-        .len()
-        .saturating_add(bytes.len())
-        .saturating_sub(limit);
-    if overflow > 0 {
-        buffer.drain(..overflow);
-    }
-    buffer.extend_from_slice(bytes);
 }
 
 fn classify_output_write_error(error: &std::io::Error) -> CommandTaskOutputFailure {
@@ -669,6 +520,8 @@ impl RuntimeHandle {
         captured: CapturedOutput,
         diagnostics: CommandCostDiagnostics,
     ) -> Result<ExecCommandResult> {
+        let (initial_output_preview, initial_output_truncated) =
+            captured.initial_output_with_flag(spec.max_output_tokens);
         let task = self
             .register_command_task(
                 format!("Run command: {}", truncate_text(&spec.cmd, 80)),
@@ -676,11 +529,9 @@ impl RuntimeHandle {
                 running,
                 authority_class,
                 true,
-                captured.clone(),
+                captured,
             )
             .await?;
-        let (initial_output_preview, initial_output_truncated) =
-            captured.initial_output_with_flag(spec.max_output_tokens);
         Ok(ExecCommandResult {
             outcome: ExecCommandOutcome::PromotedToTask {
                 task_handle: TaskHandle::from_task_record(&task, None),
@@ -1508,9 +1359,11 @@ impl RuntimeHandle {
                 None
             }
         };
-        if let Some(output) = output.as_mut() {
+        // The file takes over raw retention. Even on open failure we only need text and counts.
+        let pending = captured.pending_output.take();
+        if let (Some(output), Some(pending)) = (output.as_mut(), pending) {
             output_failure = output
-                .seed_capture(captured)
+                .seed_capture(pending)
                 .await
                 .err()
                 .map(|err| classify_output_write_error(&err));
@@ -1645,10 +1498,10 @@ impl RuntimeHandle {
                     if output_failure.is_none() {
                         output_failure = Some(classify_output_write_error(&err));
                     }
-                    (output.retained_bytes, output.truncated)
+                    output.partial_retention()
                 }
             },
-            Some(output) => (output.retained_bytes, output.truncated),
+            Some(output) => output.partial_retention(),
             None => (0, captured.emitted_bytes > 0),
         };
         captured.apply_persistence(retained_bytes, truncated);
@@ -1925,44 +1778,6 @@ impl RuntimeHandle {
     }
 }
 
-async fn read_output<R>(mut reader: R, stream: OutputStream, tx: mpsc::Sender<OutputChunk>)
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    let mut buffer = [0u8; 4096];
-    let mut decoder = IncrementalUtf8LossyDecoder::new();
-    loop {
-        match reader.read(&mut buffer).await {
-            Ok(0) => break,
-            Ok(read) => {
-                let text = decoder.push(&buffer[..read]);
-                if tx
-                    .send(OutputChunk {
-                        stream,
-                        text,
-                        bytes: buffer[..read].to_vec(),
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    let text = decoder.finish();
-    if !text.is_empty() {
-        let _ = tx
-            .send(OutputChunk {
-                stream,
-                text,
-                bytes: Vec::new(),
-            })
-            .await;
-    }
-}
-
 async fn collect_remaining_output(running: &mut RunningCommand, captured: &mut CapturedOutput) {
     let drain = async {
         while let Some(chunk) = running.output_rx.recv().await {
@@ -2212,7 +2027,7 @@ fn trim_to_tail(buffer: &mut String, max_chars: usize) {
 #[cfg(holon_lib_test_shard = "a")]
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, io::Cursor, path::Path, sync::Arc};
+    use std::{collections::BTreeMap, path::Path, sync::Arc};
 
     use anyhow::Result;
     use async_trait::async_trait;
@@ -2501,23 +2316,6 @@ mod tests {
         resolved.env.iter().cloned().collect()
     }
 
-    async fn read_output_text(bytes: Vec<u8>, stream: OutputStream) -> (String, u64) {
-        let (tx, mut rx) = mpsc::channel(OUTPUT_CHANNEL_CAPACITY);
-        read_output(Cursor::new(bytes), stream, tx).await;
-        let mut output = String::new();
-        let mut emitted_bytes = 0;
-        while let Some(chunk) = rx.recv().await {
-            assert!(matches!(
-                (chunk.stream, stream),
-                (OutputStream::Stdout, OutputStream::Stdout)
-                    | (OutputStream::Stderr, OutputStream::Stderr)
-            ));
-            output.push_str(&chunk.text);
-            emitted_bytes += chunk.bytes.len() as u64;
-        }
-        (output, emitted_bytes)
-    }
-
     #[test]
     fn command_trace_records_distinct_process_and_output_completion() {
         let parent = crate::observability::TraceContext::new_root(true);
@@ -2601,49 +2399,6 @@ mod tests {
         runtime.inner.control_cancellations.drain().await.unwrap();
         assert_eq!(*stop_signals.lock().await, vec![StopSignal::Force]);
         assert!(runtime.inner.task_handles.lock().await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn command_output_preserves_utf8_across_the_4096_byte_read_boundary() {
-        for stream in [OutputStream::Stdout, OutputStream::Stderr] {
-            let mut bytes = vec![b'a'; 4095];
-            bytes.extend_from_slice("中".as_bytes());
-            let expected_emitted_bytes = bytes.len() as u64;
-            let (output, emitted_bytes) = read_output_text(bytes, stream).await;
-
-            assert_eq!(output, format!("{}中", "a".repeat(4095)));
-            assert_eq!(emitted_bytes, expected_emitted_bytes);
-            assert!(!output.contains('\u{FFFD}'));
-        }
-    }
-
-    #[tokio::test]
-    async fn bounded_output_file_retains_head_and_tail_within_combined_cap() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("bounded-output.log");
-        let policy = CommandTaskOutputPolicy {
-            retention_bytes: 4 * 1024,
-            execution_quota_bytes: 64 * 1024,
-        };
-        let system = crate::system::LocalSystem::new();
-        let stdout = "A".repeat(3_000);
-        let stderr = "Z".repeat(3_000);
-        let file = system.open_output_file(&path).await.unwrap();
-        let mut output = BoundedOutputFile::new(file, policy.retention_bytes);
-
-        output.write_chunk(stdout.as_bytes()).await.unwrap();
-        output.write_chunk(stderr.as_bytes()).await.unwrap();
-        let decoded_bytes = (stdout.len() + stderr.len()) as u64;
-        let (retained_bytes, truncated) = output.finalize(decoded_bytes).await.unwrap();
-        let artifact = tokio::fs::read(&path).await.unwrap();
-        let artifact_text = String::from_utf8(artifact.clone()).unwrap();
-
-        assert!(truncated);
-        assert!(artifact.len() as u64 <= policy.retention_bytes);
-        assert!(artifact_text.starts_with(&"A".repeat(output.head_limit as usize)));
-        assert!(artifact_text.ends_with(&"Z".repeat(output.tail_limit)));
-        assert!(artifact_text.contains("dropped_bytes=2160"));
-        assert_eq!(retained_bytes, output.head_limit + output.tail_limit as u64);
     }
 
     #[tokio::test]

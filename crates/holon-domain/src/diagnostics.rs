@@ -9,6 +9,10 @@ pub struct PerformanceDiagnosticsSnapshot {
     pub process_uptime_ms: u64,
     pub http: Vec<MetricSnapshot>,
     pub projections: Vec<MetricSnapshot>,
+    #[serde(default)]
+    pub roster_snapshot: SnapshotAssemblyDiagnosticsSnapshot,
+    #[serde(default)]
+    pub projection_snapshot: SnapshotAssemblyDiagnosticsSnapshot,
     pub projection_gate: ProjectionGateDiagnosticsSnapshot,
     pub db: Vec<MetricSnapshot>,
     /// Process-lifetime reader-pool diagnostics for the `runtime_db` resource
@@ -31,6 +35,14 @@ pub struct PerformanceDiagnosticsSnapshot {
     pub diagnostics_writer: DiagnosticsWriterStats,
     #[serde(default)]
     pub attribution: Vec<StageSnapshot>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SnapshotAssemblyDiagnosticsSnapshot {
+    pub assembly: MetricSnapshot,
+    /// Total members in successfully assembled snapshots.
+    pub member_rows: u64,
+    pub failures: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -111,7 +123,7 @@ pub struct ConversationResetDiagnosticsSnapshot {
     pub slow_consumer: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct MetricSnapshot {
     pub name: String,
     pub count: u64,

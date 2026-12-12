@@ -64,6 +64,254 @@ pub struct AgentListPostureRows {
     pub rows: Vec<AgentListPostureRow>,
 }
 
+fn chunk_params(chunk: &[String]) -> (String, Vec<&dyn rusqlite::ToSql>) {
+    let placeholders = (0..chunk.len()).map(|_| "?").collect::<Vec<_>>().join(",");
+    let ids = chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+    (placeholders, ids)
+}
+
+fn append_open_work_items(
+    connection: &Connection,
+    members_sql: &str,
+    ids: &[&dyn rusqlite::ToSql],
+    predicate: &str,
+    open_work_items: &mut HashMap<String, Vec<WorkItemRecord>>,
+    fact_errors: &mut HashMap<String, String>,
+) -> Result<()> {
+    // No ORDER BY, mirroring WorkItemRepository::open_for_agent;
+    // the queue read model keys items by id.
+    let sql = format!(
+        "SELECT agent_id, payload_json FROM work_items
+         WHERE agent_id IN ({members_sql}) AND {predicate}"
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map(ids, |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (agent_id, payload) = row?;
+        match decode_work_item_payload(&payload) {
+            Ok(record) => open_work_items.entry(agent_id).or_default().push(record),
+            Err(error) => {
+                fact_errors
+                    .entry(agent_id)
+                    .or_insert_with(|| error.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_non_open_work_items(
+    connection: &Connection,
+    chunk: &[String],
+    predicate: &str,
+    window: usize,
+    non_open_work_items: &mut HashMap<String, Vec<WorkItemRecord>>,
+    fact_errors: &mut HashMap<String, String>,
+) -> Result<()> {
+    let (placeholders, ids) = chunk_params(chunk);
+    // Per-agent terminal window equal to
+    // WorkItemRepository::latest_non_open_for_agent.
+    let sql = format!(
+        "SELECT agent_id, payload_json FROM (
+           SELECT agent_id, payload_json,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY agent_id
+                    ORDER BY updated_at DESC, created_at DESC, work_item_id ASC
+                  ) AS rn
+           FROM work_items
+           WHERE agent_id IN ({placeholders}) AND {predicate}
+         ) WHERE rn <= ?"
+    );
+    let window = i64::try_from(window).unwrap_or(i64::MAX);
+    let mut statement = connection.prepare(&sql)?;
+    let mut params: Vec<&dyn rusqlite::ToSql> = ids;
+    params.push(&window);
+    let rows = statement.query_map(params.as_slice(), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (agent_id, payload) = row?;
+        match decode_work_item_payload(&payload) {
+            Ok(record) => non_open_work_items
+                .entry(agent_id)
+                .or_default()
+                .push(record),
+            Err(error) => {
+                fact_errors
+                    .entry(agent_id)
+                    .or_insert_with(|| error.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_external_triggers(
+    connection: &Connection,
+    members_sql: &str,
+    ids: &[&dyn rusqlite::ToSql],
+    active_only: bool,
+    external_triggers: &mut HashMap<String, Vec<ExternalTriggerRecord>>,
+    fact_errors: &mut HashMap<String, String>,
+) -> Result<()> {
+    // created_at DESC ordering mirrors
+    // ExternalTriggerRepository::latest_for_agent.
+    let status_predicate = if active_only {
+        "AND status = 'active'"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT target_agent_id, payload_json FROM external_triggers
+         WHERE target_agent_id IN ({members_sql}) {status_predicate}
+         ORDER BY created_at DESC, external_trigger_id ASC"
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map(ids, |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (agent_id, payload) = row?;
+        match decode_external_trigger_payload(&payload) {
+            Ok(record) => external_triggers.entry(agent_id).or_default().push(record),
+            Err(error) => {
+                fact_errors
+                    .entry(agent_id)
+                    .or_insert_with(|| error.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_active_wait_conditions(
+    connection: &Connection,
+    members_sql: &str,
+    ids: &[&dyn rusqlite::ToSql],
+    active_wait_conditions: &mut HashMap<String, Vec<WaitConditionRecord>>,
+) -> Result<()> {
+    // The agent_id ASC prefix preserves each agent's
+    // active_for_agent ordering inside the grouped result.
+    let sql = format!(
+        "SELECT wait_condition_id, agent_id, work_item_id, status, kind, source,
+                subject_ref, waiting_for, created_at, updated_at, expires_at,
+                resolved_at, cancelled_at, last_turn_id, trigger_message_id, triggered_at,
+                wake_sources_json, continuation_json
+         FROM wait_conditions
+         WHERE agent_id IN ({members_sql}) AND status = 'active'
+         ORDER BY agent_id ASC, updated_at DESC, created_at DESC, wait_condition_id ASC"
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map(ids, |row| {
+        decode_wait_condition_row(row).map_err(wait_condition_decode_error)
+    })?;
+    for row in rows {
+        let record = row?;
+        active_wait_conditions
+            .entry(record.agent_id.clone())
+            .or_default()
+            .push(record);
+    }
+    Ok(())
+}
+
+fn append_active_continuations(
+    connection: &Connection,
+    members_sql: &str,
+    ids: &[&dyn rusqlite::ToSql],
+    active_continuations: &mut HashMap<String, Vec<WorkItemContinuationFrame>>,
+    fact_errors: &mut HashMap<String, String>,
+) -> Result<()> {
+    let sql = format!(
+        "SELECT agent_id, payload_json FROM work_item_continuations
+         WHERE agent_id IN ({members_sql}) AND state = 'active'
+         ORDER BY agent_id ASC, updated_at DESC, created_at DESC, continuation_id ASC"
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map(ids, |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (agent_id, payload) = row?;
+        match decode_work_item_continuation_payload(&payload) {
+            Ok(record) => active_continuations
+                .entry(agent_id)
+                .or_default()
+                .push(record),
+            Err(error) => {
+                fact_errors
+                    .entry(agent_id)
+                    .or_insert_with(|| error.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read only live scheduling facts for roster members that need work posture.
+/// One array parameter keeps both the statement count and the SQLite variable
+/// count fixed, including for rosters larger than one list chunk.
+pub fn collect_roster_work_facts(
+    connection: &Connection,
+    agent_ids: &[&str],
+) -> Result<HashMap<String, AgentPostureFacts>> {
+    if agent_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let members_json = serde_json::to_string(agent_ids)?;
+    let members_sql = "SELECT value FROM json_each(?1)";
+    let ids = [&members_json as &dyn rusqlite::ToSql];
+    let mut work = HashMap::new();
+    let mut triggers = HashMap::new();
+    let mut waits = HashMap::new();
+    let mut continuations = HashMap::new();
+    let mut errors = HashMap::new();
+    append_open_work_items(
+        connection,
+        members_sql,
+        &ids,
+        "state = 'open'",
+        &mut work,
+        &mut errors,
+    )?;
+    append_external_triggers(
+        connection,
+        members_sql,
+        &ids,
+        true,
+        &mut triggers,
+        &mut errors,
+    )?;
+    append_active_wait_conditions(connection, members_sql, &ids, &mut waits)?;
+    append_active_continuations(
+        connection,
+        members_sql,
+        &ids,
+        &mut continuations,
+        &mut errors,
+    )?;
+    if let Some((agent_id, error)) = errors.into_iter().min_by(|a, b| a.0.cmp(&b.0)) {
+        anyhow::bail!("unreadable roster scheduling facts for {agent_id}: {error}");
+    }
+    Ok(agent_ids
+        .iter()
+        .map(|&id| {
+            (
+                id.to_owned(),
+                AgentPostureFacts {
+                    open_work_items: work.remove(id).unwrap_or_default(),
+                    external_triggers: triggers.remove(id).unwrap_or_default(),
+                    active_wait_conditions: waits.remove(id).unwrap_or_default(),
+                    active_continuations: continuations.remove(id).unwrap_or_default(),
+                    ..AgentPostureFacts::default()
+                },
+            )
+        })
+        .collect())
+}
+
 pub fn agent_tasks_snapshot(
     connection: &mut Connection,
     agent_id: &str,
@@ -259,9 +507,7 @@ pub fn collect_agent_list_posture_rows_filtered(
     let mut fact_errors = HashMap::<String, String>::new();
 
     for chunk in agent_ids.chunks(128) {
-        let placeholders = (0..chunk.len()).map(|_| "?").collect::<Vec<_>>().join(",");
-        let ids: Vec<&dyn rusqlite::ToSql> =
-            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        let (placeholders, ids) = chunk_params(chunk);
 
         {
             let sql = format!(
@@ -294,151 +540,60 @@ pub fn collect_agent_list_posture_rows_filtered(
         }
 
         if status != RecordListStatus::Terminal {
-            // No ORDER BY, mirroring WorkItemRepository::open_for_agent;
-            // the queue read model keys items by id.
             let predicate = if status == RecordListStatus::Active {
                 "state != 'completed'"
             } else {
                 "state = 'open'"
             };
-            let sql = format!(
-                "SELECT agent_id, payload_json FROM work_items
-                 WHERE agent_id IN ({placeholders}) AND {predicate}"
-            );
-            let mut statement = connection.prepare(&sql)?;
-            let rows = statement.query_map(ids.as_slice(), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (agent_id, payload) = row?;
-                match decode_work_item_payload(&payload) {
-                    Ok(record) => open_work_items.entry(agent_id).or_default().push(record),
-                    Err(error) => {
-                        fact_errors
-                            .entry(agent_id)
-                            .or_insert_with(|| error.to_string());
-                    }
-                }
-            }
+            append_open_work_items(
+                connection,
+                &placeholders,
+                &ids,
+                predicate,
+                &mut open_work_items,
+                &mut fact_errors,
+            )?;
         }
 
         if status != RecordListStatus::Active && non_open_window > 0 {
-            // Per-agent terminal window equal to
-            // WorkItemRepository::latest_non_open_for_agent.
             let predicate = if status == RecordListStatus::Terminal {
                 "state = 'completed'"
             } else {
                 "state != 'open'"
             };
-            let sql = format!(
-                "SELECT agent_id, payload_json FROM (
-                   SELECT agent_id, payload_json,
-                          ROW_NUMBER() OVER (
-                            PARTITION BY agent_id
-                            ORDER BY updated_at DESC, created_at DESC, work_item_id ASC
-                          ) AS rn
-                   FROM work_items
-                   WHERE agent_id IN ({placeholders}) AND {predicate}
-                 ) WHERE rn <= ?"
-            );
-            let window = i64::try_from(non_open_window).unwrap_or(i64::MAX);
-            let mut statement = connection.prepare(&sql)?;
-            let mut params: Vec<&dyn rusqlite::ToSql> = ids.clone();
-            params.push(&window);
-            let rows = statement.query_map(params.as_slice(), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (agent_id, payload) = row?;
-                match decode_work_item_payload(&payload) {
-                    Ok(record) => non_open_work_items
-                        .entry(agent_id)
-                        .or_default()
-                        .push(record),
-                    Err(error) => {
-                        fact_errors
-                            .entry(agent_id)
-                            .or_insert_with(|| error.to_string());
-                    }
-                }
-            }
+            append_non_open_work_items(
+                connection,
+                chunk,
+                predicate,
+                non_open_window,
+                &mut non_open_work_items,
+                &mut fact_errors,
+            )?;
         }
 
-        {
-            // created_at DESC ordering mirrors
-            // ExternalTriggerRepository::latest_for_agent.
-            let sql = format!(
-                "SELECT target_agent_id, payload_json FROM external_triggers
-                 WHERE target_agent_id IN ({placeholders})
-                 ORDER BY created_at DESC, external_trigger_id ASC"
-            );
-            let mut statement = connection.prepare(&sql)?;
-            let rows = statement.query_map(ids.as_slice(), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (agent_id, payload) = row?;
-                match decode_external_trigger_payload(&payload) {
-                    Ok(record) => external_triggers.entry(agent_id).or_default().push(record),
-                    Err(error) => {
-                        fact_errors
-                            .entry(agent_id)
-                            .or_insert_with(|| error.to_string());
-                    }
-                }
-            }
-        }
+        append_external_triggers(
+            connection,
+            &placeholders,
+            &ids,
+            false,
+            &mut external_triggers,
+            &mut fact_errors,
+        )?;
 
-        {
-            // The agent_id ASC prefix preserves each agent's
-            // active_for_agent ordering inside the grouped result.
-            let sql = format!(
-                "SELECT wait_condition_id, agent_id, work_item_id, status, kind, source,
-                        subject_ref, waiting_for, created_at, updated_at, expires_at,
-                        resolved_at, cancelled_at, last_turn_id, trigger_message_id, triggered_at,
-                        wake_sources_json, continuation_json
-                 FROM wait_conditions
-                 WHERE agent_id IN ({placeholders}) AND status = 'active'
-                 ORDER BY agent_id ASC, updated_at DESC, created_at DESC, wait_condition_id ASC"
-            );
-            let mut statement = connection.prepare(&sql)?;
-            let rows = statement.query_map(ids.as_slice(), |row| {
-                decode_wait_condition_row(row).map_err(wait_condition_decode_error)
-            })?;
-            for row in rows {
-                let record = row?;
-                active_wait_conditions
-                    .entry(record.agent_id.clone())
-                    .or_default()
-                    .push(record);
-            }
-        }
+        append_active_wait_conditions(
+            connection,
+            &placeholders,
+            &ids,
+            &mut active_wait_conditions,
+        )?;
 
-        {
-            let sql = format!(
-                "SELECT agent_id, payload_json FROM work_item_continuations
-                 WHERE agent_id IN ({placeholders}) AND state = 'active'
-                 ORDER BY agent_id ASC, updated_at DESC, created_at DESC, continuation_id ASC"
-            );
-            let mut statement = connection.prepare(&sql)?;
-            let rows = statement.query_map(ids.as_slice(), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (agent_id, payload) = row?;
-                match decode_work_item_continuation_payload(&payload) {
-                    Ok(record) => active_continuations
-                        .entry(agent_id)
-                        .or_default()
-                        .push(record),
-                    Err(error) => {
-                        fact_errors
-                            .entry(agent_id)
-                            .or_insert_with(|| error.to_string());
-                    }
-                }
-            }
-        }
+        append_active_continuations(
+            connection,
+            &placeholders,
+            &ids,
+            &mut active_continuations,
+            &mut fact_errors,
+        )?;
     }
 
     let rows = agent_ids

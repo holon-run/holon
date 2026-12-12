@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
 """Scheduled agy ACP probe: fixed inputs, no raw test output in Actions."""
 
+from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
 import re
+import selectors
+import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = "1.5.21"
@@ -39,6 +45,17 @@ STAGES = {
 }
 STDERR_SAMPLE_BYTES = 4096
 MAX_REPORTED_ARGS = 16
+PREPARE_SECONDS = 45 * 60
+INSTALL_SECONDS = 30
+BUILD_SECONDS = 2400
+HEARTBEAT_SECONDS = 60
+MAX_CARGO_RECORD = 1024 * 1024
+PREPARE_STEPS = (
+    "Download and verify the locked agy package",
+    "Install and check the isolated agy version",
+    "Prepare the Rust toolchain",
+    "Build and discover the exact ACP smoke test",
+)
 # Never copy stderr into the report, even after masking known environment values.
 # A command can print credentials the script does not know about.
 STDERR_CAUSES = (
@@ -120,6 +137,33 @@ class CheckFailure(subprocess.SubprocessError):
         self.diagnostic = diagnostic
 
 
+class PrepareTimeout(Exception):
+    pass
+
+
+def remaining(deadline, cap=PREPARE_SECONDS):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise PrepareTimeout
+    return min(seconds, cap)
+
+
+@contextmanager
+def prepare_watchdog(deadline):
+    # All four step processes share the runner's monotonic clock. The alarm
+    # also covers Python work such as verifying and unpacking the package.
+    def expired(_signal, _frame):
+        raise PrepareTimeout
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, remaining(deadline))
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def public_argv(command):
     # Keep fixed command words and public paths; redact dynamic paths and values.
     public = {
@@ -139,6 +183,35 @@ def public_argv(command):
             for arg in map(os.fspath, command[:MAX_REPORTED_ARGS])]
 
 
+def command_failure(command, errors, exc):
+    size = errors.seek(0, os.SEEK_END)
+    errors.seek(0)
+    truncated = size > STDERR_SAMPLE_BYTES
+    if truncated:
+        # Command setup errors tend to be first; build errors tend to be last.
+        half = STDERR_SAMPLE_BYTES // 2
+        first = errors.read(half)
+        errors.seek(size - half)
+        chunks = (first.lower(), errors.read(half).lower())
+    else:
+        chunks = (errors.read(STDERR_SAMPLE_BYTES).lower(),)
+    diagnostic = {
+        "argv": public_argv(command),
+        "stderr_summary": next(
+            (cause for pattern, cause in STDERR_CAUSES if any(pattern in chunk for chunk in chunks)),
+            "unrecognized_redacted" if size else None,
+        ),
+        "stderr_truncated": truncated,
+    }
+    if isinstance(exc, subprocess.CalledProcessError):
+        diagnostic.update(kind="command_exit", returncode=exc.returncode)
+    elif isinstance(exc, subprocess.TimeoutExpired):
+        diagnostic.update(kind="command_timeout")
+    else:
+        diagnostic.update(kind="command_start", errno=exc.errno)
+    return CheckFailure(diagnostic)
+
+
 def check(command, **kwargs):
     # Spool to a private, automatically closed file so a noisy child cannot
     # fill a pipe or make us load its whole stderr into memory.
@@ -146,37 +219,13 @@ def check(command, **kwargs):
         try:
             return subprocess.run(command, check=True, stderr=errors, **kwargs)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
-            size = errors.seek(0, os.SEEK_END)
-            errors.seek(0)
-            truncated = size > STDERR_SAMPLE_BYTES
-            if truncated:
-                # Command setup errors tend to be first; build errors tend to be last.
-                half = STDERR_SAMPLE_BYTES // 2
-                first = errors.read(half)
-                errors.seek(size - half)
-                chunks = (first.lower(), errors.read(half).lower())
-            else:
-                chunks = (errors.read(STDERR_SAMPLE_BYTES).lower(),)
-            diagnostic = {
-                "argv": public_argv(command),
-                "stderr_summary": next(
-                    (cause for pattern, cause in STDERR_CAUSES if any(pattern in chunk for chunk in chunks)),
-                    "unrecognized_redacted" if size else None,
-                ),
-                "stderr_truncated": truncated,
-            }
-            if isinstance(exc, subprocess.CalledProcessError):
-                diagnostic.update(kind="command_exit", returncode=exc.returncode)
-            elif isinstance(exc, subprocess.TimeoutExpired):
-                diagnostic.update(kind="command_timeout")
-            else:
-                diagnostic.update(kind="command_start", errno=exc.errno)
-            raise CheckFailure(diagnostic) from None
+            raise command_failure(command, errors, exc) from None
 
 
-def curl(url, dest, timeout):
+def curl(url, dest, timeout, deadline):
     check(["curl", "--disable", "--fail", "--silent", "--show-error", "--proto", "=https",
-           "--max-time", str(timeout), "--output", str(dest), url], stdout=subprocess.DEVNULL)
+           "--max-time", str(timeout), "--output", str(dest), url],
+          stdout=subprocess.DEVNULL, timeout=remaining(deadline, timeout))
 
 
 def isolation_paths():
@@ -211,7 +260,7 @@ def clean_env(home):
     }
 
 
-def stage_install(package, scratch):
+def stage_install(package, scratch, deadline):
     binary = scratch / "antigravity"
     with tarfile.open(package, "r:gz") as archive:
         member = archive.getmember("antigravity")
@@ -220,105 +269,219 @@ def stage_install(package, scratch):
         with archive.extractfile(member) as src, binary.open("wb") as dest:
             while chunk := src.read(1024 * 1024):
                 dest.write(chunk)
-    check(["sudo", "-n", "mkdir", "--", str(INSTALL)], stdout=subprocess.DEVNULL)
-    check(["sudo", "-n", "chmod", "0755", str(INSTALL)], stdout=subprocess.DEVNULL)
-    check(["sudo", "-n", "install", "-o", "root", "-g", "root", "-m", "0555",
-           str(binary), str(ROOT / "scripts/acp_nightly_agy.sh"), str(INSTALL)],
-          stdout=subprocess.DEVNULL)
-    check(["sudo", "-n", "mv", str(INSTALL / "acp_nightly_agy.sh"), str(INSTALL / "agy")],
-          stdout=subprocess.DEVNULL)
+    for name, args in (
+        ("mkdir", ["--", str(INSTALL)]),
+        ("chmod", ["0755", str(INSTALL)]),
+        ("install", ["-o", "root", "-g", "root", "-m", "0555",
+                     str(binary), str(ROOT / "scripts/acp_nightly_agy.sh"), str(INSTALL)]),
+        ("mv", [str(INSTALL / "acp_nightly_agy.sh"), str(INSTALL / "agy")]),
+    ):
+        timeout = remaining(deadline, INSTALL_SECONDS)
+        try:
+            check(["sudo", "-n", name, *args], stdout=subprocess.DEVNULL, timeout=timeout)
+        except (CheckFailure, PrepareTimeout) as exc:
+            if isinstance(exc, PrepareTimeout) or exc.diagnostic["kind"] == "command_timeout":
+                raise CheckFailure({"kind": "command_timeout", "command": name}) from None
+            raise
 
 
-def compiled_test():
-    # Ask Cargo for the precise libtest executable. Compilation and test
-    # discovery stay outside the step that has the API key.
-    with tempfile.TemporaryFile() as logs:
-        check(["cargo", "test", "--locked", "--manifest-path", str(CRATE / "Cargo.toml"),
-               "--lib", "--no-run", "--message-format=json"], cwd=ROOT, stdout=logs, timeout=2400)
-        logs.seek(0)
-        binaries = []
-        for line in logs:
-            record = json.loads(line)
-            if (record.get("reason") == "compiler-artifact"
-                    and record.get("manifest_path") == str(CRATE / "Cargo.toml")
-                    and record["target"]["kind"] == ["lib"] and record["profile"]["test"]
-                    and record["executable"]):
-                binaries.append(Path(record["executable"]))
-    (binary,) = binaries
-    return binary
+class CargoArtifacts:
+    def __init__(self):
+        self.pending = b""
+        self.count = 0
+        self.binaries = []
+
+    def feed(self, chunk):
+        # None means discard through the next newline; bound memory even
+        # when a child writes an arbitrarily large non-JSON line.
+        parts = chunk.split(b"\n")
+        for index, line in enumerate(parts):
+            if self.pending is not None and len(self.pending) + len(line) <= MAX_CARGO_RECORD:
+                self.pending += line
+            else:
+                self.pending = None
+            if index < len(parts) - 1:
+                if self.pending:
+                    self.record(self.pending)
+                self.pending = b""
+
+    def record(self, line):
+        try:
+            data = json.loads(line)
+            if data.get("reason") != "compiler-artifact":
+                return
+            self.count += 1
+            if (data.get("manifest_path") == str(CRATE / "Cargo.toml")
+                    and data["target"]["kind"] == ["lib"] and data["profile"]["test"]
+                    and isinstance(data["executable"], str) and data["executable"]
+                    and len(self.binaries) < 2):
+                self.binaries.append(Path(data["executable"]))
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            # Child output is never forwarded, even when it isn't Cargo JSON.
+            pass
 
 
-def prepare_report(sha, state):
-    stage, actual = "platform", None
+def build_progress(event, started, count):
+    fields = {"elapsed_ms": int((time.monotonic() - started) * 1000), "artifacts": count}
+    try:
+        fields["free_disk_bytes"] = shutil.disk_usage(ROOT).free
+    except OSError:
+        pass
+    try:
+        pages = os.sysconf("SC_AVPHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if pages >= 0 and page_size > 0:
+            fields["available_memory_bytes"] = pages * page_size
+    except (OSError, ValueError):
+        pass
+    print(f"acp-nightly build {event} {render(fields)}", file=sys.stderr, flush=True)
+
+
+def compiled_test(deadline):
+    command = ["cargo", "test", "--locked", "--manifest-path", str(CRATE / "Cargo.toml"),
+               "--lib", "--no-run", "--message-format=json"]
+    started = time.monotonic()
+    stop = min(deadline, started + BUILD_SECONDS)
+    next_heartbeat = started + HEARTBEAT_SECONDS
+    artifacts = CargoArtifacts()
+    build_progress("start", started, 0)
+    try:
+        with tempfile.TemporaryFile() as errors, selectors.DefaultSelector() as selector:
+            try:
+                remaining(stop)
+                with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=errors,
+                                      start_new_session=True) as process:
+                    try:
+                        selector.register(process.stdout, selectors.EVENT_READ)
+                        while selector.get_map() or process.poll() is None:
+                            now = time.monotonic()
+                            if now >= stop:
+                                raise subprocess.TimeoutExpired(command, BUILD_SECONDS)
+                            if now >= next_heartbeat:
+                                build_progress("heartbeat", started, artifacts.count)
+                                next_heartbeat = time.monotonic() + HEARTBEAT_SECONDS
+                            delay = max(0, min(stop, next_heartbeat) - time.monotonic())
+                            if not selector.get_map():
+                                try:
+                                    process.wait(timeout=delay)
+                                except subprocess.TimeoutExpired:
+                                    pass
+                                continue
+                            for key, _ in selector.select(delay):
+                                chunk = os.read(key.fd, 65536)
+                                if chunk:
+                                    artifacts.feed(chunk)
+                                else:
+                                    artifacts.feed(b"\n")
+                                    selector.unregister(key.fileobj)
+                        if time.monotonic() >= stop:
+                            raise subprocess.TimeoutExpired(command, BUILD_SECONDS)
+                    except BaseException:
+                        # Do not leave rustc or a build script running after a deadline.
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        raise
+                    if process.returncode:
+                        raise subprocess.CalledProcessError(process.returncode, command)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+                raise command_failure(command, errors, exc) from None
+    finally:
+        build_progress("end", started, artifacts.count)
+    if len(artifacts.binaries) != 1:
+        raise CheckFailure({"kind": "libtest_count_mismatch"})
+    return artifacts.binaries[0]
+
+
+def prepare(sha, command, scratch=None):
+    stage, actual = "prepare_state", None
 
     def fail(kind, **fields):
-        return report(sha, stage, agy_actual=actual, model_calls=0,
-                      failure={"kind": kind, **fields})
+        return finish(report(sha, stage, agy_actual=actual, model_calls=0,
+                             failure={"kind": kind, **fields}))
 
     try:
-        if (platform.system(), platform.machine(), platform.libc_ver()[0]) != ("Linux", "x86_64", "glibc"):
-            return fail("unsupported_platform")
-        with tempfile.TemporaryDirectory(dir=state.parent) as temp:
-            scratch = Path(temp)
-            # Keep advisory messages off FAIL stdout so it stays single-line JSON.
-            manifest_notice = None
-            try:
-                manifest = scratch / "manifest.json"
-                curl(MANIFEST, manifest, 8)
-                latest = version(json.loads(manifest.read_text()).get("version"))
-                if latest and latest != PIN:
-                    manifest_notice = f"Official manifest reports {latest}; keeping locked {PIN}."
-            except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
-                manifest_notice = "Official manifest unavailable; keeping locked agy."
-            stage = "download"
-            package = scratch / "agy.tar.gz"
-            curl(PACKAGE, package, 120)
-            stage = "sha512"
-            if integrity_failure(sha, package, SHA512):
-                return fail("checksum_mismatch")
-            stage = "update_isolation"
-            stage_install(package, scratch)
-            try:
-                problem = isolation_problem()
-            except OSError as exc:
-                path = next((str(p) for p in isolation_paths() if str(p) == exc.filename), None)
-                return fail("isolation_assertion", reason="path_check_failed", path=path, errno=exc.errno)
-            if problem is not None:
-                reason, path = problem
-                return fail("isolation_assertion", reason=reason, path=path)
-            stage = "version"
-            env = clean_env(scratch)
-            logged = check([*NO_PRIVS, str(INSTALL / "agy"), "--version"],
-                           env=env, stdout=subprocess.PIPE, timeout=15).stdout
-            actual = version(logged.decode().strip().removeprefix("agy "))
-            if actual != PIN:
-                return fail("unexpected_version")
-            stage = "rust_toolchain"
-            check(["rustup", "update", "stable", "--no-self-update"],
-                  stdout=subprocess.DEVNULL, timeout=120)
-            stage = "build"
-            binary = compiled_test()
-            stage = "test_discovery"
-            found = check([*NO_PRIVS, binary, "--list", "--exact", TEST],
-                          cwd=CRATE, env=env, stdout=subprocess.PIPE, timeout=15).stdout
-            if found.splitlines().count(f"{TEST}: test".encode()) != 1:
-                return fail("test_count_mismatch")
-            state.write_text(str(binary), encoding="utf-8")
-        output("ready", "true")
-        if manifest_notice:
-            print(manifest_notice)
-        return None
+        if command == "download":
+            deadline = time.monotonic() + PREPARE_SECONDS
+            stage = "platform"
+        elif scratch is not None:
+            deadline = float((scratch / "deadline").read_text(encoding="utf-8"))
+            if not math.isfinite(deadline) or deadline - time.monotonic() > PREPARE_SECONDS:
+                return fail("invalid_deadline")
+        else:
+            return fail("missing_directory")
+
+        with prepare_watchdog(deadline):
+            if command in ("toolchain", "build"):
+                actual = version((scratch / "version").read_text(encoding="utf-8"))
+                if actual != PIN:
+                    return fail("invalid_installed_version")
+            if command == "download":
+                if (platform.system(), platform.machine(), platform.libc_ver()[0]) != ("Linux", "x86_64", "glibc"):
+                    return fail("unsupported_platform")
+                scratch = Path(tempfile.mkdtemp(prefix="holon-acp-nightly-", dir=os.environ["RUNNER_TEMP"]))
+                try:
+                    manifest = scratch / "manifest.json"
+                    curl(MANIFEST, manifest, 8, deadline)
+                    latest = version(json.loads(manifest.read_text()).get("version"))
+                    if latest and latest != PIN:
+                        print(f"Official manifest reports {latest}; keeping locked {PIN}.", file=sys.stderr)
+                except (OSError, ValueError, AttributeError, CheckFailure):
+                    print("Official manifest unavailable; keeping locked agy.", file=sys.stderr)
+                stage = "download"
+                package = scratch / "agy.tar.gz"
+                curl(PACKAGE, package, 120, deadline)
+                stage = "sha512"
+                if not verify_digest(package, SHA512):
+                    return fail("checksum_mismatch")
+                (scratch / "deadline").write_text(str(deadline), encoding="utf-8")
+                output("directory", str(scratch))
+            elif command == "install":
+                stage = "update_isolation"
+                stage_install(scratch / "agy.tar.gz", scratch, deadline)
+                try:
+                    problem = isolation_problem()
+                except OSError as exc:
+                    path = next((str(p) for p in isolation_paths() if str(p) == exc.filename), None)
+                    return fail("isolation_assertion", reason="path_check_failed", path=path, errno=exc.errno)
+                if problem is not None:
+                    reason, path = problem
+                    return fail("isolation_assertion", reason=reason, path=path)
+                stage = "version"
+                env = clean_env(scratch)
+                logged = check([*NO_PRIVS, str(INSTALL / "agy"), "--version"], env=env,
+                               stdout=subprocess.PIPE, timeout=remaining(deadline, 15)).stdout
+                actual = version(logged.decode().strip().removeprefix("agy "))
+                if actual != PIN:
+                    return fail("unexpected_version")
+                (scratch / "version").write_text(actual, encoding="utf-8")
+            elif command == "toolchain":
+                stage = "rust_toolchain"
+                check(["rustup", "update", "stable", "--no-self-update"],
+                      stdout=subprocess.DEVNULL, timeout=remaining(deadline, 120))
+            elif command == "build":
+                stage = "build"
+                binary = compiled_test(deadline)
+                stage = "test_discovery"
+                with tempfile.TemporaryDirectory(dir=scratch) as home:
+                    found = check([*NO_PRIVS, binary, "--list", "--exact", TEST], cwd=CRATE,
+                                  env=clean_env(Path(home)), stdout=subprocess.PIPE,
+                                  timeout=remaining(deadline, 15)).stdout
+                tests = [line for line in found.splitlines() if line.endswith(b": test")]
+                if tests != [f"{TEST}: test".encode()]:
+                    return fail("test_count_mismatch")
+                (scratch / "test").write_text(str(binary), encoding="utf-8")
+                output("ready", "true")
+        return 0
+    except PrepareTimeout:
+        return fail("prepare_timeout")
     except CheckFailure as exc:
         return fail(**exc.diagnostic)
     except OSError as exc:
         return fail("prepare_error", errno=exc.errno)
     except (ValueError, TypeError, KeyError, tarfile.TarError, subprocess.SubprocessError):
         return fail("prepare_error")
-
-
-def prepare(sha, state):
-    summary = prepare_report(sha, state)
-    return finish(summary) if summary is not None else 0
 
 
 def probe_summary(sha, log, status):
@@ -383,8 +546,32 @@ def run_probe(sha, state):
         state.unlink(missing_ok=True)
 
 
+def prepare_evidence(pages):
+    """Last reported prepare step, not an inferred final verdict."""
+    jobs = [job for page in pages for job in page["jobs"] if job["name"] == "probe"]
+    if len(jobs) == 1:
+        steps = {step["name"]: step for step in jobs[0]["steps"]}
+        for name in reversed(PREPARE_STEPS):
+            step = steps.get(name)
+            if not step:
+                continue
+            status = step.get("status")
+            if status == "in_progress":
+                return {"step": name, "status": status, "conclusion": None}
+            if status == "completed" and step.get("started_at") and step.get("conclusion") != "skipped":
+                return {"step": name, "status": status, "conclusion": step.get("conclusion")}
+    return {"step": None, "status": "unknown", "conclusion": None}
+
+
 def main():
     command, = sys.argv[1:]
+    if command == "prepare-evidence":
+        try:
+            print(render(prepare_evidence(json.load(sys.stdin))))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            print("Expected attempt-specific Jobs API pages (gh api --paginate --slurp).", file=sys.stderr)
+            return 2
+        return 0
     sha = os.environ.get("GITHUB_SHA", "")
     eligible = scheduled(*(os.environ.get(name) for name in (
         "GITHUB_REPOSITORY", "GITHUB_REF", "GITHUB_EVENT_NAME", "GITHUB_RUN_ATTEMPT",
@@ -403,11 +590,13 @@ def main():
         output("present", str(present).lower())
         summary = credential_result(sha, present)
         return finish(summary) if summary else 0
-    state = Path(os.environ["RUNNER_TEMP"]) / "holon-acp-nightly-test"
-    if command == "prepare":
-        return prepare(sha, state)
+    directory = os.environ.get("ACP_NIGHTLY_PREPARE_DIR")
+    if command in ("download", "install", "toolchain", "build"):
+        return prepare(sha, command, Path(directory) if directory else None)
     if command == "probe":
-        return run_probe(sha, state)
+        if not directory:
+            return finish(report(sha, "probe_admission", model_calls=0))
+        return run_probe(sha, Path(directory) / "test")
     return 2
 
 

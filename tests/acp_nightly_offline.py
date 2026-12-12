@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Exercise the same entry points with local fixtures, without keys or network."""
 
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import errno
+import hashlib
 from io import StringIO
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -34,16 +37,17 @@ def tampered_summary(directory, sha=SHA):
     return nightly.integrity_failure(sha, tampered, EXPECTED_SHA512)
 
 
-def entrypoint(command, directory, **overrides):
+def entrypoint(command, directory, *, stdin=None, **overrides):
     destination = directory / "outputs"
     destination.write_text("")
     env = {
+        "PATH": "", "HOME": str(directory), "RUNNER_TEMP": str(directory),
         "GITHUB_SHA": SHA, "GITHUB_REPOSITORY": "holon-run/holon", "GITHUB_REF": "refs/heads/main",
         "GITHUB_EVENT_NAME": "schedule", "GITHUB_RUN_ATTEMPT": "1",
         "GITHUB_OUTPUT": str(destination), "ACP_NIGHTLY_HAS_BROAD_CREDENTIAL": "false", **overrides,
     }
     proc = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/acp_nightly.py"), command],
-                          env=env, capture_output=True, text=True, timeout=10)
+                          env=env, input=stdin, capture_output=True, text=True, timeout=10)
     assert not proc.stderr, "unexpected diagnostic"
     return proc.returncode, proc.stdout, destination.read_text()
 
@@ -61,47 +65,88 @@ def prepare_failures(directory):
     sudo.chmod(0o700)
     binary = directory / "antigravity"
     binary.write_bytes(b"fixture")
-    state = directory / "state"
+    package = directory / "fixture.tar.gz"
+    with tarfile.open(package, "w:gz") as archive:
+        archive.add(binary, arcname="antigravity")
+    digest = hashlib.sha512(package.read_bytes()).hexdigest()
     summary_file = directory / "step-summary"
     output = directory / "prepare-output"
     secret = "FAKE_NIGHTLY_SECRET_UNREDACTED"
 
-    def offline_curl(url, dest, timeout):
+    def offline_curl(url, dest, timeout, deadline):
+        assert 0 < timeout <= 120 and deadline > time.monotonic()
         if url == nightly.MANIFEST:
             raise OSError("manifest unavailable")
-        with tarfile.open(dest, "w:gz") as archive:
-            archive.add(binary, arcname="antigravity")
+        assert url == nightly.PACKAGE
+        dest.write_bytes(package.read_bytes())
 
-    def failed_prepare():
+    def failed_prepare(command="install", work=None):
         summary_file.write_text("")
-        with StringIO() as capture, redirect_stdout(capture):
-            assert nightly.prepare(SHA, state) == 1
-            line = capture.getvalue()
+        with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+            assert nightly.prepare(SHA, command, work) == 1
+        line = stdout.getvalue()
         assert line.count("\n") == 1 and len(line.encode()) < 2048
         summary = summary_file.read_text()
-        assert line in summary and secret not in line + summary
-        assert not state.exists() and not output.exists()
+        assert line in summary and secret not in line + summary + stderr.getvalue()
+        assert not output.exists()
+        if work:
+            assert not (work / "test").exists()
         result = json.loads(line)
         assert (result["verdict"], result["model_calls"]) == ("FAIL", 0)
         return result
 
     with ExitStack() as fixtures:
         fixtures.enter_context(patch.dict(os.environ, {
-            "PATH": str(fakebin), "GEMINI_API_KEY": secret,
+            "PATH": str(fakebin), "HOME": str(directory), "RUNNER_TEMP": str(directory),
+            "GEMINI_API_KEY": secret,
             "GITHUB_STEP_SUMMARY": str(summary_file), "GITHUB_OUTPUT": str(output),
         }, clear=True))
         fixtures.enter_context(patch.multiple(
             nightly.platform, system=lambda: "Linux", machine=lambda: "x86_64", libc_ver=lambda: ("glibc", ""),
         ))
         fixtures.enter_context(patch.object(nightly, "curl", side_effect=offline_curl))
-        fixtures.enter_context(patch.object(nightly, "verify_digest", return_value=True))
-        install_failure = failed_prepare()
+        with patch.object(nightly, "SHA512", "0" * 128):
+            rejected = failed_prepare("download")
+            assert rejected["stage"] == "sha512" and rejected["failure"] == {"kind": "checksum_mismatch"}
+        with patch.object(nightly, "SHA512", digest), redirect_stdout(StringIO()) as stdout, \
+                redirect_stderr(StringIO()) as stderr:
+            start = time.monotonic()
+            assert nightly.prepare(SHA, "download") == 0
+        assert not stdout.getvalue()
+        assert stderr.getvalue() == "Official manifest unavailable; keeping locked agy.\n"
+        work = Path(output.read_text().strip().removeprefix("directory="))
+        assert work.parent == directory and work.stat().st_mode & 0o777 == 0o700
+        deadline = float((work / "deadline").read_text())
+        assert start + 2700 <= deadline <= time.monotonic() + 2700
+        output.unlink()
+
+        install_failure = failed_prepare(work=work)
         assert install_failure["stage"] == "update_isolation"
         assert install_failure["failure"] == {
             "kind": "command_exit", "returncode": 23,
             "argv": ["sudo", "-n", "mkdir", "--", str(nightly.INSTALL)],
             "stderr_summary": "file_exists", "stderr_truncated": True,
         }
+
+        install_commands = ["mkdir", "chmod", "install", "mv"]
+        for index, name in enumerate(install_commands):
+            calls = []
+
+            def expired(command, *, timeout, **_kwargs):
+                assert command[:2] == ["sudo", "-n"] and timeout == 30
+                calls.append(command[2])
+                if command[2] == name:
+                    raise subprocess.TimeoutExpired(command, timeout)
+
+            with patch.object(nightly.subprocess, "run", side_effect=expired):
+                timeout_result = failed_prepare(work=work)
+            assert calls == install_commands[:index + 1]
+            assert timeout_result["stage"] == "update_isolation"
+            assert timeout_result["failure"] == {"kind": "command_timeout", "command": name}
+
+        with patch.object(nightly, "compiled_test") as build:
+            assert failed_prepare("build", work)["stage"] == "prepare_state"
+            build.assert_not_called()
 
         with patch.object(nightly, "stage_install"):
             with patch.object(nightly.os, "getuid", return_value=1000), \
@@ -111,7 +156,7 @@ def prepare_failures(directory):
                 assert problem == ("writable_by_runner", str(nightly.INSTALL.parent))
                 assert not nightly.installed()
             with patch.object(nightly, "isolation_problem", return_value=problem):
-                isolation_failure = failed_prepare()
+                isolation_failure = failed_prepare(work=work)
                 assert isolation_failure["stage"] == "update_isolation"
                 assert isolation_failure["failure"] == {
                     "kind": "isolation_assertion", "reason": "writable_by_runner", "path": str(nightly.INSTALL.parent),
@@ -120,7 +165,7 @@ def prepare_failures(directory):
         with patch.object(nightly, "stage_install"), patch.object(
             nightly, "isolation_problem", side_effect=FileNotFoundError(errno.ENOENT, secret, str(nightly.INSTALL / "agy")),
         ):
-            missing_path = failed_prepare()
+            missing_path = failed_prepare(work=work)
             assert missing_path["failure"] == {
                 "kind": "isolation_assertion", "reason": "path_check_failed",
                 "path": str(nightly.INSTALL / "agy"), "errno": errno.ENOENT,
@@ -128,20 +173,38 @@ def prepare_failures(directory):
 
         # A non-command exception must never interpolate the underlying message.
         with patch.object(nightly, "stage_install", side_effect=ValueError(secret)):
-            assert failed_prepare()["failure"] == {"kind": "prepare_error"}
+            assert failed_prepare(work=work)["failure"] == {"kind": "prepare_error"}
 
-        with ExitStack() as success, StringIO() as capture, redirect_stdout(capture):
-            output.write_text("")
-            success.enter_context(patch.object(nightly, "stage_install"))
-            success.enter_context(patch.object(nightly, "isolation_problem", return_value=None))
-            success.enter_context(patch.object(nightly, "compiled_test", return_value=binary))
-            success.enter_context(patch.object(nightly, "check", side_effect=[
-                SimpleNamespace(stdout=f"agy {nightly.PIN}\n".encode()), None,
-                SimpleNamespace(stdout=f"{nightly.TEST}: test\n".encode()),
-            ]))
-            assert nightly.prepare(SHA, state) == 0
-            assert capture.getvalue() == "Official manifest unavailable; keeping locked agy.\n"
-            assert output.read_text() == "ready=true\n" and state.read_text() == str(binary)
+        with patch.object(nightly, "stage_install"), patch.object(nightly, "isolation_problem", return_value=None), \
+                patch.object(nightly, "check", return_value=SimpleNamespace(stdout=f"agy {nightly.PIN}\n".encode())):
+            assert nightly.prepare(SHA, "install", work) == 0
+        assert not output.exists()
+
+        # Charge a simulated pause between steps against the original deadline.
+        with patch.object(nightly.time, "monotonic", return_value=deadline - 42), \
+                patch.object(nightly, "check") as check:
+            assert nightly.prepare(SHA, "toolchain", work) == 0
+            assert check.call_args.kwargs["timeout"] == 42
+        with patch.object(nightly.time, "monotonic", return_value=deadline + 1), \
+                patch.object(nightly, "check") as check:
+            assert failed_prepare("toolchain", work)["failure"] == {"kind": "prepare_timeout"}
+            check.assert_not_called()
+        assert float((work / "deadline").read_text()) == deadline
+
+        expected = f"{nightly.TEST}: test\n".encode()
+        with patch.object(nightly, "compiled_test", return_value=binary) as build:
+            for listing in (b"0 tests, 0 benchmarks\n", expected + expected, expected + b"other: test\n"):
+                with patch.object(nightly, "check", return_value=SimpleNamespace(stdout=listing)) as check:
+                    bad = failed_prepare("build", work)
+                    assert bad["stage"] == "test_discovery" and bad["failure"] == {"kind": "test_count_mismatch"}
+                    assert bad["agy_actual"] == nightly.PIN
+                    assert check.call_args.args[0][-3:] == ["--list", "--exact", nightly.TEST]
+            with patch.object(nightly, "check", side_effect=nightly.CheckFailure({"kind": "command_exit"})):
+                assert failed_prepare("build", work)["stage"] == "test_discovery"
+            with patch.object(nightly, "check", return_value=SimpleNamespace(stdout=expected)):
+                assert nightly.prepare(SHA, "build", work) == 0
+            build.assert_called_with(deadline)
+        assert output.read_text() == "ready=true\n" and (work / "test").read_text() == str(binary)
 
     def failed_check(command, **kwargs):
         try:
@@ -208,6 +271,144 @@ def installation_contract(directory):
         assert result.stdout == b"1\n--version\nargument with spaces\n"
 
 
+def build_contract(directory):
+    fakebin = directory / "bin"
+    cargo = fakebin / "cargo"
+    marker = "RAW_CARGO_SENTINEL"
+    binary = directory / f"{marker}-libtest"
+    artifact = json.dumps({
+        "reason": "compiler-artifact", "manifest_path": str(nightly.CRATE / "Cargo.toml"),
+        "target": {"kind": ["lib"]}, "profile": {"test": True}, "executable": str(binary),
+    })
+    irrelevant = json.dumps({"reason": "compiler-artifact", "manifest_path": marker})
+    assert nightly.HEARTBEAT_SECONDS == 60 and nightly.BUILD_SECONDS == 2400
+    interval = 0.1
+
+    def fake_cargo(body):
+        cargo.write_text(f"#!{sys.executable}\nimport os, sys, time\n{body}")
+        cargo.chmod(0o700)
+
+    def run(*, expected_failure=None, budget=3):
+        with patch.dict(os.environ, {"PATH": str(fakebin), "HOME": str(directory)}, clear=True), \
+                patch.object(nightly, "HEARTBEAT_SECONDS", interval), \
+                redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+            if expected_failure:
+                try:
+                    nightly.compiled_test(time.monotonic() + budget)
+                except nightly.CheckFailure as exc:
+                    assert exc.diagnostic["kind"] == expected_failure
+                    assert marker not in nightly.render(exc.diagnostic)
+                else:
+                    raise AssertionError("fixture build should fail")
+            else:
+                assert nightly.compiled_test(time.monotonic() + budget) == binary
+        assert not stdout.getvalue() and marker not in stderr.getvalue()
+        observed = []
+        for line in stderr.getvalue().splitlines():
+            match = re.fullmatch(r"acp-nightly build (start|heartbeat|end) (.+)", line)
+            assert match
+            numerics = json.loads(match[2])
+            assert {"elapsed_ms", "artifacts"} <= numerics.keys() <= {
+                "elapsed_ms", "artifacts", "free_disk_bytes", "available_memory_bytes",
+            }
+            assert all(type(v) is int and v >= 0 for v in numerics.values())
+            observed.append((match[1], numerics["elapsed_ms"], numerics["artifacts"]))
+        assert observed[0][0] == "start" and observed[0][2] == 0 and observed[-1][0] == "end"
+        assert all(event == "heartbeat" for event, _, _ in observed[1:-1])
+        heartbeats = [ms for _, ms, _ in observed[1:-1]]
+        assert all(after - before >= int(interval * 1000)
+                   for before, after in zip([0, *heartbeats], heartbeats))
+        return observed
+
+    # No output until completion; neither a parseable record nor a newline
+    # needs to arrive to get periodic heartbeat evidence.
+    fake_cargo(f"time.sleep(0.35)\nprint({artifact!r}, flush=True)\n")
+    silent = run()
+    assert len(silent) >= 4 and all(count == 0 for _, _, count in silent[:-1])
+    assert silent[-1][2] == 1
+
+    # Raw stdout/stderr and dynamic paths must remain private. Simulate an
+    # oversized line and an artifact split across separate pipe writes.
+    mid = len(artifact) // 2
+    fake_cargo(
+        f"print({marker!r}, file=sys.stderr, flush=True)\n"
+        f"print({marker!r} * {nightly.MAX_CARGO_RECORD // len(marker) + 2}, flush=True)\n"
+        f"print({irrelevant!r}, flush=True)\n"
+        f"print({artifact[:mid]!r}, end='', flush=True)\n"
+        f"time.sleep(0.35)\nprint({artifact[mid:]!r}, flush=True)\n"
+    )
+    noisy = run()
+    assert any(count == 1 for _, _, count in noisy[1:-1])
+    assert noisy[-1][2] == 2
+
+    for records in ((irrelevant,), (artifact, artifact)):
+        fake_cargo("".join(f"print({record!r})\n" for record in records))
+        run(expected_failure="libtest_count_mismatch")
+    fake_cargo(f"print({marker!r}, file=sys.stderr)\nsys.exit(1)\n")
+    run(expected_failure="command_exit")
+    fake_cargo("os.close(1)\ntime.sleep(3)\n")
+    with patch.object(nightly, "BUILD_SECONDS", 0.25):
+        stopped = run(expected_failure="command_timeout")
+        assert stopped[1][0] == "heartbeat"
+    run(expected_failure="command_timeout", budget=0.25)
+
+
+def workflow_contract(directory):
+    workflow = (ROOT / ".github/workflows/acp-nightly.yml").read_text()
+    gate, probe = re.split(r"^  (?:gate|probe):\n", workflow, flags=re.MULTILINE)[1:]
+    assert "permissions:\n  contents: read\n" in workflow
+    assert "github.repository == 'holon-run/holon' && github.ref == 'refs/heads/main'" in gate
+    assert "github.event_name == 'schedule' && github.run_attempt == '1'" in gate
+    assert "needs: gate" in probe and "timeout-minutes: 55" in probe
+    assert "environment: acp-nightly" in probe and "environment:" not in gate
+    assert ("if: github.event_name == 'schedule' && github.run_attempt == '1' "
+            "&& needs.gate.outputs.scheduled == 'true'") in probe
+    _, checkout, credential, *steps, smoke = probe.split("      - ")
+    assert "persist-credentials: false" in checkout
+    assert "id: credential" in credential and "acp_nightly.py credential" in credential
+    assert len(steps) == 4
+    for step, name, command in zip(steps, nightly.PREPARE_STEPS, ("download", "install", "toolchain", "build")):
+        assert step.startswith(f"name: {name}\n") and f"run: python3 scripts/acp_nightly.py {command}\n" in step
+        assert "continue-on-error" not in step and "always()" not in step
+        assert "timeout-minutes" not in step and "secret" not in step
+    assert "id: download" in steps[0] and "if: steps.credential.outputs.present == 'true'" in steps[0]
+    for step, step_id, condition in zip(steps[1:], ("install", "toolchain", "build"), (
+        "steps.download.outputs.directory != ''", "steps.install.outcome == 'success'",
+        "steps.toolchain.outcome == 'success'",
+    )):
+        assert f"id: {step_id}\n" in step and f"if: {condition}\n" in step
+        assert "ACP_NIGHTLY_PREPARE_DIR: ${{ steps.download.outputs.directory }}" in step
+    assert "if: success() && steps.build.outputs.ready == 'true'" in smoke
+    assert "timeout-minutes: 7" in smoke and "acp_nightly.py probe" in smoke
+    assert "ACP_NIGHTLY_PREPARE_DIR: ${{ steps.download.outputs.directory }}" in smoke
+    assert "          GEMINI_API_KEY: ${{ secrets.ACP_NIGHTLY_GEMINI_API_KEY }}" in smoke
+    assert workflow.count("          GEMINI_API_KEY:") == 1
+    assert workflow.count("secrets.ACP_NIGHTLY_GEMINI_API_KEY != ''") == 2
+    assert workflow.count("secrets.ACP_NIGHTLY_GEMINI_API_KEY") == 3
+
+    jobs = Path(__file__).with_name("fixtures") / "acp_nightly/jobs.json"
+    pages = json.loads(jobs.read_text())
+    status, stdout, output = entrypoint("prepare-evidence", directory, stdin=json.dumps(pages))
+    assert (status, output) == (0, "")
+    assert json.loads(stdout) == {
+        "step": "Install and check the isolated agy version",
+        "status": "in_progress", "conclusion": None,
+    }
+    job = pages[1]["jobs"][0]
+    started_at = job["steps"][3].pop("started_at")
+    assert nightly.prepare_evidence(pages) == json.loads(stdout)
+    job["steps"][3].update(status="completed", conclusion="failure", started_at=started_at)
+    assert nightly.prepare_evidence(pages) == {
+        "step": "Install and check the isolated agy version",
+        "status": "completed", "conclusion": "failure",
+    }
+    unknown = {"step": None, "status": "unknown", "conclusion": None}
+    for step in job["steps"][2:]:
+        step.update(status="queued", started_at=None, conclusion=None)
+    assert nightly.prepare_evidence(pages) == unknown
+    assert nightly.prepare_evidence([pages[0]]) == unknown
+
+
 def exercise(directory):
     installation_contract(directory)
     print("protected install path and no-new-privs launcher: OK")
@@ -235,7 +436,8 @@ def exercise(directory):
         status, stdout, output = entrypoint("gate", directory, **{k: v})
         denied = json.loads(stdout)
         assert (status, output, denied["verdict"], denied["model_calls"]) == (1, "", "FAIL", 0)
-        assert entrypoint("probe", directory, **{k: v}) == (status, stdout, output)
+        for command in ("download", "install", "toolchain", "build", "probe"):
+            assert entrypoint(command, directory, **{k: v}) == (status, stdout, output)
     print("manual, rerun, non-main, fork: FAIL; model_calls=0")
     assert nightly.integrity_failure(SHA, FIXTURE, EXPECTED_SHA512) is None
     print("fixture SHA-512: match")
@@ -262,7 +464,11 @@ def exercise(directory):
     assert all(set(failure) == set(good) for failure in (*failures, bad))
     assert all(summary["failure"] is None for summary in (good, skip, auth, bad))
     print("missing, duplicate or zero-test report: FAIL; summary redaction: OK")
-    print("prepare installation and isolation failure diagnostics: OK")
+    print("prepare: checksum rejection, four install timeouts, shared budget and exact discovery: OK")
+    build_contract(directory)
+    print("build: safe silent/noisy heartbeats, single libtest selection and both deadlines: OK")
+    workflow_contract(directory)
+    print("workflow guards, credential boundary and Jobs API stage evidence without logs: OK")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 ---
 title: RFC: Command Task Output Safety
 date: 2026-09-15
-updated: 2026-12-01
+updated: 2026-12-13
 status: accepted
 issue:
   - 2984
@@ -34,6 +34,12 @@ default policy is:
 
 - `8 MiB` combined retained bytes;
 - `64 MiB` combined emitted-byte execution quota.
+
+`holon-system` reads each pipe, incrementally decodes text, and retains raw
+bytes for the combined artifact. When a foreground command becomes a managed
+task, its pending raw buffer is transferred to the file once. Runtime keeps
+the preview, counts emitted bytes, enforces the execution quota, and owns
+cancellation and terminal settlement.
 
 Before truncation, stdout and stderr chunks are appended in collection order.
 After the retention limit is reached, the runtime continues draining both

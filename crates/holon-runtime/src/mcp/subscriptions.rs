@@ -2,9 +2,10 @@
 //! `_meta["io.holon.inbox"]` wake-gate normalization, and auto-retirement.
 
 use super::{
-    credentials::build_connect_options, load_effective_mcp_config, ActiveWorker,
+    credentials::build_connect_options, diagnosis, load_effective_mcp_config, ActiveWorker,
     McpDeliveryPreference, McpHostError, McpSubscriptionAddRequest, McpSubscriptionAddResult,
-    McpSubscriptionRemoveResult, McpSubscriptionSummary, PersistedMcpSubscriptionConfig,
+    McpSubscriptionDiagnosticItem, McpSubscriptionRemoveResult, McpSubscriptionSummary,
+    PersistedMcpSubscriptionConfig,
 };
 use crate::host::RuntimeHost;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -14,8 +15,8 @@ use holon_config::{
 };
 use holon_inbox::{
     mcp_subscription_binding_id, BatchProgress, BindingKind, BindingScope, BindingStatus,
-    InboxBinding, InboxError, IncomingEvent, IncomingPayload, McpSubscriptionOptions, NotifyPolicy,
-    Receipt, WakeClass,
+    InboxBinding, InboxError, IncomingEvent, IncomingPayload, McpSubscriptionFailureKind,
+    McpSubscriptionOptions, NotifyPolicy, Receipt, WakeClass,
 };
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeMap, time::Duration};
@@ -31,6 +32,7 @@ const MAX_BURST_POLL_PAGES: usize = 8;
 const DEFAULT_POLL_MAX_EVENTS: u64 = 100;
 const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(60);
+const GET_UPDATES_CONFLICT: &str = "GET_UPDATES_CONFLICT";
 const STREAM_AUTHORIZATION_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_SUMMARY_CHARS: usize = 240;
 const MAX_LABEL_CHARS: usize = 128;
@@ -186,6 +188,29 @@ pub(crate) async fn subscription_status(
         )));
     };
     Ok(summary_from_binding(binding))
+}
+
+pub(crate) async fn diagnostics(
+    host: &RuntimeHost,
+    agent_id: &str,
+    binding_id: Option<&str>,
+) -> Result<Vec<McpSubscriptionDiagnosticItem>, McpHostError> {
+    let owner = agent_id.to_string();
+    let id = binding_id.map(str::to_owned);
+    let rows = host
+        .with_inbox(move |store| store.mcp_subscription_diagnostic_rows(&owner, id.as_deref()))
+        .await
+        .map_err(McpHostError::Storage)?;
+    if let Some(binding_id) = binding_id.filter(|_| rows.is_empty()) {
+        return Err(McpHostError::SubscriptionNotFound(format!(
+            "subscription '{binding_id}' not found"
+        )));
+    }
+    let connectors = load_effective_mcp_config(host).ok();
+    Ok(rows
+        .into_iter()
+        .map(|row| diagnosis::summarize(row, connectors.as_ref()))
+        .collect())
 }
 
 /// Fence `inbox_bindings.generation` and cancel armed `WaitClaim`s **before**
@@ -370,6 +395,7 @@ async fn run_subscription_worker(
                 &binding_id,
                 generation,
                 "invalid MCP subscription config",
+                Some(McpSubscriptionFailureKind::InvalidConfiguration),
             )
             .await;
             return;
@@ -393,6 +419,7 @@ async fn run_poll_worker(
 ) {
     let mut client: Option<McpClient> = None;
     let mut backoff = INITIAL_RETRY_BACKOFF;
+    let mut conflict_backoff = PollConflictBackoff::default();
 
     loop {
         if cancel.is_cancelled() {
@@ -463,6 +490,7 @@ async fn run_poll_worker(
                         &binding_id,
                         generation,
                         &summary,
+                        diagnosis::host_failure(&err, &transport_kind),
                     )
                     .await;
                     if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
@@ -488,6 +516,7 @@ async fn run_poll_worker(
                         &binding_id,
                         generation,
                         &summary,
+                        diagnosis::client_failure(&err, &transport_kind),
                     )
                     .await;
                     if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
@@ -566,6 +595,7 @@ async fn run_poll_worker(
                     match commit_res {
                         Ok(outcome) => {
                             backoff = INITIAL_RETRY_BACKOFF;
+                            conflict_backoff = PollConflictBackoff::default();
                             if page.cursor.as_deref() != Some("") {
                                 cursor = page.cursor;
                             }
@@ -602,7 +632,23 @@ async fn run_poll_worker(
                         }
                     }
                 }
+                Err(err) if transport_kind == "stdio" && is_get_updates_conflict(&err) => {
+                    record_health_degraded(
+                        &host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        &stdio_poll_error_summary("events/poll", &err),
+                        Some(McpSubscriptionFailureKind::UpstreamConflict),
+                    )
+                    .await;
+                    next_delay = conflict_backoff
+                        .next_delay(min_poll_ms, uuid::Uuid::new_v4().as_u128() as u32);
+                    // This is a plugin response on a healthy transport, not a page or disconnect.
+                    break;
+                }
                 Err(err) => {
+                    conflict_backoff = PollConflictBackoff::default();
                     let summary = if transport_kind == "stdio" {
                         stdio_poll_error_summary("events/poll", &err)
                     } else {
@@ -614,6 +660,7 @@ async fn run_poll_worker(
                         &binding_id,
                         generation,
                         &summary,
+                        diagnosis::client_failure(&err, &transport_kind),
                     )
                     .await;
                     failed_transport = true;
@@ -643,11 +690,96 @@ async fn run_poll_worker(
     debug!(binding_id = %binding_id, generation, "MCP poll worker exited");
 }
 
+fn is_get_updates_conflict(error: &McpError) -> bool {
+    error.json_rpc_code() == Some(-32000)
+        && error.remote_category(&[GET_UPDATES_CONFLICT]) == Some(GET_UPDATES_CONFLICT)
+}
+
+#[derive(Default)]
+struct PollConflictBackoff(u32);
+
+impl PollConflictBackoff {
+    fn next_delay(&mut self, min_poll_ms: u64, sample: u32) -> Duration {
+        self.0 = self.0.saturating_add(1);
+        let base_ms = min_poll_ms.max(1_000);
+        let cap_ms = base_ms.max(60_000);
+        let upper_ms = base_ms
+            .saturating_mul(2u64.saturating_pow(self.0))
+            .min(cap_ms);
+        // Scale uniform random bits to the inclusive interval (width at most 59,001 ms).
+        let offset_ms = (u64::from(sample) * (upper_ms - base_ms + 1)) >> u32::BITS;
+        Duration::from_millis(base_ms + offset_ms)
+    }
+}
+
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+mod poll_conflict_tests {
+    use super::*;
+
+    #[test]
+    fn jitter_respects_floor_growth_and_saturation() {
+        let mut low = PollConflictBackoff::default();
+        let mut high = PollConflictBackoff::default();
+        for upper in [2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000] {
+            assert_eq!(low.next_delay(100, 0), Duration::from_secs(1));
+            assert_eq!(high.next_delay(100, u32::MAX), Duration::from_millis(upper));
+        }
+        assert_eq!(
+            PollConflictBackoff::default().next_delay(3_000, u32::MAX),
+            Duration::from_secs(6)
+        );
+        for (min, expected) in [(0, 60_000), (90_000, 90_000), (u64::MAX, u64::MAX)] {
+            let mut saturated = PollConflictBackoff(u32::MAX);
+            assert_eq!(
+                saturated.next_delay(min, u32::MAX),
+                Duration::from_millis(expected)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cooldown_is_independent_cancellable_and_resettable() {
+        use futures_util::poll;
+        use std::{pin::pin, task::Poll};
+        use tokio::time::advance;
+
+        let cancel = CancellationToken::new();
+        let mut conflict = PollConflictBackoff::default();
+        let mut first = pin!(sleep_or_cancel(
+            conflict.next_delay(100, u32::MAX),
+            None,
+            &cancel
+        ));
+        let mut other = pin!(sleep_or_cancel(Duration::from_secs(1), None, &cancel));
+        assert!(poll!(first.as_mut()).is_pending());
+        assert!(poll!(other.as_mut()).is_pending());
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(poll!(other.as_mut()), Poll::Ready(false));
+        assert!(poll!(first.as_mut()).is_pending());
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(poll!(first.as_mut()), Poll::Ready(false));
+
+        let mut retry = pin!(sleep_or_cancel(
+            conflict.next_delay(100, u32::MAX),
+            None,
+            &cancel
+        ));
+        assert!(poll!(retry.as_mut()).is_pending());
+        advance(Duration::from_secs(2)).await;
+        assert!(poll!(retry.as_mut()).is_pending());
+        cancel.cancel();
+        assert_eq!(poll!(retry.as_mut()), Poll::Ready(true));
+
+        // The worker discards the streak after committing a successful page.
+        conflict = PollConflictBackoff::default();
+        assert_eq!(conflict.next_delay(100, u32::MAX), Duration::from_secs(2));
+    }
+}
+
 // Do not format the underlying error on the stdio poll path. Only known
 // categories, fixed operation names, and a numeric JSON-RPC code are safe here.
 fn stdio_poll_error_summary(operation: &'static str, error: &McpError) -> String {
-    const GET_UPDATES_CONFLICT: &str = "GET_UPDATES_CONFLICT";
-    const AUTHENTICATION_FAILED: &str = "AUTHENTICATION_FAILED";
+    use diagnosis::AUTHENTICATION_FAILED;
     if let Some(code) = error.json_rpc_code() {
         // These are diagnostic hints, not observed HTTP transport statuses.
         let cause = match error.remote_category(&[GET_UPDATES_CONFLICT, AUTHENTICATION_FAILED]) {
@@ -743,6 +875,7 @@ async fn run_stream_worker(
                     &binding_id,
                     generation,
                     &err.to_string(),
+                    diagnosis::host_failure(&err, &transport_kind),
                 )
                 .await;
                 if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
@@ -762,6 +895,7 @@ async fn run_stream_worker(
                     &binding_id,
                     generation,
                     &err.to_string(),
+                    diagnosis::client_failure(&err, &transport_kind),
                 )
                 .await;
                 if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
@@ -786,6 +920,7 @@ async fn run_stream_worker(
                     &binding_id,
                     generation,
                     &err.to_string(),
+                    diagnosis::client_failure(&err, &transport_kind),
                 )
                 .await;
                 if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
@@ -972,8 +1107,15 @@ async fn run_stream_worker(
                 }
                 Some(EventStreamMessage::Error { code, .. }) => {
                     let msg = format!("MCP stream occurrence error (code: {code})");
-                    record_health_degraded(&host, &owner_agent_id, &binding_id, generation, &msg)
-                        .await;
+                    record_health_degraded(
+                        &host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        &msg,
+                        None,
+                    )
+                    .await;
                 }
                 Some(EventStreamMessage::Terminated) | None => {
                     break;
@@ -1061,6 +1203,7 @@ async fn check_worker_authorization(
                 binding_id,
                 generation,
                 AUTHORIZATION_UNAVAILABLE,
+                None,
             )
             .await;
             Err(CommitError::Retryable)
@@ -1197,6 +1340,7 @@ async fn commit_mcp_items(
                     binding_id,
                     generation,
                     "MCP inbox batch commit failed",
+                    None,
                 )
                 .await;
                 Err(CommitError::Retryable)
@@ -1334,6 +1478,7 @@ async fn record_health_degraded(
     binding_id: &str,
     generation: u64,
     error_message: &str,
+    evidence: Option<McpSubscriptionFailureKind>,
 ) {
     let owner = owner_agent_id.to_string();
     let bid = binding_id.to_string();
@@ -1345,7 +1490,7 @@ async fn record_health_degraded(
                 binding_id: &bid,
                 generation,
             };
-            store.set_binding_health(scope, BindingStatus::Degraded, Some(&sanitized), Utc::now())
+            store.set_mcp_subscription_failure(scope, &sanitized, evidence, Utc::now())
         })
         .await;
 }

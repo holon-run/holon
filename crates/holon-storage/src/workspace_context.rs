@@ -196,6 +196,35 @@ pub fn decode_workspace_entry_payload(payload: &str) -> Result<WorkspaceEntry> {
     serde_json::from_str(payload).context("decoding workspace entry payload from runtime db")
 }
 
+/// Load referenced registry entries on a caller's read view, without consulting
+/// the workspace publication or loading unrelated execution roots.
+pub fn workspace_entries_for_ids(
+    connection: &Connection,
+    ids: &std::collections::BTreeSet<&str>,
+) -> Result<BTreeMap<String, WorkspaceEntry>> {
+    let mut entries = BTreeMap::new();
+    if ids.is_empty() {
+        return Ok(entries);
+    }
+    let ids_json = serde_json::to_string(ids)?;
+    let mut statement = connection.prepare(
+        "SELECT workspace_id, payload_json FROM workspace_entries
+         WHERE workspace_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let mut rows = statement.query([ids_json])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let entry = decode_workspace_entry_payload(row.get_ref(1)?.as_str()?)
+            .with_context(|| format!("unreadable roster workspace {id}"))?;
+        ensure!(
+            entry.workspace_id == id,
+            "roster workspace projection mismatch for {id}"
+        );
+        entries.insert(id, entry);
+    }
+    Ok(entries)
+}
+
 pub fn decode_execution_root_entry_payload(payload: &str) -> Result<ExecutionRootEntry> {
     serde_json::from_str(payload).context("decoding execution root entry payload from runtime db")
 }

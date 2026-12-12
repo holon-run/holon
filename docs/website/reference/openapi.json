@@ -15172,6 +15172,195 @@
         "title": "InboxMcpSubscriptionAddResponse",
         "type": "object"
       },
+      "InboxMcpSubscriptionDiagnosticListResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "properties": {
+                "binding_id": {
+                  "type": "string"
+                },
+                "diagnosis": {
+                  "properties": {
+                    "automatic_recovery": {
+                      "enum": [
+                        "not_needed",
+                        "possible",
+                        "not_possible",
+                        "unknown"
+                      ],
+                      "type": "string"
+                    },
+                    "next_step": {
+                      "type": "string"
+                    },
+                    "reason_code": {
+                      "enum": [
+                        "healthy",
+                        "opening",
+                        "invalid_configuration",
+                        "missing_reference",
+                        "credentials_unavailable",
+                        "temporary_network_failure",
+                        "upstream_conflict",
+                        "unknown"
+                      ],
+                      "type": "string"
+                    },
+                    "rebuild_guidance": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "reason_code",
+                    "automatic_recovery",
+                    "next_step"
+                  ],
+                  "type": "object"
+                },
+                "gap_detected": {
+                  "type": "boolean"
+                },
+                "generation": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "has_checkpoint": {
+                  "type": "boolean"
+                },
+                "status": {
+                  "enum": [
+                    "opening",
+                    "active",
+                    "paused",
+                    "revoked",
+                    "degraded"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "binding_id",
+                "generation",
+                "status",
+                "has_checkpoint",
+                "gap_detected",
+                "diagnosis"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "agent_id",
+          "items"
+        ],
+        "title": "InboxMcpSubscriptionDiagnosticListResponse",
+        "type": "object"
+      },
+      "InboxMcpSubscriptionDiagnosticStatusResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "subscription": {
+            "properties": {
+              "binding_id": {
+                "type": "string"
+              },
+              "diagnosis": {
+                "properties": {
+                  "automatic_recovery": {
+                    "enum": [
+                      "not_needed",
+                      "possible",
+                      "not_possible",
+                      "unknown"
+                    ],
+                    "type": "string"
+                  },
+                  "next_step": {
+                    "type": "string"
+                  },
+                  "reason_code": {
+                    "enum": [
+                      "healthy",
+                      "opening",
+                      "invalid_configuration",
+                      "missing_reference",
+                      "credentials_unavailable",
+                      "temporary_network_failure",
+                      "upstream_conflict",
+                      "unknown"
+                    ],
+                    "type": "string"
+                  },
+                  "rebuild_guidance": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "reason_code",
+                  "automatic_recovery",
+                  "next_step"
+                ],
+                "type": "object"
+              },
+              "gap_detected": {
+                "type": "boolean"
+              },
+              "generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "has_checkpoint": {
+                "type": "boolean"
+              },
+              "status": {
+                "enum": [
+                  "opening",
+                  "active",
+                  "paused",
+                  "revoked",
+                  "degraded"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "binding_id",
+              "generation",
+              "status",
+              "has_checkpoint",
+              "gap_detected",
+              "diagnosis"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "ok",
+          "subscription"
+        ],
+        "title": "InboxMcpSubscriptionDiagnosticStatusResponse",
+        "type": "object"
+      },
       "InboxMcpSubscriptionListResponse": {
         "properties": {
           "agent_id": {
@@ -17341,6 +17530,108 @@
             ],
             "type": "object"
           },
+          "projection_snapshot": {
+            "default": {
+              "assembly": {
+                "avg_ms": 0.0,
+                "count": 0,
+                "max_ms": 0,
+                "name": "",
+                "p50_ms": 0,
+                "p95_ms": 0,
+                "p99_ms": 0,
+                "total_ms": 0
+              },
+              "failures": 0,
+              "member_rows": 0
+            },
+            "properties": {
+              "assembly": {
+                "properties": {
+                  "avg_bytes": {
+                    "format": "double",
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "avg_ms": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "count": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "max_ms": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "p50_ms": {
+                    "default": 0,
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "p95_ms": {
+                    "default": 0,
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "p99_ms": {
+                    "default": 0,
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "total_bytes": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "total_ms": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "name",
+                  "count",
+                  "total_ms",
+                  "max_ms",
+                  "avg_ms"
+                ],
+                "type": "object"
+              },
+              "failures": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "member_rows": {
+                "description": "Total members in successfully assembled snapshots.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "assembly",
+              "member_rows",
+              "failures"
+            ],
+            "type": "object"
+          },
           "projections": {
             "items": {
               "properties": {
@@ -17790,6 +18081,108 @@
               "type": "object"
             },
             "type": "array"
+          },
+          "roster_snapshot": {
+            "default": {
+              "assembly": {
+                "avg_ms": 0.0,
+                "count": 0,
+                "max_ms": 0,
+                "name": "",
+                "p50_ms": 0,
+                "p95_ms": 0,
+                "p99_ms": 0,
+                "total_ms": 0
+              },
+              "failures": 0,
+              "member_rows": 0
+            },
+            "properties": {
+              "assembly": {
+                "properties": {
+                  "avg_bytes": {
+                    "format": "double",
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "avg_ms": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "count": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "max_ms": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "p50_ms": {
+                    "default": 0,
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "p95_ms": {
+                    "default": 0,
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "p99_ms": {
+                    "default": 0,
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "total_bytes": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "total_ms": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "name",
+                  "count",
+                  "total_ms",
+                  "max_ms",
+                  "avg_ms"
+                ],
+                "type": "object"
+              },
+              "failures": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "member_rows": {
+                "description": "Total members in successfully assembled snapshots.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "assembly",
+              "member_rows",
+              "failures"
+            ],
+            "type": "object"
           },
           "runtime_db_wal": {
             "default": {
@@ -32464,6 +32857,17 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Use diagnosis for read-only health evidence and recovery guidance without subscription arguments, checkpoint tokens, or worker error messages. Omit for the original subscription representation.",
+            "in": "query",
+            "name": "view",
+            "schema": {
+              "enum": [
+                "diagnosis"
+              ],
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -32471,7 +32875,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/InboxMcpSubscriptionListResponse"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/InboxMcpSubscriptionListResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InboxMcpSubscriptionDiagnosticListResponse"
+                    }
+                  ]
                 }
               }
             },
@@ -32662,6 +33073,17 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Use diagnosis for read-only health evidence and recovery guidance without subscription arguments, checkpoint tokens, or worker error messages. Omit for the original subscription representation.",
+            "in": "query",
+            "name": "view",
+            "schema": {
+              "enum": [
+                "diagnosis"
+              ],
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -32669,7 +33091,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/InboxMcpSubscriptionStatusResponse"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/InboxMcpSubscriptionStatusResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InboxMcpSubscriptionDiagnosticStatusResponse"
+                    }
+                  ]
                 }
               }
             },

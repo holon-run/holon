@@ -7819,6 +7819,49 @@ export interface components {
             /** @enum {string} */
             status: "opening" | "active" | "paused" | "revoked" | "degraded";
         };
+        /** InboxMcpSubscriptionDiagnosticListResponse */
+        InboxMcpSubscriptionDiagnosticListResponse: {
+            agent_id: string;
+            items: {
+                binding_id: string;
+                diagnosis: {
+                    /** @enum {string} */
+                    automatic_recovery: "not_needed" | "possible" | "not_possible" | "unknown";
+                    next_step: string;
+                    /** @enum {string} */
+                    reason_code: "healthy" | "opening" | "invalid_configuration" | "missing_reference" | "credentials_unavailable" | "temporary_network_failure" | "upstream_conflict" | "unknown";
+                    rebuild_guidance?: string | null;
+                };
+                gap_detected: boolean;
+                /** Format: uint64 */
+                generation: number;
+                has_checkpoint: boolean;
+                /** @enum {string} */
+                status: "opening" | "active" | "paused" | "revoked" | "degraded";
+            }[];
+            ok: boolean;
+        };
+        /** InboxMcpSubscriptionDiagnosticStatusResponse */
+        InboxMcpSubscriptionDiagnosticStatusResponse: {
+            ok: boolean;
+            subscription: {
+                binding_id: string;
+                diagnosis: {
+                    /** @enum {string} */
+                    automatic_recovery: "not_needed" | "possible" | "not_possible" | "unknown";
+                    next_step: string;
+                    /** @enum {string} */
+                    reason_code: "healthy" | "opening" | "invalid_configuration" | "missing_reference" | "credentials_unavailable" | "temporary_network_failure" | "upstream_conflict" | "unknown";
+                    rebuild_guidance?: string | null;
+                };
+                gap_detected: boolean;
+                /** Format: uint64 */
+                generation: number;
+                has_checkpoint: boolean;
+                /** @enum {string} */
+                status: "opening" | "active" | "paused" | "revoked" | "degraded";
+            };
+        };
         /** InboxMcpSubscriptionListResponse */
         InboxMcpSubscriptionListResponse: {
             agent_id: string;
@@ -8544,6 +8587,61 @@ export interface components {
                 /** Format: uint64 */
                 stale_served: number;
             };
+            /**
+             * @default {
+             *       "assembly": {
+             *         "avg_ms": 0,
+             *         "count": 0,
+             *         "max_ms": 0,
+             *         "name": "",
+             *         "p50_ms": 0,
+             *         "p95_ms": 0,
+             *         "p99_ms": 0,
+             *         "total_ms": 0
+             *       },
+             *       "failures": 0,
+             *       "member_rows": 0
+             *     }
+             */
+            projection_snapshot: {
+                assembly: {
+                    /** Format: double */
+                    avg_bytes?: number | null;
+                    /** Format: double */
+                    avg_ms: number;
+                    /** Format: uint64 */
+                    count: number;
+                    /** Format: uint64 */
+                    max_ms: number;
+                    name: string;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p50_ms: number;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p95_ms: number;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p99_ms: number;
+                    /** Format: uint64 */
+                    total_bytes?: number | null;
+                    /** Format: uint64 */
+                    total_ms: number;
+                };
+                /** Format: uint64 */
+                failures: number;
+                /**
+                 * Format: uint64
+                 * @description Total members in successfully assembled snapshots.
+                 */
+                member_rows: number;
+            };
             projections: {
                 /** Format: double */
                 avg_bytes?: number | null;
@@ -8760,6 +8858,61 @@ export interface components {
                  */
                 waiting: number;
             }[];
+            /**
+             * @default {
+             *       "assembly": {
+             *         "avg_ms": 0,
+             *         "count": 0,
+             *         "max_ms": 0,
+             *         "name": "",
+             *         "p50_ms": 0,
+             *         "p95_ms": 0,
+             *         "p99_ms": 0,
+             *         "total_ms": 0
+             *       },
+             *       "failures": 0,
+             *       "member_rows": 0
+             *     }
+             */
+            roster_snapshot: {
+                assembly: {
+                    /** Format: double */
+                    avg_bytes?: number | null;
+                    /** Format: double */
+                    avg_ms: number;
+                    /** Format: uint64 */
+                    count: number;
+                    /** Format: uint64 */
+                    max_ms: number;
+                    name: string;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p50_ms: number;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p95_ms: number;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p99_ms: number;
+                    /** Format: uint64 */
+                    total_bytes?: number | null;
+                    /** Format: uint64 */
+                    total_ms: number;
+                };
+                /** Format: uint64 */
+                failures: number;
+                /**
+                 * Format: uint64
+                 * @description Total members in successfully assembled snapshots.
+                 */
+                member_rows: number;
+            };
             /**
              * @default {
              *       "busy": false,
@@ -14971,7 +15124,10 @@ export interface operations {
     };
     listInboxSubscriptions: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Use diagnosis for read-only health evidence and recovery guidance without subscription arguments, checkpoint tokens, or worker error messages. Omit for the original subscription representation. */
+                view?: "diagnosis";
+            };
             header?: never;
             path: {
                 /** @description Agent id. */
@@ -14987,7 +15143,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["InboxMcpSubscriptionListResponse"];
+                    "application/json": components["schemas"]["InboxMcpSubscriptionListResponse"] | components["schemas"]["InboxMcpSubscriptionDiagnosticListResponse"];
                 };
             };
             /** @description Client error JSON response. */
@@ -15057,7 +15213,10 @@ export interface operations {
     };
     getInboxSubscriptionStatus: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Use diagnosis for read-only health evidence and recovery guidance without subscription arguments, checkpoint tokens, or worker error messages. Omit for the original subscription representation. */
+                view?: "diagnosis";
+            };
             header?: never;
             path: {
                 /** @description Agent id. */
@@ -15075,7 +15234,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["InboxMcpSubscriptionStatusResponse"];
+                    "application/json": components["schemas"]["InboxMcpSubscriptionStatusResponse"] | components["schemas"]["InboxMcpSubscriptionDiagnosticStatusResponse"];
                 };
             };
             /** @description Client error JSON response. */

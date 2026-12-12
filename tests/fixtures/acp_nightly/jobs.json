@@ -1,0 +1,32 @@
+[
+  {
+    "total_count": 2,
+    "jobs": [
+      {
+        "name": "gate",
+        "status": "completed",
+        "conclusion": "success",
+        "steps": []
+      }
+    ]
+  },
+  {
+    "total_count": 2,
+    "jobs": [
+      {
+        "name": "probe",
+        "status": "completed",
+        "conclusion": "failure",
+        "steps": [
+          {"name": "Check out repository", "number": 2, "status": "completed", "conclusion": "success", "started_at": "2026-01-01T00:00:00Z"},
+          {"name": "Check credential presence", "number": 3, "status": "completed", "conclusion": "success", "started_at": "2026-01-01T00:00:01Z"},
+          {"name": "Download and verify the locked agy package", "number": 4, "status": "completed", "conclusion": "success", "started_at": "2026-01-01T00:00:02Z"},
+          {"name": "Install and check the isolated agy version", "number": 5, "status": "in_progress", "conclusion": null, "started_at": "2026-01-01T00:00:05Z"},
+          {"name": "Prepare the Rust toolchain", "number": 6, "status": "queued", "conclusion": null, "started_at": null},
+          {"name": "Build and discover the exact ACP smoke test", "number": 7, "status": "completed", "conclusion": "skipped", "started_at": "2026-01-01T00:55:00Z"},
+          {"name": "Run existing ACP smoke test once", "number": 8, "status": "completed", "conclusion": "skipped", "started_at": "2026-01-01T00:55:00Z"}
+        ]
+      }
+    ]
+  }
+]

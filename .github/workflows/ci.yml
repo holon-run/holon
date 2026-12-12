@@ -62,6 +62,7 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/ci.yml"
+      - ".github/workflows/acp-nightly.yml"
       - "scripts/acp_nightly.py"
       - ".dockerignore"
       - "Cargo.toml"
@@ -221,6 +222,7 @@ jobs:
               - 'scripts/test-install.sh'
             acp_nightly:
               - '.github/workflows/ci.yml'
+              - '.github/workflows/acp-nightly.yml'
               - 'scripts/acp_nightly.py'
               - 'tests/acp_nightly_offline.py'
               - 'tests/fixtures/acp_nightly/**'

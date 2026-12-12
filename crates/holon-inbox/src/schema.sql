@@ -36,6 +36,7 @@ CREATE TABLE inbox_bindings (
     remote_checkpoint  TEXT,
     gap_detected       INTEGER NOT NULL DEFAULT 0,
     last_error         TEXT,
+    mcp_failure_kind   TEXT, -- allowlisted evidence, not the last_error message
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL
 );

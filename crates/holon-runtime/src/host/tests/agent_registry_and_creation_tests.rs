@@ -415,6 +415,142 @@ fn append_public_identity(host: &RuntimeHost, agent_id: &str) -> AgentIdentityRe
 }
 
 #[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn cold_roster_uses_one_reader_and_does_not_decode_terminal_work() -> Result<()> {
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let mut writer = rusqlite::Connection::open(db.path())?;
+    for (start, end) in [(0, 30), (30, 100)] {
+        for index in start..end {
+            let id = format!("roster-member-{index:03}");
+            append_public_identity(&host, &id);
+            let mut state = AgentState::new(id);
+            state.status = AgentStatus::Asleep;
+            db.agent_states().upsert_for_fixture(&state)?;
+        }
+        let fixture = writer.transaction()?;
+        for index in start..end {
+            let id = format!("roster-member-{index:03}");
+            let terminal = crate::types::WorkItemRecord::new(
+                &id,
+                "history",
+                crate::types::WorkItemState::Completed,
+            );
+            fixture.execute(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 101)
+                 INSERT INTO work_items (
+                    work_item_id, agent_id, state, objective, revision, created_at, updated_at, payload_json
+                 ) SELECT ?1 || '-' || i, ?1, 'completed', 'history', 1,
+                      '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
+                      json_set(?2, '$.id', ?1 || '-' || i)
+                   FROM n",
+                rusqlite::params![id, serde_json::to_string(&terminal)?],
+            )?;
+        }
+        fixture.commit()?;
+        let scoped = db.with_read_scope(crate::runtime_db::RuntimeDbReadScope::new(
+            std::time::Instant::now() + Duration::from_secs(30),
+        ));
+        let before = scoped.reader_pool_stats_for_tests().checkout_attempts;
+        let snapshot = host.agent_roster_snapshot_scoped(&scoped)?;
+        assert_eq!(
+            snapshot
+                .agents
+                .iter()
+                .filter(|entry| entry.agent.identity.agent_id.starts_with("roster-member-"))
+                .count(),
+            end
+        );
+        assert_eq!(scoped.reader_pool_stats_for_tests().checkout_attempts - before, 1);
+        let before = db.reader_pool_stats_for_tests().checkout_attempts;
+        // Compare with the previous per-member posture path, not wall time.
+        for entry in snapshot
+            .agents
+            .iter()
+            .filter(|entry| entry.agent.identity.agent_id.starts_with("roster-member-"))
+        {
+            let id = &entry.agent.identity.agent_id;
+            let mut state = AgentState::new(id);
+            state.status = AgentStatus::Asleep;
+            let legacy = crate::storage::RuntimeReadModels::borrowed_for_agent(db, id)?;
+            assert_eq!(
+                legacy.agent_posture_for_snapshot(&state)?,
+                entry.agent.scheduling_posture
+            );
+        }
+        let legacy_reads = db.reader_pool_stats_for_tests().checkout_attempts - before;
+        assert!(legacy_reads > u64::try_from(end)?);
+        eprintln!(
+            "synthetic roster members={end} legacy_posture_checkouts={legacy_reads} batch_roster_checkouts=1"
+        );
+    }
+
+    // Poison terminal payloads after comparing with the legacy path; a
+    // successful roster proves they were never decoded.
+    writer.execute(
+        "UPDATE work_items SET payload_json = 'not-used-by-roster' WHERE state = 'completed'",
+        [],
+    )?;
+    assert!(host.agent_roster_snapshot().is_ok());
+    writer.execute(
+        "UPDATE work_items SET state = 'open' WHERE work_item_id = 'roster-member-000-1'",
+        [],
+    )?;
+    let error = host.agent_roster_snapshot().unwrap_err();
+    assert!(error.to_string().contains("unreadable roster scheduling facts"));
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn roster_work_and_workspace_reads_keep_the_anchor_view_after_concurrent_commit() -> Result<()> {
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let id = "roster-concurrent";
+    append_public_identity(&host, id);
+    let mut state = AgentState::new(id);
+    state.status = AgentStatus::Asleep;
+    state.attached_workspaces.push("roster-workspace".into());
+    db.agent_states().upsert_for_fixture(&state)?;
+    let workspace = crate::types::WorkspaceEntry::new(
+        "roster-workspace",
+        db.path().with_file_name("before"),
+        None,
+    );
+    db.workspace_entries().upsert(&workspace)?;
+
+    db.read_agent_roster_snapshot(|tx, rows| {
+        let row = rows.rows.iter().find(|row| row.agent_id == id).unwrap();
+        assert_eq!(row.pending_input_count, 0);
+        // A separate WAL writer commits new facts after the deferred reader
+        // has captured anchors, before the fact queries on that same reader.
+        let mut writer = rusqlite::Connection::open(db.path())?;
+        let commit = writer.transaction()?;
+        commit.execute(
+            "INSERT INTO work_items (
+               work_item_id, agent_id, state, objective, revision, created_at, updated_at, payload_json
+             ) VALUES ('roster-new-work', ?1, 'open', 'new', 1,
+                       '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'unreadable')",
+            [id],
+        )?;
+        commit.execute("DELETE FROM workspace_entries WHERE workspace_id = 'roster-workspace'", [])?;
+        commit.commit()?;
+
+        let work = holon_storage::agent_registry::list::collect_roster_work_facts(tx, &[id])?;
+        assert!(work[id].open_work_items.is_empty());
+        let workspaces = holon_storage::workspace_context::workspace_entries_for_ids(
+            tx,
+            &["roster-workspace"].into_iter().collect(),
+        )?;
+        assert_eq!(workspaces.get("roster-workspace"), Some(&workspace));
+        Ok(())
+    })?;
+    let error = host.agent_roster_snapshot().unwrap_err();
+    assert!(error.to_string().contains("unreadable roster scheduling facts"));
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
 fn assert_cold_roster_matches_storage<'a>(
     observed: &OwnedAgentListRead,
     reference: impl IntoIterator<Item = &'a AgentListEntry>,

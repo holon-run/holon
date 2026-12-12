@@ -24,7 +24,8 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior};
 use std::{path::Path, time::Duration};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
+const V3_MIGRATION: &str = "ALTER TABLE inbox_bindings ADD COLUMN mcp_failure_kind TEXT";
 // SQLite application ID: ASCII "HINB". Refuse to initialize unrelated files.
 const APPLICATION_ID: i64 = 0x4849_4e42;
 
@@ -85,6 +86,11 @@ impl InboxStore {
             (APPLICATION_ID, SCHEMA_VERSION) => {}
             (APPLICATION_ID, 1) => {
                 tx.execute_batch(V2_MIGRATION)?;
+                tx.execute_batch(V3_MIGRATION)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            (APPLICATION_ID, 2) => {
+                tx.execute_batch(V3_MIGRATION)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             (0, 0) => {
