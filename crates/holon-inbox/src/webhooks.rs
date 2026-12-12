@@ -2,10 +2,10 @@ use crate::*;
 use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 
-/// Columns joined as `w.webhook_name` (0) then `b` binding columns 1..=13.
+/// Columns joined as `w.webhook_name` (0) then `b` binding columns 1..=14.
 const WEBHOOK_JOIN_COLUMNS: &str = "w.webhook_name,b.binding_id,b.owner_agent_id,b.kind,
     b.generation,b.notify_policy,b.quiet_window_ms,b.max_hold_ms,b.status,
-    b.remote_checkpoint,b.gap_detected,b.last_error,b.created_at,b.updated_at";
+    b.remote_checkpoint,b.gap_detected,b.last_error,b.created_at,b.updated_at,b.config_json";
 
 impl InboxStore {
     /// Idempotently create or update a named webhook binding and return its
@@ -52,19 +52,24 @@ impl InboxStore {
         };
         let stamped = stamp(now);
         let binding_id = webhook_binding_id(owner, name);
+        let config = options.filters.as_ref().map_or_else(
+            || "{}".to_string(),
+            |filters| serde_json::json!({ "filters": filters }).to_string(),
+        );
         match &existing {
             None => {
                 tx.execute(
                     "INSERT INTO inbox_bindings
                         (binding_id,owner_agent_id,kind,notify_policy,quiet_window_ms,max_hold_ms,
                          status,config_json,created_at,updated_at)
-                     VALUES (?1,?2,'webhook',?3,?4,?5,'active','{}',?6,?6)",
+                     VALUES (?1,?2,'webhook',?3,?4,?5,'active',?6,?7,?7)",
                     params![
                         binding_id,
                         owner,
                         options.notify_policy.sql(),
                         options.quiet_window_ms,
                         options.max_hold_ms,
+                        config,
                         stamped
                     ],
                 )?;
@@ -73,9 +78,10 @@ impl InboxStore {
             Some(existing) if existing.spec.status == BindingStatus::Revoked => {
                 tx.execute(
                     "UPDATE inbox_bindings SET generation=generation+1,status='active',
-                         remote_checkpoint=NULL,gap_detected=0,last_error=NULL,updated_at=?2
+                         remote_checkpoint=NULL,gap_detected=0,last_error=NULL,updated_at=?2,
+                         config_json=?3
                      WHERE binding_id=?1",
-                    params![binding_id, stamped],
+                    params![binding_id, stamped, config],
                 )?;
                 cancel_generation_claims(&tx, owner, &binding_id, existing.generation, &stamped)?;
                 rotate_token_row(&tx, &binding_id, &token, &stamped)?;
@@ -83,13 +89,14 @@ impl InboxStore {
             Some(_) => {
                 tx.execute(
                     "UPDATE inbox_bindings SET notify_policy=?2,quiet_window_ms=?3,max_hold_ms=?4,
-                         status='active',updated_at=?5 WHERE binding_id=?1",
+                         status='active',updated_at=?5,config_json=?6 WHERE binding_id=?1",
                     params![
                         binding_id,
                         options.notify_policy.sql(),
                         options.quiet_window_ms,
                         options.max_hold_ms,
-                        stamped
+                        stamped,
+                        config
                     ],
                 )?;
             }
@@ -352,7 +359,7 @@ fn webhook_by_name(conn: &Connection, owner: &str, name: &str) -> Result<Option<
 /// `WEBHOOK_JOIN_COLUMNS` order: webhook_name(0), binding_id(1), owner(2),
 /// kind(3), generation(4), notify_policy(5), quiet_window_ms(6),
 /// max_hold_ms(7), status(8), remote_checkpoint(9), gap_detected(10),
-/// last_error(11), created_at(12), updated_at(13).
+/// last_error(11), created_at(12), updated_at(13), config_json(14).
 fn read_webhook_binding(row: &Row<'_>) -> rusqlite::Result<(InboxBinding, String)> {
     let binding = InboxBinding {
         spec: BindingSpec {
@@ -363,7 +370,7 @@ fn read_webhook_binding(row: &Row<'_>) -> rusqlite::Result<(InboxBinding, String
             quiet_window_ms: row.get(6)?,
             max_hold_ms: row.get(7)?,
             status: BindingStatus::read(row, 8)?,
-            config: serde_json::Value::Null,
+            config: parse_column(row, 14, |s| Ok(serde_json::from_str(s)?))?,
         },
         generation: row.get(4)?,
         remote_checkpoint: row.get(9)?,
@@ -377,7 +384,21 @@ fn read_webhook_binding(row: &Row<'_>) -> rusqlite::Result<(InboxBinding, String
 
 fn read_summary(row: &Row<'_>) -> rusqlite::Result<WebhookBindingSummary> {
     let (binding, webhook_name) = read_webhook_binding(row)?;
-    let token_fingerprint = row.get(14)?;
+    let token_fingerprint = row.get(15)?;
+    let filters = binding
+        .spec
+        .config
+        .get("filters")
+        .map(serde::Deserialize::deserialize)
+        .transpose()
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                14,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?
+        .flatten();
     Ok(WebhookBindingSummary {
         binding_id: binding.spec.binding_id,
         owner_agent_id: binding.spec.owner_agent_id,
@@ -388,6 +409,7 @@ fn read_summary(row: &Row<'_>) -> rusqlite::Result<WebhookBindingSummary> {
         quiet_window_ms: binding.spec.quiet_window_ms,
         max_hold_ms: binding.spec.max_hold_ms,
         token_fingerprint,
+        filters,
         gap_detected: binding.gap_detected,
         last_error: binding.last_error,
         created_at: binding.created_at,

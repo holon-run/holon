@@ -7852,6 +7852,29 @@ export interface components {
                 event_name: string;
                 /** Format: date-time */
                 expires_at?: string | null;
+                /** @description Independent exact filters on the normalized metadata of one binding. */
+                filters?: {
+                    receive?: {
+                        exclude?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                        include?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                    } | null;
+                    wake?: {
+                        exclude?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                        include?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                    } | null;
+                } | null;
                 gap_detected: boolean;
                 /** Format: uint64 */
                 generation: number;
@@ -7897,6 +7920,29 @@ export interface components {
                 event_name: string;
                 /** Format: date-time */
                 expires_at?: string | null;
+                /** @description Independent exact filters on the normalized metadata of one binding. */
+                filters?: {
+                    receive?: {
+                        exclude?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                        include?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                    } | null;
+                    wake?: {
+                        exclude?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                        include?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                    } | null;
+                } | null;
                 gap_detected: boolean;
                 /** Format: uint64 */
                 generation: number;
@@ -7979,6 +8025,32 @@ export interface components {
         /** InboxWebhookEnsureRequest */
         InboxWebhookEnsureRequest: {
             /**
+             * @description Independent exact filters on the normalized metadata of one binding.
+             * @default null
+             */
+            filters: {
+                receive?: {
+                    exclude?: {
+                        event_name?: string[] | null;
+                        group_key?: string[] | null;
+                    } | null;
+                    include?: {
+                        event_name?: string[] | null;
+                        group_key?: string[] | null;
+                    } | null;
+                } | null;
+                wake?: {
+                    exclude?: {
+                        event_name?: string[] | null;
+                        group_key?: string[] | null;
+                    } | null;
+                    include?: {
+                        event_name?: string[] | null;
+                        group_key?: string[] | null;
+                    } | null;
+                } | null;
+            } | null;
+            /**
              * Format: uint64
              * @default null
              */
@@ -8017,6 +8089,29 @@ export interface components {
             items: {
                 binding_id: string;
                 callback_base_url_is_loopback: boolean;
+                /** @description Independent exact filters on the normalized metadata of one binding. */
+                filters?: {
+                    receive?: {
+                        exclude?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                        include?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                    } | null;
+                    wake?: {
+                        exclude?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                        include?: {
+                            event_name?: string[] | null;
+                            group_key?: string[] | null;
+                        } | null;
+                    } | null;
+                } | null;
                 gap_detected: boolean;
                 /** Format: uint64 */
                 generation: number;
@@ -8146,6 +8241,29 @@ export interface components {
             delivery?: "auto" | "poll" | "stream" | null;
             /** @default  */
             event_name: string;
+            /** @description Independent exact filters on the normalized metadata of one binding. */
+            filters?: {
+                receive?: {
+                    exclude?: {
+                        event_name?: string[] | null;
+                        group_key?: string[] | null;
+                    } | null;
+                    include?: {
+                        event_name?: string[] | null;
+                        group_key?: string[] | null;
+                    } | null;
+                } | null;
+                wake?: {
+                    exclude?: {
+                        event_name?: string[] | null;
+                        group_key?: string[] | null;
+                    } | null;
+                    include?: {
+                        event_name?: string[] | null;
+                        group_key?: string[] | null;
+                    } | null;
+                } | null;
+            } | null;
             /** Format: uint64 */
             max_hold_ms?: number | null;
             /** @enum {string|null} */

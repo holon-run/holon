@@ -1,8 +1,8 @@
 use anyhow::{anyhow, bail, Result};
 use holon::{
     cli::{
-        InboxCommands, InboxReadOptions, InboxSubCommands, InboxSubDelivery, InboxSubscribeArgs,
-        InboxWebhookCommands, InboxWebhookPolicy,
+        InboxCommands, InboxFilterArgs, InboxReadOptions, InboxSubCommands, InboxSubDelivery,
+        InboxSubscribeArgs, InboxWebhookCommands, InboxWebhookPolicy,
     },
     client::LocalClient,
     config::AppConfig,
@@ -12,7 +12,7 @@ use holon::{
         HOLON_CALLER_SOURCE_TURN_ID_ENV, HOLON_CALLER_SOURCE_WORK_ITEM_ID_ENV,
     },
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use url::Url;
 
 pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<()> {
@@ -94,6 +94,7 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
                 policy,
                 quiet_window_ms,
                 max_hold_ms,
+                filters,
             } => {
                 validate_webhook_name(name.as_str())?;
                 let mut body = json!({ "name": name });
@@ -109,6 +110,7 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
                 if let Some(max_hold_ms) = max_hold_ms {
                     body["max_hold_ms"] = json!(max_hold_ms);
                 }
+                add_filters(&mut body, filters);
                 client
                     .post_control_json(&format!("{}/webhooks/ensure", url.path()), &body)
                     .await?
@@ -153,6 +155,7 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
                 delivery,
                 retire_on_terminal,
                 ttl,
+                filters,
             } = subscription;
             if event_name.trim().is_empty() {
                 bail!("event_name must not be empty");
@@ -190,6 +193,7 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
             if let Some(raw_ttl) = ttl {
                 body["ttl_ms"] = json!(parse_duration_ms(&raw_ttl)?);
             }
+            add_filters(&mut body, filters);
             client
                 .post_control_json(&format!("{}/subscriptions", url.path()), &body)
                 .await?
@@ -224,6 +228,19 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
         }
     };
     super::print_json(&response)
+}
+
+fn add_filters(body: &mut Value, args: InboxFilterArgs) {
+    let mut filters = Map::new();
+    if let Some(receive) = args.receive_filter {
+        filters.insert("receive".to_owned(), Value::Object(receive));
+    }
+    if let Some(wake) = args.wake_filter {
+        filters.insert("wake".to_owned(), Value::Object(wake));
+    }
+    if !filters.is_empty() {
+        body["filters"] = Value::Object(filters);
+    }
 }
 
 fn parse_duration_ms(raw: &str) -> Result<u64> {

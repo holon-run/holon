@@ -55,6 +55,7 @@ fn webhook_ensure_is_idempotent_and_returns_the_same_token() {
                 notify_policy: NotifyPolicy::Quiet,
                 quiet_window_ms: 500,
                 max_hold_ms: 900,
+                filters: None,
             },
             || token(2),
             at(10),
@@ -223,7 +224,7 @@ fn webhook_purge_agent_clears_tokens_and_bindings() {
 }
 
 #[test]
-fn v1_database_upgrades_in_place_to_v2() {
+fn v1_database_upgrades_in_place_to_current_schema() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inbox.db");
     {
@@ -238,12 +239,13 @@ fn v1_database_upgrades_in_place_to_v2() {
             )
             .unwrap();
     }
-    // Simulate a pre-v2 ledger: no webhook table, version 1.
+    // Simulate a pre-v2 ledger: no webhook table or persisted wake decision.
     {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "DROP TABLE inbox_webhook_tokens;
              DELETE FROM inbox_bindings WHERE kind = 'webhook';
+             ALTER TABLE inbox_entries DROP COLUMN wake_filter_suppressed;
              PRAGMA user_version = 1;",
         )
         .unwrap();

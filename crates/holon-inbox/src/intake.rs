@@ -97,12 +97,24 @@ impl InboxStore {
         if !allowed {
             return Err(InboxError::BindingInactive(binding.spec.status));
         }
+        let filters = BindingFilters::from_config(&binding.spec.config)?;
         let mut conflicting_key = None;
         let mut page = tx.savepoint()?;
         let result = (|| {
             let mut receipts = Vec::with_capacity(events.len());
             for event in events {
-                match ingest_one(&page, &config, &binding, *event, now) {
+                if !filters.receives(*event) {
+                    receipts.push(Receipt::Filtered);
+                    continue;
+                }
+                match ingest_one(
+                    &page,
+                    &config,
+                    &binding,
+                    *event,
+                    !filters.wakes(*event),
+                    now,
+                ) {
                     Ok(receipt) => receipts.push(receipt),
                     Err(error) => {
                         if matches!(error, InboxError::ExternalIdConflict { .. }) {
@@ -205,6 +217,7 @@ fn ingest_one(
     config: &InboxConfig,
     binding: &InboxBinding,
     event: IncomingEvent<'_>,
+    wake_filter_suppressed: bool,
     now: DateTime<Utc>,
 ) -> Result<Receipt> {
     let owner = &binding.spec.owner_agent_id;
@@ -246,8 +259,9 @@ fn ingest_one(
                  LEFT JOIN inbox_agent_state s ON s.owner_agent_id=e.owner_agent_id
                  WHERE e.owner_agent_id=?1 AND e.acked_at IS NULL AND e.binding_id=?2
                    AND binding_generation=?3 AND external_event_id IS NULL AND payload_size=0
+                   AND wake_filter_suppressed=?4
                  ORDER BY e.position DESC LIMIT 1",
-                params![owner, binding_id, generation],
+                params![owner, binding_id, generation, wake_filter_suppressed],
                 |row| {
                     Ok((
                         entry_ref(row)?,
@@ -299,8 +313,8 @@ fn ingest_one(
     conn.execute(
         "INSERT INTO inbox_entries (owner_agent_id,position,entry_id,binding_id,binding_generation,
             external_event_id,source,event_name,subject,group_key,wake_class,summary,payload_size,
-            provenance_json,occurred_at,received_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+            provenance_json,occurred_at,received_at,wake_filter_suppressed)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
         params![
             owner,
             position,
@@ -318,6 +332,7 @@ fn ingest_one(
             event.provenance.to_string(),
             stamp(event.occurred_at),
             received_at,
+            wake_filter_suppressed,
         ],
     )?;
     if let Some(payload) = event.payload {
@@ -358,7 +373,9 @@ fn ingest_one(
         params![owner, position, size, received_at],
     )?;
     let entry = EntryRef { entry_id, position };
-    advance_gate(conn, binding, event.wake_class, position, now)?;
+    if !wake_filter_suppressed {
+        advance_gate(conn, binding, event.wake_class, position, now)?;
+    }
     match_arrival(conn, binding, event.subject, &entry, &received_at)?;
     Ok(Receipt::Inserted(entry))
 }

@@ -523,6 +523,8 @@ async fn webhook_url_passes_name_policy_and_window_options() {
             "250",
             "--max-hold-ms",
             "500",
+            "--receive-filter",
+            r#"{"exclude":{"group_key":["example-noise"]}}"#,
         ]))
         .await,
         &json!({"ok": true}),
@@ -534,7 +536,8 @@ async fn webhook_url_passes_name_policy_and_window_options() {
         "/api/control/agents/fixture-agent/inbox/webhooks/ensure",
         Some(CALLER),
         Some(json!({
-            "name": "ci", "policy": "quiet", "quiet_window_ms": 250, "max_hold_ms": 500
+            "name": "ci", "policy": "quiet", "quiet_window_ms": 250, "max_hold_ms": 500,
+            "filters": { "receive": { "exclude": { "group_key": ["example-noise"] } } }
         })),
     );
 }
@@ -632,6 +635,10 @@ async fn inbox_sub_add_list_status_and_remove_hit_expected_routes() {
             "true",
             "--ttl",
             "30m",
+            "--receive-filter",
+            r#"{"include":{"group_key":["example-release"," padded "]}}"#,
+            "--wake-filter",
+            r#"{"include":{"event_name":["example.completed"]}}"#,
         ]))
         .await,
         &json!({"ok": true, "binding_id": "mcp:abc123", "status": "opening", "start_position": 0}),
@@ -663,7 +670,11 @@ async fn inbox_sub_add_list_status_and_remove_hit_expected_routes() {
             "policy": "coalesced",
             "delivery": "poll",
             "retire_on_terminal": true,
-            "ttl_ms": 1_800_000
+            "ttl_ms": 1_800_000,
+            "filters": {
+                "receive": { "include": { "group_key": ["example-release", " padded "] } },
+                "wake": { "include": { "event_name": ["example.completed"] } }
+            }
         })),
     );
     assert_request(
@@ -687,6 +698,44 @@ async fn inbox_sub_add_list_status_and_remove_hit_expected_routes() {
         Some(CALLER),
         Some(json!({})),
     );
+}
+
+#[tokio::test]
+async fn inbox_subscribe_accepts_wake_filter_without_receive_filter() {
+    let fixture = Fixture::new().await;
+    fixture.respond(StatusCode::OK, json!({"ok": true}));
+    assert_json_output(
+        run(fixture.caller_command(&["subscribe", "example.updates", "--wake-filter", "{}"])).await,
+        &json!({"ok": true}),
+    );
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 1);
+    assert_request(
+        &requests[0],
+        Method::POST,
+        "/api/control/agents/fixture-agent/inbox/subscriptions",
+        Some(CALLER),
+        Some(json!({
+            "event_name": "example.updates",
+            "arguments": {},
+            "filters": { "wake": {} }
+        })),
+    );
+}
+
+#[tokio::test]
+async fn inbox_filter_flags_reject_invalid_json_before_http() {
+    let fixture = Fixture::new().await;
+    for args in [
+        ["sub", "add", "example.updates", "--wake-filter", "["],
+        ["webhook", "url", "--name", "example", "--receive-filter"],
+    ] {
+        let output = run(fixture.caller_command(&args)).await;
+        assert_eq!(output.status.code(), Some(2));
+    }
+    let output = run(fixture.caller_command(&["webhook", "url", "--receive-filter", "[]"])).await;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(fixture.requests().is_empty());
 }
 
 #[tokio::test]

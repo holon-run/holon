@@ -176,12 +176,13 @@ pub struct InboxBinding {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Caller-supplied window policy for `ensure_webhook_binding`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Caller-supplied policy and filters for `ensure_webhook_binding`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebhookOptions {
     pub notify_policy: NotifyPolicy,
     pub quiet_window_ms: u64,
     pub max_hold_ms: u64,
+    pub filters: Option<crate::BindingFilters>,
 }
 
 impl Default for WebhookOptions {
@@ -190,6 +191,7 @@ impl Default for WebhookOptions {
             notify_policy: NotifyPolicy::Coalesced,
             quiet_window_ms: 0,
             max_hold_ms: 0,
+            filters: None,
         }
     }
 }
@@ -216,6 +218,7 @@ pub struct WebhookBindingSummary {
     pub quiet_window_ms: u64,
     pub max_hold_ms: u64,
     pub token_fingerprint: String,
+    pub filters: Option<crate::BindingFilters>,
     pub gap_detected: bool,
     pub last_error: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -289,6 +292,8 @@ pub struct EntryRef {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Receipt {
+    /// Binding reception rules did not accept the event.
+    Filtered,
     Inserted(EntryRef),
     Duplicate(EntryRef),
     CoalescedPing(EntryRef),
