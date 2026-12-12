@@ -639,6 +639,7 @@ async fn run_poll_worker(
                         &binding_id,
                         generation,
                         &stdio_poll_error_summary("events/poll", &err),
+                        Some(McpSubscriptionFailureKind::UpstreamConflict),
                     )
                     .await;
                     next_delay = conflict_backoff
