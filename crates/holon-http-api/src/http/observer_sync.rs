@@ -461,8 +461,9 @@ pub(crate) fn observer_scope_authority(state: &AppState) -> (&'static str, &'sta
 /// The handler does authorization, the capability gate, hard limits, and
 /// serialization only; every anchor comes from one committed database read
 /// view assembled by the host, and the boundary equals that view's
-/// per-Agent event head. Non-members answer with the same not-found shape
-/// whether unknown, private, or deleted, so no membership metadata leaks.
+/// per-Agent event head. Active Agents are addressable by ID, including
+/// subagents outside the roster. Unknown and inactive IDs return the same
+/// not-found shape.
 pub async fn agent_projection_snapshot(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,
@@ -531,7 +532,7 @@ pub async fn agent_projection_snapshot(
                             .map_err(error_response)
                             .map_err(ProjectionFailure::from)?;
                         let Some(snapshot) = snapshot else {
-                            // Unknown, private, and deleted identities share one
+                            // Unknown and inactive identities share one
                             // not-found shape: no runtime, epoch, or scope facts.
                             return Err(ProjectionFailure::from(http_error(
                                 StatusCode::NOT_FOUND,
@@ -1230,7 +1231,8 @@ mod tests {
             host::RuntimeHost,
             provider::StubProvider,
             types::{
-                AgentIdentityRecord, AgentKind, AgentOwnership, AgentProfilePreset, AgentVisibility,
+                AgentDetail, AgentIdentityRecord, AgentKind, AgentOwnership, AgentProfilePreset,
+                AgentVisibility,
             },
         };
         use axum::{
@@ -1257,7 +1259,6 @@ mod tests {
         #[tokio::test]
         async fn lineage_children_snapshot_survives_host_clone_and_detail_http(
         ) -> anyhow::Result<()> {
-            use crate::types::AgentDetail;
             let (_home, host) = projection_test_host().await;
             let empty = host.operator_agent_detail("web").unwrap();
             let empty_wire = serde_json::to_value(&empty)?;
@@ -1871,7 +1872,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn projection_snapshot_not_found_shape_hides_membership() {
+        async fn projection_snapshot_serves_active_subagents_but_hides_inactive_ids() {
             let (_home, host) = projection_test_host().await;
             let mut private = AgentIdentityRecord::new(
                 "child-secret",
@@ -1883,10 +1884,7 @@ mod tests {
                 None,
             );
             private.status = crate::types::AgentRegistryStatus::Active;
-            host.runtime_db()
-                .agent_identities()
-                .upsert(&private)
-                .unwrap();
+            host.append_agent_identity(&private).unwrap();
             host.runtime_db()
                 .audit_events()
                 .append(
@@ -1907,11 +1905,89 @@ mod tests {
             assert!(unknown_body.get("event_log_epoch").is_none());
             assert!(unknown_body.get("visibility_scope_id").is_none());
 
-            let (private_status, private_body) =
+            let mut state = AppState::for_tcp(host.clone());
+            state.require_control_token = true;
+            let (status, body) = get_projection_snapshot(state, "child-secret").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(body.get("projection").is_none());
+
+            let (status, body) =
+                get_projection_snapshot(AppState::for_tcp(host.clone()), "child-secret").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["agent_id"], "child-secret");
+            assert_eq!(body["projection"]["agent"]["identity"]["can_rename"], true);
+
+            let app = crate::http::router(AppState::for_tcp(host.clone()));
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/control/agents/child-secret/detail")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let before: AgentDetail = serde_json::from_slice(&bytes).unwrap();
+            assert!(before.identity.can_rename);
+            let before_revision = private.revision;
+
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("PATCH")
+                        .uri("/api/control/agents/child-secret/name")
+                        .header("content-type", "application/json")
+                        .header("x-holon-caller-agent-id", "web")
+                        .body(Body::from(r#"{"name":"feat/child: review"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let renamed: AgentDetail = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(renamed.name.as_deref(), Some("feat/child: review"));
+            let event = host
+                .runtime_db()
+                .audit_events()
+                .recent(Some("child-secret"), 20)
+                .unwrap()
+                .into_iter()
+                .find(|event| event.kind == "agent_renamed")
+                .unwrap();
+            assert!(event.data.get("previous_name").is_some_and(|v| v.is_null()));
+            assert_eq!(event.data["name"], "feat/child: review");
+            assert_eq!(event.data["caller"], "web");
+
+            assert!(matches!(
+                host.get_public_agent_for_external_ingress("child-secret")
+                    .await,
+                Err(holon_runtime::host::PublicAgentError::Private { .. })
+            ));
+
+            let mut private = host.agent_identity_record("child-secret").unwrap().unwrap();
+            assert_eq!(private.revision, before_revision + 1);
+            private.status = crate::types::AgentRegistryStatus::Deleted;
+            host.append_agent_identity(&private).unwrap();
+            let (deleted_status, deleted_body) =
                 get_projection_snapshot(AppState::for_tcp(host), "child-secret").await;
-            assert_eq!(private_status, unknown_status);
-            assert_eq!(private_body["code"], unknown_body["code"]);
-            assert_eq!(private_body["error"], unknown_body["error"]);
+            assert_eq!(deleted_status, unknown_status);
+            assert_eq!(deleted_body, unknown_body);
         }
 
         #[tokio::test]

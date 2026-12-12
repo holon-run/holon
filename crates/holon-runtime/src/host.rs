@@ -336,7 +336,9 @@ pub struct RuntimeHost {
 
 pub(crate) const TEMP_AGENT_PREFIX: &str = "tmp_";
 const TEMP_RUN_AGENT_PREFIX: &str = "tmp_run_";
-const TEMP_CHILD_AGENT_PREFIX: &str = "tmp_child_";
+// Historical children were generated with the `tmp_child_` prefix; those ids
+// stay valid, only newly created subagents use `subagent_`.
+const SUBAGENT_AGENT_PREFIX: &str = "subagent_";
 // Give runtime loops a short cleanup window while keeping daemon stop bounded.
 #[cfg(not(test))]
 const HOST_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
@@ -366,7 +368,6 @@ pub enum PublicAgentError {
     DeleteForbidden { agent_id: String, reason: String },
     RenameForbidden { agent_id: String, reason: String },
     InvalidName { agent_id: String, reason: String },
-    NameConflict { agent_id: String, name: String },
     Private { agent_id: String },
     Stopped { agent_id: String },
     ShuttingDown,
@@ -390,13 +391,6 @@ impl std::fmt::Display for PublicAgentError {
             }
             Self::InvalidName { agent_id, reason } => {
                 write!(f, "agent {} has an invalid name: {}", agent_id, reason)
-            }
-            Self::NameConflict { agent_id, name } => {
-                write!(
-                    f,
-                    "agent {} cannot use name {:?}: name is already in use",
-                    agent_id, name
-                )
             }
             Self::Private { agent_id } => write!(f, "agent {} is private", agent_id),
             Self::Stopped { agent_id } => {
@@ -855,22 +849,6 @@ fn named_agent_already_exists_error(agent_id: &str) -> anyhow::Error {
         .with_recovery_hint(
             "use an explicit agent invocation or enqueue operation to deliver work to an existing agent",
         ),
-    )
-}
-
-fn named_agent_name_already_exists_error(agent_id: &str, name: &str) -> anyhow::Error {
-    anyhow::Error::from(
-        ToolError::new(
-            "already_exists",
-            format!("public named agent name {name:?} is already in use"),
-        )
-        .with_domain(crate::runtime_error::RuntimeErrorDomain::Conflict)
-        .with_details(json!({
-            "agent_id": agent_id,
-            "name": name,
-            "preset": AgentProfilePreset::PublicNamed,
-        }))
-        .with_recovery_hint("choose a different name for the new public named agent"),
     )
 }
 

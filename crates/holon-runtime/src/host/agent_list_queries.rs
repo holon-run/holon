@@ -311,10 +311,12 @@ impl RuntimeHost {
     }
 
     /// Per-Agent canonical projection snapshot data (S5) assembled from one
-    /// committed read view. Returns `None` when the Agent is not an active
-    /// public member, so unknown, private, and deleted identities stay
-    /// indistinguishable. Assembly is all-or-nothing: an unreadable anchor
-    /// fails the whole request instead of substituting placeholder facts.
+    /// committed read view. Returns `None` when the Agent is not active, so
+    /// unknown and deleted identities stay indistinguishable. Authenticated
+    /// observers may snapshot active subagents (#5180); roster listing
+    /// membership stays a separate contract. Assembly is all-or-nothing: an
+    /// unreadable anchor fails the whole request instead of substituting
+    /// placeholder facts.
     #[cfg(any(test, feature = "http-test-support"))]
     pub fn agent_projection_snapshot(
         &self,

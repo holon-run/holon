@@ -1,17 +1,46 @@
 use super::*;
+use crate::types::AgentLifecycleAttachment;
 
 impl RuntimeHost {
     pub async fn get_public_agent_for_external_ingress(
         &self,
         agent_id: &str,
     ) -> std::result::Result<RuntimeHandle, PublicAgentError> {
-        let identity = self.public_agent_identity(agent_id)?;
+        let identity = self.active_agent_identity(agent_id)?;
+        self.ensure_external_ingress_attachment(&identity)?;
         self.get_active_agent_for_message_ingress(
             agent_id,
             RuntimeActivationReason::ExternalIngress,
             identity.incarnation,
         )
         .await
+    }
+
+    /// Unbound external ingress stays fenced off from supervised subagents:
+    /// admission follows the orthogonal lifecycle attachment, not visibility
+    /// (#5180). Explicit external-trigger and message-policy grants keep
+    /// their own admission paths.
+    fn ensure_external_ingress_attachment(
+        &self,
+        identity: &AgentIdentityRecord,
+    ) -> std::result::Result<(), PublicAgentError> {
+        let attachment = self
+            .runtime_db()
+            .agent_canonical_relations()
+            .latest(&identity.agent_id)
+            .map_err(PublicAgentError::Runtime)?
+            .and_then(|relations| relations.lifecycle_attachment)
+            .map(|record| record.attachment)
+            .unwrap_or_else(|| match identity.ownership() {
+                AgentOwnership::SelfOwned => AgentLifecycleAttachment::Independent,
+                AgentOwnership::ParentSupervised => AgentLifecycleAttachment::SupervisionAttached,
+            });
+        if attachment != AgentLifecycleAttachment::Independent {
+            return Err(PublicAgentError::Private {
+                agent_id: identity.agent_id.clone(),
+            });
+        }
+        Ok(())
     }
 
     /// Operator visibility is not an external/peer ingress grant.

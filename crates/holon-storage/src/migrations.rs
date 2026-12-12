@@ -4837,6 +4837,16 @@ CREATE TABLE task_worktree_settlements (
 ) WITHOUT ROWID;
 "#,
     },
+    Migration {
+        version: 138,
+        name: "drop_agent_identity_name_unique",
+        // Display names are labels only: routing and audit bind to the
+        // immutable agent_id + incarnation, so the global name uniqueness
+        // index is retired (#5180).
+        sql: r#"
+DROP INDEX IF EXISTS idx_agent_identities_name_unique;
+"#,
+    },
 ];
 
 // Snapshot ordering hints at admission, while the Message is still available.

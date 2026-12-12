@@ -263,7 +263,7 @@
         "name": "agent_id",
         "value_name": "AGENT_ID",
         "index": null,
-        "required": true
+        "required": false
       }
     ],
     "flags": [

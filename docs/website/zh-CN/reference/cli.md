@@ -280,9 +280,10 @@ incarnation。`--expected-incarnation` 不能与 `--cascade-private-children` �
 `holon agent repair <AGENT_ID>` 会重试创建时未完成的模板、运行时、工作区、
 模型和初始消息步骤。它不会重建 Agent，也不会覆盖冲突的用户管理状态。
 
-`holon agent rename <AGENT_ID> --name <NAME>` 会更新公开自属 Agent 的显示名，
-并回显更新后的 Agent 详情。Agent id 是永久的；已配置的默认 Agent 不能重命名，
-重名会以可读的冲突错误拒绝。
+`holon agent rename [AGENT_ID] --name <NAME>` 会更新活跃 Agent（包括子 Agent）
+的显示名，并回显更新后的详情。在 Agent Shell 中，省略 `AGENT_ID` 或传入
+`self` 即可重命名当前 Agent；在 Agent Shell 之外须指定目标 ID。
+显示名可以重复，也可以包含 `/`、`\` 和 `:`；改名不会改变 Agent ID。
 
 ```bash
 holon agent trigger status --agent reviewer

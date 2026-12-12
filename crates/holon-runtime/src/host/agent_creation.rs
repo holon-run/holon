@@ -1,11 +1,15 @@
 use super::*;
 
 impl RuntimeHost {
-    pub async fn rename_public_agent(
+    /// Rename any active agent on the operator control surface (display name
+    /// only; the agent id and incarnation stay permanent). Visibility no
+    /// longer gates this path (#5180); `Deleting`/`Deleted` fail closed.
+    pub async fn rename_agent(
         &self,
         agent_id: &str,
         requested_name: &str,
         actor: &str,
+        declared_caller: Option<&str>,
     ) -> std::result::Result<AgentDetail, PublicAgentError> {
         let mut reservations = self
             .reserve_agent_mutations(&[agent_id.to_owned()])
@@ -20,13 +24,6 @@ impl RuntimeHost {
                     agent_id: agent_id.to_owned(),
                 })?,
         );
-        if existing_identity.visibility != AgentVisibility::Public
-            || existing_identity.ownership() != AgentOwnership::SelfOwned
-        {
-            return Err(PublicAgentError::Private {
-                agent_id: agent_id.to_owned(),
-            });
-        }
         normalize_agent_name(requested_name).map_err(|error| PublicAgentError::InvalidName {
             agent_id: agent_id.to_owned(),
             reason: error.to_string(),
@@ -59,6 +56,7 @@ impl RuntimeHost {
                     &existing_identity,
                     requested_name,
                     actor,
+                    declared_caller,
                     &operation_id,
                 )?;
                 let identity = facts
@@ -79,18 +77,7 @@ impl RuntimeHost {
                     )],
                 ))
             })
-            .map_err(|error| {
-                if error.to_string().contains("agent_name_conflict")
-                    || error.to_string().contains("UNIQUE constraint failed")
-                {
-                    PublicAgentError::NameConflict {
-                        agent_id: agent_id.to_owned(),
-                        name: requested_name.trim().to_string(),
-                    }
-                } else {
-                    PublicAgentError::Runtime(error)
-                }
-            })?;
+            .map_err(PublicAgentError::Runtime)?;
         self.publish_external_metadata(&mut reservations)
             .await
             .map_err(PublicAgentError::Runtime)?;
@@ -611,14 +598,6 @@ impl RuntimeHost {
                 if error.to_string().contains("agent_identity_conflict") {
                     return named_agent_already_exists_error(agent_id);
                 }
-                if let Some(name) = record.name.as_deref() {
-                    if error
-                        .to_string()
-                        .contains("UNIQUE constraint failed: agent_identities.name_key")
-                    {
-                        return named_agent_name_already_exists_error(agent_id, name);
-                    }
-                }
                 named_agent_create_failed_error(agent_id, AgentCreateStage::Reserved, error)
             })?;
         self.cache_agent_identity(&record)?;
@@ -771,11 +750,6 @@ impl RuntimeHost {
                     .ok()
                     .flatten();
                 return named_agent_deletion_incomplete_error(&agent_id, job.as_ref());
-            }
-            if let Some(name) = normalized_name.as_deref() {
-                if message.contains("UNIQUE constraint failed: agent_identities.name_key") {
-                    return named_agent_name_already_exists_error(&agent_id, name);
-                }
             }
             named_agent_create_failed_error(&agent_id, AgentCreateStage::Reserved, error)
         })?;

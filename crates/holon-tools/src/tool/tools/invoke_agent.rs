@@ -22,6 +22,9 @@ pub enum InvokeAgentToolTarget {
     },
     NewSubagent {
         template: Option<String>,
+        /// Optional display name for the new subagent, validated by the
+        /// agent name rules; omitted keeps the generated identity unnamed.
+        name: Option<String>,
         #[serde(default)]
         workspace_mode: ChildAgentWorkspaceMode,
         model: Option<AgentModelRequest>,

@@ -258,6 +258,7 @@ async fn wt203_hosted_reusable_worktree_terminal_preserves_registration() -> Res
             .invoke(InvokeAgentRequest {
                 target: InvokeAgentTarget::NewSubagent {
                     template: None,
+                    name: None,
                     workspace_mode: ChildAgentWorkspaceMode::Worktree,
                     model_resolution: Some(resolution),
                 },

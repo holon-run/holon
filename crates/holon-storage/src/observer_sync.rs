@@ -831,9 +831,11 @@ impl ObserverSync {
         Ok(())
     }
 
-    /// Returns `row: None` when the Agent is not an active public member, so
-    /// unknown, private-child, and deleted identities stay indistinguishable
-    /// to callers and no membership metadata leaks through the endpoint.
+    /// Returns `row: None` when the Agent is not active, so unknown and
+    /// deleted identities stay indistinguishable to callers and no
+    /// membership metadata leaks through the endpoint. Authenticated
+    /// observers may snapshot active subagents too (#5180); roster listing
+    /// membership stays a separate contract.
     pub fn collect_agent_projection_anchors(
         &self,
         connection: &Connection,
@@ -853,7 +855,7 @@ impl ObserverSync {
                          WHERE q.agent_id = s.agent_id AND q.status IN ('queued', 'interrupted'))
                  FROM agent_identities i
                  LEFT JOIN agent_states s ON s.agent_id = i.agent_id
-                 WHERE i.agent_id = ?1 AND i.status = 'active' AND i.visibility = 'public'",
+                 WHERE i.agent_id = ?1 AND i.status = 'active'",
                 [agent_id],
                 |row| {
                     Ok((
@@ -874,7 +876,7 @@ impl ObserverSync {
         };
         let canonical_relations = AgentRelations
             .canonical_relations_from_connection(connection, agent_id)?
-            .context("public projection member has no canonical relation projection")?;
+            .context("active projection member has no canonical relation projection")?;
 
         let (oldest, head): (i64, i64) = connection.query_row(
             "SELECT

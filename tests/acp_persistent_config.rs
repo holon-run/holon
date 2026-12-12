@@ -473,6 +473,7 @@ async fn acp_launch_in_isolated_process() -> Result<()> {
             InvokeAgentRequest {
                 target: InvokeAgentTarget::NewSubagent {
                     template: None,
+                    name: None,
                     workspace_mode: ChildAgentWorkspaceMode::Inherit,
                     model_resolution: Some(resolution),
                 },

@@ -95,6 +95,7 @@ async fn completed_retained_child(
         .invoke(InvokeAgentRequest {
             target: InvokeAgentTarget::NewSubagent {
                 template: None,
+                name: None,
                 workspace_mode: ChildAgentWorkspaceMode::Inherit,
                 model_resolution: Some(inherited_model_resolution("openai", "gpt-5.4")),
             },

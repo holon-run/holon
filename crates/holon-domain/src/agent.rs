@@ -517,6 +517,9 @@ pub enum InvokeAgentTarget {
     NewSubagent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         template: Option<String>,
+        /// Optional display name, normalized by `normalize_agent_name`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         #[serde(default)]
         workspace_mode: ChildAgentWorkspaceMode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -601,10 +604,8 @@ pub fn normalize_agent_name(value: &str) -> anyhow::Result<String> {
         "agent name must be at most 64 characters"
     );
     anyhow::ensure!(
-        !name
-            .chars()
-            .any(|character| { character.is_control() || matches!(character, '/' | '\\' | ':') }),
-        "agent name must not contain control characters or path separators"
+        !name.chars().any(|character| character.is_control()),
+        "agent name must not contain control characters"
     );
     Ok(name.to_string())
 }
@@ -907,9 +908,7 @@ pub struct AgentIdentityView {
     #[serde(skip, default = "default_agent_profile_preset")]
     #[schemars(skip)]
     pub profile_preset: AgentProfilePreset,
-    /// True when this identity satisfies the backend rename guard (public
-    /// and self-owned). UI surfaces use this to
-    /// show the rename entry point; the rename endpoint stays authoritative.
+    /// True for an active Agent. The rename endpoint still checks control authorization.
     #[serde(default)]
     pub can_rename: bool,
     pub status: AgentRegistryStatus,
@@ -956,8 +955,7 @@ impl AgentIdentityView {
             visibility: record.visibility,
             ownership,
             profile_preset,
-            can_rename: record.visibility == AgentVisibility::Public
-                && ownership == AgentOwnership::SelfOwned,
+            can_rename: record.status == AgentRegistryStatus::Active,
             status: record.status,
             is_default_agent,
             incarnation: record.incarnation,
@@ -975,8 +973,7 @@ impl AgentIdentityView {
             visibility: record.visibility,
             ownership: record.ownership(),
             profile_preset: record.profile_preset(),
-            can_rename: record.visibility == AgentVisibility::Public
-                && record.ownership() == AgentOwnership::SelfOwned,
+            can_rename: record.status == AgentRegistryStatus::Active,
             status: record.status,
             is_default_agent: record.agent_id == default_agent_id,
             incarnation: record.incarnation,

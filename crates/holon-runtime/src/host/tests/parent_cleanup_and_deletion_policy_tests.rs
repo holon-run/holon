@@ -1261,6 +1261,7 @@ async fn parent_cleanup_exits_runtime_and_preserves_parent_result() {
         .invoke(InvokeAgentRequest {
             target: InvokeAgentTarget::NewSubagent {
                 template: None,
+                name: None,
                 workspace_mode: ChildAgentWorkspaceMode::Inherit,
                 model_resolution: Some(inherited_model_resolution("openai", "gpt-5.4")),
             },
