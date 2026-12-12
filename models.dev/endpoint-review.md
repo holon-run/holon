@@ -9,6 +9,38 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-13 incremental review
+
+The December 13 Beijing cycle pinned the live `models.dev` payload
+(SHA-256 `fc101841dea5`, 6,948,779 bytes, sampled **December 12, 2026
+20:31 UTC**) against main `56ba7b836`. The pinned refresh (with
+`--supplement-path`) reported 13 drafted, 61 retained, 1 removed, 131
+deferred. **No route changes were adopted this cycle**; the single removal
+(`openai/gpt-realtime-2.1`, MissingUpstream) was rejected for the sixth
+consecutive cycle (the OpenAI API index, re-verified via independent Group
+B fetch, still lists GPT-Realtime-2.1 and 2.1 mini) and the refresh
+products restored to HEAD, leaving the coverage baseline at 579 routes.
+
+Declined: the thirteen drafted candidates repeat the multi-cycle declined
+classes (3 macaron v1.1, 7 openai healthcare, stepfun step-5, volcengine
+dated internal ids `glm-5-4-261123` and `kimi-k3-1-pro-261024` aliasing
+already-routed models) with no new official listing evidence.
+
+Independent evidence re-sampling (Groups A and B, 2026-12-12 20:34–20:43
+UTC, read-only, archived under the cycle evidence directories) confirmed:
+the Tencent TokenHub and Token Plan pages still list
+`deepseek-v4-pro` / `deepseek-v4-pro-0813` without retirement markers
+(retained, recheck next cycle); the TokenHub list and announcement 2511
+confirm MiniMax-M2.7 went offline 2026-11-17 with no in-book Tencent route
+affected; Xiaomi Token Plan pages confirm `mimo-v2.6-pro-ultraspeed` is
+available on Pro/Max tiers (in-book since 2026-12-09); the MiniMax
+coding-plan pages mention M3/M4 (M4 in-book since 2026-12-05). Mistral
+and Venice were unreachable again (TLS reset after ClientHello, sixth
+consecutive cycle). Forward schedule unchanged: Tencent Hy3 goes offline
+2026-12-30 (opencode-go limit table already shows no hy3 member); the
+OpenAI Codex gpt-5.6-sol/terra picker auto-switch lands 2026-12-23
+(API-key sessions unaffected); Kimi K2.7 Code 2027-01-07.
+
 ## 2026-12-12 incremental review
 
 The December 12 Beijing cycle pinned the live `models.dev` payload
