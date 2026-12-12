@@ -177,6 +177,12 @@ pub enum InboxSubCommands {
     List,
     /// Show status and health for one MCP event subscription
     Status { binding_id: String },
+    /// Diagnose MCP event subscription health (read-only)
+    Doctor {
+        binding_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove an MCP event subscription (fences generation before stopping worker)
     Remove { binding_id: String },
 }

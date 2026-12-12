@@ -152,6 +152,37 @@ impl InboxStore {
             .collect())
     }
 
+    /// Read only the metadata needed to diagnose subscriptions. In particular,
+    /// do not decode a row with the intake/worker's strict config decoder.
+    pub fn mcp_subscription_diagnostic_rows(
+        &self,
+        owner: &str,
+        binding_id: Option<&str>,
+    ) -> Result<Vec<McpSubscriptionDiagnosticRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT binding_id,generation,status,config_json,remote_checkpoint IS NOT NULL,
+                    gap_detected,mcp_failure_kind
+             FROM inbox_bindings
+             WHERE owner_agent_id=?1 AND kind='mcp_subscription' AND (?2 IS NULL OR binding_id=?2)
+             ORDER BY binding_id",
+        )?;
+        let rows = stmt.query_map(params![owner, binding_id], |row| {
+            let evidence: Option<String> = row.get(6).ok();
+            Ok(McpSubscriptionDiagnosticRow {
+                binding_id: row.get(0)?,
+                generation: row.get(1)?,
+                status: BindingStatus::read(row, 2)?,
+                config_json: row.get(3).ok(),
+                has_checkpoint: row.get(4)?,
+                gap_detected: row.get(5)?,
+                failure_kind: evidence
+                    .as_deref()
+                    .and_then(McpSubscriptionFailureKind::from_sql),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Transition an active/opening/degraded MCP subscription out of active
     /// polling (into `paused`) with a terminal reason, retaining all committed
     /// entries, matched wait claims, and pending wake watermarks.
@@ -170,7 +201,7 @@ impl InboxStore {
             return Err(InboxError::BindingInactive(BindingStatus::Revoked));
         }
         tx.execute(
-            "UPDATE inbox_bindings SET status='paused',last_error=?2,updated_at=?3
+            "UPDATE inbox_bindings SET status='paused',last_error=?2,mcp_failure_kind=NULL,updated_at=?3
              WHERE binding_id=?1",
             params![scope.binding_id, reason, stamp(now)],
         )?;

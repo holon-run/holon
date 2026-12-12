@@ -50,7 +50,9 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
   and choose `--delivery poll` or `--delivery stream` only if you need to
   override automatic negotiation. Inspect and stop bindings with
   `holon inbox sub list`, `holon inbox sub status <binding_id>`, and
-  `holon inbox sub remove <binding_id>`.
+  `holon inbox sub remove <binding_id>`. Use the read-only
+  `holon inbox sub doctor [<binding_id>] [--json]` to diagnose failures and
+  read recovery guidance.
 - For ongoing intake, use a standing subscription with `--policy coalesced`
   and set `--quiet-window-ms` to debounce bursts. Wake-eligible events
   activate the agent automatically; no `WaitFor` is needed.

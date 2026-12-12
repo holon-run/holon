@@ -536,6 +536,14 @@ fn component_schemas() -> Map<String, Value> {
             component_schema::<crate::http::mcp::InboxMcpSubscriptionStatusResponse>(),
         ),
         (
+            "InboxMcpSubscriptionDiagnosticListResponse".into(),
+            component_schema::<crate::http::mcp::InboxMcpSubscriptionDiagnosticListResponse>(),
+        ),
+        (
+            "InboxMcpSubscriptionDiagnosticStatusResponse".into(),
+            component_schema::<crate::http::mcp::InboxMcpSubscriptionDiagnosticStatusResponse>(),
+        ),
+        (
             "InboxMcpSubscriptionRemoveResponse".into(),
             component_schema::<crate::http::mcp::InboxMcpSubscriptionRemoveResponse>(),
         ),
