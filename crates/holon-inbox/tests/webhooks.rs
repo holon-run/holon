@@ -223,7 +223,7 @@ fn webhook_purge_agent_clears_tokens_and_bindings() {
 }
 
 #[test]
-fn v1_database_upgrades_in_place_to_v2() {
+fn v1_database_upgrades_in_place_with_webhook_support() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inbox.db");
     {
@@ -243,6 +243,7 @@ fn v1_database_upgrades_in_place_to_v2() {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "DROP TABLE inbox_webhook_tokens;
+             ALTER TABLE inbox_bindings DROP COLUMN mcp_failure_kind;
              DELETE FROM inbox_bindings WHERE kind = 'webhook';
              PRAGMA user_version = 1;",
         )

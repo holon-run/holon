@@ -11,6 +11,7 @@
 //!   committing pages and checkpoints atomically into `inbox.db`.
 
 pub mod credentials;
+mod diagnosis;
 mod http_catalog;
 mod images;
 mod prompt;
@@ -199,6 +200,47 @@ pub struct McpSubscriptionSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct McpSubscriptionDiagnosticItem {
+    pub binding_id: String,
+    pub generation: u64,
+    pub status: BindingStatus,
+    pub has_checkpoint: bool,
+    pub gap_detected: bool,
+    pub diagnosis: McpSubscriptionDiagnosis,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct McpSubscriptionDiagnosis {
+    pub reason_code: McpSubscriptionReasonCode,
+    pub automatic_recovery: McpSubscriptionRecovery,
+    pub next_step: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuild_guidance: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum McpSubscriptionReasonCode {
+    Healthy,
+    Opening,
+    InvalidConfiguration,
+    MissingReference,
+    CredentialsUnavailable,
+    TemporaryNetworkFailure,
+    UpstreamConflict,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum McpSubscriptionRecovery {
+    NotNeeded,
+    Possible,
+    NotPossible,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct McpSubscriptionAddResult {
     pub binding_id: String,
     pub connector_id: String,
@@ -375,6 +417,14 @@ impl RuntimeHost {
         binding_id: &str,
     ) -> Result<McpSubscriptionSummary, McpHostError> {
         subscriptions::subscription_status(self, agent_id, binding_id).await
+    }
+
+    pub async fn mcp_subscription_diagnostics(
+        &self,
+        agent_id: &str,
+        binding_id: Option<&str>,
+    ) -> Result<Vec<McpSubscriptionDiagnosticItem>, McpHostError> {
+        subscriptions::diagnostics(self, agent_id, binding_id).await
     }
 
     pub async fn mcp_remove_subscription(
