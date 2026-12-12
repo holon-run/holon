@@ -639,6 +639,7 @@ async fn run_poll_worker(
                         &binding_id,
                         generation,
                         &stdio_poll_error_summary("events/poll", &err),
+                        Some(McpSubscriptionFailureKind::UpstreamConflict),
                     )
                     .await;
                     next_delay = conflict_backoff
@@ -778,7 +779,7 @@ mod poll_conflict_tests {
 // Do not format the underlying error on the stdio poll path. Only known
 // categories, fixed operation names, and a numeric JSON-RPC code are safe here.
 fn stdio_poll_error_summary(operation: &'static str, error: &McpError) -> String {
-    const AUTHENTICATION_FAILED: &str = "AUTHENTICATION_FAILED";
+    use diagnosis::AUTHENTICATION_FAILED;
     if let Some(code) = error.json_rpc_code() {
         // These are diagnostic hints, not observed HTTP transport statuses.
         let cause = match error.remote_category(&[GET_UPDATES_CONFLICT, AUTHENTICATION_FAILED]) {

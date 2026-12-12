@@ -12,6 +12,8 @@ use holon_inbox::{
 };
 use uxc_mcp::McpError;
 
+pub(super) const AUTHENTICATION_FAILED: &str = "AUTHENTICATION_FAILED";
+
 const REBUILD: &str = "Check that the connector exists, the owner is granted this event and delivery mode, and the original arguments are still valid. Recreate manually only after fixing those prerequisites. Do not assume a new binding or generation inherits the old checkpoint; a new subscription can replay or miss events depending on the upstream start policy. Verify the new binding ID, generation, and active state, then compare received events against known upstream history. If the upstream start or history cannot be verified, continuity is unknown.";
 
 pub(super) fn host_failure(error: &McpHostError, transport: &str) -> Option<Failure> {
@@ -24,7 +26,15 @@ pub(super) fn host_failure(error: &McpHostError, transport: &str) -> Option<Fail
 
 pub(super) fn client_failure(error: &McpError, transport: &str) -> Option<Failure> {
     match error {
-        error if error.is_authentication() => Some(Failure::CredentialsUnavailable),
+        // A stdio plugin can report upstream authentication failure without an HTTP transport status.
+        error
+            if error.is_authentication()
+                || (transport == "stdio"
+                    && error.remote_category(&[AUTHENTICATION_FAILED])
+                        == Some(AUTHENTICATION_FAILED)) =>
+        {
+            Some(Failure::CredentialsUnavailable)
+        }
         error if error.http_status() == Some(409) => Some(Failure::UpstreamConflict),
         McpError::Configuration => Some(Failure::InvalidConfiguration),
         McpError::Timeout | McpError::Disconnected if transport == "streamable_http" => {
