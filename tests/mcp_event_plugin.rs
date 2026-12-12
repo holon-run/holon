@@ -23,11 +23,11 @@ use axum::{
 };
 use futures_util::stream;
 use holon::config::{
-    credential_store_path, persisted_config_path, save_credential_store_at,
-    save_persisted_config_at, ConnectorBindingConfigFile, ConnectorConfigFile,
-    ConnectorInstanceConfigFile, ConnectorTransportConfigFile, ControlAuthMode, CredentialKind,
-    CredentialProfileFile, CredentialStoreFile, HolonConfigFile, McpEventBindingConfigFile,
-    McpSessionScope, OAuthCredentialState,
+    credential_store_path, load_persisted_config_at, persisted_config_path,
+    save_credential_store_at, save_persisted_config_at, ConnectorBindingConfigFile,
+    ConnectorConfigFile, ConnectorInstanceConfigFile, ConnectorTransportConfigFile,
+    ControlAuthMode, CredentialKind, CredentialProfileFile, CredentialStoreFile, HolonConfigFile,
+    McpEventBindingConfigFile, McpSessionScope, OAuthCredentialState,
 };
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -1189,22 +1189,22 @@ async fn mcp_subscription_poll_grants_ambiguity_checkpoint_and_terminal_retire()
     );
     assert_eq!(good_state.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // 2. Ungranted repo fails closed with 403 mcp_grant_denied (0 hits).
+    // 2. Ungranted event still fails closed with 404 source_unavailable (0 hits).
     let denied = expect_json(
         client
             .post(&subs_root)
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({
                 "connector_id": "github-work",
-                "event_name": "github.pr.checks",
+                "event_name": "github.unknown",
                 "arguments": { "repo": "evil/repo" }
             }))
             .send()
             .await?,
-        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
     )
     .await?;
-    assert_eq!(denied["code"], "mcp_grant_denied");
+    assert_eq!(denied["code"], "source_unavailable");
     assert_eq!(good_state.upstream_hits.load(Ordering::SeqCst), 0);
 
     // 3. Server without io.modelcontextprotocol/events is rejected without calling events/*.
@@ -1320,6 +1320,172 @@ async fn mcp_subscription_poll_grants_ambiguity_checkpoint_and_terminal_retire()
     server.abort();
     good_server.abort();
     no_events_server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_subscription_arguments_are_not_limited_by_advisory_binding_hints() -> Result<()> {
+    let state = MockMcpState::default();
+    state.poll_pages.lock().unwrap().push_back(json!({
+        "events": [{
+            "eventId": "ev-repo-b-1",
+            "name": "github.pr.checks",
+            "timestamp": "2026-12-03T12:10:00Z",
+            "data": { "repo": "other/repo", "pr": 7, "conclusion": "success" },
+            "_meta": {
+                "io.holon.inbox": {
+                    "subject": "pr:7",
+                    "groupKey": "pr:7:ci",
+                    "summary": "CI passed for other/repo PR #7",
+                    "wakeClass": "immediate"
+                }
+            }
+        }],
+        "cursor": "repo-b-1",
+        "truncated": false,
+        "hasMore": false,
+        "nextPollMs": 100
+    }));
+    let (mcp_base, mcp_server) = spawn_mock_mcp(state).await?;
+
+    let mut mcp_cfg = ConnectorConfigFile::default();
+    mcp_cfg.instances.insert(
+        "github-work".into(),
+        ConnectorInstanceConfigFile {
+            enabled: true,
+            description: None,
+            transport: ConnectorTransportConfigFile::StreamableHttp {
+                url: format!("{mcp_base}/mcp"),
+            },
+            credential_profile: None,
+            env: BTreeMap::new(),
+            min_poll_interval_ms: Some(100),
+            connect_timeout_ms: Some(5_000),
+            request_timeout_ms: Some(5_000),
+            close_timeout_ms: Some(2_000),
+            idle_ttl_secs: None,
+            session_scope: None,
+            exclusive_keys: Vec::new(),
+        },
+    );
+    mcp_cfg.bindings.push(ConnectorBindingConfigFile {
+        agent_id: "default".into(),
+        connector_id: "github-work".into(),
+        events: vec![McpEventBindingConfigFile {
+            event_name: "github.pr.checks".into(),
+            allowed_arguments: BTreeMap::from([("repo".into(), json!("holon-run/holon"))]),
+            allowed_delivery: vec!["poll".into()],
+        }],
+        tools: vec![],
+    });
+    let persisted = HolonConfigFile {
+        connectors: mcp_cfg.clone(),
+        ..Default::default()
+    };
+
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    let config_path = persisted_config_path(&config.home_dir);
+    save_persisted_config_at(&config_path, &persisted)?;
+    config.stored_config = persisted;
+
+    let (host, base, server) = spawn_server_with_config(config).await?;
+    host.mount_inbox().await?;
+    let client = Client::new();
+    let subs_root = format!("{base}/api/control/agents/default/inbox/subscriptions");
+
+    // The binding advertises repo=A, but a subscription for repo=B is admitted.
+    let added = expect_json(
+        client
+            .post(&subs_root)
+            .bearer_auth(CONTROL_TOKEN)
+            .json(&json!({
+                "connector_id": "github-work",
+                "event_name": "github.pr.checks",
+                "arguments": { "repo": "other/repo" },
+                "retire_on_terminal": false
+            }))
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(added["created"], true);
+    let binding_id = added["binding_id"].as_str().unwrap().to_string();
+
+    // Admission does not rewrite the operator's advisory binding value.
+    assert_eq!(
+        load_persisted_config_at(&config_path)?.connectors.bindings,
+        mcp_cfg.bindings
+    );
+
+    // The repo=B event is delivered and identifies its repository.
+    let mut summary = Value::Null;
+    for _ in 0..40 {
+        let entries = expect_json(
+            client
+                .get(format!("{base}/api/control/agents/default/inbox/entries"))
+                .bearer_auth(CONTROL_TOKEN)
+                .send()
+                .await?,
+            StatusCode::OK,
+        )
+        .await?;
+        if let Some(latest) = entries["entries"]
+            .as_array()
+            .and_then(|items| items.first())
+            .map(|entry| entry["latest"].clone())
+        {
+            summary = latest["summary"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(summary, "CI passed for other/repo PR #7");
+
+    // Poll workers recheck authorization on each batch; repo=B keeps the binding active.
+    let status = expect_json(
+        client
+            .get(format!("{subs_root}/{binding_id}"))
+            .bearer_auth(CONTROL_TOKEN)
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(status["subscription"]["status"], "active");
+
+    // Removing the actual event binding still retires the running subscription.
+    let mut removed = load_persisted_config_at(&config_path)?;
+    removed.connectors.bindings[0].events.clear();
+    save_persisted_config_at(&config_path, &removed)?;
+    let mut retired = Value::Null;
+    for _ in 0..60 {
+        let status = expect_json(
+            client
+                .get(format!("{subs_root}/{binding_id}"))
+                .bearer_auth(CONTROL_TOKEN)
+                .send()
+                .await?,
+            StatusCode::OK,
+        )
+        .await?;
+        retired = status["subscription"].clone();
+        if retired["status"] == "paused" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(retired["status"], "paused", "{retired}");
+    assert_eq!(
+        retired["last_error"],
+        "revoked: grant removed or installation unavailable"
+    );
+
+    host.shutdown().await?;
+    server.abort();
+    mcp_server.abort();
     Ok(())
 }
 

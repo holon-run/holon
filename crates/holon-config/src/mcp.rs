@@ -79,18 +79,21 @@ impl ConnectorConfigFile {
     }
 
     /// Resolve a single granted installation and the delivery modes admitted
-    /// by its bindings for `agent_id` and the supplied arguments.
+    /// by its bindings for `agent_id` and `event_name`.
     ///
     /// Enforces deterministic binding:
     /// - 0 matching granted instances -> `SourceUnavailable`
     /// - >1 matching granted instances when `installation_id` is omitted -> `AmbiguousSource`
-    /// - constrained `allowed_arguments` missing or mismatched -> `GrantDenied`
+    ///
+    /// `allowed_arguments` is advisory metadata kept for compatibility and
+    /// inspection; it never rejects a subscription. The event source's input
+    /// schema is the authority for required and valid arguments.
     pub fn resolve_event_binding<'a>(
         &'a self,
         agent_id: &str,
         installation_id: Option<&str>,
         event_name: &str,
-        arguments: &serde_json::Map<String, Value>,
+        _arguments: &serde_json::Map<String, Value>,
     ) -> std::result::Result<ResolvedMcpEventBinding<'a>, McpBindingError> {
         let event_name = event_name.trim();
         if event_name.is_empty() {
@@ -120,18 +123,9 @@ impl ConnectorConfigFile {
                     "agent '{agent_id}' is not granted event '{event_name}' on installation '{explicit_id}'"
                 )));
             }
-            let mut matching_arguments = matching_grants
-                .into_iter()
-                .filter(|grant| grant.admits_arguments(arguments))
-                .peekable();
-            if matching_arguments.peek().is_none() {
-                return Err(McpBindingError::GrantDenied(format!(
-                    "subscription arguments for '{event_name}' on '{explicit_id}' are outside operator grant"
-                )));
-            }
             let mut poll = false;
             let mut stream = false;
-            for grant in matching_arguments {
+            for grant in matching_grants {
                 poll |= grant.allows_delivery("poll");
                 stream |= grant.allows_delivery("stream");
             }
@@ -163,7 +157,7 @@ impl ConnectorConfigFile {
             ))),
             1 => {
                 let only_id = candidate_ids.into_iter().next().unwrap();
-                self.resolve_event_binding(agent_id, Some(&only_id), event_name, arguments)
+                self.resolve_event_binding(agent_id, Some(&only_id), event_name, _arguments)
             }
             _ => Err(McpBindingError::AmbiguousSource {
                 event_name: event_name.to_string(),
@@ -585,9 +579,10 @@ impl ConnectorBindingConfigFile {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct McpEventBindingConfigFile {
     pub event_name: String,
-    /// Required exact argument constraints. Every constrained key must be
-    /// present and equal in the subscription arguments; omitted keys or
-    /// wildcard strings are rejected fail-closed.
+    /// Advisory argument hints retained for compatibility and operator
+    /// inspection. They do not gate subscription admission or runtime
+    /// re-authorization; the event source's input schema decides which
+    /// arguments are required or valid.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub allowed_arguments: BTreeMap<String, Value>,
     /// Allowed delivery modes for this grant. When empty, allows `poll` and `stream`.
@@ -596,6 +591,10 @@ pub struct McpEventBindingConfigFile {
 }
 
 impl McpEventBindingConfigFile {
+    /// Whether supplied arguments satisfy these advisory hints.
+    ///
+    /// This is not used for subscription admission; it remains available for
+    /// callers that display or audit binding metadata.
     pub fn admits_arguments(&self, supplied: &serde_json::Map<String, Value>) -> bool {
         for (key, expected) in &self.allowed_arguments {
             let Some(actual) = supplied.get(key) else {
@@ -868,7 +867,7 @@ tools = ["list"]
     }
 
     #[test]
-    fn event_delivery_is_the_union_only_of_grants_that_allow_the_arguments() {
+    fn event_delivery_is_the_union_of_all_grants_for_the_event() {
         let mut cfg = sample_config();
         let event_name = "github.repo.events";
         let agent_id = "agent-1";
@@ -881,55 +880,100 @@ tools = ["list"]
         exact.events[0].allowed_delivery = vec!["poll".into()];
         let mut wildcard = exact.clone();
         wildcard.agent_id = "*".into();
+        // Advisory arguments do not exclude a grant from the delivery union.
         wildcard.events[0].allowed_arguments =
             BTreeMap::from([("repo".into(), json!("other/repo"))]);
         wildcard.events[0].allowed_delivery = vec!["stream".into()];
         cfg.bindings.push(wildcard);
 
         let args = json!({ "repo": "holon-run/holon" });
-        for matching_wildcard in [false, true] {
-            if matching_wildcard {
-                let wildcard = cfg
-                    .bindings
-                    .iter_mut()
-                    .find(|grant| grant.agent_id == "*")
-                    .unwrap();
-                wildcard.events[0].allowed_arguments.clear();
-            }
-            for _ in 0..2 {
-                let resolved = cfg
-                    .resolve_event_binding(
-                        agent_id,
-                        Some(installation_id),
-                        event_name,
-                        args.as_object().unwrap(),
-                    )
-                    .unwrap();
-                assert!(resolved.allows_delivery("poll"));
-                assert_eq!(resolved.allows_delivery("stream"), matching_wildcard);
-                cfg.bindings.reverse();
-            }
+        for _ in 0..2 {
+            let resolved = cfg
+                .resolve_event_binding(
+                    agent_id,
+                    Some(installation_id),
+                    event_name,
+                    args.as_object().unwrap(),
+                )
+                .unwrap();
+            assert!(resolved.allows_delivery("poll"));
+            assert!(resolved.allows_delivery("stream"));
+            cfg.bindings.reverse();
         }
     }
 
     #[test]
-    fn argument_grant_rejects_ungranted_repo_wildcard_and_missing_key() {
+    fn binding_for_repo_a_admits_subscription_for_repo_b() {
         let cfg = sample_config();
-        for bad in [
+        let args = json!({ "repo": "other/repo" });
+        let resolved = cfg
+            .resolve_event_binding(
+                "agent-1",
+                Some("github-work"),
+                "github.repo.events",
+                args.as_object().unwrap(),
+            )
+            .expect("advisory allowed_arguments must not block the subscription");
+        assert_eq!(resolved.installation_id, "github-work");
+        assert_eq!(
+            cfg.bindings[0].events[0].allowed_arguments.get("repo"),
+            Some(&json!("holon-run/holon"))
+        );
+    }
+
+    #[test]
+    fn advisory_argument_hints_do_not_gate_subscription_admission() {
+        let cfg = sample_config();
+        for args in [
             json!({ "repo": "other/repo" }),
             json!({ "repo": "*" }),
             json!({}),
+            json!({ "repo": "holon-run/holon", "state": "open" }),
         ] {
-            let err = cfg
+            let resolved = cfg
                 .resolve_event_binding(
                     "agent-1",
                     Some("github-work"),
                     "github.repo.events",
-                    bad.as_object().unwrap(),
+                    args.as_object().unwrap(),
                 )
-                .unwrap_err();
-            assert!(matches!(err, McpBindingError::GrantDenied(_)));
+                .expect("advisory hints must not reject subscription arguments");
+            assert_eq!(resolved.installation_id, "github-work");
         }
+    }
+
+    #[test]
+    fn unbound_event_and_delivery_mode_remain_denied() {
+        let cfg = sample_config();
+        let args = json!({ "repo": "holon-run/holon" });
+        assert!(matches!(
+            cfg.resolve_event_binding(
+                "agent-2",
+                Some("github-work"),
+                "github.repo.events",
+                args.as_object().unwrap(),
+            ),
+            Err(McpBindingError::SourceUnavailable(_))
+        ));
+        assert!(matches!(
+            cfg.resolve_event_binding(
+                "agent-1",
+                Some("github-work"),
+                "github.other.events",
+                args.as_object().unwrap(),
+            ),
+            Err(McpBindingError::SourceUnavailable(_))
+        ));
+        let resolved = cfg
+            .resolve_event_binding(
+                "agent-1",
+                Some("github-work"),
+                "github.repo.events",
+                args.as_object().unwrap(),
+            )
+            .unwrap();
+        assert!(resolved.allows_delivery("poll"));
+        assert!(!resolved.allows_delivery("stream"));
     }
 
     #[test]

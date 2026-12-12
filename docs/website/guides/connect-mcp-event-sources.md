@@ -21,9 +21,11 @@ for external event sources and tools:
 - On-demand tool calls are proxied by the runtime host so agents can fetch
   context or send replies without holding raw API tokens or OAuth credentials
   in their shell environment.
-- Access is scoped per `(agent, connector)` binding and per event argument
-  constraint under `connectors.instances` and `connectors.bindings` in
-  `$HOLON_HOME/config.json`.
+- Access is scoped per `(agent, connector)` binding and per granted event,
+  delivery mode, and tool name under `connectors.instances` and
+  `connectors.bindings` in `$HOLON_HOME/config.json`. Event
+  `allowed_arguments` values are advisory metadata, not an authorization
+  check.
 
 Holon does not bundle connector plugins. Event names, delivery modes, and tool
 names come from the MCP server you connect. Only MCP transports (`stdio` and
@@ -269,13 +271,16 @@ Binding rules:
   advertised by that instance. Tool exposure filters the catalog and callable
   tool names; it does not authorize or restrict individual tool arguments.
 - **Event constraint replacement:** naming an `--event` replaces the complete
-  constraint for that event (both allowed arguments and delivery modes).
+  binding record for that event (advisory argument hints and delivery modes).
   `--allow-arg` and `--delivery` require `--event`.
-- **Exact argument matching:** each `--allow-arg KEY=VALUE` parses `VALUE` as
-  JSON when valid and otherwise as a plain string. Every constrained key must
-  appear in the subscription arguments with strict JSON equality; omitted keys
-  or wildcard values such as `"*"` are rejected with `403 mcp_grant_denied`
-  before contacting the server.
+- **Advisory argument hints:** each `--allow-arg KEY=VALUE` parses `VALUE` as
+  JSON when valid and otherwise as a plain string, and records the result on
+  the binding. `allowed_arguments` is kept for compatibility and operator
+  inspection; it does not gate subscription admission or delivery, and the
+  event source's `inputSchema` decides which arguments are required or valid.
+  After upgrade, a binding written with `repo=A` no longer limits that agent to
+  `A`: it may subscribe to `repo=B`, and Holon does not add a per-agent
+  repository denial when the shared installation credentials can read `B`.
 - **Delivery modes:** omit `--delivery` to allow both `poll` and `stream`, or
   pass `--delivery poll` and/or `--delivery stream`.
 - **Quoting wildcards:** quote `'*'` in your shell so it is not expanded to

@@ -1045,14 +1045,19 @@ with custom header templates.
 | `events` | array | MCP event bindings; each item has `event_name` (string), optional `allowed_arguments` (object), and optional `allowed_delivery` (string list) |
 | `tools` | string_list | Allowed tool names on this instance, or `"*"` for all exposed tools; omitting `--tool` (and `--event`) when creating a binding is equivalent to `["*"]` |
 
-Every key in `allowed_arguments` must be present in the subscription arguments
-and match with strict JSON equality; omitted keys and wildcard values are
-rejected. When `allowed_delivery` is omitted or empty, both `poll` and `stream`
-are allowed. Access is fail-closed: without a matching binding, event
-subscriptions and tool calls are rejected without contacting the connector. If
-multiple bound MCP instances offer the same `event_name` and the caller omits
-`connector_id`, the host returns `ambiguous_source` with candidate instance
-IDs rather than choosing implicitly.
+`allowed_arguments` is advisory metadata kept for compatibility and operator
+inspection; it does not gate subscription admission or ongoing delivery.
+Required or invalid arguments are rejected by the event source's
+`inputSchema`. Existing bindings keep their values, but after upgrade a
+binding written with `repo=A` no longer limits that agent to `A` (for example,
+it may subscribe to `repo=B` when the shared installation credentials can read
+`B`). When `allowed_delivery` is omitted or empty, both `poll` and `stream` are
+allowed. Access is fail-closed for unbound events and tools: without a
+matching binding, event subscriptions and tool calls are rejected without
+contacting the connector. If multiple bound MCP instances offer the same
+`event_name` and the caller omits `connector_id`, the host returns
+`ambiguous_source` with candidate instance IDs rather than choosing
+implicitly.
 
 ### Example
 

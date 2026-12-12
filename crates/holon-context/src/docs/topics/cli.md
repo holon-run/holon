@@ -88,9 +88,11 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
 3. Use `holon config connector bind --agent <agent_id> --connector <id>`.
    With neither `--tool` nor `--event`, this exposes all tools. To add
    selected tools, repeat `--tool <name>`. To bind only an MCP event, use
-   `--event <name> --allow-arg KEY=VALUE --delivery poll` without `--tool`;
-   this does not add tool exposure. Quote `'*'` under `--agent` for all
-   agents. Exact-agent and wildcard bindings are additive.
+   `--event <name> [--allow-arg KEY=VALUE] [--delivery poll]` without
+   `--tool`; this does not add tool exposure. `--allow-arg` records advisory
+   argument hints for compatibility and inspection; it does not gate
+   subscription admission. Quote `'*'` under `--agent` for all agents.
+   Exact-agent and wildcard bindings are additive.
 4. Inspect with `holon config connector list` or `show <id>`. `disable`
    blocks access; `remove` also removes the instance's bindings. Use
    `holon config connector unbind --agent <agent_id> --connector <id>` to
@@ -108,10 +110,12 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
   The host keeps credential profiles in `$HOLON_HOME/credentials.json`
   rather than sending secrets to the agent; MCP servers must be trusted.
   Credentialed HTTP requests to schema-based connectors stay on the
-  configured origin and do not follow redirects. MCP event subscriptions
-  separately require every configured `allowed_arguments` key to match its
-  value exactly and fail closed on missing keys or mismatches. For least
-  privilege, register the same service as separate
+  configured origin and do not follow redirects. MCP event subscriptions are
+  gated by the `(agent, connector, event, delivery)` binding, not by
+  `allowed_arguments`; the event source's input schema decides required and
+  invalid arguments. Existing bindings written with `--allow-arg` remain
+  readable, but after upgrade they no longer restrict which argument values
+  that agent may subscribe to. For least privilege, register the same service as separate
   instances (for example `github-ro` and `github-rw`), attach separate
   `credential_profile` values, and bind each agent to the instance it needs.
 - **Exposure and misuse guardrail:** `bindings[].tools` filters prompt

@@ -14,7 +14,7 @@ order: 108
 
 - MCP 服务器的入站事件直接落入目标 Agent 的持久化 inbox 账本，不需要额外部署 Webhook 桥接服务，也不会在每次轮询周期唤醒 Agent。
 - 按需工具调用由 runtime 宿主代为转发，Agent 可以拉取外部上下文或发送回复，但它的 shell 环境中不会出现原始 API token 或 OAuth 凭据。
-- 访问权限在 `$HOLON_HOME/config.json` 的 `connectors.instances` 与 `connectors.bindings` 下按 `(agent, connector)` 绑定和事件参数约束精细控制。
+- 访问权限在 `$HOLON_HOME/config.json` 的 `connectors.instances` 与 `connectors.bindings` 下按 `(agent, connector)` 绑定以及事件、投递模式与工具名授权控制。事件绑定中的 `allowed_arguments` 只是提示性元数据，不参与准入判断。
 
 Holon 本身不捆绑具体的连接器插件。事件名称、投递模式和工具名称均由你接入的 MCP 服务器定义。只有 MCP 传输（`stdio` 和 `streamable_http`）支持 inbox 事件订阅；OpenAPI、GraphQL 和 JSON-RPC 连接器仅提供工具，请参阅[将 HTTP API 接入为 Agent 工具](/zh-CN/guides/connect-http-connectors.md)。
 
@@ -171,8 +171,9 @@ holon config connector bind --agent main --connector team-events \
 绑定规则：
 
 - **工具合并：** 重复执行 `bind` 会把 `--tool` 名称合并到精确的 `(agent, connector)` 绑定中。传 `--tool '*'` 会暴露该实例声明的全部工具。工具暴露只过滤目录与可调用的工具名称，不授权也不限制单个工具的参数。
-- **事件约束替换：** 指定某个 `--event` 会替换该事件的完整约束（允许的参数与投递模式）。`--allow-arg` 和 `--delivery` 必须与 `--event` 一起使用。
-- **精确参数匹配：** 每个 `--allow-arg KEY=VALUE` 会先尝试按 JSON 解析，失败则按普通字符串处理。每个受约束的键都必须出现在订阅参数中并满足严格 JSON 相等；遗漏键或 `"*"` 之类的通配值会在连接服务器之前返回 `403 mcp_grant_denied`。
+- **事件约束替换：** 指定某个 `--event` 会替换该事件的完整绑定记录（提示性参数与投递模式）。`--allow-arg` 和 `--delivery` 必须与 `--event` 一起使用。
+- **提示性参数：** 每个 `--allow-arg KEY=VALUE` 会先尝试按 JSON 解析，失败则按普通字符串处理，并把结果记录在绑定上。`allowed_arguments` 仅为兼容和操作者查看保留；它不决定订阅准入或投递，订阅参数是否必填、是否合法由事件源的 `inputSchema` 判断。
+  升级后，旧绑定中写入的 `repo=A` 不再把该 Agent 限于 `A`：它可以订阅 `repo=B`；当共享的安装级凭据能够读取 `B` 时，Holon 不会额外按 Agent 拒绝 `B`。
 - **投递模式：** 省略 `--delivery` 表示同时允许 `poll` 和 `stream`，也可以只传 `--delivery poll` 和/或 `--delivery stream`。
 - **通配符引用：** 在 shell 中给 `'*'` 加引号，避免被展开成本地文件名。只有确实想放开该实例的全部工具时才用 `--tool '*'`；只有明确需要 runtime 级全局绑定时才使用 `--agent '*'`。精确的 Agent 绑定不会收窄通配绑定。
 
