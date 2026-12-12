@@ -4,17 +4,19 @@ pub(crate) use holon_storage::workspace_context::{
     active_execution_roots_on, decode_execution_root_entry_payload, workspace_entries_on,
 };
 
-pub(crate) use holon_storage::agent_registry::{
-    decode_external_trigger_payload, decode_work_item_continuation_payload,
-};
-pub(crate) use holon_storage::codec::{enum_string, timestamp};
+pub(crate) use holon_storage::codec::{enum_string, reserve_source_vec_slot, timestamp};
 pub(crate) use holon_storage::codec::{parse_optional_timestamp, parse_timestamp};
 pub(crate) use holon_storage::evidence::{
     context_anchor_messages_on, context_message_by_id_on, context_recent_transcript_on,
     context_transcript_by_id_on, context_transcript_for_turns_on, decode_message_payload,
     decode_transcript_entry_payload, latest_trusted_operator_on,
 };
-pub(crate) use holon_storage::wait::{decode_wait_condition_row, wait_condition_decode_error};
+pub(crate) use holon_storage::external_trigger::{
+    context_external_triggers_on, decode_external_trigger_payload,
+};
+pub(crate) use holon_storage::wait::{
+    context_active_waits_on, decode_wait_condition_row, wait_condition_decode_error,
+};
 
 pub(crate) use holon_storage::task::upsert_task_tx;
 #[cfg(any(test, feature = "http-test-support"))]
@@ -29,9 +31,12 @@ pub(crate) use holon_storage::task::{
     StateTransitionOutcome, TaskRowWriteMode,
 };
 
+use holon_storage::work_item;
 pub(crate) use holon_storage::work_item::{
-    context_work_item_by_id_on, context_work_items_by_ids_on, decode_work_item_payload,
-    insert_new_work_item_tx, update_expected_work_item_tx,
+    context_active_continuations_on, context_non_open_work_items_on, context_open_work_items_on,
+    context_work_item_by_id_on, context_work_items_by_ids_on,
+    decode_work_item_continuation_payload, decode_work_item_payload, insert_new_work_item_tx,
+    update_expected_work_item_tx,
 };
 
 #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -74,9 +79,6 @@ use crate::runtime_event::RuntimeEventKind;
 use crate::types::*;
 pub(crate) use holon_storage::evidence::context_evidence_by_id_on;
 pub(crate) use holon_storage::evidence::upsert_execution_root_entry_unchecked_tx;
-
-mod active_wait_material;
-use active_wait_material::active_wait_records;
 
 const MESSAGES_APPEND: RuntimeDbWriteContext =
     RuntimeDbWriteContext::sync("messages.append", "messages");
@@ -265,50 +267,28 @@ impl WorkItemRepository<'_> {
     }
 
     pub fn latest(&self, work_item_id: &str) -> Result<Option<WorkItemRecord>> {
-        self.db.with_read(|connection| {
-            connection
-                .query_row(
-                    "SELECT payload_json FROM work_items WHERE work_item_id = ?1",
-                    [work_item_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?
-                .map(|payload| decode_work_item_payload(&payload))
-                .transpose()
-        })
+        self.db
+            .with_read(|connection| work_item::work_item_by_id_on(connection, work_item_id))
     }
 
     pub fn latest_for_agent(&self, agent_id: &str, limit: usize) -> Result<Vec<WorkItemRecord>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        self.db.with_read(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT payload_json
-             FROM work_items
-             WHERE agent_id = ?1
-             ORDER BY updated_at DESC, created_at DESC, work_item_id ASC
-             LIMIT ?2",
-            )?;
-            work_queue_records(&mut statement, params![agent_id, limit])
-        })
+        self.db
+            .with_read(|connection| work_item::latest_work_items_on(connection, agent_id, limit))
     }
 
     /// All open work items for one agent. Open items are scheduler candidates,
     /// so this set is naturally bounded by live scheduling state.
     pub fn open_for_agent(&self, agent_id: &str) -> Result<Vec<WorkItemRecord>> {
         self.db
-            .with_read(|connection| context_open_work_items_on(&connection, agent_id))
+            .with_read(|connection| context_open_work_items_on(connection, agent_id))
     }
 
     pub(crate) fn nonterminal_for_agent(&self, agent_id: &str) -> Result<Vec<WorkItemRecord>> {
-        self.db.with_read(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT payload_json FROM work_items WHERE agent_id = ?1 AND state != 'completed'",
-            )?;
-            work_queue_records(&mut statement, [agent_id])
-        })
+        self.db
+            .with_read(|connection| work_item::nonterminal_work_items_on(connection, agent_id))
     }
 
     /// Most recent non-open work items for one agent, bounded by `limit`.
@@ -322,7 +302,7 @@ impl WorkItemRepository<'_> {
             return Ok(Vec::new());
         }
         self.db
-            .with_read(|connection| context_non_open_work_items_on(&connection, agent_id, limit))
+            .with_read(|connection| context_non_open_work_items_on(connection, agent_id, limit))
     }
 
     /// Batched lookup of work items by id, replacing per-id connections on
@@ -340,40 +320,17 @@ impl WorkItemRepository<'_> {
 
     fn latest_many_by_id(&self, work_item_ids: &[impl AsRef<str>]) -> Result<Vec<WorkItemRecord>> {
         let mut records = Vec::new();
-        for chunk in work_item_ids.chunks(128) {
-            const PREFIX: &[u8] = b"SELECT payload_json FROM work_items WHERE work_item_id IN (";
-            let mut sql = [b' '; PREFIX.len() + 128 * 2];
-            sql[..PREFIX.len()].copy_from_slice(PREFIX);
-            for index in 0..chunk.len() {
-                sql[PREFIX.len() + index * 2] = b'?';
-                sql[PREFIX.len() + index * 2 + 1] =
-                    if index + 1 == chunk.len() { b')' } else { b',' };
-            }
-            let sql = std::str::from_utf8(&sql[..PREFIX.len() + chunk.len() * 2])?;
+        for chunk in work_item_ids.chunks(work_item::WORK_ITEM_ID_BATCH_SIZE) {
             self.db.with_read(|connection| {
-                let mut statement = connection.prepare(sql)?;
-                work_queue_records_into(
-                    &mut statement,
-                    params_from_iter(chunk.iter().map(AsRef::as_ref)),
-                    &mut records,
-                )?;
-                Ok(())
+                work_item::append_work_items_by_ids_on(connection, chunk, &mut records)
             })?;
         }
         Ok(records)
     }
 
     pub fn latest_all(&self) -> Result<Vec<WorkItemRecord>> {
-        self.db.with_read(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT payload_json
-             FROM work_items
-             ORDER BY updated_at DESC, created_at DESC, work_item_id ASC",
-            )?;
-            let mut records = work_queue_records(&mut statement, [])?;
-            records.reverse();
-            Ok(records)
-        })
+        self.db
+            .with_read(|connection| work_item::all_work_items_on(connection))
     }
 }
 
@@ -3119,7 +3076,7 @@ impl WorkItemContinuationRepository<'_> {
 
     pub fn active_for_agent(&self, agent_id: &str) -> Result<Vec<WorkItemContinuationFrame>> {
         self.db
-            .with_read(|connection| context_active_continuations_on(&connection, agent_id))
+            .with_read(|connection| context_active_continuations_on(connection, agent_id))
     }
 
     pub fn latest_all(&self) -> Result<Vec<WorkItemContinuationFrame>> {
@@ -3284,7 +3241,7 @@ impl ExternalTriggerRepository<'_> {
 
     pub fn latest_for_agent(&self, agent_id: &str) -> Result<Vec<ExternalTriggerRecord>> {
         self.db
-            .with_read(|connection| context_external_triggers_on(&connection, agent_id))
+            .with_read(|connection| context_external_triggers_on(connection, agent_id))
     }
 
     pub fn latest_for_agent_limit(
@@ -3295,16 +3252,9 @@ impl ExternalTriggerRepository<'_> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         self.db.with_read(|connection| {
-            external_trigger_list_on(
-                &connection,
-                "SELECT payload_json
-             FROM external_triggers
-             WHERE target_agent_id = ?1
-             ORDER BY created_at DESC, external_trigger_id ASC
-             LIMIT ?2",
-                params![agent_id, limit],
+            holon_storage::external_trigger::recent_external_triggers_on(
+                connection, agent_id, limit,
             )
         })
     }
@@ -3371,15 +3321,7 @@ impl ExternalTriggerRepository<'_> {
 
     pub(crate) fn active_for_agent(&self, agent_id: &str) -> Result<Vec<ExternalTriggerRecord>> {
         self.db.with_read(|connection| {
-            let mut statement = connection.prepare("SELECT payload_json FROM external_triggers WHERE target_agent_id=?1 AND status='active' ORDER BY created_at DESC, external_trigger_id ASC")?;
-            let mut rows = statement.query([agent_id])?;
-            let mut records = Vec::new();
-            while let Some(row) = rows.next()? {
-                reserve_source_vec_slot(&mut records)?;
-                let payload = row.get_ref(0)?.as_str()?;
-                records.push(decode_external_trigger_payload(payload)?);
-            }
-            Ok(records)
+            holon_storage::external_trigger::active_external_triggers_on(connection, agent_id)
         })
     }
 
@@ -3418,15 +3360,7 @@ impl ExternalTriggerRepository<'_> {
 
     pub fn latest_all(&self) -> Result<Vec<ExternalTriggerRecord>> {
         self.db.with_read(|connection| {
-            let mut records = external_trigger_list_on(
-                &connection,
-                "SELECT payload_json
-             FROM external_triggers
-             ORDER BY created_at DESC, external_trigger_id ASC",
-                [],
-            )?;
-            records.reverse();
-            Ok(records)
+            holon_storage::external_trigger::all_external_triggers_on(connection)
         })
     }
 }
@@ -3673,7 +3607,7 @@ impl TaskRepository<'_> {
     }
 
     pub fn latest_for_agent(&self, agent_id: &str, limit: usize) -> Result<Vec<TaskRecord>> {
-        self.query_for_agent(agent_id, "owner_agent_id = ?1", [agent_id], limit)
+        self.query_for_agent(agent_id, RecordListStatus::All, limit)
     }
 
     #[cfg(test)]
@@ -3736,21 +3670,11 @@ impl TaskRepository<'_> {
     }
 
     pub fn active_for_agent(&self, agent_id: &str, limit: usize) -> Result<Vec<TaskRecord>> {
-        self.query_for_agent(
-            agent_id,
-            "owner_agent_id = ?1 AND status IN ('queued', 'running', 'cancelling')",
-            [agent_id],
-            limit,
-        )
+        self.query_for_agent(agent_id, RecordListStatus::Active, limit)
     }
 
     pub fn terminal_for_agent(&self, agent_id: &str, limit: usize) -> Result<Vec<TaskRecord>> {
-        self.query_for_agent(
-            agent_id,
-            "owner_agent_id = ?1 AND status IN ('completed', 'failed', 'cancelled', 'interrupted')",
-            [agent_id],
-            limit,
-        )
+        self.query_for_agent(agent_id, RecordListStatus::Terminal, limit)
     }
 
     pub fn active_owner_agent_ids(&self) -> Result<Vec<String>> {
@@ -3772,16 +3696,15 @@ impl TaskRepository<'_> {
 
     fn query_for_agent(
         &self,
-        _agent_id: &str,
-        where_clause: &str,
-        params: [&str; 1],
+        agent_id: &str,
+        status: RecordListStatus,
         limit: usize,
     ) -> Result<Vec<TaskRecord>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         self.db.with_read(|connection| {
-            context_tasks_query_on(&connection, _agent_id, where_clause, params, limit)
+            holon_storage::task::query_tasks_for_agent(connection, agent_id, status, limit)
         })
     }
 }
@@ -3971,7 +3894,7 @@ impl WaitConditionRepository<'_> {
 
     pub fn active_for_agent(&self, agent_id: &str) -> Result<Vec<WaitConditionRecord>> {
         self.db
-            .with_read(|connection| context_active_waits_on(&connection, agent_id))
+            .with_read(|connection| context_active_waits_on(connection, agent_id))
     }
 
     pub fn unresolved_for_agent(&self, agent_id: &str) -> Result<Vec<WaitConditionRecord>> {
@@ -4010,18 +3933,8 @@ impl WaitConditionRepository<'_> {
     }
 
     pub fn active_all(&self) -> Result<Vec<WaitConditionRecord>> {
-        self.db.with_read(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT wait_condition_id, agent_id, work_item_id, status, kind, source,
-                subject_ref, waiting_for, created_at, updated_at, expires_at,
-                resolved_at, cancelled_at, last_turn_id, trigger_message_id, triggered_at,
-                wake_sources_json, continuation_json
-             FROM wait_conditions
-             WHERE status = 'active'
-             ORDER BY updated_at DESC, created_at DESC, wait_condition_id ASC",
-            )?;
-            active_wait_records(&mut statement, [])
-        })
+        self.db
+            .with_read(|connection| holon_storage::wait::all_active_waits_on(connection))
     }
 
     pub fn recheck_owner_agent_ids(&self) -> Result<Vec<String>> {
@@ -8768,37 +8681,6 @@ fn timer_list_on(
     Ok(records)
 }
 
-pub(crate) fn context_open_work_items_on(
-    connection: &rusqlite::Connection,
-    agent_id: &str,
-) -> Result<Vec<WorkItemRecord>> {
-    let mut statement = connection.prepare(
-        "SELECT payload_json
-         FROM work_items
-         WHERE agent_id = ?1 AND state = 'open'",
-    )?;
-    work_queue_records(&mut statement, [agent_id])
-}
-
-pub(crate) fn context_non_open_work_items_on(
-    connection: &rusqlite::Connection,
-    agent_id: &str,
-    limit: usize,
-) -> Result<Vec<WorkItemRecord>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut statement = connection.prepare(
-        "SELECT payload_json
-         FROM work_items
-         WHERE agent_id = ?1 AND state != 'open'
-         ORDER BY updated_at DESC, created_at DESC, work_item_id ASC
-         LIMIT ?2",
-    )?;
-    work_queue_records(&mut statement, params![agent_id, limit])
-}
-
 pub(crate) fn borrowed_payload<'row>(row: &'row rusqlite::Row<'_>) -> Result<&'row str> {
     let value = row.get_ref(0)?;
     Ok(value.as_str().map_err(|error| match error {
@@ -8812,84 +8694,6 @@ pub(crate) fn borrowed_payload<'row>(row: &'row rusqlite::Row<'_>) -> Result<&'r
         }
         error => rusqlite::Error::FromSqlConversionFailure(0, value.data_type(), Box::new(error)),
     })?)
-}
-
-// The caller retains the original material holder through its projection.
-fn work_queue_records(
-    statement: &mut rusqlite::Statement<'_>,
-    params: impl rusqlite::Params,
-) -> Result<Vec<WorkItemRecord>> {
-    let mut records = Vec::<WorkItemRecord>::new();
-    work_queue_records_into(statement, params, &mut records)?;
-    Ok(records)
-}
-
-fn work_queue_records_into(
-    statement: &mut rusqlite::Statement<'_>,
-    params: impl rusqlite::Params,
-    records: &mut Vec<WorkItemRecord>,
-) -> Result<()> {
-    let mut rows = statement.query(params)?;
-    while let Some(row) = rows.next()? {
-        let payload = borrowed_sql_text(row, 0)?;
-        if records.len() == records.capacity() {
-            let additional = records.capacity().max(4);
-            records.try_reserve_exact(additional)?;
-        }
-        records.push(decode_work_item_payload(payload)?);
-    }
-    Ok(())
-}
-
-pub(crate) fn context_active_continuations_on(
-    connection: &rusqlite::Connection,
-    agent_id: &str,
-) -> Result<Vec<WorkItemContinuationFrame>> {
-    let mut statement = connection.prepare(
-        "SELECT payload_json
-         FROM work_item_continuations
-         WHERE agent_id = ?1 AND state = 'active'
-         ORDER BY updated_at DESC, created_at DESC, continuation_id ASC",
-    )?;
-    let mut rows = statement.query([agent_id])?;
-    let mut records = Vec::<WorkItemContinuationFrame>::new();
-    while let Some(row) = rows.next()? {
-        if records.len() == records.capacity() {
-            let additional = records.capacity().max(4);
-            records
-                .try_reserve_exact(additional)
-                .context("continuation slots allocation")?;
-        }
-        let value = row.get_ref(0)?;
-        let column_name = row.as_ref().column_name(0)?;
-        let payload = value.as_str().map_err(|error| match error {
-            rusqlite::types::FromSqlError::InvalidType => {
-                rusqlite::Error::InvalidColumnType(0, column_name.to_owned(), value.data_type())
-            }
-            rusqlite::types::FromSqlError::Other(error) => {
-                rusqlite::Error::FromSqlConversionFailure(0, value.data_type(), error)
-            }
-            error => {
-                rusqlite::Error::FromSqlConversionFailure(0, value.data_type(), Box::new(error))
-            }
-        })?;
-        records.push(decode_work_item_continuation_payload(payload)?);
-    }
-    Ok(records)
-}
-
-pub(crate) fn context_external_triggers_on(
-    connection: &rusqlite::Connection,
-    agent_id: &str,
-) -> Result<Vec<ExternalTriggerRecord>> {
-    external_trigger_list_on(
-        connection,
-        "SELECT payload_json
-         FROM external_triggers
-         WHERE target_agent_id = ?1
-         ORDER BY created_at DESC, external_trigger_id ASC",
-        [agent_id],
-    )
 }
 
 // The caller owns the active phase through its returned records. Legacy
@@ -8907,74 +8711,6 @@ fn external_trigger_on(
 fn external_trigger_row(row: &rusqlite::Row<'_>) -> Result<ExternalTriggerRecord> {
     let payload = row.get_ref(0)?.as_str()?;
     decode_external_trigger_payload(payload)
-}
-
-fn external_trigger_list_on(
-    connection: &rusqlite::Connection,
-    sql: &str,
-    params: impl rusqlite::Params,
-) -> Result<Vec<ExternalTriggerRecord>> {
-    let mut statement = connection.prepare(sql)?;
-    let mut rows = statement.query(params)?;
-    let mut records = Vec::<ExternalTriggerRecord>::new();
-    while let Some(row) = rows.next()? {
-        if records.len() == records.capacity() {
-            let additional = records.capacity().max(4);
-            records
-                .try_reserve_exact(additional)
-                .context("trigger list slots allocation")?;
-        }
-        records.push(external_trigger_row(row)?);
-    }
-    Ok(records)
-}
-
-pub(crate) fn context_tasks_query_on(
-    connection: &rusqlite::Connection,
-    _agent_id: &str,
-    where_clause: &str,
-    params: [&str; 1],
-    limit: usize,
-) -> Result<Vec<TaskRecord>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let sql = format!(
-        "SELECT payload_json
-         FROM tasks
-         WHERE {where_clause}
-         ORDER BY updated_at DESC, created_at DESC, task_id ASC
-         LIMIT {limit}",
-    );
-    let mut statement = connection.prepare(&sql)?;
-    let mut rows = statement.query(params)?;
-    let mut records = Vec::<TaskRecord>::new();
-    while let Some(row) = rows.next()? {
-        let payload = borrowed_sql_text(row, 0)?;
-        if records.len() == records.capacity() {
-            let additional = records.capacity().max(4);
-            records.try_reserve_exact(additional)?;
-        }
-        records.push(decode_task_payload(payload)?);
-    }
-    Ok(records)
-}
-
-pub(crate) fn context_active_waits_on(
-    connection: &rusqlite::Connection,
-    agent_id: &str,
-) -> Result<Vec<WaitConditionRecord>> {
-    let mut statement = connection.prepare(
-        "SELECT wait_condition_id, agent_id, work_item_id, status, kind, source,
-            subject_ref, waiting_for, created_at, updated_at, expires_at,
-            resolved_at, cancelled_at, last_turn_id, trigger_message_id, triggered_at,
-            wake_sources_json, continuation_json
-         FROM wait_conditions
-         WHERE agent_id = ?1 AND status = 'active'
-         ORDER BY updated_at DESC, created_at DESC, wait_condition_id ASC",
-    )?;
-    active_wait_records(&mut statement, [agent_id])
 }
 
 pub(crate) fn context_recent_evidence_on(
@@ -9000,14 +8736,6 @@ pub(crate) fn context_recent_evidence_on(
             Ok(())
         },
     )
-}
-
-pub(crate) fn reserve_source_vec_slot<T>(records: &mut Vec<T>) -> Result<()> {
-    if records.len() == records.capacity() {
-        let additional = records.capacity().max(4);
-        records.try_reserve_exact(additional)?;
-    }
-    Ok(())
 }
 
 use holon_storage::retention_config::SCHEDULER_EVENT_WINDOW;

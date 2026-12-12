@@ -2,7 +2,8 @@ use anyhow::Result;
 use chrono::{TimeDelta, TimeZone, Utc};
 use holon_domain::{
     execution_types::WorkspaceProjectionKind, DeliverySummaryRecord, ExecutionRootEntry,
-    WorkspaceEntry,
+    RecordListStatus, TaskKind, TaskRecord, TaskStatus, WakeSource, WorkItemContinuationFrame,
+    WorkItemRecord, WorkItemState, WorkspaceEntry,
 };
 use holon_storage::{
     conversation::{context_assigned_turn_tx, RevisionWrites},
@@ -11,6 +12,12 @@ use holon_storage::{
         upsert_workspace_entry_tx, EvidenceWrites,
     },
     migrations::migrate,
+    task::{query_tasks_for_agent, upsert_task_tx},
+    wait::context_active_waits_on,
+    work_item::{
+        self, context_active_continuations_on, context_non_open_work_items_on,
+        context_open_work_items_on,
+    },
     workspace_context::{active_execution_roots_on, workspace_entries_on, WorkspaceContext},
 };
 use rusqlite::{params, Connection};
@@ -161,5 +168,175 @@ fn workspace_reads_order_active_rows_and_isolate_projection_errors() -> Result<(
         workspace.roots("workspace-b").unwrap_err().to_string(),
         "context execution root workspace projection mismatch"
     );
+    Ok(())
+}
+
+#[test]
+fn work_item_listing_is_partitioned_by_agent() -> Result<()> {
+    let mut connection = migrated_connection()?;
+    let tx = connection.transaction()?;
+    let at = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+    for (agent, id, state, offset) in [
+        ("a", "open", WorkItemState::Open, 3),
+        ("b", "foreign", WorkItemState::Open, 4),
+        ("b", "foreign-done", WorkItemState::Completed, 4),
+        ("a", "done-z", WorkItemState::Completed, 2),
+        ("a", "done-a", WorkItemState::Completing, 2),
+        ("a", "older", WorkItemState::Completed, 1),
+    ] {
+        let mut item = WorkItemRecord::new(agent, id, state);
+        item.id = id.into();
+        item.created_at = at;
+        item.updated_at = at + TimeDelta::seconds(offset);
+        work_item::insert_new_work_item_tx(&tx, &item)?;
+    }
+    let ids =
+        |items: Vec<WorkItemRecord>| items.into_iter().map(|item| item.id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(work_item::latest_work_items_on(&tx, "a", 20)?),
+        ["open", "done-a", "done-z", "older"]
+    );
+    assert_eq!(ids(context_open_work_items_on(&tx, "a")?), ["open"]);
+    assert_eq!(
+        ids(context_non_open_work_items_on(&tx, "a", 2)?),
+        ["done-a", "done-z"]
+    );
+    assert!(context_non_open_work_items_on(&tx, "a", 0)?.is_empty());
+    let mut batch = Vec::new();
+    work_item::append_work_items_by_ids_on(&tx, &["open", "missing"], &mut batch)?;
+    work_item::append_work_items_by_ids_on(&tx, &["foreign"], &mut batch)?;
+    assert_eq!(ids(batch), ["open", "foreign"]);
+    Ok(())
+}
+
+#[test]
+fn task_active_listing_is_partitioned_by_agent_and_excludes_terminal() -> Result<()> {
+    let mut connection = migrated_connection()?;
+    let tx = connection.transaction()?;
+    let at = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+    for (id, agent, status, offset) in [
+        ("running", "a", TaskStatus::Running, 1),
+        ("queued", "a", TaskStatus::Queued, 1),
+        ("cancelling", "a", TaskStatus::Cancelling, 2),
+        ("completed", "a", TaskStatus::Completed, 3),
+        ("foreign", "b", TaskStatus::Running, 4),
+    ] {
+        upsert_task_tx(
+            &tx,
+            &TaskRecord {
+                id: id.into(),
+                agent_id: agent.into(),
+                kind: TaskKind::CommandTask,
+                status,
+                created_at: at,
+                updated_at: at + TimeDelta::seconds(offset),
+                parent_message_id: None,
+                work_item_id: None,
+                summary: None,
+                detail: None,
+                recovery: None,
+            },
+        )?;
+    }
+    let ids = |status, limit| -> Result<Vec<String>> {
+        Ok(query_tasks_for_agent(&tx, "a", status, limit)?
+            .into_iter()
+            .map(|task| task.id)
+            .collect())
+    };
+    assert_eq!(
+        ids(RecordListStatus::Active, usize::MAX)?,
+        ["cancelling", "queued", "running"]
+    );
+    assert_eq!(ids(RecordListStatus::Active, 1)?, ["cancelling"]);
+    assert_eq!(ids(RecordListStatus::Terminal, 1)?, ["completed"]);
+    assert_eq!(
+        ids(RecordListStatus::All, 20)?,
+        ["completed", "cancelling", "queued", "running"]
+    );
+    assert!(ids(RecordListStatus::All, 0)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn active_waits_read_projected_columns_and_report_only_in_scope_corruption() -> Result<()> {
+    let connection = migrated_connection()?;
+    for (agent, id, status, sources) in [
+        ("a", "z", "active", "[]"),
+        ("a", "a", "active", r#"[{"kind":"operator_input"}]"#),
+        ("a", "resolved", "resolved", "not-json"),
+        ("b", "foreign", "active", "not-json"),
+    ] {
+        connection.execute(
+            "INSERT INTO wait_conditions
+             (wait_condition_id, agent_id, work_item_id, status, kind, waiting_for,
+              created_at, updated_at, wake_sources_json, continuation_json, payload_json)
+             VALUES (?1, ?2, ?1, ?3, 'operator', 'input', '2026-01-01T00:00:00Z',
+                     '2026-01-02T00:00:00Z', ?4, '{\"step\":1}', '{}')",
+            params![id, agent, status, sources],
+        )?;
+    }
+    let waits = context_active_waits_on(&connection, "a")?;
+    assert_eq!(
+        waits
+            .iter()
+            .map(|wait| wait.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "z"]
+    );
+    assert_eq!(waits[0].wake_sources, [WakeSource::OperatorInput]);
+    assert_eq!(waits[0].continuation, Some(serde_json::json!({"step":1})));
+    let error = context_active_waits_on(&connection, "b")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("reading wait conditions") && error.contains("parsing wake_sources_json"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn active_continuations_filter_before_decoding_and_break_ties_by_id() -> Result<()> {
+    let connection = migrated_connection()?;
+    for (agent, id, state) in [
+        ("a", "z", "active"),
+        ("a", "a", "active"),
+        ("b", "foreign", "active"),
+        ("a", "old", "resumed"),
+    ] {
+        let mut frame =
+            WorkItemContinuationFrame::new_on_completed(agent, "paused", "current", None);
+        frame.id = id.into();
+        let payload = if agent == "a" && state == "active" {
+            serde_json::to_string(&frame)?
+        } else {
+            "not-json".into()
+        };
+        connection.execute(
+            "INSERT INTO work_item_continuations
+             (continuation_id, agent_id, suspended_work_item_id, active_work_item_id,
+              return_policy, state, created_at, updated_at, payload_json)
+             VALUES (?1, ?2, 'paused', 'current', 'on_completed', ?3,
+                     '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', ?4)",
+            params![id, agent, state, payload],
+        )?;
+    }
+    let active = context_active_continuations_on(&connection, "a")?;
+    assert_eq!(
+        active
+            .iter()
+            .map(|frame| frame.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "z"]
+    );
+    assert!(context_active_continuations_on(&connection, "b").is_err());
+    // Agent posture reads distinct suspended IDs without decoding frame bodies.
+    for agent in ["a", "b"] {
+        assert_eq!(
+            work_item::suspended_work_item_ids_on(&connection, agent)?,
+            ["paused"]
+        );
+    }
     Ok(())
 }

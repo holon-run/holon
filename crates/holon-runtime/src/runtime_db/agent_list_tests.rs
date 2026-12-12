@@ -143,7 +143,12 @@ fn task_and_timer_incarnation_and_data_share_snapshot_during_replacement_and_del
                 barrier.wait();
                 barrier.wait();
                 Ok((
-                    query_tasks_for_agent(view, "owner_agent_id = ?1", ["list-agent"], 20)?,
+                    query_tasks_for_agent(
+                        view,
+                        "list-agent",
+                        crate::types::RecordListStatus::All,
+                        20,
+                    )?,
                     recent_timers_for_agent(view, "list-agent", 50)?,
                 ))
             })

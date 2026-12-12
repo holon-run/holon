@@ -597,11 +597,10 @@ impl<'a> ContextDurableRead<'a> {
     pub(crate) fn active_tasks(&self, agent_id: &str) -> Result<Vec<TaskRecord>> {
         self.check_scope(agent_id)?;
         self.records(
-            repositories::context_tasks_query_on(
+            holon_storage::task::query_tasks_for_agent(
                 self.connection,
                 self.agent_id,
-                "owner_agent_id = ?1 AND status IN ('queued', 'running', 'cancelling')",
-                [self.agent_id],
+                crate::types::RecordListStatus::Active,
                 usize::MAX,
             )?,
             |record| &record.agent_id,
