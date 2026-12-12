@@ -54,14 +54,34 @@ jobs:
         env:
           ACP_NIGHTLY_HAS_CREDENTIAL: ${{ secrets.ACP_NIGHTLY_GEMINI_API_KEY != '' }}
         run: python3 scripts/acp_nightly.py credential
-      - name: Check locked agy and build the exact probe
+      # The download creates one 45-minute monotonic deadline for all four
+      # prepare steps; a later step never gets a fresh budget.
+      - name: Download and verify the locked agy package
         if: steps.credential.outputs.present == 'true'
-        id: preflight
-        timeout-minutes: 45
-        run: python3 scripts/acp_nightly.py prepare
+        id: download
+        run: python3 scripts/acp_nightly.py download
+      - name: Install and check the isolated agy version
+        if: steps.download.outputs.directory != ''
+        id: install
+        env:
+          ACP_NIGHTLY_PREPARE_DIR: ${{ steps.download.outputs.directory }}
+        run: python3 scripts/acp_nightly.py install
+      - name: Prepare the Rust toolchain
+        if: steps.install.outcome == 'success'
+        id: toolchain
+        env:
+          ACP_NIGHTLY_PREPARE_DIR: ${{ steps.download.outputs.directory }}
+        run: python3 scripts/acp_nightly.py toolchain
+      - name: Build and discover the exact ACP smoke test
+        if: steps.toolchain.outcome == 'success'
+        id: build
+        env:
+          ACP_NIGHTLY_PREPARE_DIR: ${{ steps.download.outputs.directory }}
+        run: python3 scripts/acp_nightly.py build
       - name: Run existing ACP smoke test once
-        if: steps.preflight.outputs.ready == 'true'
+        if: success() && steps.build.outputs.ready == 'true'
         timeout-minutes: 7
         env:
+          ACP_NIGHTLY_PREPARE_DIR: ${{ steps.download.outputs.directory }}
           GEMINI_API_KEY: ${{ secrets.ACP_NIGHTLY_GEMINI_API_KEY }}
         run: python3 scripts/acp_nightly.py probe
