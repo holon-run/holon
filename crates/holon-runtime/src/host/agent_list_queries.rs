@@ -1,4 +1,103 @@
 use super::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+struct RosterMemberFacts {
+    state: AgentState,
+    state_posture: Option<crate::types::AgentPostureProjection>,
+}
+
+fn roster_member_facts(
+    db: &RuntimeDb,
+    transaction: &rusqlite::Transaction<'_>,
+    rows: &[crate::runtime_db::AgentRosterRow],
+) -> Result<(
+    Vec<RosterMemberFacts>,
+    HashMap<String, crate::runtime_db::agent_list::AgentPostureFacts>,
+    BTreeMap<String, crate::types::WorkspaceEntry>,
+)> {
+    let mut members = Vec::new();
+    members.try_reserve_exact(rows.len())?;
+    let mut work_agents = Vec::new();
+    for row in rows {
+        db.check_read_cancellation()?;
+        let state = match row.agent_state_json.as_deref() {
+            Some(payload) => {
+                let mut state: AgentState = serde_json::from_str(payload).map_err(|error| {
+                    anyhow!(
+                        "unreadable roster agent state payload for {}: {error}",
+                        row.agent_id
+                    )
+                })?;
+                anyhow::ensure!(
+                    state.id == row.agent_id,
+                    "roster state scope differs for {}",
+                    row.agent_id
+                );
+                state.pending = row.pending_input_count;
+                state
+            }
+            None => try_stopped_unloaded_agent(&row.agent_id)?,
+        };
+        let state_posture =
+            crate::storage::derive_agent_posture_from_state(&state, row.pending_input_count > 0)?;
+        if state_posture.is_none() {
+            work_agents.push(row.agent_id.as_str());
+        }
+        members.push(RosterMemberFacts {
+            state,
+            state_posture,
+        });
+    }
+
+    let workspace_ids = members
+        .iter()
+        .flat_map(|member| secondary_workspace_ids(&member.state))
+        .collect();
+    let work =
+        holon_storage::agent_registry::list::collect_roster_work_facts(transaction, &work_agents)?;
+    let workspaces =
+        holon_storage::workspace_context::workspace_entries_for_ids(transaction, &workspace_ids)?;
+    Ok((members, work, workspaces))
+}
+
+fn secondary_workspace_ids(state: &AgentState) -> impl Iterator<Item = &str> {
+    let active_id = state
+        .active_workspace_entry
+        .as_ref()
+        .map(|entry| entry.workspace_id.as_str());
+    state
+        .attached_workspaces
+        .iter()
+        .map(String::as_str)
+        .filter(move |id| Some(*id) != active_id)
+}
+
+fn agent_list_entry_from_snapshot_facts<'a>(
+    identity: AgentIdentityRecord,
+    agent: AgentState,
+    catalog: impl Into<crate::config::ModelListCatalog<'a>>,
+    default_agent_id: &str,
+    scheduling_posture: crate::types::AgentPostureProjection,
+    attached_workspaces: Vec<crate::types::AgentListWorkspaceEntry>,
+) -> Result<AgentListEntry> {
+    let model = crate::runtime::try_agent_model_list_summary_for_catalog(catalog, &agent)?;
+    let waiting_reason = crate::runtime::lightweight_agent_list_waiting_reason(&agent);
+    Ok(AgentListEntry {
+        observation: None,
+        identity: AgentIdentityView::from_owned_record(identity, default_agent_id),
+        lifecycle: holon_domain::AgentLifecycleHint::from_status(&agent.id, agent.status.clone()),
+        status: agent.status,
+        scheduling_posture,
+        pending: agent.pending,
+        current_run_id: agent.current_run_id,
+        waiting_reason,
+        model,
+        active_workspace_entry: agent
+            .active_workspace_entry
+            .map(crate::types::ActiveWorkspaceEntry::without_projection_metadata),
+        attached_workspaces,
+    })
+}
 
 impl RuntimeHost {
     pub async fn list_agents(&self) -> Result<Vec<crate::runtime::OwnedAgentSummaryRead>> {
@@ -238,12 +337,16 @@ impl RuntimeHost {
     }
 
     fn agent_roster_snapshot_in_scoped(&self, db: &RuntimeDb) -> Result<AgentRosterSnapshotData> {
-        let rows = db.agent_roster_snapshot_rows()?;
+        let (rows, (members, mut work, workspaces)) =
+            db.read_agent_roster_snapshot(|tx, rows| {
+                let facts = roster_member_facts(db, tx, &rows.rows)?;
+                Ok((rows, facts))
+            })?;
         let config = self.config();
         let catalog = crate::config::ModelListCatalog::from_config(&config);
         let mut agents = Vec::new();
         agents.try_reserve_exact(rows.rows.len())?;
-        for row in rows.rows {
+        for (row, member) in rows.rows.into_iter().zip(members) {
             db.check_read_cancellation()?;
             let identity: AgentIdentityRecord =
                 serde_json::from_str(&row.identity_json).map_err(|error| {
@@ -252,21 +355,11 @@ impl RuntimeHost {
                         row.agent_id
                     )
                 })?;
-            let mut agent_state = row
-                .agent_state_json
-                .as_deref()
-                .map(|payload| {
-                    serde_json::from_str::<AgentState>(payload).map_err(|error| {
-                        anyhow!(
-                            "unreadable roster agent state payload for {}: {error}",
-                            row.agent_id
-                        )
-                    })
-                })
-                .transpose()?;
-            if let Some(state) = &mut agent_state {
-                state.pending = row.pending_input_count;
-            }
+            anyhow::ensure!(
+                identity.agent_id == row.agent_id,
+                "roster identity scope differs for {}",
+                row.agent_id
+            );
             let latest_brief = row
                 .latest_brief
                 .map(|brief| -> Result<AgentRosterLatestBriefData> {
@@ -292,8 +385,28 @@ impl RuntimeHost {
                     })
                 })
                 .transpose()?;
-            let agent =
-                self.agent_list_entry_from_committed_state_in(identity, agent_state, catalog, db)?;
+            let state = member.state;
+            let posture = match member.state_posture {
+                Some(posture) => posture,
+                None => crate::storage::derive_roster_work_posture(
+                    &state,
+                    work.remove(&row.agent_id)
+                        .context("missing roster work facts")?,
+                )?,
+            };
+            let mut seen = BTreeSet::new();
+            let attached_workspaces = secondary_workspace_ids(&state)
+                .filter(|id| seen.insert(*id))
+                .filter_map(|id| workspaces.get(id).cloned().map(Into::into))
+                .collect();
+            let agent = agent_list_entry_from_snapshot_facts(
+                identity,
+                state,
+                catalog,
+                &config.default_agent_id,
+                posture,
+                attached_workspaces,
+            )?;
             agents.push(AgentRosterEntryData {
                 agent,
                 event_head_seq: row.event_head_seq,
@@ -485,31 +598,16 @@ impl RuntimeHost {
             Some(agent) => agent,
             None => try_stopped_unloaded_agent(&identity.agent_id)?,
         };
-        let model = crate::runtime::try_agent_model_list_summary_for_catalog(catalog, &agent)?;
         let scheduling_posture = read_models.agent_posture_for_snapshot(&agent)?;
-        let waiting_reason = crate::runtime::lightweight_agent_list_waiting_reason(&agent);
         let attached_workspaces = db.agent_secondary_workspace_list_entries(&agent);
-        Ok(AgentListEntry {
-            observation: None,
-            identity: AgentIdentityView::from_owned_record(
-                identity,
-                &self.config().default_agent_id,
-            ),
-            lifecycle: holon_domain::AgentLifecycleHint::from_status(
-                &agent.id,
-                agent.status.clone(),
-            ),
-            status: agent.status,
+        agent_list_entry_from_snapshot_facts(
+            identity,
+            agent,
+            catalog,
+            &self.config().default_agent_id,
             scheduling_posture,
-            pending: agent.pending,
-            current_run_id: agent.current_run_id,
-            waiting_reason,
-            model,
-            active_workspace_entry: agent
-                .active_workspace_entry
-                .map(crate::types::ActiveWorkspaceEntry::without_projection_metadata),
             attached_workspaces,
-        })
+        )
     }
 
     pub async fn public_agent_activity_snapshots(

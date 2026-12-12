@@ -1,6 +1,5 @@
 //! Runtime read-model and recovery projections over canonical persistence.
 
-#[cfg(test)]
 use crate::runtime_db::agent_list::AgentPostureFacts;
 #[cfg(test)]
 use std::collections::{BTreeSet, HashMap};
@@ -1354,6 +1353,43 @@ pub(crate) fn derive_agent_posture_from_state(
         derive_agent_posture_before_work_queue(agent, has_queued_input)
             .map(AgentPostureFields::into_owned),
     )
+}
+
+/// Derive roster posture from open work in the committed snapshot only.
+/// The caller has already checked lifecycle, active turn and pending input.
+pub(crate) fn derive_roster_work_posture(
+    agent: &AgentState,
+    mut facts: AgentPostureFacts,
+) -> Result<AgentPostureProjection> {
+    let mut latest = QueueWorkBuilder::default();
+    for record in facts.open_work_items {
+        latest.push(clone_queue_work_item_key(&record.id)?, record)?;
+    }
+    let latest = latest.finish();
+    facts.active_wait_conditions.retain(|wait| {
+        wait.work_item_id.as_deref().is_none_or(|id| {
+            latest
+                .get(id)
+                .is_some_and(|item| item.state == WorkItemState::Open)
+        })
+    });
+    let task_wait = facts
+        .active_wait_conditions
+        .iter()
+        .find(|wait| {
+            wait.status == WaitConditionStatus::Active
+                && wait.kind == WaitConditionKind::Task
+                && wait.work_item_id == agent.current_work_item_id
+        })
+        .cloned();
+    let queue = derive_context_work_queue(
+        agent.current_work_item_id.as_deref(),
+        latest,
+        facts.external_triggers,
+        facts.active_wait_conditions,
+        facts.active_continuations,
+    )?;
+    Ok(derive_agent_posture_from_work_queue(&queue, task_wait.as_slice()).into_owned())
 }
 
 enum PostureReason<'a> {

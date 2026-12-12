@@ -1,3 +1,40 @@
+#[test]
+fn snapshot_routes_and_assembly_are_exposed_separately() {
+    let before = performance_snapshot();
+    let elapsed = Duration::from_millis(5);
+    record_http_json_response("/agents/snapshot", elapsed, 40);
+    record_http_json_response("/agents/{agent_id}/projection-snapshot", elapsed, 20);
+    record_roster_snapshot(elapsed, 2, 40);
+    record_projection_snapshot(elapsed, 20);
+    record_roster_snapshot_failure();
+    record_projection_snapshot_failure();
+
+    let after = performance_snapshot();
+    for route in ["/agents/snapshot", "/agents/{agent_id}/projection-snapshot"] {
+        let name = format!("http.json.{route}");
+        let old = before
+            .http
+            .iter()
+            .find(|metric| metric.name == name)
+            .unwrap();
+        let new = after
+            .http
+            .iter()
+            .find(|metric| metric.name == name)
+            .unwrap();
+        assert!(new.count > old.count);
+    }
+    for (old, new, members) in [
+        (before.roster_snapshot, after.roster_snapshot, 2),
+        (before.projection_snapshot, after.projection_snapshot, 1),
+    ] {
+        assert!(new.assembly.count > old.assembly.count);
+        assert!(new.assembly.total_bytes.unwrap() > old.assembly.total_bytes.unwrap_or_default());
+        assert!(new.member_rows >= old.member_rows + members);
+        assert!(new.failures > old.failures);
+    }
+}
+
 use super::*;
 
 #[test]

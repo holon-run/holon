@@ -1,6 +1,36 @@
 use super::*;
 use rusqlite::params;
 
+#[test]
+fn roster_latest_brief_uses_covering_index_then_fetches_one_payload_per_member() -> Result<()> {
+    let connection = super::migrated_connection()?;
+    let mut statement = connection.prepare(&format!(
+        "EXPLAIN QUERY PLAN {AGENT_ROSTER_LATEST_BRIEFS_SQL}"
+    ))?;
+    let details = statement
+        .query_map([], |row| row.get::<_, String>(3))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert!(
+        details.iter().any(|detail| detail
+            .contains("SEARCH b2 USING COVERING INDEX idx_briefs_agent_latest (agent_id=?)")),
+        "{details:?}"
+    );
+    assert!(
+        details
+            .iter()
+            .any(|detail| detail.starts_with("SEARCH b USING INDEX")
+                && detail.ends_with("(evidence_id=?)")),
+        "{details:?}"
+    );
+    assert!(
+        details
+            .iter()
+            .all(|detail| !detail.contains("USE TEMP B-TREE") && !detail.starts_with("SCAN b")),
+        "{details:?}"
+    );
+    Ok(())
+}
+
 fn insert_linked_brief(
     connection: &Connection,
     agent_id: &str,

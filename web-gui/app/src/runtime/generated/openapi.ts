@@ -8562,6 +8562,61 @@ export interface components {
                 /** Format: uint64 */
                 stale_served: number;
             };
+            /**
+             * @default {
+             *       "assembly": {
+             *         "avg_ms": 0,
+             *         "count": 0,
+             *         "max_ms": 0,
+             *         "name": "",
+             *         "p50_ms": 0,
+             *         "p95_ms": 0,
+             *         "p99_ms": 0,
+             *         "total_ms": 0
+             *       },
+             *       "failures": 0,
+             *       "member_rows": 0
+             *     }
+             */
+            projection_snapshot: {
+                assembly: {
+                    /** Format: double */
+                    avg_bytes?: number | null;
+                    /** Format: double */
+                    avg_ms: number;
+                    /** Format: uint64 */
+                    count: number;
+                    /** Format: uint64 */
+                    max_ms: number;
+                    name: string;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p50_ms: number;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p95_ms: number;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p99_ms: number;
+                    /** Format: uint64 */
+                    total_bytes?: number | null;
+                    /** Format: uint64 */
+                    total_ms: number;
+                };
+                /** Format: uint64 */
+                failures: number;
+                /**
+                 * Format: uint64
+                 * @description Total members in successfully assembled snapshots.
+                 */
+                member_rows: number;
+            };
             projections: {
                 /** Format: double */
                 avg_bytes?: number | null;
@@ -8778,6 +8833,61 @@ export interface components {
                  */
                 waiting: number;
             }[];
+            /**
+             * @default {
+             *       "assembly": {
+             *         "avg_ms": 0,
+             *         "count": 0,
+             *         "max_ms": 0,
+             *         "name": "",
+             *         "p50_ms": 0,
+             *         "p95_ms": 0,
+             *         "p99_ms": 0,
+             *         "total_ms": 0
+             *       },
+             *       "failures": 0,
+             *       "member_rows": 0
+             *     }
+             */
+            roster_snapshot: {
+                assembly: {
+                    /** Format: double */
+                    avg_bytes?: number | null;
+                    /** Format: double */
+                    avg_ms: number;
+                    /** Format: uint64 */
+                    count: number;
+                    /** Format: uint64 */
+                    max_ms: number;
+                    name: string;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p50_ms: number;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p95_ms: number;
+                    /**
+                     * Format: uint64
+                     * @default 0
+                     */
+                    p99_ms: number;
+                    /** Format: uint64 */
+                    total_bytes?: number | null;
+                    /** Format: uint64 */
+                    total_ms: number;
+                };
+                /** Format: uint64 */
+                failures: number;
+                /**
+                 * Format: uint64
+                 * @description Total members in successfully assembled snapshots.
+                 */
+                member_rows: number;
+            };
             /**
              * @default {
              *       "busy": false,

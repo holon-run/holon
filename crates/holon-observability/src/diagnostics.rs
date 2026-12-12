@@ -3,7 +3,7 @@ pub use holon_domain::diagnostics::{
     MemoryIndexWriterDiagnosticsSnapshot, MemoryIndexWriterOperationSnapshot, MetricSnapshot,
     PerformanceDiagnosticsSnapshot, ProjectionGateDiagnosticsSnapshot, ReaderPoolBucketSnapshot,
     ReaderPoolDiagnosticsSnapshot, ReaderPoolDurationSnapshot, ReaderPoolEvent, ReaderPoolOutcome,
-    ReaderPoolRole, RuntimeDbWalCheckpointDiagnostics,
+    ReaderPoolRole, RuntimeDbWalCheckpointDiagnostics, SnapshotAssemblyDiagnosticsSnapshot,
 };
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,6 +52,10 @@ static PROCESS_STARTED_AT: OnceLock<Instant> = OnceLock::new();
 static HTTP_ALL: MetricAccumulator = MetricAccumulator::new("http.json.all");
 static HTTP_MODELS: MetricAccumulator = MetricAccumulator::new("http.json./models");
 static HTTP_AGENTS_LIST: MetricAccumulator = MetricAccumulator::new("http.json./agents/list");
+static HTTP_AGENTS_SNAPSHOT: MetricAccumulator =
+    MetricAccumulator::new("http.json./agents/snapshot");
+static HTTP_AGENT_PROJECTION_SNAPSHOT: MetricAccumulator =
+    MetricAccumulator::new("http.json./agents/{agent_id}/projection-snapshot");
 static HTTP_AGENT_STATUS: MetricAccumulator =
     MetricAccumulator::new("http.json./agents/{agent_id}/status");
 static HTTP_AGENT_STATE: MetricAccumulator =
@@ -803,6 +807,7 @@ pub fn record_projection_gate_leader_finished() {
 
 pub fn performance_snapshot() -> PerformanceDiagnosticsSnapshot {
     let started_at = process_started_at();
+    let projection_snapshot = PROJECTION_SNAPSHOT_ASSEMBLY.snapshot(true);
     PerformanceDiagnosticsSnapshot {
         attribution: attribution::snapshot(),
         diagnostics_writer: crate::diagnostics_store::writer_stats(),
@@ -812,6 +817,8 @@ pub fn performance_snapshot() -> PerformanceDiagnosticsSnapshot {
             HTTP_ALL.snapshot(true),
             HTTP_MODELS.snapshot(true),
             HTTP_AGENTS_LIST.snapshot(true),
+            HTTP_AGENTS_SNAPSHOT.snapshot(true),
+            HTTP_AGENT_PROJECTION_SNAPSHOT.snapshot(true),
             HTTP_AGENT_STATUS.snapshot(true),
             HTTP_AGENT_STATE.snapshot(true),
             HTTP_AGENT_MODEL.snapshot(true),
@@ -837,6 +844,16 @@ pub fn performance_snapshot() -> PerformanceDiagnosticsSnapshot {
             PROJECTION_STATE_SOURCE_STORAGE.snapshot(false),
             PROJECTION_STATE_RUNTIME_SPAWN_AVOIDED.snapshot(false),
         ],
+        roster_snapshot: SnapshotAssemblyDiagnosticsSnapshot {
+            assembly: ROSTER_SNAPSHOT_ASSEMBLY.snapshot(true),
+            member_rows: ROSTER_SNAPSHOT_MEMBER_ROWS.load(Ordering::Relaxed),
+            failures: ROSTER_SNAPSHOT_FAILURES.load(Ordering::Relaxed),
+        },
+        projection_snapshot: SnapshotAssemblyDiagnosticsSnapshot {
+            member_rows: projection_snapshot.count,
+            assembly: projection_snapshot,
+            failures: PROJECTION_SNAPSHOT_FAILURES.load(Ordering::Relaxed),
+        },
         projection_gate: ProjectionGateDiagnosticsSnapshot {
             leaders: PROJECTION_GATE_LEADERS.load(Ordering::Relaxed),
             joined_waiters: PROJECTION_GATE_JOINED_WAITERS.load(Ordering::Relaxed),
@@ -1018,6 +1035,8 @@ fn http_route_accumulator(route: &'static str) -> &'static MetricAccumulator {
     match route {
         "/models" => &HTTP_MODELS,
         "/agents/list" => &HTTP_AGENTS_LIST,
+        "/agents/snapshot" => &HTTP_AGENTS_SNAPSHOT,
+        "/agents/{agent_id}/projection-snapshot" => &HTTP_AGENT_PROJECTION_SNAPSHOT,
         "/agents/{agent_id}/status" => &HTTP_AGENT_STATUS,
         "/agents/{agent_id}/state" => &HTTP_AGENT_STATE,
         "/agents/{agent_id}/model" => &HTTP_AGENT_MODEL,
