@@ -241,7 +241,8 @@ and **Source** modes; text files support syntax highlighting.
   paths collapse their ancestors into a menu. **File information** shows the full
   path, execution root, type, size, and modification time.
 - **File actions** contains copy path, copy Markdown reference, copy web link,
-  download, and refresh. **Open in new tab** provides a dedicated viewer.
+  download, and refresh. **Open in new tab** provides a dedicated viewer. In the
+  directory view, the actions menu also offers **Copy directory absolute path**.
 - The panel's Back button returns through file navigation to its source. The
   top-right close button closes the side panel.
 

@@ -181,7 +181,9 @@ holon (v0.61.0)
 │   └── show       显示单个模板的完整详情
 ├── run          单次 Agent 交互
 ├── solve        处理 GitHub issue 或类似目标
-├── workspace    工作区管理（attach、exit、detach）
+├── workspace    工作区管理（list、repair、attach、exit、detach）
+│   ├── list     列出绑定或可见的 daemon 工作区登记
+│   ├── repair   修复一条未被引用的旧工作区登记
 │   ├── attach   附加到已有工作区
 │   ├── exit     退出当前工作区
 │   └── detach   从工作区分离
