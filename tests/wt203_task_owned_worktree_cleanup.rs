@@ -9,7 +9,10 @@ use holon::{
     host::RuntimeHost,
     provider::{AgentProvider, ModelBlock, ProviderTurnRequest, ProviderTurnResponse},
     system::{WorkspaceAccessMode, WorkspaceProjectionKind},
-    types::{AgentRegistryStatus, AuthorityClass, TaskStatus},
+    types::{
+        AgentRegistryStatus, AuthorityClass, ChildAgentWorkspaceMode, InvokeAgentRequest,
+        InvokeAgentTarget, TaskStatus,
+    },
 };
 use tokio::time::{sleep, Duration};
 
@@ -231,6 +234,113 @@ async fn wt203_task_owned_cleanup_removes_clean_terminal_worktree_and_branch() -
     assert_eq!(metadata["branch_cleanup_status"].as_str(), Some("deleted"));
     assert_eq!(metadata["auto_cleaned_up"].as_bool(), Some(true));
     assert_eq!(metadata["changed_files"].as_array().unwrap().len(), 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn wt203_hosted_reusable_worktree_terminal_preserves_registration() -> Result<()> {
+    for switch_session in [false, true] {
+        let config = test_config();
+        let workspace = config.workspace_dir().to_path_buf();
+        std::fs::create_dir_all(&workspace)?;
+        init_git_repo(&workspace)?;
+
+        let provider = Arc::new(GatedTextProvider::default());
+        let host = RuntimeHost::new_with_provider(config.config().clone(), provider.clone())?;
+        attach_default_workspace(&host).await?;
+        let runtime = host.default_runtime().await?;
+        let resolution = runtime
+            .resolve_agent_model_request("InvokeAgent", None)
+            .await?;
+        let receipt = runtime
+            .agent_invocation_service()
+            .invoke(InvokeAgentRequest {
+                target: InvokeAgentTarget::NewSubagent {
+                    template: None,
+                    workspace_mode: ChildAgentWorkspaceMode::Worktree,
+                    model_resolution: Some(resolution),
+                },
+                message: "Return after the test releases the provider".into(),
+                authority_class: AuthorityClass::OperatorInstruction,
+            })
+            .await?;
+        let task_id = &receipt.task_handle.task_id;
+        tokio::time::timeout(Duration::from_secs(10), provider.started.notified())
+            .await
+            .context("child did not start its turn")?;
+        wait_for_task_status(&runtime, task_id, TaskStatus::Running).await?;
+        let original = task_worktree_metadata(&runtime, task_id)?;
+        assert!(original["registration"]["execution_root_id"].is_string());
+        assert!(original["registration"]["generation_token"].is_string());
+        // Reusable invocations have a registration without the ephemeral-child binding.
+        assert!(original.get("generation").is_none());
+        let original_path = Path::new(
+            original["worktree_path"]
+                .as_str()
+                .context("missing original checkout path")?,
+        );
+
+        let alternate_dir = support::tempdir()?;
+        let checkout = if switch_session {
+            let path = alternate_dir.path().join("checkout");
+            let branch = "alternate-branch";
+            let path_text = path.to_str().context("alternate checkout path encoding")?;
+            git(&workspace, &["worktree", "add", "-b", branch, path_text])?;
+            let child = host
+                .try_get_loaded_runtime(&receipt.agent_id)
+                .await
+                .context("child runtime not loaded")?;
+            child.exit_worktree(workspace.clone(), false).await?;
+            child
+                .enter_worktree(
+                    workspace.clone(),
+                    git(&workspace, &["branch", "--show-current"])?,
+                    path.clone(),
+                    branch.into(),
+                )
+                .await?;
+            path
+        } else {
+            original_path.to_path_buf()
+        };
+        std::fs::write(checkout.join("observed.txt"), "child change\n")?;
+        provider.finish.notify_one();
+        wait_for_task_status(&runtime, task_id, TaskStatus::Completed).await?;
+
+        let assert_preserved = |worktree: &serde_json::Value| {
+            for key in ["worktree_path", "worktree_branch", "registration"] {
+                assert_eq!(
+                    worktree[key], original[key],
+                    "{key}, switch_session={switch_session}"
+                );
+            }
+            if switch_session {
+                assert!(
+                    worktree.get("changed_files").is_none()
+                        || worktree["changed_files"] == serde_json::json!([]),
+                    "changes from the alternate checkout leaked: {worktree}"
+                );
+            } else {
+                assert_eq!(
+                    worktree["changed_files"],
+                    serde_json::json!(["observed.txt"])
+                );
+            }
+        };
+        assert_preserved(&task_worktree_metadata(&runtime, task_id)?);
+        let message = host
+            .runtime_db()
+            .messages()
+            .by_id(
+                Some("default"),
+                &format!("message:child-invocation-result:{task_id}"),
+            )?
+            .context("missing invocation result message")?;
+        let metadata = message.metadata.context("missing result metadata")?;
+        assert_preserved(&metadata["worktree"]);
+        assert_preserved(&metadata["task_detail"]["worktree"]);
+    }
 
     Ok(())
 }

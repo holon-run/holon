@@ -2563,10 +2563,14 @@ impl RuntimeHandle {
             let Some(result) = result else {
                 return Ok(());
             };
-            let (mut text, status, mut task_detail) = match result {
+            let (mut text, status, mut task_detail, observed_worktree) = match result {
                 Ok(result) => {
                     let mut detail = task_detail_for_result.clone();
+                    let mut observed_worktree = None;
                     if let Some(result_detail) = result.task_detail {
+                        if worktree {
+                            observed_worktree = result_detail.get("worktree").cloned();
+                        }
                         if let (Some(detail), Some(result_detail)) =
                             (detail.as_object_mut(), result_detail.as_object())
                         {
@@ -2575,7 +2579,7 @@ impl RuntimeHandle {
                             detail = result_detail;
                         }
                     }
-                    (result.text, result.status, detail)
+                    (result.text, result.status, detail, observed_worktree)
                 }
                 Err(error)
                     if error
@@ -2588,6 +2592,7 @@ impl RuntimeHandle {
                     format!("child agent failed: {err:#}"),
                     TaskStatus::Failed,
                     task_detail_for_result.clone(),
+                    None,
                 ),
             };
             if let Some(detail) = task_detail.as_object_mut() {
@@ -2598,47 +2603,36 @@ impl RuntimeHandle {
                     .frozen_running()?
                     .context("terminal child observation requires sealed Running")?;
                 let owned_worktree = running.task.detail.as_ref().and_then(|d| d.get("worktree"));
-                if let Some(original) = owned_worktree.filter(|w| w.get("generation").is_some()) {
+                if let Some(original) = owned_worktree.filter(|worktree| {
+                    ["registration", "generation"]
+                        .into_iter()
+                        .any(|key| worktree.get(key).is_some_and(serde_json::Value::is_object))
+                }) {
                     // Result metadata describes the child's current session.
-                    // It may contribute observations, never replace ownership.
-                    let mut original = original.clone();
-                    if let Some(current) = task_detail.get("worktree") {
-                        if ["worktree_path", "worktree_branch"]
-                            .into_iter()
-                            .all(|key| current.get(key) == original.get(key))
-                        {
-                            if let Some(changed_files) = current.get("changed_files") {
-                                original["changed_files"] = changed_files.clone();
-                            }
-                        }
+                    // Reusable children may switch sessions, but their original
+                    // registration still belongs to the sealed checkout.
+                    let mut worktree = original.clone();
+                    let matching_observation = observed_worktree.filter(|observed| {
+                        ["worktree_path", "worktree_branch"].into_iter().all(|key| {
+                            let expected = original.get(key).and_then(serde_json::Value::as_str);
+                            expected.is_some()
+                                && expected == observed.get(key).and_then(serde_json::Value::as_str)
+                        })
+                    });
+                    if let Some(changed_files) = matching_observation
+                        .as_ref()
+                        .and_then(|observed| observed.get("changed_files"))
+                    {
+                        worktree["changed_files"] = changed_files.clone();
                     }
-                    task_detail["worktree"] = original;
+                    task_detail["worktree"] = worktree;
                 } else if let Some(observed) = task_detail
                     .get_mut("worktree")
                     .and_then(|v| v.as_object_mut())
                 {
-                    // The terminal observation reports what the child used, not
-                    // the generation the parent registered before admission.
+                    // Without a sealed registration, report observations only.
                     observed.remove("registration");
-                    if let Some(registration) = task_detail_for_result
-                        .get("worktree")
-                        .filter(|registered| {
-                            ["worktree_path", "worktree_branch"].into_iter().all(|key| {
-                                let expected =
-                                    registered.get(key).and_then(serde_json::Value::as_str);
-                                expected.is_some()
-                                    && expected
-                                        == observed.get(key).and_then(serde_json::Value::as_str)
-                            })
-                        })
-                        .and_then(|registered| registered.get("registration"))
-                    {
-                        observed.insert("registration".into(), registration.clone());
-                    }
-                } else if task_detail.get("worktree").is_none() {
-                    if let Some(original) = task_detail_for_result.get("worktree") {
-                        task_detail["worktree"] = original.clone();
-                    }
+                    observed.remove("generation");
                 }
             }
             if task_detail.get("workspace_mode").is_none() {

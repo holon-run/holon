@@ -37771,7 +37771,17 @@
       "get": {
         "description": "List directory entries at the workspace root. Query parameters: execution_root_id.",
         "operationId": "workspaceFilesRoot",
-        "parameters": [],
+        "parameters": [
+          {
+            "description": "Workspace id.",
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -37819,7 +37829,17 @@
       "get": {
         "description": "List a directory or read a file by path. Supports content negotiation: Accept: application/json returns structured metadata + content, other Accept values return raw body. Query parameters: execution_root_id, download, meta.",
         "operationId": "workspaceFiles",
-        "parameters": [],
+        "parameters": [
+          {
+            "description": "Workspace id.",
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {

@@ -516,9 +516,6 @@ fn aide_operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> 
 
 fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value {
     let mut parameters = path_parameters(spec.path);
-    if spec.operation_id == "reconcileWorkspaceRoots" {
-        parameters.push(path_param("workspace_id", "Workspace id."));
-    }
     if matches!(spec.operation_id, "agentWorkItems" | "agentTimers") {
         parameters.extend([
             json!({
@@ -870,6 +867,9 @@ fn path_parameters(path: &str) -> Vec<Value> {
     }
     if path.contains("{work_item_id}") {
         params.push(path_param("work_item_id", "Work item id."));
+    }
+    if path.contains("{workspace_id}") {
+        params.push(path_param("workspace_id", "Workspace id."));
     }
     if path.contains("{brief_id}") {
         params.push(path_param("brief_id", "Brief id."));

@@ -112,6 +112,14 @@ pub(super) enum RecoveryQueueAdmission {
     Hold,
     IsolatedOperator,
     AgentHomeWork,
+    /// Candidate only; the captured Task and WorkItem must prove ownership.
+    AgentHomeTask,
+}
+
+impl RecoveryQueueAdmission {
+    pub(super) fn requires_agent_home_work(self) -> bool {
+        matches!(self, Self::AgentHomeWork | Self::AgentHomeTask)
+    }
 }
 
 pub(super) fn recovery_queue_admission(
@@ -157,6 +165,15 @@ pub(super) fn recovery_queue_admission(
     {
         return IsolatedOperator;
     }
+    if message.kind == MessageKind::TaskResult
+        && message.authority_class == AuthorityClass::RuntimeInstruction
+        && message.admission_context == Some(AdmissionContext::RuntimeOwned)
+        && message.work_item_id.is_some()
+        && matches!(&message.origin, MessageOrigin::Task { task_id }
+            if message.task_id.as_ref() == Some(task_id))
+    {
+        return AgentHomeTask;
+    }
     if message.work_item_id.is_some()
         && message.task_id.is_none()
         && (message.is_runtime_owned_internal_followup()
@@ -168,6 +185,26 @@ pub(super) fn recovery_queue_admission(
         return AgentHomeWork;
     }
     Hold
+}
+
+pub(super) fn is_new_agent_home_task(
+    state: &AgentState,
+    message: &crate::types::MessageEnvelope,
+    task: &crate::types::TaskRecord,
+    work: &crate::types::WorkItemRecord,
+) -> bool {
+    let Some(confirmed_at) = confirmed_agent_home(state).and_then(|p| p.agent_home_confirmed_at)
+    else {
+        return false;
+    };
+    // QueueEntryRecord names the canonical envelope; the WorkItem binding
+    // comes from that envelope, not from focus or a derived delivery.
+    task.agent_id == state.id
+        && message.task_id.as_deref() == Some(task.id.as_str())
+        && task.work_item_id.as_deref() == Some(work.id.as_str())
+        && message.work_item_id == task.work_item_id
+        && task.created_at > confirmed_at
+        && is_new_agent_home_work(state, work)
 }
 
 pub(crate) fn has_execution_in_flight(state: &AgentState) -> bool {
@@ -423,7 +460,10 @@ mod tests {
         use super::super::scheduler_executor::{RunLoopPoll, SchedulerDecisionExecutor};
         use crate::runtime::tests::support::{context_config, StubProvider};
         use crate::runtime::workspace_control::ExistingWorktreePolicy;
-        use crate::types::{TaskKind, TaskRecord, TaskStatus};
+        use crate::types::{
+            AuthorityClass, MessageBody, MessageEnvelope, MessageKind, MessageOrigin, Priority,
+            QueueEntryStatus, TaskKind, TaskRecord, TaskStatus,
+        };
         use std::{process::Command, sync::Arc};
 
         let home = tempfile::tempdir()?;
@@ -480,7 +520,23 @@ mod tests {
             guard.state.current_turn_id = Some(crate::ids::turn_id());
             guard.persist_state(&runtime.inner.storage).await?;
         }
+        let held = runtime
+            .enqueue(MessageEnvelope::new(
+                "recovery-gate",
+                MessageKind::OperatorPrompt,
+                MessageOrigin::Operator {
+                    actor_id: Some("operator".into()),
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Normal,
+                MessageBody::Text {
+                    text: "Old project input".into(),
+                },
+            ))
+            .await?;
         let state = runtime.agent_state().await?;
+        assert_eq!(state.pending, 1);
         let active = state.active_workspace_entry.as_ref().unwrap();
         assert_eq!(active.execution_root, checkout);
         let db = &runtime.inner.runtime_db;
@@ -517,8 +573,15 @@ mod tests {
             }
         ));
         let scheduler = SchedulerDecisionExecutor::new(&runtime);
-        assert!(matches!(scheduler.poll().await?, RunLoopPoll::Idle));
+        assert!(matches!(
+            scheduler.poll().await?,
+            RunLoopPoll::AuthorityBlocked
+        ));
         assert_eq!(runtime.agent_state().await?, state);
+        assert_eq!(
+            db.queue_entries().latest(&held.id)?.unwrap().status,
+            QueueEntryStatus::Queued
+        );
 
         task.status = TaskStatus::Completed;
         crate::runtime_db::repositories::upsert_task_for_fixture(db, &task)?;
@@ -526,8 +589,15 @@ mod tests {
             claim_projection_gate(&runtime, &state).await?,
             ProjectionGateDecision::Recover(_)
         ));
+        {
+            // A loaded runtime can retain a run ID after its handle vanishes.
+            let mut guard = runtime.begin_mutation().await?;
+            guard.state.current_run_id = Some(crate::ids::run_id());
+            guard.persist_state(&runtime.inner.storage).await?;
+        }
         assert!(matches!(scheduler.poll().await?, RunLoopPoll::Idle));
         let recovered = runtime.agent_state().await?;
+        assert!(recovered.current_run_id.is_none());
         let entry = recovered.active_workspace_entry.as_ref().unwrap();
         assert_eq!(entry.workspace_id, format!("agent_home:{}", state.id));
         assert!(recovered.worktree_session.is_none());
@@ -538,8 +608,14 @@ mod tests {
                 .map(|pause| pause.old_execution_root_id.as_str()),
             Some(active.execution_root_id.as_str())
         );
-        assert!(matches!(scheduler.poll().await?, RunLoopPoll::Idle));
-        assert_eq!(runtime.agent_state().await?, recovered);
+        assert!(matches!(
+            scheduler.poll().await?,
+            RunLoopPoll::AuthorityBlocked
+        ));
+        assert_eq!(
+            db.queue_entries().latest(&held.id)?.unwrap().status,
+            QueueEntryStatus::Queued
+        );
         assert_eq!(recovered.current_turn_id, state.current_turn_id);
         assert_eq!(
             runtime
@@ -678,6 +754,127 @@ mod tests {
         assert_eq!(recovery_queue_admission(&state, &tick, &entry), Hold);
         state.projection_recovery_pause = None;
         assert_eq!(recovery_queue_admission(&state, &tick, &entry), Ordinary);
+    }
+
+    #[test]
+    fn agent_home_task_result_requires_post_confirmation_task_and_work_binding() {
+        use crate::types::{
+            AdmissionContext, AuthorityClass, MessageBody, MessageDeliverySurface, MessageEnvelope,
+            MessageKind, MessageOrigin, Priority, QueueEntryRecord, QueueEntryStatus, TaskKind,
+            TaskRecord, TaskStatus, WorkItemRecord, WorkItemState,
+        };
+        use RecoveryQueueAdmission::*;
+
+        let old = worktree_state("agent-a");
+        let active = old.active_workspace_entry.as_ref().unwrap();
+        let evidence = RecoveredProjection {
+            workspace_id: active.workspace_id.clone(),
+            execution_root_id: active.execution_root_id.clone(),
+            execution_root: active.execution_root.clone(),
+        };
+        let home = tempfile::tempdir().unwrap();
+        let confirmed_at = Utc::now();
+        let fresh = confirmed_at + chrono::TimeDelta::seconds(1);
+        let mut state =
+            build_agent_home_recovery_state(&old, home.path(), &evidence, confirmed_at).unwrap();
+        let mut work = WorkItemRecord::new("agent-a", "AgentHome work", WorkItemState::Open);
+        work.workspace_id = crate::types::agent_home_workspace_id("agent-a");
+        work.created_at = fresh;
+        let task = TaskRecord {
+            id: "task-a".into(),
+            agent_id: "agent-a".into(),
+            kind: TaskKind::CommandTask,
+            status: TaskStatus::Completed,
+            created_at: fresh,
+            updated_at: fresh,
+            parent_message_id: None,
+            work_item_id: Some(work.id.clone()),
+            summary: None,
+            detail: None,
+            recovery: None,
+        };
+        let mut message = MessageEnvelope::new(
+            "agent-a",
+            MessageKind::TaskResult,
+            MessageOrigin::Task {
+                task_id: task.id.clone(),
+            },
+            AuthorityClass::RuntimeInstruction,
+            Priority::Next,
+            MessageBody::Text {
+                text: "Task completed".into(),
+            },
+        )
+        .with_admission(
+            MessageDeliverySurface::TaskRejoin,
+            AdmissionContext::RuntimeOwned,
+        );
+        message.created_at = fresh;
+        message.task_id = Some(task.id.clone());
+        message.work_item_id = Some(work.id.clone());
+        let entry = QueueEntryRecord {
+            message_id: message.id.clone(),
+            agent_id: "agent-a".into(),
+            priority: Priority::Next,
+            status: QueueEntryStatus::Queued,
+            created_at: fresh,
+            updated_at: fresh,
+        };
+
+        assert_eq!(recovery_queue_admission(&state, &message, &entry), Hold);
+        state
+            .projection_recovery_pause
+            .as_mut()
+            .unwrap()
+            .agent_home_confirmed_at = Some(confirmed_at);
+        assert_eq!(
+            recovery_queue_admission(&state, &message, &entry),
+            AgentHomeTask
+        );
+        assert!(is_new_agent_home_task(&state, &message, &task, &work));
+
+        for held_task in [
+            TaskRecord {
+                created_at: confirmed_at - chrono::TimeDelta::seconds(1),
+                ..task.clone()
+            },
+            TaskRecord {
+                work_item_id: None,
+                ..task.clone()
+            },
+            TaskRecord {
+                work_item_id: Some("other-work".into()),
+                ..task.clone()
+            },
+            TaskRecord {
+                agent_id: "agent-b".into(),
+                ..task.clone()
+            },
+        ] {
+            assert!(!is_new_agent_home_task(&state, &message, &held_task, &work));
+        }
+        for held_work in [
+            WorkItemRecord {
+                created_at: confirmed_at - chrono::TimeDelta::seconds(1),
+                ..work.clone()
+            },
+            WorkItemRecord {
+                workspace_id: evidence.workspace_id,
+                ..work.clone()
+            },
+            WorkItemRecord {
+                agent_id: "agent-b".into(),
+                ..work.clone()
+            },
+        ] {
+            assert!(!is_new_agent_home_task(&state, &message, &task, &held_work));
+        }
+        let mut unbound = message.clone();
+        unbound.work_item_id = None;
+        assert_eq!(recovery_queue_admission(&state, &unbound, &entry), Hold);
+        unbound.work_item_id = Some(work.id.clone());
+        unbound.task_id = Some("different-task".into());
+        assert_eq!(recovery_queue_admission(&state, &unbound, &entry), Hold);
     }
 
     #[test]

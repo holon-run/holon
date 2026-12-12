@@ -132,6 +132,13 @@ If the checkout was removed but final archival failed, retry removal by root
 ID with branch policy `keep`, or use workspace reconciliation. A registry-only
 retry never deletes a branch; verify and handle any leftover branch separately.
 
+After confirmed projection loss, automatic AgentHome recovery pauses dispatch
+without consuming queued inputs. Operator confirmation permits new control
+turns and new AgentHome work. A task reply can reenter only if the queued
+message and a task owned by this agent identify the same AgentHome WorkItem,
+and both the task and WorkItem were created after confirmation. A reply
+without that proof remains held, as does queued work for the lost project.
+
 ### HTTP File API
 
 `resolve_workspace_root` now looks up the registry instead of scanning agent

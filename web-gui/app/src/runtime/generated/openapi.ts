@@ -18863,7 +18863,10 @@ export interface operations {
         parameters: {
             query?: never;
             header?: never;
-            path?: never;
+            path: {
+                /** @description Workspace id. */
+                workspace_id: string;
+            };
             cookie?: never;
         };
         requestBody?: never;
@@ -18901,7 +18904,10 @@ export interface operations {
         parameters: {
             query?: never;
             header?: never;
-            path?: never;
+            path: {
+                /** @description Workspace id. */
+                workspace_id: string;
+            };
             cookie?: never;
         };
         requestBody?: never;

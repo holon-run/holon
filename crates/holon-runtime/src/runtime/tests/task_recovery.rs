@@ -414,7 +414,7 @@ async fn cold_bootstrap_preserves_missing_projection_without_repository_evidence
     });
     storage.write_agent_for_fixture(&agent).unwrap();
 
-    // Cold start is not permission to discard an unverified projection.
+    // Cold start waits without discarding an unverified projection.
     let runtime = RuntimeHandle::new(
         "default",
         dir.path().to_path_buf(),
@@ -432,7 +432,7 @@ async fn cold_bootstrap_preserves_missing_projection_without_repository_evidence
             .poll()
             .await
             .unwrap(),
-        RunLoopPoll::Idle
+        RunLoopPoll::AuthorityBlocked
     ));
     let state = runtime.agent_state().await.unwrap();
     assert_eq!(state.worktree_session, agent.worktree_session);

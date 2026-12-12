@@ -806,19 +806,24 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                     detail = %detail,
                     "projection gate blocked dispatch before claim"
                 );
-                Ok(Some(RunLoopPoll::Idle))
+                Ok(Some(RunLoopPoll::AuthorityBlocked))
             }
             super::workspace_recovery::ProjectionGateDecision::Recover(evidence) => {
                 let state = state.clone();
                 let agent_id = state.id.clone();
-                match super::workspace_recovery::recover_to_agent_home(
+                let result = super::workspace_recovery::recover_to_agent_home(
                     self.runtime,
                     guard,
                     &state,
                     &evidence,
                 )
-                .await
-                {
+                .await;
+                let poll = if result.is_ok() {
+                    RunLoopPoll::Idle
+                } else {
+                    RunLoopPoll::AuthorityBlocked
+                };
+                match result {
                     Ok(()) => tracing::info!(
                         agent_id = %agent_id,
                         "agent recovered to AgentHome after confirmed projection loss"
@@ -829,7 +834,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                         "projection recovery commit failed; state retained for retry"
                     ),
                 }
-                Ok(Some(RunLoopPoll::Idle))
+                Ok(Some(poll))
             }
         }
     }
@@ -1240,6 +1245,10 @@ impl<'a> SchedulerDecisionExecutor<'a> {
 
     async fn poll_inner(&self, waiting: &mut WaitingReplyQueue) -> Result<RunLoopPoll> {
         let started_at = std::time::Instant::now();
+        // A stale run ID is not in-flight work. Clear it before the projection
+        // gate can defer the poll, without claiming or dispatching anything.
+        self.reconcile_stale_run_projection(StaleRunProjectionBoundary::RunLoopPoll)
+            .await?;
         // Contract 5080/4: the active workspace projection must validate
         // before any queue claim, for cold wakes and loaded dispatch alike.
         let projection_gate = {
@@ -1250,8 +1259,6 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             crate::diagnostics::record_scheduler_poll(poll.outcome_name(), started_at.elapsed());
             return Ok(poll);
         }
-        self.reconcile_stale_run_projection(StaleRunProjectionBoundary::RunLoopPoll)
-            .await?;
         self.runtime.reconcile_context_budget_stops().await?;
         self.runtime
             .publish_pending_source_revision_repair_briefs(&self.runtime.agent_id().await?)?;
@@ -1508,7 +1515,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         let plain_delivery = recovery_admission == RecoveryQueueAdmission::IsolatedOperator
             || prior_plain_delivery.is_some()
             || selection.is_some_and(|proof| proof.plain_delivery_reason.is_some());
-        if recovery_admission == RecoveryQueueAdmission::AgentHomeWork && plain_delivery {
+        if recovery_admission.requires_agent_home_work() && plain_delivery {
             // Degrading the source to lifecycle delivery erases the binding
             // that made it eligible for AgentHome in the first place.
             return Ok(ControlFlow::Break(
@@ -1668,15 +1675,43 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         {
             return Ok(ControlFlow::Break(PrepareMessageOutcome::Replan));
         }
-        if recovery_admission == RecoveryQueueAdmission::AgentHomeWork {
+        if recovery_admission.requires_agent_home_work() {
             let id = candidate
                 .message
                 .work_item_id
                 .as_deref()
                 .expect("classified WorkItem source");
-            let local_work = read.work.work_item(id)?.is_some_and(|work| {
-                super::workspace_recovery::is_new_agent_home_work(&read.state, work)
-            });
+            let local_work = match read.work.work_item(id)? {
+                Some(work) if recovery_admission == RecoveryQueueAdmission::AgentHomeTask => {
+                    let task_id = candidate
+                        .message
+                        .task_id
+                        .as_deref()
+                        .expect("classified Task source");
+                    match super::task_reads::task_record(&read.tasks, task_id) {
+                        Ok(Some(task)) => super::workspace_recovery::is_new_agent_home_task(
+                            &read.state,
+                            &candidate.message,
+                            task,
+                            work,
+                        ),
+                        Ok(None) => false,
+                        // Planning can exclude a Task with an invalid result
+                        // dependency. Missing proof is a hold, not a bad claim.
+                        Err(error)
+                            if matches!(
+                                error.downcast_ref::<super::resident_task::TaskReadError>(),
+                                Some(super::resident_task::TaskReadError::NeedsPreparation(_))
+                            ) =>
+                        {
+                            false
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Some(work) => super::workspace_recovery::is_new_agent_home_work(&read.state, work),
+                None => false,
+            };
             let only_local_waits = read
                 .work
                 .waits_triggered_by(&candidate.message.id)?
@@ -1742,7 +1777,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 &read.recovered_replies,
             )
         };
-        if recovery_admission == RecoveryQueueAdmission::AgentHomeWork
+        if recovery_admission.requires_agent_home_work()
             && !matches!(&claim, Ok(CanonicalClaimOutcome::Plan(plan))
                 if plan.work_item_id == candidate.message.work_item_id)
         {

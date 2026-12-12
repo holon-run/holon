@@ -50,7 +50,8 @@ impl super::RuntimeDb {
                 [agent_id],
                 |row| row.get(0),
             )?;
-            let stored: AgentState = serde_json::from_str(&stored)?;
+            let mut stored: AgentState = serde_json::from_str(&stored)?;
+            stored.pending = super::current_query::pending_queue_count(tx, agent_id)?;
             anyhow::ensure!(
                 &stored == expected,
                 "agent state changed before AgentHome confirmation; retry"
@@ -169,7 +170,8 @@ impl super::RuntimeDb {
                 .optional()?;
             let stored: String =
                 stored.context("agent state row vanished before projection recovery")?;
-            let stored: AgentState = serde_json::from_str(&stored)?;
+            let mut stored: AgentState = serde_json::from_str(&stored)?;
+            stored.pending = super::current_query::pending_queue_count(tx, agent_id)?;
             if stored != *command.expected_agent_state {
                 bail!("agent state changed during projection recovery; retry next poll");
             }
@@ -359,16 +361,17 @@ mod tests {
     }
 
     fn read_state(db: &RuntimeDb, agent_id: &str) -> AgentState {
-        let payload: String = db
-            .with_read(|connection| {
-                Ok(connection.query_row(
-                    "SELECT payload_json FROM agent_states WHERE agent_id = ?1",
-                    [agent_id],
-                    |row| row.get(0),
-                )?)
-            })
-            .expect("agent state row");
-        serde_json::from_str(&payload).expect("agent state decodes")
+        db.with_read(|connection| {
+            let payload: String = connection.query_row(
+                "SELECT payload_json FROM agent_states WHERE agent_id = ?1",
+                [agent_id],
+                |row| row.get(0),
+            )?;
+            let mut state: AgentState = serde_json::from_str(&payload)?;
+            state.pending = super::super::current_query::pending_queue_count(connection, agent_id)?;
+            Ok(state)
+        })
+        .expect("agent state row")
     }
 
     fn released(db: &RuntimeDb, occupancy_id: &str) -> Option<String> {
@@ -436,11 +439,22 @@ mod tests {
     }
 
     #[test]
-    fn operator_confirmation_is_idempotent_and_preserves_old_project_gate() -> Result<()> {
+    fn recovery_and_idempotent_confirmation_preserve_queued_project_work() -> Result<()> {
         let (dir, db) = fixture()?;
         let home = dir.path().join("home");
         std::fs::create_dir(&home)?;
-        let state = worktree_state("agent-a", &dir.path().join("missing-root"));
+        let mut state = worktree_state("agent-a", &dir.path().join("missing-root"));
+        let now = Utc::now();
+        let queued = QueueEntryRecord {
+            message_id: "queued-project-message".into(),
+            agent_id: state.id.clone(),
+            priority: Priority::Normal,
+            status: QueueEntryStatus::Queued,
+            created_at: now,
+            updated_at: now,
+        };
+        db.queue_entries().upsert(&queued)?;
+        state.pending = 1;
         let active = state.active_workspace_entry.as_ref().unwrap();
         let old_root = active.execution_root_id.clone();
         let evidence = crate::runtime::workspace_recovery::RecoveredProjection {
@@ -471,6 +485,7 @@ mod tests {
             .upsert(&occupancy("occupancy-foreign", "agent-b", &old_root))?;
         db.commit_projection_recovery(&recovery_command("agent-a", state, next))?;
         let recovered = read_state(&db, "agent-a");
+        assert_eq!(recovered.pending, 1);
         let pause = recovered.projection_recovery_pause.as_ref().unwrap();
         assert!(pause.agent_home_confirmed_at.is_none());
         assert!(db
@@ -482,6 +497,8 @@ mod tests {
             "agent_home_confirmed"
         );
         let confirmed = read_state(&db, "agent-a");
+        assert_eq!(confirmed.pending, 1);
+        assert_eq!(db.queue_entries().latest(&queued.message_id)?, Some(queued));
         let retained = confirmed.projection_recovery_pause.as_ref().unwrap();
         assert_eq!(retained.old_execution_root_id, old_root);
         assert_eq!(retained.reason, pause.reason);
