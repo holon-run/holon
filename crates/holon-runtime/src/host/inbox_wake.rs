@@ -270,7 +270,7 @@ fn sanitize_wake_error(error: &anyhow::Error) -> String {
     text.chars().take(INBOX_WAKE_ERROR_TEXT_LIMIT).collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, holon_lib_test_shard = "d"))]
 mod tests {
     use super::*;
     use holon_inbox::{EntryRef, InboxEntry, WakeClass};
