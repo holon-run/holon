@@ -367,12 +367,22 @@ boundaries as the CLI (`/api/control/connectors` shared routes and
 - **No deferred writes while the daemon is offline.** Connector configuration
   writes commit synchronously; an unreachable daemon fails the request
   immediately instead of queueing it for replay on the next start.
-- **Sync semantics.** `POST /api/control/connectors/sync` runs in the daemon
+- **Write audit.** Each change first appends a `prepared` intent; if that
+  append fails, no configuration is published and no discovery starts. A
+  separate `connector_write_outcome` references the intent and reports whether
+  replacement happened. An intent without an outcome does not establish
+  success. Binding intents identify tool scope, event names, argument keys
+  and effective delivery modes, never argument values.
+- **Sync semantics.** `POST /api/control/connectors` runs in the daemon
   and returns per-instance results. A request without a connector selector
   syncs all enabled instances. The optional `connector_id` restricts it to
   one enabled instance. `POST /api/control/agents/:id/connectors/:connector_id/sync`
   refreshes exactly one enabled connector already bound to that agent;
   it never registers instances or creates bindings.
+  CLI `add` and shared `sync` wait for discovery rather than using the
+  normal response-start timeout. Connection, request write, and response
+  body still time out. If a connection is lost after sending `add`, use
+  `config connector show` to check the stored definition before retrying.
 
 ---
 

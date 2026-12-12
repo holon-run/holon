@@ -103,6 +103,20 @@ fn audit_events(state: &AppState, agent_id: Option<&str>) -> Vec<AuditEvent> {
         .unwrap()
 }
 
+fn assert_write_audit(events: &[AuditEvent], kind: &str, result: &str) -> AuditEvent {
+    assert_eq!(events.len(), 2, "one intent and one correlated outcome");
+    let intent = events.iter().find(|event| event.kind == kind).unwrap();
+    let outcome = events
+        .iter()
+        .find(|event| event.kind == "connector_write_outcome")
+        .unwrap();
+    assert_eq!(intent.data["result"], "prepared");
+    assert_eq!(outcome.data["prepared_event_id"], intent.id);
+    assert_eq!(outcome.data["result"], result);
+    assert!(outcome.event_seq > intent.event_seq);
+    intent.clone()
+}
+
 fn drop_audit_events_table(state: &AppState) {
     let connection = rusqlite::Connection::open(state.host.config().runtime_db_path()).unwrap();
     connection
@@ -149,15 +163,16 @@ async fn shared_definition_write_rejects_invalid_token_and_accepts_valid_token()
     let stored = load_persisted_config_at(&home.path().join("config.json")).unwrap();
     assert!(stored.connectors.instances.contains_key("alpha"));
 
-    let events = audit_events(&state, None);
-    assert_eq!(events.len(), 1, "one audit event per definition change");
-    assert_eq!(events[0].kind, "connector_definition_write");
-    assert_eq!(events[0].data["connector_id"], "alpha");
-    assert_eq!(events[0].data["operation"], "add");
-    assert_eq!(events[0].data["source"], "");
-    assert_eq!(events[0].data["result"], "applied");
+    let intent = assert_write_audit(
+        &audit_events(&state, None),
+        "connector_definition_write",
+        "applied",
+    );
+    assert_eq!(intent.data["connector_id"], "alpha");
+    assert_eq!(intent.data["operation"], "add");
+    assert_eq!(intent.data["source"], "");
     assert!(
-        events[0].data["program"].is_null() && events[0].data["credential_profile"].is_null(),
+        intent.data["program"].is_null() && intent.data["credential_profile"].is_null(),
         "audit must not record definition secrets"
     );
 }
@@ -176,7 +191,11 @@ async fn shared_definition_write_succeeds_on_unix_trusted_admission() {
         .connectors
         .instances
         .contains_key("alpha"));
-    assert_eq!(audit_events(&state, None).len(), 1);
+    assert_write_audit(
+        &audit_events(&state, None),
+        "connector_definition_write",
+        "applied",
+    );
 }
 
 #[tokio::test]
@@ -208,14 +227,19 @@ async fn caller_declaration_changes_audit_but_not_the_outcome() {
     let stored = load_persisted_config_at(&home.path().join("config.json")).unwrap();
     assert_eq!(stored.connectors.bindings.len(), 2);
 
-    let events_a = audit_events(&state, Some("agent-a"));
-    assert_eq!(events_a.len(), 1);
-    assert_eq!(events_a[0].kind, "connector_binding_write");
-    assert_eq!(events_a[0].data["source"], "");
-    let events_b = audit_events(&state, Some("agent-b"));
-    assert_eq!(events_b.len(), 1);
-    assert_eq!(events_b[0].data["source"], "agent-c");
-    assert_eq!(events_b[0].data["tools"], serde_json::json!(["tool-1"]));
+    let intent_a = assert_write_audit(
+        &audit_events(&state, Some("agent-a")),
+        "connector_binding_write",
+        "applied",
+    );
+    assert_eq!(intent_a.data["source"], "");
+    let intent_b = assert_write_audit(
+        &audit_events(&state, Some("agent-b")),
+        "connector_binding_write",
+        "applied",
+    );
+    assert_eq!(intent_b.data["source"], "agent-c");
+    assert_eq!(intent_b.data["tools"], serde_json::json!(["tool-1"]));
 }
 
 #[tokio::test]
@@ -248,6 +272,46 @@ async fn unbinding_one_agent_leaves_other_bindings_intact() {
     let stored = load_persisted_config_at(&home.path().join("config.json")).unwrap();
     assert_eq!(stored.connectors.bindings.len(), 1);
     assert_eq!(stored.connectors.bindings[0].agent_id, "agent-a");
+}
+
+#[tokio::test]
+async fn binding_audits_scopes_on_bind_and_unbind_without_argument_values() {
+    let home = tempdir().unwrap();
+    let state = connector_test_state(&home, AppState::for_unix, None);
+    let app = router(state.clone());
+    assert_eq!(
+        put_definition(&app, "alpha", None, DEFINITION_BODY).await.0,
+        StatusCode::OK
+    );
+    let binding = "/api/control/agents/agent-a/connectors/alpha/binding";
+    let request = r#"{"tools":["read"],"events":[{"event_name":"notice","allowed_arguments":{"repo":"private-test-value"},"allowed_delivery":["poll"]},{"event_name":"activity"}]}"#;
+    assert_eq!(
+        request_json(&app, "PUT", binding, Some(request)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        request_json(&app, "DELETE", binding, Some(r#"{"tools":[],"events":[]}"#),)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let events = audit_events(&state, Some("agent-a"));
+    let intents: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "connector_binding_write")
+        .collect();
+    assert_eq!(intents.len(), 2);
+    for intent in intents {
+        assert_eq!(intent.data["tools"], serde_json::json!(["read"]));
+        let scopes = intent.data["event_scopes"].as_array().unwrap();
+        assert!(scopes.contains(&serde_json::json!({
+            "event_name": "notice", "allowed_argument_keys": ["repo"], "allowed_delivery": ["poll"]
+        })));
+        assert!(scopes.contains(&serde_json::json!({
+            "event_name": "activity", "allowed_argument_keys": [], "allowed_delivery": ["poll", "stream"]
+        })));
+        assert!(!intent.data.to_string().contains("private-test-value"));
+    }
 }
 
 #[tokio::test]
@@ -293,6 +357,77 @@ async fn definition_remove_deletes_the_definition_and_all_bindings() {
     let stored = load_persisted_config_at(&home.path().join("config.json")).unwrap();
     assert!(stored.connectors.instances.is_empty());
     assert!(stored.connectors.bindings.is_empty());
+}
+
+#[test]
+fn failed_config_save_has_intent_but_never_an_applied_outcome() {
+    let home = tempdir().unwrap();
+    let state = connector_test_state(&home, AppState::for_unix, None);
+    let result = connectors::save_audited_connector_change(
+        &state,
+        None,
+        serde_json::json!({"connector_id": "alpha"}),
+        || {
+            let events = audit_events(&state, None);
+            assert_eq!(events.len(), 1, "intent is durable before invoking save");
+            assert_eq!(events[0].data["result"], "prepared");
+            anyhow::bail!("injected pre-replacement save failure")
+        },
+    );
+    assert!(result.is_err());
+    assert_write_audit(
+        &audit_events(&state, None),
+        "connector_definition_write",
+        "not_applied",
+    );
+}
+
+#[tokio::test]
+async fn sync_is_a_usable_connector_id_and_bulk_sync_uses_the_collection_route() {
+    let home = tempdir().unwrap();
+    let app = router(connector_test_state(&home, AppState::for_unix, None));
+    assert_eq!(
+        put_definition(&app, "sync", None, DEFINITION_BODY).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        request_json(&app, "GET", "/api/control/connectors/sync", None)
+            .await
+            .1["instance"]["connector_id"],
+        "sync"
+    );
+    let (status, bulk) = request_json(&app, "POST", "/api/control/connectors", Some("{}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bulk["instances"], serde_json::json!([]));
+    assert_eq!(
+        request_json(&app, "DELETE", "/api/control/connectors/sync", None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn definition_cleanup_gate_is_shared_across_listeners_by_connector() {
+    let home = tempdir().unwrap();
+    let tcp = connector_test_state(&home, AppState::for_tcp, Some("local-test-token"));
+    let unix = AppState::for_unix(tcp.host.clone()).share_listener_state_from(&tcp);
+    let app = router(unix);
+    let gate = tcp.connector_catalog_gates.lock("alpha").await;
+    let recreate = put_definition(&app, "alpha", None, DEFINITION_BODY);
+    tokio::pin!(recreate);
+    assert!(futures_util::poll!(&mut recreate).is_pending());
+    assert_eq!(
+        put_definition(&app, "beta", None, DEFINITION_BODY).await.0,
+        StatusCode::OK
+    );
+    assert!(!load_persisted_config_at(&home.path().join("config.json"))
+        .unwrap()
+        .connectors
+        .instances
+        .contains_key("alpha"));
+    drop(gate);
+    assert_eq!(recreate.await.0, StatusCode::OK);
 }
 
 #[tokio::test]

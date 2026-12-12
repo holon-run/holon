@@ -1090,7 +1090,7 @@ writes. Request body:
 { "enabled": false }
 ```
 
-**`POST /api/control/connectors/sync`** — Sync connector catalogs
+**`POST /api/control/connectors`** — Sync connector catalogs
 
 Refreshes the catalogs in the daemon and returns the results in `instances`.
 Supply `{}` to sync all enabled instances, or set `connector_id` in the

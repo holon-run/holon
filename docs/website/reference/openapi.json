@@ -35511,9 +35511,7 @@
         "tags": [
           "control"
         ]
-      }
-    },
-    "/api/control/connectors/sync": {
+      },
       "post": {
         "description": "Refresh the catalogs of enabled connector instances in the daemon and return per-instance results. Omit connector_id in the JSON body to sync all enabled instances. Requires shared management admission.",
         "operationId": "syncConnectors",

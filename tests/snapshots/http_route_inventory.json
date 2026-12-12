@@ -3607,7 +3607,7 @@
   },
   {
     "method": "post",
-    "path": "/api/control/connectors/sync",
+    "path": "/api/control/connectors",
     "handler": "sync_shared",
     "operation_id": "syncConnectors",
     "tag": "control",

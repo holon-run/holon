@@ -2474,22 +2474,6 @@ export interface paths {
          */
         get: operations["listConnectors"];
         put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/control/connectors/sync": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
         /**
          * Sync connector catalogs
          * @description Refresh the catalogs of enabled connector instances in the daemon and return per-instance results. Omit connector_id in the JSON body to sync all enabled instances. Requires shared management admission.

@@ -197,6 +197,7 @@ pub struct AppState {
     pub(crate) projection_gate: Arc<ProjectionGate>,
     pub(crate) models_cache: Arc<agents::ModelsResponseCache>,
     pub(crate) avatar_resources: Arc<avatar::AvatarResources>,
+    connector_catalog_gates: Arc<connectors::ConnectorCatalogGates>,
 }
 
 pub struct ApiJson<T>(pub(crate) T);
@@ -230,6 +231,7 @@ impl AppState {
         self.loopback_http_addr = other.loopback_http_addr;
         self.projection_gate = other.projection_gate.clone();
         self.models_cache = other.models_cache.clone();
+        self.connector_catalog_gates = other.connector_catalog_gates.clone();
         self
     }
 
@@ -301,6 +303,7 @@ impl AppState {
             app_asset_streams: Arc::new(tokio::sync::Semaphore::new(16)),
             projection_gate,
             models_cache: Arc::new(agents::ModelsResponseCache::new()),
+            connector_catalog_gates: Arc::default(),
         }
     }
 
@@ -345,6 +348,7 @@ impl AppState {
             app_asset_streams: Arc::new(tokio::sync::Semaphore::new(16)),
             projection_gate,
             models_cache: Arc::new(agents::ModelsResponseCache::new()),
+            connector_catalog_gates: Arc::default(),
         }
     }
 
@@ -771,7 +775,7 @@ pub fn router(state: AppState) -> Router {
         // admission; writes require trusted management admission and a
         // fail-closed single-change audit.
         .route("/control/connectors", get(connectors::definitions_list))
-        .route("/control/connectors/sync", post(connectors::sync_shared))
+        .route("/control/connectors", post(connectors::sync_shared))
         .route(
             "/control/connectors/{connector_id}",
             get(connectors::definition_show)

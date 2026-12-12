@@ -10,9 +10,9 @@
 //! by the rest of the control plane; caller declarations are audit
 //! provenance only and never gate these operations.
 //!
-//! Every mutation appends exactly one audit event before the config change is
-//! committed. When the audit write fails, the change is not committed and no
-//! sync is started.
+//! Mutations require a prepared audit event before committing the config and
+//! record a correlated outcome afterward. Sync requires its own audit event
+//! before discovery starts.
 
 use super::{
     authenticate_session, authentication_error_response, authorize_control,
@@ -24,7 +24,7 @@ use crate::config::{
     credential_store_path, load_credential_store_at, load_persisted_config_at,
     normalize_credential_profile_id, validate_http_connector_credential_profile,
     ConnectorBindingConfigFile, ConnectorConfigFile, ConnectorInstanceConfigFile,
-    McpEventBindingConfigFile, PersistedConfigTransaction,
+    McpEventBindingConfigFile, PersistedConfigSaveOutcome, PersistedConfigTransaction,
 };
 use axum::{
     extract::{Path, State},
@@ -36,14 +36,42 @@ use holon_runtime::mcp::{invalidate_scoped_indexes, schema};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 type HttpResult<T> = Result<T, (StatusCode, Json<Value>)>;
 
 const DEFINITION_AUDIT_KIND: &str = "connector_definition_write";
 const BINDING_AUDIT_KIND: &str = "connector_binding_write";
+const WRITE_OUTCOME_AUDIT_KIND: &str = "connector_write_outcome";
 const SYNC_AUDIT_KIND: &str = "connector_sync";
+
+/// Serialize catalog discovery and definition changes by ID across listeners,
+/// without blocking discovery for other connectors.
+#[derive(Default)]
+pub(super) struct ConnectorCatalogGates(Mutex<BTreeMap<String, Weak<AsyncMutex<()>>>>);
+
+impl ConnectorCatalogGates {
+    pub(super) async fn lock(&self, id: &str) -> OwnedMutexGuard<()> {
+        let gate = {
+            let mut gates = self
+                .0
+                .lock()
+                .expect("connector catalog gates lock poisoned");
+            gates.retain(|_, gate| gate.strong_count() > 0);
+            match gates.get(id).and_then(Weak::upgrade) {
+                Some(gate) => gate,
+                None => {
+                    let gate = Arc::new(AsyncMutex::new(()));
+                    gates.insert(id.to_owned(), Arc::downgrade(&gate));
+                    gate
+                }
+            }
+        };
+        gate.lock_owned().await
+    }
+}
 
 /// Shared-definition writes require trusted management admission: trusted
 /// local (Unix control socket), an authenticated session, or the independent
@@ -289,13 +317,12 @@ fn append_connector_audit(
     agent_id: Option<&str>,
     kind: &str,
     data: Value,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<AuditEvent> {
     state
         .host
         .runtime_db()
         .audit_events()
-        .append(agent_id, &AuditEvent::legacy(kind, data))?;
-    Ok(())
+        .append(agent_id, &AuditEvent::legacy(kind, data))
 }
 
 /// Map config edit failures onto control-plane statuses: unknown connectors
@@ -321,29 +348,57 @@ fn audit_unavailable(error: anyhow::Error) -> (StatusCode, Json<Value>) {
     )
 }
 
-/// Apply one connector mutation under the config write lock. The
-/// single-change audit event is written before the commit, so an audit
-/// failure aborts without saving (#5140 fail-closed audit).
-fn commit_connector_mutation(
+/// Prepare the audited change and publish it while holding the config write lock.
+fn commit_connector_mutation<T>(
     state: &AppState,
     agent_id: Option<&str>,
-    audit: Value,
-    apply: impl FnOnce(&mut ConnectorConfigFile) -> anyhow::Result<()>,
-) -> Result<(), (StatusCode, Json<Value>)> {
+    apply: impl FnOnce(&mut ConnectorConfigFile) -> anyhow::Result<(T, Value)>,
+) -> HttpResult<T> {
     let config = state.host.config();
     let transaction =
         PersistedConfigTransaction::begin(&config.config_file_path).map_err(edit_error)?;
     let mut stored = transaction.load().map_err(edit_error)?;
-    apply(&mut stored.connectors).map_err(edit_error)?;
+    let (result, audit) = apply(&mut stored.connectors).map_err(edit_error)?;
     stored.connectors.validate().map_err(edit_error)?;
+    save_audited_connector_change(state, agent_id, audit, || {
+        transaction.save_with_outcome(&stored)
+    })?;
+    Ok(result)
+}
+
+pub(super) fn save_audited_connector_change(
+    state: &AppState,
+    agent_id: Option<&str>,
+    mut audit: Value,
+    save: impl FnOnce() -> anyhow::Result<PersistedConfigSaveOutcome>,
+) -> HttpResult<()> {
     let kind = if agent_id.is_some() {
         BINDING_AUDIT_KIND
     } else {
         DEFINITION_AUDIT_KIND
     };
-    append_connector_audit(state, agent_id, kind, audit).map_err(audit_unavailable)?;
-    transaction.save(&stored).map_err(edit_error)?;
-    Ok(())
+    audit["result"] = json!("prepared");
+    let prepared =
+        append_connector_audit(state, agent_id, kind, audit).map_err(audit_unavailable)?;
+    let (result, durability, status) = match save() {
+        Ok(PersistedConfigSaveOutcome::Durable) => ("applied", "confirmed", Ok(())),
+        Ok(PersistedConfigSaveOutcome::ReplacedWithoutDirectorySync(error)) => {
+            tracing::warn!(%error, "connector configuration replaced but directory sync failed");
+            ("applied", "unconfirmed", Ok(()))
+        }
+        Err(error) => ("not_applied", "not_applicable", Err(edit_error(error))),
+    };
+    // The intent is fail-closed. Once the file has been replaced, an outcome
+    // append error cannot undo it or truthfully turn the request into a failure.
+    if let Err(error) = append_connector_audit(
+        state,
+        agent_id,
+        WRITE_OUTCOME_AUDIT_KIND,
+        json!({"prepared_event_id": prepared.id, "result": result, "durability": durability}),
+    ) {
+        tracing::warn!(%error, event_id = %prepared.id, "connector write outcome audit unavailable");
+    }
+    status
 }
 
 async fn spawn_config_task<T, F>(task: F) -> HttpResult<T>
@@ -407,25 +462,30 @@ pub(super) async fn definition_put(
 ) -> HttpResult<Json<ConnectorDefinitionWriteResponse>> {
     authorize_trusted_management(&headers, &state).map_err(authentication_error_response)?;
     let source = audit_source(&headers)?;
+    let gate = state.connector_catalog_gates.lock(&connector_id).await;
     let state_for_write = state.clone();
     let connector_id_for_write = connector_id.clone();
-    let (instance, sync_target) = spawn_config_task(move || {
+    let (_gate, definition) = spawn_config_task(move || {
         definition_put_blocking(
             &state_for_write,
             &connector_id_for_write,
             definition,
             &source,
         )
+        .map(|definition| (gate, definition))
     })
     .await?;
-    if let Some((home, id, installation)) = sync_target {
+    if definition.enabled && definition.transport.is_mcp() {
         // Best-effort parity with the CLI add path: a saved enabled MCP
         // definition gets its schema refreshed, failures only warn.
-        if let Err(error) = schema::sync_installation(&home, &id, &installation).await {
-            tracing::warn!("connector {id:?} saved; schema sync failed: {error}");
+        let home = &state.host.config().home_dir;
+        if let Err(error) = schema::sync_installation(home, &connector_id, &definition).await {
+            tracing::warn!("connector {connector_id:?} saved; schema sync failed: {error}");
         }
     }
-    Ok(Json(ConnectorDefinitionWriteResponse { instance }))
+    Ok(Json(ConnectorDefinitionWriteResponse {
+        instance: installation_summary(&connector_id, &definition),
+    }))
 }
 
 fn definition_put_blocking(
@@ -433,23 +493,9 @@ fn definition_put_blocking(
     connector_id: &str,
     mut definition: ConnectorInstanceConfigFile,
     source: &str,
-) -> Result<
-    (
-        ConnectorDefinitionSummary,
-        Option<(PathBuf, String, ConnectorInstanceConfigFile)>,
-    ),
-    (StatusCode, Json<Value>),
-> {
+) -> HttpResult<ConnectorInstanceConfigFile> {
     validate_segment(connector_id, "connector ID").map_err(edit_error)?;
     let home = state.host.config().home_dir.clone();
-    let existing_enabled = load_connectors(state)
-        .map_err(edit_error)?
-        .instances
-        .get(connector_id)
-        .map(|installation| installation.enabled);
-    // Parity with the CLI add rule: overwriting a disabled definition keeps
-    // it disabled unless the definition is new.
-    definition.enabled = definition.enabled && existing_enabled.unwrap_or(true);
     if let Some(profile) = definition.credential_profile.as_deref() {
         definition.credential_profile = Some(
             normalize_credential_profile_id(profile)
@@ -459,33 +505,28 @@ fn definition_put_blocking(
     }
     definition.validate(connector_id).map_err(edit_error)?;
     validate_credential_binding(&home, &definition).map_err(edit_error)?;
-    let operation = if existing_enabled.is_some() {
-        "overwrite"
-    } else {
-        "add"
-    };
-    let audit = json!({
-        "source": source,
-        "agent_id": Value::Null,
-        "connector_id": connector_id,
-        "operation": operation,
-        "result": "applied",
-    });
-    let enabled = definition.enabled;
-    let is_mcp = definition.transport.is_mcp();
-    commit_connector_mutation(state, None, audit, |connectors| {
+    commit_connector_mutation(state, None, |connectors| {
+        let existing = connectors.instances.get(connector_id);
+        // An overwrite cannot undo a disable already committed by another writer.
+        definition.enabled &= existing.is_none_or(|installation| installation.enabled);
+        let operation = if existing.is_some() {
+            "overwrite"
+        } else {
+            "add"
+        };
         connectors
             .instances
             .insert(connector_id.to_owned(), definition.clone());
-        Ok(())
-    })?;
-    let instance = installation_summary(connector_id, &definition);
-    let sync_target = if enabled && is_mcp {
-        Some((home, connector_id.to_owned(), definition))
-    } else {
-        None
-    };
-    Ok((instance, sync_target))
+        Ok((
+            definition,
+            json!({
+                "source": source,
+                "agent_id": Value::Null,
+                "connector_id": connector_id,
+                "operation": operation,
+            }),
+        ))
+    })
 }
 
 pub(super) async fn definition_set_enabled(
@@ -496,9 +537,11 @@ pub(super) async fn definition_set_enabled(
 ) -> HttpResult<Json<ConnectorDefinitionWriteResponse>> {
     authorize_trusted_management(&headers, &state).map_err(authentication_error_response)?;
     let source = audit_source(&headers)?;
+    let gate = state.connector_catalog_gates.lock(&connector_id).await;
     let state_for_write = state.clone();
     let connector_id_for_write = connector_id.clone();
     let instance = spawn_config_task(move || {
+        let _gate = gate;
         definition_set_enabled_blocking(
             &state_for_write,
             &connector_id_for_write,
@@ -521,10 +564,8 @@ fn definition_set_enabled_blocking(
         "agent_id": Value::Null,
         "connector_id": connector_id,
         "operation": if enabled { "enable" } else { "disable" },
-        "result": "applied",
     });
-    let mut summary = None;
-    commit_connector_mutation(state, None, audit, |connectors| {
+    commit_connector_mutation(state, None, |connectors| {
         let installation = get_installation(connectors, connector_id)?;
         if enabled {
             installation.validate(connector_id)?;
@@ -534,10 +575,8 @@ fn definition_set_enabled_blocking(
             .get_mut(connector_id)
             .expect("get_installation verified the connector exists");
         installation.enabled = enabled;
-        summary = Some(installation_summary(connector_id, installation));
-        Ok(())
-    })?;
-    Ok(summary.expect("commit applied the enabled change"))
+        Ok((installation_summary(connector_id, installation), audit))
+    })
 }
 
 pub(super) async fn definition_remove(
@@ -547,9 +586,11 @@ pub(super) async fn definition_remove(
 ) -> HttpResult<Json<ConnectorDefinitionRemoveResponse>> {
     authorize_trusted_management(&headers, &state).map_err(authentication_error_response)?;
     let source = audit_source(&headers)?;
+    let gate = state.connector_catalog_gates.lock(&connector_id).await;
     let state_for_write = state.clone();
     let connector_id_for_write = connector_id.clone();
     let removed_bindings = spawn_config_task(move || {
+        let _gate = gate;
         definition_remove_blocking(&state_for_write, &connector_id_for_write, &source)
     })
     .await?;
@@ -571,23 +612,22 @@ fn definition_remove_blocking(
         "agent_id": Value::Null,
         "connector_id": connector_id,
         "operation": "remove",
-        "result": "applied",
     });
-    let mut removed_bindings = 0usize;
-    commit_connector_mutation(state, None, audit, |connectors| {
+    let removed_bindings = commit_connector_mutation(state, None, |connectors| {
         get_installation(connectors, connector_id)?;
         connectors.instances.remove(connector_id);
         let before = connectors.bindings.len();
         connectors
             .bindings
             .retain(|grant| grant.connector_id != connector_id);
-        removed_bindings = before - connectors.bindings.len();
-        Ok(())
+        Ok((before - connectors.bindings.len(), audit))
     })?;
-    // Cache and scoped-index cleanup after the commit, mirroring the CLI
-    // remove path.
-    holon_runtime::mcp::schema::remove_installation_cache(&home, connector_id)
-        .map_err(edit_error)?;
+    // The per-connector gate still excludes concurrent definition recreation
+    // and discovery. Cleanup cannot turn an already committed DELETE into a
+    // reported configuration failure.
+    if let Err(error) = schema::remove_installation_cache(&home, connector_id) {
+        tracing::warn!("configuration saved; connector cache cleanup failed: {error}");
+    }
     if let Err(error) = invalidate_scoped_indexes(&home, "*", connector_id) {
         tracing::warn!("configuration saved; scoped connector index cleanup failed: {error}");
     }
@@ -635,25 +675,51 @@ fn binding_upsert_blocking(
     if tools.is_empty() && events.is_empty() {
         tools = vec!["*".to_owned()];
     }
-    let event_names: Vec<String> = events
-        .iter()
-        .map(|event| event.event_name.clone())
-        .collect();
-    let audit = json!({
-        "source": source,
-        "agent_id": agent_id,
-        "connector_id": connector_id,
-        "operation": "bind",
-        "tools": tools,
-        "events": event_names,
-        "result": "applied",
-    });
     let home = state.host.config().home_dir.clone();
-    commit_connector_mutation(state, Some(agent_id), audit, |connectors| {
+    commit_connector_mutation(state, Some(agent_id), |connectors| {
         let installation = get_installation(connectors, connector_id)?.clone();
         validate_credential_binding(&home, &installation)?;
         connectors.upsert_binding(agent_id, connector_id, &tools, &events)?;
-        Ok(())
+        let scopes = events
+            .iter()
+            .map(|event| (&event.event_name, event))
+            .collect::<BTreeMap<_, _>>();
+        Ok((
+            (),
+            json!({
+                "source": source,
+                "agent_id": agent_id,
+                "connector_id": connector_id,
+                "operation": "bind",
+                "tools": tools,
+                "events": scopes.keys().collect::<Vec<_>>(),
+                "event_scopes": scopes.into_values().map(event_audit_scope).collect::<Vec<_>>(),
+            }),
+        ))
+    })
+}
+
+fn event_audit_scope(event: &McpEventBindingConfigFile) -> Value {
+    let argument_keys: Vec<_> = event
+        .allowed_arguments
+        .keys()
+        .map(|key| {
+            if key.chars().any(char::is_control) {
+                "<redacted>"
+            } else {
+                key.as_str()
+            }
+        })
+        .collect();
+    let delivery: BTreeSet<_> = event.allowed_delivery.iter().map(String::as_str).collect();
+    json!({
+        "event_name": event.event_name,
+        "allowed_argument_keys": argument_keys,
+        "allowed_delivery": if delivery.is_empty() {
+            BTreeSet::from(["poll", "stream"])
+        } else {
+            delivery
+        },
     })
 }
 
@@ -695,19 +761,38 @@ fn binding_remove_blocking(
     source: &str,
 ) -> Result<(), (StatusCode, Json<Value>)> {
     validate_agent_selector(agent_id).map_err(edit_error)?;
-    let audit = json!({
-        "source": source,
-        "agent_id": agent_id,
-        "connector_id": connector_id,
-        "operation": "unbind",
-        "tools": tools,
-        "events": events,
-        "result": "applied",
-    });
     let home = state.host.config().home_dir.clone();
-    commit_connector_mutation(state, Some(agent_id), audit, |connectors| {
+    commit_connector_mutation(state, Some(agent_id), |connectors| {
+        let remove_all = tools.is_empty() && events.is_empty();
+        let clear_tools = tools.iter().any(|tool| tool == "*");
+        let exact = || {
+            connectors.bindings.iter().filter(|binding| {
+                binding.agent_id == agent_id && binding.connector_id == connector_id
+            })
+        };
+        let removed_tools: BTreeSet<_> = exact()
+            .flat_map(|binding| &binding.tools)
+            .filter(|tool| remove_all || clear_tools || tools.contains(tool))
+            .cloned()
+            .collect();
+        let removed_events: Vec<_> = exact()
+            .flat_map(|binding| &binding.events)
+            .filter(|event| remove_all || events.contains(&event.event_name))
+            .map(event_audit_scope)
+            .collect();
         connectors.remove_binding(agent_id, connector_id, tools, events)?;
-        Ok(())
+        Ok((
+            (),
+            json!({
+                "source": source,
+                "agent_id": agent_id,
+                "connector_id": connector_id,
+                "operation": "unbind",
+                "tools": removed_tools,
+                "events": removed_events.iter().map(|event| &event["event_name"]).collect::<Vec<_>>(),
+                "event_scopes": removed_events,
+            }),
+        ))
     })?;
     if let Err(error) = invalidate_scoped_indexes(&home, agent_id, connector_id) {
         tracing::warn!("configuration saved; scoped connector index cleanup failed: {error}");
@@ -722,31 +807,49 @@ pub(super) async fn sync_shared(
 ) -> HttpResult<Json<ConnectorSyncResponse>> {
     authorize_trusted_management(&headers, &state).map_err(authentication_error_response)?;
     let source = audit_source(&headers)?;
-    let state_for_read = state.clone();
-    let targets: Vec<(String, ConnectorInstanceConfigFile)> = spawn_config_task(move || {
-        let connectors = load_connectors(&state_for_read).map_err(edit_error)?;
-        let chosen: Vec<(String, ConnectorInstanceConfigFile)> =
-            match request.connector_id.as_deref() {
-                Some(id) => {
-                    let installation = get_installation(&connectors, id).map_err(edit_error)?;
-                    if !installation.enabled {
-                        return Err(edit_error(anyhow::anyhow!("connector '{id}' is disabled")));
-                    }
-                    vec![(id.to_owned(), installation.clone())]
-                }
-                None => connectors
+    let explicit = request.connector_id.is_some();
+    let targets = match request.connector_id {
+        Some(id) => vec![id],
+        None => {
+            let state_for_read = state.clone();
+            spawn_config_task(move || {
+                let connectors = load_connectors(&state_for_read).map_err(edit_error)?;
+                Ok(connectors
                     .instances
-                    .iter()
-                    .filter(|(_, installation)| installation.enabled)
-                    .map(|(id, installation)| (id.clone(), installation.clone()))
-                    .collect(),
-            };
-        Ok(chosen)
-    })
-    .await?;
-    let home = state.host.config().home_dir.clone();
+                    .into_iter()
+                    .filter_map(|(id, installation)| installation.enabled.then_some(id))
+                    .collect())
+            })
+            .await?
+        }
+    };
+    let home = &state.host.config().home_dir;
     let mut rows = Vec::new();
-    for (id, installation) in targets {
+    for id in targets {
+        let _gate = state.connector_catalog_gates.lock(&id).await;
+        // A bulk snapshot is a list of IDs, never a stale definition to sync
+        // after another request has removed, disabled, or overwritten it.
+        let state_for_read = state.clone();
+        let target = id.clone();
+        let installation = spawn_config_task(move || {
+            let mut connectors = load_connectors(&state_for_read).map_err(edit_error)?;
+            if explicit {
+                let installation = get_installation(&connectors, &target).map_err(edit_error)?;
+                if !installation.enabled {
+                    return Err(edit_error(anyhow::anyhow!(
+                        "connector '{target}' is disabled"
+                    )));
+                }
+            }
+            Ok(connectors
+                .instances
+                .remove(&target)
+                .filter(|installation| installation.enabled))
+        })
+        .await?;
+        let Some(installation) = installation else {
+            continue;
+        };
         // One audit event per sync trigger, written before the sync starts.
         append_connector_audit(
             &state,
@@ -761,7 +864,7 @@ pub(super) async fn sync_shared(
             }),
         )
         .map_err(audit_unavailable)?;
-        rows.push(sync_one(&home, &id, &installation).await);
+        rows.push(sync_one(home, &id, &installation).await);
     }
     Ok(Json(ConnectorSyncResponse { instances: rows }))
 }
@@ -773,6 +876,7 @@ pub(super) async fn sync_agent(
 ) -> HttpResult<Json<ConnectorSyncResponse>> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
     let source = audit_source(&headers)?;
+    let _gate = state.connector_catalog_gates.lock(&connector_id).await;
     let state_for_read = state.clone();
     let agent_id_for_read = agent_id.clone();
     let connector_id_for_read = connector_id.clone();

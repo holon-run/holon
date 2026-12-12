@@ -966,7 +966,7 @@ caller 身份头（`x-holon-caller-agent-id` / `HOLON_CALLER_*`）
 { "enabled": false }
 ```
 
-**`POST /api/control/connectors/sync`** — 同步连接器目录
+**`POST /api/control/connectors`** — 同步连接器目录
 
 在 daemon 中刷新目录，并在 `instances` 中返回结果。发送 `{}` 同步所有
 已启用实例，或在 JSON 请求体中设置 `connector_id` 同步一个已启用实例。

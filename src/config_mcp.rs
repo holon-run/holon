@@ -18,6 +18,7 @@ use holon::{
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use url::Url;
 
 pub(super) async fn handle(command: ConfigConnectorCommands) -> Result<()> {
     // Fail closed on a malformed ambient caller context before any request
@@ -34,7 +35,7 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
         ConfigConnectorCommands::Show { connector_id } => {
             super::mcp::validate_segment(&connector_id, "connector ID")?;
             client
-                .get_control_json(&format!("/control/connectors/{connector_id}"))
+                .get_control_json(&control_path(&["connectors", &connector_id]))
                 .await
         }
         ConfigConnectorCommands::Sync { connector_id } => {
@@ -42,8 +43,8 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
                 super::mcp::validate_segment(id, "connector ID")?;
             }
             client
-                .post_control_json(
-                    "/control/connectors/sync",
+                .post_local_discovery_json(
+                    "/control/connectors",
                     &json!({ "connector_id": connector_id }),
                 )
                 .await
@@ -110,12 +111,12 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
                 }),
                 exclusive_keys,
             };
-            client
-                .put_control_json(
-                    &format!("/control/connectors/{installation_id}"),
-                    &installation,
-                )
-                .await
+            let path = control_path(&["connectors", &installation_id]);
+            if installation.enabled && installation.transport.is_mcp() {
+                client.put_local_discovery_json(&path, &installation).await
+            } else {
+                client.put_control_json(&path, &installation).await
+            }
         }
         ConfigConnectorCommands::Enable { connector_id } => {
             set_enabled(client, &connector_id, true).await
@@ -126,7 +127,7 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
         ConfigConnectorCommands::Remove { connector_id } => {
             super::mcp::validate_segment(&connector_id, "connector ID")?;
             client
-                .delete_control_json(&format!("/control/connectors/{connector_id}"), &json!({}))
+                .delete_control_json(&control_path(&["connectors", &connector_id]), &json!({}))
                 .await
         }
         ConfigConnectorCommands::Bind {
@@ -136,7 +137,7 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
             allow_args,
             delivery,
         } => {
-            let (agent_id, connector_id) = binding_target(&target)?;
+            let path = binding_path(&target)?;
             let tools = if tools.is_empty() && events.is_empty() {
                 vec!["*".to_owned()]
             } else {
@@ -159,10 +160,7 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
                 })
                 .collect();
             client
-                .put_control_json(
-                    &format!("/control/agents/{agent_id}/connectors/{connector_id}/binding"),
-                    &json!({ "tools": tools, "events": event_bindings }),
-                )
+                .put_control_json(&path, &json!({ "tools": tools, "events": event_bindings }))
                 .await
         }
         ConfigConnectorCommands::Unbind {
@@ -170,12 +168,9 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
             tools,
             events,
         } => {
-            let (agent_id, connector_id) = binding_target(&target)?;
+            let path = binding_path(&target)?;
             client
-                .delete_control_json(
-                    &format!("/control/agents/{agent_id}/connectors/{connector_id}/binding"),
-                    &json!({ "tools": tools, "events": events }),
-                )
+                .delete_control_json(&path, &json!({ "tools": tools, "events": events }))
                 .await
         }
     }
@@ -185,13 +180,22 @@ async fn set_enabled(client: &LocalClient, connector_id: &str, enabled: bool) ->
     super::mcp::validate_segment(connector_id, "connector ID")?;
     client
         .put_control_json(
-            &format!("/control/connectors/{connector_id}/enabled"),
+            &control_path(&["connectors", connector_id, "enabled"]),
             &json!({ "enabled": enabled }),
         )
         .await
 }
 
-fn binding_target(target: &ConnectorBindingTarget) -> Result<(String, String)> {
+fn control_path(segments: &[&str]) -> String {
+    // This origin is never sent; the client chooses the daemon transport.
+    let mut url = Url::parse("http://localhost/control").expect("valid static control URL");
+    url.path_segments_mut()
+        .expect("static control URL has path segments")
+        .extend(segments.iter().copied());
+    url.path().to_owned()
+}
+
+fn binding_path(target: &ConnectorBindingTarget) -> Result<String> {
     match (
         target.agent.as_deref(),
         target.connector.as_deref(),
@@ -199,7 +203,15 @@ fn binding_target(target: &ConnectorBindingTarget) -> Result<(String, String)> {
         target.installation_id.as_deref(),
     ) {
         (Some(agent), Some(id), None, None) | (None, None, Some(agent), Some(id)) => {
-            Ok((agent.to_owned(), id.to_owned()))
+            super::mcp::validate_segment(agent, "agent ID")?;
+            super::mcp::validate_segment(id, "connector ID")?;
+            Ok(control_path(&[
+                "agents",
+                agent,
+                "connectors",
+                id,
+                "binding",
+            ]))
         }
         _ => bail!(
             "specify --agent and --connector together, or use both legacy positional arguments"
@@ -225,4 +237,36 @@ fn parse_pairs<T>(
         }
     }
     Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, extract::Path, http::Request, routing::get, Json, Router};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn binding_path_round_trips_selectors_through_route_extraction() {
+        let target = ConnectorBindingTarget {
+            agent: Some("*".into()),
+            connector: Some("天气%预报".into()),
+            agent_id: None,
+            installation_id: None,
+        };
+        let path = binding_path(&target).unwrap();
+        let app = Router::new().route(
+            "/control/agents/{agent}/connectors/{connector}/binding",
+            get(|Path(selectors): Path<(String, String)>| async move { Json(selectors) }),
+        );
+        let response = app
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let selectors: (String, String) = serde_json::from_slice(&body).unwrap();
+        assert_eq!(selectors, ("*".to_owned(), "天气%预报".to_owned()));
+    }
 }
