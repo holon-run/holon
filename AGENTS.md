@@ -175,6 +175,9 @@ current source of truth.
 
 - Use clear conventional commit prefixes: `feat:`, `fix:`, `docs:`, `refactor:`,
   `test:`, `chore:`.
+- Write new PR titles and the subject lines of commits that land on `main` in
+  English. For squash merges, check the final subject rather than rewording
+  intermediate commits.
 - Keep early commits narrow. This repository is still defining its core model.
 - Before opening a Rust PR, run `cargo fmt --all -- --check` and
   `RUSTFLAGS="-D warnings" cargo check --all-targets` for warning-free builds.

@@ -6,6 +6,10 @@ Joining through Winter of Code 6.0? Start with the [WoC contributor guide](docs/
 
 ## Pull Requests
 
+- Write new PR titles and the subject lines of commits that land on `main` in
+  English (for example, `docs: clarify the contributor workflow`). If you squash
+  a branch, only the final commit subject needs to be in English.
+- PR descriptions, issues, and review discussions can use English, Chinese, or both.
 - Link the relevant issue or clearly describe the motivation.
 - Summarize behavior changes and highlight any user-visible impact.
 - Validation:
