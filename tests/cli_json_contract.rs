@@ -2112,21 +2112,54 @@ fn agent_rename_reports_detail_json_and_readable_errors() {
         "rename should echo the updated agent detail: {renamed}"
     );
 
-    // Duplicate names are rejected with the server's typed conflict message.
+    // Display names are labels, not identity: duplicate names no longer
+    // conflict, and the relaxed charset accepts branch/PR-like names (#5180).
     run_json_with_env(&home, &["agent", "create", "rename-two"], &envs);
-    let (conflict_stdout, conflict_stderr) = run_failure_with_env(
+    let duplicate = run_json_with_env(
         &home,
         &["agent", "rename", "rename-two", "--name", "First Name"],
         &envs,
     );
-    assert!(
-        conflict_stdout.is_empty(),
-        "failed rename should not emit JSON stdout: {conflict_stdout}"
+    assert_eq!(duplicate["identity"]["agent_id"], json!("rename-two"));
+    assert_eq!(duplicate["identity"]["name"], json!("First Name"));
+    let branchy = run_json_with_env(
+        &home,
+        &[
+            "agent",
+            "rename",
+            "rename-two",
+            "--name",
+            "feat/runtime: wait fence",
+        ],
+        &envs,
     );
-    assert!(
-        conflict_stderr.contains("already in use"),
-        "conflict stderr should stay readable: {conflict_stderr}"
+    assert_eq!(
+        branchy["identity"]["name"],
+        json!("feat/runtime: wait fence")
     );
+
+    // Agent-mode self resolution: the ambient caller is the rename target.
+    let agent_envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "rename-one"),
+    ];
+    let self_renamed = run_json_with_env(
+        &home,
+        &["agent", "rename", "--name", "Self Renamed"],
+        &agent_envs,
+    );
+    assert_eq!(self_renamed["identity"]["agent_id"], json!("rename-one"));
+    assert_eq!(self_renamed["identity"]["name"], json!("Self Renamed"));
+    let self_renamed = run_json_with_env(
+        &home,
+        &["agent", "rename", "self", "--name", "Explicit Self"],
+        &[
+            ("HOLON_HTTP_ADDR", addr.as_str()),
+            ("HOLON_AGENT_ID", "rename-one"),
+        ],
+    );
+    assert_eq!(self_renamed["identity"]["agent_id"], json!("rename-one"));
+    assert_eq!(self_renamed["identity"]["name"], json!("Explicit Self"));
 
     // The configured default agent is renameable while keeping its stable id.
     let default_renamed = run_json_with_env(

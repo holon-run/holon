@@ -6452,6 +6452,7 @@ async fn invoke_subagent(
         .invoke(holon::types::InvokeAgentRequest {
             target: holon::types::InvokeAgentTarget::NewSubagent {
                 template: None,
+                name: None,
                 workspace_mode: holon::types::ChildAgentWorkspaceMode::Inherit,
                 model_resolution: Some(resolution),
             },

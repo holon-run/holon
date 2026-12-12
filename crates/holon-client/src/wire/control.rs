@@ -73,6 +73,7 @@ pub struct AckDeadLetterRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RenameAgentRequest {
+    /// Display name: after trimming, 1–64 Unicode scalar values and no control characters.
     pub name: String,
 }
 

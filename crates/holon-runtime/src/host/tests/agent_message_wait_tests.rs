@@ -79,6 +79,7 @@ async fn agent_message_wait_preserves_caller_attribution_with_late_status() {
             .invoke(InvokeAgentRequest {
                 target: InvokeAgentTarget::NewSubagent {
                     template: None,
+                    name: None,
                     workspace_mode: ChildAgentWorkspaceMode::Inherit,
                     model_resolution: Some(inherited_model_resolution("openai", "gpt-5.4")),
                 },
@@ -479,6 +480,7 @@ async fn reused_child_parent_cleanup_fixture() -> (
         .invoke(InvokeAgentRequest {
             target: InvokeAgentTarget::NewSubagent {
                 template: None,
+                name: None,
                 workspace_mode: ChildAgentWorkspaceMode::Inherit,
                 model_resolution: Some(inherited_model_resolution("openai", "gpt-5.4")),
             },
@@ -1886,6 +1888,7 @@ async fn failed_existing_agent_delivery_terminates_without_a_target_turn() {
         .invoke(InvokeAgentRequest {
             target: InvokeAgentTarget::NewSubagent {
                 template: None,
+                name: None,
                 workspace_mode: ChildAgentWorkspaceMode::Inherit,
                 model_resolution: Some(inherited_model_resolution("openai", "gpt-5.4")),
             },

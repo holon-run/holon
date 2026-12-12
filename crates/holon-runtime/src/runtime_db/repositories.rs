@@ -1584,10 +1584,10 @@ impl AgentIdentityRepository<'_> {
         before: &AgentIdentityRecord,
         requested_name: &str,
         actor: &str,
+        declared_caller: Option<&str>,
         operation_id: &str,
     ) -> Result<IdentityRenameFacts> {
         let name = normalize_agent_name(requested_name)?;
-        let name_key = agent_name_key(&name);
         self.db.transaction(|tx| {
             let agent_id = &before.agent_id;
             let mut identity = holon_storage::agent_registry::agent_identity_on(tx, agent_id)?
@@ -1596,19 +1596,6 @@ impl AgentIdentityRepository<'_> {
                 identity == *before && identity.status == AgentRegistryStatus::Active,
                 "agent {agent_id} identity changed before rename"
             );
-            let conflict = tx
-                .query_row(
-                    "SELECT agent_id FROM agent_identities
-                     WHERE name_key = ?1 AND agent_id <> ?2",
-                    params![name_key, agent_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            if let Some(conflict) = conflict {
-                return Err(anyhow!(
-                    "agent_name_conflict: name {name:?} is already used by agent {conflict}"
-                ));
-            }
             let previous_name = identity.name.clone();
             let now = std::cmp::max(
                 Utc::now(),
@@ -1623,6 +1610,7 @@ impl AgentIdentityRepository<'_> {
                 serde_json::json!({
                     "agent_id": agent_id,
                     "actor": actor,
+                    "caller": declared_caller,
                     "previous_name": previous_name,
                     "name": identity.name,
                 }),

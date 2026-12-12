@@ -587,7 +587,7 @@ mod tests {
             write_child_task_for_test(&parent, &task).await?;
             let home = host.agent_data_dir(&parent_id);
             let child = host
-                .create_child_identity(&parent_id, &task, None, &home)
+                .create_child_identity(&parent_id, &task, None, None, &home)
                 .await?;
             host.create_named_agent("subset-status-observer", None)
                 .await?;
@@ -769,7 +769,13 @@ mod tests {
         });
         write_child_task_for_test(&parent, &task).await?;
         let child = host
-            .create_child_identity(&parent_id, &task, None, &host.agent_data_dir(&parent_id))
+            .create_child_identity(
+                &parent_id,
+                &task,
+                None,
+                None,
+                &host.agent_data_dir(&parent_id),
+            )
             .await?;
         let deletion = crate::runtime_db::repositories::AgentDeletionRequest {
             agent_id: child.agent_id.clone(),
@@ -832,7 +838,13 @@ mod tests {
         });
         write_child_task_for_test(&parent, &task).await?;
         let child = host
-            .create_child_identity(&parent_id, &task, None, &host.agent_data_dir(&parent_id))
+            .create_child_identity(
+                &parent_id,
+                &task,
+                None,
+                None,
+                &host.agent_data_dir(&parent_id),
+            )
             .await?;
         fn delivery(target: &str, parent: &str, key: &str) -> Result<AgentMessageDeliveryRecord> {
             let prepared = crate::runtime::AgentMessageDeliveryService::prepare(
@@ -985,7 +997,13 @@ mod tests {
             });
             write_child_task_for_test(&parent, &task).await?;
             let child = host
-                .create_child_identity(&parent_id, &task, None, &host.agent_data_dir(&parent_id))
+                .create_child_identity(
+                    &parent_id,
+                    &task,
+                    None,
+                    None,
+                    &host.agent_data_dir(&parent_id),
+                )
                 .await?;
             task.detail.as_mut().unwrap()["child_agent_id"] = serde_json::json!(child.agent_id);
             write_child_task_for_test(&parent, &task).await?;
@@ -1163,7 +1181,13 @@ mod tests {
         };
         write_child_task_for_test(&parent, &task).await?;
         let child = host
-            .create_child_identity(&parent_id, &task, None, &host.agent_data_dir(&parent_id))
+            .create_child_identity(
+                &parent_id,
+                &task,
+                None,
+                None,
+                &host.agent_data_dir(&parent_id),
+            )
             .await?;
         task.detail.as_mut().unwrap()["child_agent_id"] = serde_json::json!(child.agent_id);
         if typed {

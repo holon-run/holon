@@ -1142,8 +1142,8 @@ impl LocalClient {
         }
     }
 
-    /// Rename a public self-owned agent. Only the display name changes; the
-    /// agent id stays permanent. Typed errors flow through `decode_or_error`.
+    /// Rename an active agent's display name; the agent id stays permanent.
+    /// Typed errors flow through `decode_or_error`.
     pub async fn rename_agent(&self, agent_id: &str, name: &str) -> Result<AgentDetail> {
         self.patch_control_json(
             &format!("/control/agents/{agent_id}/name"),

@@ -1957,15 +1957,6 @@ pub(crate) fn agent_access_error(error: PublicAgentError) -> (StatusCode, Json<V
             StatusCode::BAD_REQUEST,
             HttpErrorEnvelope::new("agent_name_invalid", reason).extension("agent_id", agent_id),
         ),
-        PublicAgentError::NameConflict { agent_id, name } => http_error(
-            StatusCode::CONFLICT,
-            HttpErrorEnvelope::new(
-                "agent_name_conflict",
-                format!("agent name {:?} is already in use", name),
-            )
-            .extension("agent_id", agent_id)
-            .extension("name", name),
-        ),
         PublicAgentError::Stopped { agent_id } => stopped_agent_conflict(
             format!("agent {} is stopped; start first", agent_id),
             agent_id,
@@ -2725,6 +2716,7 @@ mod tests {
             .invoke(InvokeAgentRequest {
                 target: InvokeAgentTarget::NewSubagent {
                     template,
+                    name: None,
                     workspace_mode: ChildAgentWorkspaceMode::Inherit,
                     model_resolution: Some(model_resolution),
                 },

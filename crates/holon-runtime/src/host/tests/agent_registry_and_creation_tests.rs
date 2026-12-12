@@ -1059,7 +1059,7 @@ async fn creation_audit_rejects_foreign_incarnation_without_activating_or_append
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
-async fn public_named_create_returns_receipt_and_rejects_duplicate() {
+async fn public_named_create_returns_receipt_and_allows_duplicate_display_names() {
     let (_home, host) = test_host();
 
     let created = host
@@ -1089,7 +1089,7 @@ async fn public_named_create_returns_receipt_and_rejects_duplicate() {
     assert_eq!(detail.name.as_deref(), Some("Receipt Bot"));
 
     let renamed = host
-        .rename_public_agent("receipt-bot", "Receipt Worker", "test-operator")
+        .rename_agent("receipt-bot", "Receipt Worker", "test-operator", None)
         .await
         .unwrap();
     assert_eq!(renamed.identity.agent_id, "receipt-bot");
@@ -1104,20 +1104,19 @@ async fn public_named_create_returns_receipt_and_rejects_duplicate() {
         Some("Receipt Worker")
     );
 
-    let duplicate = host
-        .create_public_named_agent_with_name(
-            "other-receipt-bot",
-            None,
-            None,
-            None,
-            Some("Receipt Worker"),
-            AgentBootstrapExecution::Inline,
-            false,
-        )
-        .await
-        .expect_err("duplicate display names must fail closed");
-    assert!(duplicate.to_string().contains("already_exists"));
-
+    // Display names are labels, not identity: duplicates (including
+    // case-folded equivalents) no longer conflict (#5180).
+    host.create_public_named_agent_with_name(
+        "other-receipt-bot",
+        None,
+        None,
+        None,
+        Some("Receipt Worker"),
+        AgentBootstrapExecution::Inline,
+        false,
+    )
+    .await
+    .unwrap();
     host.create_public_named_agent_with_name(
         "unicode-name",
         None,
@@ -1129,19 +1128,18 @@ async fn public_named_create_returns_receipt_and_rejects_duplicate() {
     )
     .await
     .unwrap();
-    let unicode_duplicate = host
-        .create_public_named_agent_with_name(
-            "other-unicode-name",
-            None,
-            None,
-            None,
-            Some("STRASSE"),
-            AgentBootstrapExecution::Inline,
-            false,
-        )
-        .await
-        .expect_err("Unicode-equivalent display names must fail closed");
-    assert!(unicode_duplicate.to_string().contains("already_exists"));
+
+    host.create_public_named_agent_with_name(
+        "other-unicode-name",
+        None,
+        None,
+        None,
+        Some("STRASSE"),
+        AgentBootstrapExecution::Inline,
+        false,
+    )
+    .await
+    .unwrap();
 
     let error = host
         .create_public_named_agent("receipt-bot", None, None, None)
@@ -1213,7 +1211,7 @@ async fn deleted_public_agent_detail_retains_name_and_rename_is_rejected() {
     assert!(deleting_detail.deletion.is_some());
 
     let rename_error = host
-        .rename_public_agent("delete-named", "New Name", "test-operator")
+        .rename_agent("delete-named", "New Name", "test-operator", None)
         .await
         .expect_err("deleting agent must not be renamed");
     assert!(matches!(
@@ -1239,13 +1237,28 @@ async fn deleted_public_agent_detail_retains_name_and_rename_is_rejected() {
     ));
 
     let rename_error = host
-        .rename_public_agent("delete-named", "New Name", "test-operator")
+        .rename_agent("delete-named", "New Name", "test-operator", None)
         .await
         .expect_err("deleted agent must not be renamed");
     assert!(matches!(
         rename_error,
         PublicAgentError::Deleted { ref agent_id } if agent_id == "delete-named"
     ));
+
+    let reused = host
+        .create_public_named_agent_with_name(
+            "reused-display-label",
+            None,
+            None,
+            None,
+            Some("Retained Name"),
+            AgentBootstrapExecution::Inline,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reused.identity.name.as_deref(), Some("Retained Name"));
+    assert_ne!(reused.identity.agent_id, deleted_detail.identity.agent_id);
 }
 
 #[cfg(holon_lib_test_shard = "d")]

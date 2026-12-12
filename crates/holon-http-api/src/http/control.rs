@@ -1886,9 +1886,17 @@ pub async fn rename_agent(
     ApiJson(request): ApiJson<RenameAgentRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    // Control authentication decides admission; the declared caller is an
+    // audit trace only (#5051 / #4770), recorded with the rename event.
+    let declared_caller = declared_control_caller(&headers)?;
     let detail = state
         .host
-        .rename_public_agent(&agent_id, &request.name, "authenticated_operator_control")
+        .rename_agent(
+            &agent_id,
+            &request.name,
+            "authenticated_operator_control",
+            declared_caller,
+        )
         .await
         .map_err(agent_access_error)?;
     Ok(Json(detail))

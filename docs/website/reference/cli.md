@@ -296,9 +296,11 @@ the operator delete path.
 runtime, workspace, model, and initial-message steps. It does not recreate the
 Agent or overwrite conflicting user-managed state.
 
-`holon agent rename <AGENT_ID> --name <NAME>` updates the display name of a
-public self-owned agent and echoes the updated agent detail. The agent id is
-permanent; duplicate names are rejected with a readable conflict error.
+`holon agent rename [AGENT_ID] --name <NAME>` updates the display name of an
+active Agent, including a subagent, and echoes the updated details. In an
+Agent shell, omit `AGENT_ID` or pass `self` to rename the current Agent.
+Outside an Agent shell, pass the target ID. Display names can repeat and
+may contain `/`, `\`, or `:`; renaming never changes the Agent ID.
 
 ```bash
 holon agent trigger status --agent reviewer

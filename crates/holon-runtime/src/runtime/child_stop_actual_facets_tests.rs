@@ -120,6 +120,7 @@ async fn actual_spawn_before_running_stop_must_cover_child_and_worktree_facets()
                 AuthorityClass::OperatorInstruction,
                 worktree,
                 None,
+                None,
                 AgentModelResolution {
                     requested: None,
                     resolved_provider: model.effective_model.provider.as_str().into(),

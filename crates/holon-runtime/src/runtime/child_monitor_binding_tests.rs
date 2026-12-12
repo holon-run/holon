@@ -713,6 +713,7 @@ async fn actual_new_subagent_invocation_has_exact_durable_recovery_and_typed_tar
             AuthorityClass::OperatorInstruction,
             false,
             None,
+            None,
             AgentModelResolution {
                 requested: None,
                 resolved_provider: model.effective_model.provider.as_str().into(),

@@ -77,6 +77,7 @@ impl RuntimeHostBridge {
             authority,
             worktree,
             None,
+            None,
             model,
             Some(source),
         )

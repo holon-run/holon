@@ -37,14 +37,14 @@ async fn loaded_state_rename_ack_and_recovery_need_no_observer_preparation() -> 
             drop(
                 host.runtime_db()
                     .agent_identities()
-                    .rename(&before, outcome, "test", &operation)?,
+                    .rename(&before, outcome, "test", None, &operation)?,
             );
             drop(reservations);
         } else {
             if outcome == "known_install_failure" {
                 host.fail_next_external_mutation_publication();
             }
-            let result = host.rename_public_agent(id, outcome, "test").await;
+            let result = host.rename_agent(id, outcome, "test", None).await;
             assert_eq!(result.is_err(), outcome == "known_install_failure");
         }
         // A writer/recovery boundary, never the following State read, publishes.
@@ -493,7 +493,7 @@ async fn cold_roster_updates_at_the_external_rename_ack() -> Result<()> {
         .agent_states()
         .initialize_cold_for_fixture(&state, identity.incarnation)?;
     host.refresh_agent_list()?;
-    host.rename_public_agent(&identity.agent_id, "Renamed cold Agent", "operator")
+    host.rename_agent(&identity.agent_id, "Renamed cold Agent", "operator", None)
         .await?;
 
     let reads = host
@@ -615,9 +615,9 @@ async fn cold_roster_repairs_a_failed_publication_without_a_new_mutation() -> Re
         tx.execute_batch("ALTER TABLE work_items RENAME TO unavailable_list_work")?;
         Ok(())
     })?;
-    host.rename_public_agent(&identity.agent_id, "First name", "operator")
+    host.rename_agent(&identity.agent_id, "First name", "operator", None)
         .await?;
-    host.rename_public_agent(&identity.agent_id, "Latest name", "operator")
+    host.rename_agent(&identity.agent_id, "Latest name", "operator", None)
         .await?;
     let latest = host
         .agent_identity_record(&identity.agent_id)?

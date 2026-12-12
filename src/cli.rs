@@ -1750,11 +1750,12 @@ pub enum AgentCommands {
         #[arg(long)]
         template: Option<String>,
     },
-    /// Rename a public self-owned agent (display name only; the agent id is permanent)
+    /// Rename an active agent's display name (the agent id is permanent)
     #[command(name = "rename")]
     Rename {
-        agent_id: String,
-        /// New display name (trimmed, 1-64 chars, no control characters or `/ \ :`)
+        /// Target agent ID; in an Agent shell, omit it or use `self` to rename the current Agent
+        agent_id: Option<String>,
+        /// New display name (trimmed, 1-64 chars, no control characters)
         #[arg(long = "name", value_name = "NAME")]
         name: String,
     },

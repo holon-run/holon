@@ -1172,8 +1172,8 @@
         }
       ],
       "tool_count": 40,
-      "tool_description_chars": 22096,
-      "tool_description_estimated_tokens": 5540,
+      "tool_description_chars": 22393,
+      "tool_description_estimated_tokens": 5614,
       "tool_names": [
         "AdvisoryDecision",
         "WaitFor",

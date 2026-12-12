@@ -7,7 +7,8 @@ export const MAX_AGENT_NAME_LENGTH = 64;
 
 /**
  * Validate a display name against the backend rules before sending it:
- * trimmed non-empty, at most 64 chars, no control characters or `/ \ :`.
+ * trimmed non-empty, at most 64 chars, no control characters. `/ \ :` are
+ * allowed so branch names and PR-like titles work as display names (#5180).
  */
 export function validateAgentDisplayName(input: string): AgentNameValidationError | undefined {
   const name = input.trim();
@@ -17,15 +18,13 @@ export function validateAgentDisplayName(input: string): AgentNameValidationErro
     const code = character.codePointAt(0) ?? 0;
     // Unicode Cc (control) category, matching Rust `char::is_control`.
     const isControl = code <= 0x1f || code === 0x7f || (code >= 0x80 && code <= 0x9f);
-    if (isControl || character === "/" || character === "\\" || character === ":") {
-      return "invalidChars";
-    }
+    if (isControl) return "invalidChars";
   }
   return undefined;
 }
 
 /**
- * Renaming is an operator surface for public self-owned named agents; the
+ * Renaming is an operator surface for active agents; the
  * backend stays authoritative and rejects anything this gating misses.
  */
 export function isAgentRenameable(agent: Pick<AgentSummary, "canRename">): boolean {

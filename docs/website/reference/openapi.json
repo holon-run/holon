@@ -522,7 +522,7 @@
               },
               "can_rename": {
                 "default": false,
-                "description": "True when this identity satisfies the backend rename guard (public\n and self-owned). UI surfaces use this to\n show the rename entry point; the rename endpoint stays authoritative.",
+                "description": "True for an active Agent. The rename endpoint still checks control authorization.",
                 "type": "boolean"
               },
               "delegated_from_task_id": {
@@ -840,7 +840,7 @@
               },
               "can_rename": {
                 "default": false,
-                "description": "True when this identity satisfies the backend rename guard (public\n and self-owned). UI surfaces use this to\n show the rename entry point; the rename endpoint stays authoritative.",
+                "description": "True for an active Agent. The rename endpoint still checks control authorization.",
                 "type": "boolean"
               },
               "delegated_from_task_id": {
@@ -1148,7 +1148,7 @@
               },
               "can_rename": {
                 "default": false,
-                "description": "True when this identity satisfies the backend rename guard (public\n and self-owned). UI surfaces use this to\n show the rename entry point; the rename endpoint stays authoritative.",
+                "description": "True for an active Agent. The rename endpoint still checks control authorization.",
                 "type": "boolean"
               },
               "delegated_from_task_id": {
@@ -2357,7 +2357,7 @@
               },
               "can_rename": {
                 "default": false,
-                "description": "True when this identity satisfies the backend rename guard (public\n and self-owned). UI surfaces use this to\n show the rename entry point; the rename endpoint stays authoritative.",
+                "description": "True for an active Agent. The rename endpoint still checks control authorization.",
                 "type": "boolean"
               },
               "delegated_from_task_id": {
@@ -2519,7 +2519,7 @@
           },
           "can_rename": {
             "default": false,
-            "description": "True when this identity satisfies the backend rename guard (public\n and self-owned). UI surfaces use this to\n show the rename entry point; the rename endpoint stays authoritative.",
+            "description": "True for an active Agent. The rename endpoint still checks control authorization.",
             "type": "boolean"
           },
           "delegated_from_task_id": {
@@ -3088,7 +3088,7 @@
                         },
                         "can_rename": {
                           "default": false,
-                          "description": "True when this identity satisfies the backend rename guard (public\n and self-owned). UI surfaces use this to\n show the rename entry point; the rename endpoint stays authoritative.",
+                          "description": "True for an active Agent. The rename endpoint still checks control authorization.",
                           "type": "boolean"
                         },
                         "delegated_from_task_id": {
@@ -4040,7 +4040,7 @@
                   },
                   "can_rename": {
                     "default": false,
-                    "description": "True when this identity satisfies the backend rename guard (public\n and self-owned). UI surfaces use this to\n show the rename entry point; the rename endpoint stays authoritative.",
+                    "description": "True for an active Agent. The rename endpoint still checks control authorization.",
                     "type": "boolean"
                   },
                   "delegated_from_task_id": {
@@ -5319,7 +5319,7 @@
                   },
                   "can_rename": {
                     "default": false,
-                    "description": "True when this identity satisfies the backend rename guard (public\n and self-owned). UI surfaces use this to\n show the rename entry point; the rename endpoint stays authoritative.",
+                    "description": "True for an active Agent. The rename endpoint still checks control authorization.",
                     "type": "boolean"
                   },
                   "delegated_from_task_id": {
@@ -6211,7 +6211,7 @@
                         },
                         "can_rename": {
                           "default": false,
-                          "description": "True when this identity satisfies the backend rename guard (public\n and self-owned). UI surfaces use this to\n show the rename entry point; the rename endpoint stays authoritative.",
+                          "description": "True for an active Agent. The rename endpoint still checks control authorization.",
                           "type": "boolean"
                         },
                         "delegated_from_task_id": {
@@ -19467,8 +19467,17 @@
         "type": "object"
       },
       "RenameAgentRequest": {
-        "additionalProperties": true,
-        "description": "Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize.",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "Display name: after trimming, 1–64 Unicode scalar values and no control characters.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "RenameAgentRequest",
         "type": "object"
       },
       "RepairWorkspaceRequest": {
@@ -28367,7 +28376,7 @@
     },
     "/api/agents/{agent_id}/projection-snapshot": {
       "get": {
-        "description": "Per-Agent canonical projection snapshot (RFC: observer sync): compact current state plus revision anchors at one committed consistency boundary. snapshot_through_seq equals the committed per-Agent event head of the same view; clients replay only event_seq greater than it. Served only while the agents.projection-snapshot.v1 capability is advertised; route registration alone is never sufficient.",
+        "description": "Per-Agent canonical projection snapshot for an active Agent, including subagents (RFC: observer sync): compact current state plus revision anchors at one committed consistency boundary. snapshot_through_seq equals the committed per-Agent event head of the same view; clients replay only event_seq greater than it. Served only while the agents.projection-snapshot.v1 capability is advertised; route registration alone is never sufficient.",
         "operationId": "agentProjectionSnapshot",
         "parameters": [
           {
@@ -31754,7 +31763,7 @@
     },
     "/api/control/agents/{agent_id}/detail": {
       "get": {
-        "description": "Return the canonical Agent identity, lifecycle, profile, and deletion detail.",
+        "description": "Return the canonical Agent identity, lifecycle, profile, and deletion detail. Active subagents are addressable by ID even when omitted from the roster.",
         "operationId": "agentDetail",
         "parameters": [
           {
@@ -33098,7 +33107,7 @@
     },
     "/api/control/agents/{agent_id}/name": {
       "patch": {
-        "description": "Update the public display name without changing the technical agent identity or lifecycle target.",
+        "description": "Update the display name of an active Agent, including a subagent, without changing its ID or incarnation. Display names need not be unique. A declared caller is an audit trace, not an authorization grant.",
         "operationId": "renameAgent",
         "parameters": [
           {
