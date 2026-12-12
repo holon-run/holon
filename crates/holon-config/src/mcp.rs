@@ -304,7 +304,9 @@ impl ConnectorConfigFile {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum McpSessionScope {
     #[default]
@@ -321,7 +323,7 @@ impl McpSessionScope {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct ConnectorInstanceConfigFile {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -518,7 +520,7 @@ fn validate_connector_schema_url(raw: Option<&str>, connector_id: &str) -> Resul
     validate_connector_http_url(raw, connector_id, "schema_url")
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(tag = "transport", rename_all = "snake_case")]
 pub enum ConnectorTransportConfigFile {
     Stdio {
@@ -580,7 +582,7 @@ impl ConnectorBindingConfigFile {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct McpEventBindingConfigFile {
     pub event_name: String,
     /// Required exact argument constraints. Every constrained key must be

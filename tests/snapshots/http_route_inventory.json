@@ -55,6 +55,33 @@
   },
   {
     "method": "delete",
+    "path": "/api/control/agents/{agent_id}/connectors/{connector_id}/binding",
+    "handler": "binding_remove",
+    "operation_id": "removeAgentConnectorBinding",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ConnectorBindingRemoveRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "delete",
     "path": "/api/control/agents/{agent_id}/inbox/subscriptions/{binding_id}",
     "handler": "subscriptions_remove",
     "operation_id": "removeInboxSubscription",
@@ -67,6 +94,28 @@
       },
       {
         "name": "binding_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "delete",
+    "path": "/api/control/connectors/{connector_id}",
+    "handler": "definition_remove",
+    "operation_id": "deleteConnector",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "connector_id",
         "location": "path",
         "required": true
       }
@@ -1132,6 +1181,55 @@
   },
   {
     "method": "get",
+    "path": "/api/control/agents/{agent_id}/connectors",
+    "handler": "installations_list",
+    "operation_id": "listAgentConnectors",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/connectors/{connector_id}/tools",
+    "handler": "tools_list",
+    "operation_id": "listAgentConnectorTools",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/agents/{agent_id}/conversation/shadow-diagnostics",
     "handler": "shadow_diagnostics",
     "operation_id": "agentConversationShadowDiagnostics",
@@ -1395,55 +1493,6 @@
   },
   {
     "method": "get",
-    "path": "/api/control/agents/{agent_id}/mcp/connectors/{connector_id}/tools",
-    "handler": "tools_list",
-    "operation_id": "listAgentMcpTools",
-    "tag": "control",
-    "parameters": [
-      {
-        "name": "agent_id",
-        "location": "path",
-        "required": true
-      },
-      {
-        "name": "connector_id",
-        "location": "path",
-        "required": true
-      }
-    ],
-    "request_schema": null,
-    "request_strict": null,
-    "response_content_types": [
-      "application/json"
-    ],
-    "security": [
-      "BearerAuth"
-    ]
-  },
-  {
-    "method": "get",
-    "path": "/api/control/agents/{agent_id}/mcp/installations",
-    "handler": "installations_list",
-    "operation_id": "listAgentMcpInstallations",
-    "tag": "control",
-    "parameters": [
-      {
-        "name": "agent_id",
-        "location": "path",
-        "required": true
-      }
-    ],
-    "request_schema": null,
-    "request_strict": null,
-    "response_content_types": [
-      "application/json"
-    ],
-    "security": [
-      "BearerAuth"
-    ]
-  },
-  {
-    "method": "get",
     "path": "/api/control/agents/{agent_id}/queue/dispositions",
     "handler": "queue_dispositions",
     "operation_id": "queueDispositions",
@@ -1519,6 +1568,22 @@
         "required": true
       }
     ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/connectors",
+    "handler": "definitions_list",
+    "operation_id": "listConnectors",
+    "tag": "control",
+    "parameters": [],
     "request_schema": null,
     "request_strict": null,
     "response_content_types": [
@@ -2563,6 +2628,60 @@
   },
   {
     "method": "post",
+    "path": "/api/control/agents/{agent_id}/connectors/{connector_id}/sync",
+    "handler": "sync_agent",
+    "operation_id": "syncAgentConnector",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/connectors/{connector_id}/tools/call",
+    "handler": "tools_call",
+    "operation_id": "callAgentConnectorTool",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "McpToolCallRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
     "path": "/api/control/agents/{agent_id}/control",
     "handler": "control",
     "operation_id": "controlAgent",
@@ -2822,33 +2941,6 @@
       }
     ],
     "request_schema": "InboxWebhookRotateRequest",
-    "request_strict": true,
-    "response_content_types": [
-      "application/json"
-    ],
-    "security": [
-      "BearerAuth"
-    ]
-  },
-  {
-    "method": "post",
-    "path": "/api/control/agents/{agent_id}/mcp/connectors/{connector_id}/tools/call",
-    "handler": "tools_call",
-    "operation_id": "callAgentMcpTool",
-    "tag": "control",
-    "parameters": [
-      {
-        "name": "agent_id",
-        "location": "path",
-        "required": true
-      },
-      {
-        "name": "connector_id",
-        "location": "path",
-        "required": true
-      }
-    ],
-    "request_schema": "McpToolCallRequest",
     "request_strict": true,
     "response_content_types": [
       "application/json"
@@ -3515,6 +3607,22 @@
   },
   {
     "method": "post",
+    "path": "/api/control/connectors",
+    "handler": "sync_shared",
+    "operation_id": "syncConnectors",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": "ConnectorSyncRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
     "path": "/api/control/network/tailscale/serve/disable",
     "handler": "disable",
     "operation_id": "disableTailscaleServe",
@@ -3938,6 +4046,28 @@
       "application/json"
     ],
     "security": []
+  },
+  {
+    "method": "put",
+    "path": "/api/control/connectors/{connector_id}/enabled",
+    "handler": "definition_set_enabled",
+    "operation_id": "setConnectorEnabled",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ConnectorEnabledRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
   },
   {
     "method": "put",

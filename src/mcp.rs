@@ -27,20 +27,15 @@ pub(super) async fn handle(config: AppConfig, command: ConnectorCommands) -> Res
     let mut url = Url::parse("http://localhost")?;
     url.path_segments_mut()
         .map_err(|_| anyhow!("failed to construct connector path"))?
-        .extend(["control", "agents", &agent_id, "mcp"]);
+        .extend(["control", "agents", &agent_id, "connectors"]);
 
     let response: Value = match command {
-        ConnectorCommands::List { .. } => {
-            url.path_segments_mut()
-                .map_err(|_| anyhow!("failed to construct connector list path"))?
-                .push("installations");
-            client.get_control_json(url.path()).await?
-        }
+        ConnectorCommands::List { .. } => client.get_control_json(url.path()).await?,
         ConnectorCommands::Tools { connector_id, .. } => {
             validate_segment(&connector_id, "connector ID")?;
             url.path_segments_mut()
                 .map_err(|_| anyhow!("failed to construct connector tools path"))?
-                .extend(["connectors", &connector_id, "tools"]);
+                .extend([&connector_id, "tools"]);
             client.get_control_json(url.path()).await?
         }
         ConnectorCommands::Call {
@@ -62,7 +57,7 @@ pub(super) async fn handle(config: AppConfig, command: ConnectorCommands) -> Res
             };
             url.path_segments_mut()
                 .map_err(|_| anyhow!("failed to construct connector tool call path"))?
-                .extend(["connectors", &connector_id, "tools", "call"]);
+                .extend([&connector_id, "tools", "call"]);
             let body = if arguments.is_empty() && args_json.is_none() && !args_stdin {
                 json!({ "tool_name": tool_name })
             } else {

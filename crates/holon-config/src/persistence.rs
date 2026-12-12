@@ -103,8 +103,26 @@ fn lock_persisted_config(path: &Path, exclusive: bool) -> Result<fs::File> {
     Ok(lock)
 }
 
+/// The configuration is visible after the atomic replacement, even if the
+/// subsequent directory sync cannot confirm crash durability.
+pub enum PersistedConfigSaveOutcome {
+    Durable,
+    ReplacedWithoutDirectorySync(anyhow::Error),
+}
+
 impl PersistedConfigTransaction {
     pub fn save(&self, config: &HolonConfigFile) -> Result<()> {
+        match self.save_with_outcome(config)? {
+            PersistedConfigSaveOutcome::Durable => Ok(()),
+            PersistedConfigSaveOutcome::ReplacedWithoutDirectorySync(error) => Err(error),
+        }
+    }
+
+    /// Returns an error only if the new configuration was not installed.
+    pub fn save_with_outcome(
+        &self,
+        config: &HolonConfigFile,
+    ) -> Result<PersistedConfigSaveOutcome> {
         // Preserve the ignored legacy section on disk only. Do not put it in
         // the typed configuration, runtime snapshot, or operator surfaces.
         #[derive(Serialize)]
@@ -125,8 +143,14 @@ impl PersistedConfigTransaction {
         temporary.persist(&self.path).map_err(|error| {
             anyhow!("failed to replace {}: {}", self.path.display(), error.error)
         })?;
-        fs::File::open(parent)?.sync_all()?;
-        Ok(())
+        Ok(
+            match fs::File::open(parent).and_then(|directory| directory.sync_all()) {
+                Ok(()) => PersistedConfigSaveOutcome::Durable,
+                Err(error) => {
+                    PersistedConfigSaveOutcome::ReplacedWithoutDirectorySync(error.into())
+                }
+            },
+        )
     }
 }
 

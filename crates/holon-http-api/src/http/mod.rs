@@ -74,6 +74,9 @@ mod auth;
 #[cfg(test)]
 mod authentication_tests;
 mod avatar;
+pub(crate) mod connectors;
+#[cfg(test)]
+mod connectors_tests;
 mod content_reports;
 mod control;
 mod conversation;
@@ -194,6 +197,7 @@ pub struct AppState {
     pub(crate) projection_gate: Arc<ProjectionGate>,
     pub(crate) models_cache: Arc<agents::ModelsResponseCache>,
     pub(crate) avatar_resources: Arc<avatar::AvatarResources>,
+    connector_catalog_gates: Arc<connectors::ConnectorCatalogGates>,
 }
 
 pub struct ApiJson<T>(pub(crate) T);
@@ -227,6 +231,7 @@ impl AppState {
         self.loopback_http_addr = other.loopback_http_addr;
         self.projection_gate = other.projection_gate.clone();
         self.models_cache = other.models_cache.clone();
+        self.connector_catalog_gates = other.connector_catalog_gates.clone();
         self
     }
 
@@ -298,6 +303,7 @@ impl AppState {
             app_asset_streams: Arc::new(tokio::sync::Semaphore::new(16)),
             projection_gate,
             models_cache: Arc::new(agents::ModelsResponseCache::new()),
+            connector_catalog_gates: Arc::default(),
         }
     }
 
@@ -342,6 +348,7 @@ impl AppState {
             app_asset_streams: Arc::new(tokio::sync::Semaphore::new(16)),
             projection_gate,
             models_cache: Arc::new(agents::ModelsResponseCache::new()),
+            connector_catalog_gates: Arc::default(),
         }
     }
 
@@ -739,17 +746,45 @@ pub fn router(state: AppState) -> Router {
             "/control/agents/{agent_id}/inbox/subscriptions/{binding_id}",
             get(mcp::subscriptions_status).delete(mcp::subscriptions_remove),
         )
+        // Connector management (#5140): the agent-scoped read/call routes
+        // moved from /mcp/ to /connectors/ in one step with no compatibility
+        // alias.
         .route(
-            "/control/agents/{agent_id}/mcp/installations",
+            "/control/agents/{agent_id}/connectors",
             get(mcp::installations_list),
         )
         .route(
-            "/control/agents/{agent_id}/mcp/connectors/{connector_id}/tools",
+            "/control/agents/{agent_id}/connectors/{connector_id}/tools",
             get(mcp::tools_list),
         )
         .route(
-            "/control/agents/{agent_id}/mcp/connectors/{connector_id}/tools/call",
+            "/control/agents/{agent_id}/connectors/{connector_id}/tools/call",
             post(mcp::tools_call),
+        )
+        // Per-agent connector bindings and sync triggers: generic control
+        // admission; the declared caller is audit provenance only.
+        .route(
+            "/control/agents/{agent_id}/connectors/{connector_id}/binding",
+            put(connectors::binding_upsert).delete(connectors::binding_remove),
+        )
+        .route(
+            "/control/agents/{agent_id}/connectors/{connector_id}/sync",
+            post(connectors::sync_agent),
+        )
+        // Shared connector definitions: reads use generic control
+        // admission; writes require trusted management admission and a
+        // fail-closed single-change audit.
+        .route("/control/connectors", get(connectors::definitions_list))
+        .route("/control/connectors", post(connectors::sync_shared))
+        .route(
+            "/control/connectors/{connector_id}",
+            get(connectors::definition_show)
+                .put(connectors::definition_put)
+                .delete(connectors::definition_remove),
+        )
+        .route(
+            "/control/connectors/{connector_id}/enabled",
+            put(connectors::definition_set_enabled),
         )
         .route(
             "/control/agents/{agent_id}/external-triggers",

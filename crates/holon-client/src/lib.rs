@@ -367,27 +367,39 @@ async fn read_http_response_body(
     }
 }
 
-#[cfg(unix)]
-async fn read_unix_response_body(
-    stream: &mut tokio::net::UnixStream,
+#[derive(Clone, Copy)]
+enum ResponseStart {
+    #[cfg(any(unix, test))]
+    ReadIdleTimeout,
+    WaitForDiscovery,
+}
+
+async fn read_daemon_response(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
     path: &str,
+    transport: &str,
     network: TuiNetworkPolicy,
+    response_start: ResponseStart,
 ) -> Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
 
     let mut body = Vec::new();
     let mut buffer = [0_u8; 8192];
     loop {
-        let read = tokio::time::timeout(network.read_idle_timeout, stream.read(&mut buffer))
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "read idle timeout after {} for unix-socket response {}",
-                    format_duration(network.read_idle_timeout),
-                    path
-                )
-            })?
-            .with_context(|| format!("failed to read unix-socket response for {path}"))?;
+        let read =
+            if body.is_empty() && matches!(response_start, ResponseStart::WaitForDiscovery) {
+                stream.read(&mut buffer).await
+            } else {
+                tokio::time::timeout(network.read_idle_timeout, stream.read(&mut buffer))
+                    .await
+                    .map_err(|_| {
+                        anyhow!(
+                            "read idle timeout after {} for {transport} response {path}",
+                            format_duration(network.read_idle_timeout)
+                        )
+                    })?
+            }
+            .with_context(|| format!("failed to read {transport} response for {path}"))?;
         if read == 0 {
             return Ok(body);
         }
@@ -1530,6 +1542,19 @@ impl LocalClient {
             .with_context(|| format!("failed to decode response body for DELETE {}", path))
     }
 
+    pub async fn put_control_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        payload: &B,
+    ) -> Result<T> {
+        let path = api_path(path);
+        let body = self
+            .send(RequestSpec::put_json(&path, payload)?, true)
+            .await?;
+        serde_json::from_slice(&body)
+            .with_context(|| format!("failed to decode response body for PUT {}", path))
+    }
+
     pub async fn patch_control_json<B: Serialize, T: DeserializeOwned>(
         &self,
         path: &str,
@@ -1541,6 +1566,50 @@ impl LocalClient {
             .await?;
         serde_json::from_slice(&body)
             .with_context(|| format!("failed to decode response body for PATCH {}", path))
+    }
+
+    /// POST a local control request that synchronously runs connector discovery.
+    /// Only the wait for the first response byte has no client-side deadline.
+    pub async fn post_local_discovery_json(
+        &self,
+        path: &str,
+        payload: &impl Serialize,
+    ) -> Result<Value> {
+        self.send_local_discovery_json(RequestSpec::post_json(&api_path(path), payload)?)
+            .await
+    }
+
+    /// PUT a local control request with the same policy as shared connector sync.
+    pub async fn put_local_discovery_json(
+        &self,
+        path: &str,
+        payload: &impl Serialize,
+    ) -> Result<Value> {
+        self.send_local_discovery_json(RequestSpec::put_json(&api_path(path), payload)?)
+            .await
+    }
+
+    async fn send_local_discovery_json(&self, request: RequestSpec) -> Result<Value> {
+        anyhow::ensure!(
+            self.remote.is_none(),
+            "connector discovery requires a local control client"
+        );
+        anyhow::ensure!(
+            request.path.starts_with("/api/")
+                && request.path.bytes().all(|byte| byte.is_ascii_graphic()),
+            "invalid connector discovery request path"
+        );
+        #[cfg(unix)]
+        let response = if self.config.socket_path.exists() {
+            self.send_unix_with_response_start(&request, true, ResponseStart::WaitForDiscovery)
+                .await?
+        } else {
+            self.send_tcp_discovery(&request).await?
+        };
+        #[cfg(not(unix))]
+        let response = self.send_tcp_discovery(&request).await?;
+        serde_json::from_slice(&response)
+            .with_context(|| format!("failed to decode discovery response for {}", request.path))
     }
 
     async fn send(&self, request: RequestSpec, include_control_auth: bool) -> Result<Vec<u8>> {
@@ -1641,14 +1710,67 @@ impl LocalClient {
         }
     }
 
+    async fn send_tcp_discovery(&self, request: &RequestSpec) -> Result<Vec<u8>> {
+        // reqwest's send() combines request writes and waiting for headers.
+        // Use the daemon's direct HTTP/1.1 transport to time those phases
+        // separately, without changing ordinary TCP or remote requests.
+        let url = url::Url::parse(&format!("http://{}", self.config.http_addr))
+            .ok()
+            .filter(|url| {
+                url.username().is_empty()
+                    && url.password().is_none()
+                    && url.path() == "/"
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            })
+            .context("invalid daemon TCP endpoint: expected a host and optional port")?;
+        let host = url.host_str().context("missing daemon TCP host")?;
+        let port = url.port().unwrap_or(80);
+        let stream = tokio::time::timeout(
+            self.network.connect_timeout,
+            tokio::net::TcpStream::connect((
+                host.trim_start_matches('[').trim_end_matches(']'),
+                port,
+            )),
+        )
+        .await
+        .with_context(|| {
+            format!("timed out connecting to Holon control TCP endpoint {host}:{port}")
+        })?
+        .with_context(|| {
+            format!("failed to connect to Holon control TCP endpoint {host}:{port}")
+        })?;
+        self.send_daemon_http1(
+            stream,
+            request,
+            true,
+            &url[url::Position::BeforeHost..url::Position::AfterPort],
+            "TCP",
+            ResponseStart::WaitForDiscovery,
+        )
+        .await
+    }
+
     #[cfg(unix)]
     async fn send_unix(&self, request: RequestSpec, include_control_auth: bool) -> Result<Vec<u8>> {
-        use tokio::io::AsyncWriteExt;
-        use tokio::net::UnixStream;
+        self.send_unix_with_response_start(
+            &request,
+            include_control_auth,
+            ResponseStart::ReadIdleTimeout,
+        )
+        .await
+    }
 
-        let mut stream = tokio::time::timeout(
+    #[cfg(unix)]
+    async fn send_unix_with_response_start(
+        &self,
+        request: &RequestSpec,
+        include_control_auth: bool,
+        response_start: ResponseStart,
+    ) -> Result<Vec<u8>> {
+        let stream = tokio::time::timeout(
             self.network.connect_timeout,
-            UnixStream::connect(&self.config.socket_path),
+            tokio::net::UnixStream::connect(&self.config.socket_path),
         )
         .await
         .map_err(|_| {
@@ -1663,6 +1785,27 @@ impl LocalClient {
                 self.config.socket_path.display()
             )
         })?;
+        self.send_daemon_http1(
+            stream,
+            request,
+            include_control_auth,
+            "localhost",
+            "unix-socket",
+            response_start,
+        )
+        .await
+    }
+
+    async fn send_daemon_http1(
+        &self,
+        mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        request: &RequestSpec,
+        include_control_auth: bool,
+        host: &str,
+        transport: &str,
+        response_start: ResponseStart,
+    ) -> Result<Vec<u8>> {
+        use tokio::io::AsyncWriteExt;
 
         let method = match request.method {
             HttpMethod::Get => "GET",
@@ -1672,7 +1815,7 @@ impl LocalClient {
             HttpMethod::Patch => "PATCH",
         };
         let mut raw = format!(
-            "{method} {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAccept: application/json\r\n",
+            "{method} {} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept: application/json\r\n",
             request.path
         );
         if include_control_auth {
@@ -1701,11 +1844,18 @@ impl LocalClient {
             stream.flush().await
         })
         .await
-        .map_err(|_| anyhow!("timed out writing unix-socket request for {}", request.path))??;
+        .map_err(|_| anyhow!("timed out writing {transport} request for {}", request.path))??;
 
-        let response = read_unix_response_body(&mut stream, &request.path, self.network).await?;
+        let response = read_daemon_response(
+            &mut stream,
+            &request.path,
+            transport,
+            self.network,
+            response_start,
+        )
+        .await?;
         let parsed = parse_http_response(&response).with_context(|| {
-            format!("failed to parse unix-socket response for {}", request.path)
+            format!("failed to parse {transport} response for {}", request.path)
         })?;
         decode_or_error(parsed.status_code, parsed.body, &request.path)
     }
@@ -1856,6 +2006,14 @@ impl RequestSpec {
     fn patch_json<B: Serialize>(path: &str, payload: &B) -> Result<Self> {
         Ok(Self {
             method: HttpMethod::Patch,
+            path: path.to_string(),
+            body: Some(serde_json::to_vec(payload)?),
+        })
+    }
+
+    fn put_json<B: Serialize>(path: &str, payload: &B) -> Result<Self> {
+        Ok(Self {
+            method: HttpMethod::Put,
             path: path.to_string(),
             body: Some(serde_json::to_vec(payload)?),
         })
@@ -2403,3 +2561,147 @@ fn decode_chunked_body(body: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod discovery_timeout_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    fn local_config(http_addr: String, socket_path: PathBuf) -> ConnectionConfig {
+        ConnectionConfig {
+            home_dir: PathBuf::new(),
+            default_agent_id: "agent".into(),
+            socket_path,
+            control_token: Some("test-token".into()),
+            http_addr,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_allows_first_byte_after_normal_idle_deadline() {
+        let (mut client, mut daemon) = tokio::io::duplex(128);
+        let policy = TUI_LOCAL_NETWORK_POLICY;
+        let (result, ()) = tokio::join!(
+            read_daemon_response(
+                &mut client,
+                "/api/control/connectors",
+                "test",
+                policy,
+                ResponseStart::WaitForDiscovery,
+            ),
+            async {
+                tokio::time::sleep(policy.read_idle_timeout + Duration::from_secs(5)).await;
+                daemon
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await
+                    .unwrap();
+                daemon.shutdown().await.unwrap();
+            }
+        );
+        assert_eq!(parse_http_response(&result.unwrap()).unwrap().body, b"{}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_still_times_out_when_the_response_body_stalls() {
+        let (mut client, mut daemon) = tokio::io::duplex(128);
+        daemon
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+            .await
+            .unwrap();
+        let error = read_daemon_response(
+            &mut client,
+            "/api/control/connectors",
+            "test",
+            TUI_LOCAL_NETWORK_POLICY,
+            ResponseStart::WaitForDiscovery,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("read idle timeout"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordinary_daemon_request_still_times_out_waiting_for_the_first_byte() {
+        let (mut client, _daemon) = tokio::io::duplex(128);
+        let error = read_daemon_response(
+            &mut client,
+            "/api/control/connectors",
+            "test",
+            TUI_LOCAL_NETWORK_POLICY,
+            ResponseStart::ReadIdleTimeout,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("read idle timeout"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_still_times_out_when_the_request_write_stalls() {
+        let (stream, _daemon) = tokio::io::duplex(1);
+        let client =
+            LocalClient::new(local_config("127.0.0.1:7878".into(), PathBuf::new())).unwrap();
+        let request =
+            RequestSpec::post_json("/api/control/connectors", &serde_json::json!({})).unwrap();
+        let error = client
+            .send_daemon_http1(
+                stream,
+                &request,
+                true,
+                "localhost",
+                "test",
+                ResponseStart::WaitForDiscovery,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out writing test request"));
+    }
+
+    #[tokio::test]
+    async fn shared_discovery_posts_to_the_local_tcp_fallback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = LocalClient::new(local_config(addr.to_string(), PathBuf::new()))
+            .unwrap()
+            .with_caller_agent_id(Some("agent".into()))
+            .unwrap();
+        let payload = serde_json::json!({"connector_id": "weather"});
+        let daemon = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "POST /api/control/connectors HTTP/1.1\r\n");
+            let mut headers = String::new();
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                headers.push_str(&line);
+            }
+            assert!(headers.contains("Authorization: Bearer test-token\r\n"));
+            assert!(headers.contains(&format!("{HOLON_CALLER_AGENT_ID_HEADER}: agent\r\n")));
+            let mut request_body = vec![0; serde_json::to_vec(&payload).unwrap().len()];
+            stream.read_exact(&mut request_body).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&request_body).unwrap(),
+                payload
+            );
+            stream
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                client.post_local_discovery_json("/control/connectors", &payload),
+                daemon
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), serde_json::json!({}));
+    }
+}

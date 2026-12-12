@@ -32,7 +32,12 @@ const STATIC_HEADER: &str = "x-fixture";
 const STATIC_VALUE: &str = "non-secret-fixture";
 const GRAPHQL_PRIVATE_DETAIL: &str = "synthetic upstream diagnostic";
 
-async fn cli(home: &Path, args: &[&str], control_addr: Option<&str>) -> Result<Output> {
+enum Control<'a> {
+    Authenticated(&'a str),
+    Anonymous(&'a str),
+}
+
+async fn cli(home: &Path, args: &[&str], control: Option<Control<'_>>) -> Result<Output> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_holon"));
     command
         .env_clear()
@@ -41,12 +46,21 @@ async fn cli(home: &Path, args: &[&str], control_addr: Option<&str>) -> Result<O
         .current_dir(home)
         .kill_on_drop(true)
         .args(args);
-    if let Some(addr) = control_addr {
+    if let Some(control) = control {
+        let base = match control {
+            Control::Authenticated(base) | Control::Anonymous(base) => base,
+        };
+        let addr = base
+            .strip_prefix("http://")
+            .context("expected local HTTP base")?;
         command
             .env("HOLON_MODEL", "openai/gpt-5.4")
-            .env("HOLON_HTTP_ADDR", addr)
-            .env("HOLON_CONTROL_AUTH_MODE", "required")
-            .env("HOLON_CONTROL_TOKEN", CONTROL_TOKEN);
+            .env("HOLON_HTTP_ADDR", addr);
+        if matches!(control, Control::Authenticated(_)) {
+            command
+                .env("HOLON_CONTROL_AUTH_MODE", "required")
+                .env("HOLON_CONTROL_TOKEN", CONTROL_TOKEN);
+        }
     }
     Ok(timeout(Duration::from_secs(10), command.output()).await??)
 }
@@ -57,23 +71,28 @@ fn success(output: Output, step: &str) -> Result<Value> {
     Ok(serde_json::from_slice(&output.stdout).with_context(|| format!("{step}: expected JSON"))?)
 }
 
-async fn edit(home: &Path, args: &[&str]) -> Result<Value> {
+async fn edit(home: &Path, base: &str, args: &[&str]) -> Result<Value> {
     let command = ["config", "connector"]
         .into_iter()
         .chain(args.iter().copied())
         .collect::<Vec<_>>();
-    success(cli(home, &command, None).await?, args[0])
+    success(
+        cli(home, &command, Some(Control::Authenticated(base))).await?,
+        args[0],
+    )
 }
 
 #[tokio::test]
 async fn config_connector_json_uses_connector_id() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let home = temp.path();
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
     let schema = home.join("fixture.openapi.json");
     let schema_path = schema.to_str().context("test schema path must be UTF-8")?;
     let connector_id = "demo-connector";
     let added = edit(
         home,
+        &base,
         &[
             "add",
             connector_id,
@@ -87,35 +106,38 @@ async fn config_connector_json_uses_connector_id() -> Result<()> {
     assert_eq!(added["connector_id"], connector_id);
     assert!(added.get("installation_id").is_none());
     assert_eq!(
-        edit(home, &["list"]).await?,
+        edit(home, &base, &["list"]).await?,
         json!({ "instances": [added] })
     );
 
     let target = ["--agent", "demo-agent", "--connector", connector_id];
-    let bound = edit(home, &[&["bind"], target.as_slice()].concat()).await?;
+    let bound = edit(home, &base, &[&["bind"], target.as_slice()].concat()).await?;
     assert_eq!(
         bound,
         json!({ "agent_id": "demo-agent", "connector_id": connector_id, "bound": true })
     );
     assert_eq!(
-        edit(home, &["show", connector_id]).await?,
+        edit(home, &base, &["show", connector_id]).await?,
         json!({
             "instance": added,
             "bindings": [{ "agent_id": "demo-agent", "tools": ["*"], "events": [] }],
         })
     );
 
-    let disabled = edit(home, &["disable", connector_id]).await?;
+    let disabled = edit(home, &base, &["disable", connector_id]).await?;
     assert_eq!(disabled["connector_id"], connector_id);
     assert_eq!(disabled["enabled"], false);
     assert!(disabled.get("installation_id").is_none());
-    assert_eq!(edit(home, &["sync"]).await?, json!({ "instances": [] }));
-    let enabled = edit(home, &["enable", connector_id]).await?;
+    assert_eq!(
+        edit(home, &base, &["sync"]).await?,
+        json!({ "instances": [] })
+    );
+    let enabled = edit(home, &base, &["enable", connector_id]).await?;
     assert_eq!(enabled, added);
 
     // Both sync outcomes identify the connector, without contacting any server.
     assert_eq!(
-        edit(home, &["sync", connector_id]).await?,
+        edit(home, &base, &["sync", connector_id]).await?,
         json!({ "instances": [{ "connector_id": connector_id, "synced": false }] })
     );
     fs::write(
@@ -127,16 +149,16 @@ async fn config_connector_json_uses_connector_id() -> Result<()> {
         }))?,
     )?;
     assert_eq!(
-        edit(home, &["sync", connector_id]).await?,
+        edit(home, &base, &["sync", connector_id]).await?,
         json!({ "instances": [{ "connector_id": connector_id, "synced": true }] })
     );
 
     assert_eq!(
-        edit(home, &[&["unbind"], target.as_slice()].concat()).await?,
+        edit(home, &base, &[&["unbind"], target.as_slice()].concat()).await?,
         json!({ "agent_id": "demo-agent", "connector_id": connector_id, "unbound": true })
     );
     assert_eq!(
-        edit(home, &["remove", connector_id]).await?,
+        edit(home, &base, &["remove", connector_id]).await?,
         json!({ "connector_id": connector_id, "removed": true, "removed_bindings": 0 })
     );
     Ok(())
@@ -144,8 +166,9 @@ async fn config_connector_json_uses_connector_id() -> Result<()> {
 
 #[tokio::test]
 async fn config_connector_diagnostics_name_connectors() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let home = temp.path();
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
     let prefix = ["config", "connector"];
     for (args, diagnostic) in [
         (vec!["show", "bad id"], "invalid connector ID"),
@@ -166,7 +189,12 @@ async fn config_connector_diagnostics_name_connectors() -> Result<()> {
             "connector 'demo-connector' contains invalid exclusive_key",
         ),
     ] {
-        let output = cli(home, &[prefix.as_slice(), args.as_slice()].concat(), None).await?;
+        let output = cli(
+            home,
+            &[prefix.as_slice(), args.as_slice()].concat(),
+            Some(Control::Authenticated(&base)),
+        )
+        .await?;
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
     }
@@ -178,9 +206,102 @@ async fn config_connector_diagnostics_name_connectors() -> Result<()> {
 }
 
 #[tokio::test]
+async fn auto_tcp_without_token_rejects_shared_connector_write() -> Result<()> {
+    let config = TestConfigBuilder::new().build();
+    let home = &config.config().home_dir;
+    let path = home.join("config.json");
+    fs::write(&path, b"{}\n")?;
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
+    let before = fs::read(&path)?;
+
+    let output = cli(
+        home,
+        &[
+            "config",
+            "connector",
+            "add",
+            "demo",
+            "--openapi",
+            "https://example.test",
+        ],
+        Some(Control::Anonymous(&base)),
+    )
+    .await?;
+    assert!(!output.status.success());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostic.contains("HTTP 401"));
+    assert!(diagnostic.contains("require trusted management admission"));
+    assert_eq!(fs::read(&path)?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unreachable_daemon_fails_the_write_without_local_side_effects() -> Result<()> {
+    // Bind a TCP listener and immediately drop it so the port refuses
+    // connections, standing in for a stopped daemon.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let dead_addr = format!("http://{}", listener.local_addr()?);
+    drop(listener);
+
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    let path = home.join("config.json");
+    fs::write(&path, b"{}\n")?;
+    let before = fs::read(&path)?;
+
+    let output = cli(
+        home,
+        &[
+            "config",
+            "connector",
+            "add",
+            "demo",
+            "--openapi",
+            "https://example.test",
+        ],
+        Some(Control::Authenticated(&dead_addr)),
+    )
+    .await?;
+    assert!(
+        !output.status.success(),
+        "write must fail with a stopped daemon"
+    );
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostic.contains("failed") || diagnostic.contains("refused"),
+        "expected a transport failure diagnostic, got: {diagnostic}"
+    );
+    assert_eq!(
+        fs::read(&path)?,
+        before,
+        "no local config change and no queued deferred write"
+    );
+
+    // The same home accepts the write once a daemon is reachable again, and
+    // the earlier failure left no delayed state behind.
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
+    let before_retry = edit(home, &base, &["list"]).await?;
+    assert_eq!(
+        before_retry["instances"].as_array().map(Vec::len),
+        Some(0),
+        "starting the daemon must not replay the failed write"
+    );
+    let added = edit(
+        home,
+        &base,
+        &["add", "demo", "--openapi", "https://example.test"],
+    )
+    .await?;
+    assert_eq!(added["connector_id"], "demo");
+    let listed = edit(home, &base, &["list"]).await?;
+    assert_eq!(listed["instances"].as_array().map(Vec::len), Some(1));
+    Ok(())
+}
+
+#[tokio::test]
 async fn bind_migrates_config_and_unbind_invalidates_only_affected_indexes() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let home = temp.path();
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
     let path = home.join("config.json");
     fs::write(
         &path,
@@ -193,6 +314,7 @@ async fn bind_migrates_config_and_unbind_invalidates_only_affected_indexes() -> 
             }
         }))?,
     )?;
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
     fn bind(agent: &str) -> [&str; 5] {
         ["bind", "--agent", agent, "--connector", "demo"]
     }
@@ -200,10 +322,11 @@ async fn bind_migrates_config_and_unbind_invalidates_only_affected_indexes() -> 
         ["unbind", "--agent", agent, "--connector", "demo"]
     }
 
-    edit(home, &bind("writer")).await?;
+    edit(home, &base, &bind("writer")).await?;
     let event = bind("events");
     edit(
         home,
+        &base,
         &[
             event.as_slice(),
             &["--event", "changed", "--allow-arg", "repo=demo"],
@@ -211,7 +334,7 @@ async fn bind_migrates_config_and_unbind_invalidates_only_affected_indexes() -> 
         .concat(),
     )
     .await?;
-    let shown = edit(home, &["show", "demo"]).await?;
+    let shown = edit(home, &base, &["show", "demo"]).await?;
     let for_agent = |agent: &str| {
         shown["bindings"]
             .as_array()
@@ -258,17 +381,18 @@ async fn bind_migrates_config_and_unbind_invalidates_only_affected_indexes() -> 
     let wildcard = bind("*");
     edit(
         home,
+        &base,
         &[wildcard.as_slice(), &["--event", "global"]].concat(),
     )
     .await?;
-    edit(home, &unbind("*")).await?;
+    edit(home, &base, &unbind("*")).await?;
     assert!(!reader.exists());
     assert!(!writer.exists());
     assert!(other.exists());
     fs::write(&reader, "rebuilt catalog")?;
-    edit(home, &args).await?;
+    edit(home, &base, &args).await?;
     assert!(!reader.exists());
-    let remaining = edit(home, &["show", "demo"]).await?;
+    let remaining = edit(home, &base, &["show", "demo"]).await?;
     assert!(remaining["bindings"]
         .as_array()
         .unwrap()
@@ -278,22 +402,23 @@ async fn bind_migrates_config_and_unbind_invalidates_only_affected_indexes() -> 
     let command = unbind("events");
     edit(
         home,
+        &base,
         &[command.as_slice(), &["--event", "changed"]].concat(),
     )
     .await?;
     fs::write(&writer, "rebuilt catalog")?;
-    edit(home, &unbind("writer")).await?;
+    edit(home, &base, &unbind("writer")).await?;
     assert!(!writer.exists());
     assert!(other.exists());
-    let remaining = edit(home, &["show", "demo"]).await?;
+    let remaining = edit(home, &base, &["show", "demo"]).await?;
     assert_eq!(remaining["bindings"].as_array().unwrap().len(), 1);
 
     // Wildcard coverage prevents unbinding and must not invalidate any index.
-    edit(home, &bind("*")).await?;
+    edit(home, &base, &bind("*")).await?;
     fs::write(&reader, "rebuilt catalog")?;
     let args = [unbind("reader").as_slice(), &["--tool", "get"]].concat();
     let before = fs::read(&path)?;
-    assert!(edit(home, &args).await.is_err());
+    assert!(edit(home, &base, &args).await.is_err());
     assert_eq!(fs::read(&path)?, before);
     assert!(reader.exists());
     Ok(())
@@ -313,15 +438,16 @@ fn fixture_config() -> Result<TestConfig> {
     Ok(config)
 }
 
-async fn sync(home: &Path) -> Result<()> {
-    let result = edit(home, &["sync", "fixture"]).await?;
+async fn sync(home: &Path, base: &str) -> Result<()> {
+    let result = edit(home, base, &["sync", "fixture"]).await?;
     assert_eq!(result["instances"][0]["synced"], true);
     Ok(())
 }
 
-async fn grant(home: &Path, tool: &str) -> Result<()> {
+async fn grant(home: &Path, base: &str, tool: &str) -> Result<()> {
     edit(
         home,
+        base,
         &[
             "bind",
             "--agent",
@@ -337,9 +463,6 @@ async fn grant(home: &Path, tool: &str) -> Result<()> {
 }
 
 async fn call(home: &Path, base: &str, tool: &str, args: &str) -> Result<Output> {
-    let addr = base
-        .strip_prefix("http://")
-        .context("expected local HTTP base")?;
     cli(
         home,
         &[
@@ -352,7 +475,7 @@ async fn call(home: &Path, base: &str, tool: &str, args: &str) -> Result<Output>
             "--args-json",
             args,
         ],
-        Some(addr),
+        Some(Control::Authenticated(base)),
     )
     .await
 }
@@ -477,8 +600,10 @@ async fn openapi_connector_sync_grant_and_call() -> Result<()> {
 
     let config = fixture_config()?;
     let home = &config.config().home_dir;
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
     edit(
         home,
+        &base,
         &[
             "add",
             "fixture",
@@ -493,7 +618,7 @@ async fn openapi_connector_sync_grant_and_call() -> Result<()> {
         ],
     )
     .await?;
-    sync(home).await?;
+    sync(home, &base).await?;
     assert!(hits.snapshot().0 > 0, "sync did not fetch the schema");
     assert_eq!(hits.snapshot().1, 0, "sync called an operation");
 
@@ -502,15 +627,14 @@ async fn openapi_connector_sync_grant_and_call() -> Result<()> {
         "openapi",
         &["get:/echo", "get:/denied", "post:/items/{item}"],
     )?;
-    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
     let before = hits.snapshot();
     let unbound = call(home, &base, "get:/echo", "{}").await?;
     assert!(!unbound.status.success());
     assert!(String::from_utf8_lossy(&unbound.stderr).contains("mcp_grant_denied"));
     assert_eq!(hits.snapshot(), before, "unbound call contacted upstream");
 
-    grant(home, "get:/echo").await?;
-    grant(home, "post:/items/{item}").await?;
+    grant(home, &base, "get:/echo").await?;
+    grant(home, &base, "post:/items/{item}").await?;
     let before_denied = hits.snapshot();
     let denied = call(home, &base, "get:/denied", "{}").await?;
     assert!(!denied.status.success(), "ungranted tool call succeeded");
@@ -610,8 +734,10 @@ async fn graphql_connector_sync_grant_and_call() -> Result<()> {
 
     let config = fixture_config()?;
     let home = &config.config().home_dir;
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
     edit(
         home,
+        &base,
         &[
             "add",
             "fixture",
@@ -622,14 +748,13 @@ async fn graphql_connector_sync_grant_and_call() -> Result<()> {
         ],
     )
     .await?;
-    sync(home).await?;
+    sync(home, &base).await?;
     assert!(hits.snapshot().0 > 0, "sync did not introspect GraphQL");
     assert_eq!(hits.snapshot().1, 0, "sync called an operation");
     check_catalog(home, "graphql", &["query/echo", "mutation/save"])?;
-    grant(home, "query/echo").await?;
-    grant(home, "mutation/save").await?;
+    grant(home, &base, "query/echo").await?;
+    grant(home, &base, "mutation/save").await?;
 
-    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
     let echo = call_data(call(home, &base, "query/echo", r#"{"message":"hello world"}"#).await?)?;
     assert_eq!(echo, json!({"echo": "hello world"}));
     let saved = call_data(call(home, &base, "mutation/save", r#"{"message":"updated"}"#).await?)?;
@@ -715,8 +840,10 @@ async fn openrpc_connector_sync_grant_and_call() -> Result<()> {
 
     let config = fixture_config()?;
     let home = &config.config().home_dir;
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
     edit(
         home,
+        &base,
         &[
             "add",
             "fixture",
@@ -729,7 +856,7 @@ async fn openrpc_connector_sync_grant_and_call() -> Result<()> {
         ],
     )
     .await?;
-    sync(home).await?;
+    sync(home, &base).await?;
     let (schema_requests, operations) = hits.snapshot();
     assert!(
         schema_requests > 0,
@@ -737,9 +864,8 @@ async fn openrpc_connector_sync_grant_and_call() -> Result<()> {
     );
     assert_eq!(operations, 0, "sync called a JSON-RPC method");
     check_catalog(home, "jsonrpc", &["echo"])?;
-    grant(home, "echo").await?;
+    grant(home, &base, "echo").await?;
 
-    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
     let echo = call_data(
         call(
             home,

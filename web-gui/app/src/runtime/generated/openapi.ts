@@ -1221,6 +1221,110 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/agents/{agent_id}/connectors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List agent connectors
+         * @description List enabled connector instances bound to the target agent with at least one event or tool exposure, without exposing raw credentials or URLs.
+         */
+        get: operations["listAgentConnectors"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/connectors/{connector_id}/binding": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Ensure agent connector binding
+         * @description Add tool and event grants to the target agent's binding to one registered connector instance. Empty tool and event arrays grant all tools; an event-only binding adds no tool grant. The write commits synchronously; there is no offline deferred-write mode.
+         */
+        put: operations["ensureAgentConnectorBinding"];
+        post?: never;
+        /**
+         * Remove agent connector binding grants
+         * @description Remove the selected tool and event grants from the exact agent binding. Empty tool and event arrays remove the whole binding.
+         */
+        delete: operations["removeAgentConnectorBinding"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/connectors/{connector_id}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sync one agent connector
+         * @description Refresh the catalog of one enabled connector already bound to the target agent and return one result row. Unbound connectors fail closed with 403 grant_denied; the route never registers instances or creates bindings and keeps generic control admission.
+         */
+        post: operations["syncAgentConnector"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/connectors/{connector_id}/tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List agent connector tools
+         * @description Discover tools exposed by a connector instance bound to the target agent and filter them to the agent's granted tool set.
+         */
+        get: operations["listAgentConnectorTools"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/connectors/{connector_id}/tools/call": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Invoke agent connector tool
+         * @description Execute one granted tool call inside the runtime host using Holon-managed credentials.
+         */
+        post: operations["callAgentConnectorTool"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/agents/{agent_id}/control": {
         parameters: {
             query?: never;
@@ -1663,66 +1767,6 @@ export interface paths {
          * @description Rotate the token of a named inbox webhook binding, bumping its generation so the previous token stops resolving immediately. The response contains the new sensitive webhook_url and uses Cache-Control: no-store.
          */
         post: operations["rotateInboxWebhook"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/control/agents/{agent_id}/mcp/connectors/{connector_id}/tools": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List granted MCP tools
-         * @description Discover tools exposed by an operator-granted MCP installation and filter them to the target agent's granted tool set.
-         */
-        get: operations["listAgentMcpTools"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/control/agents/{agent_id}/mcp/connectors/{connector_id}/tools/call": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Invoke granted MCP tool
-         * @description Execute one MCP tools/call inside the runtime host using Holon-managed credentials after verifying the target agent's operator grant.
-         */
-        post: operations["callAgentMcpTool"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/control/agents/{agent_id}/mcp/installations": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List granted MCP installations
-         * @description List enabled MCP plugin installations granted to the target agent without exposing raw credentials or URLs.
-         */
-        get: operations["listAgentMcpInstallations"];
-        put?: never;
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2411,6 +2455,78 @@ export interface paths {
          * @description Return an agent to its default AgentHome workspace.
          */
         post: operations["exitWorkspace"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connectors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List connector instances
+         * @description List registered connector instances with sanitized registration metadata only; raw URLs and credential values are never returned and credential profiles are reported by reference.
+         */
+        get: operations["listConnectors"];
+        put?: never;
+        /**
+         * Sync connector catalogs
+         * @description Refresh the catalogs of enabled connector instances in the daemon and return per-instance results. Omit connector_id in the JSON body to sync all enabled instances. Requires shared management admission.
+         */
+        post: operations["syncConnectors"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connectors/{connector_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get connector instance
+         * @description Return one registered connector instance with sanitized registration metadata and its bindings, or 404 connector_not_found.
+         */
+        get: operations["getConnector"];
+        /**
+         * Ensure connector instance
+         * @description Create or update one connector instance registration and return its sanitized view. The write commits synchronously with no offline deferred-write mode, and requires shared management admission: trusted Unix socket, valid control token, or authenticated session.
+         */
+        put: operations["ensureConnector"];
+        post?: never;
+        /**
+         * Delete connector instance
+         * @description Remove one connector instance registration and its agent bindings in one configuration transaction. Referenced credential profiles are not deleted. Requires shared management admission.
+         */
+        delete: operations["deleteConnector"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connectors/{connector_id}/enabled": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set connector instance enabled
+         * @description Enable or disable one connector instance without deleting the registration or credential profile. Both changes require shared management admission.
+         */
+        put: operations["setConnectorEnabled"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -5692,6 +5808,217 @@ export interface components {
                 source_work_item_id?: string | null;
             } | null;
             report_text: string;
+        };
+        /** ConnectorBindingRemoveRequest */
+        ConnectorBindingRemoveRequest: {
+            /** @description Event names to remove. Empty removes the whole binding. */
+            events: string[];
+            /**
+             * @description Tool names to remove; `*` clears the tool grant. Empty removes the
+             *      whole binding.
+             */
+            tools: string[];
+        };
+        /** ConnectorBindingRemoveResponse */
+        ConnectorBindingRemoveResponse: {
+            agent_id: string;
+            connector_id: string;
+            unbound: boolean;
+        };
+        /** ConnectorBindingUpsertRequest */
+        ConnectorBindingUpsertRequest: {
+            /** @description Granted MCP event bindings with argument and delivery constraints. */
+            events: {
+                /**
+                 * @description Required exact argument constraints. Every constrained key must be
+                 *      present and equal in the subscription arguments; omitted keys or
+                 *      wildcard strings are rejected fail-closed.
+                 */
+                allowed_arguments?: {
+                    [key: string]: unknown;
+                };
+                /** @description Allowed delivery modes for this grant. When empty, allows `poll` and `stream`. */
+                allowed_delivery?: string[];
+                event_name: string;
+            }[];
+            /**
+             * @description Granted tool names; `*` grants every tool. Defaults to `["*"]` when
+             *      both tools and events are empty.
+             */
+            tools: string[];
+        };
+        /** ConnectorBindingWriteResponse */
+        ConnectorBindingWriteResponse: {
+            agent_id: string;
+            bound: boolean;
+            connector_id: string;
+        };
+        /** ConnectorDefinitionListResponse */
+        ConnectorDefinitionListResponse: {
+            instances: {
+                /** Format: uint64 */
+                close_timeout_ms?: number | null;
+                /** Format: uint64 */
+                connect_timeout_ms?: number | null;
+                connector_id: string;
+                credential_profile?: string | null;
+                description?: string | null;
+                enabled: boolean;
+                env_keys: string[];
+                /** Format: uint64 */
+                idle_ttl_secs?: number | null;
+                /** Format: uint64 */
+                min_poll_interval_ms?: number | null;
+                /** Format: uint64 */
+                request_timeout_ms?: number | null;
+                transport: string;
+            }[];
+        };
+        /** ConnectorDefinitionRemoveResponse */
+        ConnectorDefinitionRemoveResponse: {
+            connector_id: string;
+            removed: boolean;
+            /** Format: uint */
+            removed_bindings: number;
+        };
+        /** ConnectorDefinitionShowResponse */
+        ConnectorDefinitionShowResponse: {
+            bindings: {
+                agent_id: string;
+                events: {
+                    allowed_argument_keys: string[];
+                    allowed_delivery: string[];
+                    event_name: string;
+                }[];
+                tools: string[];
+            }[];
+            instance: {
+                /** Format: uint64 */
+                close_timeout_ms?: number | null;
+                /** Format: uint64 */
+                connect_timeout_ms?: number | null;
+                connector_id: string;
+                credential_profile?: string | null;
+                description?: string | null;
+                enabled: boolean;
+                env_keys: string[];
+                /** Format: uint64 */
+                idle_ttl_secs?: number | null;
+                /** Format: uint64 */
+                min_poll_interval_ms?: number | null;
+                /** Format: uint64 */
+                request_timeout_ms?: number | null;
+                transport: string;
+            };
+        };
+        /** ConnectorDefinitionWriteResponse */
+        ConnectorDefinitionWriteResponse: {
+            /** Format: uint64 */
+            close_timeout_ms?: number | null;
+            /** Format: uint64 */
+            connect_timeout_ms?: number | null;
+            connector_id: string;
+            credential_profile?: string | null;
+            description?: string | null;
+            enabled: boolean;
+            env_keys: string[];
+            /** Format: uint64 */
+            idle_ttl_secs?: number | null;
+            /** Format: uint64 */
+            min_poll_interval_ms?: number | null;
+            /** Format: uint64 */
+            request_timeout_ms?: number | null;
+            transport: string;
+        };
+        /** ConnectorEnabledRequest */
+        ConnectorEnabledRequest: {
+            enabled: boolean;
+        };
+        /** ConnectorInstanceConfigFile */
+        ConnectorInstanceConfigFile: {
+            /** Format: uint64 */
+            close_timeout_ms?: number | null;
+            /** Format: uint64 */
+            connect_timeout_ms?: number | null;
+            /** @description Optional Holon credential profile ID in `$HOLON_HOME/credentials.json`. */
+            credential_profile?: string | null;
+            description?: string | null;
+            /** @default true */
+            enabled: boolean;
+            /**
+             * @description Child environment overrides for `stdio` plugins. Values may reference
+             *      `{{secret}}`, `{{username}}`, `{{password}}`, or `{{field}}` from the
+             *      bound Holon credential profile. Never exposed to agent shells.
+             */
+            env?: {
+                [key: string]: string;
+            };
+            /**
+             * @description Optional exclusive resource conflict keys forwarded to `uxc_mcp::McpSessionPolicy`.
+             *      When another pooled session holds an overlapping key, it is evicted before connecting.
+             */
+            exclusive_keys?: string[];
+            /**
+             * Format: uint64
+             * @description Optional idle TTL in seconds for pooled MCP tool sessions.
+             *      `None` or `Some(0)` disables pooling and preserves short-lived
+             *      `connect -> call -> close` behavior (default).
+             */
+            idle_ttl_secs?: number | null;
+            /** Format: uint64 */
+            min_poll_interval_ms?: number | null;
+            /** Format: uint64 */
+            request_timeout_ms?: number | null;
+            /**
+             * @description Isolation scope for pooled MCP tool sessions (`per_agent` by default, or `shared`).
+             * @enum {string|null}
+             */
+            session_scope?: "per_agent" | "shared" | null;
+        } & ({
+            args?: string[];
+            program: string;
+            /** @constant */
+            transport: "stdio";
+        } | {
+            /** @constant */
+            transport: "streamable_http";
+            url: string;
+        } | {
+            headers?: {
+                [key: string]: string;
+            };
+            schema_url?: string | null;
+            /** @constant */
+            transport: "openapi";
+            url: string;
+        } | {
+            /** @constant */
+            transport: "graphql";
+            url: string;
+        } | {
+            schema_url?: string | null;
+            /** @constant */
+            transport: "jsonrpc";
+            url: string;
+        });
+        /** ConnectorSyncRequest */
+        ConnectorSyncRequest: {
+            /**
+             * @description Restrict the sync to one connector; omit to sync every enabled
+             *      connector.
+             */
+            connector_id?: string | null;
+        };
+        /** ConnectorSyncResponse */
+        ConnectorSyncResponse: {
+            instances: {
+                connector_id: string;
+                /** @description Operations the schema sync skipped, keyed by operation. */
+                skipped_operations?: {
+                    [key: string]: string;
+                } | null;
+                synced: boolean;
+            }[];
         };
         ControlPromptAttachment: components["schemas"]["ControlPromptImageAttachment"] | components["schemas"]["ControlPromptFileAttachment"];
         ControlPromptFileAttachment: {
@@ -13660,6 +13987,274 @@ export interface operations {
             };
         };
     };
+    listAgentConnectors: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpInstallationListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    ensureAgentConnectorBinding: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorBindingUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorBindingWriteResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    removeAgentConnectorBinding: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorBindingRemoveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorBindingRemoveResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    syncAgentConnector: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorSyncResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listAgentConnectorTools: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpToolListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    callAgentConnectorTool: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpToolCallRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpToolCallResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     controlAgent: {
         parameters: {
             query?: never;
@@ -14716,137 +15311,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["InboxWebhookEnsureResponse"];
-                };
-            };
-            /** @description Client error JSON response. */
-            "4XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Server error JSON response. */
-            "5XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    listAgentMcpTools: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Agent id. */
-                agent_id: string;
-                /** @description Connector ID. */
-                connector_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful JSON response using a stable DTO schema. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["McpToolListResponse"];
-                };
-            };
-            /** @description Client error JSON response. */
-            "4XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Server error JSON response. */
-            "5XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    callAgentMcpTool: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Agent id. */
-                agent_id: string;
-                /** @description Connector ID. */
-                connector_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["McpToolCallRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful JSON response using a stable DTO schema. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["McpToolCallResponse"];
-                };
-            };
-            /** @description Client error JSON response. */
-            "4XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Server error JSON response. */
-            "5XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    listAgentMcpInstallations: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Agent id. */
-                agent_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful JSON response using a stable DTO schema. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["McpInstallationListResponse"];
                 };
             };
             /** @description Client error JSON response. */
@@ -16468,6 +16932,258 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listConnectors: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorDefinitionListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    syncConnectors: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorSyncRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorSyncResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getConnector: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorDefinitionShowResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    ensureConnector: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorInstanceConfigFile"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorDefinitionWriteResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    deleteConnector: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorDefinitionRemoveResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    setConnectorEnabled: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorEnabledRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorDefinitionWriteResponse"];
                 };
             };
             /** @description Client error JSON response. */

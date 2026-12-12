@@ -1010,37 +1010,8 @@ Bumps the binding `generation`, cancels armed wait claims, marks the binding
 `revoked`, and stops its background worker. Returns `ok`, `binding_id`,
 `owner_agent_id`, `status`, and `generation`, or `404 subscription_not_found`.
 
-**`GET /api/control/agents/:id/mcp/installations`** — List granted MCP installations
-
-Returns enabled MCP installations for which the target agent holds at least one
-event or tool grant (`ok`, `agent_id`, and `items` with `connector_id`,
-`transport`, `has_credential_profile`, `granted_events`, and `granted_tools`).
-Raw URLs and credentials are never returned.
-
-**`GET /api/control/agents/:id/mcp/connectors/:connector_id/tools`** — List granted MCP tools
-
-Connects to the granted installation through the host, discovers available
-tools, and returns only tools allowed by the agent's grant (`ok`, `agent_id`,
-`connector_id`, and `tools` with `name`, `title`, `description`,
-`input_schema`, and `output_schema`).
-
-**`POST /api/control/agents/:id/mcp/connectors/:connector_id/tools/call`** — Invoke granted MCP tool
-
-Proxies one granted tool call through the host using the installation's bound
-credential profile. Request body:
-
-```json
-{
-  "tool_name": "lookup_item",
-  "arguments": { "repo": "example/project", "id": 42 }
-}
-```
-
-`arguments` is optional and must be a JSON object when provided. Returns `ok`,
-`agent_id`, `connector_id`, `tool_name`, `is_error`, `content`, and optional
-`structured_content` and `meta`.
-
-Common error responses across the MCP subscription and tool endpoints:
+Common error responses across the MCP subscription endpoints and the connector
+tool endpoints:
 `400 mcp_invalid_arguments` (or `mcp_configuration_error`),
 `403 agent_scope_denied`, `403 mcp_grant_denied`, `404 source_unavailable`,
 `404 subscription_not_found`, `409 ambiguous_source` (includes `event_name` and
@@ -1059,6 +1030,128 @@ Enables Tailscale Serve to expose the local HTTP control plane securely over HTT
 **`POST /api/control/network/tailscale/serve/disable`** — Disable Tailscale Serve
 
 Disables Tailscale Serve sharing.
+
+### Connectors
+
+Connector instances are registered by the operator and related to agents
+through bindings, mirroring `holon connector` and `holon config connector` on
+the CLI. The previous `mcp`-prefixed per-agent routes now return `404`.
+There are no compatibility aliases; clients must migrate to the paths below
+in the same release.
+
+Connector reads and per-agent operations use generic control-plane admission.
+Shared management writes — instance registration, deletion, enable/disable,
+and shared catalog sync — require a trusted Unix socket, a valid control
+token (Local mode), or an authenticated session. Unauthenticated loopback TCP is not
+sufficient. Caller identity headers
+(`x-holon-caller-agent-id` / `HOLON_CALLER_*`) are audit metadata only; they
+are not authentication and never widen access.
+
+Connector configuration writes are committed synchronously when the request
+is accepted. There is no offline or deferred-write mode: if the daemon is
+unreachable the request fails immediately, and nothing is buffered to replay
+on the next start.
+
+**`GET /api/control/connectors`** — List connector instances
+
+Returns registered connector instances with sanitized registration metadata
+in `instances`, including `connector_id`, `transport`, `enabled`, and
+the `credential_profile` reference. Raw URLs and credential values are
+never returned.
+
+**`GET /api/control/connectors/:connector_id`** — Get connector instance
+
+Returns the sanitized `instance` and its `bindings`, or
+`404 connector_not_found`.
+
+**`PUT /api/control/connectors/:connector_id`** — Ensure connector instance
+
+Idempotently creates or updates one connector instance registration and
+returns its sanitized view. The request body selects the transport and
+its transport-specific settings, an optional credential profile name, and
+the enabled state. The write commits synchronously and the response does not
+echo endpoints, environment values, or credentials.
+
+**`DELETE /api/control/connectors/:connector_id`** — Delete connector instance
+
+Removes one connector instance registration together with the agent bindings
+that reference it, in a single configuration transaction. Returns
+`connector_id`, `removed`, and `removed_bindings`. It does not delete any
+referenced credential profile.
+
+**`PUT /api/control/connectors/:connector_id/enabled`** — Set connector instance enabled
+
+Enables or disables one connector instance. Disabling stops new dispatch and
+subscriptions without deleting the registration or its credentials. This is a
+shared management write and requires the same admission as the other instance
+writes. Request body:
+
+```json
+{ "enabled": false }
+```
+
+**`POST /api/control/connectors`** — Sync connector catalogs
+
+Refreshes the catalogs in the daemon and returns the results in `instances`.
+Supply `{}` to sync all enabled instances, or set `connector_id` in the
+JSON body to sync one enabled instance. Each result includes `connector_id`,
+`synced`, and, when applicable, `skipped_operations`. To sync a connector
+bound to a specific agent, use the per-agent sync route. Shared sync requires
+the same trusted management admission as instance writes.
+
+**`GET /api/control/agents/:id/connectors`** — List agent connectors
+
+Returns enabled connector instances bound to the target agent with at least
+one event or tool exposure (`ok`, `agent_id`, and `items` with
+`connector_id`, `transport`, `has_credential_profile`, `granted_events`, and
+`granted_tools`). Raw URLs and credentials are never returned. The response
+shape is unchanged.
+
+**`PUT /api/control/agents/:id/connectors/:connector_id/binding`** — Ensure agent connector binding
+
+Adds grants to the target agent's binding to a registered instance. Send
+`tools` and `events` arrays. Empty arrays grant all tools; an event-only
+request adds no tool grant. Returns `agent_id`, `connector_id`, and `bound`.
+An unknown instance fails with `404 connector_not_found`.
+
+**`DELETE /api/control/agents/:id/connectors/:connector_id/binding`** — Remove agent connector binding
+
+Removes selected grants from the exact agent binding. Send `tools` and
+`events` arrays of names; `"*"` in `tools` clears its tool grants, and two
+empty arrays remove the whole binding. Returns `agent_id`, `connector_id`,
+and `unbound`.
+
+**`POST /api/control/agents/:id/connectors/:connector_id/sync`** — Sync one agent connector
+
+Refreshes the catalog of one enabled connector already bound to the target
+agent, returning one result in `instances`. The route never registers
+instances or creates bindings; unbound connectors fail with
+`403 grant_denied`. It uses generic control-plane admission.
+
+**`GET /api/control/agents/:id/connectors/:connector_id/tools`** — List agent connector tools
+
+Connects to the bound connector instance through the host, discovers
+available tools, and returns only tools allowed by the agent's binding
+(`ok`, `agent_id`, `connector_id`, and `tools` with `name`, `title`,
+`description`, `input_schema`, and `output_schema`).
+
+**`POST /api/control/agents/:id/connectors/:connector_id/tools/call`** — Invoke agent connector tool
+
+Proxies one granted tool call through the host using the instance's bound
+credential profile. Request body:
+
+```json
+{
+  "tool_name": "lookup_item",
+  "arguments": { "repo": "example/project", "id": 42 }
+}
+```
+
+`arguments` is optional and must be a JSON object when provided. Returns
+`ok`, `agent_id`, `connector_id`, `tool_name`, `is_error`, `content`, and
+optional `structured_content` and `meta`. Connector tool errors share the MCP
+error codes listed with the inbox subscription endpoints; registry and
+binding routes add `404 connector_not_found`.
 
 ### Local Apps
 

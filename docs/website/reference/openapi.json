@@ -7536,6 +7536,701 @@
         "title": "CompleteWorkItemRequest",
         "type": "object"
       },
+      "ConnectorBindingRemoveRequest": {
+        "properties": {
+          "events": {
+            "description": "Event names to remove. Empty removes the whole binding.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "tools": {
+            "description": "Tool names to remove; `*` clears the tool grant. Empty removes the\n whole binding.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tools",
+          "events"
+        ],
+        "title": "ConnectorBindingRemoveRequest",
+        "type": "object"
+      },
+      "ConnectorBindingRemoveResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "connector_id": {
+            "type": "string"
+          },
+          "unbound": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "agent_id",
+          "connector_id",
+          "unbound"
+        ],
+        "title": "ConnectorBindingRemoveResponse",
+        "type": "object"
+      },
+      "ConnectorBindingUpsertRequest": {
+        "properties": {
+          "events": {
+            "description": "Granted MCP event bindings with argument and delivery constraints.",
+            "items": {
+              "properties": {
+                "allowed_arguments": {
+                  "additionalProperties": true,
+                  "description": "Required exact argument constraints. Every constrained key must be\n present and equal in the subscription arguments; omitted keys or\n wildcard strings are rejected fail-closed.",
+                  "type": "object"
+                },
+                "allowed_delivery": {
+                  "description": "Allowed delivery modes for this grant. When empty, allows `poll` and `stream`.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "event_name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "event_name"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "tools": {
+            "description": "Granted tool names; `*` grants every tool. Defaults to `[\"*\"]` when\n both tools and events are empty.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tools",
+          "events"
+        ],
+        "title": "ConnectorBindingUpsertRequest",
+        "type": "object"
+      },
+      "ConnectorBindingWriteResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "bound": {
+            "type": "boolean"
+          },
+          "connector_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent_id",
+          "connector_id",
+          "bound"
+        ],
+        "title": "ConnectorBindingWriteResponse",
+        "type": "object"
+      },
+      "ConnectorDefinitionListResponse": {
+        "properties": {
+          "instances": {
+            "items": {
+              "properties": {
+                "close_timeout_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "connect_timeout_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "connector_id": {
+                  "type": "string"
+                },
+                "credential_profile": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "description": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "enabled": {
+                  "type": "boolean"
+                },
+                "env_keys": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "idle_ttl_secs": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "min_poll_interval_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "request_timeout_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "transport": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "connector_id",
+                "enabled",
+                "transport",
+                "env_keys"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "instances"
+        ],
+        "title": "ConnectorDefinitionListResponse",
+        "type": "object"
+      },
+      "ConnectorDefinitionRemoveResponse": {
+        "properties": {
+          "connector_id": {
+            "type": "string"
+          },
+          "removed": {
+            "type": "boolean"
+          },
+          "removed_bindings": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connector_id",
+          "removed",
+          "removed_bindings"
+        ],
+        "title": "ConnectorDefinitionRemoveResponse",
+        "type": "object"
+      },
+      "ConnectorDefinitionShowResponse": {
+        "properties": {
+          "bindings": {
+            "items": {
+              "properties": {
+                "agent_id": {
+                  "type": "string"
+                },
+                "events": {
+                  "items": {
+                    "properties": {
+                      "allowed_argument_keys": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "allowed_delivery": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "event_name": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "event_name",
+                      "allowed_argument_keys",
+                      "allowed_delivery"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "tools": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "agent_id",
+                "tools",
+                "events"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "instance": {
+            "properties": {
+              "close_timeout_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "connect_timeout_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "connector_id": {
+                "type": "string"
+              },
+              "credential_profile": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "env_keys": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "idle_ttl_secs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min_poll_interval_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "request_timeout_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "transport": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "connector_id",
+              "enabled",
+              "transport",
+              "env_keys"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "instance",
+          "bindings"
+        ],
+        "title": "ConnectorDefinitionShowResponse",
+        "type": "object"
+      },
+      "ConnectorDefinitionWriteResponse": {
+        "properties": {
+          "close_timeout_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "connect_timeout_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "connector_id": {
+            "type": "string"
+          },
+          "credential_profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "env_keys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "idle_ttl_secs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_poll_interval_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "request_timeout_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "transport": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "connector_id",
+          "enabled",
+          "transport",
+          "env_keys"
+        ],
+        "title": "ConnectorDefinitionWriteResponse",
+        "type": "object"
+      },
+      "ConnectorEnabledRequest": {
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "ConnectorEnabledRequest",
+        "type": "object"
+      },
+      "ConnectorInstanceConfigFile": {
+        "oneOf": [
+          {
+            "properties": {
+              "args": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "program": {
+                "type": "string"
+              },
+              "transport": {
+                "const": "stdio",
+                "type": "string"
+              }
+            },
+            "required": [
+              "transport",
+              "program"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "transport": {
+                "const": "streamable_http",
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "transport",
+              "url"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "headers": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "schema_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "transport": {
+                "const": "openapi",
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "transport",
+              "url"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "transport": {
+                "const": "graphql",
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "transport",
+              "url"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "schema_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "transport": {
+                "const": "jsonrpc",
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "transport",
+              "url"
+            ],
+            "type": "object"
+          }
+        ],
+        "properties": {
+          "close_timeout_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "connect_timeout_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "credential_profile": {
+            "description": "Optional Holon credential profile ID in `$HOLON_HOME/credentials.json`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "default": true,
+            "type": "boolean"
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Child environment overrides for `stdio` plugins. Values may reference\n `{{secret}}`, `{{username}}`, `{{password}}`, or `{{field}}` from the\n bound Holon credential profile. Never exposed to agent shells.",
+            "type": "object"
+          },
+          "exclusive_keys": {
+            "description": "Optional exclusive resource conflict keys forwarded to `uxc_mcp::McpSessionPolicy`.\n When another pooled session holds an overlapping key, it is evicted before connecting.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "idle_ttl_secs": {
+            "description": "Optional idle TTL in seconds for pooled MCP tool sessions.\n `None` or `Some(0)` disables pooling and preserves short-lived\n `connect -> call -> close` behavior (default).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_poll_interval_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "request_timeout_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "session_scope": {
+            "description": "Isolation scope for pooled MCP tool sessions (`per_agent` by default, or `shared`).",
+            "enum": [
+              "per_agent",
+              "shared",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "ConnectorInstanceConfigFile",
+        "type": "object"
+      },
+      "ConnectorSyncRequest": {
+        "properties": {
+          "connector_id": {
+            "description": "Restrict the sync to one connector; omit to sync every enabled\n connector.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "ConnectorSyncRequest",
+        "type": "object"
+      },
+      "ConnectorSyncResponse": {
+        "properties": {
+          "instances": {
+            "items": {
+              "properties": {
+                "connector_id": {
+                  "type": "string"
+                },
+                "skipped_operations": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "description": "Operations the schema sync skipped, keyed by operation.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "synced": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "connector_id",
+                "synced"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "instances"
+        ],
+        "title": "ConnectorSyncResponse",
+        "type": "object"
+      },
       "ControlPromptAttachment": {
         "discriminator": {
           "mapping": {
@@ -30168,6 +30863,427 @@
         ]
       }
     },
+    "/api/control/agents/{agent_id}/connectors": {
+      "get": {
+        "description": "List enabled connector instances bound to the target agent with at least one event or tool exposure, without exposing raw credentials or URLs.",
+        "operationId": "listAgentConnectors",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpInstallationListResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List agent connectors",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/connectors/{connector_id}/binding": {
+      "delete": {
+        "description": "Remove the selected tool and event grants from the exact agent binding. Empty tool and event arrays remove the whole binding.",
+        "operationId": "removeAgentConnectorBinding",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Connector ID.",
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorBindingRemoveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorBindingRemoveResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Remove agent connector binding grants",
+        "tags": [
+          "control"
+        ]
+      },
+      "put": {
+        "description": "Add tool and event grants to the target agent's binding to one registered connector instance. Empty tool and event arrays grant all tools; an event-only binding adds no tool grant. The write commits synchronously; there is no offline deferred-write mode.",
+        "operationId": "ensureAgentConnectorBinding",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Connector ID.",
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorBindingUpsertRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorBindingWriteResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Ensure agent connector binding",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/connectors/{connector_id}/sync": {
+      "post": {
+        "description": "Refresh the catalog of one enabled connector already bound to the target agent and return one result row. Unbound connectors fail closed with 403 grant_denied; the route never registers instances or creates bindings and keeps generic control admission.",
+        "operationId": "syncAgentConnector",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Connector ID.",
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorSyncResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Sync one agent connector",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/connectors/{connector_id}/tools": {
+      "get": {
+        "description": "Discover tools exposed by a connector instance bound to the target agent and filter them to the agent's granted tool set.",
+        "operationId": "listAgentConnectorTools",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Connector ID.",
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpToolListResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List agent connector tools",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/connectors/{connector_id}/tools/call": {
+      "post": {
+        "description": "Execute one granted tool call inside the runtime host using Holon-managed credentials.",
+        "operationId": "callAgentConnectorTool",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Connector ID.",
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpToolCallRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpToolCallResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Invoke agent connector tool",
+        "tags": [
+          "control"
+        ]
+      }
+    },
     "/api/control/agents/{agent_id}/control": {
       "post": {
         "description": "Submit a lifecycle control action.",
@@ -31839,208 +32955,6 @@
           }
         ],
         "summary": "Rotate inbox webhook token",
-        "tags": [
-          "control"
-        ]
-      }
-    },
-    "/api/control/agents/{agent_id}/mcp/connectors/{connector_id}/tools": {
-      "get": {
-        "description": "Discover tools exposed by an operator-granted MCP installation and filter them to the target agent's granted tool set.",
-        "operationId": "listAgentMcpTools",
-        "parameters": [
-          {
-            "description": "Agent id.",
-            "in": "path",
-            "name": "agent_id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "Connector ID.",
-            "in": "path",
-            "name": "connector_id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/McpToolListResponse"
-                }
-              }
-            },
-            "description": "Successful JSON response using a stable DTO schema."
-          },
-          "4XX": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Client error JSON response."
-          },
-          "5XX": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Server error JSON response."
-          }
-        },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
-        "summary": "List granted MCP tools",
-        "tags": [
-          "control"
-        ]
-      }
-    },
-    "/api/control/agents/{agent_id}/mcp/connectors/{connector_id}/tools/call": {
-      "post": {
-        "description": "Execute one MCP tools/call inside the runtime host using Holon-managed credentials after verifying the target agent's operator grant.",
-        "operationId": "callAgentMcpTool",
-        "parameters": [
-          {
-            "description": "Agent id.",
-            "in": "path",
-            "name": "agent_id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "Connector ID.",
-            "in": "path",
-            "name": "connector_id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/McpToolCallRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/McpToolCallResponse"
-                }
-              }
-            },
-            "description": "Successful JSON response using a stable DTO schema."
-          },
-          "4XX": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Client error JSON response."
-          },
-          "5XX": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Server error JSON response."
-          }
-        },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
-        "summary": "Invoke granted MCP tool",
-        "tags": [
-          "control"
-        ]
-      }
-    },
-    "/api/control/agents/{agent_id}/mcp/installations": {
-      "get": {
-        "description": "List enabled MCP plugin installations granted to the target agent without exposing raw credentials or URLs.",
-        "operationId": "listAgentMcpInstallations",
-        "parameters": [
-          {
-            "description": "Agent id.",
-            "in": "path",
-            "name": "agent_id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/McpInstallationListResponse"
-                }
-              }
-            },
-            "description": "Successful JSON response using a stable DTO schema."
-          },
-          "4XX": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Client error JSON response."
-          },
-          "5XX": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Server error JSON response."
-          }
-        },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
-        "summary": "List granted MCP installations",
         "tags": [
           "control"
         ]
@@ -34546,6 +35460,358 @@
           }
         ],
         "summary": "Exit workspace",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/connectors": {
+      "get": {
+        "description": "List registered connector instances with sanitized registration metadata only; raw URLs and credential values are never returned and credential profiles are reported by reference.",
+        "operationId": "listConnectors",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorDefinitionListResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List connector instances",
+        "tags": [
+          "control"
+        ]
+      },
+      "post": {
+        "description": "Refresh the catalogs of enabled connector instances in the daemon and return per-instance results. Omit connector_id in the JSON body to sync all enabled instances. Requires shared management admission.",
+        "operationId": "syncConnectors",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorSyncRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorSyncResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Sync connector catalogs",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/connectors/{connector_id}": {
+      "delete": {
+        "description": "Remove one connector instance registration and its agent bindings in one configuration transaction. Referenced credential profiles are not deleted. Requires shared management admission.",
+        "operationId": "deleteConnector",
+        "parameters": [
+          {
+            "description": "Connector ID.",
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorDefinitionRemoveResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Delete connector instance",
+        "tags": [
+          "control"
+        ]
+      },
+      "get": {
+        "description": "Return one registered connector instance with sanitized registration metadata and its bindings, or 404 connector_not_found.",
+        "operationId": "getConnector",
+        "parameters": [
+          {
+            "description": "Connector ID.",
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorDefinitionShowResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Get connector instance",
+        "tags": [
+          "control"
+        ]
+      },
+      "put": {
+        "description": "Create or update one connector instance registration and return its sanitized view. The write commits synchronously with no offline deferred-write mode, and requires shared management admission: trusted Unix socket, valid control token, or authenticated session.",
+        "operationId": "ensureConnector",
+        "parameters": [
+          {
+            "description": "Connector ID.",
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorInstanceConfigFile"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorDefinitionWriteResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Ensure connector instance",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/connectors/{connector_id}/enabled": {
+      "put": {
+        "description": "Enable or disable one connector instance without deleting the registration or credential profile. Both changes require shared management admission.",
+        "operationId": "setConnectorEnabled",
+        "parameters": [
+          {
+            "description": "Connector ID.",
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorEnabledRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorDefinitionWriteResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Set connector instance enabled",
         "tags": [
           "control"
         ]

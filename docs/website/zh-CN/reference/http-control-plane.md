@@ -901,33 +901,7 @@ Agent 同步启动的前提下将事件写入收件箱，并触发异步唤醒�
 worker。返回 `ok`、`binding_id`、`owner_agent_id`、`status` 与 `generation`，不存在时
 返回 `404 subscription_not_found`。
 
-**`GET /api/control/agents/:id/mcp/installations`** — 列出已授权的 MCP installation
-
-返回目标 Agent 至少拥有一项事件或工具 grant 的已启用 MCP installation（`ok`、`agent_id`
-及 `items`，每项包含 `connector_id`、`transport`、`has_credential_profile`、
-`granted_events` 与 `granted_tools`）。绝不返回原始 URL 或凭据。
-
-**`GET /api/control/agents/:id/mcp/connectors/:connector_id/tools`** — 列出已授权的 MCP 工具
-
-通过宿主连接已授权的 installation，发现可用工具，并只返回该 Agent 的 grant 所允许的工具
-（`ok`、`agent_id`、`connector_id` 及 `tools`，每项包含 `name`、`title`、
-`description`、`input_schema` 与 `output_schema`）。
-
-**`POST /api/control/agents/:id/mcp/connectors/:connector_id/tools/call`** — 调用已授权的 MCP 工具
-
-使用该 installation 绑定的凭据 profile，通过宿主代理执行一次已授权的工具调用。请求体：
-
-```json
-{
-  "tool_name": "lookup_item",
-  "arguments": { "repo": "example/project", "id": 42 }
-}
-```
-
-`arguments` 为可选，提供时必须为 JSON 对象。返回 `ok`、`agent_id`、`connector_id`、
-`tool_name`、`is_error`、`content`，以及可选的 `structured_content` 与 `meta`。
-
-MCP 订阅与工具端点的常见错误响应：`400 mcp_invalid_arguments`（或
+MCP 订阅端点与连接器工具端点的常见错误响应：`400 mcp_invalid_arguments`（或
 `mcp_configuration_error`）、`403 agent_scope_denied`、`403 mcp_grant_denied`、
 `404 source_unavailable`、`404 subscription_not_found`、`409 ambiguous_source`（包含
 `event_name` 与 `candidates`）、`422 mcp_unsupported_capability`、
@@ -944,6 +918,110 @@ MCP 订阅与工具端点的常见错误响应：`400 mcp_invalid_arguments`（�
 **`POST /api/control/network/tailscale/serve/disable`** — 禁用 Tailscale Serve
 
 停止 Tailscale Serve 共享。
+
+### 连接器（Connector）
+
+连接器实例由 operator 注册，并通过 binding 关联到 Agent，与 CLI 的
+`holon connector` 和 `holon config connector` 遵循同一边界。此前带 `mcp`
+前缀的 per-agent 路由均返回 `404`，不提供兼容别名；客户端必须在同一
+版本内迁移到下方路径。
+
+连接器读取与 per-agent 操作采用通用控制平面准入。共享管理写——实例注册、
+删除、启用/禁用与共享目录同步——要求受信 Unix socket、有效 control token
+（Local 模式）或已认证 session；未经认证的回环 TCP 连接不满足要求。
+caller 身份头（`x-holon-caller-agent-id` / `HOLON_CALLER_*`）
+仅用于审计，不是鉴权，也不会扩大访问。
+
+连接器配置写在请求被接受时同步提交。不存在离线或延迟写模式：daemon
+不可达时请求立即失败，不会缓存等待下次启动重放。
+
+**`GET /api/control/connectors`** — 列出连接器实例
+
+在 `instances` 中返回已注册实例的脱敏元数据，包括 `connector_id`、
+`transport`、`enabled` 与 `credential_profile` 引用。不会返回原始 URL
+或凭据值。
+
+**`GET /api/control/connectors/:connector_id`** — 获取连接器实例
+
+返回脱敏的 `instance` 及其 `bindings`，不存在时返回 `404 connector_not_found`。
+
+**`PUT /api/control/connectors/:connector_id`** — 注册或更新连接器实例
+
+创建或更新一个连接器实例的注册，并返回其脱敏视图。请求体包含 transport
+及其专用设置、可选凭据 profile 名称及启用状态。写入同步提交，响应不回显
+端点、环境变量值或凭据。
+
+**`DELETE /api/control/connectors/:connector_id`** — 删除连接器实例
+
+在同一配置事务中删除一个连接器实例注册及其引用它的全部 agent binding。
+返回 `connector_id`、`removed` 与 `removed_bindings`。不会删除该实例引用
+的凭据 profile。
+
+**`PUT /api/control/connectors/:connector_id/enabled`** — 设置连接器实例启用状态
+
+启用或禁用一个连接器实例。禁用会停止新的分发与订阅，但不会删除注册
+或其凭据。这是共享管理写，要求与其他实例写相同的准入。请求体：
+
+```json
+{ "enabled": false }
+```
+
+**`POST /api/control/connectors`** — 同步连接器目录
+
+在 daemon 中刷新目录，并在 `instances` 中返回结果。发送 `{}` 同步所有
+已启用实例，或在 JSON 请求体中设置 `connector_id` 同步一个已启用实例。
+每项结果包含 `connector_id`、`synced` 和适用时的 `skipped_operations`。
+要同步特定 Agent 已绑定的连接器，请使用 per-agent 同步路由。共享同步与
+实例写入要求相同的受信管理准入。
+
+**`GET /api/control/agents/:id/connectors`** — 列出 Agent 连接器
+
+返回目标 Agent 至少拥有一项事件或工具暴露的已启用连接器实例（`ok`、
+`agent_id` 及 `items`，每项包含 `connector_id`、`transport`、
+`has_credential_profile`、`granted_events` 与 `granted_tools`）。绝不返回
+原始 URL 或凭据。响应结构保持不变。
+
+**`PUT /api/control/agents/:id/connectors/:connector_id/binding`** — 注册或更新 Agent 连接器 binding
+
+向目标 Agent 与已注册实例之间的 binding 添加授权。发送 `tools` 和 `events`
+数组；两者均为空时授予全部工具，仅指定事件时不会增加工具授权。返回
+`agent_id`、`connector_id` 与 `bound`。实例不存在时返回
+`404 connector_not_found`。
+
+**`DELETE /api/control/agents/:id/connectors/:connector_id/binding`** — 移除 Agent 连接器 binding
+
+从目标 Agent 的精确 binding 移除选定授权。发送包含名称的 `tools` 和
+`events` 数组；`tools` 中的 `"*"` 清除工具授权，两个数组均为空时移除整条
+binding。返回 `agent_id`、`connector_id` 与 `unbound`。
+
+**`POST /api/control/agents/:id/connectors/:connector_id/sync`** — 同步单个 Agent 连接器
+
+刷新一个已绑定到目标 Agent 且已启用的连接器目录，并在 `instances` 中
+返回一条结果。该路由不会注册实例或创建 binding；未绑定时返回
+`403 grant_denied`。采用通用控制平面准入。
+
+**`GET /api/control/agents/:id/connectors/:connector_id/tools`** — 列出 Agent 连接器工具
+
+通过宿主连接已绑定的连接器实例，发现可用工具，并只返回该 Agent 的
+binding 所允许的工具（`ok`、`agent_id`、`connector_id` 及 `tools`，每项
+包含 `name`、`title`、`description`、`input_schema` 与 `output_schema`）。
+
+**`POST /api/control/agents/:id/connectors/:connector_id/tools/call`** — 调用 Agent 连接器工具
+
+使用该实例绑定的凭据 profile，通过宿主代理执行一次已授权的工具调用。
+请求体：
+
+```json
+{
+  "tool_name": "lookup_item",
+  "arguments": { "repo": "example/project", "id": 42 }
+}
+```
+
+`arguments` 为可选，提供时必须为 JSON 对象。返回 `ok`、`agent_id`、
+`connector_id`、`tool_name`、`is_error`、`content`，以及可选的
+`structured_content` 与 `meta`。连接器工具错误沿用收件箱订阅端点列出的
+MCP 错误码；注册与 binding 路由额外返回 `404 connector_not_found`。
 
 ### Local App
 

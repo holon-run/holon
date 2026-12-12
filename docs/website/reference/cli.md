@@ -642,10 +642,11 @@ holon config connector unbind --agent main --connector team-events --tool lookup
 holon config connector remove team-events
 ```
 
-All `config connector` commands (alias `config mcp`) use the local configuration
-with the CLI process's existing access, whether or not an agent caller is
-declared. They do not use daemon control. `config connector` manages all
-connector types; select one transport on `add`:
+All `config connector` commands (alias `config mcp`) use the running daemon.
+Writes fail if the daemon is unreachable; the CLI neither edits local
+configuration nor queues the write. See [Connectors in the control-plane
+reference](./http-control-plane.md#connectors) for admission rules. Select
+one transport on `add`:
 
 - `--stdio <PROGRAM>` or `--http <URL>` for MCP
 - `--openapi <BASE_URL>` (with optional `--schema-url` and `--header KEY=VALUE`)
