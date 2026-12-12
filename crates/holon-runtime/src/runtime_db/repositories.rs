@@ -1014,42 +1014,61 @@ impl ExecutionRootEntryRepository<'_> {
             current.as_ref() == Some(expected) && expected.removed_at.is_none(),
             "execution root registration changed during cleanup"
         );
-        let referenced: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM workspace_occupancies
-                 WHERE execution_root_id = ?1 AND released_at IS NULL)
+        anyhow::ensure!(
+            !Self::has_live_worktree_references_on(connection, expected, finishing_key, true)?,
+            "execution root still has a live projection, task or occupancy"
+        );
+        Ok(())
+    }
+
+    /// Only the exact registered artifact of the proven finishing task is
+    /// exempt. Reconciliation checks occupancies separately for release proof.
+    pub(super) fn has_live_worktree_references_on(
+        connection: &Connection,
+        root: &ExecutionRootEntry,
+        finishing_key: Option<(&str, &str)>,
+        include_occupancies: bool,
+    ) -> Result<bool> {
+        let generation = root
+            .worktree
+            .as_ref()
+            .and_then(|artifact| artifact.generation.as_ref());
+        Ok(connection.query_row(
+            "SELECT (?6 AND EXISTS(SELECT 1 FROM workspace_occupancies
+                 WHERE execution_root_id = ?1 AND released_at IS NULL))
               OR EXISTS(SELECT 1 FROM agent_states
-                 WHERE json_extract(payload_json, '$.active_workspace_entry.execution_root_id') = ?1)
+                 WHERE json_extract(payload_json, '$.active_workspace_entry.execution_root_id') = ?1
+                    OR json_extract(payload_json, '$.active_workspace_entry.execution_root') = ?2
+                    OR json_extract(payload_json, '$.worktree_session.worktree_path') = ?2
+                    OR instr(json_extract(payload_json, '$.worktree_session.worktree_path'), ?2 || '/') = 1)
               OR EXISTS(SELECT 1 FROM tasks
                  WHERE status NOT IN ('completed','failed','cancelled')
                    AND (
                      json_extract(payload_json, '$.detail.execution_root_id') = ?1
+                     OR json_extract(payload_json, '$.detail.workdir') = ?2
+                     OR instr(json_extract(payload_json, '$.detail.workdir'), ?2 || '/') = 1
+                     OR instr(json_extract(payload_json, '$.detail.worktree.worktree_path'), ?2 || '/') = 1
                      OR (
-                       json_extract(payload_json, '$.detail.worktree.registration.execution_root_id') = ?1
+                       (json_extract(payload_json, '$.detail.worktree.registration.execution_root_id') = ?1
+                        OR json_extract(payload_json, '$.detail.worktree.worktree_path') = ?2)
                        AND NOT COALESCE(
                          task_id = ?3 AND owner_agent_id = ?4
+                         AND json_extract(payload_json, '$.detail.worktree.registration.execution_root_id') = ?1
                          AND json_extract(payload_json, '$.detail.worktree.registration.generation_token') = ?5,
                          0
                        )
                      )
-                     OR (
-                       SELECT wd = ?2 OR substr(wd, 1, length(?2) + 1) = (?2 || '/')
-                       FROM (SELECT json_extract(tasks.payload_json, '$.detail.workdir') AS wd)
-                     )
                    ))",
             params![
-                expected.execution_root_id,
-                expected.filesystem_path.to_str().context("non-UTF-8 worktree path")?,
+                root.execution_root_id,
+                root.filesystem_path.to_str().context("non-UTF-8 worktree path")?,
                 finishing_key.map(|(task, _)| task),
                 finishing_key.map(|(_, owner)| owner),
-                expected.worktree.as_ref().and_then(|artifact| artifact.generation.as_ref()).map(|generation| generation.token.as_str()),
+                generation.map(|generation| generation.token.as_str()),
+                include_occupancies,
             ],
             |row| row.get(0),
-        )?;
-        anyhow::ensure!(
-            !referenced,
-            "execution root still has a live projection, task or occupancy"
-        );
-        Ok(())
+        )?)
     }
 
     pub(crate) fn archive_worktree_if_current_with_task(

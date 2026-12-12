@@ -7,7 +7,10 @@ use holon_domain::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
-use super::{evidence::append_audit_event_tx, RuntimeDb};
+use super::{evidence::append_audit_event_tx, ExecutionRootEntryRepository, RuntimeDb};
+
+#[cfg(all(test, holon_lib_test_shard = "b"))]
+mod tests;
 
 pub(crate) enum ReconciliationReferences {
     Blocked(String),
@@ -135,10 +138,6 @@ fn references_on(
     root: &ExecutionRootEntry,
 ) -> Result<ReconciliationReferences> {
     let root_id = &root.execution_root_id;
-    let path = root
-        .filesystem_path
-        .to_str()
-        .context("non-UTF-8 worktree path")?;
     ensure!(
         workspace_on(connection, &workspace.workspace_id)? == *workspace,
         "workspace changed during reconciliation"
@@ -160,25 +159,8 @@ fn references_on(
         "root registration changed during reconciliation"
     );
 
-    let in_use: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_states
-              WHERE json_extract(payload_json, '$.active_workspace_entry.execution_root_id') = ?1
-                 OR json_extract(payload_json, '$.worktree_session.worktree_path') = ?2
-                 OR json_extract(payload_json, '$.active_workspace_entry.execution_root') = ?2)
-           OR EXISTS(SELECT 1 FROM tasks
-              WHERE status NOT IN ('completed','failed','cancelled')
-                AND (
-                  json_extract(payload_json, '$.detail.execution_root_id') = ?1
-                  OR json_extract(payload_json, '$.detail.worktree.registration.execution_root_id') = ?1
-                  OR (
-                    SELECT wd = ?2 OR substr(wd, 1, length(?2) + 1) = (?2 || '/')
-                    FROM (SELECT json_extract(tasks.payload_json, '$.detail.workdir') AS wd)
-                  )
-                ))",
-        params![root_id, path],
-        |row| row.get(0),
-    )?;
-    if in_use {
+    if ExecutionRootEntryRepository::has_live_worktree_references_on(connection, root, None, false)?
+    {
         return Ok(ReconciliationReferences::Blocked(
             "a projection, legacy session, or nonterminal task references the root".to_string(),
         ));

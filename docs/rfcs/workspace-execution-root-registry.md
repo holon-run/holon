@@ -125,6 +125,9 @@ and Git absence plus live references, and only archives registrations.
 Applied batches have an audit trail. Occupancies are not treated as expired:
 release requires a terminal holder and no live references, proven in the same
 transaction as the audited release.
+Removal and reconciliation also block on legacy sessions and nonterminal
+tasks that name the checkout or a descendant by path. A path protects a
+checkout from cleanup but cannot prove a registration match for an exemption.
 Registrations without recorded evidence of the original repository instance
 are reported as `repository_identity_unproven` and cannot be archived, even
 when the path and the current repository's Git inventory both show absence.
@@ -136,8 +139,10 @@ After confirmed projection loss, automatic AgentHome recovery pauses dispatch
 without consuming queued inputs. Operator confirmation permits new control
 turns and new AgentHome work. A task reply can reenter only if the queued
 message and a task owned by this agent identify the same AgentHome WorkItem,
-and both the task and WorkItem were created after confirmation. A reply
-without that proof remains held, as does queued work for the lost project.
+and both the task and WorkItem were created after confirmation. If the
+scheduler grants no reentry and plans only settlement, a reply with the same
+proof can settle without opening a model turn. A reply without that proof
+remains held, as does queued work for the lost project.
 
 ### HTTP File API
 

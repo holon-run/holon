@@ -1777,13 +1777,20 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 &read.recovered_replies,
             )
         };
-        if recovery_admission.requires_agent_home_work()
-            && !matches!(&claim, Ok(CanonicalClaimOutcome::Plan(plan))
-                if plan.work_item_id == candidate.message.work_item_id)
-        {
-            return Ok(ControlFlow::Break(
-                PrepareMessageOutcome::ProjectionRecoveryHeld,
-            ));
+        if recovery_admission.requires_agent_home_work() {
+            match &claim {
+                Ok(CanonicalClaimOutcome::Plan(plan))
+                    if plan.work_item_id == candidate.message.work_item_id => {}
+                // The Task, WorkItem, and triggered waits were verified above.
+                // Settlement does not grant another model turn.
+                Ok(CanonicalClaimOutcome::ReduceOnly)
+                    if recovery_admission == RecoveryQueueAdmission::AgentHomeTask => {}
+                _ => {
+                    return Ok(ControlFlow::Break(
+                        PrepareMessageOutcome::ProjectionRecoveryHeld,
+                    ));
+                }
+            }
         }
         let mut canonical_claim = match claim {
             Ok(CanonicalClaimOutcome::ReduceOnly) => None,
@@ -5631,6 +5638,157 @@ mod tests {
     use crate::types::{WaitConditionKind, WakeSource};
     use std::sync::Arc;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn recovery_admits_verified_agent_home_task_result_for_settlement_only() -> Result<()> {
+        use crate::runtime::workspace_recovery::{
+            build_agent_home_recovery_state, RecoveredProjection,
+        };
+        use crate::runtime_db::task_result_settlement::TaskResultSettlementState;
+        use crate::types::{CommandTaskSpec, TaskStatus};
+
+        let dir = tempdir()?;
+        let workspace = tempdir()?;
+        let runtime = RuntimeHandle::new(
+            "default",
+            dir.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            Arc::new(crate::provider::StubProvider::new("unused")),
+            "default".into(),
+            context_config(),
+        )?;
+        let confirmed_at = runtime.now() - chrono::TimeDelta::seconds(1);
+        {
+            let mut guard = runtime.begin_mutation().await?;
+            guard.state = build_agent_home_recovery_state(
+                &guard.state,
+                dir.path(),
+                &RecoveredProjection {
+                    workspace_id: "lost-workspace".into(),
+                    execution_root_id: "lost-root".into(),
+                    execution_root: workspace.path().join("lost-checkout"),
+                },
+                confirmed_at,
+            )?;
+            guard
+                .state
+                .projection_recovery_pause
+                .as_mut()
+                .unwrap()
+                .agent_home_confirmed_at = Some(confirmed_at);
+            guard.persist_state(runtime.storage()).await?;
+        }
+        let work = runtime
+            .create_work_item("New AgentHome work".into(), None, None, vec![])
+            .await?;
+        runtime.pick_work_item(work.id.clone()).await?;
+        // Use the real producer for the creation fence and terminal publication.
+        let task = runtime
+            .schedule_command_task(
+                "AgentHome command".into(),
+                CommandTaskSpec {
+                    cmd: "true".into(),
+                    workdir: None,
+                    shell: Some("sh".into()),
+                    login: false,
+                    tty: false,
+                    yield_time_ms: 10,
+                    max_output_tokens: None,
+                    accepts_input: false,
+                    terminal_reentry: false,
+                },
+                AuthorityClass::RuntimeInstruction,
+            )
+            .await?;
+        assert_eq!(task.work_item_id.as_deref(), Some(work.id.as_str()));
+        let result_id = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(terminal) = runtime.task_record(&task.id).await? {
+                    if super::super::task_state_reducer::is_terminal_task_status(&terminal.status)
+                        && !runtime
+                            .inner
+                            .task_handles
+                            .lock()
+                            .await
+                            .contains_key(&task.id)
+                    {
+                        assert_eq!(terminal.status, TaskStatus::Completed);
+                        return terminal.parent_message_id.context("missing result message");
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("command did not complete terminal publication")??;
+        runtime
+            .complete_work_item_with_report(
+                work.id,
+                crate::runtime::WorkItemCompletionAuthority::Control,
+                "Work completed before the result was dispatched.".into(),
+                vec![],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                vec![],
+            )
+            .await?;
+
+        let scheduled = match SchedulerDecisionExecutor::new(&runtime).poll().await? {
+            RunLoopPoll::Message(scheduled) => scheduled,
+            other => panic!(
+                "verified AgentHome result was not dispatched: {}",
+                other.outcome_name()
+            ),
+        };
+        assert_eq!(scheduled.message.id, result_id);
+        assert!(!scheduled.scheduler_decision.model_reentry);
+        assert_eq!(
+            scheduled.scheduler_decision.kind,
+            scheduler::SchedulerDecisionKind::ReduceMessageOnly
+        );
+        let run = scheduled
+            .running_state
+            .current_run_id
+            .as_deref()
+            .context("reducer dispatch lacks run")?;
+        let started = std::time::Instant::now();
+        let processed = runtime
+            .process_message_with_plan_deferred(
+                scheduled.message.clone(),
+                scheduled.dispatch_plan,
+                &scheduled.scheduler_decision,
+            )
+            .await
+            .context("verified AgentHome reducer dispatch failed")?;
+        runtime
+            .finish_scheduled_message_processing(&scheduled.message, run, started, Ok(processed))
+            .await?;
+        drop(scheduled.run_completion);
+        assert_eq!(
+            runtime
+                .runtime_db()
+                .queue_entries()
+                .latest(&result_id)?
+                .context("task result lacks a queue entry")?
+                .status,
+            QueueEntryStatus::Processed
+        );
+        assert_eq!(
+            runtime
+                .runtime_db()
+                .task_result_settlements()
+                .latest_for_message(&result_id)?
+                .context("task result lacks a settlement")?
+                .state,
+            TaskResultSettlementState::Settled
+        );
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn stop_after_settled_recovery_planning_preserves_source() {
