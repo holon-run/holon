@@ -115,8 +115,7 @@ pub struct AgentProjectionSnapshotRows {
     pub runtime_id: String,
     pub event_log_epoch: String,
     pub visibility_policy_generation: u64,
-    /// `None` when the Agent is not an active public member: unknown,
-    /// private, or deleted identities are indistinguishable by design.
+    /// `None` for unknown or non-active identities, regardless of visibility.
     pub row: Option<AgentProjectionSnapshotRow>,
 }
 
