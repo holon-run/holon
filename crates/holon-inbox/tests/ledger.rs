@@ -86,6 +86,47 @@ fn put(store: &mut InboxStore, scope: BindingScope<'_>, id: &str, ms: i64) -> En
     )
 }
 
+#[test]
+fn wake_preview_groups_unread_through_watermark_before_limiting() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let scope = bind(&mut store, "owner", "binding");
+    let other = bind(&mut store, "other", "other-binding");
+    put(&mut store, other, "other-owner-event", 1);
+    put(&mut store, scope, "acked", 1);
+    store.ack_through("owner", 1, at(2)).unwrap();
+
+    for position in 2..=15 {
+        let mut metadata = event(None, Some(b"not preview metadata"));
+        metadata.source = if position == 12 { "github" } else { "telegram" };
+        metadata.group_key = (position <= 12).then_some("shared-key");
+        let summary = format!("summary {position}");
+        metadata.summary = &summary;
+        assert_eq!(
+            inserted(store.ingest(scope, metadata, at(position)).unwrap()).position,
+            position as u64
+        );
+    }
+
+    let (unread, groups) = store.read_wake_preview("owner", 14, 4).unwrap();
+    assert_eq!(unread, 14); // Includes #15, which this hint cannot acknowledge.
+    let ranges: Vec<_> = groups
+        .iter()
+        .map(|item| (item.first_position, item.last_position, item.count))
+        .collect();
+    assert_eq!(ranges, [(14, 14, 1), (13, 13, 1), (12, 12, 1), (2, 11, 10)]);
+    assert_eq!(groups[2].latest.source, "github");
+    assert_eq!(groups[3].latest.source, "telegram");
+    assert_eq!(groups[3].latest.summary, "summary 11");
+    assert_eq!(groups[3].latest.entry.position, 11);
+
+    let (same_unread, limited) = store.read_wake_preview("owner", 14, 2).unwrap();
+    assert_eq!(same_unread, unread);
+    assert_eq!(limited, groups[..2]);
+    assert_eq!(store.agent_status("owner").unwrap().unread_count, unread);
+    let empty = store.read_wake_preview("missing", 14, 4).unwrap();
+    assert_eq!(empty, (0, Vec::new()));
+}
+
 fn wait<'a>(
     binding: BindingScope<'a>,
     wait_id: &'a str,
