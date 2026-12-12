@@ -7588,7 +7588,7 @@
               "properties": {
                 "allowed_arguments": {
                   "additionalProperties": true,
-                  "description": "Required exact argument constraints. Every constrained key must be\n present and equal in the subscription arguments; omitted keys or\n wildcard strings are rejected fail-closed.",
+                  "description": "Advisory argument hints retained for compatibility and operator\n inspection. They do not gate subscription admission or runtime\n re-authorization; the event source's input schema decides which\n arguments are required or valid.",
                   "type": "object"
                 },
                 "allowed_delivery": {
