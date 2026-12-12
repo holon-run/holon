@@ -83,7 +83,7 @@ function collectSchemaClosure(schemas, roots) {
 
 async function generateInboxSdkTypes(openapi) {
   const paths = Object.fromEntries(
-    ["status", "entries", "entries/{entry_id}", "ack"].map((suffix) => {
+    ["status", "entries", "entries/{entry_id}", "context", "ack"].map((suffix) => {
       const path = `/api/control/agents/{agent_id}/inbox/${suffix}`;
       if (!openapi.paths[path]) {
         throw new Error(`Missing inbox SDK path: ${path}`);

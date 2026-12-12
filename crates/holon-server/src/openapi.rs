@@ -156,6 +156,7 @@ const ROUTES: &[RouteSpec] = &[
     route("post", "/control/agents/{agent_id}/reset-callback", "resetCallback", "control", "Reset external trigger callback", "Revoke the current external trigger and provision a fresh one with a new token.", None, AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/inbox/status", "getInboxStatus", "control", "Get inbox status", "Returns the watermarks, unread counters, wake hold and binding health for the target agent. Does not start the agent or modify its inbox.", None, "InboxAgentStatus", AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/inbox/entries", "listInboxEntries", "control", "Read inbox entries", "Reads a bounded page of entry metadata without acknowledging entries. Grouping applies within the page only.", None, "InboxReadPage", AuthKind::Control),
+    route_with_response("get", "/control/agents/{agent_id}/inbox/context", "getInboxContext", "control", "Read an anchored inbox context window", "Reads the anchor and nearest preceding and following entries in the same recorded conversation, in ascending position order. This does not acknowledge entries. A missing or expired anchor returns 404.", None, "InboxContextWindow", AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/inbox/entries/{entry_id}", "getInboxEntry", "control", "Get inbox entry", "Reads an entry owned by the target agent. If present, the payload has exactly one of payload_json, payload_text or payload_base64. Returns 404 for an unknown or foreign entry ID.", None, "InboxEntryDetail", AuthKind::Control),
     route_with_response("post", "/control/agents/{agent_id}/inbox/ack", "ackInboxEntries", "control", "Acknowledge inbox entries", "Idempotently acknowledges explicit entry IDs or the unfiltered prefix through a position. In prefix mode, read_next optionally reads a page in the same transaction. The page cursor defaults to through_position; its filters never restrict the acknowledgement.", Some("InboxAckRequest"), "InboxAckResponse", AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/inbox/webhooks", "listInboxWebhooks", "control", "List inbox webhooks", "Sanitized listing of the target agent's dedicated inbox webhook bindings: binding IDs, names, status, generation, window policy, token fingerprints, and health. Never returns tokens or webhook URLs.", None, "InboxWebhookListResponse", AuthKind::Control),
@@ -776,7 +777,11 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
     }
     if matches!(
         spec.operation_id,
-        "getInboxStatus" | "listInboxEntries" | "getInboxEntry" | "ackInboxEntries"
+        "getInboxStatus"
+            | "listInboxEntries"
+            | "getInboxEntry"
+            | "getInboxContext"
+            | "ackInboxEntries"
     ) {
         parameters.push(json!({
             "name": "x-holon-caller-agent-id",
@@ -784,6 +789,13 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
             "description": "Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required.",
             "schema": {"type": "string", "minLength": 1}
         }));
+    }
+    if spec.operation_id == "getInboxContext" {
+        parameters.extend([
+            json!({"name":"position","in":"query","required":true,"description":"Exact delivery position of the anchor in the target inbox.","schema":{"type":"integer","minimum":0}}),
+            json!({"name":"before","in":"query","description":"Maximum number of matching entries preceding the anchor.","schema":{"type":"integer","minimum":0,"maximum":50,"default":10}}),
+            json!({"name":"after","in":"query","description":"Maximum number of matching entries following the anchor.","schema":{"type":"integer","minimum":0,"maximum":50,"default":10}}),
+        ]);
     }
     if spec.operation_id == "listExternalTriggers" {
         parameters.extend([
@@ -829,9 +841,18 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
             }
         });
     }
-    if matches!(spec.operation_id, "ensureExternalTrigger" | "getInboxEntry") {
+    if matches!(
+        spec.operation_id,
+        "ensureExternalTrigger" | "getInboxEntry" | "getInboxContext"
+    ) {
         op["responses"]["200"]["headers"]["Cache-Control"] =
             json!({"required": true, "schema": {"type": "string", "const": "no-store"}});
+    }
+    if spec.operation_id == "getInboxContext" {
+        op["responses"]["404"] = json!({
+            "description": "No retained entry at this position in the authorized inbox.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}}
+        });
     }
     let inbox_conflict = match spec.operation_id {
         "listInboxEntries" => Some("gap_detected (includes retained_floor_position): the cursor is below the retained floor."),

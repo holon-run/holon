@@ -509,6 +509,14 @@ capability. Operators may pass `--agent <id>` (defaulting to `default_agent_id`)
     Unless `--after` is explicit, that page starts after `prev_pos`.
   - Detail mode (`<entry_id>`): loads `inbox_payloads` by primary key and
     returns the full bounded payload and provenance for one owner-scoped entry.
+- `holon inbox context <position> [--agent <id>] [--before <n>] [--after <n>]`
+  - Reads the anchor once and up to the nearest `n` matching deliveries on each
+    side, ordered by position. The independent limits default to 10 and accept
+    0–50. The window contains metadata (including retained ACKed entries), not
+    payloads. It does not ACK, advance a checkpoint, or schedule a wake.
+  - A recorded conversation is scoped to the owner, binding ID and generation,
+    source label, and exact group key. Missing or blank keys and MCP keys that
+    may be truncated yield only the anchor (`anchor_only_no_reliable_key`).
 - `holon inbox ack (--id <entry_id>... | --through <pos>) [--agent <id>]`
   - `--id`: idempotently sets `acked_at` on explicit owner-scoped entry IDs and
     decrements `unread_count` / `unread_bytes`.
@@ -522,13 +530,38 @@ capability. Operators may pass `--agent <id>` (defaulting to `default_agent_id`)
   status, and fenced removal before remote unsubscribe).
 
 B2 serves `GET inbox/status`, `GET inbox/entries`, `GET inbox/entries/{entry_id}`
-and `POST inbox/ack` under `/api/control/agents/{agent_id}/`. A declared
+and `POST inbox/ack` under `/api/control/agents/{agent_id}/`. The context window
+uses `GET inbox/context?position=<position>&before=<n>&after=<n>`. A declared
 `x-holon-caller-agent-id` narrows standard control authentication to that
 agent's inbox. GET does not acknowledge entries. The detail payload exposes
 one of `payload_json`, `payload_text`, or `payload_base64`; the ACK endpoint
 can return a page from the same transaction. The ledger lives in the runtime
 state directory as `inbox.db`, independently of the runtime database. Live
 callback intake, wake dispatch, and deletion cleanup remain B3 work.
+
+For example, the following read the same window around delivery 42:
+
+```shell
+holon inbox context 42 --agent demo --before 0 --after 2
+```
+
+```http
+GET /api/control/agents/demo/inbox/context?position=42&before=0&after=2
+```
+
+The HTTP request uses normal control authentication and the caller header in
+agent mode. In a fixture with matching positions 39, 42, 44 and no pruned
+prefix, both return anchor 42 and entries `[42, 44]`. The `before` boundary is
+`more` (39 is retained, even though the limit is zero) and `after` is
+`natural_end` (no later matching recorded delivery in this snapshot). A
+positive `retained_floor_position` proves that the owner inbox lost an older
+prefix; if no additional retained match is found before the window, that side
+is `retention_truncated`. This does **not** prove that the pruned prefix
+contained any matches. No reliable key, a recorded source gap, or an older
+binding generation without current history evidence makes an otherwise
+unproven boundary `uncertain`. No boundary promises upstream completeness or
+rules out future delivery. Expired and unknown anchors both return 404 without
+the floor or a substitute anchor.
 
 ### 2. Dedicated Inbox Webhook Ingress & Legacy Coexistence (`#4779` / `#4772`)
 

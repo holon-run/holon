@@ -1,8 +1,9 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use holon_inbox::{
     AgentStatus, ArmWait, Backpressure, BatchProgress, BindingKind, BindingScope, BindingSpec,
-    BindingStatus, DueWake, EntryRef, InboxConfig, InboxError, InboxStore, IncomingEvent,
-    IncomingPayload, NotifyPolicy, ReadQuery, Receipt, WaitKey, WaitStatus, WakeClass,
+    BindingStatus, ContextBoundary, ContextScope, ContextWindow, DueWake, EntryRef, InboxConfig,
+    InboxError, InboxStore, IncomingEvent, IncomingPayload, NotifyPolicy, ReadQuery, Receipt,
+    WaitKey, WaitStatus, WakeClass, MAX_CONTEXT_LIMIT, MCP_GROUP_KEY_MAX_CHARS,
 };
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -69,6 +70,182 @@ fn event<'a>(id: Option<&'a str>, bytes: Option<&'a [u8]>) -> IncomingEvent<'a> 
             bytes,
         }),
     }
+}
+
+fn context_positions(window: &ContextWindow) -> Vec<u64> {
+    window
+        .entries
+        .iter()
+        .map(|row| row.entry.position)
+        .collect()
+}
+
+#[test]
+fn context_is_bounded_to_owner_source_incarnation_and_conversation() {
+    use ContextBoundary::{More, NaturalEnd, Uncertain};
+
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let main = bind(&mut store, "alice", "main");
+    let another_binding = bind(&mut store, "alice", "other");
+    let foreign = bind(&mut store, "bob", "private");
+    for (index, (binding, source, key)) in [
+        (main, "source", "thread"),            // alice: 1
+        (main, "source", "other-thread"),      // 2
+        (main, "different-source", "thread"),  // 3
+        (another_binding, "source", "thread"), // 4
+        (main, "source", "thread"),            // 5
+        (main, "source", "thread"),            // 6 (anchor)
+        (main, "source", "other-thread"),      // 7
+        (main, "source", "thread"),            // 8
+        (main, "source", "thread"),            // 9
+        (foreign, "source", "thread"),         // bob: 1
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("context-{index}");
+        let receipt = store
+            .ingest(
+                binding,
+                IncomingEvent {
+                    source,
+                    group_key: Some(key),
+                    ..event(Some(&id), None)
+                },
+                at(1),
+            )
+            .unwrap();
+        assert!(matches!(receipt, Receipt::Inserted(_)));
+    }
+    // ACKed context is still visible until retention removes it.
+    store.ack_through("alice", 5, at(2)).unwrap();
+    let status = store.agent_status("alice").unwrap();
+    let window = store.read_context("alice", 6, 1, 1).unwrap();
+    assert_eq!(window.scope, ContextScope::SameConversation);
+    assert_eq!(context_positions(&window), [5, 6, 8]);
+    assert!(window.entries[0].acked_at.is_some());
+    assert_eq!((window.before, window.after), (More, More));
+    assert_eq!(store.read_context("alice", 6, 1, 1).unwrap(), window);
+    let no_neighbors = store.read_context("alice", 6, 0, 0).unwrap();
+    assert_eq!(context_positions(&no_neighbors), [6]);
+    assert_eq!((no_neighbors.before, no_neighbors.after), (More, More));
+    let all = store
+        .read_context("alice", 6, MAX_CONTEXT_LIMIT, 2)
+        .unwrap();
+    assert_eq!(context_positions(&all), [1, 5, 6, 8, 9]);
+    assert_eq!((all.before, all.after), (NaturalEnd, NaturalEnd));
+    assert_eq!(store.agent_status("alice").unwrap(), status);
+
+    for (before, after) in [(MAX_CONTEXT_LIMIT + 1, 0), (0, u64::MAX)] {
+        assert!(matches!(
+            store.read_context("alice", 6, before, after),
+            Err(InboxError::Invalid(_))
+        ));
+    }
+    for (owner, position) in [("bob", 6), ("alice", 0), ("alice", u64::MAX)] {
+        assert!(matches!(
+            store.read_context(owner, position, 1, 1),
+            Err(InboxError::EntryNotFound)
+        ));
+    }
+
+    let new = store
+        .bump_or_revoke_binding_generation(main, BindingStatus::Active, at(3))
+        .unwrap();
+    store
+        .ingest(
+            BindingScope {
+                generation: new.generation,
+                ..main
+            },
+            IncomingEvent {
+                source: "source",
+                group_key: Some("thread"),
+                ..event(Some("context-new-generation"), None)
+            },
+            at(4),
+        )
+        .unwrap();
+    let old = store.read_context("alice", 6, 50, 50).unwrap();
+    assert_eq!(context_positions(&old), [1, 5, 6, 8, 9]);
+    assert_eq!((old.before, old.after), (Uncertain, Uncertain));
+}
+
+#[test]
+fn context_reports_pruned_prefix_and_uncertain_history_without_mutation() {
+    use ContextBoundary::{More, NaturalEnd, RetentionTruncated, Uncertain};
+
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let scope = bind_with(
+        &mut store,
+        "alice",
+        "mcp-fixture",
+        BindingKind::McpSubscription,
+        NotifyPolicy::Coalesced,
+    );
+    let possible_prefix = "界".repeat(MCP_GROUP_KEY_MAX_CHARS);
+    let fixtures = [
+        Some("other-thread"),
+        Some("thread"),
+        Some("thread"),
+        None,
+        Some(" "),
+        Some(possible_prefix.as_str()),
+        Some(possible_prefix.as_str()),
+    ];
+    let ids = (0..fixtures.len())
+        .map(|index| format!("context-{index}"))
+        .collect::<Vec<_>>();
+    let events = fixtures
+        .into_iter()
+        .zip(&ids)
+        .map(|(group_key, id)| IncomingEvent {
+            source: "mcp:fixture",
+            group_key,
+            ..event(Some(id.as_str()), None)
+        })
+        .collect::<Vec<_>>();
+    store
+        .ingest_poll_page(scope, &events, Some("resume"), false, at(1))
+        .unwrap();
+    // The deleted entry is from a different thread; a floor is not proof of
+    // lost conversation entries, only proof of missing inbox history.
+    store.ack_through("alice", 1, at(2)).unwrap();
+    store.prune_retained(at(3), TimeDelta::zero()).unwrap();
+    let status = store.agent_status("alice").unwrap();
+    let binding = store.get_binding("alice", "mcp-fixture").unwrap().unwrap();
+    assert_eq!(binding.remote_checkpoint.as_deref(), Some("resume"));
+    let full = store.read_context("alice", 3, 10, 10).unwrap();
+    assert_eq!(context_positions(&full), [2, 3]);
+    assert_eq!(full.retained_floor_position, 1);
+    assert_eq!((full.before, full.after), (RetentionTruncated, NaturalEnd));
+    let short = store.read_context("alice", 3, 0, 0).unwrap();
+    assert_eq!(short.before, More);
+    assert_eq!(short.retained_floor_position, 1);
+    for position in 4..=7 {
+        let alone = store.read_context("alice", position, 10, 10).unwrap();
+        assert_eq!(context_positions(&alone), [position]);
+        assert_eq!(alone.scope, ContextScope::AnchorOnlyNoReliableKey);
+        assert_eq!((alone.before, alone.after), (Uncertain, Uncertain));
+    }
+    assert!(matches!(
+        store.read_context("alice", 1, 10, 10),
+        Err(InboxError::EntryNotFound)
+    ));
+    assert_eq!(store.read_context("alice", 3, 10, 10).unwrap(), full);
+    assert_eq!(store.agent_status("alice").unwrap(), status);
+    assert_eq!(
+        store.get_binding("alice", "mcp-fixture").unwrap(),
+        Some(binding)
+    );
+
+    store
+        .ingest_poll_page(scope, &[], Some("after-gap"), true, at(4))
+        .unwrap();
+    assert_eq!(
+        store.read_context("alice", 3, 10, 10).unwrap().after,
+        Uncertain
+    );
 }
 
 fn inserted(receipt: Receipt) -> EntryRef {

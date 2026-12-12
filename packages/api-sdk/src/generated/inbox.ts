@@ -61,6 +61,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/agents/{agent_id}/inbox/context": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read an anchored inbox context window
+         * @description Reads the anchor and nearest preceding and following entries in the same recorded conversation, in ascending position order. This does not acknowledge entries. A missing or expired anchor returns 404.
+         */
+        get: operations["getInboxContext"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/agents/{agent_id}/inbox/ack": {
         parameters: {
             query?: never;
@@ -215,6 +235,49 @@ export interface components {
             wake_hold_until?: string | null;
             /** Format: date-time */
             wake_window_started_at?: string | null;
+        };
+        /** ContextWindow */
+        InboxContextWindow: {
+            after: "more" | "natural_end" | "retention_truncated" | "uncertain";
+            /** Format: uint64 */
+            anchor_position: number;
+            before: "more" | "natural_end" | "retention_truncated" | "uncertain";
+            /** @description Entry metadata in ascending position order, including the anchor once. */
+            entries: {
+                /** Format: date-time */
+                acked_at?: string | null;
+                /** Format: uint64 */
+                binding_generation: number;
+                binding_id: string;
+                entry: {
+                    entry_id: string;
+                    /** Format: uint64 */
+                    position: number;
+                };
+                event_name: string;
+                external_event_id?: string | null;
+                group_key?: string | null;
+                /** Format: date-time */
+                occurred_at: string;
+                owner_agent_id: string;
+                /** Format: uint64 */
+                payload_size: number;
+                provenance: unknown;
+                /** Format: date-time */
+                received_at: string;
+                source: string;
+                subject?: string | null;
+                summary: string;
+                /** @enum {string} */
+                wake_class: "immediate" | "windowed" | "record_only";
+            }[];
+            /**
+             * Format: uint64
+             * @description Highest position pruned for this owner, or zero. Applies even when `before` is `more`.
+             */
+            retained_floor_position: number;
+            /** @enum {string} */
+            scope: "same_conversation" | "anchor_only_no_reliable_key";
         };
         /** InboxEntryDetail */
         InboxEntryDetail: {
@@ -453,6 +516,67 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["InboxEntryDetail"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getInboxContext: {
+        parameters: {
+            query: {
+                /** @description Exact delivery position of the anchor in the target inbox. */
+                position: number;
+                /** @description Maximum number of matching entries preceding the anchor. */
+                before?: number;
+                /** @description Maximum number of matching entries following the anchor. */
+                after?: number;
+            };
+            header?: {
+                /** @description Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxContextWindow"];
+                };
+            };
+            /** @description No retained entry at this position in the authorized inbox. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             /** @description Client error JSON response. */

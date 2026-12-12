@@ -1,7 +1,8 @@
 use crate::{
     date, opt_date, parse_column, stamp, AgentStatus, BindingHealth, BindingKind, BindingStatus,
-    EntryDetail, EntryRef, EntrySummary, InboxEntry, InboxError, InboxPayload, InboxStore,
-    ReadPage, ReadQuery, Result, WakeClass,
+    ContextBoundary, ContextScope, ContextWindow, EntryDetail, EntryRef, EntrySummary, InboxEntry,
+    InboxError, InboxPayload, InboxStore, ReadPage, ReadQuery, Result, WakeClass,
+    MAX_CONTEXT_LIMIT, MCP_GROUP_KEY_MAX_CHARS,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -13,6 +14,78 @@ const ENTRY_COLUMNS: &str = "e.owner_agent_id, e.position, e.entry_id, e.binding
     e.acked_at";
 
 impl InboxStore {
+    /// Read one owner-scoped conversation window from a single read-only snapshot.
+    pub fn read_context(
+        &mut self,
+        owner: &str,
+        position: u64,
+        before: u64,
+        after: u64,
+    ) -> Result<ContextWindow> {
+        if before > MAX_CONTEXT_LIMIT || after > MAX_CONTEXT_LIMIT {
+            return Err(InboxError::Invalid("inbox context limit out of range"));
+        }
+        let position_sql = i64::try_from(position).map_err(|_| InboxError::EntryNotFound)?;
+        let tx = self.conn.transaction()?;
+        let anchor = tx
+            .query_row(
+                &format!(
+                    "SELECT {ENTRY_COLUMNS} FROM inbox_entries e
+                     WHERE e.owner_agent_id = ?1 AND e.position = ?2"
+                ),
+                params![owner, position_sql],
+                entry_metadata,
+            )
+            .optional()?
+            .ok_or(InboxError::EntryNotFound)?;
+        let (_, retained_floor_position) = positions(&tx, owner)?;
+        let mut window = ContextWindow {
+            anchor_position: position,
+            scope: ContextScope::AnchorOnlyNoReliableKey,
+            entries: Vec::new(),
+            before: ContextBoundary::Uncertain,
+            after: ContextBoundary::Uncertain,
+            retained_floor_position,
+        };
+        if let Some(key) = reliable_group_key(&anchor) {
+            let intact_binding_history: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM inbox_bindings
+                 WHERE owner_agent_id = ?1 AND binding_id = ?2
+                   AND generation = ?3 AND gap_detected = 0)",
+                params![owner, anchor.binding_id, anchor.binding_generation],
+                |row| row.get(0),
+            )?;
+            let (mut previous, more_before) = context_side(&tx, &anchor, key, before, true)?;
+            let (next, more_after) = context_side(&tx, &anchor, key, after, false)?;
+            let end = if intact_binding_history {
+                ContextBoundary::NaturalEnd
+            } else {
+                ContextBoundary::Uncertain
+            };
+            window.scope = ContextScope::SameConversation;
+            window.before = if more_before {
+                ContextBoundary::More
+            } else if retained_floor_position > 0 {
+                ContextBoundary::RetentionTruncated
+            } else {
+                end
+            };
+            window.after = if more_after {
+                ContextBoundary::More
+            } else {
+                end
+            };
+            previous.reverse();
+            previous.push(anchor);
+            previous.extend(next);
+            window.entries = previous;
+        } else {
+            window.entries.push(anchor);
+        }
+        tx.commit()?;
+        Ok(window)
+    }
+
     /// Read the owner's total unread count and up to `limit` newest groups
     /// through the wake watermark, from the same read-only snapshot.
     pub fn read_wake_preview(
@@ -273,6 +346,51 @@ impl InboxStore {
         tx.commit()?;
         Ok(status)
     }
+}
+
+fn reliable_group_key(entry: &InboxEntry) -> Option<&str> {
+    entry.group_key.as_deref().filter(|key| {
+        !key.trim().is_empty()
+            && !(entry.source.starts_with("mcp:") && key.chars().count() >= MCP_GROUP_KEY_MAX_CHARS)
+    })
+}
+
+fn context_side(
+    conn: &Connection,
+    anchor: &InboxEntry,
+    key: &str,
+    limit: u64,
+    before: bool,
+) -> Result<(Vec<InboxEntry>, bool)> {
+    let (comparison, order) = if before { ("<", "DESC") } else { (">", "ASC") };
+    // The local binding incarnation is the source namespace even when two
+    // bindings both use the same source label (e.g. "webhook").
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {ENTRY_COLUMNS} FROM inbox_entries e
+         WHERE e.owner_agent_id = ?1 AND e.position {comparison} ?2
+           AND e.binding_id = ?3 AND e.binding_generation = ?4
+           AND e.source = ?5 AND e.group_key = ?6
+         ORDER BY e.position {order} LIMIT ?7"
+    ))?;
+    let mut entries = stmt
+        .query_map(
+            params![
+                anchor.owner_agent_id,
+                anchor.entry.position,
+                anchor.binding_id,
+                anchor.binding_generation,
+                anchor.source,
+                key,
+                limit + 1,
+            ],
+            entry_metadata,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let has_more = entries.len() as u64 > limit;
+    if has_more {
+        entries.pop();
+    }
+    Ok((entries, has_more))
 }
 
 pub(crate) fn positions(conn: &Connection, owner: &str) -> Result<(u64, u64)> {
