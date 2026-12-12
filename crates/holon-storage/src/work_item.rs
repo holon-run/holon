@@ -1,11 +1,13 @@
 //! WorkItem row persistence and revision checks.
 
 use anyhow::{Context, Result};
-use holon_domain::{WorkItemRecord, WorkItemState};
+use holon_domain::{WorkItemContinuationFrame, WorkItemRecord, WorkItemState};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction};
 
-use crate::codec::{enum_string, timestamp};
+use crate::codec::{borrowed_sql_text, enum_string, timestamp};
 use crate::RuntimeStateTransitionConflict;
+
+pub const WORK_ITEM_ID_BATCH_SIZE: usize = 128;
 
 pub enum WorkImportOutcome {
     ActualWrite,
@@ -312,7 +314,7 @@ pub fn context_work_items_by_ids_on(
     ids: &[String],
 ) -> Result<Vec<WorkItemRecord>> {
     let mut records = Vec::new();
-    for chunk in ids.chunks(128) {
+    for chunk in ids.chunks(WORK_ITEM_ID_BATCH_SIZE) {
         let placeholders = std::iter::repeat_n("?", chunk.len())
             .collect::<Vec<_>>()
             .join(",");
@@ -332,4 +334,182 @@ pub fn context_work_items_by_ids_on(
 
 pub fn decode_work_item_payload(payload: &str) -> Result<WorkItemRecord> {
     serde_json::from_str(payload).context("decoding work item payload from runtime db")
+}
+
+pub const NON_OPEN_WORK_ITEMS_SQL: &str = "SELECT payload_json
+         FROM work_items
+         WHERE agent_id = ?1 AND state != 'open'
+         ORDER BY updated_at DESC, created_at DESC, work_item_id ASC
+         LIMIT ?2";
+
+pub fn context_open_work_items_on(
+    connection: &Connection,
+    agent_id: &str,
+) -> Result<Vec<WorkItemRecord>> {
+    let mut statement = connection.prepare(
+        "SELECT payload_json
+         FROM work_items
+         WHERE agent_id = ?1 AND state = 'open'",
+    )?;
+    work_queue_records(&mut statement, [agent_id])
+}
+
+pub fn context_non_open_work_items_on(
+    connection: &Connection,
+    agent_id: &str,
+    limit: usize,
+) -> Result<Vec<WorkItemRecord>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut statement = connection.prepare(NON_OPEN_WORK_ITEMS_SQL)?;
+    work_queue_records(&mut statement, params![agent_id, limit])
+}
+
+fn work_queue_records(
+    statement: &mut rusqlite::Statement<'_>,
+    params: impl rusqlite::Params,
+) -> Result<Vec<WorkItemRecord>> {
+    let mut records = Vec::<WorkItemRecord>::new();
+    work_queue_records_into(statement, params, &mut records)?;
+    Ok(records)
+}
+
+fn work_queue_records_into(
+    statement: &mut rusqlite::Statement<'_>,
+    params: impl rusqlite::Params,
+    records: &mut Vec<WorkItemRecord>,
+) -> Result<()> {
+    let mut rows = statement.query(params)?;
+    while let Some(row) = rows.next()? {
+        let payload = borrowed_sql_text(row, 0)?;
+        crate::codec::reserve_source_vec_slot(records)?;
+        records.push(decode_work_item_payload(payload)?);
+    }
+    Ok(())
+}
+
+pub fn decode_work_item_continuation_payload(payload: &str) -> Result<WorkItemContinuationFrame> {
+    serde_json::from_str(payload).context("decoding work item continuation payload from runtime db")
+}
+
+pub fn context_active_continuations_on(
+    connection: &Connection,
+    agent_id: &str,
+) -> Result<Vec<WorkItemContinuationFrame>> {
+    let mut statement = connection.prepare(
+        "SELECT payload_json
+         FROM work_item_continuations
+         WHERE agent_id = ?1 AND state = 'active'
+         ORDER BY updated_at DESC, created_at DESC, continuation_id ASC",
+    )?;
+    let mut rows = statement.query([agent_id])?;
+    let mut records = Vec::<WorkItemContinuationFrame>::new();
+    while let Some(row) = rows.next()? {
+        crate::codec::reserve_source_vec_slot(&mut records)
+            .context("continuation slots allocation")?;
+        let payload = borrowed_sql_text(row, 0)?;
+        records.push(decode_work_item_continuation_payload(payload)?);
+    }
+    Ok(records)
+}
+
+pub fn work_item_by_id_on(
+    connection: &Connection,
+    work_item_id: &str,
+) -> Result<Option<WorkItemRecord>> {
+    connection
+        .query_row(
+            "SELECT payload_json FROM work_items WHERE work_item_id = ?1",
+            [work_item_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|payload| decode_work_item_payload(&payload))
+        .transpose()
+}
+
+pub fn latest_work_items_on(
+    connection: &Connection,
+    agent_id: &str,
+    limit: usize,
+) -> Result<Vec<WorkItemRecord>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut statement = connection.prepare(
+        "SELECT payload_json
+         FROM work_items
+         WHERE agent_id = ?1
+         ORDER BY updated_at DESC, created_at DESC, work_item_id ASC
+         LIMIT ?2",
+    )?;
+    work_queue_records(&mut statement, params![agent_id, limit])
+}
+
+pub fn nonterminal_work_items_on(
+    connection: &Connection,
+    agent_id: &str,
+) -> Result<Vec<WorkItemRecord>> {
+    let mut statement = connection.prepare(
+        "SELECT payload_json FROM work_items WHERE agent_id = ?1 AND state != 'completed'",
+    )?;
+    work_queue_records(&mut statement, [agent_id])
+}
+
+pub fn all_work_items_on(connection: &Connection) -> Result<Vec<WorkItemRecord>> {
+    let mut statement = connection.prepare(
+        "SELECT payload_json
+         FROM work_items
+         ORDER BY updated_at DESC, created_at DESC, work_item_id ASC",
+    )?;
+    let mut records = work_queue_records(&mut statement, [])?;
+    records.reverse();
+    Ok(records)
+}
+
+/// Unscoped repository lookup. Context reads use context_work_items_by_ids_on.
+pub fn append_work_items_by_ids_on(
+    connection: &Connection,
+    ids: &[impl AsRef<str>],
+    records: &mut Vec<WorkItemRecord>,
+) -> Result<()> {
+    anyhow::ensure!(
+        ids.len() <= WORK_ITEM_ID_BATCH_SIZE,
+        "work item ID batch too large"
+    );
+    if ids.is_empty() {
+        return Ok(());
+    }
+    const PREFIX: &[u8] = b"SELECT payload_json FROM work_items WHERE work_item_id IN (";
+    let mut sql = [b' '; PREFIX.len() + WORK_ITEM_ID_BATCH_SIZE * 2];
+    sql[..PREFIX.len()].copy_from_slice(PREFIX);
+    for index in 0..ids.len() {
+        sql[PREFIX.len() + index * 2] = b'?';
+        sql[PREFIX.len() + index * 2 + 1] = if index + 1 == ids.len() { b')' } else { b',' };
+    }
+    let sql = std::str::from_utf8(&sql[..PREFIX.len() + ids.len() * 2])?;
+    let mut statement = connection.prepare(sql)?;
+    work_queue_records_into(
+        &mut statement,
+        params_from_iter(ids.iter().map(AsRef::as_ref)),
+        records,
+    )
+}
+
+/// Posture ranking only needs membership, even when a frame body is unavailable.
+pub fn suspended_work_item_ids_on(connection: &Connection, agent_id: &str) -> Result<Vec<String>> {
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT suspended_work_item_id FROM work_item_continuations
+         WHERE agent_id=?1 AND state='active' ORDER BY suspended_work_item_id",
+    )?;
+    let mut rows = statement.query([agent_id])?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        crate::codec::reserve_source_vec_slot(&mut ids)?;
+        ids.push(row.get_ref(0)?.as_str()?.to_owned());
+    }
+    Ok(ids)
 }

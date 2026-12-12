@@ -2224,37 +2224,6 @@ mod tests {
     }
 
     #[test]
-    fn latest_non_open_work_items_use_agent_updated_index() -> Result<()> {
-        let (_temp_dir, db_path, lock_path) = temp_paths()?;
-        let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
-        let connection = db.connection()?;
-        let mut statement = connection.prepare(
-            "EXPLAIN QUERY PLAN
-             SELECT payload_json
-             FROM work_items
-             WHERE agent_id = 'agent-a' AND state != 'open'
-             ORDER BY updated_at DESC, created_at DESC, work_item_id ASC
-             LIMIT 128",
-        )?;
-        let query_plan = statement
-            .query_map([], |row| row.get::<_, String>(3))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        assert!(
-            query_plan
-                .iter()
-                .any(|detail| detail.contains("idx_work_items_agent_updated")),
-            "latest non-open work item query must use the agent/order index: {query_plan:?}"
-        );
-        assert!(
-            query_plan
-                .iter()
-                .all(|detail| !detail.contains("TEMP B-TREE")),
-            "latest non-open work item query must not sort the agent backlog: {query_plan:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn release_baseline_failure_rolls_back_to_published_floor() -> Result<()> {
         let (_temp_dir, db_path, lock_path) = temp_paths()?;
         {
@@ -9037,24 +9006,6 @@ CREATE TABLE storage_domains (
     }
 
     #[test]
-    fn work_item_listing_is_partitioned_by_agent() -> Result<()> {
-        let (_temp_dir, db_path, lock_path) = temp_paths()?;
-        let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
-
-        let mut first = WorkItemRecord::new("agent-a", "first", WorkItemState::Open);
-        first.id = "work-first".into();
-        let mut second = WorkItemRecord::new("agent-b", "second", WorkItemState::Open);
-        second.id = "work-second".into();
-        db.work_items().insert_new(&first)?;
-        db.work_items().insert_new(&second)?;
-
-        let agent_items = db.work_items().latest_for_agent("agent-a", 20)?;
-        assert_eq!(agent_items.len(), 1);
-        assert_eq!(agent_items[0].id, "work-first");
-        Ok(())
-    }
-
-    #[test]
     fn task_terminal_state_is_first_writer_wins_across_terminal_matrix() -> Result<()> {
         let statuses = [
             TaskStatus::Completed,
@@ -9252,38 +9203,6 @@ CREATE TABLE storage_domains (
             result_summary.expect("result summary").len(),
             TASK_PAYLOAD_STRING_LIMIT
         );
-        Ok(())
-    }
-
-    #[test]
-    fn task_active_listing_is_partitioned_by_agent_and_excludes_terminal() -> Result<()> {
-        let (_temp_dir, db_path, lock_path) = temp_paths()?;
-        let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
-
-        db.tasks().upsert(&task_record(
-            "agent-a-running",
-            "agent-a",
-            TaskStatus::Running,
-            1,
-        ))?;
-        db.tasks().upsert(&task_record(
-            "agent-a-completed",
-            "agent-a",
-            TaskStatus::Completed,
-            2,
-        ))?;
-        db.tasks().upsert(&task_record(
-            "agent-b-running",
-            "agent-b",
-            TaskStatus::Running,
-            3,
-        ))?;
-
-        let active = db.tasks().active_for_agent("agent-a", 20)?;
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].id, "agent-a-running");
-        let all_agent_a = db.tasks().latest_for_agent("agent-a", 20)?;
-        assert_eq!(all_agent_a.len(), 2);
         Ok(())
     }
 

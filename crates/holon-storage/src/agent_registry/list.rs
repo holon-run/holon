@@ -11,11 +11,12 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::codec::enum_string;
 use crate::conversation::{active_agent_identity, ConversationIdentity, ConversationReadError};
+use crate::external_trigger::decode_external_trigger_payload;
 use crate::task::{decode_task_payload, query_tasks_for_agent};
 use crate::wait::{decode_wait_condition_row, wait_condition_decode_error};
-use crate::work_item::decode_work_item_payload;
-
-use super::{decode_external_trigger_payload, decode_work_item_continuation_payload};
+use crate::work_item::{
+    context_work_item_by_id_on, decode_work_item_continuation_payload, decode_work_item_payload,
+};
 
 /// Per-agent posture derivation facts from one committed read view.
 ///
@@ -73,12 +74,12 @@ pub fn agent_tasks_snapshot(
     read_agent_record_snapshot(connection, agent_id, expected_incarnation, |view| {
         query_tasks_for_agent(
             view,
+            agent_id,
             if terminal {
-                "owner_agent_id = ?1 AND status IN ('completed', 'failed', 'cancelled', 'interrupted')"
+                RecordListStatus::Terminal
             } else {
-                "owner_agent_id = ?1 AND status IN ('queued', 'running', 'cancelling')"
+                RecordListStatus::Active
             },
-            [agent_id],
             limit,
         )
     })
@@ -91,16 +92,7 @@ pub fn agent_work_item_snapshot(
     expected_incarnation: Option<u64>,
 ) -> Result<Option<(ConversationIdentity, Option<AgentListPostureRow>)>> {
     read_agent_record_snapshot(connection, agent_id, expected_incarnation, |view| {
-        let record = view
-            .query_row(
-                "SELECT payload_json FROM work_items
-                 WHERE agent_id = ?1 AND work_item_id = ?2",
-                params![agent_id, work_item_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .map(|payload| decode_work_item_payload(&payload))
-            .transpose()?;
+        let record = context_work_item_by_id_on(view, agent_id, work_item_id)?;
         let Some(record) = record else {
             return Ok(None);
         };

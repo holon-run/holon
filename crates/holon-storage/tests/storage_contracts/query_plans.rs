@@ -204,3 +204,26 @@ fn keyset_queries_use_declared_indexes_without_temp_sorting() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn latest_non_open_work_items_use_agent_updated_index() -> Result<()> {
+    let connection = migrated_connection()?;
+    let sql = holon_storage::work_item::NON_OPEN_WORK_ITEMS_SQL;
+    let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+    let query_plan = statement
+        .query_map(params![AGENT_ID, 128], |row| row.get::<_, String>(3))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert!(
+        query_plan
+            .iter()
+            .any(|detail| detail.contains("idx_work_items_agent_updated")),
+        "latest non-open work item query must use the agent/order index: {query_plan:?}"
+    );
+    assert!(
+        query_plan
+            .iter()
+            .all(|detail| !detail.contains("TEMP B-TREE")),
+        "latest non-open work item query must not sort the agent backlog: {query_plan:?}"
+    );
+    Ok(())
+}

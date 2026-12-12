@@ -15,6 +15,7 @@ pub mod dispatch_memory;
 pub mod episode_continuity;
 pub mod evidence;
 pub mod execution;
+pub mod external_trigger;
 pub mod index_outbox;
 pub mod input_mutation_receipts;
 #[doc(hidden)]

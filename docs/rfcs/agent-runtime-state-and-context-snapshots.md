@@ -149,9 +149,13 @@ capture_context(state, resources, request, policy)
   read-only transactions without activating unloaded agents, mutating resident
   windows, or acquiring the global SQLite writer lock.
 - Cold Context acquisition uses `holon-storage` for row selection over the
-  transaction held by Runtime. Runtime owns scope proofs, admission budgets,
-  source closure assembly, and publication. Completion evidence is admitted
-  from borrowed SQLite text before it is decoded.
+  transaction held by Runtime. This includes open WorkItems, the bounded
+  non-open window, active continuations, active waits, external triggers, and
+  active tasks. Runtime checks the agent scope, filters waits against their
+  WorkItems, assembles the source closure, and owns publication. When publishing an
+  Agent list entry, Runtime requests only the suspended WorkItem IDs from
+  active continuations and only active triggers. This projection does not
+  need to decode continuation bodies.
 
 ### 4. Lightweight pre-dispatch execution fencing
 

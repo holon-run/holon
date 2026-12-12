@@ -3,7 +3,7 @@
 use std::{cmp::Reverse, fmt, sync::Arc};
 
 use anyhow::{ensure, Result};
-use rusqlite::{Connection, Transaction};
+use rusqlite::Transaction;
 
 use super::{
     input_evidence_budget::InputEvidenceBudgetLedger,
@@ -310,9 +310,7 @@ fn read_work_postures(
     state: &AgentState,
     queue: QueuePostureFacts,
 ) -> Result<(AgentPostureProjection, AgentPostureProjection)> {
-    use crate::runtime_db::repositories::{
-        context_active_waits_on, context_open_work_items_on, decode_external_trigger_payload,
-    };
+    use crate::runtime_db::repositories::{context_active_waits_on, context_open_work_items_on};
 
     let works = context_open_work_items_on(tx, &state.id)?;
     if works.is_empty() {
@@ -322,20 +320,8 @@ fn read_work_postures(
         return Ok((loaded, cold));
     }
     let waits = context_active_waits_on(tx, &state.id)?;
-    let triggers = read_records(
-        tx,
-        "SELECT payload_json FROM external_triggers WHERE target_agent_id=?1 AND status='active'
-         ORDER BY created_at DESC, external_trigger_id ASC",
-        &state.id,
-        decode_external_trigger_payload,
-    )?;
-    let suspended = read_records(
-        tx,
-        "SELECT DISTINCT suspended_work_item_id FROM work_item_continuations
-         WHERE agent_id=?1 AND state='active' ORDER BY suspended_work_item_id",
-        &state.id,
-        |id| Ok(id.to_owned()),
-    )?;
+    let triggers = holon_storage::external_trigger::active_external_triggers_on(tx, &state.id)?;
+    let suspended = holon_storage::work_item::suspended_work_item_ids_on(tx, &state.id)?;
     ensure!(
         works.iter().all(|work| work.agent_id == state.id)
             && waits.iter().all(|wait| wait.agent_id == state.id)
@@ -380,21 +366,4 @@ fn read_work_postures(
         None => derive_ranked_work_posture(state, false, &ranks, waits.iter())?,
     };
     Ok((loaded, cold))
-}
-
-fn read_records<T>(
-    connection: &Connection,
-    sql: &str,
-    id: &str,
-    decode: impl Fn(&str) -> Result<T>,
-) -> Result<Vec<T>> {
-    let mut statement = connection.prepare(sql)?;
-    let mut rows = statement.query([id])?;
-    let mut records = Vec::new();
-    while let Some(row) = rows.next()? {
-        crate::runtime_db::repositories::reserve_source_vec_slot(&mut records)?;
-        let payload = row.get_ref(0)?.as_str()?;
-        records.push(decode(payload)?);
-    }
-    Ok(records)
 }

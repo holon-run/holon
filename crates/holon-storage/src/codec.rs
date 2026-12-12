@@ -44,3 +44,11 @@ pub fn borrowed_sql_text<'a>(
         }
     })
 }
+
+pub fn reserve_source_vec_slot<T>(records: &mut Vec<T>) -> Result<()> {
+    if records.len() == records.capacity() {
+        let additional = records.capacity().max(4);
+        records.try_reserve_exact(additional)?;
+    }
+    Ok(())
+}

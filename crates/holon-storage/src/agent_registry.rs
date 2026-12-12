@@ -8,8 +8,6 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use crate::codec::timestamp;
 
 pub mod list;
-mod list_codecs;
-pub use list_codecs::{decode_external_trigger_payload, decode_work_item_continuation_payload};
 pub mod relations;
 
 /// Enforces the durable Agent identity reservation invariant inside every
