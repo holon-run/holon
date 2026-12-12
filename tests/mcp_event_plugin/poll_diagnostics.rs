@@ -6,8 +6,16 @@ use std::{fs, path::Path};
 #[tokio::test]
 async fn stdio_mcp_poll_local_errors_have_no_rpc_code() -> Result<()> {
     assert_poll_diagnostics(&[
-        ("connect-timeout", "MCP stdio connect: transport timed out"),
-        ("decode", "MCP stdio events/poll: invalid protocol response"),
+        (
+            "connect-timeout",
+            "MCP stdio connect: transport timed out",
+            "unknown",
+        ),
+        (
+            "decode",
+            "MCP stdio events/poll: invalid protocol response",
+            "unknown",
+        ),
     ])
     .await
 }
@@ -16,9 +24,9 @@ async fn stdio_mcp_poll_local_errors_have_no_rpc_code() -> Result<()> {
 async fn stdio_mcp_poll_unknown_errors_keep_only_the_rpc_code() -> Result<()> {
     let expected = "MCP stdio events/poll: JSON-RPC error -32000 (unknown cause)";
     assert_poll_diagnostics(&[
-        ("unknown", expected),
-        ("uncategorized", expected),
-        ("invalid", expected),
+        ("unknown", expected, "unknown"),
+        ("uncategorized", expected, "unknown"),
+        ("invalid", expected, "unknown"),
     ])
     .await
 }
@@ -29,16 +37,18 @@ async fn stdio_mcp_poll_known_errors_keep_only_safe_diagnostics() -> Result<()> 
         (
             "conflict",
             "MCP stdio events/poll: JSON-RPC error -32000 (Telegram getUpdates HTTP 409 conflict)",
+            "upstream_conflict",
         ),
         (
             "authentication",
             "MCP stdio events/poll: JSON-RPC error -32000 (Telegram getUpdates authentication failed)",
+            "credentials_unavailable",
         ),
     ])
     .await
 }
 
-async fn assert_poll_diagnostics(cases: &[(&str, &str)]) -> Result<()> {
+async fn assert_poll_diagnostics(cases: &[(&str, &str, &str)]) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let log_path = temp.path().join("trace.log");
     let log = fs::File::create(&log_path)?;
@@ -53,7 +63,7 @@ async fn assert_poll_diagnostics(cases: &[(&str, &str)]) -> Result<()> {
     );
     let event_name = "telegram.bot.updates";
     let mut mcp_cfg = ConnectorConfigFile::default();
-    for &(mode, _) in cases {
+    for &(mode, _, _) in cases {
         configure_fixture(&mut mcp_cfg, temp.path(), mode);
     }
 
@@ -67,7 +77,7 @@ async fn assert_poll_diagnostics(cases: &[(&str, &str)]) -> Result<()> {
     let subs_root = format!("{base}/api/control/agents/default/inbox/subscriptions");
 
     let mut summaries = Vec::new();
-    for &(mode, expected) in cases {
+    for &(mode, expected, reason) in cases {
         let added = expect_json(
             client
                 .post(&subs_root)
@@ -111,6 +121,21 @@ async fn assert_poll_diagnostics(cases: &[(&str, &str)]) -> Result<()> {
         assert!(output.status.success(), "CLI status failed ({mode})");
         let body: Value = serde_json::from_slice(&output.stdout)?;
         assert_eq!(body["subscription"]["status"], "degraded", "{mode}");
+        let diagnosis = expect_json(
+            client
+                .get(format!("{subs_root}/{id}"))
+                .query(&[("view", "diagnosis")])
+                .bearer_auth(CONTROL_TOKEN)
+                .send()
+                .await?,
+            StatusCode::OK,
+        )
+        .await?;
+        assert_safe(&diagnosis.to_string(), "diagnosis response");
+        assert_eq!(
+            diagnosis["subscription"]["diagnosis"]["reason_code"], reason,
+            "diagnosis reason ({mode})"
+        );
         summaries.push((mode, expected, persisted, body));
     }
 
