@@ -8,6 +8,8 @@ order: 109
 
 本指南说明操作者如何在 Holon 中注册 OpenAPI、GraphQL 或 JSON-RPC 服务，同步其 schema，将操作绑定到 Agent，并通过 runtime 宿主调用这些操作。
 
+也可在 Web GUI 的**设置 → 模型与能力 → 连接器**中创建 OpenAPI、GraphQL 与 JSON-RPC 连接器并管理其绑定（见 [Web GUI 设置](use-web-gui.md#设置)）。下文的 CLI 步骤仍适用于无头或脚本化环境。
+
 ## 适用场景
 
 当外部 API 已提供 OpenAPI 规范、支持 introspection 的 GraphQL 端点或 OpenRPC 文档时，可以使用基于 schema 的 HTTP 连接器：
