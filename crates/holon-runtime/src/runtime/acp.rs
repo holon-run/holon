@@ -1325,6 +1325,66 @@ fn acp_assistant_round_entry(
     }
 }
 
+const ACP_TOOL_SUMMARY_MAX_CHARS: usize = 200;
+const ACP_TOOL_PAYLOAD_MAX_BYTES: usize = 16 * 1024;
+const ACP_TOOL_PAYLOAD_PREVIEW_CHARS: usize = 4000;
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for ch in text.chars().take(max_chars) {
+        out.push(ch);
+    }
+    out
+}
+
+fn acp_tool_name(kind: Option<&str>) -> String {
+    match kind {
+        Some(
+            kind @ ("read" | "edit" | "delete" | "move" | "search" | "execute" | "think" | "fetch"
+            | "switch_mode"),
+        ) => format!("ACP tool ({kind})"),
+        _ => "ACP tool".to_string(),
+    }
+}
+
+fn acp_tool_payload_name(extra: &Map<String, Value>) -> Option<String> {
+    extra
+        .get("toolName")
+        .or_else(|| extra.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| truncate_chars(name, ACP_TOOL_SUMMARY_MAX_CHARS))
+}
+
+fn acp_tool_summary(
+    title: Option<&str>,
+    payload_name: Option<&str>,
+    fallback_tool_name: &str,
+) -> String {
+    title
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(|title| truncate_chars(title, ACP_TOOL_SUMMARY_MAX_CHARS))
+        .or_else(|| payload_name.map(|name| truncate_chars(name, ACP_TOOL_SUMMARY_MAX_CHARS)))
+        .unwrap_or_else(|| fallback_tool_name.to_string())
+}
+
+fn bound_acp_tool_payload(value: &Value) -> Value {
+    let serialized = match serde_json::to_string(value) {
+        Ok(serialized) => serialized,
+        Err(_) => return Value::Null,
+    };
+    if serialized.len() <= ACP_TOOL_PAYLOAD_MAX_BYTES {
+        return value.clone();
+    }
+    json!({
+        "truncated": true,
+        "original_bytes": serialized.len(),
+        "preview": truncate_chars(&serialized, ACP_TOOL_PAYLOAD_PREVIEW_CHARS),
+    })
+}
+
 /// Live activity uses the same transcript and tool sources as the conversation
 /// feed. The assistant row becomes the settled round; the tool rows are only
 /// observations, never Holon dispatches.
@@ -1360,7 +1420,7 @@ impl AcpLiveProgress {
         turn: &AcpTurnMetadata,
         update: &SessionUpdate,
     ) -> Result<bool> {
-        let (call_id, kind, status) = match update {
+        let (call_id, kind, status, title, payload_name, raw_input, raw_output) = match update {
             SessionUpdate::AgentMessageChunk { content } => {
                 if let Some(text) = content.as_text() {
                     // Bound live writes to the conversation preview; settled
@@ -1390,48 +1450,96 @@ impl AcpLiveProgress {
                         .as_ref()
                         .unwrap_or(&ToolCallStatus::Pending),
                 ),
+                tool_call.title.as_deref(),
+                acp_tool_payload_name(&tool_call.extra),
+                tool_call.raw_input.as_ref(),
+                tool_call.raw_output.as_ref().or(tool_call.content.as_ref()),
             ),
             SessionUpdate::ToolCallUpdate { tool_call_update } => (
                 &tool_call_update.tool_call_id,
                 tool_call_update.kind.as_deref(),
                 tool_call_update.status.as_ref(),
+                tool_call_update.title.as_deref(),
+                acp_tool_payload_name(&tool_call_update.extra),
+                tool_call_update.raw_input.as_ref(),
+                tool_call_update
+                    .raw_output
+                    .as_ref()
+                    .or(tool_call_update.content.as_ref()),
             ),
             _ => return Ok(false),
         };
         let status = match status {
             Some(ToolCallStatus::Pending | ToolCallStatus::InProgress) => {
                 // Pending is reserved for native external-command attempts.
-                ToolExecutionStatus::Deferred
+                Some(ToolExecutionStatus::Deferred)
             }
-            Some(ToolCallStatus::Completed) => ToolExecutionStatus::Success,
-            Some(ToolCallStatus::Failed) => ToolExecutionStatus::Error,
-            Some(ToolCallStatus::Unknown) | None => return Ok(false),
+            Some(ToolCallStatus::Completed) => Some(ToolExecutionStatus::Success),
+            Some(ToolCallStatus::Failed) => Some(ToolExecutionStatus::Error),
+            Some(ToolCallStatus::Unknown) | None => None,
         };
         if call_id.is_empty() {
             return Ok(false);
         }
         let now = runtime.now();
         if let Some(record) = self.tools.get_mut(call_id) {
-            if record.status == status
-                || (status == ToolExecutionStatus::Deferred && record.completed_at.is_some())
+            if matches!(status, Some(ToolExecutionStatus::Deferred))
+                && record.completed_at.is_some()
             {
                 return Ok(false);
             }
-            record.status = status;
-            record.completed_at = Some(now);
+            let mut changed = false;
+            if let Some(next_status) = status {
+                if record.status != next_status {
+                    record.status = next_status;
+                    if record.status != ToolExecutionStatus::Deferred {
+                        record.completed_at = Some(now);
+                        record.duration_ms = now
+                            .signed_duration_since(record.created_at)
+                            .num_milliseconds()
+                            .max(0) as u64;
+                    }
+                    changed = true;
+                }
+            }
+            if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
+                let next_summary = truncate_chars(title, ACP_TOOL_SUMMARY_MAX_CHARS);
+                if record.summary != next_summary {
+                    record.summary = next_summary;
+                    changed = true;
+                }
+            } else if let Some(name) = payload_name.as_deref() {
+                if record.summary == record.tool_name && record.summary != name {
+                    record.summary = name.to_string();
+                    changed = true;
+                }
+            }
+            if let Some(input) = raw_input {
+                let bounded = bound_acp_tool_payload(input);
+                if record.input != bounded {
+                    record.input = bounded;
+                    changed = true;
+                }
+            }
+            if let Some(output) = raw_output {
+                let bounded = bound_acp_tool_payload(output);
+                if record.output != bounded {
+                    record.output = bounded;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return Ok(false);
+            }
             runtime.persist_tool_execution_evidence(record).await?;
             return Ok(true);
         }
 
-        // Free-form titles and payloads can contain commands, arguments or
-        // results. Only a recognized kind enters the public activity.
-        let tool_name = match kind {
-            Some(
-                kind @ ("read" | "edit" | "delete" | "move" | "search" | "execute" | "think"
-                | "fetch" | "switch_mode"),
-            ) => format!("ACP tool ({kind})"),
-            _ => "ACP tool".to_string(),
+        let Some(status) = status else {
+            return Ok(false);
         };
+        let tool_name = acp_tool_name(kind);
+        let summary = acp_tool_summary(title, payload_name.as_deref(), &tool_name);
         let record = ToolExecutionRecord {
             id: crate::ids::tool_execution_id(),
             agent_id: self.assistant.agent_id.clone(),
@@ -1444,9 +1552,11 @@ impl AcpLiveProgress {
             duration_ms: 0,
             authority_class: AuthorityClass::ExternalEvidence,
             status,
-            input: Value::Null,
-            output: Value::Null,
-            summary: "Tool observed via ACP".into(),
+            input: raw_input.map(bound_acp_tool_payload).unwrap_or(Value::Null),
+            output: raw_output
+                .map(bound_acp_tool_payload)
+                .unwrap_or(Value::Null),
+            summary,
             call_binding: None,
             invocation_surface: Some("acp".into()),
         };
@@ -4319,6 +4429,8 @@ mod acp_driver_tests {
         assert_eq!(started.summary, "ACP tool (execute) · deferred");
         let turn_id = active();
 
+        // Advance wall clock briefly so terminal duration_ms is observably non-zero.
+        tokio::time::sleep(Duration::from_millis(15)).await;
         gates.finish_tool.notify_one();
         let (completed, tool_checkpoint) = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -4393,9 +4505,126 @@ mod acp_driver_tests {
             })
             .collect();
         assert_eq!(tools, [&completed]);
-        assert!(!serde_json::to_string(&detail).unwrap().contains("PRIVATE_"));
+        assert!(!serde_json::to_string(&detail)
+            .unwrap()
+            .contains("PRIVATE_THOUGHT"));
+        assert!(!briefs[0].text.contains("PRIVATE_THOUGHT"));
+
+        let persisted_tools = runtime
+            .runtime_db()
+            .evidence()
+            .tool_executions_for_turn("default", &turn_id)
+            .unwrap();
+        assert_eq!(persisted_tools.len(), 1);
+        assert_eq!(persisted_tools[0].summary, "PRIVATE_TITLE");
+        assert_eq!(persisted_tools[0].input, json!({"secret": "PRIVATE_INPUT"}));
+        assert_eq!(
+            persisted_tools[0].output,
+            json!({"secret": "PRIVATE_OUTPUT"})
+        );
+        assert!(
+            persisted_tools[0].duration_ms > 0,
+            "terminal ACP tool execution must compute duration_ms"
+        );
         runtime.control(ControlAction::Stop).await.unwrap();
         runner.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_live_progress_falls_back_to_tool_name_and_bounds_large_payloads() {
+        let (_home, _workspace, runtime) = acp_continuity_runtime();
+        let turn = AcpTurnMetadata::resolve(Some("turn-acp-tools"), 1, None, None, None).unwrap();
+        let mut live = AcpLiveProgress::new("default", "sess-tools", &turn);
+
+        // 1. Missing title with explicit payload toolName falls back to toolName,
+        // and oversized rawInput is bounded rather than dropped or overflowing.
+        let large_text = "x".repeat(ACP_TOOL_PAYLOAD_MAX_BYTES + 2048);
+        let mut extra = Map::new();
+        extra.insert("toolName".into(), json!("read_file"));
+        assert!(live
+            .record(
+                &runtime,
+                &turn,
+                &SessionUpdate::ToolCall {
+                    tool_call: ToolCall {
+                        tool_call_id: "call-1".into(),
+                        title: Some("   ".into()),
+                        kind: Some("read".into()),
+                        status: Some(ToolCallStatus::InProgress),
+                        raw_input: Some(json!({ "blob": large_text })),
+                        extra,
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap());
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(live
+            .record(
+                &runtime,
+                &turn,
+                &SessionUpdate::ToolCallUpdate {
+                    tool_call_update: ToolCallUpdate {
+                        tool_call_id: "call-1".into(),
+                        title: Some("Read README.md".into()),
+                        status: Some(ToolCallStatus::Completed),
+                        content: Some(json!({ "lines": 42 })),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap());
+
+        // 2. Missing both title and payload toolName falls back to `ACP tool (<kind>)`.
+        assert!(live
+            .record(
+                &runtime,
+                &turn,
+                &SessionUpdate::ToolCall {
+                    tool_call: ToolCall {
+                        tool_call_id: "call-2".into(),
+                        title: None,
+                        kind: Some("execute".into()),
+                        status: Some(ToolCallStatus::Completed),
+                        raw_input: Some(json!({ "cmd": "ls" })),
+                        raw_output: Some(json!({ "stdout": "ok" })),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap());
+
+        let persisted = runtime
+            .runtime_db()
+            .evidence()
+            .tool_executions_for_turn("default", &turn.turn_id)
+            .unwrap();
+        assert_eq!(persisted.len(), 2);
+
+        let first = persisted
+            .iter()
+            .find(|record| record.tool_name == "ACP tool (read)")
+            .expect("read tool");
+        assert_eq!(first.summary, "Read README.md");
+        assert_eq!(first.input["truncated"], json!(true));
+        assert!(
+            first.input["original_bytes"].as_u64().unwrap() > ACP_TOOL_PAYLOAD_MAX_BYTES as u64
+        );
+        assert_eq!(first.output, json!({ "lines": 42 }));
+        assert!(first.duration_ms > 0);
+
+        let second = persisted
+            .iter()
+            .find(|record| record.tool_name == "ACP tool (execute)")
+            .expect("execute tool");
+        assert_eq!(second.summary, "ACP tool (execute)");
+        assert_ne!(second.summary, "Tool observed via ACP");
+        assert_eq!(second.input, json!({ "cmd": "ls" }));
+        assert_eq!(second.output, json!({ "stdout": "ok" }));
     }
 
     async fn turn(runtime: &RuntimeHandle, execution: &EffectiveExecution, prompt: &str) -> String {
