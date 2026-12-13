@@ -1,4 +1,45 @@
 use super::*;
+use crate::types::AgentLifecycleAttachment;
+
+/// Pure evaluation of persistent-independent eligibility from pre-fetched
+/// canonical `LifecycleAttachment` and `Durability` axes (falling back to
+/// legacy `ownership()` / `durability` when canonical rows are absent).
+pub(crate) fn is_persistent_independent_from_axes(
+    identity: &AgentIdentityRecord,
+    attachment: Option<AgentLifecycleAttachment>,
+    durability: Option<AgentCanonicalDurability>,
+) -> bool {
+    let attachment = attachment.unwrap_or_else(|| match identity.ownership() {
+        AgentOwnership::SelfOwned => AgentLifecycleAttachment::Independent,
+        AgentOwnership::ParentSupervised => AgentLifecycleAttachment::SupervisionAttached,
+    });
+    if attachment != AgentLifecycleAttachment::Independent {
+        return false;
+    }
+    let durability = durability.unwrap_or_else(|| match identity.durability {
+        Some(AgentDurability::Ephemeral) => AgentCanonicalDurability::Ephemeral,
+        Some(AgentDurability::Persistent) | None => AgentCanonicalDurability::Persistent,
+    });
+    durability != AgentCanonicalDurability::Ephemeral
+}
+
+/// Shared canonical check for persistent independent agents (#5183):
+/// fetches only `LifecycleAttachment` and `Durability` in one SQLite query,
+/// with legacy `ownership()` / `durability` fallback when canonical rows are absent.
+pub(crate) fn is_persistent_independent_identity(
+    runtime_db: Option<&crate::runtime_db::RuntimeDb>,
+    identity: &AgentIdentityRecord,
+) -> Result<bool> {
+    let (attachment, durability) = match runtime_db {
+        Some(db) => db
+            .agent_canonical_relations()
+            .latest_attachment_and_durability(&identity.agent_id)?,
+        None => (None, None),
+    };
+    Ok(is_persistent_independent_from_axes(
+        identity, attachment, durability,
+    ))
+}
 
 impl RuntimeHost {
     pub(super) fn active_agent_identity(
@@ -58,12 +99,28 @@ impl RuntimeHost {
         self.active_agent_identity(agent_id)
     }
 
+    /// Whether this identity is a persistent independent agent according to
+    /// canonical `LifecycleAttachment` and `Durability` (falling back to
+    /// legacy `ownership` / `durability` when canonical rows are absent).
+    ///
+    /// Replaces legacy `AgentVisibility::Public` gates across host queries,
+    /// indexing, and default-agent fallback (#5183).
+    pub(crate) fn is_persistent_independent_agent(
+        &self,
+        identity: &AgentIdentityRecord,
+    ) -> Result<bool> {
+        is_persistent_independent_identity(Some(self.runtime_db()), identity)
+    }
+
     pub(super) fn public_agent_identity(
         &self,
         agent_id: &str,
     ) -> std::result::Result<AgentIdentityRecord, PublicAgentError> {
         let identity = self.active_agent_identity(agent_id)?;
-        if identity.visibility != AgentVisibility::Public {
+        if !self
+            .is_persistent_independent_agent(&identity)
+            .map_err(PublicAgentError::Runtime)?
+        {
             return Err(PublicAgentError::Private {
                 agent_id: agent_id.to_string(),
             });
@@ -719,8 +776,9 @@ impl RuntimeHost {
             .ok_or_else(|| PublicAgentError::NotFound {
                 agent_id: agent_id.to_string(),
             })?;
-        if identity.visibility != AgentVisibility::Public
-            || identity.ownership() != AgentOwnership::SelfOwned
+        if !self
+            .is_persistent_independent_agent(&identity)
+            .map_err(PublicAgentError::Runtime)?
         {
             return Err(PublicAgentError::Private {
                 agent_id: agent_id.to_string(),

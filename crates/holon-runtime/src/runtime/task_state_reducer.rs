@@ -3536,7 +3536,7 @@ mod tests {
                     task_id: terminal.id.clone(),
                 },
             requested_by: "parent_task_terminal".into(),
-            cascade_private_children: false,
+            cascade_supervised_children: false,
         };
 
         assert!(!runtime

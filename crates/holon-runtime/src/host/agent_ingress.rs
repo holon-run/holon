@@ -196,7 +196,7 @@ impl RuntimeHost {
                 )
                 .into());
             }
-            let runtime = if identity.visibility == AgentVisibility::Public {
+            let runtime = if self.is_persistent_independent_agent(&identity)? {
                 self.get_active_agent_for_message_ingress(
                     agent_id,
                     RuntimeActivationReason::ExternalIngress,

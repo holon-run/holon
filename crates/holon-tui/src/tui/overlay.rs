@@ -68,7 +68,7 @@ pub(super) enum OverlayState {
     },
     DeleteConfirm {
         agent_id: String,
-        cascade_private_children: bool,
+        cascade_supervised_children: bool,
     },
 }
 
@@ -176,8 +176,8 @@ pub(super) fn draw_overlay(frame: &mut Frame<'_>, app: &TuiApp) {
         OverlayState::HelpView { scroll } => draw_help_overlay(frame, *scroll),
         OverlayState::DeleteConfirm {
             agent_id,
-            cascade_private_children,
-        } => draw_delete_confirm_overlay(frame, app, agent_id, *cascade_private_children),
+            cascade_supervised_children,
+        } => draw_delete_confirm_overlay(frame, app, agent_id, *cascade_supervised_children),
     }
 }
 
@@ -1025,13 +1025,13 @@ fn draw_delete_confirm_overlay(
     frame: &mut Frame<'_>,
     app: &TuiApp,
     agent_id: &str,
-    cascade_private_children: bool,
+    cascade_supervised_children: bool,
 ) {
     let popup = centered_rect(70, 40, frame.area());
     frame.render_widget(Clear, popup);
 
-    let cascade_note = if cascade_private_children {
-        "  (cascade private children)"
+    let cascade_note = if cascade_supervised_children {
+        "  (cascade supervised children)"
     } else {
         ""
     };

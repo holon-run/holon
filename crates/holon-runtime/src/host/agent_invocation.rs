@@ -406,7 +406,6 @@ impl RuntimeHost {
         anyhow::ensure!(
             identity.status == AgentRegistryStatus::Active
                 && identity.kind == AgentKind::Child
-                && identity.visibility == AgentVisibility::Private
                 && identity.ownership() == AgentOwnership::ParentSupervised
                 && identity.parent_agent_id.as_deref() == Some(task.agent_id.as_str())
                 && identity.delegated_from_task_id.as_deref() == Some(task.id.as_str())

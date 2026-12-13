@@ -13,7 +13,7 @@ use crate::{
     runtime_db::{RuntimeDb, RuntimeDbLock, RuntimeDbRetryableError},
     startup::StartupObservation,
     storage::AppStorage,
-    types::{AgentRegistryStatus, AgentVisibility, RuntimeFailureSummary},
+    types::{AgentRegistryStatus, RuntimeFailureSummary},
 };
 
 use super::{RuntimeServiceHandle, RuntimeStatusResponse};
@@ -201,14 +201,21 @@ fn latest_public_runtime_failure(config: &AppConfig) -> Result<Option<RuntimeFai
         RuntimeDb::open_and_migrate(config.runtime_db_path(), config.runtime_db_lock_path())?;
     let host_storage = AppStorage::new_global(config.home_dir.join("host"), runtime_db.clone())?;
     let mut latest = None;
+    let axes = runtime_db
+        .agent_canonical_relations()
+        .active_attachment_and_durability_map()?;
     for identity in host_storage
         .latest_agent_identities()?
         .into_iter()
-        .filter(|record| {
-            record.status == AgentRegistryStatus::Active
-                && record.visibility == AgentVisibility::Public
-        })
+        .filter(|record| record.status == AgentRegistryStatus::Active)
     {
+        let (attachment, durability) = axes
+            .get(&identity.agent_id)
+            .copied()
+            .unwrap_or((None, None));
+        if !crate::host::is_persistent_independent_from_axes(&identity, attachment, durability) {
+            continue;
+        }
         let storage = AppStorage::new_for_agent(
             config.agent_root_dir().join(&identity.agent_id),
             identity.agent_id.clone(),

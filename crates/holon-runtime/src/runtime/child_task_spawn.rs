@@ -568,7 +568,7 @@ impl RuntimeHandle {
                         Some(detail),
                         &message,
                     );
-                    let deletion=child.as_ref().filter(|_|spawn.lifecycle==AgentLifecycleDisposition::DeleteOnTerminal).map(|id|AgentDeletionRequest{agent_id:id.clone(),admission:crate::runtime_db::repositories::AgentDeletionAdmission::TerminalEphemeralChild{parent_agent_id:spawn.task.agent_id.clone(),task_id:spawn.task.id.clone()},requested_by:"parent_task_spawn_failed".into(),cascade_private_children:false});
+                    let deletion=child.as_ref().filter(|_|spawn.lifecycle==AgentLifecycleDisposition::DeleteOnTerminal).map(|id|AgentDeletionRequest{agent_id:id.clone(),admission:crate::runtime_db::repositories::AgentDeletionAdmission::TerminalEphemeralChild{parent_agent_id:spawn.task.agent_id.clone(),task_id:spawn.task.id.clone()},requested_by:"parent_task_spawn_failed".into(),cascade_supervised_children:false});
                     // Enqueue can have committed its Queue ACK before returning
                     // a publication error. Keep the exact artifact in the Task
                     // and Result, but do not acquire cleanup authority without

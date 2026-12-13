@@ -33,23 +33,35 @@ fn seed(db: &RuntimeDb, hot_history: usize) -> Result<()> {
 }
 
 fn seed_rows(connection: &Connection, hot_history: usize) -> Result<()> {
-    for (id, visibility, status) in [
-        ("hot", "public", "active"),
-        ("small", "public", "active"),
-        ("empty", "public", "active"),
-        ("hidden", "private", "active"),
-        ("deleted", "public", "deleted"),
+    for (id, ownership, status) in [
+        ("hot", "self_owned", "active"),
+        ("small", "self_owned", "active"),
+        ("empty", "self_owned", "active"),
+        ("hidden", "parent_supervised", "active"),
+        ("deleted", "self_owned", "deleted"),
     ] {
         let mut identity = AgentIdentityRecord::new(
             id,
-            AgentKind::Named,
-            if visibility == "private" {
+            if ownership == "parent_supervised" {
+                AgentKind::Child
+            } else {
+                AgentKind::Named
+            },
+            if ownership == "parent_supervised" {
                 AgentVisibility::Private
             } else {
                 AgentVisibility::Public
             },
-            AgentOwnership::SelfOwned,
-            AgentProfilePreset::PublicNamed,
+            if ownership == "parent_supervised" {
+                AgentOwnership::ParentSupervised
+            } else {
+                AgentOwnership::SelfOwned
+            },
+            if ownership == "parent_supervised" {
+                AgentProfilePreset::PrivateChild
+            } else {
+                AgentProfilePreset::PublicNamed
+            },
             None,
             None,
         );
@@ -63,10 +75,25 @@ fn seed_rows(connection: &Connection, hot_history: usize) -> Result<()> {
             "INSERT INTO agent_identities
                  (agent_id, kind, visibility, ownership, profile_preset, status,
                   created_at, updated_at, archived_at, payload_json)
-                 VALUES (?1, 'named', ?2, 'self_owned', 'public_named', ?3, ?4, ?4, ?5, ?6)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9)",
             params![
                 id,
-                visibility,
+                if ownership == "parent_supervised" {
+                    "child"
+                } else {
+                    "named"
+                },
+                if ownership == "parent_supervised" {
+                    "private"
+                } else {
+                    "public"
+                },
+                ownership,
+                if ownership == "parent_supervised" {
+                    "private_child"
+                } else {
+                    "public_named"
+                },
                 status,
                 DATE,
                 identity.deleted_at.map(|_| DATE),

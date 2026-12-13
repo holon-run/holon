@@ -269,7 +269,10 @@ holon agent delete reviewer --yes
 > for the compatibility and removal criteria.
 
 `holon agent delete` permanently removes an agent and its associated data.
-Pass `--cascade-private-children` to also remove its private child agents,
+Pass `--cascade-supervised-children` (legacy alias `--cascade-private-children`)
+to also remove attached supervised child agents (`Active` or `CleanupRequired`
+supervision with `SupervisionAttached` lifecycle; independent agents are never
+cascaded even if they retain lineage),
 `--archive` to export private history and AgentHome before cleanup, and `--wait`
 to block until the deletion job completes. It requires `--yes` in
 non-interactive mode. If a deletion job stops in `needs_attention`, run
@@ -281,12 +284,12 @@ idempotency behavior as the `DeleteAgent` tool. If the target's current
 incarnation does not match `N` (for example, when the agent was deleted and
 recreated with a new incarnation), the delete is rejected instead of removing
 the newer incarnation. `--expected-incarnation` cannot be combined with
-`--cascade-private-children` or `--archive`; the CLI rejects the combination
-before sending any control-plane request. The shared path accepts only private
-parent-supervised child agents, so passing `--expected-incarnation` for a public
-self-owned agent or any other ineligible agent fails with
-`agent_delete_forbidden` ("safe cleanup only applies to private parent-supervised
-child agents"). When all three flags are omitted, the CLI detects private
+`--cascade-supervised-children` or `--archive`; the CLI rejects the combination
+before sending any control-plane request. The shared path accepts only
+parent-supervised child agents, so passing `--expected-incarnation` for an
+independent agent or any other ineligible agent fails with
+`agent_delete_forbidden` ("safe cleanup only applies to parent-supervised
+child agents"). When all three flags are omitted, the CLI detects
 parent-supervised child agents automatically and routes them through the shared
 path with their current incarnation; other agents keep the operator delete path.
 Shared-admission failures are returned as errors and never fall back silently to

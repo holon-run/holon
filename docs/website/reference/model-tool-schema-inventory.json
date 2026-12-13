@@ -1129,7 +1129,8 @@
                   "minimum": 0.0,
                   "type": "integer"
                 },
-                "cascade_private_children": {
+                "cascade_supervised_children": {
+                  "default": false,
                   "type": "boolean"
                 },
                 "completed_at": {
@@ -1291,7 +1292,6 @@
                 "phase",
                 "requested_by",
                 "expected_identity_revision",
-                "cascade_private_children",
                 "attempts",
                 "created_at",
                 "updated_at"

@@ -136,7 +136,7 @@ fn operator_delete(f: &Fixture, at: chrono::DateTime<Utc>) -> Result<()> {
                     identity.revision,
                 ),
                 requested_by: "operator".into(),
-                cascade_private_children: false,
+                cascade_supervised_children: false,
             },
             "original-result-deletion",
             at,

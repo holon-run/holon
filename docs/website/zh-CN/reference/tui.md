@@ -79,7 +79,7 @@ TUI 用键盘操作。在底部的提示词区域输入消息，按 `Enter` 发�
 | `/agent create <name>` | 创建新 Agent |
 | `/agent start [id]` | 启动 Agent |
 | `/agent stop [id]` | 停止 Agent |
-| `/agent delete [id]` | 删除 Agent（可加 `--cascade-private-children`） |
+| `/agent delete [id]` | 删除 Agent（可加 `--cascade-supervised-children`，兼容别名 `--cascade-private-children`） |
 | `/model` | 为选中的 Agent 打开模型选择器 |
 | `/state` | 打开 Agent 状态浮层 |
 | `/abort` | 中止当前 Agent 运行 |

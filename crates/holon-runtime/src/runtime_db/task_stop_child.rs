@@ -145,7 +145,6 @@ fn read_original_child_identity_tx(
         identity.agent_id == target.scope.agent_id
             && identity.incarnation == target.scope.identity_incarnation
             && identity.kind == AgentKind::Child
-            && identity.visibility == AgentVisibility::Private
             && identity.ownership == Some(AgentOwnership::ParentSupervised)
             && identity.parent_agent_id.as_deref() == Some(target.parent_agent_id.as_str())
             && identity.delegated_from_task_id.as_deref() == Some(target.creation_task_id.as_str()),

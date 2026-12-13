@@ -27,7 +27,8 @@ pub const CONVERSATION_READ_VERIFIED: &str = "conversation_read_verified";
 pub const ROSTER_SNAPSHOT_VERIFIED: &str = "roster_snapshot_verified";
 pub const PROJECTION_SNAPSHOT_VERIFIED: &str = "projection_snapshot_verified";
 pub const EVENT_PROJECTION_EFFECT_VERIFIER_VERSION: i64 = 1;
-const AGENT_ROSTER_IDENTITIES_SQL: &str = "SELECT i.agent_id,
+const AGENT_ROSTER_IDENTITIES_SQL: &str = concat!(
+    "SELECT i.agent_id,
             i.payload_json,
             COALESCE(sequences.last_value, 0),
             COALESCE(watermarks.oldest_retained_seq, 0)
@@ -37,18 +38,26 @@ const AGENT_ROSTER_IDENTITIES_SQL: &str = "SELECT i.agent_id,
       AND sequences.scope_key = 'agent:' || i.agent_id
      LEFT JOIN audit_event_retention_watermarks watermarks
        ON watermarks.scope_key = 'agent:' || i.agent_id
-     WHERE i.status = 'active' AND i.visibility = 'public'
-     ORDER BY i.agent_id";
+     WHERE i.status = 'active'
+       AND ",
+    crate::persistent_independent_agent_sql!(),
+    "
+     ORDER BY i.agent_id"
+);
 mod roster;
 pub use roster::{AgentListRelationRow, AgentRosterAnchors, AgentRosterCandidate};
 
-const AGENT_ROSTER_STATES_SQL: &str = "SELECT s.agent_id, s.payload_json,
+const AGENT_ROSTER_STATES_SQL: &str = concat!(
+    "SELECT s.agent_id, s.payload_json,
        (SELECT COUNT(*) FROM queue_entries q
         WHERE q.agent_id = s.agent_id AND q.status IN ('queued', 'interrupted'))
      FROM agent_states s
      JOIN agent_identities i ON i.agent_id = s.agent_id
-     WHERE i.status = 'active' AND i.visibility = 'public'";
-pub const AGENT_ROSTER_LATEST_BRIEFS_SQL: &str =
+     WHERE i.status = 'active'
+       AND ",
+    crate::persistent_independent_agent_sql!()
+);
+pub const AGENT_ROSTER_LATEST_BRIEFS_SQL: &str = concat!(
     "SELECT b.agent_id, b.evidence_id, b.created_event_seq, b.created_at, b.preview
      FROM agent_identities i
      JOIN briefs b ON b.evidence_id = (
@@ -57,7 +66,10 @@ pub const AGENT_ROSTER_LATEST_BRIEFS_SQL: &str =
          ORDER BY b2.created_at DESC, b2.evidence_id DESC
          LIMIT 1
      )
-     WHERE i.status = 'active' AND i.visibility = 'public'";
+     WHERE i.status = 'active'
+       AND ",
+    crate::persistent_independent_agent_sql!()
+);
 pub const AGENT_LATEST_BRIEF_SQL: &str =
     "SELECT evidence_id, created_event_seq, created_at, preview FROM briefs
      WHERE agent_id = ?1
@@ -1328,6 +1340,8 @@ impl ObserverSync {
     fn verify_projection_snapshot_view(&self, connection: &Connection) -> Result<bool> {
         for table in [
             "agent_identities",
+            "agent_lifecycle_attachment_records",
+            "agent_durability_records",
             "agent_states",
             "queue_entries",
             "audit_events",

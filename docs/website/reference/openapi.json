@@ -287,7 +287,8 @@
                   "minimum": 0,
                   "type": "integer"
                 },
-                "cascade_private_children": {
+                "cascade_supervised_children": {
+                  "default": false,
                   "type": "boolean"
                 },
                 "completed_at": {
@@ -449,7 +450,6 @@
                 "phase",
                 "requested_by",
                 "expected_identity_revision",
-                "cascade_private_children",
                 "attempts",
                 "created_at",
                 "updated_at"
@@ -639,7 +639,8 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "cascade_private_children": {
+              "cascade_supervised_children": {
+                "default": false,
                 "type": "boolean"
               },
               "completed_at": {
@@ -801,7 +802,6 @@
               "phase",
               "requested_by",
               "expected_identity_revision",
-              "cascade_private_children",
               "attempts",
               "created_at",
               "updated_at"
@@ -957,7 +957,8 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "cascade_private_children": {
+              "cascade_supervised_children": {
+                "default": false,
                 "type": "boolean"
               },
               "completed_at": {
@@ -1119,7 +1120,6 @@
               "phase",
               "requested_by",
               "expected_identity_revision",
-              "cascade_private_children",
               "attempts",
               "created_at",
               "updated_at"
@@ -1265,7 +1265,8 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "cascade_private_children": {
+              "cascade_supervised_children": {
+                "default": false,
                 "type": "boolean"
               },
               "completed_at": {
@@ -1427,7 +1428,6 @@
               "phase",
               "requested_by",
               "expected_identity_revision",
-              "cascade_private_children",
               "attempts",
               "created_at",
               "updated_at"
@@ -2143,7 +2143,8 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "cascade_private_children": {
+              "cascade_supervised_children": {
+                "default": false,
                 "type": "boolean"
               },
               "completed_at": {
@@ -2305,7 +2306,6 @@
               "phase",
               "requested_by",
               "expected_identity_revision",
-              "cascade_private_children",
               "attempts",
               "created_at",
               "updated_at"
@@ -14409,8 +14409,9 @@
             "default": false,
             "type": "boolean"
           },
-          "cascade_private_children": {
+          "cascade_supervised_children": {
             "default": false,
+            "description": "Also delete actively supervised, supervision-attached direct children.\n Accepts legacy `cascade_private_children` as a serde alias.",
             "type": "boolean"
           },
           "expected_incarnation": {

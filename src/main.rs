@@ -8059,7 +8059,7 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
             agent_id,
             yes,
             expected_incarnation,
-            cascade_private_children,
+            cascade_supervised_children,
             archive,
             wait,
             timeout,
@@ -8071,7 +8071,7 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
                 &agent_id,
                 yes,
                 expected_incarnation,
-                cascade_private_children,
+                cascade_supervised_children,
                 archive,
                 wait,
                 timeout,
@@ -8244,7 +8244,7 @@ async fn handle_agent_delete(
     agent_id: &str,
     yes: bool,
     expected_incarnation: Option<u64>,
-    cascade_private_children: bool,
+    cascade_supervised_children: bool,
     archive: bool,
     wait: bool,
     timeout: Option<u64>,
@@ -8264,10 +8264,10 @@ async fn handle_agent_delete(
             .map(|context| context.caller_agent_id.clone()),
     )?;
 
-    if expected_incarnation.is_some() && (cascade_private_children || archive) {
+    if expected_incarnation.is_some() && (cascade_supervised_children || archive) {
         anyhow::bail!(
             "--expected-incarnation selects the shared safe cleanup admission and cannot be \
-             combined with --cascade-private-children or --archive"
+             combined with --cascade-supervised-children or --archive"
         );
     }
 
@@ -8301,7 +8301,7 @@ async fn handle_agent_delete(
     // tool entry. Admission failures surface as errors; the CLI never
     // silently falls back to the operator delete path.
     let supervised_incarnation =
-        if expected_incarnation.is_none() && !cascade_private_children && !archive {
+        if expected_incarnation.is_none() && !cascade_supervised_children && !archive {
             supervised_child_incarnation(&client, agent_id).await?
         } else {
             None
@@ -8313,7 +8313,7 @@ async fn handle_agent_delete(
         client.delete_agent_supervised(agent_id, incarnation).await
     } else {
         client
-            .delete_agent_with_archive(agent_id, cascade_private_children, archive)
+            .delete_agent_with_archive(agent_id, cascade_supervised_children, archive)
             .await
     } {
         Ok(resp) => resp,

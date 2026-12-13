@@ -113,11 +113,14 @@ pub fn create_tx(tx: &Transaction<'_>, report: &NewContentReport) -> Result<Cont
 
     let visible = tx
         .query_row(
-            "SELECT 1
-             FROM agent_identities
-             WHERE agent_id = ?1
-               AND status = 'active'
-               AND visibility = 'public'",
+            concat!(
+                "SELECT 1
+                 FROM agent_identities i
+                 WHERE i.agent_id = ?1
+                   AND i.status = 'active'
+                   AND ",
+                crate::persistent_independent_agent_sql!()
+            ),
             [&report.agent_id],
             |_| Ok(()),
         )

@@ -121,8 +121,8 @@ fn observer_reads_preserve_membership_and_mark_read_atomicity() -> Result<()> {
     let (_root, db) = fixture()?;
     db.observer_brief_read_state("user-a", "control", "agent-a")?;
     let head = append(&db, "one")?;
-    for (status, visibility) in [("active", "private_child"), ("deleted", "public")] {
-        db.transaction(|tx| { tx.execute("UPDATE agent_identities SET status = ?1, visibility = ?2 WHERE agent_id = 'agent-a'", params![status, visibility])?; Ok(()) })?;
+    for (status, ownership) in [("active", "parent_supervised"), ("deleted", "self_owned")] {
+        db.transaction(|tx| { tx.execute("UPDATE agent_identities SET status = ?1, ownership = ?2 WHERE agent_id = 'agent-a'", params![status, ownership])?; Ok(()) })?;
         assert!(db
             .observer_brief_read_states("user-a", "control")?
             .is_empty());
@@ -134,7 +134,7 @@ fn observer_reads_preserve_membership_and_mark_read_atomicity() -> Result<()> {
             .is_none());
     }
     db.transaction(|tx| {
-        tx.execute("UPDATE agent_identities SET status = 'active', visibility = 'public' WHERE agent_id = 'agent-a'", [])?;
+        tx.execute("UPDATE agent_identities SET status = 'active', ownership = 'self_owned' WHERE agent_id = 'agent-a'", [])?;
         tx.execute_batch("CREATE TRIGGER reject_cursor_update BEFORE UPDATE ON agent_brief_read_cursors BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END;")?;
         Ok(())
     })?;

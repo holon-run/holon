@@ -80,8 +80,10 @@ pub struct RenameAgentRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct DeleteAgentRequest {
-    #[serde(default)]
-    pub cascade_private_children: bool,
+    /// Also delete actively supervised, supervision-attached direct children.
+    /// Accepts legacy `cascade_private_children` as a serde alias.
+    #[serde(default, alias = "cascade_private_children")]
+    pub cascade_supervised_children: bool,
     #[serde(default)]
     pub archive: bool,
     /// Present selects the shared safe cleanup admission (#4770 rule 1):
@@ -624,4 +626,25 @@ pub struct ModelConfigMigrationReport {
     pub runtime_db_path: PathBuf,
     pub config: ModelConfigMigrationStoreReport,
     pub agent_state: ModelConfigMigrationStoreReport,
+}
+
+#[cfg(test)]
+mod delete_request_compat_tests {
+    use super::DeleteAgentRequest;
+
+    #[test]
+    fn delete_agent_request_accepts_legacy_cascade_private_children_alias() {
+        let legacy: DeleteAgentRequest =
+            serde_json::from_str(r#"{"cascade_private_children": true}"#).unwrap();
+        assert!(legacy.cascade_supervised_children);
+        assert!(!legacy.archive);
+        assert_eq!(legacy.expected_incarnation, None);
+
+        let canonical: DeleteAgentRequest =
+            serde_json::from_str(r#"{"cascade_supervised_children": true}"#).unwrap();
+        assert!(canonical.cascade_supervised_children);
+        let encoded = serde_json::to_value(&canonical).unwrap();
+        assert_eq!(encoded["cascade_supervised_children"], true);
+        assert!(encoded.get("cascade_private_children").is_none());
+    }
 }

@@ -7332,7 +7332,7 @@ CREATE TABLE storage_domains (
         assert_eq!(deleting.revision, identity.revision + 1);
         assert_eq!(first_job.mode, AgentDeletionMode::Delete);
         assert_eq!(first_job.phase, AgentDeletionPhase::Fence);
-        assert!(first_job.cascade_private_children);
+        assert!(first_job.cascade_supervised_children);
 
         let (same_identity, same_job, created) = db.agent_deletions().begin(
             "agent-delete",
@@ -9786,7 +9786,10 @@ CREATE TABLE storage_domains (
         db.agent_identities()
             .upsert(&agent_identity("member-public", 0))?;
         let mut private = agent_identity("child-private", 0);
+        private.kind = AgentKind::Child;
         private.visibility = AgentVisibility::Private;
+        private.ownership = Some(AgentOwnership::ParentSupervised);
+        private.parent_agent_id = Some("member-public".into());
         db.agent_identities().upsert(&private)?;
         let mut deleted = agent_identity("member-deleted", 0);
         deleted.status = AgentRegistryStatus::Deleted;

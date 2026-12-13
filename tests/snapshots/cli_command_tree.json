@@ -61,7 +61,7 @@
         "required": false
       },
       {
-        "long": "cascade-private-children",
+        "long": "cascade-supervised-children",
         "short": null,
         "default_value": null,
         "possible_values": [

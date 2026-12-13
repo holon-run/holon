@@ -261,21 +261,41 @@ fn agent_slash_delete_action_parses() {
         parse_agent_slash_action(&["delete".into()]).unwrap(),
         AgentSlashAction::Delete {
             agent_id: None,
-            cascade_private_children: false,
+            cascade_supervised_children: false,
         }
     );
     assert_eq!(
         parse_agent_slash_action(&["delete".into(), "agent-1".into()]).unwrap(),
         AgentSlashAction::Delete {
             agent_id: Some("agent-1".into()),
-            cascade_private_children: false,
+            cascade_supervised_children: false,
+        }
+    );
+    assert_eq!(
+        parse_agent_slash_action(&["delete".into(), "--cascade-supervised-children".into()])
+            .unwrap(),
+        AgentSlashAction::Delete {
+            agent_id: None,
+            cascade_supervised_children: true,
         }
     );
     assert_eq!(
         parse_agent_slash_action(&["delete".into(), "--cascade-private-children".into()]).unwrap(),
         AgentSlashAction::Delete {
             agent_id: None,
-            cascade_private_children: true,
+            cascade_supervised_children: true,
+        }
+    );
+    assert_eq!(
+        parse_agent_slash_action(&[
+            "delete".into(),
+            "agent-1".into(),
+            "--cascade-supervised-children".into()
+        ])
+        .unwrap(),
+        AgentSlashAction::Delete {
+            agent_id: Some("agent-1".into()),
+            cascade_supervised_children: true,
         }
     );
     assert_eq!(
@@ -287,7 +307,7 @@ fn agent_slash_delete_action_parses() {
         .unwrap(),
         AgentSlashAction::Delete {
             agent_id: Some("agent-1".into()),
-            cascade_private_children: true,
+            cascade_supervised_children: true,
         }
     );
     let err = parse_agent_slash_action(&["delete".into(), "agent-1".into(), "agent-2".into()])

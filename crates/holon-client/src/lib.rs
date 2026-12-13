@@ -942,22 +942,22 @@ impl LocalClient {
     pub async fn delete_agent(
         &self,
         agent_id: &str,
-        cascade_private_children: bool,
+        cascade_supervised_children: bool,
     ) -> Result<AgentDeletionResponse> {
-        self.delete_agent_with_archive(agent_id, cascade_private_children, false)
+        self.delete_agent_with_archive(agent_id, cascade_supervised_children, false)
             .await
     }
 
     pub async fn delete_agent_with_archive(
         &self,
         agent_id: &str,
-        cascade_private_children: bool,
+        cascade_supervised_children: bool,
         archive: bool,
     ) -> Result<AgentDeletionResponse> {
         self.delete_control_json(
             &format!("/control/agents/{agent_id}"),
             &DeleteAgentRequest {
-                cascade_private_children,
+                cascade_supervised_children,
                 archive,
                 expected_incarnation: None,
             },
@@ -976,7 +976,7 @@ impl LocalClient {
         self.delete_control_json(
             &format!("/control/agents/{agent_id}"),
             &DeleteAgentRequest {
-                cascade_private_children: false,
+                cascade_supervised_children: false,
                 archive: false,
                 expected_incarnation: Some(expected_incarnation),
             },

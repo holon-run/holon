@@ -158,7 +158,7 @@ def run_case(harness: Any, case: dict[str, Any]) -> None:
     require(
         admitted["agent_id"] == target["agent_id"]
         and admitted["requested_by"] == f"agent:{parent_id}"
-        and admitted["cascade_private_children"] is False,
+        and admitted["cascade_supervised_children"] is False,
         f"wrong deletion target or authority: {admitted}",
     )
     deadline = time.monotonic() + harness.timeout_seconds

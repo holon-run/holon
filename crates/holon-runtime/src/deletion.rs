@@ -571,7 +571,6 @@ impl RuntimeHost {
                 }
                 AgentRegistryStatus::Active => {
                     if identity.kind != AgentKind::Child
-                        || identity.visibility != AgentVisibility::Private
                         || identity.ownership() != AgentOwnership::ParentSupervised
                     {
                         continue;
@@ -1227,8 +1226,8 @@ impl RuntimeHost {
     }
 
     /// Quiesce: terminalize active tasks, cancel wait conditions and timers.
-    /// If cascade_private_children is set, drive private children through
-    /// deletion first.
+    /// If cascade_supervised_children is set, drive attached supervised
+    /// children through deletion first.
     async fn deletion_phase_quiesce(
         &self,
         agent_id: &str,
@@ -1248,9 +1247,9 @@ impl RuntimeHost {
         // Retention timers and pending wakes cannot outlive either policy.
         self.cancel_deletion_timers(agent_id, job, Utc::now())
             .await?;
-        // Cascade private children first.
-        if job.cascade_private_children {
-            self.cascade_private_children_deletion(agent_id, job)
+        // Cascade attached supervised children first.
+        if job.cascade_supervised_children {
+            self.cascade_supervised_children_deletion(agent_id, job)
                 .await?;
         }
 
@@ -2052,21 +2051,69 @@ impl RuntimeHost {
         Ok(completed_job)
     }
 
-    /// Cascade deletion to private children of the given agent.
-    async fn cascade_private_children_deletion(
+    /// Decide whether a child identity belongs to `parent_agent_id`'s cascade
+    /// deletion scope.
+    ///
+    /// Canonical relations are authoritative (#5183): only directly supervised
+    /// children in `Active | CleanupRequired` state with
+    /// `LifecycleAttachment::SupervisionAttached` are cascaded. Independent
+    /// agents are never cascaded even when they retain `Lineage` to the parent.
+    fn should_cascade_supervised_child(
+        &self,
+        parent_agent_id: &str,
+        identity: &AgentIdentityRecord,
+    ) -> Result<bool> {
+        if identity.agent_id == parent_agent_id {
+            return Ok(false);
+        }
+        if let Some(relations) = self
+            .runtime_db()
+            .agent_canonical_relations()
+            .latest(&identity.agent_id)?
+        {
+            let has_canonical_attachment = relations.sources.lifecycle_attachment
+                == Some(AgentCanonicalValueSource::Canonical);
+            let has_canonical_supervision =
+                relations.sources.supervision == Some(AgentCanonicalValueSource::Canonical);
+            if has_canonical_attachment
+                || has_canonical_supervision
+                || relations.lifecycle_attachment.is_some()
+                || relations.supervision.is_some()
+            {
+                let attached = relations.lifecycle_attachment.as_ref().is_some_and(|rec| {
+                    rec.attachment == AgentLifecycleAttachment::SupervisionAttached
+                });
+                let supervised_by_parent = relations.supervision.as_ref().is_some_and(|rec| {
+                    rec.supervisor_agent_id == parent_agent_id
+                        && matches!(
+                            rec.state,
+                            AgentSupervisionState::Active | AgentSupervisionState::CleanupRequired
+                        )
+                });
+                return Ok(attached && supervised_by_parent);
+            }
+        }
+        // Pre-migration fallback when neither canonical rows nor legacy task
+        // evidence exist: never cascade SelfOwned/Independent or Deleted
+        // identities, and never inspect AgentVisibility.
+        Ok(identity.ownership() == AgentOwnership::ParentSupervised
+            && identity.parent_agent_id.as_deref() == Some(parent_agent_id)
+            && identity.status != AgentRegistryStatus::Deleted)
+    }
+
+    /// Cascade deletion to attached supervised children of the given agent.
+    async fn cascade_supervised_children_deletion(
         &self,
         parent_agent_id: &str,
         parent_job: &AgentDeletionJob,
     ) -> Result<()> {
         let identities = self.agent_identity_records()?;
-        let children: Vec<_> = identities
-            .into_iter()
-            .filter(|id| {
-                id.visibility == AgentVisibility::Private
-                    && id.ownership() == AgentOwnership::ParentSupervised
-                    && id.parent_agent_id.as_deref() == Some(parent_agent_id)
-            })
-            .collect();
+        let mut children = Vec::new();
+        for identity in identities {
+            if self.should_cascade_supervised_child(parent_agent_id, &identity)? {
+                children.push(identity);
+            }
+        }
 
         for child in children {
             let child_id = child.agent_id.clone();
@@ -2091,7 +2138,7 @@ impl RuntimeHost {
             // child job enters unload, recursive phases or filesystem cleanup.
             Box::pin(self.execute_deletion_job(child_job))
                 .await
-                .with_context(|| format!("cascading deletion to private child {child_id}"))?;
+                .with_context(|| format!("cascading deletion to supervised child {child_id}"))?;
         }
         Ok(())
     }
@@ -3248,7 +3295,7 @@ mod tests {
             phase: AgentDeletionPhase::Index,
             requested_by: "test".into(),
             expected_identity_revision: 1,
-            cascade_private_children: false,
+            cascade_supervised_children: false,
             archive_path: None,
             attempts,
             last_error: Some("database is locked".into()),

@@ -1940,7 +1940,7 @@ pub async fn delete_agent(
         .host
         .begin_public_agent_deletion_with_archive(
             &agent_id,
-            request.cascade_private_children,
+            request.cascade_supervised_children,
             "authenticated_operator_control",
             request.archive,
         )

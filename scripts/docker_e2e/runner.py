@@ -3555,7 +3555,7 @@ def run_runtime_agent_lifecycle_case(
     deleted = harness.request(
         "DELETE",
         f"/api/control/agents/{urllib.parse.quote(agent_id, safe='')}",
-        {"cascade_private_children": False},
+        {"cascade_supervised_children": False},
     )
     write_json(harness.evidence / "runtime-agent-delete.json", deleted)
     require(

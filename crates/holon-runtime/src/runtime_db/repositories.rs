@@ -129,7 +129,7 @@ pub(crate) struct AgentDeletionRequest {
     pub agent_id: String,
     pub admission: AgentDeletionAdmission,
     pub requested_by: String,
-    pub cascade_private_children: bool,
+    pub cascade_supervised_children: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1776,7 +1776,6 @@ pub(crate) fn validate_parent_cleanup_tx(
     );
     anyhow::ensure!(
         identity.kind == AgentKind::Child
-            && identity.visibility == AgentVisibility::Private
             && identity.ownership() == AgentOwnership::ParentSupervised,
         "agent_cleanup_not_supervised_child"
     );
@@ -1856,7 +1855,6 @@ pub(crate) fn validate_control_plane_cleanup_tx(
     );
     anyhow::ensure!(
         identity.kind == AgentKind::Child
-            && identity.visibility == AgentVisibility::Private
             && identity.ownership() == AgentOwnership::ParentSupervised,
         "agent_cleanup_not_supervised_child"
     );
@@ -2042,10 +2040,9 @@ fn ensure_agent_deletion_inner_tx(
                 return Err(reject("identity is already deleted"));
             }
             if identity.kind != AgentKind::Child
-                || identity.visibility != AgentVisibility::Private
                 || identity.ownership() != AgentOwnership::ParentSupervised
             {
-                return Err(reject("identity is not a private parent-supervised child"));
+                return Err(reject("identity is not a parent-supervised child"));
             }
             let relations = canonical_relations_from_connection(tx, agent_id)?
                 .ok_or_else(|| reject("canonical relation projection is missing"))?;
@@ -2181,7 +2178,7 @@ fn ensure_agent_deletion_inner_tx(
         },
         requested_by: request.requested_by.clone(),
         expected_identity_revision,
-        cascade_private_children: request.cascade_private_children,
+        cascade_supervised_children: request.cascade_supervised_children,
         archive_path: None,
         attempts: 0,
         last_error: None,
@@ -2277,13 +2274,13 @@ impl AgentDeletionRepository<'_> {
         agent_id: &str,
         expected_identity_revision: u64,
         requested_by: &str,
-        cascade_private_children: bool,
+        cascade_supervised_children: bool,
     ) -> Result<(AgentIdentityRecord, AgentDeletionJob, bool)> {
         self.begin_with_archive(
             agent_id,
             expected_identity_revision,
             requested_by,
-            cascade_private_children,
+            cascade_supervised_children,
             None,
         )
     }
@@ -2293,7 +2290,7 @@ impl AgentDeletionRepository<'_> {
         agent_id: &str,
         expected_identity_revision: u64,
         requested_by: &str,
-        cascade_private_children: bool,
+        cascade_supervised_children: bool,
         archive_root: Option<&std::path::Path>,
     ) -> Result<(AgentIdentityRecord, AgentDeletionJob, bool)> {
         self.db.transaction(|tx| {
@@ -2303,7 +2300,7 @@ impl AgentDeletionRepository<'_> {
                     agent_id: agent_id.to_string(),
                     admission: AgentDeletionAdmission::ExpectedRevision(expected_identity_revision),
                     requested_by: requested_by.to_string(),
-                    cascade_private_children,
+                    cascade_supervised_children,
                 },
             )?;
             if let Some(root) = archive_root {
@@ -2343,7 +2340,7 @@ impl AgentDeletionRepository<'_> {
                         parent_incarnation,
                     },
                     requested_by: format!("agent:{parent_agent_id}"),
-                    cascade_private_children: false,
+                    cascade_supervised_children: false,
                 },
             )
         })
@@ -2365,7 +2362,7 @@ impl AgentDeletionRepository<'_> {
                         expected_incarnation,
                     },
                     requested_by: requested_by.to_string(),
-                    cascade_private_children: false,
+                    cascade_supervised_children: false,
                 },
             )
         })
@@ -2388,7 +2385,7 @@ impl AgentDeletionRepository<'_> {
                         task_id: task_id.to_string(),
                     },
                     requested_by: requested_by.to_string(),
-                    cascade_private_children: false,
+                    cascade_supervised_children: false,
                 },
             )
         })

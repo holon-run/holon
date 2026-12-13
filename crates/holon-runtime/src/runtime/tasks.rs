@@ -2752,7 +2752,7 @@ impl RuntimeHandle {
                         task_id: terminal_task.id.clone(),
                     },
                 requested_by: "parent_task_terminal".into(),
-                cascade_private_children: false,
+                cascade_supervised_children: false,
             });
             let outcome = self
                 .complete_observed_child_monitor(

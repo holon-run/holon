@@ -116,7 +116,7 @@ impl Fixture {
                     task_id: "task:runtime-original".into(),
                 },
                 requested_by: "runtime-task-fixture".into(),
-                cascade_private_children: false,
+                cascade_supervised_children: false,
             }),
             task_result_settlement: None,
             queue_entry: None,
@@ -618,7 +618,7 @@ async fn task_reducer_writes_typed_receipts_and_keeps_missing_child_fallback() -
             task_id: task.id.clone(),
         },
         requested_by: "runtime-task-fixture".into(),
-        cascade_private_children: false,
+        cascade_supervised_children: false,
     };
     assert!(
         !f.runtime

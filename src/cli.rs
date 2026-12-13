@@ -1835,9 +1835,9 @@ pub enum AgentCommands {
         /// parent-supervised child agents (#4845).
         #[arg(long, value_name = "N")]
         expected_incarnation: Option<u64>,
-        /// Also delete private supervised child agents
-        #[arg(long)]
-        cascade_private_children: bool,
+        /// Also delete actively supervised, supervision-attached direct children
+        #[arg(long, alias = "cascade-private-children")]
+        cascade_supervised_children: bool,
         /// Export private history and AgentHome under the server's archives directory before cleanup
         #[arg(long)]
         archive: bool,
@@ -2603,6 +2603,48 @@ mod tests {
                 panic!("expected agent delete");
             };
             assert_eq!(archive, expected);
+        }
+    }
+
+    #[test]
+    fn agent_delete_accepts_cascade_supervised_and_legacy_alias() {
+        for (args, expected) in [
+            (vec!["holon", "agent", "delete", "parent", "--yes"], false),
+            (
+                vec![
+                    "holon",
+                    "agent",
+                    "delete",
+                    "parent",
+                    "--yes",
+                    "--cascade-supervised-children",
+                ],
+                true,
+            ),
+            (
+                vec![
+                    "holon",
+                    "agent",
+                    "delete",
+                    "parent",
+                    "--yes",
+                    "--cascade-private-children",
+                ],
+                true,
+            ),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Commands::Agent {
+                command:
+                    Some(AgentCommands::Delete {
+                        cascade_supervised_children,
+                        ..
+                    }),
+            } = cli.command
+            else {
+                panic!("expected agent delete");
+            };
+            assert_eq!(cascade_supervised_children, expected);
         }
     }
 

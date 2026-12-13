@@ -525,7 +525,7 @@ Response:
 
 **`DELETE /api/control/agents/:id`** — Permanently delete agent
 
-Schedules asynchronous deletion of an agent and its data. Pass `?cascade_private_children=true` to delete private subagents. Supplying `expected_incarnation` in the request body selects the generation-fenced safe cleanup path shared with the `DeleteAgent` tool and may return an advisory `caller_supervision_warning`. Returns a deletion job handle.
+Schedules asynchronous deletion of an agent and its data. Pass `cascade_supervised_children: true` in the request body (legacy alias `cascade_private_children` is still accepted) to also delete attached supervised subagents (`Active | CleanupRequired` supervision with `SupervisionAttached` lifecycle; independent agents with lineage are never cascaded). Supplying `expected_incarnation` in the request body selects the generation-fenced safe cleanup path shared with the `DeleteAgent` tool and may return an advisory `caller_supervision_warning`. Returns a deletion job handle.
 
 **`GET /api/control/agents/:id/delete-status`** — Query deletion job status
 

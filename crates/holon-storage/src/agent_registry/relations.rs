@@ -739,6 +739,84 @@ impl AgentRelations {
         }))
     }
 
+    /// Single-query read of only the latest canonical `LifecycleAttachment`
+    /// and `Durability` axes for one agent (#5183).
+    pub fn latest_attachment_and_durability(
+        &self,
+        connection: &Connection,
+        agent_id: &str,
+    ) -> Result<(
+        Option<AgentLifecycleAttachment>,
+        Option<AgentCanonicalDurability>,
+    )> {
+        let (attachment, durability) = connection.query_row(
+            "SELECT
+               (SELECT a.attachment FROM agent_lifecycle_attachment_records a
+                WHERE a.agent_id = ?1 ORDER BY a.revision DESC LIMIT 1),
+               (SELECT d.durability FROM agent_durability_records d
+                WHERE d.agent_id = ?1 ORDER BY d.revision DESC LIMIT 1)",
+            [agent_id],
+            |row| {
+                Ok((
+                    self.relation_optional_text(row, 0)?,
+                    self.relation_optional_text(row, 1)?,
+                ))
+            },
+        )?;
+        let attachment = attachment
+            .as_deref()
+            .map(|value| decode_enum(value, "lifecycle attachment"))
+            .transpose()?;
+        let durability = durability
+            .as_deref()
+            .map(|value| decode_enum(value, "durability"))
+            .transpose()?;
+        Ok((attachment, durability))
+    }
+
+    /// Single-query batch read of canonical `LifecycleAttachment` and
+    /// `Durability` for all active identities (#5183), avoiding per-identity
+    /// full relation projections in fleet-list and indexer loops.
+    pub fn active_attachment_and_durability_map(
+        &self,
+        connection: &Connection,
+    ) -> Result<
+        std::collections::HashMap<
+            String,
+            (
+                Option<AgentLifecycleAttachment>,
+                Option<AgentCanonicalDurability>,
+            ),
+        >,
+    > {
+        let mut statement = connection.prepare(
+            "SELECT i.agent_id,
+                    (SELECT a.attachment FROM agent_lifecycle_attachment_records a
+                     WHERE a.agent_id = i.agent_id ORDER BY a.revision DESC LIMIT 1),
+                    (SELECT d.durability FROM agent_durability_records d
+                     WHERE d.agent_id = i.agent_id ORDER BY d.revision DESC LIMIT 1)
+             FROM agent_identities i
+             WHERE i.status = 'active'",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut map = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            let agent_id = self.relation_text(row, 0)?;
+            let attachment = self
+                .relation_optional_text(row, 1)?
+                .as_deref()
+                .map(|value| decode_enum(value, "lifecycle attachment"))
+                .transpose()?;
+            let durability = self
+                .relation_optional_text(row, 2)?
+                .as_deref()
+                .map(|value| decode_enum(value, "durability"))
+                .transpose()?;
+            map.insert(agent_id, (attachment, durability));
+        }
+        Ok(map)
+    }
+
     #[doc(hidden)]
     pub fn latest_message_policy(
         &self,

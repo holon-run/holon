@@ -674,30 +674,12 @@ impl AgentIdentityRecord {
             })
     }
 
-    /// Whether the operator agent-deletion surface covers this identity.
-    ///
-    /// Deletion admission and deletion-status reads must use this single
-    /// predicate: a job admitted here has to stay observable through the same
-    /// operator surface. It intentionally does not cover arbitrary private
-    /// agents, only public self-owned agents and private parent-supervised
-    /// child agents.
-    pub fn has_operator_delete_surface(&self) -> bool {
-        (self.visibility == AgentVisibility::Public
-            && self.ownership() == AgentOwnership::SelfOwned)
-            || (self.kind == AgentKind::Child
-                && self.visibility == AgentVisibility::Private
-                && self.ownership() == AgentOwnership::ParentSupervised)
-    }
-
     pub fn profile_preset(&self) -> AgentProfilePreset {
-        self.profile_preset.unwrap_or_else(|| {
-            match (self.kind, self.visibility, self.ownership()) {
-                (_, AgentVisibility::Public, AgentOwnership::SelfOwned) => {
-                    AgentProfilePreset::PublicNamed
-                }
+        self.profile_preset
+            .unwrap_or_else(|| match (self.kind, self.ownership()) {
+                (_, AgentOwnership::SelfOwned) => AgentProfilePreset::PublicNamed,
                 _ => AgentProfilePreset::PrivateChild,
-            }
-        })
+            })
     }
 }
 
@@ -830,44 +812,173 @@ impl AgentDeletionPhase {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, JsonSchema, PartialEq, Eq)]
 pub struct AgentDeletionJob {
     pub deletion_id: String,
     pub agent_id: String,
-    #[serde(default)]
+    #[schemars(default)]
     pub mode: AgentDeletionMode,
     pub status: AgentDeletionStatus,
     pub phase: AgentDeletionPhase,
     pub requested_by: String,
     pub expected_identity_revision: u64,
-    pub cascade_private_children: bool,
+    #[schemars(default)]
+    pub cascade_supervised_children: bool,
     /// Explicit user-retained export, outside the deleted AgentHome.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_path: Option<PathBuf>,
     pub attempts: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_kind: Option<AgentDeletionFailureKind>,
     /// Explicit operator input required to continue a stopped job.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_input: Option<AgentDeletionRequiredInput>,
     /// Cleanup scope recorded when an operator abandoned the job.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abandon_cleanup: Option<AgentDeletionAbandonCleanup>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_attempt_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<DateTime<Utc>>,
     /// When the residue scanner last verified the private-history purge for
     /// a Completed job (or the pipeline itself completed it under the current
     /// deletion flow). Completed jobs carrying this marker are skipped by the
     /// legacy residue scan; marker-less historical Completed jobs converge by
     /// getting the marker after one verification pass.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub residue_verified_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Serialize)]
+struct AgentDeletionJobSer<'a> {
+    deletion_id: &'a str,
+    agent_id: &'a str,
+    mode: AgentDeletionMode,
+    status: AgentDeletionStatus,
+    phase: AgentDeletionPhase,
+    requested_by: &'a str,
+    expected_identity_revision: u64,
+    cascade_supervised_children: bool,
+    /// Compatibility mirror for older clients and rollback runtimes that still
+    /// require `cascade_private_children` on deletion jobs (#5183).
+    cascade_private_children: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_path: &'a Option<PathBuf>,
+    attempts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_error: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_kind: &'a Option<AgentDeletionFailureKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required_input: &'a Option<AgentDeletionRequiredInput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    abandon_cleanup: &'a Option<AgentDeletionAbandonCleanup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_attempt_at: &'a Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    completed_at: &'a Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    residue_verified_at: &'a Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
+struct AgentDeletionJobDe {
+    deletion_id: String,
+    agent_id: String,
+    #[serde(default)]
+    mode: AgentDeletionMode,
+    status: AgentDeletionStatus,
+    phase: AgentDeletionPhase,
+    requested_by: String,
+    expected_identity_revision: u64,
+    #[serde(default)]
+    cascade_supervised_children: Option<bool>,
+    #[serde(default)]
+    cascade_private_children: Option<bool>,
+    #[serde(default)]
+    archive_path: Option<PathBuf>,
+    attempts: u32,
+    #[serde(default)]
+    last_error: Option<String>,
+    #[serde(default)]
+    failure_kind: Option<AgentDeletionFailureKind>,
+    #[serde(default)]
+    required_input: Option<AgentDeletionRequiredInput>,
+    #[serde(default)]
+    abandon_cleanup: Option<AgentDeletionAbandonCleanup>,
+    #[serde(default)]
+    next_attempt_at: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    #[serde(default)]
+    completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    residue_verified_at: Option<DateTime<Utc>>,
+}
+
+impl Serialize for AgentDeletionJob {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        AgentDeletionJobSer {
+            deletion_id: &self.deletion_id,
+            agent_id: &self.agent_id,
+            mode: self.mode,
+            status: self.status,
+            phase: self.phase,
+            requested_by: &self.requested_by,
+            expected_identity_revision: self.expected_identity_revision,
+            cascade_supervised_children: self.cascade_supervised_children,
+            cascade_private_children: self.cascade_supervised_children,
+            archive_path: &self.archive_path,
+            attempts: self.attempts,
+            last_error: &self.last_error,
+            failure_kind: &self.failure_kind,
+            required_input: &self.required_input,
+            abandon_cleanup: &self.abandon_cleanup,
+            next_attempt_at: &self.next_attempt_at,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            completed_at: &self.completed_at,
+            residue_verified_at: &self.residue_verified_at,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentDeletionJob {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = AgentDeletionJobDe::deserialize(deserializer)?;
+        let cascade_supervised_children = match (
+            raw.cascade_supervised_children,
+            raw.cascade_private_children,
+        ) {
+            (Some(supervised), Some(private)) if supervised != private => {
+                return Err(serde::de::Error::custom(
+                    "conflicting cascade_supervised_children and cascade_private_children values",
+                ));
+            }
+            (Some(value), _) | (_, Some(value)) => value,
+            (None, None) => false,
+        };
+        Ok(Self {
+            deletion_id: raw.deletion_id,
+            agent_id: raw.agent_id,
+            mode: raw.mode,
+            status: raw.status,
+            phase: raw.phase,
+            requested_by: raw.requested_by,
+            expected_identity_revision: raw.expected_identity_revision,
+            cascade_supervised_children,
+            archive_path: raw.archive_path,
+            attempts: raw.attempts,
+            last_error: raw.last_error,
+            failure_kind: raw.failure_kind,
+            required_input: raw.required_input,
+            abandon_cleanup: raw.abandon_cleanup,
+            next_attempt_at: raw.next_attempt_at,
+            created_at: raw.created_at,
+            updated_at: raw.updated_at,
+            completed_at: raw.completed_at,
+            residue_verified_at: raw.residue_verified_at,
+        })
+    }
 }
 
 impl AgentDeletionJob {
@@ -1446,5 +1557,66 @@ impl AgentListEntry {
             recent_event_count: 0,
             provider_cooldown_wait: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod deletion_job_compat_tests {
+    use super::*;
+
+    #[test]
+    fn deletion_job_deserializes_legacy_cascade_private_children_alias() {
+        let legacy_json = serde_json::json!({
+            "deletion_id": "del-legacy-1",
+            "agent_id": "parent-a",
+            "status": "pending",
+            "phase": "fence",
+            "requested_by": "operator",
+            "expected_identity_revision": 2,
+            "cascade_private_children": true,
+            "attempts": 0,
+            "created_at": "2026-09-18T00:00:00Z",
+            "updated_at": "2026-09-18T00:00:00Z"
+        });
+        let job: AgentDeletionJob = serde_json::from_value(legacy_json).unwrap();
+        assert!(job.cascade_supervised_children);
+        let reencoded = serde_json::to_value(&job).unwrap();
+        assert_eq!(reencoded["cascade_supervised_children"], true);
+        assert_eq!(reencoded["cascade_private_children"], true);
+
+        // Round-trip when both spellings are present together (dual-key JSON).
+        let round_tripped: AgentDeletionJob = serde_json::from_value(reencoded).unwrap();
+        assert_eq!(round_tripped, job);
+
+        let canonical_json = serde_json::json!({
+            "deletion_id": "del-canonical-1",
+            "agent_id": "parent-a",
+            "status": "pending",
+            "phase": "fence",
+            "requested_by": "operator",
+            "expected_identity_revision": 2,
+            "cascade_supervised_children": true,
+            "attempts": 0,
+            "created_at": "2026-09-18T00:00:00Z",
+            "updated_at": "2026-09-18T00:00:00Z"
+        });
+        let canonical_job: AgentDeletionJob = serde_json::from_value(canonical_json).unwrap();
+        assert!(canonical_job.cascade_supervised_children);
+
+        // Contradictory values fail closed.
+        let conflicting_json = serde_json::json!({
+            "deletion_id": "del-conflict-1",
+            "agent_id": "parent-a",
+            "status": "pending",
+            "phase": "fence",
+            "requested_by": "operator",
+            "expected_identity_revision": 2,
+            "cascade_supervised_children": true,
+            "cascade_private_children": false,
+            "attempts": 0,
+            "created_at": "2026-09-18T00:00:00Z",
+            "updated_at": "2026-09-18T00:00:00Z"
+        });
+        assert!(serde_json::from_value::<AgentDeletionJob>(conflicting_json).is_err());
     }
 }

@@ -176,16 +176,20 @@ fn state_for_connection(
     })
 }
 
-fn agent_is_public(connection: &Connection, agent_id: &str) -> Result<bool> {
-    let public: Option<i64> = connection
+fn agent_is_independent_active(connection: &Connection, agent_id: &str) -> Result<bool> {
+    let independent: Option<i64> = connection
         .query_row(
-            "SELECT 1 FROM agent_identities
-             WHERE agent_id = ?1 AND status = 'active' AND visibility = 'public'",
+            concat!(
+                "SELECT 1 FROM agent_identities i
+                 WHERE i.agent_id = ?1 AND i.status = 'active'
+                   AND ",
+                crate::persistent_independent_agent_sql!()
+            ),
             [agent_id],
             |row| row.get(0),
         )
         .optional()?;
-    Ok(public.is_some())
+    Ok(independent.is_some())
 }
 
 fn cursor_row_exists(
@@ -226,7 +230,7 @@ pub fn brief_read_state_fast_path(
     agent_id: &str,
 ) -> Result<BriefReadStateFastPath> {
     let visibility_scope_id = scope.resolve(transaction, principal_id)?;
-    if !agent_is_public(transaction, agent_id)? {
+    if !agent_is_independent_active(transaction, agent_id)? {
         return Ok(BriefReadStateFastPath::NotPublic);
     }
     let state = state_for_connection(
@@ -255,7 +259,7 @@ pub fn brief_read_state_pin_cursor(
     agent_id: &str,
 ) -> Result<Option<BriefReadState>> {
     let visibility_scope_id = scope.resolve(transaction, principal_id)?;
-    if !agent_is_public(transaction, agent_id)? {
+    if !agent_is_independent_active(transaction, agent_id)? {
         return Ok(None);
     }
     Ok(Some(state_for_connection(
@@ -275,7 +279,7 @@ pub fn mark_brief_read_fast_path(
     requested_cursor: u64,
 ) -> Result<MarkBriefReadFastPath> {
     let visibility_scope_id = scope.resolve(transaction, principal_id)?;
-    if !agent_is_public(transaction, agent_id)? {
+    if !agent_is_independent_active(transaction, agent_id)? {
         return Ok(MarkBriefReadFastPath::NotPublic);
     }
     let state = state_for_connection(
@@ -318,7 +322,7 @@ pub fn mark_brief_read_via_writer(
     requested_cursor: u64,
 ) -> Result<Option<MarkBriefReadResult>> {
     let visibility_scope_id = scope.resolve(transaction, principal_id)?;
-    if !agent_is_public(transaction, agent_id)? {
+    if !agent_is_independent_active(transaction, agent_id)? {
         return Ok(None);
     }
     let state = state_for_connection(
@@ -364,11 +368,14 @@ pub fn brief_read_states(
     principal_id: &str,
     visibility_scope_id: &str,
 ) -> Result<Vec<BriefReadState>> {
-    let mut statement = connection.prepare(
-        "SELECT agent_id FROM agent_identities
-         WHERE status = 'active' AND visibility = 'public'
-         ORDER BY agent_id",
-    )?;
+    let mut statement = connection.prepare(concat!(
+        "SELECT i.agent_id FROM agent_identities i
+         WHERE i.status = 'active'
+           AND ",
+        crate::persistent_independent_agent_sql!(),
+        "
+         ORDER BY i.agent_id"
+    ))?;
     let agent_ids: Vec<String> = statement
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

@@ -363,8 +363,7 @@ impl RuntimeHost {
             if identity.status != AgentRegistryStatus::Deleted {
                 anyhow::ensure!(
                     identity.kind == AgentKind::Named
-                        && identity.visibility == AgentVisibility::Public
-                        && identity.ownership() == AgentOwnership::SelfOwned,
+                        && self.is_persistent_independent_agent(&identity)?,
                     "agent {} already exists with an incompatible identity or lifecycle",
                     request.agent_id
                 );
@@ -548,12 +547,10 @@ impl RuntimeHost {
                     .expect_err("non-active identity must be fenced")));
             }
             if existing.kind != AgentKind::Named
-                || existing.visibility != AgentVisibility::Public
-                || existing.ownership() != AgentOwnership::SelfOwned
-                || existing.profile_preset() != AgentProfilePreset::PublicNamed
+                || !self.is_persistent_independent_agent(&existing)?
             {
                 return Err(anyhow!(
-                    "agent {} already exists with a different identity type; expected a public self-owned named agent",
+                    "agent {} already exists with a different identity type; expected a persistent independent named agent",
                     agent_id
                 ));
             }

@@ -90,11 +90,22 @@ fn roster_latest_brief(
 impl RuntimeHost {
     pub async fn list_agents(&self) -> Result<Vec<crate::runtime::OwnedAgentSummaryRead>> {
         let mut summaries = Vec::new();
-        let identities = self.inner.registry.agent_identity_reads(|record| {
-            record.status == AgentRegistryStatus::Active
-                && record.visibility == AgentVisibility::Public
-        })?;
+        let identities = self
+            .inner
+            .registry
+            .agent_identity_reads(|record| record.status == AgentRegistryStatus::Active)?;
+        let axes = self
+            .runtime_db()
+            .agent_canonical_relations()
+            .active_attachment_and_durability_map()?;
         for identity in identities {
+            let (attachment, durability) = axes
+                .get(&identity.agent_id)
+                .copied()
+                .unwrap_or((None, None));
+            if !is_persistent_independent_from_axes(&identity, attachment, durability) {
+                continue;
+            }
             let summary = self
                 .local_agent_summary(&identity.agent_id)
                 .await
@@ -131,21 +142,28 @@ impl RuntimeHost {
         &self,
         parent_agent_id: Option<&str>,
     ) -> Result<Vec<AgentIdentityRecord>> {
-        Ok(self
-            .agent_identity_records()?
-            .into_iter()
-            .filter(|record| {
-                record.status == AgentRegistryStatus::Active
-                    && record.visibility == AgentVisibility::Public
-                    && parent_agent_id.map_or(true, |parent| {
-                        record
-                            .lineage_parent_agent_id
-                            .as_deref()
-                            .or(record.parent_agent_id.as_deref())
-                            == Some(parent)
-                    })
-            })
-            .collect())
+        let axes = self
+            .runtime_db()
+            .agent_canonical_relations()
+            .active_attachment_and_durability_map()?;
+        let mut selected = Vec::new();
+        for record in self.agent_identity_records()? {
+            let (attachment, durability) =
+                axes.get(&record.agent_id).copied().unwrap_or((None, None));
+            if record.status == AgentRegistryStatus::Active
+                && is_persistent_independent_from_axes(&record, attachment, durability)
+                && parent_agent_id.map_or(true, |parent| {
+                    record
+                        .lineage_parent_agent_id
+                        .as_deref()
+                        .or(record.parent_agent_id.as_deref())
+                        == Some(parent)
+                })
+            {
+                selected.push(record);
+            }
+        }
+        Ok(selected)
     }
 
     #[cfg(test)]
@@ -679,10 +697,22 @@ impl RuntimeHost {
         &self,
     ) -> Result<Vec<PublicAgentActivitySnapshot>> {
         let mut snapshots = Vec::new();
-        for identity in self.agent_identity_records()?.into_iter().filter(|record| {
-            record.status == AgentRegistryStatus::Active
-                && record.visibility == AgentVisibility::Public
-        }) {
+        let axes = self
+            .runtime_db()
+            .agent_canonical_relations()
+            .active_attachment_and_durability_map()?;
+        for identity in self
+            .agent_identity_records()?
+            .into_iter()
+            .filter(|record| record.status == AgentRegistryStatus::Active)
+        {
+            let (attachment, durability) = axes
+                .get(&identity.agent_id)
+                .copied()
+                .unwrap_or((None, None));
+            if !is_persistent_independent_from_axes(&identity, attachment, durability) {
+                continue;
+            }
             if let Some(runtime) = self.try_get_loaded_runtime(&identity.agent_id).await {
                 let observation = runtime.child_agent_summary_observation().await?;
                 snapshots.push(PublicAgentActivitySnapshot {

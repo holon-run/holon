@@ -118,7 +118,7 @@ pub fn recent(
     now: DateTime<Utc>,
 ) -> Result<Vec<InboxNotification>> {
     let cutoff = (now - chrono::Duration::days(30)).to_rfc3339_opts(SecondsFormat::Nanos, true);
-    let mut stmt = conn.prepare_cached(
+    let mut stmt = conn.prepare_cached(concat!(
         "SELECT r.brief_id, r.priority, r.created_at, r.agent_id, w.work_item_id,
                 w.objective, COALESCE(b.preview, json_extract(b.payload_json, '$.text'))
          FROM operator_inbox_recent r
@@ -126,9 +126,11 @@ pub fn recent(
          LEFT JOIN work_items w ON w.work_item_id = r.work_item_id AND w.agent_id = r.agent_id
          LEFT JOIN briefs b ON b.evidence_id = r.brief_id AND b.agent_id = r.agent_id
          WHERE r.principal_id = ?1 AND r.created_at >= ?2
-           AND (i.visibility = 'public' OR ?3)
-         ORDER BY r.created_at DESC, r.brief_id LIMIT 100",
-    )?;
+           AND (",
+        crate::persistent_independent_agent_sql!(),
+        " OR ?3)
+         ORDER BY r.created_at DESC, r.brief_id LIMIT 100"
+    ))?;
     let mut rows = stmt.query(params![principal_id, cutoff, local_control])?;
     let mut items = Vec::new();
     while let Some(row) = rows.next()? {
@@ -247,7 +249,7 @@ pub fn pending(
     now: DateTime<Utc>,
     can_handle: impl Fn(Option<&MessageEnvelope>, Option<&str>) -> bool,
 ) -> Result<Vec<InboxNotification>> {
-    let mut stmt = conn.prepare_cached(
+    let mut stmt = conn.prepare_cached(concat!(
         "SELECT w.wait_condition_id, w.agent_id, w.work_item_id, w.status, w.kind, w.source,
                 w.subject_ref, w.waiting_for, w.created_at, w.updated_at, w.expires_at,
                 w.resolved_at, w.cancelled_at, w.last_turn_id, w.trigger_message_id, w.triggered_at,
@@ -267,9 +269,11 @@ pub fn pending(
           AND k.state = 'open'
          WHERE w.status = 'active' AND w.kind = 'operator' AND w.source = 'WaitFor'
            AND COALESCE(a.status, '') NOT IN ('stopped', 'paused')
-           AND (i.visibility = 'public' OR ?1)
-           AND (w.work_item_id IS NULL OR k.work_item_id IS NOT NULL)",
-    )?;
+           AND (",
+        crate::persistent_independent_agent_sql!(),
+        " OR ?1)
+           AND (w.work_item_id IS NULL OR k.work_item_id IS NOT NULL)"
+    ))?;
     let mut rows = stmt.query([local_control])?;
     let mut items = Vec::new();
     while let Some(row) = rows.next()? {
