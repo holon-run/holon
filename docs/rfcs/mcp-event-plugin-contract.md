@@ -291,12 +291,14 @@ unchanged):
     input schemas on the plugin installation.
   - `holon connector call <connector_id> <tool_name> [--arg key=value]... [--args-json <json>] [--args-stdin] [--agent <id>]` —
     executes `McpClient::call_tool` inside `RuntimeHost` using the installation's
-    bound `$HOLON_HOME/credentials.json` profile after verifying the caller's
-    grant.
+    bound `$HOLON_HOME/credentials.json` profile after verifying the target
+    agent's effective grant.
 
-Under `HOLON_CALLER_*` / `x-holon-caller-agent-id`, an agent subprocess may
-manage subscriptions and invoke plugin tools **only** for `self` and only within
-operator-bound connector instances (fail closed).
+Subscription management and tool calls follow the
+[peer control-plane contract](./agent-control-plane-model.md#peer-control-plane-access).
+When A selects B, resolve B's connector binding and grants. Reject a missing
+binding or insufficient grant even if A has its own. `HOLON_CALLER_*` and
+`x-holon-caller-agent-id` neither grant access nor restrict the target to A.
 
 #### Subscription Diagnosis and Manual Rebuild (`holon inbox sub doctor`)
 
@@ -424,14 +426,16 @@ boundaries as the CLI (`/api/control/connectors` shared routes and
   `POST /api/control/agents/:id/mcp/connectors/:connector_id/tools/call` move
   to connector-spelled paths with no compatibility aliases; retired paths fail
   closed with `404` rather than deprecating gradually.
-- **Shared writes require trusted management admission.** Instance
+- **Current shared-write admission.** Instance
   ensure/delete, enable/disable, and shared sync require a trusted Unix
   socket, a valid control token, or an authenticated session. Unauthenticated
   loopback TCP is not sufficient. Reads, per-agent bindings, and per-agent
-  sync retain generic control admission.
-- **Caller identity is audit, not authentication.** The declared caller
+  sync retain generic control admission. This describes the deployed split,
+  not a feature-level rule for new APIs. Changes to loopback trust belong
+  in common control admission.
+- **Caller declaration is audit, not authentication.** The declared caller
   (`x-holon-caller-agent-id` over HTTP) is recorded for audit and never
-  substitutes for admission or widens access.
+  substitutes for admission, widens access, or narrows it.
 - **No deferred writes while the daemon is offline.** Connector configuration
   writes commit synchronously; an unreachable daemon fails the request
   immediately instead of queueing it for replay on the next start.

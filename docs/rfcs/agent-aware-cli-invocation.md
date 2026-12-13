@@ -29,8 +29,9 @@ started without agent context retains the existing operator-mode behavior.
 
 The context is a **provenance and behavioral contract**, not a proof of
 identity. A local process can alter its environment or construct a request
-that claims to be another caller. Control authentication remains the bearer
-control token, and admission policy remains the authority boundary.
+that claims to be another caller. The [peer control-plane contract](./agent-control-plane-model.md#peer-control-plane-access)
+governs admission. A declaration can supply defaults and trace metadata;
+adding, changing, or omitting it cannot change access to an explicit target.
 
 ## Goals
 
@@ -115,7 +116,7 @@ No context token, credential, or secret is emitted by `holon context`,
 `holon commands`, stdout results, or audit projections. The context fields are
 safe-to-display identifiers and provenance claims only.
 
-Control bearer authentication is performed before mutation admission. Declared
+Control authentication is performed before mutation admission. Declared
 context is interpreted after authentication and cannot replace that check.
 
 ## CLI output and errors

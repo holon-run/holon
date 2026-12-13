@@ -489,11 +489,12 @@ wake path. None of these transitions acknowledges the entries.
 
 ### 1. `holon inbox` CLI Surface
 
-These commands return machine-readable JSON and enforce fail-closed
-`HOLON_CALLER_*` validation: an agent subprocess may access
-**only** its own inbox (`owner_agent_id == caller_agent_id`). Reading and
-acknowledging one's own inbox does not require the `ExternalTrigger`
-capability. Operators may pass `--agent <id>` (defaulting to `default_agent_id`).
+These commands return machine-readable JSON and follow the
+[peer control-plane contract](./agent-control-plane-model.md#peer-control-plane-access).
+`--agent <id>` selects the inbox owner. If omitted, use the declared agent
+in agent mode or `default_agent_id` in operator mode. Reject malformed
+`HOLON_CALLER_*` context. Reading and acknowledging the selected inbox
+does not require the `ExternalTrigger` capability.
 
 - `holon inbox status [--agent <id>]`
   Returns `head_position`, `retained_floor_position`, `unread_count`,
@@ -531,9 +532,10 @@ capability. Operators may pass `--agent <id>` (defaulting to `default_agent_id`)
 
 B2 serves `GET inbox/status`, `GET inbox/entries`, `GET inbox/entries/{entry_id}`
 and `POST inbox/ack` under `/api/control/agents/{agent_id}/`. The context window
-uses `GET inbox/context?position=<position>&before=<n>&after=<n>`. A declared
-`x-holon-caller-agent-id` narrows standard control authentication to that
-agent's inbox. GET does not acknowledge entries. The detail payload exposes
+uses `GET inbox/context?position=<position>&before=<n>&after=<n>`. The path
+selects the owner for every query and ACK. `x-holon-caller-agent-id` records
+the declared source without changing admission or owner scope.
+GET does not acknowledge entries. The detail payload exposes
 one of `payload_json`, `payload_text`, or `payload_base64`; the ACK endpoint
 can return a page from the same transaction. The ledger lives in the runtime
 state directory as `inbox.db`, independently of the runtime database. Live
@@ -604,8 +606,8 @@ entirely by `inbox.db`:
   - `holon inbox webhook revoke [--name default] [--agent <id>]`
     (`POST /api/control/agents/{agent_id}/inbox/webhooks/revoke`): revokes the
     binding and bumps generation so further deliveries fail immediately.
-  - Ambient `x-holon-caller-agent-id` / `HOLON_CALLER_*` enforces `self`-only
-    scope AND checks `allows_external_trigger_capability()` (fail closed).
+  - Enforce the selected owner's `ExternalTrigger` capability for webhook
+    management independently of any caller declaration.
 
 ### 3. Tier 2 MCP Event Plugin Wire Boundary (`SEP-3415`)
 
@@ -735,5 +737,5 @@ Tracked under `#4772`:
 | **Wake-eligible event arrives during the turn, before `WaitFor(external)` or during `awaiting_final_report`** | Both `silent` and `final` settle normally, with the `Brief` and wait committed atomically in `final`. The retained `pending_wake_hint` triggers the next `WakeHint` turn after `Idle`, even when the Inbox watermark is already discharged. The entry is readable and `acked_at` stays unchanged until explicit acknowledgement. |
 | **Wake-eligible MCP event arrives after `WaitFor(external)`** | The subscription wakes the idle agent even if the event retires the subscription; the committed entry remains readable and the agent can resume the relevant WorkItem. |
 | **Multiple WorkItems are waiting** | The `WakeHint` context shows each waiting WorkItem and its reason. No WorkItem is automatically claimed or unblocked, and `ContinueActive` does not spin. |
-| **Cross-agent isolation & `HOLON_CALLER_*` boundary** | Two bindings observing the same upstream `external_event_id` maintain independent entries and `acked_at` states; foreign-agent `read` / `ack` under `HOLON_CALLER_*` fails closed without leaking payloads. |
+| **Peer access and independent inboxes** | A and B receive the same `external_event_id`. With equivalent admission, A can read and ACK B's entry by targeting B. Only B's `acked_at` changes. An entry belonging to A cannot be read or ACKed through B's route. Repeat with B declared and no declaration. |
 | **Quota exhaustion, retention floor, or capability rotation** | Quota exhaustion backpressures intake and marks binding `degraded` without evicting unread entries; reading below `retained_floor_position` reports `gap_detected`; trigger rotation/revocation fences new receipts immediately. |
