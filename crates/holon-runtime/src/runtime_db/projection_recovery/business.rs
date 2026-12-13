@@ -150,6 +150,7 @@ pub(crate) fn persisted_business_blocker(
     Ok(conflict.then_some(CLAIM_CONFLICT))
 }
 
+#[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]
 mod tests {
     use super::*;
