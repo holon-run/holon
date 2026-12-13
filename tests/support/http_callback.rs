@@ -1,4 +1,4 @@
-// HTTP callback route integration tests.
+// HTTP callback route integration tests (deprecated /api/callbacks/wake alias routed through Event Inbox).
 
 #![allow(dead_code, unused_imports)]
 
@@ -71,14 +71,18 @@ pub async fn callback_enqueue_message_repeats_until_cancelled() -> Result<()> {
         .json(&serde_json::json!({ "status": "checks_passed" }))
         .send()
         .await?;
-    assert!(first.status().is_success());
-    let first_payload: serde_json::Value = first.json().await?;
-    assert_eq!(first_payload["delivery_mode"], "wake_hint");
-    assert_ne!(first_payload["disposition"], "enqueued");
+    assert_eq!(first.status(), reqwest::StatusCode::ACCEPTED);
     assert_eq!(
-        first_payload["external_trigger_id"].as_str(),
-        Some(capability.external_trigger_id.as_str())
+        first
+            .headers()
+            .get("deprecation")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
     );
+    let first_payload: serde_json::Value = first.json().await?;
+    assert_eq!(first_payload["ok"], true);
+    assert_eq!(first_payload["disposition"], "inserted");
+    assert!(first_payload["entry_id"].is_string());
 
     let second = client
         .post(format!("{base}{callback_path}"))
@@ -86,53 +90,19 @@ pub async fn callback_enqueue_message_repeats_until_cancelled() -> Result<()> {
         .header("content-type", "text/plain")
         .send()
         .await?;
-    assert!(second.status().is_success());
+    assert_eq!(second.status(), reqwest::StatusCode::ACCEPTED);
+    let second_payload: serde_json::Value = second.json().await?;
+    assert_eq!(second_payload["disposition"], "inserted");
 
-    let host_for_wait = host.clone();
-    let external_trigger_id_for_wait = capability.external_trigger_id.clone();
-    wait_until_async(move || {
-        let host = host_for_wait.clone();
-        let external_trigger_id = external_trigger_id_for_wait.clone();
-        async move {
-            let runtime = host.default_runtime().await?;
-            let messages = runtime.storage().read_recent_messages(20)?;
-            let descriptors = runtime.latest_external_triggers().await?;
-            Ok(messages
-                .iter()
-                .all(|message| message.kind != MessageKind::CallbackEvent)
-                && descriptors
-                    .iter()
-                    .find(|item| item.external_trigger_id == external_trigger_id)
-                    .map(|item| item.delivery_count == 2)
-                    .unwrap_or(false))
-        }
-    })
-    .await?;
+    let inbox_status = host
+        .with_inbox(|store| store.agent_status("default"))
+        .await?;
+    assert_eq!(inbox_status.unread_count, 2);
 
-    let runtime = host.default_runtime().await?;
     let messages = runtime.storage().read_recent_messages(20)?;
     assert!(messages
         .iter()
         .all(|message| message.kind != MessageKind::CallbackEvent));
-
-    let events = runtime.storage().read_recent_events(100)?;
-    let delivered = events
-        .iter()
-        .rev()
-        .find(|event| event.kind == "callback_delivered")
-        .expect("callback delivered event");
-    assert_eq!(delivered.data["origin"], "callback");
-    assert_eq!(delivered.data["delivery_surface"], "http_callback_wake");
-    assert_eq!(delivered.data["delivery_mode"], "wake_hint");
-    assert_eq!(
-        delivered.data["admission_context"],
-        "external_trigger_capability"
-    );
-    assert_eq!(delivered.data["authority_class"], "integration_signal");
-    assert_eq!(
-        delivered.data["external_trigger_id"].as_str(),
-        Some(capability.external_trigger_id.as_str())
-    );
 
     runtime
         .revoke_external_trigger(&capability.external_trigger_id)
@@ -158,6 +128,7 @@ pub async fn callback_enqueue_message_repeats_until_cancelled() -> Result<()> {
 
 pub async fn callback_wake_hint_routes_through_wake_hint() -> Result<()> {
     let (host, base, server) = spawn_server().await?;
+    host.spawn_inbox_wake_bridge();
     let runtime = host.default_runtime().await?;
     let client = reqwest::Client::new();
 
@@ -191,9 +162,16 @@ pub async fn callback_wake_hint_routes_through_wake_hint() -> Result<()> {
         }))
         .send()
         .await?;
-    assert!(response.status().is_success());
+    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+    assert_eq!(
+        response
+            .headers()
+            .get("deprecation")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
     let payload: serde_json::Value = response.json().await?;
-    assert_eq!(payload["disposition"], "triggered");
+    assert_eq!(payload["disposition"], "inserted");
 
     wait_until(|| {
         let briefs = runtime.storage().read_recent_briefs(10)?;
@@ -210,19 +188,10 @@ pub async fn callback_wake_hint_routes_through_wake_hint() -> Result<()> {
     })
     .await?;
 
-    let events = runtime.storage().read_recent_events(100)?;
-    let delivered = events
-        .iter()
-        .rev()
-        .find(|event| event.kind == "callback_delivered")
-        .expect("callback delivered event");
-    assert_eq!(delivered.data["origin"], "callback");
-    assert_eq!(delivered.data["delivery_surface"], "http_callback_wake");
-    assert_eq!(
-        delivered.data["admission_context"],
-        "external_trigger_capability"
-    );
-    assert_eq!(delivered.data["authority_class"], "integration_signal");
+    let status = host
+        .with_inbox(|store| store.agent_status("default"))
+        .await?;
+    assert_eq!(status.unread_count, 1);
 
     server.abort();
     Ok(())
@@ -230,7 +199,8 @@ pub async fn callback_wake_hint_routes_through_wake_hint() -> Result<()> {
 
 pub async fn callback_capability_routes_only_to_owning_agent() -> Result<()> {
     let (host, base, server) = spawn_server().await?;
-    let default_runtime = host.default_runtime().await?;
+    host.spawn_inbox_wake_bridge();
+    let _default_runtime = host.default_runtime().await?;
     host.create_named_agent("alpha", None).await?;
     let alpha_runtime = host.get_operator_agent("alpha").await?;
     let client = reqwest::Client::new();
@@ -264,28 +234,22 @@ pub async fn callback_capability_routes_only_to_owning_agent() -> Result<()> {
         }))
         .send()
         .await?;
-    assert!(response.status().is_success());
+    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+
+    let alpha_status = host.with_inbox(|store| store.agent_status("alpha")).await?;
+    let default_status = host
+        .with_inbox(|store| store.agent_status("default"))
+        .await?;
+    assert_eq!(alpha_status.unread_count, 1);
+    assert_eq!(default_status.unread_count, 0);
 
     wait_until(|| {
-        Ok(alpha_runtime
-            .storage()
-            .read_recent_events(100)?
+        let messages = alpha_runtime.storage().read_recent_messages(10)?;
+        Ok(messages
             .iter()
-            .any(|event| {
-                event.kind == "callback_delivered"
-                    && event.data["external_trigger_id"] == capability.external_trigger_id
-            }))
+            .any(|message| message.kind == MessageKind::SystemTick))
     })
     .await?;
-
-    assert!(!default_runtime
-        .storage()
-        .read_recent_events(100)?
-        .iter()
-        .any(|event| {
-            event.kind == "callback_delivered"
-                && event.data["external_trigger_id"] == capability.external_trigger_id
-        }));
 
     server.abort();
     Ok(())
@@ -330,8 +294,10 @@ pub async fn callback_wake_hint_rejects_stopped_public_agent_without_side_effect
     // longer valid and the callback is rejected at the token level.
     assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
 
-    let descriptors = runtime.latest_external_triggers().await?;
-    assert_eq!(descriptors[0].delivery_count, 0);
+    let status = host
+        .with_inbox(|store| store.agent_status("default"))
+        .await?;
+    assert_eq!(status.unread_count, 0);
 
     let events = runtime.storage().read_recent_events(20)?;
     assert!(!events.iter().any(|event| event.kind == "wake_requested"));
@@ -348,66 +314,86 @@ pub async fn unknown_callback_token_is_rejected() -> Result<()> {
     let client = reqwest::Client::new();
 
     let response = client
-        .post(format!("{base}/api/callbacks/enqueue/not-a-real-token"))
+        .post(format!("{base}/api/callbacks/wake/not-a-real-token"))
         .json(&serde_json::json!({ "hello": "world" }))
         .send()
         .await?;
     assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
 
-    server.abort();
-    Ok(())
-}
-
-pub async fn callback_mode_mismatch_is_rejected() -> Result<()> {
-    let (host, base, server) = spawn_server().await?;
-    let runtime = host.default_runtime().await?;
-    let capability = runtime
-        .create_external_trigger(
-            "wait for CI callback".into(),
-            "github".into(),
-            ExternalTriggerScope::Agent,
-            CallbackDeliveryMode::WakeHint,
-            None,
-            None,
-        )
-        .await?;
-    let token = callback_token(&capability.trigger_url);
-    let client = reqwest::Client::new();
-
-    let response = client
-        .post(format!("{base}/api/callbacks/enqueue/{token}"))
-        .json(&serde_json::json!({ "status": "checks_passed" }))
+    // Retired legacy routes must no longer be mounted.
+    let enqueue = client
+        .post(format!("{base}/api/callbacks/enqueue/not-a-real-token"))
+        .json(&serde_json::json!({ "hello": "world" }))
         .send()
         .await?;
-    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(enqueue.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let generic = client
+        .post(format!("{base}/api/webhooks/generic/default"))
+        .json(&serde_json::json!({ "hello": "world" }))
+        .send()
+        .await?;
+    assert_eq!(generic.status(), reqwest::StatusCode::NOT_FOUND);
 
     server.abort();
     Ok(())
 }
 
-pub async fn invalid_json_callback_body_returns_bad_request() -> Result<()> {
+pub async fn callback_wake_alias_accepts_inbox_webhook_tokens_directly() -> Result<()> {
     let (host, base, server) = spawn_server().await?;
+    host.spawn_inbox_wake_bridge();
     let runtime = host.default_runtime().await?;
-    let capability = runtime
-        .create_external_trigger(
-            "wait for CI callback".into(),
-            "github".into(),
-            ExternalTriggerScope::Agent,
-            CallbackDeliveryMode::EnqueueMessage,
-            None,
-            None,
-        )
-        .await?;
-    let callback_path = callback_path(&capability.trigger_url);
     let client = reqwest::Client::new();
 
+    let ensured: serde_json::Value = client
+        .post(format!(
+            "{base}/api/control/agents/default/inbox/webhooks/ensure"
+        ))
+        .json(&serde_json::json!({ "name": "ci-hook", "quiet_window_ms": 0 }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let webhook_url = ensured["webhook_url"]
+        .as_str()
+        .context("webhook_url missing")?;
+    let token = webhook_url
+        .rsplit('/')
+        .next()
+        .context("webhook token missing")?;
+
     let response = client
-        .post(format!("{base}{callback_path}"))
-        .header("content-type", "application/json")
-        .body("{invalid json")
+        .post(format!("{base}/api/callbacks/wake/{token}"))
+        .header("x-holon-event", "ci.finished")
+        .json(&serde_json::json!({ "conclusion": "success" }))
         .send()
         .await?;
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+    assert_eq!(
+        response
+            .headers()
+            .get("deprecation")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    let payload: serde_json::Value = response.json().await?;
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["disposition"], "inserted");
+    assert_eq!(payload["binding_id"], ensured["binding_id"]);
+
+    let status = host
+        .with_inbox(|store| store.agent_status("default"))
+        .await?;
+    assert_eq!(status.unread_count, 1);
+
+    wait_until(|| {
+        let messages = runtime.storage().read_recent_messages(10)?;
+        Ok(messages
+            .iter()
+            .any(|message| message.kind == MessageKind::SystemTick))
+    })
+    .await?;
 
     server.abort();
     Ok(())
@@ -415,6 +401,7 @@ pub async fn invalid_json_callback_body_returns_bad_request() -> Result<()> {
 
 pub async fn wake_callback_without_content_type_accepts_binary_body() -> Result<()> {
     let (host, base, server) = spawn_server().await?;
+    host.spawn_inbox_wake_bridge();
     let runtime = host.default_runtime().await?;
     let client = reqwest::Client::new();
 
@@ -444,22 +431,18 @@ pub async fn wake_callback_without_content_type_accepts_binary_body() -> Result<
         .body(vec![0_u8, 159, 255, 42])
         .send()
         .await?;
-    assert!(response.status().is_success());
+    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+
+    let status = host
+        .with_inbox(|store| store.agent_status("default"))
+        .await?;
+    assert_eq!(status.unread_count, 1);
 
     wait_until(|| {
         let messages = runtime.storage().read_recent_messages(10)?;
-        Ok(messages.iter().any(|message| {
-            message.kind == MessageKind::SystemTick
-                && message
-                    .metadata
-                    .as_ref()
-                    .and_then(|value| value.get("wake_hint"))
-                    .and_then(|value| value.get("body"))
-                    .and_then(|value| value.get("value"))
-                    .and_then(|value| value.get("body_base64"))
-                    .and_then(|value| value.as_str())
-                    .is_some()
-        }))
+        Ok(messages
+            .iter()
+            .any(|message| message.kind == MessageKind::SystemTick))
     })
     .await?;
 
@@ -510,32 +493,14 @@ pub async fn callback_enqueue_rejects_stopped_public_agent_after_restart() -> Re
         .json(&serde_json::json!({ "status": "checks_passed" }))
         .send()
         .await?;
-    assert!(first.status().is_success());
+    assert_eq!(first.status(), reqwest::StatusCode::ACCEPTED);
     let first_payload: serde_json::Value = first.json().await?;
-    assert_eq!(first_payload["delivery_mode"], "wake_hint");
-    assert!(
-        matches!(
-            first_payload["disposition"].as_str(),
-            Some("triggered" | "coalesced")
-        ),
-        "unexpected wake disposition: {}",
-        first_payload["disposition"]
-    );
+    assert_eq!(first_payload["disposition"], "inserted");
 
-    let host_for_wait = host.clone();
-    wait_until_async(move || {
-        let host = host_for_wait.clone();
-        async move {
-            let runtime = host.default_runtime().await?;
-            let descriptors = runtime.latest_external_triggers().await?;
-            Ok(descriptors
-                .first()
-                .map(|item| item.delivery_count == 1)
-                .unwrap_or(false))
-        }
-    })
-    .await
-    .context("accepted callback delivery was not recorded before Stop")?;
+    let status_before = host
+        .with_inbox(|store| store.agent_status("default"))
+        .await?;
+    assert_eq!(status_before.unread_count, 1);
 
     let runtime = host.default_runtime().await?;
     server.abort();
@@ -567,23 +532,8 @@ pub async fn callback_enqueue_rejects_stopped_public_agent_after_restart() -> Re
     let (base2, server2) = spawn_server_for_host(host2.clone()).await?;
 
     let descriptors = runtime2.latest_external_triggers().await?;
-    assert_eq!(
-        descriptors.len(),
-        1,
-        "unexpected trigger states after restart: {:?}",
-        descriptors
-            .iter()
-            .map(|item| (&item.status, item.delivery_count))
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(descriptors[0].delivery_count, 1);
+    assert_eq!(descriptors.len(), 1);
     assert_eq!(descriptors[0].status, ExternalTriggerStatus::Revoked);
-    let callback_events_before = runtime2
-        .storage()
-        .read_recent_messages(20)?
-        .into_iter()
-        .filter(|message| message.kind == MessageKind::CallbackEvent)
-        .count();
 
     let second = client
         .post(format!("{base2}{callback_path}"))
@@ -594,16 +544,10 @@ pub async fn callback_enqueue_rejects_stopped_public_agent_after_restart() -> Re
     // longer valid and the callback is rejected at the token level.
     assert_eq!(second.status(), reqwest::StatusCode::FORBIDDEN);
 
-    let descriptors = runtime2.latest_external_triggers().await?;
-    assert_eq!(descriptors[0].delivery_count, 1);
-    assert_eq!(descriptors[0].status, ExternalTriggerStatus::Revoked);
-    let callback_events_after = runtime2
-        .storage()
-        .read_recent_messages(20)?
-        .into_iter()
-        .filter(|message| message.kind == MessageKind::CallbackEvent)
-        .count();
-    assert_eq!(callback_events_after, callback_events_before);
+    let status_after = host2
+        .with_inbox(|store| store.agent_status("default"))
+        .await?;
+    assert_eq!(status_after.unread_count, 1);
 
     server2.abort();
     Ok(())

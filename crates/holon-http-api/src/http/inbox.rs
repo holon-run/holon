@@ -461,33 +461,174 @@ pub(super) async fn webhook_ingress(
         .await
         .map_err(error_response)?;
     let resolved = resolved.ok_or_else(|| forbidden("invalid webhook token"))?;
-    let webhook_name = resolved.webhook_name.clone();
-    let binding = resolved.binding.spec.clone();
-    let owner = binding.owner_agent_id.clone();
+    ingest_webhook_delivery(
+        &state,
+        &headers,
+        body,
+        limit,
+        resolved.binding.spec.owner_agent_id,
+        resolved.webhook_name,
+        resolved.binding.spec.binding_id,
+        resolved.binding.generation,
+        resolved.binding.spec.quiet_window_ms,
+        None,
+    )
+    .await
+}
+
+const LEGACY_CALLBACK_WEBHOOK_NAME: &str = "legacy-callback";
+
+/// Deprecated compatibility alias (`POST /api/callbacks/wake/{callback_token}`)
+/// that routes through the Event Inbox ledger and `inbox_wake_bridge`.
+///
+/// Resolves `inbox.db` webhook tokens first; if not found, falls back to active
+/// legacy `external_triggers` in `runtime.sqlite` and ingests into a
+/// compatibility binding (`legacy-callback`) in `inbox.db`.
+pub async fn callback_wake_alias_ingress(
+    Path(token): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<
+    (
+        StatusCode,
+        [(axum::http::header::HeaderName, &'static str); 1],
+        Json<Value>,
+    ),
+    (StatusCode, Json<Value>),
+> {
+    let lookup_token = token.clone();
+    let (resolved, limit) = state
+        .host
+        .with_inbox(move |store| {
+            Ok((
+                store.resolve_active_webhook_by_token(&lookup_token)?,
+                store.max_payload_bytes(),
+            ))
+        })
+        .await
+        .map_err(error_response)?;
+
+    let (status, json) = if let Some(resolved) = resolved {
+        ingest_webhook_delivery(
+            &state,
+            &headers,
+            body,
+            limit,
+            resolved.binding.spec.owner_agent_id,
+            resolved.webhook_name,
+            resolved.binding.spec.binding_id,
+            resolved.binding.generation,
+            resolved.binding.spec.quiet_window_ms,
+            Some(json!({ "legacy_callback_alias": true })),
+        )
+        .await?
+    } else {
+        let (locator, _incarnation) = state
+            .host
+            .resolve_external_trigger_locator(&token)
+            .map_err(error_response)?
+            .ok_or_else(|| forbidden("invalid callback token"))?;
+        if locator.delivery_mode != crate::types::CallbackDeliveryMode::WakeHint {
+            return Err(forbidden("callback delivery mode mismatch"));
+        }
+        let owner = locator.target_agent_id.clone();
+        let external_trigger_id = locator.external_trigger_id.clone();
+        drop(locator);
+
+        // Validate target agent status before creating a compatibility binding.
+        validate_webhook_target_agent(&state, &owner)?;
+
+        let ensure_owner = owner.clone();
+        let ensured = state
+            .host
+            .with_inbox(move |store| {
+                store.ensure_webhook_binding(
+                    &ensure_owner,
+                    LEGACY_CALLBACK_WEBHOOK_NAME,
+                    holon_inbox::WebhookOptions {
+                        notify_policy: holon_inbox::NotifyPolicy::Coalesced,
+                        quiet_window_ms: 0,
+                        max_hold_ms: 0,
+                        filters: Default::default(),
+                    },
+                    || capability_id("iwh"),
+                    Utc::now(),
+                )
+            })
+            .await
+            .map_err(error_response)?;
+
+        ingest_webhook_delivery(
+            &state,
+            &headers,
+            body,
+            limit,
+            owner,
+            ensured.webhook_name,
+            ensured.binding.spec.binding_id,
+            ensured.binding.generation,
+            ensured.binding.spec.quiet_window_ms,
+            Some(json!({
+                "legacy_callback_alias": true,
+                "external_trigger_id": external_trigger_id,
+            })),
+        )
+        .await?
+    };
+
+    Ok((
+        status,
+        [(
+            axum::http::header::HeaderName::from_static("deprecation"),
+            "true",
+        )],
+        json,
+    ))
+}
+
+fn validate_webhook_target_agent(
+    state: &Arc<AppState>,
+    owner: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
     // Read-only identity check: no runtime activation, no write lock.
     let status = state
         .host
-        .agent_identity_record(&owner)
+        .agent_identity_record(owner)
         .map_err(error_response)?
         .map(|record| record.status);
     match status {
-        Some(AgentRegistryStatus::Active) => {}
+        Some(AgentRegistryStatus::Active) => Ok(()),
         Some(AgentRegistryStatus::Deleting) => {
-            return Err(agent_access_error(PublicAgentError::Deleting {
-                agent_id: owner,
+            Err(agent_access_error(PublicAgentError::Deleting {
+                agent_id: owner.to_string(),
             }))
         }
-        Some(AgentRegistryStatus::Deleted) => {
-            return Err(agent_access_error(PublicAgentError::Deleted {
-                agent_id: owner,
-            }))
-        }
-        None => return Err(forbidden("invalid webhook token")),
+        Some(AgentRegistryStatus::Deleted) => Err(agent_access_error(PublicAgentError::Deleted {
+            agent_id: owner.to_string(),
+        })),
+        None => Err(forbidden("invalid webhook token")),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ingest_webhook_delivery(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    body: Body,
+    limit: u64,
+    owner: String,
+    webhook_name: String,
+    binding_id: String,
+    generation: u64,
+    quiet_window_ms: u64,
+    extra_provenance: Option<Value>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    validate_webhook_target_agent(state, &owner)?;
 
     let body = read_webhook_body(body, limit).await?;
     let external_event_id = first_header(
-        &headers,
+        headers,
         &[
             "idempotency-key",
             "webhook-id",
@@ -496,14 +637,14 @@ pub(super) async fn webhook_ingress(
         ],
     )
     .map(str::to_string);
-    let event_name = first_header(&headers, &["x-holon-event", "x-github-event"])
+    let event_name = first_header(headers, &["x-holon-event", "x-github-event"])
         .unwrap_or("webhook")
         .to_string();
-    let group_key = header_value(&headers, "x-holon-group-key").map(str::to_string);
-    let subject = header_value(&headers, "x-holon-subject").map(str::to_string);
-    let wake_class = match header_value(&headers, "x-holon-wake-class") {
+    let group_key = header_value(headers, "x-holon-group-key").map(str::to_string);
+    let subject = header_value(headers, "x-holon-subject").map(str::to_string);
+    let wake_class = match header_value(headers, "x-holon-wake-class") {
         None => {
-            if binding.quiet_window_ms > 0 {
+            if quiet_window_ms > 0 {
                 WakeClass::Windowed
             } else {
                 WakeClass::Immediate
@@ -536,14 +677,21 @@ pub(super) async fn webhook_ingress(
         "webhook {webhook_name} event {}",
         external_event_id.as_deref().unwrap_or("(no id)")
     );
-    let provenance = json!({
+    let mut provenance = json!({
         "source": "webhook",
         "webhook_name": webhook_name,
-        "binding_generation": resolved.binding.generation,
+        "binding_generation": generation,
     });
+    if let (Some(target), Some(extra)) = (
+        provenance.as_object_mut(),
+        extra_provenance.as_ref().and_then(Value::as_object),
+    ) {
+        for (k, v) in extra {
+            target.insert(k.clone(), v.clone());
+        }
+    }
     let scope_owner = owner;
-    let scope_binding_id = binding.binding_id.clone();
-    let scope_generation = resolved.binding.generation;
+    let scope_binding_id = binding_id.clone();
     let receipt = state
         .host
         .with_inbox(move |store| {
@@ -567,7 +715,7 @@ pub(super) async fn webhook_ingress(
                 BindingScope {
                     owner_agent_id: scope_owner.as_str(),
                     binding_id: scope_binding_id.as_str(),
-                    generation: scope_generation,
+                    generation,
                 },
                 event,
                 Utc::now(),
@@ -583,7 +731,7 @@ pub(super) async fn webhook_ingress(
     };
     let mut response = json!({
         "ok": true,
-        "binding_id": binding.binding_id,
+        "binding_id": binding_id,
         "disposition": disposition,
     });
     if let Some(entry) = entry {

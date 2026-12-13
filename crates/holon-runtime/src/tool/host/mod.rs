@@ -12,10 +12,8 @@ use crate::{
 pub(crate) mod advisory_decision;
 pub(crate) mod apply_patch_tool;
 pub(crate) mod attach_workspace;
-pub(crate) mod cancel_external_trigger;
 pub(crate) mod complete_work_item;
 pub(crate) mod create_agent;
-pub(crate) mod create_external_trigger;
 pub(crate) mod create_work_item;
 pub(crate) mod create_worktree;
 pub(crate) mod delete_agent;
@@ -273,12 +271,6 @@ pub(super) fn execute_builtin_tool_route<'a>(
             ),
             holon_tools::builtins::BuiltinTool::RemoveWorktree => Box::pin(
                 remove_worktree::execute(runtime, agent_id, authority_class, &call.input),
-            ),
-            holon_tools::builtins::BuiltinTool::CreateExternalTrigger => Box::pin(
-                create_external_trigger::execute(runtime, agent_id, authority_class, &call.input),
-            ),
-            holon_tools::builtins::BuiltinTool::CancelExternalTrigger => Box::pin(
-                cancel_external_trigger::execute(runtime, agent_id, authority_class, &call.input),
             ),
             holon_tools::builtins::BuiltinTool::ApplyPatchTool => Box::pin(
                 apply_patch_tool::execute(runtime, agent_id, authority_class, &call.input),

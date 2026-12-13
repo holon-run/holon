@@ -63,8 +63,7 @@ http_async_tests!(
     callback_capability_routes_only_to_owning_agent,
     callback_wake_hint_rejects_stopped_public_agent_without_side_effects,
     unknown_callback_token_is_rejected,
-    callback_mode_mismatch_is_rejected,
-    invalid_json_callback_body_returns_bad_request,
+    callback_wake_alias_accepts_inbox_webhook_tokens_directly,
     wake_callback_without_content_type_accepts_binary_body,
     callback_enqueue_rejects_stopped_public_agent_after_restart,
 );

@@ -1061,26 +1061,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/callbacks/enqueue/{callback_token}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Callback enqueue ingress
-         * @description Capability-token callback ingress for enqueue delivery. The token is a secret path segment and examples intentionally use a placeholder.
-         */
-        post: operations["callbackEnqueue"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/callbacks/wake/{callback_token}": {
         parameters: {
             query?: never;
@@ -1091,8 +1071,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Callback wake ingress
-         * @description Capability-token callback ingress for wake delivery. The token is a secret path segment and examples intentionally use a placeholder.
+         * Callback wake ingress (deprecated)
+         * @description Deprecated compatibility alias for /api/inbox/webhooks/{webhook_token}. Resolves inbox webhook tokens first and falls back to active legacy external triggers, committing events into the Event Inbox ledger and returning Deprecation: true.
          */
         post: operations["callbackWake"];
         delete?: never;
@@ -3683,26 +3663,6 @@ export interface paths {
         get: operations["defaultTranscript"];
         put?: never;
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/webhooks/generic/{agent_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Generic webhook
-         * @description Convert an arbitrary JSON webhook body into a trusted integration message.
-         */
-        post: operations["genericWebhook"];
         delete?: never;
         options?: never;
         head?: never;
@@ -14313,51 +14273,6 @@ export interface operations {
             };
         };
     };
-    callbackEnqueue: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Opaque callback capability token. This is a secret and must not be exposed in examples. */
-                callback_token: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CallbackBody"];
-            };
-        };
-        responses: {
-            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["JsonValue"];
-                };
-            };
-            /** @description Client error JSON response. */
-            "4XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Server error JSON response. */
-            "5XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
     callbackWake: {
         parameters: {
             query?: never;
@@ -20332,51 +20247,6 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
-        responses: {
-            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["JsonValue"];
-                };
-            };
-            /** @description Client error JSON response. */
-            "4XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Server error JSON response. */
-            "5XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    genericWebhook: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Agent id. */
-                agent_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["GenericJsonPayload"];
-            };
-        };
         responses: {
             /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
             200: {

@@ -41,34 +41,6 @@ use super::{
     test_config, test_config_with_paths, wait_until, ParsedSseEvent,
 };
 
-pub async fn generic_webhook_records_public_admission_fields() -> Result<()> {
-    let (host, base, server) = spawn_server().await?;
-    let runtime = host.default_runtime().await?;
-    let client = reqwest::Client::new();
-
-    let response = client
-        .post(format!("{base}/api/webhooks/generic/default"))
-        .json(&serde_json::json!({ "status": "opened" }))
-        .send()
-        .await?;
-    assert!(response.status().is_success());
-
-    wait_until(|| {
-        let messages = runtime.storage().read_recent_messages(10)?;
-        Ok(messages.iter().any(|message| {
-            message.kind == MessageKind::WebhookEvent
-                && message.delivery_surface == Some(MessageDeliverySurface::HttpWebhook)
-                && message.admission_context == Some(AdmissionContext::PublicUnauthenticated)
-                && message.authority_class == AuthorityClass::IntegrationSignal
-                && message.authority_class == AuthorityClass::IntegrationSignal
-        }))
-    })
-    .await?;
-
-    server.abort();
-    Ok(())
-}
-
 pub async fn public_channel_enqueue_rejects_stopped_agent_without_queueing() -> Result<()> {
     let (host, base, server) = spawn_server().await?;
     let runtime = host.default_runtime().await?;
@@ -114,78 +86,6 @@ pub async fn public_channel_enqueue_rejects_stopped_agent_without_queueing() -> 
     let state = runtime.storage().read_agent()?.expect("agent should exist");
     assert_eq!(state.pending, 0);
 
-    server.abort();
-    Ok(())
-}
-
-pub async fn generic_webhook_rejects_stopped_public_agent_without_queueing() -> Result<()> {
-    let (host, base, server) = spawn_server().await?;
-    let runtime = host.default_runtime().await?;
-    let client = reqwest::Client::new();
-
-    runtime.control(ControlAction::Stop).await?;
-    wait_until(|| {
-        Ok(runtime
-            .storage()
-            .read_agent()?
-            .map(|agent| agent.status == AgentStatus::Stopped)
-            .unwrap_or(false))
-    })
-    .await?;
-
-    let response = client
-        .post(format!("{base}/api/webhooks/generic/default"))
-        .json(&serde_json::json!({ "status": "opened" }))
-        .send()
-        .await?;
-    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
-    let payload: serde_json::Value = response.json().await?;
-    assert_eq!(payload["code"], "agent_stopped");
-
-    let stored = runtime.storage().read_recent_messages(10)?;
-    assert!(!stored
-        .iter()
-        .any(|message| message.kind == MessageKind::WebhookEvent));
-    let queue_entries = runtime.storage().read_recent_queue_entries(10)?;
-    assert!(queue_entries.is_empty());
-    let state = runtime.storage().read_agent()?.expect("agent should exist");
-    assert_eq!(state.pending, 0);
-
-    server.abort();
-    Ok(())
-}
-
-pub async fn generic_webhook_and_multi_agent_listing_work() -> Result<()> {
-    let (host, base, server) = spawn_server().await?;
-    let client = reqwest::Client::new();
-    host.create_named_agent("alpha", None).await?;
-
-    let response = client
-        .post(format!("{base}/api/webhooks/generic/alpha"))
-        .json(&serde_json::json!({ "event": "push", "repo": "holon" }))
-        .send()
-        .await?;
-    assert!(response.status().is_success());
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-
-    let agents = client.get(format!("{base}/api/agents/list")).send().await?;
-    let agents_json: serde_json::Value = agents.json().await?;
-    assert!(agents_json
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|item| item["identity"]["agent_id"] == "default"));
-    assert!(agents_json
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|item| item["identity"]["agent_id"] == "alpha"));
-
-    let alpha = host.get_or_create_agent("alpha").await?;
-    let briefs = alpha.recent_briefs(10).await?;
-    assert!(briefs
-        .iter()
-        .any(|brief| brief.text.contains("route result")));
     server.abort();
     Ok(())
 }
@@ -363,13 +263,18 @@ pub async fn authenticated_webhook_disposition_keeps_low_authority_and_hides_iso
     let runtime = host.default_runtime().await?;
     let router = http::router(AppState::for_tcp(host.clone()));
     let request = |authenticate, marker| -> Result<_> {
-        let mut builder = Request::post("/api/webhooks/generic/default")
-            .header("content-type", "application/json");
+        let mut builder =
+            Request::post("/api/agents/default/enqueue").header("content-type", "application/json");
         if authenticate {
             builder = builder.header("authorization", format!("Bearer {token}"));
         }
         Ok(builder.body(Body::from(
-            serde_json::json!({ "marker": marker }).to_string(),
+            serde_json::json!({
+                "kind": "webhook_event",
+                "origin": { "kind": "webhook", "source": "generic_webhook" },
+                "json": { "marker": marker }
+            })
+            .to_string(),
         ))?)
     };
     let unauthenticated = "unauthenticated-fixture-marker";
@@ -400,7 +305,7 @@ pub async fn authenticated_webhook_disposition_keeps_low_authority_and_hides_iso
         );
         assert_eq!(
             original.delivery_surface,
-            Some(MessageDeliverySurface::HttpWebhook)
+            Some(MessageDeliverySurface::HttpPublicEnqueue)
         );
         assert_eq!(original.priority, Priority::Normal);
         assert_eq!(
@@ -570,49 +475,5 @@ pub async fn authenticated_webhook_disposition_keeps_low_authority_and_hides_iso
             .all(|(request, _)| !request.contains(forbidden)));
     }
     assert!(!audits.contains(intact));
-    Ok(())
-}
-
-pub async fn generic_webhook_requires_bearer_token_when_configured() -> Result<()> {
-    let config = test_config_with_paths(
-        tempdir().unwrap().keep(),
-        tempdir().unwrap().keep(),
-        "127.0.0.1:0".into(),
-        ControlAuthMode::Required,
-    );
-    let (host, base, server) = spawn_server_with_config(config).await?;
-    let runtime = host.default_runtime().await?;
-    let client = reqwest::Client::new();
-
-    let denied = client
-        .post(format!("{base}/api/webhooks/generic/default"))
-        .json(&serde_json::json!({ "status": "opened" }))
-        .send()
-        .await?;
-    assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
-    let denied_payload: serde_json::Value = denied.json().await?;
-    assert_eq!(denied_payload["ok"], false);
-    assert!(runtime.storage().read_recent_messages(10)?.is_empty());
-
-    let allowed = client
-        .post(format!("{base}/api/webhooks/generic/default"))
-        .bearer_auth("secret")
-        .json(&serde_json::json!({ "status": "opened" }))
-        .send()
-        .await?;
-    assert!(allowed.status().is_success());
-
-    wait_until(|| {
-        let messages = runtime.storage().read_recent_messages(10)?;
-        Ok(messages.iter().any(|message| {
-            message.kind == MessageKind::WebhookEvent
-                && message.delivery_surface == Some(MessageDeliverySurface::HttpWebhook)
-                && message.admission_context == Some(AdmissionContext::PublicUnauthenticated)
-                && message.authority_class == AuthorityClass::IntegrationSignal
-        }))
-    })
-    .await?;
-
-    server.abort();
     Ok(())
 }

@@ -5,10 +5,8 @@ use holon_domain::{ApplyPatchSurface, ToolCapabilityFamily, ToolSpec};
 pub mod advisory_decision;
 pub mod apply_patch_tool;
 pub mod attach_workspace;
-pub mod cancel_external_trigger;
 pub mod complete_work_item;
 pub mod create_agent;
-pub mod create_external_trigger;
 pub mod create_work_item;
 pub mod create_worktree;
 pub mod delete_agent;
@@ -184,8 +182,6 @@ pub enum BuiltinTool {
     SwitchWorkspace,
     CreateWorktree,
     RemoveWorktree,
-    CreateExternalTrigger,
-    CancelExternalTrigger,
     ApplyPatchTool,
     ExecCommand,
     ExecCommandBatch,
@@ -238,8 +234,6 @@ impl BuiltinTool {
             switch_workspace::NAME => Self::SwitchWorkspace,
             create_worktree::NAME => Self::CreateWorktree,
             remove_worktree::NAME => Self::RemoveWorktree,
-            create_external_trigger::NAME => Self::CreateExternalTrigger,
-            cancel_external_trigger::NAME => Self::CancelExternalTrigger,
             apply_patch_tool::NAME => Self::ApplyPatchTool,
             exec_command::NAME => Self::ExecCommand,
             exec_command_batch::NAME => Self::ExecCommandBatch,

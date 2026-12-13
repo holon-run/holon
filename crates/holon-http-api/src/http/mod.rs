@@ -25,7 +25,7 @@ pub(crate) use schemars::JsonSchema;
 pub(crate) use serde::{Deserialize, Serialize};
 pub(crate) use serde_json::{json, Value};
 pub(crate) use tokio::time::Duration;
-pub(crate) use tracing::{debug, error, warn, Span};
+pub(crate) use tracing::{debug, warn, Span};
 
 pub(crate) use holon_server::credentials::{
     bearer_session_credential, cookie_session_credential, session_credential, SESSION_COOKIE_NAME,
@@ -58,9 +58,9 @@ pub(crate) use crate::{
     storage::EventLogPageOrder,
     system::{ExecutionScopeKind, HostLocalBoundary},
     types::{
-        AdmissionContext, AgentState, AuditEvent, AuthorityClass, CallbackDeliveryPayload,
-        CallbackDeliveryResult, MessageBody, MessageDeliverySurface, MessageKind, MessageOrigin,
-        OperatorTransportBinding, OperatorTransportBindingStatus, OperatorTransportCapabilities,
+        AdmissionContext, AgentState, AuditEvent, AuthorityClass, MessageBody,
+        MessageDeliverySurface, MessageKind, MessageOrigin, OperatorTransportBinding,
+        OperatorTransportBindingStatus, OperatorTransportCapabilities,
         OperatorTransportDeliveryAuth, OperatorTransportDeliveryAuthKind, Priority, TaskStatus,
         TaskStatusSnapshot, TaskStopResult, TodoItem, TurnTerminalRecord, WorkItemPlanStatus,
         WorkItemRecord, WorkItemState,
@@ -82,7 +82,6 @@ mod control;
 mod conversation;
 mod events;
 pub(crate) mod inbox;
-mod ingress;
 mod jobs;
 pub(crate) mod mcp;
 #[cfg(test)]
@@ -133,17 +132,14 @@ pub(crate) use observer_sync::{
 pub(crate) use projection_gate::{
     ProjectionFailure, ProjectionGate, ProjectionGateError, ProjectionKey,
 };
-pub(crate) use state::{
-    control_admission_context, current_boundary_metadata, enqueue_internal,
-    public_admission_context, EnqueueIngress,
-};
+pub(crate) use state::{control_admission_context, current_boundary_metadata};
 pub(crate) use web::web_asset_response;
 pub use workspace_files::{ResolveFileReferencesRequest, ResolveFileReferencesResponse};
 
 pub use agents::*;
 pub use control::*;
 pub use events::{events, events_stream, global_events_stream, message, messages_batch_get};
-pub use ingress::{callback_ingress_enqueue, callback_ingress_wake, generic_webhook};
+pub use inbox::callback_wake_alias_ingress as callback_ingress_wake;
 pub use jobs::{create_job, job_status, JobRegistry};
 pub use skills::{
     add_skill_to_catalog, disable_skill, enable_skill, install_skill, list_skills,
@@ -219,7 +215,6 @@ where
     }
 }
 
-pub(crate) const CALLBACK_BODY_LIMIT_BYTES: usize = 256 * 1024;
 pub(crate) const DEFAULT_EVENT_STREAM_WINDOW: usize = 128;
 pub(crate) use holon_domain::runtime_event::EVENT_STREAM_HEARTBEAT_INTERVAL;
 pub use holon_domain::MAX_EVENT_STREAM_WINDOW;
@@ -990,22 +985,12 @@ pub fn router(state: AppState) -> Router {
             get(control::scheduler_repair_inspect).post(control::scheduler_repair_apply),
         )
         .route(
-            "/callbacks/enqueue/{callback_token}",
-            post(ingress::callback_ingress_enqueue)
-                .layer(DefaultBodyLimit::max(CALLBACK_BODY_LIMIT_BYTES)),
-        )
-        .route(
             "/callbacks/wake/{callback_token}",
-            post(ingress::callback_ingress_wake)
-                .layer(DefaultBodyLimit::max(CALLBACK_BODY_LIMIT_BYTES)),
+            post(inbox::callback_wake_alias_ingress),
         )
         .route(
             "/inbox/webhooks/{webhook_token}",
             post(inbox::webhook_ingress),
-        )
-        .route(
-            "/webhooks/generic/{agent_id}",
-            post(ingress::generic_webhook),
         )
         .route("/enqueue", post(state::enqueue_default))
         .route("/agents/{agent_id}/skills", get(skills::list_skills))
@@ -1654,7 +1639,6 @@ async fn session_auth_middleware(
             | "/auth/pairing/redeem/native"
             | "/login"
     ) || api_path.starts_with("/callbacks/")
-        || api_path.starts_with("/webhooks/")
         || api_path.starts_with("/inbox/webhooks/");
 
     if !state.uses_trusted_local_admission()
@@ -1725,28 +1709,6 @@ async fn bootstrap_guard_middleware(
     }
 
     next.run(request).await
-}
-
-pub(crate) fn into_origin(origin: IncomingOrigin) -> MessageOrigin {
-    match origin {
-        IncomingOrigin::Operator { actor_id } => MessageOrigin::Operator {
-            actor_id,
-            actor_display_name: None,
-        },
-        IncomingOrigin::Channel {
-            channel_id,
-            sender_id,
-        } => MessageOrigin::Channel {
-            channel_id,
-            sender_id,
-        },
-        IncomingOrigin::Webhook { source, event_type } => {
-            MessageOrigin::Webhook { source, event_type }
-        }
-        IncomingOrigin::Timer { timer_id } => MessageOrigin::Timer { timer_id },
-        IncomingOrigin::System { subsystem } => MessageOrigin::System { subsystem },
-        IncomingOrigin::Task { task_id } => MessageOrigin::Task { task_id },
-    }
 }
 
 pub(crate) fn require_non_empty(

@@ -2655,30 +2655,8 @@
   },
   {
     "method": "post",
-    "path": "/api/callbacks/enqueue/{callback_token}",
-    "handler": "callback_ingress_enqueue",
-    "operation_id": "callbackEnqueue",
-    "tag": "callbacks",
-    "parameters": [
-      {
-        "name": "callback_token",
-        "location": "path",
-        "required": true
-      }
-    ],
-    "request_schema": "CallbackBody",
-    "request_strict": null,
-    "response_content_types": [
-      "application/json"
-    ],
-    "security": [
-      "CallbackToken"
-    ]
-  },
-  {
-    "method": "post",
     "path": "/api/callbacks/wake/{callback_token}",
-    "handler": "callback_ingress_wake",
+    "handler": "callback_wake_alias_ingress",
     "operation_id": "callbackWake",
     "tag": "callbacks",
     "parameters": [
@@ -4157,26 +4135,6 @@
     "security": [
       "BearerAuth"
     ]
-  },
-  {
-    "method": "post",
-    "path": "/api/webhooks/generic/{agent_id}",
-    "handler": "generic_webhook",
-    "operation_id": "genericWebhook",
-    "tag": "ingress",
-    "parameters": [
-      {
-        "name": "agent_id",
-        "location": "path",
-        "required": true
-      }
-    ],
-    "request_schema": "GenericJsonPayload",
-    "request_strict": null,
-    "response_content_types": [
-      "application/json"
-    ],
-    "security": []
   },
   {
     "method": "put",
