@@ -8,7 +8,9 @@ use crate::runtime::join_once::JoinOnce;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
-use super::{is_listed, AgentListProjectionSource, MutationOwnerSlot, PreparedAgentList};
+use super::{
+    uses_legacy_list_publication, AgentListProjectionSource, MutationOwnerSlot, PreparedAgentList,
+};
 use crate::runtime_db::RuntimeDbReadScope;
 
 const FIRST_RETRY: Duration = Duration::from_millis(250);
@@ -166,7 +168,10 @@ impl AgentListPublisher {
 
     fn needs_retry(&self, agent_id: &str, incarnation: u64, slot: &MutationOwnerSlot) -> bool {
         let identity = match self.source.identity(agent_id) {
-            Ok(Some(identity)) if identity.incarnation == incarnation && is_listed(&identity) => {
+            Ok(Some(identity))
+                if identity.incarnation == incarnation
+                    && uses_legacy_list_publication(&identity) =>
+            {
                 identity
             }
             Ok(_) => return false,

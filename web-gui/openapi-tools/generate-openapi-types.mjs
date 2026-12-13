@@ -35,6 +35,8 @@ const kotlinRoots = [
   "ErrorResponse",
   "HandshakeResponse",
   "AgentListResponse",
+  "AgentRosterSnapshot",
+  "SubagentListPage",
   "CurrentUserResponse",
   "SessionExchangeRequest",
   "SessionResponse",

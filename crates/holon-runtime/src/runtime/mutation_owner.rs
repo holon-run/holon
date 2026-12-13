@@ -14,7 +14,8 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use super::{
     agent_list_projection::{
-        is_listed, AgentListProjection, AgentListProjectionSource, PUBLICATION_OPERATION,
+        uses_legacy_list_publication, AgentListProjection, AgentListProjectionSource,
+        PUBLICATION_OPERATION,
     },
     mutation_witness::{MutationWitness, MutationWitnessKind},
     resident_input_evidence::{InputEvidenceScope, ResidentInputEvidence},
@@ -416,7 +417,10 @@ impl MutationOwnerRegistry {
         publisher.start_pending();
         let source = &publisher.source;
         let mut pending = Vec::new();
-        for identity in identities.iter().filter(|identity| is_listed(identity)) {
+        for identity in identities
+            .iter()
+            .filter(|identity| uses_legacy_list_publication(identity))
+        {
             let slot = self.slot(&identity.agent_id, identity.incarnation);
             let publication = slot.publication.lock().expect("publication poisoned");
             if publication.recovery.is_none()
@@ -2435,7 +2439,8 @@ impl MutationReservation {
             },
         };
         let Some(identity) = identity.filter(|identity| {
-            identity.incarnation == self.identity_incarnation() && is_listed(identity)
+            identity.incarnation == self.identity_incarnation()
+                && uses_legacy_list_publication(identity)
         }) else {
             return PreparedAgentList::Unlisted;
         };

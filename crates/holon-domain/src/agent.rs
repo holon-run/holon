@@ -1284,6 +1284,8 @@ impl From<&crate::WorkspaceEntry> for AgentListWorkspaceEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct AgentListEntry {
+    #[serde(flatten)]
+    pub roster: AgentRosterMembership,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation: Option<AgentListObservation>,
     pub identity: AgentIdentityView,
@@ -1305,9 +1307,40 @@ pub struct AgentListEntry {
     pub attached_workspaces: Vec<AgentListWorkspaceEntry>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AgentRosterMembership {
+    #[serde(default)]
+    pub lifecycle_attachment: crate::AgentLifecycleAttachment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_supervisor_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_supervisor_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_attention: Option<OperatorAttentionProjection>,
+    #[serde(default)]
+    pub folded_subagent_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorAttentionKind {
+    WaitingForOperator,
+    Blocked,
+    CleanupRequired,
+    DeletionNeedsAttention,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct OperatorAttentionProjection {
+    pub kind: OperatorAttentionKind,
+    pub reason: String,
+    pub since: DateTime<Utc>,
+}
+
 impl AgentListEntry {
     pub fn from_summary(summary: &AgentSummary) -> Self {
         Self {
+            roster: AgentRosterMembership::default(),
             observation: None,
             identity: summary.identity.clone(),
             status: summary.agent.status.clone(),

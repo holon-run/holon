@@ -2604,6 +2604,13 @@
         ],
         "type": "object"
       },
+      "AgentLifecycleAttachment": {
+        "enum": [
+          "independent",
+          "supervision_attached"
+        ],
+        "type": "string"
+      },
       "AgentLifecycleDisposition": {
         "enum": [
           "retain",
@@ -2652,6 +2659,18 @@
               "null"
             ]
           },
+          "direct_supervisor_agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "folded_subagent_count": {
+            "default": 0,
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
           "identity": {
             "$ref": "#/components/schemas/AgentIdentityView"
           },
@@ -2664,6 +2683,14 @@
             "default": {
               "accepts_external_messages": true
             }
+          },
+          "lifecycle_attachment": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AgentLifecycleAttachment"
+              }
+            ],
+            "default": "independent"
           },
           "model": {
             "$ref": "#/components/schemas/AgentListModelSummary"
@@ -2678,11 +2705,27 @@
               }
             ]
           },
+          "operator_attention": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OperatorAttentionProjection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "pending": {
             "default": 0,
             "format": "uint",
             "minimum": 0,
             "type": "integer"
+          },
+          "root_supervisor_agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "scheduling_posture": {
             "allOf": [
@@ -5312,6 +5355,18 @@
                   "null"
                 ]
               },
+              "direct_supervisor_agent_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "folded_subagent_count": {
+                "default": 0,
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
               "identity": {
                 "properties": {
                   "agent_id": {
@@ -5391,6 +5446,14 @@
                   "accepts_external_messages"
                 ],
                 "type": "object"
+              },
+              "lifecycle_attachment": {
+                "default": "independent",
+                "enum": [
+                  "independent",
+                  "supervision_attached"
+                ],
+                "type": "string"
               },
               "model": {
                 "properties": {
@@ -5515,11 +5578,46 @@
                   "null"
                 ]
               },
+              "operator_attention": {
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "waiting_for_operator",
+                      "blocked",
+                      "cleanup_required",
+                      "deletion_needs_attention"
+                    ],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "since": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "reason",
+                  "since"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
               "pending": {
                 "default": 0,
                 "format": "uint",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "root_supervisor_agent_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "scheduling_posture": {
                 "default": {
@@ -6204,6 +6302,18 @@
                         "null"
                       ]
                     },
+                    "direct_supervisor_agent_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "folded_subagent_count": {
+                      "default": 0,
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
                     "identity": {
                       "properties": {
                         "agent_id": {
@@ -6283,6 +6393,14 @@
                         "accepts_external_messages"
                       ],
                       "type": "object"
+                    },
+                    "lifecycle_attachment": {
+                      "default": "independent",
+                      "enum": [
+                        "independent",
+                        "supervision_attached"
+                      ],
+                      "type": "string"
                     },
                     "model": {
                       "properties": {
@@ -6407,11 +6525,46 @@
                         "null"
                       ]
                     },
+                    "operator_attention": {
+                      "properties": {
+                        "kind": {
+                          "enum": [
+                            "waiting_for_operator",
+                            "blocked",
+                            "cleanup_required",
+                            "deletion_needs_attention"
+                          ],
+                          "type": "string"
+                        },
+                        "reason": {
+                          "type": "string"
+                        },
+                        "since": {
+                          "format": "date-time",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "reason",
+                        "since"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
                     "pending": {
                       "default": 0,
                       "format": "uint",
                       "minimum": 0,
                       "type": "integer"
+                    },
+                    "root_supervisor_agent_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     },
                     "scheduling_posture": {
                       "default": {
@@ -16979,6 +17132,35 @@
         "title": "NativeSessionResponse",
         "type": "object"
       },
+      "OperatorAttentionKind": {
+        "enum": [
+          "waiting_for_operator",
+          "blocked",
+          "cleanup_required",
+          "deletion_needs_attention"
+        ],
+        "type": "string"
+      },
+      "OperatorAttentionProjection": {
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/OperatorAttentionKind"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "since": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "reason",
+          "since"
+        ],
+        "type": "object"
+      },
       "OperatorIngressRequest": {
         "additionalProperties": true,
         "description": "Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize.",
@@ -23295,6 +23477,85 @@
         "title": "StreamEventEnvelope",
         "type": "object"
       },
+      "SubagentListItem": {
+        "additionalProperties": false,
+        "properties": {
+          "direct_supervisor_agent_id": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "identity": {
+            "$ref": "#/components/schemas/AgentIdentityView"
+          },
+          "latest_brief": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentLatestBrief"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scheduling_posture": {
+            "$ref": "#/components/schemas/AgentPostureProjection"
+          },
+          "status": {
+            "$ref": "#/components/schemas/AgentStatus"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "identity",
+          "status",
+          "scheduling_posture",
+          "latest_brief",
+          "updated_at",
+          "direct_supervisor_agent_id"
+        ],
+        "type": "object"
+      },
+      "SubagentListPage": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "next_cursor": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "subagents": {
+            "items": {
+              "$ref": "#/components/schemas/SubagentListItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "subagents",
+          "limit",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
       "SyncTemplateRemoteSourcesRequest": {
         "properties": {
           "force": {
@@ -27634,7 +27895,7 @@
     },
     "/api/agents/snapshot": {
       "get": {
-        "description": "Authoritative roster snapshot (RFC: observer sync): all-or-nothing membership with per-Agent event windows and latest Brief anchors from one committed read view. Served only while the agents.roster-snapshot.v1 capability is advertised; route registration alone is never sufficient.",
+        "description": "Authoritative roster snapshot (RFC: observer sync): active Independent Agents and currently active or attention-worthy SupervisionAttached Agents, with per-Agent event windows and latest Brief anchors from one committed read view. Served only while the agents.roster-snapshot.v1 capability is advertised.",
         "operationId": "agentsSnapshot",
         "parameters": [],
         "responses": {
@@ -29267,6 +29528,96 @@
           "agents"
         ],
         "x-holon-openapi-source": "aide::axum::ApiRouter::api_route_docs"
+      }
+    },
+    "/api/agents/{agent_id}/subagents": {
+      "get": {
+        "description": "Read a page of active identities attached to the requested supervisor without waking them. An Independent root returns flattened descendants; an attached supervisor returns direct children. Order: updated_at descending, then agent_id ascending.",
+        "operationId": "listSubagents",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "filter",
+            "schema": {
+              "default": "folded",
+              "enum": [
+                "folded",
+                "active",
+                "all"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Opaque next_cursor from a page for the same supervisor and filter.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "maxLength": 2048,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubagentListPage"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List subagents",
+        "tags": [
+          "agents"
+        ]
       }
     },
     "/api/agents/{agent_id}/tasks": {

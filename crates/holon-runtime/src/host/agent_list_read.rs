@@ -1,6 +1,6 @@
 //! Public roster products assembled under each Agent's committed identity view.
 use super::*;
-use crate::runtime::agent_list_projection::{is_listed, AgentListUnavailable};
+use crate::runtime::agent_list_projection::{uses_legacy_list_publication, AgentListUnavailable};
 use std::ops::Deref;
 
 #[derive(Debug)]
@@ -115,19 +115,19 @@ impl RuntimeHost {
         db: &RuntimeDb,
     ) -> Result<OwnedAgentListRead> {
         db.check_read_scope()?;
-        let identities = self.inner.registry.agent_identity_reads(|record| {
-            is_listed(record)
-                && parent_agent_id.is_none_or(|parent| {
-                    record
-                        .lineage_parent_agent_id
-                        .as_deref()
-                        .or(record.parent_agent_id.as_deref())
-                        == Some(parent)
-                })
-        })?;
-        let mut entries = Vec::with_capacity(identities.len());
-        for identity in identities {
+        let members = self.committed_agent_list(db, parent_agent_id)?;
+        let mut entries = Vec::with_capacity(members.len());
+        for (identity, committed) in members {
             db.check_read_scope()?;
+            if !uses_legacy_list_publication(&identity)
+                || committed.roster.lifecycle_attachment
+                    != holon_domain::AgentLifecycleAttachment::Independent
+            {
+                entries.push(OwnedAgentListEntry { entry: committed });
+                continue;
+            }
+            // Legacy published Independent entries retain their observation
+            // fence; the committed roster owns membership and relationship data.
             let ((projection, observation), runtime) =
                 {
                     let registry = db.wait_for_memory_lock(self.inner.runtimes.read()).await?;
@@ -176,6 +176,7 @@ impl RuntimeHost {
                 )?
             };
             entry.observation = Some(observation);
+            entry.roster = committed.roster;
             db.check_read_scope()?;
             entries.push(OwnedAgentListEntry { entry });
         }

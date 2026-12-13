@@ -209,6 +209,7 @@ impl RuntimeHost {
             inner: Arc::new(HostInner {
                 registry,
                 runtime_db,
+                roster_attention: Default::default(),
                 inbox: Arc::default(),
                 inbox_pruner: Default::default(),
                 inbox_wake_notify: Arc::new(Notify::new()),

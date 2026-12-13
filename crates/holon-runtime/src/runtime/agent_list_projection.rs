@@ -62,7 +62,7 @@ pub(super) fn trace_preparation_failure(identity: &AgentIdentityRecord, error: &
     );
 }
 
-pub(crate) fn is_listed(identity: &AgentIdentityRecord) -> bool {
+pub(crate) fn uses_legacy_list_publication(identity: &AgentIdentityRecord) -> bool {
     identity.status == AgentRegistryStatus::Active && identity.visibility == AgentVisibility::Public
 }
 
@@ -138,6 +138,7 @@ impl AgentListProjection {
             },
         )?;
         Ok(AgentListEntry {
+            roster: Default::default(),
             observation: None,
             identity: AgentIdentityView::from_record(identity, default_agent_id),
             lifecycle: holon_domain::AgentLifecycleHint::from_status(

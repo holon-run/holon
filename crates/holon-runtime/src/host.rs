@@ -5,6 +5,8 @@ mod agent_deletion;
 mod agent_ingress;
 mod agent_invocation;
 mod agent_list_queries;
+pub(crate) mod roster_attention;
+pub use agent_list_queries::{SubagentFilter, SubagentListItemData, SubagentListPageData};
 mod agent_messages;
 mod agent_queries;
 mod bridge;
@@ -407,6 +409,7 @@ impl std::error::Error for PublicAgentError {}
 pub(crate) struct HostInner {
     registry: RuntimeRegistry,
     runtime_db: RuntimeDb,
+    roster_attention: roster_attention::RosterAttention,
     inbox: Arc<AsyncMutex<Option<holon_inbox::InboxStore>>>,
     inbox_pruner: inbox_prune::InboxPruner,
     pub(crate) inbox_wake_notify: Arc<Notify>,

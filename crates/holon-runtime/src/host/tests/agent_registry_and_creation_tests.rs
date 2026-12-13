@@ -329,7 +329,7 @@ async fn unloaded_list_agent_entries_uses_startup_projection_without_agent_json(
         host.runtime_db()
             .reader_pool_stats_for_tests()
             .checkout_attempts,
-        reads
+        reads + 1
     );
 }
 
@@ -412,6 +412,107 @@ fn append_public_identity(host: &RuntimeHost, agent_id: &str) -> AgentIdentityRe
         .upsert(&identity)
         .unwrap();
     identity
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn dynamic_roster_flattens_nested_supervision_and_pages_folded_children() -> Result<()> {
+    use holon_domain::{AgentLifecycleAttachment, OperatorAttentionKind};
+
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let root = append_public_identity(&host, "roster-root");
+    let historical = AgentIdentityRecord::new(
+        "historical-independent",
+        AgentKind::Named,
+        AgentVisibility::Private,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    )
+    .with_lineage_parent_agent_id(Some(root.agent_id.clone()));
+    db.agent_identities().upsert(&historical)?;
+    for (id, parent) in [("roster-a", "roster-root"), ("roster-b", "roster-a")] {
+        let task = format!("fixture-task-{id}");
+        let mut child = AgentIdentityRecord::new(
+            id,
+            AgentKind::Child,
+            AgentVisibility::Private,
+            AgentOwnership::ParentSupervised,
+            AgentProfilePreset::PrivateChild,
+            Some(parent.into()),
+            Some(task.clone()),
+        );
+        child.updated_at = root.updated_at;
+        db.agent_identities().upsert(&child)?;
+        let relations = supervised_creation_records(&child, parent, &task, None);
+        db.agent_canonical_relations()
+            .upsert_supervision(relations.supervision.as_ref().unwrap())?;
+    }
+
+    let entry = |id: &str| -> Result<_> {
+        Ok(host
+            .agent_roster_snapshot()?
+            .agents
+            .into_iter()
+            .find(|entry| entry.agent.identity.agent_id == id)
+            .map(|entry| entry.agent))
+    };
+    let independent = entry("historical-independent")?.unwrap();
+    assert_eq!(independent.roster.lifecycle_attachment, AgentLifecycleAttachment::Independent);
+    assert_eq!(independent.roster.root_supervisor_agent_id, None);
+    assert_eq!(entry("roster-root")?.unwrap().roster.folded_subagent_count, 2);
+    assert!(entry("roster-b")?.is_none());
+    let first = host.subagent_list_page_scoped(db, "roster-root", SubagentFilter::Folded, 1, None)?.unwrap();
+    assert_eq!(first.subagents[0].identity.agent_id, "roster-a");
+    let next = host.subagent_list_page_scoped(db, "roster-root", SubagentFilter::Folded, 1, first.next_key)?.unwrap();
+    assert_eq!(next.subagents[0].identity.agent_id, "roster-b");
+    assert_eq!(next.subagents[0].direct_supervisor_agent_id.as_deref(), Some("roster-a"));
+    assert!(next.next_key.is_none());
+    assert!(host.inner.runtimes.read().await.agents.is_empty());
+
+    let mut state = AgentState::new("roster-b");
+    state.status = AgentStatus::AwaitingTask;
+    db.agent_states().upsert_for_fixture(&state)?;
+    let running = entry("roster-b")?.unwrap();
+    assert_eq!(running.roster.root_supervisor_agent_id.as_deref(), Some("roster-root"));
+    assert_eq!(running.roster.direct_supervisor_agent_id.as_deref(), Some("roster-a"));
+    assert_eq!(entry("roster-root")?.unwrap().roster.folded_subagent_count, 1);
+    assert!(host.list_agent_entries().await?.iter().any(|entry| entry.identity.agent_id == "roster-b"));
+
+    state.status = AgentStatus::Asleep;
+    state.projection_recovery_pause = Some(holon_domain::ProjectionRecoveryPause {
+        old_workspace_id: "missing-workspace".into(),
+        old_execution_root_id: "missing-root".into(),
+        reason: "fixture worktree is missing".into(),
+        paused_at: root.updated_at,
+        agent_home_confirmed_at: None,
+    });
+    db.agent_states().upsert_for_fixture(&state)?;
+    let attention = entry("roster-b")?.unwrap().roster.operator_attention.unwrap();
+    assert_eq!(attention.kind, OperatorAttentionKind::Blocked);
+    assert_eq!(attention.since, root.updated_at);
+    assert_eq!(entry("roster-b")?.unwrap().roster.operator_attention, Some(attention));
+    state.projection_recovery_pause = None;
+    db.agent_states().upsert_for_fixture(&state)?;
+    assert!(entry("roster-b")?.is_none());
+
+    let now = Utc::now();
+    db.queue_entries().upsert(&QueueEntryRecord {
+        message_id: "fixture-new-input".into(),
+        agent_id: "roster-b".into(),
+        priority: Priority::Normal,
+        status: QueueEntryStatus::Queued,
+        created_at: now,
+        updated_at: now,
+    })?;
+    let queued = entry("roster-b")?.unwrap();
+    assert_eq!(queued.pending, 1);
+    assert!(queued.roster.operator_attention.is_none());
+    assert!(host.inner.runtimes.read().await.agents.is_empty());
+    host.shutdown().await?;
+    Ok(())
 }
 
 #[cfg(holon_lib_test_shard = "d")]

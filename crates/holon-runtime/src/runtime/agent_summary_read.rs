@@ -233,6 +233,7 @@ impl RuntimeHandle {
             .runtime_db
             .agent_secondary_workspace_list_entries(agent);
         Ok(crate::types::AgentListEntry {
+            roster: Default::default(),
             observation: None,
             identity: AgentIdentityView::from_record(identity, &self.inner.default_agent_id),
             lifecycle: holon_domain::AgentLifecycleHint::from_status(

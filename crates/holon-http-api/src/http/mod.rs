@@ -493,6 +493,10 @@ pub fn router(state: AppState) -> Router {
             get(observer_sync::agent_roster_snapshot),
         )
         .route(
+            "/agents/{agent_id}/subagents",
+            get(observer_sync::subagents),
+        )
+        .route(
             "/agents/{agent_id}/projection-snapshot",
             get(observer_sync::agent_projection_snapshot),
         )

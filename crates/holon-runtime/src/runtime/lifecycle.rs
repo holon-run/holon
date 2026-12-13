@@ -964,6 +964,7 @@ impl RuntimeHandle {
             .runtime_db
             .agent_secondary_workspace_list_entries(&agent);
         Ok(AgentListEntry {
+            roster: Default::default(),
             observation: None,
             identity,
             lifecycle: crate::types::AgentLifecycleHint::from_status(

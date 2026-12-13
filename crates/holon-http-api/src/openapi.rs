@@ -814,6 +814,35 @@ fn component_schemas() -> Map<String, Value> {
         }),
     );
     schemas.insert(
+        "SubagentListPage".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "subagents": { "type": "array", "items": { "$ref": "#/components/schemas/SubagentListItem" } },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                "next_cursor": { "oneOf": [{ "type": "string" }, { "type": "null" }] }
+            },
+            "required": ["subagents", "limit", "next_cursor"],
+            "additionalProperties": false
+        }),
+    );
+    schemas.insert(
+        "SubagentListItem".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "identity": { "$ref": "#/components/schemas/AgentIdentityView" },
+                "status": { "$ref": "#/components/schemas/AgentStatus" },
+                "scheduling_posture": { "$ref": "#/components/schemas/AgentPostureProjection" },
+                "latest_brief": { "oneOf": [{ "$ref": "#/components/schemas/AgentLatestBrief" }, { "type": "null" }] },
+                "updated_at": { "type": "string", "format": "date-time" },
+                "direct_supervisor_agent_id": { "oneOf": [{ "type": "string" }, { "type": "null" }] }
+            },
+            "required": ["identity", "status", "scheduling_posture", "latest_brief", "updated_at", "direct_supervisor_agent_id"],
+            "additionalProperties": false
+        }),
+    );
+    schemas.insert(
         "AgentProjectionSnapshot".into(),
         json!({
             "type": "object",

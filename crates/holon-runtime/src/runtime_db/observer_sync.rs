@@ -169,6 +169,20 @@ impl crate::runtime_db::RuntimeDb {
         })
     }
 
+    pub(crate) fn read_committed_roster<T>(
+        &self,
+        capture: impl FnOnce(&Transaction<'_>, &ObserverSync) -> Result<T>,
+    ) -> Result<T> {
+        let _read = crate::diagnostics::attribution::ROSTER_READ.start();
+        self.with_read(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let result = capture(&transaction, &OBSERVER_SYNC)?;
+            transaction.commit()?;
+            Ok(result)
+        })
+    }
+
     /// Reads one Agent's canonical projection anchors — membership,
     /// committed state, event window, current WorkItem, conversation
     /// anchors, and latest Brief — plus the runtime identity metadata

@@ -43,7 +43,7 @@ impl RuntimeHost {
 
     pub(super) fn prepare_agent_list_identity(&self, identity: &AgentIdentityRecord) {
         let owners = &self.inner.mutation_owners;
-        if !crate::runtime::agent_list_projection::is_listed(identity) {
+        if !crate::runtime::agent_list_projection::uses_legacy_list_publication(identity) {
             owners.forget_agent_list(&identity.agent_id, identity.incarnation);
             return;
         }
