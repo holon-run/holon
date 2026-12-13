@@ -9,6 +9,7 @@ import { getRuntimeTraceRevision, isRuntimeTraceEnabled, subscribeRuntimeTrace }
 import type { TaskSummary, TaskTargetRef } from "../../runtime/types";
 import { ArrowLeft, Minimize2, X } from "lucide-react";
 import { ActivityInspectorPanel, activityInspectorTitle } from "../inspector/ActivityInspectorPanel";
+import { AgentConnectorManagerPanel } from "./AgentConnectorManagerPanel";
 import { AgentOverviewPanel, AgentSkillManagerPanel, ToolExecutionDetailPanel, WorkItemDetailPanel } from "./AgentOverviewPanel";
 import { TaskDetailPanel } from "./TaskDetailPanel";
 import { FileBrowserPanel, type FileBrowserSnapshot, type FileRevision } from "./FileBrowserPanel";
@@ -46,6 +47,7 @@ interface RightSidePanelProps {
   onEnableAgentSkill: (name: string) => void;
   onDisableAgentSkill: (name: string) => void;
   onOpenSkill: (skillId: string) => void;
+  onOpenConnectorSettings?: () => void;
   onShowAgentOverview: () => void;
   onNavigateBack: () => void;
   onSelectView: (view: RightPanelView) => void;
@@ -121,6 +123,7 @@ export function RightSidePanel({
   onEnableAgentSkill,
   onDisableAgentSkill,
   onOpenSkill,
+  onOpenConnectorSettings,
   onShowAgentOverview,
   onNavigateBack,
   onSelectView,
@@ -204,6 +207,7 @@ export function RightSidePanel({
   }, [open, mode, onToggleMode, onClose]);
 
   const [showSkillManager, setShowSkillManager] = useState(false);
+  const [showConnectorManager, setShowConnectorManager] = useState(false);
   const [showRuntimeTrace, setShowRuntimeTrace] = useState(false);
   useSyncExternalStore(subscribeRuntimeTrace, getRuntimeTraceRevision, getRuntimeTraceRevision);
   const runtimeTraceEnabled = isRuntimeTraceEnabled();
@@ -280,14 +284,17 @@ export function RightSidePanel({
     setFloatingFileBrowserOpen(true);
   };
   const skillManagerActive = activeView.kind === "agent_overview" && showSkillManager;
+  const connectorManagerActive = activeView.kind === "agent_overview" && showConnectorManager;
   const runtimeTraceActive = activeView.kind === "agent_overview" && showRuntimeTrace && runtimeTraceEnabled;
   const isDetailView = activeView.kind !== "agent_overview" && activeView.kind !== "file_browser";
-  const isOverviewRoot = activeView.kind === "agent_overview" && !skillManagerActive && !runtimeTraceActive;
+  const isOverviewRoot = activeView.kind === "agent_overview" && !skillManagerActive && !connectorManagerActive && !runtimeTraceActive;
   const title =
     runtimeTraceActive
       ? t("runtimeTrace.title")
       : skillManagerActive
       ? t("rightPanel.manageSkills")
+      : connectorManagerActive
+      ? t("rightPanel.connectors.managerTitle")
       : activeView.kind === "activity_inspector"
       ? activityInspectorTitle(activeView.activity)
       : activeView.kind === "work_item_detail"
@@ -331,6 +338,7 @@ export function RightSidePanel({
 
   useEffect(() => {
     setShowSkillManager(false);
+    setShowConnectorManager(false);
     setShowRuntimeTrace(false);
   }, [agent.id, activeView.kind]);
 
@@ -339,8 +347,14 @@ export function RightSidePanel({
   }, [runtimeTraceEnabled]);
 
   const openSkillManager = () => {
+    setShowConnectorManager(false);
     setShowSkillManager(true);
     onRefreshAvailableSkills({ force: false });
+  };
+
+  const openConnectorManager = () => {
+    setShowSkillManager(false);
+    setShowConnectorManager(true);
   };
 
   return (
@@ -360,6 +374,7 @@ export function RightSidePanel({
               aria-current={isOverviewRoot ? "page" : undefined}
               onClick={() => {
                 setShowSkillManager(false);
+                setShowConnectorManager(false);
                 setShowRuntimeTrace(false);
                 onShowAgentOverview();
               }}
@@ -430,6 +445,7 @@ export function RightSidePanel({
               title={t("rightPanel.backToSource")}
               onClick={() => {
                 setShowSkillManager(false);
+                setShowConnectorManager(false);
                 setShowRuntimeTrace(false);
                 if (activeView.kind === "file_browser" && fileBackAction.current) fileBackAction.current();
                 else onNavigateBack();
@@ -461,6 +477,12 @@ export function RightSidePanel({
             availableSkillCatalogLoading={availableSkillCatalogLoading}
             onRefreshAvailableSkills={() => onRefreshAvailableSkills()}
             onEnableAgentSkill={onEnableAgentSkill}
+          />
+        ) : connectorManagerActive ? (
+          <AgentConnectorManagerPanel
+            agentId={agent.id}
+            connection={connection}
+            onOpenConnectorSettings={onOpenConnectorSettings}
           />
         ) : activeView.kind === "activity_inspector" ? (
           <ActivityInspectorPanel activity={activeView.activity} detailState={activeView.detailState} />
@@ -589,6 +611,9 @@ export function RightSidePanel({
             onDisableAgentSkill={onDisableAgentSkill}
             onOpenSkill={onOpenSkill}
             onOpenSkillManager={openSkillManager}
+            connection={connection}
+            onOpenConnectorManager={openConnectorManager}
+            onOpenConnectorSettings={onOpenConnectorSettings}
             onBrowseFiles={onBrowseFiles}
             onControlAgent={onControlAgent}
             onDeleteAgent={onDeleteAgent}

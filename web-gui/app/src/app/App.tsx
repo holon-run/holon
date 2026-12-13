@@ -65,6 +65,7 @@ import { SearchPage } from "../features/search/SearchPage";
 import { SettingsPage } from "../features/settings/SettingsPage";
 import {
   readSettingsTab,
+  rememberSettingsTab,
   SETTINGS_TAB_LABEL_KEYS,
   type SettingsTabKey,
 } from "../features/settings/settings-preferences";
@@ -1685,6 +1686,11 @@ export function App() {
             void disableAgentSkill(selectedAgent.id, name);
           }}
           onOpenSkill={(skillId) => navigateSkill(skillId, selectedAgent.id)}
+          onOpenConnectorSettings={() => {
+            rememberSettingsTab("connectors");
+            setActiveSettingsTab("connectors");
+            navigateRoute("settings");
+          }}
           onShowAgentOverview={showAgentOverview}
           onNavigateBack={navigateBack}
           onSelectView={restoreRightPanelView}
