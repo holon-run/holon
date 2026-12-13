@@ -8,6 +8,7 @@
 //! first ineligible entry, leaving no holes above the floor.
 
 mod bindings;
+mod business_keys;
 mod intake;
 mod read;
 mod retention;
@@ -17,6 +18,7 @@ mod waits;
 mod wake;
 mod webhooks;
 
+pub use business_keys::{BusinessKey, BusinessKeys};
 pub use subscriptions::mcp_subscription_binding_id;
 pub use types::*;
 
@@ -24,7 +26,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior};
 use std::{path::Path, time::Duration};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const V3_MIGRATION: &str = "ALTER TABLE inbox_bindings ADD COLUMN mcp_failure_kind TEXT";
 // SQLite application ID: ASCII "HINB". Refuse to initialize unrelated files.
 const APPLICATION_ID: i64 = 0x4849_4e42;
@@ -45,6 +47,8 @@ const V2_MIGRATION: &str = "CREATE TABLE IF NOT EXISTS inbox_webhook_tokens (
 CREATE INDEX IF NOT EXISTS idx_inbox_webhook_tokens_owner
     ON inbox_webhook_tokens (owner_agent_id, webhook_name);
 ";
+
+const V4_MIGRATION: &str = include_str!("schema_business_keys.sql");
 
 pub struct InboxStore {
     conn: Connection,
@@ -84,13 +88,14 @@ impl InboxStore {
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         match (app_id, version) {
             (APPLICATION_ID, SCHEMA_VERSION) => {}
-            (APPLICATION_ID, 1) => {
-                tx.execute_batch(V2_MIGRATION)?;
-                tx.execute_batch(V3_MIGRATION)?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            (APPLICATION_ID, 2) => {
-                tx.execute_batch(V3_MIGRATION)?;
+            (APPLICATION_ID, 1..=3) => {
+                if version == 1 {
+                    tx.execute_batch(V2_MIGRATION)?;
+                }
+                if version < 3 {
+                    tx.execute_batch(V3_MIGRATION)?;
+                }
+                tx.execute_batch(V4_MIGRATION)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             (0, 0) => {

@@ -62,6 +62,7 @@ fn mcp_subscription_ensure_activate_retire_and_reactivate_lifecycle() {
             scope,
             &[IncomingEvent {
                 external_event_id: Some("ev-1"),
+                business_keys: Default::default(),
                 source: "mcp:github-work",
                 event_name: "github.repo.events",
                 subject: Some("pr:1"),
@@ -176,6 +177,7 @@ fn wait_arm_matches_retained_entries_on_terminally_retired_binding_without_armin
             scope,
             &[IncomingEvent {
                 external_event_id: Some("ci-1"),
+                business_keys: Default::default(),
                 source: "mcp:github-work",
                 event_name: "github.ci.settled",
                 subject: Some("ci-1"),

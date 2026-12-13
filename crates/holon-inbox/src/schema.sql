@@ -79,6 +79,8 @@ CREATE TABLE inbox_entries (
     occurred_at         TEXT NOT NULL,
     received_at         TEXT NOT NULL,
     acked_at            TEXT,
+    entity_key          TEXT COLLATE BINARY,
+    operation_key       TEXT COLLATE BINARY,
     PRIMARY KEY (owner_agent_id, position)
 );
 
@@ -91,6 +93,14 @@ CREATE INDEX idx_inbox_entries_group_scan
 
 CREATE INDEX idx_inbox_entries_wait_match
     ON inbox_entries (binding_id, binding_generation, subject, position);
+
+-- A business key can identify multiple independently delivered copies.
+CREATE INDEX idx_inbox_entries_entity_key
+    ON inbox_entries (owner_agent_id, entity_key, position)
+    WHERE entity_key IS NOT NULL;
+CREATE INDEX idx_inbox_entries_operation_key
+    ON inbox_entries (owner_agent_id, operation_key, position)
+    WHERE operation_key IS NOT NULL;
 
 -- 4. Vertically partitioned raw payload storage (loaded only on detail read).
 CREATE TABLE inbox_payloads (
