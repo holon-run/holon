@@ -957,3 +957,345 @@ fn startup_recovery_interrupts_unassociated_active_turns() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn startup_recovery_interrupts_deferred_tool_executions_via_shared_terminal_turn_path() -> Result<()>
+{
+    let (_dir, db) = runtime_db()?;
+    let agent_id = "startup-deferred-tool";
+    let turn_id = "turn-startup-deferred-tool";
+    let created_at = Utc::now() - chrono::Duration::seconds(3);
+    db.agent_identities().upsert(&active_agent(agent_id))?;
+    db.turn_records()
+        .upsert(&active_turn(agent_id, turn_id, 1, None, created_at))?;
+    let deferred = ToolExecutionRecord {
+        id: "tool-deferred-complete-work".into(),
+        agent_id: agent_id.into(),
+        work_item_id: Some("work-deferred".into()),
+        turn_index: 1,
+        turn_id: Some(turn_id.into()),
+        tool_name: crate::tool::names::COMPLETE_WORK_ITEM.into(),
+        created_at,
+        completed_at: None,
+        duration_ms: 0,
+        authority_class: AuthorityClass::RuntimeInstruction,
+        status: ToolExecutionStatus::Deferred,
+        input: serde_json::json!({"work_item_id": "work-deferred"}),
+        output: serde_json::json!({"envelope": {"result": {"completion_request_id": "req-1"}}}),
+        summary: "deferred completion".into(),
+        call_binding: None,
+        invocation_surface: None,
+    };
+    db.transaction(|tx| insert_tool_evidence_tx(tx, &deferred))?;
+
+    let report = db.recover_interrupted_runtime_state_at_startup()?;
+    assert_eq!(report.interrupted_turns, 1);
+    assert!(report.invariant_violations.is_empty());
+
+    let updated = db.transaction(|tx| {
+        crate::runtime_db::evidence::committed_tool_tx(tx, agent_id, &deferred.id)
+    })?;
+    assert_eq!(updated.status, ToolExecutionStatus::Interrupted);
+    assert!(updated.completed_at.is_some());
+    assert_eq!(updated.output["disposition"], "interrupted");
+    assert_eq!(updated.output["completion_request_id"], "req-1");
+    Ok(())
+}
+
+#[test]
+fn startup_recovery_settles_delivery_state_for_orphaned_and_indeterminate_claims() -> Result<()> {
+    let (_dir, db) = runtime_db()?;
+    let agent_id = "startup-delivery-convergence";
+    let created_at = Utc::now() - chrono::Duration::seconds(5);
+    db.agent_identities().upsert(&active_agent(agent_id))?;
+
+    let seed_delivery = |tx: &rusqlite::Transaction<'_>, delivery_id: &str, message_id: &str| {
+        holon_storage::agent_message_delivery::insert_delivery_tx(
+            tx,
+            &AgentMessageDeliveryRecord {
+                delivery_id: delivery_id.into(),
+                target_agent_id: agent_id.into(),
+                message_chain_id: None,
+                expected_incarnation: Some(1),
+                message_id: Some(message_id.into()),
+                activation_id: None,
+                turn_id: None,
+                correlation_id: None,
+                causation_id: None,
+                routing_context: None,
+                idempotency_scope: format!("scope:{delivery_id}"),
+                idempotency_key_digest: format!("key:{delivery_id}"),
+                request_digest: format!("req:{delivery_id}"),
+                caller: crate::types::AgentMessageCallerContext {
+                    caller_principal: "operator:test".into(),
+                    caller_agent_id: None,
+                    principal_kind: crate::types::AgentMessagePrincipalKind::Operator,
+                    route: "test".into(),
+                    origin: crate::types::MessageOrigin::Operator {
+                        actor_id: Some("operator".into()),
+                        actor_display_name: None,
+                    },
+                    authority_class: AuthorityClass::OperatorInstruction,
+                    delivery_surface: crate::types::MessageDeliverySurface::CliPrompt,
+                    admission_context: crate::types::AdmissionContext::LocalProcess,
+                    current_turn_id: None,
+                    current_task_id: None,
+                    current_work_item_id: None,
+                    inherited_routing_context: None,
+                    routing_activation_id: None,
+                },
+                message_authority_version: None,
+                outcome: crate::types::AgentMessageDeliveryOutcome::Accepted,
+                state: AgentMessageDeliveryState::Dispatched,
+                state_version: 2,
+                admission_evidence: crate::types::AgentMessageAdmissionEvidence {
+                    identity_revision: Some(1),
+                    identity_status: Some(crate::types::AgentIdentityLifecycle::Active),
+                    runtime_status: Some("awake_running".into()),
+                    message_policy_revision: None,
+                    principal_kind: crate::types::AgentMessagePrincipalKind::Operator,
+                    principal_id: Some("operator".into()),
+                    route: "test".into(),
+                    matched_rule_index: None,
+                    derived_grant: None,
+                },
+                rejection_code: None,
+                retryable: false,
+                diagnostic: None,
+                accepted_at: Some(created_at),
+                terminal_at: None,
+                created_at,
+                updated_at: created_at,
+            },
+        )
+    };
+
+    // Case 1: orphaned dequeued claim with completed terminal turn -> Processed + Consumed.
+    let orphaned_msg = "msg-orphaned-completed";
+    let mut completed_turn = active_turn(
+        agent_id,
+        "turn-orphaned-completed",
+        1,
+        Some(orphaned_msg),
+        created_at,
+    );
+    completed_turn.terminal = Some(TurnTerminalSummary {
+        kind: TurnTerminalKind::Completed,
+        reason: Some("completed".into()),
+        no_brief_reason: None,
+        completed_at: created_at + chrono::Duration::seconds(1),
+        duration_ms: 1_000,
+    });
+    db.turn_records().upsert(&completed_turn)?;
+    db.queue_entries().upsert(&QueueEntryRecord {
+        message_id: orphaned_msg.into(),
+        agent_id: agent_id.into(),
+        priority: Priority::Normal,
+        status: QueueEntryStatus::Dequeued,
+        created_at,
+        updated_at: created_at,
+    })?;
+
+    // Case 2: active turn with indeterminate external side effect -> Aborted + Failed.
+    let external_msg = "msg-indeterminate-external";
+    let mut external_turn = active_turn(
+        agent_id,
+        "turn-indeterminate-external",
+        2,
+        Some(external_msg),
+        created_at,
+    );
+    external_turn.external_side_effect_possible = true;
+    external_turn.external_side_effect_tool_call_id = Some("ext-call-1".into());
+    db.turn_records().upsert(&external_turn)?;
+    db.queue_entries().upsert(&QueueEntryRecord {
+        message_id: external_msg.into(),
+        agent_id: agent_id.into(),
+        priority: Priority::Normal,
+        status: QueueEntryStatus::Dequeued,
+        created_at,
+        updated_at: created_at,
+    })?;
+
+    db.transaction(|tx| {
+        seed_delivery(tx, "deliv-orphaned", orphaned_msg)?;
+        seed_delivery(tx, "deliv-external", external_msg)?;
+        Ok(())
+    })?;
+
+    let report = db.recover_interrupted_runtime_state_at_startup()?;
+    assert!(report.invariant_violations.is_empty());
+    assert_eq!(
+        db.queue_entries().latest(orphaned_msg)?.unwrap().status,
+        QueueEntryStatus::Processed
+    );
+    assert_eq!(
+        db.queue_entries().latest(external_msg)?.unwrap().status,
+        QueueEntryStatus::Aborted
+    );
+    assert_eq!(
+        db.agent_message_deliveries()
+            .latest("deliv-orphaned")?
+            .unwrap()
+            .state,
+        AgentMessageDeliveryState::Consumed
+    );
+    let external_delivery = db
+        .agent_message_deliveries()
+        .latest("deliv-external")?
+        .unwrap();
+    assert_eq!(external_delivery.state, AgentMessageDeliveryState::Failed);
+    assert!(external_delivery.terminal_at.is_some());
+    Ok(())
+}
+
+#[test]
+fn post_recovery_invariant_self_check_detects_all_residual_violation_classes() -> Result<()> {
+    let (_dir, db) = runtime_db()?;
+    let active_id = "invariant-active";
+    let retired_id = "invariant-retired";
+    let now = Utc::now();
+    db.agent_identities().upsert(&active_agent(active_id))?;
+    db.agent_states()
+        .upsert_for_fixture(&AgentState::new(active_id))?;
+    let mut retired = active_agent(retired_id);
+    retired.status = crate::types::AgentRegistryStatus::Deleted;
+    db.agent_identities().upsert(&retired)?;
+
+    // Seed an active drifted WorkItem (durable rev 2, execution source_revision 1),
+    // a retired drifted WorkItem (must be ignored), a non-terminal turn, an open
+    // attempt, a dangling dequeued claim, and an interrupted attempt attached to
+    // an aborted turn.
+    let active_work = WorkItemRecord::new(active_id, "active drift", WorkItemState::Open);
+    let retired_work = WorkItemRecord::new(retired_id, "retired drift", WorkItemState::Open);
+    db.transaction(|tx| {
+        insert_new_work_item_tx(tx, &active_work)?;
+        let mut advanced_active = active_work.clone();
+        advanced_active.revision = 2;
+        update_expected_work_item_tx(tx, &advanced_active, 1)?;
+
+        insert_new_work_item_tx(tx, &retired_work)?;
+        let mut advanced_retired = retired_work.clone();
+        advanced_retired.revision = 2;
+        update_expected_work_item_tx(tx, &advanced_retired, 1)?;
+
+        for (agent, work_id) in [(active_id, &active_work.id), (retired_id, &retired_work.id)] {
+            let mut state = ExecutionProtocolState::empty(agent);
+            state.work_items.insert(
+                work_id.clone(),
+                crate::domain::execution_protocol::WorkItemExecutionRecord {
+                    source_revision: 1,
+                    state: crate::domain::execution_protocol::WorkItemExecutionState::Runnable {
+                        generation: 1,
+                        recovery_ref: None,
+                    },
+                },
+            );
+            persist_state_tx(tx, &state)?;
+        }
+
+        // Dangling non-terminal turn
+        upsert_turn_record_tx(tx, &active_turn(active_id, "turn-dangling", 1, None, now))?;
+
+        // Dangling open attempt + interrupted attempt paired with aborted turn
+        let ExecutionProtocolCommand::Admit(open_admit) =
+            execution_admission("msg-open", "attempt-dangling-open", &active_work.id)
+                .commands
+                .pop()
+                .unwrap()
+        else {
+            unreachable!()
+        };
+        let ExecutionProtocolCommand::Admit(mismatch_admit) = execution_admission(
+            "msg-mismatch",
+            "attempt-interrupted-mismatch",
+            &active_work.id,
+        )
+        .commands
+        .pop()
+        .unwrap() else {
+            unreachable!()
+        };
+        // First admit + interrupt `attempt-interrupted-mismatch`, then admit
+        // a conversation-bound open attempt so all 5 violation classes coexist.
+        let mut interrupted_admit = mismatch_admit;
+        interrupted_admit.attempt.agent_id = active_id.into();
+        interrupted_admit.attempt.turn_id = Some("turn-aborted-mismatch".into());
+        let mut open_admit = open_admit;
+        open_admit.attempt.agent_id = active_id.into();
+        open_admit.attempt.turn_id = None;
+        open_admit.attempt.binding = ExecutionBinding::Conversation {
+            interaction_id: "conv-open".into(),
+        };
+        open_admit.attempt.admitted_fences.work_item_generation = None;
+        open_admit.attempt.admitted_fences.work_item_source_revision = None;
+        let commands = vec![
+            ExecutionProtocolCommand::Admit(interrupted_admit),
+            ExecutionProtocolCommand::Interrupt(
+                crate::domain::execution_protocol::InterruptExecution {
+                    attempt_id: "attempt-interrupted-mismatch".into(),
+                    outcome_id: "outcome-interrupted-mismatch".into(),
+                    reason: "synthetic interruption".into(),
+                    interrupted_at: now.to_rfc3339(),
+                },
+            ),
+            ExecutionProtocolCommand::Admit(open_admit),
+        ];
+        let prepared = execution_protocol_repository::validate_execution_commands_tx(
+            tx,
+            active_id,
+            None,
+            &commands,
+            &[],
+            &[],
+            &[],
+        )?;
+        execution_protocol_repository::persist_execution_commands_tx(tx, prepared)?;
+
+        let mut aborted_turn =
+            poisoned_replay_turn("turn-aborted-mismatch", TurnTerminalKind::Aborted);
+        aborted_turn.agent_id = active_id.into();
+        aborted_turn.live_input_batches[0].activation_id = "attempt-interrupted-mismatch".into();
+        upsert_turn_record_tx(tx, &aborted_turn)?;
+
+        // Dangling dequeued queue claim
+        upsert_queue_entry_tx(
+            tx,
+            &QueueEntryRecord {
+                message_id: "msg-dangling-dequeued".into(),
+                agent_id: active_id.into(),
+                priority: Priority::Normal,
+                status: QueueEntryStatus::Dequeued,
+                created_at: now,
+                updated_at: now,
+            },
+        )?;
+
+        let violations = startup_recovery::verify_post_recovery_invariants_tx(tx, None)?;
+        assert_eq!(violations.len(), 5, "violations: {violations:?}");
+        assert!(violations.iter().all(|v| v.agent_id == active_id));
+        assert!(violations.iter().any(|v| {
+            v.kind == StartupRecoveryInvariantViolationKind::WorkItemSourceRevisionDrift
+                && v.entity_id == active_work.id
+                && v.detail == "source_revision=1 durable_revision=2"
+        }));
+        assert!(violations.iter().any(|v| {
+            v.kind == StartupRecoveryInvariantViolationKind::DanglingNonTerminalTurn
+                && v.entity_id == "turn-dangling"
+        }));
+        assert!(violations.iter().any(|v| {
+            v.kind == StartupRecoveryInvariantViolationKind::DanglingOpenExecutionAttempt
+                && v.entity_id == "attempt-dangling-open"
+        }));
+        assert!(violations.iter().any(|v| {
+            v.kind == StartupRecoveryInvariantViolationKind::DanglingDequeuedQueueClaim
+                && v.entity_id == "msg-dangling-dequeued"
+        }));
+        assert!(violations.iter().any(|v| {
+            v.kind == StartupRecoveryInvariantViolationKind::InterruptedAttemptTerminalTurnMismatch
+                && v.entity_id == "attempt-interrupted-mismatch"
+        }));
+        Ok(())
+    })?;
+    Ok(())
+}

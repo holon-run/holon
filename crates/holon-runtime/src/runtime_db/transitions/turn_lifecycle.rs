@@ -344,18 +344,14 @@ impl RuntimeTransitionRepository<'_> {
             .transpose()?
             .as_ref()
             != Some(&command.turn_record);
-        upsert_turn_record_tx(tx, &command.turn_record)?;
-        let mut terminal_tool_execution_applied = false;
-        for tool_execution in &command.terminal_tool_executions {
-            insert_tool_evidence_tx(tx, tool_execution)?;
-            terminal_tool_execution_applied = true;
-        }
-        let interrupted_tools = interrupt_open_tool_executions_for_terminal_turn_tx(
+        let interrupted_tools = persist_terminal_turn_and_interrupt_open_tools_tx(
             tx,
             &command.agent_id,
             &command.turn_record,
+            &command.terminal_tool_executions,
         )?;
-        terminal_tool_execution_applied |= !interrupted_tools.is_empty();
+        let terminal_tool_execution_applied =
+            !command.terminal_tool_executions.is_empty() || !interrupted_tools.is_empty();
         inject_fault(
             command.fault,
             TransitionFaultPoint::AfterTerminalTurnRecordWrite,
@@ -439,6 +435,23 @@ pub(super) fn validate_terminal_tool_execution_mutations_tx(
         );
     }
     Ok(())
+}
+
+/// Shared terminal-turn persistence entrypoint for both online turn
+/// finalization and startup crash recovery: persists the terminal `TurnRecord`,
+/// writes any explicit terminal tool executions, and interrupts every
+/// remaining open (`Pending` or `Deferred`) tool execution on that turn.
+pub(super) fn persist_terminal_turn_and_interrupt_open_tools_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    turn_record: &TurnRecord,
+    terminal_tool_executions: &[ToolExecutionRecord],
+) -> Result<Vec<ToolExecutionRecord>> {
+    upsert_turn_record_tx(tx, turn_record)?;
+    for tool_execution in terminal_tool_executions {
+        insert_tool_evidence_tx(tx, tool_execution)?;
+    }
+    interrupt_open_tool_executions_for_terminal_turn_tx(tx, agent_id, turn_record)
 }
 
 pub(super) fn interrupt_open_tool_executions_for_terminal_turn_tx(

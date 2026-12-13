@@ -492,6 +492,7 @@ async fn startup_recovery_reconciles_stranded_work_item_source_revision_for_new_
     let (harness, report) = Box::pin(harness.recover_daemon_startup()).await;
     let runtime = harness.runtime();
     assert_eq!(report.work_item_source_revisions_reconciled, 1);
+    assert!(report.invariant_violations.is_empty());
     let durable = runtime
         .runtime_db()
         .work_items()
@@ -665,6 +666,16 @@ async fn startup_recovery_leaves_unevidenced_source_revision_drift_fail_closed()
     let (harness, report) = Box::pin(harness.recover_daemon_startup()).await;
     let runtime = harness.runtime();
     assert_eq!(report.work_item_source_revisions_reconciled, 0);
+    assert_eq!(report.invariant_violations.len(), 1);
+    assert_eq!(
+        report.invariant_violations[0].kind,
+        crate::runtime_db::transitions::StartupRecoveryInvariantViolationKind::WorkItemSourceRevisionDrift
+    );
+    assert_eq!(report.invariant_violations[0].agent_id, "default");
+    assert_eq!(report.invariant_violations[0].entity_id, work_item_id);
+    assert!(report.invariant_violations[0]
+        .detail
+        .contains("source_revision=1"));
     let drifted = runtime
         .runtime_db()
         .source_revision_drifts("default")

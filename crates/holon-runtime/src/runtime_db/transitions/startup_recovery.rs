@@ -309,15 +309,8 @@ impl RuntimeDb {
                         anyhow::ensure!(input_scopes.is_none() || current_members.get(&turn.agent_id)
                             .is_some_and(|members| members.contains(&Key::new(Family::ToolExecution, &id))),
                             "startup external command attempt lacks its original writer qualification");
-                        let mut record = db::evidence::committed_tool_tx(tx, &turn.agent_id, &id)?;
+                        let record = db::evidence::committed_tool_tx(tx, &turn.agent_id, &id)?;
                         pending_call_id = record.call_binding.as_ref().map(|binding| binding.tool_call_id.clone());
-                        db::external_command_attempts::interrupt(&mut record, recovered_at);
-                        insert_tool_evidence_tx(tx, &record)?;
-                        if input_scopes.is_some() {
-                            let actual = db::evidence::committed_tool_tx(tx, &turn.agent_id, &id)?;
-                            input_facts.entry(turn.agent_id.clone()).or_default()
-                                .push(db::input_evidence_snapshot::CanonicalInputEvidence::ToolExecution(actual));
-                        }
                     }
                 }
                 if let (Some(scope), Some(ledger)) = (
@@ -369,7 +362,12 @@ impl RuntimeDb {
                                 QueueEntryStatus::Aborted
                             };
                             queue.updated_at = recovered_at;
-                            if compare_and_set_queue_entry_tx(tx, &expected, &queue)? {
+                            if queue::settle_queue_claim_with_delivery_tx(
+                                tx,
+                                &expected,
+                                &queue,
+                                "startup recovery settled indeterminate external side effect",
+                            )? {
                                 let previous = current_queue_writes.insert(queue.message_id.clone(), queue);
                                 if operator_dispatch_uncertain && previous.is_none() {
                                     report.queue_entries_changed += 1;
@@ -418,10 +416,20 @@ impl RuntimeDb {
                     completed_at: recovered_at,
                     duration_ms,
                 });
-                upsert_turn_record_tx(tx, &turn)?;
+                let interrupted_tools = turn_lifecycle::persist_terminal_turn_and_interrupt_open_tools_tx(
+                    tx,
+                    &turn.agent_id,
+                    &turn,
+                    &[],
+                )?;
                 if input_scopes.is_some() {
-                    let actual=db::repositories::committed_turn_record_tx(tx,&turn.agent_id,&turn.turn_id)?.record;
-                    input_facts.entry(turn.agent_id.clone()).or_default().push(db::input_evidence_snapshot::CanonicalInputEvidence::Turn(actual));
+                    let actual = db::repositories::committed_turn_record_tx(tx, &turn.agent_id, &turn.turn_id)?.record;
+                    let entry = input_facts.entry(turn.agent_id.clone()).or_default();
+                    entry.push(db::input_evidence_snapshot::CanonicalInputEvidence::Turn(actual));
+                    for tool in interrupted_tools {
+                        let actual = db::evidence::committed_tool_tx(tx, &turn.agent_id, &tool.id)?;
+                        entry.push(db::input_evidence_snapshot::CanonicalInputEvidence::ToolExecution(actual));
+                    }
                 }
                 let event = AuditEvent {
                     id: format!("audit:startup-interrupted-turn:{}", turn.turn_id),
@@ -505,29 +513,25 @@ impl RuntimeDb {
                         },
                     )
                 });
-                let prepared = execution_protocol_repository::validate_execution_commands_tx(
+                let applied = apply_startup_execution_command_tx(
                     tx,
                     &agent_id,
-                    None,
-                    std::slice::from_ref(&command),
-                    &[],
-                    &[],
-                    &[],
+                    &command,
+                    input_scopes.is_some(),
+                    deleting_proofs.get_mut(&agent_id).filter(|_| {
+                        use crate::runtime::resident_input_evidence::{
+                            InputEvidenceFamily as Family, InputEvidenceKey as Key,
+                        };
+                        current_members
+                            .get(&agent_id)
+                            .is_some_and(|members| members.contains(&Key::new(Family::Attempt, &attempt_id)))
+                    }),
                 );
-                match prepared {
-                    Ok(Some(prepared)) => {
-                        if let Some(proof)=deleting_proofs.get_mut(&agent_id) {
-                            use crate::runtime::resident_input_evidence::{InputEvidenceFamily as Family,InputEvidenceKey as Key};
-                            if current_members.get(&agent_id).is_some_and(|members|members.contains(&Key::new(Family::Attempt,&attempt_id))) {
-                                proof.allow_execution_recovery_tx(tx,&command)?;
-                            }
-                        }
+                match applied {
+                    Ok(Some(facts)) => {
                         if input_scopes.is_some() {
-                            let (_,facts)=execution_protocol_repository::persist_execution_commands_with_touched_facts_tx(tx,Some(prepared))?;
                             input_facts.entry(agent_id.clone()).or_default().extend(facts);
                             input_commands.entry(agent_id.clone()).or_default().push(command.clone());
-                        } else {
-                            execution_protocol_repository::persist_execution_commands_tx(tx,Some(prepared))?;
                         }
                         if matches!(&command,
                             crate::domain::execution_protocol::ExecutionProtocolCommand::Settle(
@@ -545,32 +549,23 @@ impl RuntimeDb {
                                 })
                             )
                         ) {
-                            let disposition = db::TaskResultSettlementDisposition::InvalidOrStale;
-                            if let Some(metadata) = task_metadata.as_mut() {
-                                metadata.settle_finalized_activation(
-                                    tx, &agent_id, &attempt_id, disposition, recovered_at,
-                                )?;
-                            } else {
-                                db::task_result_settlement::settle_activation_tx(
-                                    tx, &agent_id, &attempt_id, disposition, recovered_at,
-                                )?;
-                            }
+                            settle_startup_activation_tx(
+                                tx,
+                                &agent_id,
+                                &attempt_id,
+                                db::TaskResultSettlementDisposition::InvalidOrStale,
+                                recovered_at,
+                                task_metadata.as_mut(),
+                            )?;
                         }
                         if let Some((expected, recovered)) = queue_change {
-                            if !compare_and_set_queue_entry_tx(tx, &expected, &recovered)? {
+                            if !queue::settle_queue_claim_with_delivery_tx(
+                                tx,
+                                &expected,
+                                &recovered,
+                                "startup recovery quarantined execution claim",
+                            )? {
                                 bail!("startup execution claim changed inside transaction");
-                            }
-                            let delivery_state = match recovered.status {
-                                QueueEntryStatus::Processed => Some(AgentMessageDeliveryState::Consumed),
-                                QueueEntryStatus::Aborted | QueueEntryStatus::Quarantined => Some(AgentMessageDeliveryState::Failed),
-                                _ => None,
-                            };
-                            if let Some(next) = delivery_state {
-                                advance_delivery_state_for_message_tx(
-                                    tx, &recovered.message_id, next,
-                                    (next == AgentMessageDeliveryState::Failed)
-                                        .then_some("startup recovery quarantined execution claim"),
-                                )?;
                             }
                             report.queue_entries_changed += 1;
                             if !report.recovered_queue_agent_ids.contains(&agent_id) {
@@ -654,6 +649,21 @@ impl RuntimeDb {
                 for (agent, facts) in reconciled.input_facts {
                     input_facts.entry(agent).or_default().extend(facts);
                 }
+            }
+            // Post-recovery lightweight invariant self-check (#5087): surface
+            // any residual source_revision drift or dangling active claims with
+            // explicit attribution instead of letting agents silently deadlock.
+            report.invariant_violations =
+                verify_post_recovery_invariants_tx(tx, recovery_agent_ids_json)?;
+            for violation in &report.invariant_violations {
+                tracing::warn!(
+                    agent_id = %violation.agent_id,
+                    violation_kind = violation.kind.as_str(),
+                    entity_id = %violation.entity_id,
+                    detail = %violation.detail,
+                    operator_action = violation.kind.operator_action(),
+                    "startup recovery post-commit invariant violation detected"
+                );
             }
             if let Some(metadata) = task_metadata { metadata.finish(tx, &input_commands)?; }
             if let Some(scopes)=input_scopes {
@@ -739,6 +749,7 @@ impl RuntimeDb {
                 active_turns_recovered = report.interrupted_turns,
                 open_attempts_recovered = report.interrupted_execution_attempts,
                 interrupted_attempts_finalized = report.interrupted_attempts_finalized,
+                invariant_violations = report.invariant_violations.len(),
                 "startup runtime recovery transaction phases"
             );
             Ok(StartupInputRecoveryCommit {report,input_deltas,_current_writes:current_writes})
@@ -823,25 +834,14 @@ fn finalize_interrupted_replay_sources_at_startup_tx(
                     reason: reason.clone(),
                     finalized_at: recovered_at.to_rfc3339(),
                 });
-            let prepared = execution_protocol_repository::validate_execution_commands_tx(
-                tx,
-                &agent_id,
-                None,
-                std::slice::from_ref(&command),
-                &[],
-                &[],
-                &[],
-            )
-            .with_context(|| {
-                format!(
-                    "startup finalization rejected for interrupted attempt {} of agent {agent_id}",
-                    attempt.attempt_id
-                )
-            })?;
-            let (_, facts) =
-                execution_protocol_repository::persist_execution_commands_with_touched_facts_tx(
-                    tx, prepared,
-                )?;
+            let facts = apply_startup_execution_command_tx(tx, &agent_id, &command, true, None)
+                .with_context(|| {
+                    format!(
+                        "startup finalization rejected for interrupted attempt {} of agent {agent_id}",
+                        attempt.attempt_id
+                    )
+                })?
+                .unwrap_or_default();
             writes
                 .input_facts
                 .entry(agent_id.clone())
@@ -858,23 +858,14 @@ fn finalize_interrupted_replay_sources_at_startup_tx(
             } else {
                 TaskResultSettlementDisposition::InterruptedReplaySourceFinal
             };
-            let settled = if let Some(metadata) = task_metadata.as_mut() {
-                metadata.settle_finalized_activation(
-                    tx,
-                    &agent_id,
-                    &attempt.attempt_id,
-                    disposition,
-                    recovered_at,
-                )?
-            } else {
-                settle_activation_tx(
-                    tx,
-                    &agent_id,
-                    &attempt.attempt_id,
-                    disposition,
-                    recovered_at,
-                )?
-            };
+            let settled = settle_startup_activation_tx(
+                tx,
+                &agent_id,
+                &attempt.attempt_id,
+                disposition,
+                recovered_at,
+                task_metadata.as_deref_mut(),
+            )?;
 
             let mut queue_status: Option<String> = None;
             if let Some(message_id) = attempt.source_message_id.as_deref() {
@@ -903,21 +894,14 @@ fn finalize_interrupted_replay_sources_at_startup_tx(
                         QueueEntryStatus::Aborted
                     };
                     recovered.updated_at = recovered_at;
-                    if !compare_and_set_queue_entry_tx(tx, &expected, &recovered)? {
+                    if !queue::settle_queue_claim_with_delivery_tx(
+                        tx,
+                        &expected,
+                        &recovered,
+                        "startup recovery finalized interrupted replay source",
+                    )? {
                         bail!("startup finalization queue claim changed inside transaction");
                     }
-                    let delivery_state = if completed {
-                        AgentMessageDeliveryState::Consumed
-                    } else {
-                        AgentMessageDeliveryState::Failed
-                    };
-                    advance_delivery_state_for_message_tx(
-                        tx,
-                        message_id,
-                        delivery_state,
-                        (delivery_state == AgentMessageDeliveryState::Failed)
-                            .then_some("startup recovery finalized interrupted replay source"),
-                    )?;
                     queue_status = Some(
                         serde_json::to_value(&recovered.status)?
                             .as_str()
@@ -1079,36 +1063,22 @@ fn reconcile_work_item_source_revisions_at_startup_tx(
             );
             continue;
         }
-        let fingerprint = db::work_item_source_revision_repair::evidence_fingerprint(
-            tx,
-            &agent_id,
-            &work_item_id,
-            source_revision,
-            durable_revision,
-        )?;
+        let reconcile =
+            db::work_item_source_revision_repair::build_reconcile_work_item_source_revision_command_tx(
+                tx,
+                &agent_id,
+                &work_item_id,
+                source_revision,
+                durable_revision,
+            )?;
+        let fingerprint = reconcile.evidence_fingerprint.clone();
         let command =
             crate::domain::execution_protocol::ExecutionProtocolCommand::ReconcileWorkItemSourceRevision(
-                crate::domain::execution_protocol::ReconcileWorkItemSourceRevision {
-                    command_id: format!(
-                        "work_item:reconcile_source_revision:{}:{}",
-                        work_item_id, durable_revision
-                    ),
-                    work_item_id: work_item_id.clone(),
-                    expected_source_revision: source_revision,
-                    source_revision: durable_revision,
-                    evidence_fingerprint: fingerprint.clone(),
-                },
+                reconcile,
             );
-        let prepared = match execution_protocol_repository::validate_execution_commands_tx(
-            tx,
-            &agent_id,
-            None,
-            std::slice::from_ref(&command),
-            &[],
-            &[],
-            &[],
-        ) {
-            Ok(prepared) => prepared,
+        let facts = match apply_startup_execution_command_tx(tx, &agent_id, &command, true, None) {
+            Ok(Some(facts)) => facts,
+            Ok(None) => continue,
             Err(error) => {
                 // Fail closed: recovery never widens reconcile authority.
                 tracing::warn!(
@@ -1120,10 +1090,6 @@ fn reconcile_work_item_source_revisions_at_startup_tx(
                 continue;
             }
         };
-        let (_, facts) =
-            execution_protocol_repository::persist_execution_commands_with_touched_facts_tx(
-                tx, prepared,
-            )?;
         append_audit_event_tx(
             tx,
             Some(&agent_id),
@@ -1592,15 +1558,14 @@ fn converge_operator_aborted_inputs_tx(
         let mut recovered = expected.clone();
         recovered.status = QueueEntryStatus::Aborted;
         recovered.updated_at = recovered_at;
-        if !compare_and_set_queue_entry_tx(tx, &expected, &recovered)? {
+        if !queue::settle_queue_claim_with_delivery_tx(
+            tx,
+            &expected,
+            &recovered,
+            "startup recovery settled operator-aborted input",
+        )? {
             continue;
         }
-        advance_delivery_state_for_message_tx(
-            tx,
-            &expected.message_id,
-            AgentMessageDeliveryState::Failed,
-            Some("startup recovery settled operator-aborted input"),
-        )?;
         append_audit_event_tx(
             tx,
             Some(&expected.agent_id),
@@ -1752,7 +1717,12 @@ fn reconcile_orphaned_dequeued_claims_tx(
         };
         recovered.status = next_status.clone();
         recovered.updated_at = recovered_at;
-        if !compare_and_set_queue_entry_tx(tx, &expected, &recovered)? {
+        if !queue::settle_queue_claim_with_delivery_tx(
+            tx,
+            &expected,
+            &recovered,
+            "startup recovery settled orphaned queue claim",
+        )? {
             continue;
         }
         recovery.changed += 1;
@@ -1837,6 +1807,17 @@ fn startup_input_recovery_targets_tx(
                 add(Key::new(Family::ToolExecution, id))?;
             }
         }
+        let mut open_tools = tx.prepare(
+            "SELECT evidence_id FROM tool_executions
+             WHERE agent_id=?1 AND turn_id=?2
+               AND json_extract(payload_json,'$.status') IN ('deferred','pending')
+             ORDER BY created_at, evidence_id",
+        )?;
+        for tool_id in
+            open_tools.query_map(params![agent, &turn.turn_id], |row| row.get::<_, String>(0))?
+        {
+            add(Key::new(Family::ToolExecution, tool_id?))?;
+        }
         for message in turn.input_message_ids {
             add(Key::new(Family::Message, &message))?;
             let assigned:Option<String>=tx.query_row("SELECT turn_id FROM conversation_input_assignments WHERE agent_id=?1 AND message_id=?2",params![agent,message],|row|row.get(0)).optional()?;
@@ -1871,4 +1852,242 @@ fn startup_current_recovery_scope<'a>(
         StartupInputRecoveryScope::Current(scope) if scope.agent_id == agent_id => Some(scope),
         _ => None,
     })
+}
+
+/// Shared execution-protocol command validator and persistence helper used across
+/// startup recovery phases (open attempt settlement, interrupted finalization,
+/// and WorkItem source_revision reconciliation).
+fn apply_startup_execution_command_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    command: &crate::domain::execution_protocol::ExecutionProtocolCommand,
+    collect_input_facts: bool,
+    deleting_proof: Option<&mut db::input_evidence_snapshot::ExistingAdmissionInputProof>,
+) -> Result<Option<Vec<db::input_evidence_snapshot::CanonicalInputEvidence>>> {
+    let Some(prepared) = execution_protocol_repository::validate_execution_commands_tx(
+        tx,
+        agent_id,
+        None,
+        std::slice::from_ref(command),
+        &[],
+        &[],
+        &[],
+    )?
+    else {
+        return Ok(None);
+    };
+    if let Some(proof) = deleting_proof {
+        proof.allow_execution_recovery_tx(tx, command)?;
+    }
+    if collect_input_facts {
+        let (_, facts) =
+            execution_protocol_repository::persist_execution_commands_with_touched_facts_tx(
+                tx,
+                Some(prepared),
+            )?;
+        Ok(Some(facts))
+    } else {
+        execution_protocol_repository::persist_execution_commands_tx(tx, Some(prepared))?;
+        Ok(Some(Vec::new()))
+    }
+}
+
+/// Shared activation settlement helper for startup recovery phases so both
+/// open-attempt abort settlement and interrupted-replay finalization advance
+/// `task_result_settlements` through one entrypoint.
+fn settle_startup_activation_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    attempt_id: &str,
+    disposition: db::TaskResultSettlementDisposition,
+    settled_at: chrono::DateTime<Utc>,
+    task_metadata: Option<&mut db::task_snapshot::StartupTaskMetadataProof<'_, '_, '_>>,
+) -> Result<usize> {
+    if let Some(metadata) = task_metadata {
+        metadata.settle_finalized_activation(tx, agent_id, attempt_id, disposition, settled_at)
+    } else {
+        db::task_result_settlement::settle_activation_tx(
+            tx,
+            agent_id,
+            attempt_id,
+            disposition,
+            settled_at,
+        )
+    }
+}
+
+/// Read-only post-recovery invariant self-check (#5087).
+///
+/// Inspects the recovered scopes before commit for residual inconsistencies
+/// that would otherwise cause silent post-startup deadlocks:
+/// 1. Active agent open WorkItems whose execution `source_revision` diverges
+///    from durable `work_items.revision`.
+/// 2. Dangling non-terminal `turn_records` (`terminal_kind IS NULL`).
+/// 3. Dangling open `execution_protocol_attempts` (`lifecycle_state = 'open'`).
+/// 4. Dangling active `queue_entries` (`status = 'dequeued'`).
+/// 5. Interrupted attempts still attached to a non-interrupted terminal turn.
+pub(super) fn verify_post_recovery_invariants_tx(
+    tx: &Transaction<'_>,
+    recovery_agent_ids_json: Option<&str>,
+) -> Result<Vec<StartupRecoveryInvariantViolation>> {
+    let mut violations = Vec::new();
+
+    // 1. Active agent open WorkItem source_revision drift.
+    {
+        let mut statement = tx.prepare(
+            "SELECT w.agent_id, w.work_item_id, w.payload_json, e.payload_json
+             FROM work_items w
+             JOIN execution_protocol_work_items e
+               ON e.agent_id = w.agent_id AND e.work_item_id = w.work_item_id
+             WHERE (?1 IS NULL OR w.agent_id IN (SELECT value FROM json_each(?1)))
+               AND NOT EXISTS (
+                 SELECT 1 FROM agent_identities i
+                 WHERE i.agent_id = w.agent_id AND i.status <> 'active'
+               )
+             ORDER BY w.agent_id, w.work_item_id",
+        )?;
+        let rows = statement
+            .query_map([recovery_agent_ids_json], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (agent_id, work_item_id, work_json, execution_json) in rows {
+            let work: crate::types::WorkItemRecord = serde_json::from_str(&work_json)?;
+            if work.state != crate::types::WorkItemState::Open {
+                continue;
+            }
+            let execution: crate::domain::execution_protocol::WorkItemExecutionRecord =
+                serde_json::from_str(&execution_json)?;
+            if execution.source_revision != work.revision {
+                violations.push(StartupRecoveryInvariantViolation {
+                    agent_id,
+                    kind: StartupRecoveryInvariantViolationKind::WorkItemSourceRevisionDrift,
+                    entity_id: work_item_id,
+                    detail: format!(
+                        "source_revision={} durable_revision={}",
+                        execution.source_revision, work.revision
+                    ),
+                });
+            }
+        }
+    }
+
+    // 2. Dangling non-terminal turns.
+    {
+        let mut statement = tx.prepare(
+            "SELECT agent_id, turn_id
+             FROM turn_records
+             WHERE terminal_kind IS NULL
+               AND (?1 IS NULL OR agent_id IN (SELECT value FROM json_each(?1)))
+             ORDER BY agent_id, turn_id",
+        )?;
+        let rows = statement
+            .query_map([recovery_agent_ids_json], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (agent_id, turn_id) in rows {
+            violations.push(StartupRecoveryInvariantViolation {
+                agent_id,
+                kind: StartupRecoveryInvariantViolationKind::DanglingNonTerminalTurn,
+                entity_id: turn_id,
+                detail: "turn_records.terminal_kind IS NULL after startup recovery".into(),
+            });
+        }
+    }
+
+    // 3. Dangling open execution attempts.
+    {
+        let mut statement = tx.prepare(
+            "SELECT agent_id, attempt_id
+             FROM execution_protocol_attempts
+             WHERE lifecycle_state = 'open'
+               AND (?1 IS NULL OR agent_id IN (SELECT value FROM json_each(?1)))
+             ORDER BY agent_id, attempt_id",
+        )?;
+        let rows = statement
+            .query_map([recovery_agent_ids_json], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (agent_id, attempt_id) in rows {
+            violations.push(StartupRecoveryInvariantViolation {
+                agent_id,
+                kind: StartupRecoveryInvariantViolationKind::DanglingOpenExecutionAttempt,
+                entity_id: attempt_id,
+                detail: "execution_protocol_attempts.lifecycle_state='open' after startup recovery"
+                    .into(),
+            });
+        }
+    }
+
+    // 4. Dangling active (dequeued) queue claims.
+    {
+        let mut statement = tx.prepare(
+            "SELECT agent_id, message_id
+             FROM queue_entries
+             WHERE status = 'dequeued'
+               AND (?1 IS NULL OR agent_id IN (SELECT value FROM json_each(?1)))
+             ORDER BY agent_id, message_id",
+        )?;
+        let rows = statement
+            .query_map([recovery_agent_ids_json], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (agent_id, message_id) in rows {
+            violations.push(StartupRecoveryInvariantViolation {
+                agent_id,
+                kind: StartupRecoveryInvariantViolationKind::DanglingDequeuedQueueClaim,
+                entity_id: message_id,
+                detail: "queue_entries.status='dequeued' after startup recovery".into(),
+            });
+        }
+    }
+
+    // 5. Interrupted attempts still uniquely paired with a non-interrupted terminal turn (#3607).
+    {
+        let mut statement = tx.prepare(
+            "SELECT a.agent_id, a.attempt_id, MIN(t.turn_id), MIN(t.terminal_kind)
+             FROM execution_protocol_attempts a
+             JOIN turn_activation_attachments att
+               ON att.agent_id = a.agent_id AND att.activation_id = a.attempt_id
+             JOIN turn_records t
+               ON t.agent_id = att.agent_id AND t.turn_id = att.turn_id
+             WHERE a.lifecycle_state = 'interrupted'
+               AND (?1 IS NULL OR a.agent_id IN (SELECT value FROM json_each(?1)))
+             GROUP BY a.agent_id, a.attempt_id
+             HAVING MIN(att.turn_id) = MAX(att.turn_id)
+                AND MIN(t.terminal_kind) IS NOT NULL
+                AND MIN(t.terminal_kind) <> 'interrupted'
+             ORDER BY a.agent_id, a.attempt_id",
+        )?;
+        let rows = statement
+            .query_map([recovery_agent_ids_json], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (agent_id, attempt_id, turn_id, terminal_kind) in rows {
+            violations.push(StartupRecoveryInvariantViolation {
+                agent_id,
+                kind: StartupRecoveryInvariantViolationKind::InterruptedAttemptTerminalTurnMismatch,
+                entity_id: attempt_id,
+                detail: format!("turn_id={turn_id} terminal_kind={terminal_kind}"),
+            });
+        }
+    }
+
+    violations.sort();
+    violations.dedup();
+    Ok(violations)
 }

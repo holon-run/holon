@@ -410,23 +410,13 @@ fn apply_entry_tx(
             entry.work_item_id
         );
     }
-    let fingerprint = evidence_fingerprint(
+    let command = build_reconcile_work_item_source_revision_command_tx(
         tx,
         &entry.agent_id,
         &entry.work_item_id,
         entry.source_revision,
         entry.durable_revision,
     )?;
-    let command = execution_protocol::ReconcileWorkItemSourceRevision {
-        command_id: format!(
-            "work_item:reconcile_source_revision:{}:{}",
-            entry.work_item_id, entry.durable_revision
-        ),
-        work_item_id: entry.work_item_id.clone(),
-        expected_source_revision: entry.source_revision,
-        source_revision: entry.durable_revision,
-        evidence_fingerprint: fingerprint,
-    };
     let transition = execution_protocol::reconcile_work_item_source_revision(&state, &command)
         .map_err(|error| {
             anyhow!(
@@ -463,6 +453,33 @@ fn apply_entry_tx(
     )?;
     entry.repaired = true;
     Ok(())
+}
+
+/// Shared evidence-fenced `ReconcileWorkItemSourceRevision` command builder
+/// used by both offline repair and startup crash recovery (#4698 / #5087).
+pub(crate) fn build_reconcile_work_item_source_revision_command_tx(
+    tx: &rusqlite::Transaction<'_>,
+    agent_id: &str,
+    work_item_id: &str,
+    source_revision: u64,
+    durable_revision: u64,
+) -> Result<execution_protocol::ReconcileWorkItemSourceRevision> {
+    let fingerprint = evidence_fingerprint(
+        tx,
+        agent_id,
+        work_item_id,
+        source_revision,
+        durable_revision,
+    )?;
+    Ok(execution_protocol::ReconcileWorkItemSourceRevision {
+        command_id: format!(
+            "work_item:reconcile_source_revision:{work_item_id}:{durable_revision}"
+        ),
+        work_item_id: work_item_id.to_owned(),
+        expected_source_revision: source_revision,
+        source_revision: durable_revision,
+        evidence_fingerprint: fingerprint,
+    })
 }
 
 pub(crate) fn evidence_fingerprint(

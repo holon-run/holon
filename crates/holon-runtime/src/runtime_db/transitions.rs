@@ -544,6 +544,49 @@ pub(crate) struct RuntimeTransitionRepository<'a> {
     cleanup_input: Option<&'a super::input_evidence_snapshot::ExistingAdmissionInputProof>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum StartupRecoveryInvariantViolationKind {
+    WorkItemSourceRevisionDrift,
+    DanglingNonTerminalTurn,
+    DanglingOpenExecutionAttempt,
+    DanglingDequeuedQueueClaim,
+    InterruptedAttemptTerminalTurnMismatch,
+}
+
+impl StartupRecoveryInvariantViolationKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkItemSourceRevisionDrift => "work_item_source_revision_drift",
+            Self::DanglingNonTerminalTurn => "dangling_non_terminal_turn",
+            Self::DanglingOpenExecutionAttempt => "dangling_open_execution_attempt",
+            Self::DanglingDequeuedQueueClaim => "dangling_dequeued_queue_claim",
+            Self::InterruptedAttemptTerminalTurnMismatch => {
+                "interrupted_attempt_terminal_turn_mismatch"
+            }
+        }
+    }
+
+    pub(crate) const fn operator_action(self) -> &'static str {
+        match self {
+            Self::WorkItemSourceRevisionDrift => "inspect_scheduler_repair_and_run_offline_repair",
+            Self::DanglingNonTerminalTurn
+            | Self::DanglingOpenExecutionAttempt
+            | Self::DanglingDequeuedQueueClaim
+            | Self::InterruptedAttemptTerminalTurnMismatch => {
+                "inspect_startup_recovery_diagnostics"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct StartupRecoveryInvariantViolation {
+    pub agent_id: String,
+    pub kind: StartupRecoveryInvariantViolationKind,
+    pub entity_id: String,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct StartupRuntimeRecoveryReport {
     pub recovered_queue_agent_ids: Vec<String>,
@@ -557,6 +600,7 @@ pub(crate) struct StartupRuntimeRecoveryReport {
     pub interrupted_execution_attempts: usize,
     pub interrupted_attempts_finalized: usize,
     pub work_item_source_revisions_reconciled: usize,
+    pub invariant_violations: Vec<StartupRecoveryInvariantViolation>,
 }
 
 #[derive(Debug, Clone)]

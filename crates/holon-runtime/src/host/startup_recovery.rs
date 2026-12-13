@@ -402,9 +402,18 @@ impl RuntimeHost {
                 orphaned_claim_turns = recovery_report.orphaned_claim_turns,
                 daemon_restart_turns = recovery_report.daemon_restart_turns,
                 interrupted_execution_attempts = recovery_report.interrupted_execution_attempts,
+                work_item_source_revisions_reconciled = recovery_report.work_item_source_revisions_reconciled,
+                invariant_violations = recovery_report.invariant_violations.len(),
                 stale_waits_cancelled = stale_waits,
                 "startup durable reconciliation completed"
             );
+            if !recovery_report.invariant_violations.is_empty() {
+                tracing::warn!(
+                    startup_id = %observation.startup_id,
+                    invariant_violations = recovery_report.invariant_violations.len(),
+                    "startup durable reconciliation finished with residual invariant violations; inspect prior warnings"
+                );
+            }
             Ok(recovery_report)
         })
         .await;
