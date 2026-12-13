@@ -113,27 +113,33 @@ class RustSelectionTests(unittest.TestCase):
         self.assertFalse(self.plan("src/cli.rs", "crates/holon-runtime/src/runtime/tests/scheduler.rs")["cli_only"])
 
     def tiers(self, *paths):
-        preview = selection.runtime_tier_preview(paths, self.plan(*paths))
+        preview = selection.runtime_tiers(paths, self.plan(*paths))
         return {group: tier for group, (tier, _) in preview.items()}
 
-    def test_tier_preview_respects_existing_narrow_plans(self):
+    def test_tier_selection_respects_existing_narrow_plans(self):
         self.assertEqual(self.tiers("src/cli.rs"), {})
         self.assertEqual(self.tiers("crates/holon-daemon/src/tests/mod.rs"), {})
         self.assertEqual(self.tiers("crates/holon-runtime/src/runtime/tests/scheduler.rs"),
                          {"a": "full"})
         self.assertEqual(self.tiers("tests/cli_json_contract.rs"), dict.fromkeys("abcde", "core"))
 
-    def test_tier_preview_includes_consumers_and_unions_changed_test_groups(self):
+    def test_core_default_and_full_matrix_owners_are_combined(self):
         src = "crates/holon-runtime/src/"
-        roster = src + "host/agent_list_read.rs"
-        expected = {"a": "full", "b": "core", "c": "core", "d": "full", "e": "core"}
-        self.assertEqual(self.tiers(roster), expected)
-        reader = src + "runtime_db/reader_pool_tests.rs"
-        expected["b"] = "full"
-        self.assertEqual(self.tiers(roster, reader), expected)
-        self.assertEqual(self.tiers(reader, roster, "tests/http_control.rs"), expected)
-        expected["c"] = "full"
-        self.assertEqual(self.tiers(reader, roster, src + "x_search.rs"), expected)
+        reader = src + "runtime/agent_summary_read.rs"
+        expected = dict.fromkeys("abcde", "core")
+        self.assertEqual(self.tiers(reader, "docs/testing/README.md"), expected)
+        self.assertEqual(self.tiers("crates/holon-tui/src/lib.rs"), expected)
+        for path, owners in (
+            ("runtime/task_result_recovery.rs", "ae"),
+            ("runtime_db/current_query/event_page.rs", "b"),
+            ("memory/index.rs", "c"),
+            ("storage/mod.rs", "d"),
+        ):
+            with self.subTest(path=path):
+                tiers = self.tiers(reader, src + path)
+                self.assertEqual(tiers, {**expected, **dict.fromkeys(owners, "full")})
+        self.assertEqual(self.tiers(src + "memory/index.rs", src + "storage/mod.rs"),
+                         {**expected, "c": "full", "d": "full"})
 
     def test_unknown_or_shared_changes_override_narrower_tier_suggestions(self):
         reviewed = "crates/holon-runtime/src/runtime/agent_summary_read.rs"
@@ -146,9 +152,9 @@ class RustSelectionTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.tiers(reviewed, path), full)
 
-    def test_tier_preview_does_not_change_executable_outputs(self):
+    def test_only_pr_plan_exports_core_groups(self):
         paths = ["crates/holon-runtime/src/runtime/agent_summary_read.rs"]
-        for event in ("pull_request", "push"):
+        for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
             with self.subTest(event=event), tempfile.TemporaryDirectory() as directory:
                 output = Path(directory, "outputs")
                 summary = Path(directory, "summary")
@@ -159,12 +165,13 @@ class RustSelectionTests(unittest.TestCase):
                         redirect_stdout(io.StringIO()):
                     selection.plan("HEAD")
                 actual = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                if event == "pull_request":
+                    self.assertEqual(json.loads(actual.pop("runtime_core_groups")), list("abcde"))
                 self.assertEqual({key: json.loads(value) for key, value in actual.items()},
                                  self.plan(*paths))
-                self.assertNotIn("core", output.read_text())
                 if event == "pull_request":
                     self.assertIn("| lib-b | b | core |", summary.read_text())
-                    self.assertIn("| lib-a | a | full |", summary.read_text())
+                    self.assertIn("| lib-a | a | core |", summary.read_text())
                 else:
                     self.assertFalse(summary.exists())
 
@@ -293,6 +300,7 @@ class RustSelectionTests(unittest.TestCase):
                 plan = {key: json.loads(value) for key, value in (
                     line.split("=", 1) for line in output.read_text().splitlines()
                 )}
+                self.assertEqual(plan.pop("runtime_core_groups", []), [])
                 self.assertEqual(plan, self.plan())
                 self.assertTrue(plan["root"])
                 self.assertIsNone(plan["crates"])

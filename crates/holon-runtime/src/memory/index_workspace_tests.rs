@@ -201,11 +201,23 @@ fn finish_generation(storage: &AppStorage, generation: &str) -> MemorySearchInde
 
 #[tokio::test]
 async fn fresh_workspace_activation_does_not_enqueue_self_heal() {
+    check_workspace_activation(8).await;
+}
+
+#[cfg(not(holon_core_tests_only))]
+mod extended_tests {
+    #[tokio::test]
+    async fn repeated_workspace_activation_keeps_the_same_watermark() {
+        super::check_workspace_activation(16).await;
+    }
+}
+
+async fn check_workspace_activation(steps: usize) {
     let fixture = WorkspaceFixture::new().await;
     let storage = fixture.runtime.storage();
     rebuild_memory_index(storage, None).unwrap();
 
-    for step in 0..16 {
+    for step in 0..steps {
         fixture.activate(step).await;
         assert_no_self_heal(storage);
         let snapshot = fixture.runtime.execution_snapshot().await.unwrap();
@@ -227,7 +239,7 @@ async fn fresh_workspace_activation_does_not_enqueue_self_heal() {
     assert_eq!(drained.pending_count, 0);
 
     // A second pass must not enqueue redundant index work either.
-    for step in 16..32 {
+    for step in steps..2 * steps {
         fixture.activate(step).await;
         assert_no_self_heal(storage);
     }

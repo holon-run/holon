@@ -200,6 +200,26 @@ class CiTestShardsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ci_test_shards.lib_group_environment("typo")
 
+    def test_runtime_tier_is_identical_for_listing_and_execution(self):
+        import tempfile
+        for selected, expected in (("", "full"), ('["b"]', "full"), ('["a"]', "core")):
+            with self.subTest(selected=selected), tempfile.TemporaryDirectory() as target:
+                env = {"CARGO_TARGET_DIR": target, "CI_RUNTIME_TEST_GROUPS": '["a"]',
+                       "CI_RUNTIME_CORE_GROUPS": selected, "HOLON_TEST_TIER": "core"}
+                with mock.patch.dict(ci_test_shards.os.environ, env), \
+                     mock.patch.object(ci_test_shards.subprocess, "run") as run:
+                    run.return_value.stdout = "runtime::one: test\n"
+                    run.return_value.returncode = 0
+                    ci_test_shards.run_lib_shard("lib-a")
+                    self.assertEqual([call.kwargs["env"]["HOLON_TEST_TIER"]
+                                      for call in run.call_args_list], [expected, expected])
+
+    def test_invalid_core_plan_does_not_silently_reduce_coverage(self):
+        for selected in ('"a"', '["x"]', 'not-json'):
+            with mock.patch.dict(ci_test_shards.os.environ, CI_RUNTIME_CORE_GROUPS=selected), \
+                 self.assertRaises(ValueError):
+                ci_test_shards.lib_group_environment("a")
+
     def test_group_enumeration_selects_cfg_before_compilation(self):
         with mock.patch.object(ci_test_shards.subprocess, "run") as run:
             run.return_value.stdout = "runtime::tests::one: test\n"

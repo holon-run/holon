@@ -46,11 +46,12 @@ removing its check. A green run, unchanged coverage, fewer tests, or faster CI
 is supporting evidence, not proof that the right failures are still caught.
 Record non-obvious decisions in the PR; no per-test form is required.
 
-## Runtime tier preview
+## Runtime test tiers
 
-Rust PRs show a proposed core/full split in the Detect changes summary.
-The preview does not change test execution. See the [tier proposal and local
-commands](core-test-tiers-proposal.md) for the pilot scope.
+New tests run in core by default. PRs run core for selected runtime groups
+unless the change calls for full coverage. Local Cargo tests, nightly sweeps,
+manual sweeps and Beta candidate checks default to full. See the [selection
+rules and local commands](core-test-tiers.md) before splitting a test matrix.
 
 ## Existing fixtures and acceptance procedures
 

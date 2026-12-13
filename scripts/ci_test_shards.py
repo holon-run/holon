@@ -145,7 +145,13 @@ def lib_compile_group(name: str) -> str:
 def lib_group_environment(group: str) -> dict[str, str]:
     if group not in LIB_GROUPS:
         raise ValueError(f"unknown lib compile group: {group}")
-    return {**lib_environment(), "HOLON_LIB_TEST_SHARD": group}
+    env = {**lib_environment(), "HOLON_LIB_TEST_SHARD": group}
+    if "CI_RUNTIME_CORE_GROUPS" in env:
+        core = json.loads(env["CI_RUNTIME_CORE_GROUPS"] or "[]")
+        if not isinstance(core, list) or any(g not in LIB_GROUPS for g in core):
+            raise ValueError("CI_RUNTIME_CORE_GROUPS must be a list of compile group names")
+        env["HOLON_TEST_TIER"] = "core" if group in core else "full"
+    return env
 
 
 def lib_environment() -> dict[str, str]:
@@ -410,11 +416,13 @@ def run_lib_shard(shard: str, test_threads: str | None = None) -> None:
         (output / f"lib-test-names-{group}.json").write_text(
             json.dumps(sorted(names), indent=2) + "\n"
         )
-        print(f"lib compile group {group}: {len(names)} tests", file=sys.stderr)
+        env = lib_group_environment(group)
+        tier = env.get("HOLON_TEST_TIER", "full")
+        print(f"lib compile group {group}: {len(names)} tests ({tier})", file=sys.stderr)
         completed = subprocess.run(
             [*RUNTIME_LIB, "--", f"--test-threads={threads}"],
             cwd=REPO_ROOT,
-            env=lib_group_environment(group),
+            env=env,
         )
         if completed.returncode:
             failures.append(completed)

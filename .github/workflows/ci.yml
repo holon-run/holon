@@ -153,6 +153,7 @@ jobs:
       cli_only: ${{ steps.rust-selection.outputs.cli_only }}
       runtime_tests_only: ${{ steps.rust-selection.outputs.runtime_tests_only }}
       runtime_test_groups: ${{ steps.rust-selection.outputs.runtime_test_groups }}
+      runtime_core_groups: ${{ steps.rust-selection.outputs.runtime_core_groups }}
       rust_test_shards: ${{ steps.rust-selection.outputs.rust_test_shards }}
       template_validation: ${{ steps.filter.outputs.template_validation }}
       beta_smoke_scripts: ${{ steps.filter.outputs.beta_smoke_scripts }}
@@ -1148,6 +1149,7 @@ jobs:
       CI_CLI_ONLY: ${{ needs.changes.outputs.cli_only }}
       CI_RUNTIME_TESTS_ONLY: ${{ needs.changes.outputs.runtime_tests_only }}
       CI_RUNTIME_TEST_GROUPS: ${{ needs.changes.outputs.runtime_test_groups }}
+      CI_RUNTIME_CORE_GROUPS: ${{ github.event_name == 'pull_request' && needs.changes.outputs.runtime_core_groups || '[]' }}
       CI_LIB_COMPILE_TIMING: "true"
       RUSTFLAGS: -D warnings
       CARGO_INCREMENTAL: "0"

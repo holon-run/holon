@@ -85,6 +85,42 @@ jobs:
           cache-from: type=gha,scope=holon-docker
           cache-to: type=gha,mode=max,scope=holon-docker
 
+  # Beta Train waits for the entire workflow to succeed before tagging.
+  # Run against the resolved candidate even when the E2E harness is overridden.
+  beta-runtime-full:
+    name: Beta runtime full (${{ matrix.shard }})
+    if: contains(inputs.release_tag, '-beta.')
+    needs: candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [lib-a, lib-b]
+    env:
+      CI_RUNTIME_TESTS_ONLY: "true"
+      HOLON_TEST_TIER: full
+      RUSTFLAGS: -D warnings
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "16"
+      CARGO_BUILD_JOBS: "2"
+      HOLON_TEST_SATURATION_HEARTBEAT_BUDGET_MS: "1000"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          prefix-key: v1-rust
+          key: ci-rust
+          env-vars: RUSTFLAGS
+          cache-bin: false
+          save-if: false
+      - run: make test-shard SHARD=${{ matrix.shard }}
+
   task-result-recovery-required:
     name: Task-result recovery required (${{ matrix.case }})
     needs: candidate

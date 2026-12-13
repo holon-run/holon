@@ -264,6 +264,18 @@ fn enqueue(tx: &Transaction<'_>, message: &MessageEnvelope) -> Result<()> {
 #[test]
 fn migration_data_matrix_preserves_task_input_status_and_scheduling_across_lineages() -> Result<()>
 {
+    check_migration_lineages(false)
+}
+
+#[cfg(not(holon_core_tests_only))]
+mod extended_tests {
+    #[test]
+    fn intermediate_migration_prefixes_match_the_original_seed() -> anyhow::Result<()> {
+        super::check_migration_lineages(true)
+    }
+}
+
+fn check_migration_lineages(intermediate: bool) -> Result<()> {
     let mut expected_fixed = None;
     let cases = (80..=LAST_FEATURE_VERSION)
         .map(|version| (version, None))
@@ -272,6 +284,17 @@ fn migration_data_matrix_preserves_task_input_status_and_scheduling_across_linea
                 .map(move |version| (version, Some(start)))
         }));
     for (prefix, legacy_start) in cases {
+        // Both matrices compare against the same v80 seed. Exercise both ends
+        // of every legacy lineage and the feature boundary on ordinary PRs.
+        let boundary = [
+            FIRST_FEATURE_VERSION - 1,
+            FIRST_FEATURE_VERSION,
+            LAST_FEATURE_VERSION,
+        ]
+        .contains(&prefix);
+        if prefix != 80 && boundary == intermediate {
+            continue;
+        }
         let home = tempfile::tempdir()?;
         let path = home.path().join("runtime.sqlite");
         let lock = home.path().join("runtime.lock");
