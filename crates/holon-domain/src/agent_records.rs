@@ -77,9 +77,10 @@ pub struct AgentDurabilityRecord {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentLifecycleAttachment {
+    #[default]
     Independent,
     SupervisionAttached,
 }

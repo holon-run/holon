@@ -70,7 +70,7 @@ export interface paths {
         };
         /**
          * Agent roster snapshot
-         * @description Authoritative roster snapshot (RFC: observer sync): all-or-nothing membership with per-Agent event windows and latest Brief anchors from one committed read view. Served only while the agents.roster-snapshot.v1 capability is advertised; route registration alone is never sufficient.
+         * @description Authoritative roster snapshot (RFC: observer sync): active Independent Agents and currently active or attention-worthy SupervisionAttached Agents, with per-Agent event windows and latest Brief anchors from one committed read view. Served only while the agents.roster-snapshot.v1 capability is advertised.
          */
         get: operations["agentsSnapshot"];
         put?: never;
@@ -513,6 +513,26 @@ export interface paths {
          * @description Return the compact public agent status projection by default; pass detail=full for the complete AgentSummary read model.
          */
         get: operations["agentStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/subagents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List subagents
+         * @description Read a page of active identities attached to the requested supervisor without waking them. An Independent root returns flattened descendants; an attached supervisor returns direct children. Order: updated_at descending, then agent_id ascending.
+         */
+        get: operations["listSubagents"];
         put?: never;
         post?: never;
         delete?: never;
@@ -4440,9 +4460,15 @@ export interface components {
         };
         /** @description Committed event window for one Agent inside one snapshot read view. Values come from a committed database view, never from an in-memory watcher or a sequence allocator. */
         AgentEventWindow: {
-            /** @description Greatest committed event_seq visible in the response read view. */
+            /**
+             * Format: uint64
+             * @description Greatest committed event_seq visible in the response read view.
+             */
             event_head_seq: number;
-            /** @description Durable retention floor. Zero means no retained prefix has ever been deleted; a positive value is the earliest sequence that may still be replayable. */
+            /**
+             * Format: uint64
+             * @description Durable retention floor. Zero means no retained prefix has ever been deleted; a positive value is the earliest sequence that may still be replayable.
+             */
             oldest_retained_seq: number;
         };
         /** @description Identifies one canonical record for hydration termination (tombstone) or batch resolution (reference). */
@@ -4484,6 +4510,8 @@ export interface components {
             preview: string;
         };
         /** @enum {string} */
+        AgentLifecycleAttachment: "independent" | "supervision_attached";
+        /** @enum {string} */
         AgentLifecycleDisposition: "retain" | "delete_on_terminal";
         AgentLifecycleHint: {
             accepts_external_messages: boolean;
@@ -4493,6 +4521,12 @@ export interface components {
             active_workspace_entry?: components["schemas"]["ActiveWorkspaceEntry"] | null;
             attached_workspaces?: components["schemas"]["AgentListWorkspaceEntry"][];
             current_run_id?: string | null;
+            direct_supervisor_agent_id?: string | null;
+            /**
+             * Format: uint
+             * @default 0
+             */
+            folded_subagent_count: number;
             identity: components["schemas"]["AgentIdentityView"];
             /**
              * @default {
@@ -4500,13 +4534,17 @@ export interface components {
              *     }
              */
             lifecycle: components["schemas"]["AgentLifecycleHint"];
+            /** @default independent */
+            lifecycle_attachment: components["schemas"]["AgentLifecycleAttachment"];
             model: components["schemas"]["AgentListModelSummary"];
             observation?: components["schemas"]["AgentListObservation"] | null;
+            operator_attention?: components["schemas"]["OperatorAttentionProjection"] | null;
             /**
              * Format: uint
              * @default 0
              */
             pending: number;
+            root_supervisor_agent_id?: string | null;
             /**
              * @default {
              *       "posture": "unknown",
@@ -4590,7 +4628,7 @@ export interface components {
         };
         /** @description Authoritative roster snapshot (RFC: observer sync). All-or-nothing membership with per-Agent event windows and latest Brief anchors. Served by GET /api/agents/snapshot only while the agents.roster-snapshot.v1 capability is advertised; route registration alone is never sufficient. */
         AgentRosterSnapshot: {
-            /** @description Active public Agents visible to the caller in one committed read view. Private child Agents are never included. A failure to assemble one Agent fails the whole response. */
+            /** @description Independent Agents, active or attention-bearing supervision-attached subagents, and parked NeedsAttention deletions visible in one committed read view. A failure to assemble one Agent fails the whole response. */
             agents: components["schemas"]["AgentRosterEntry"][];
             /** @constant */
             contract_version: 1;
@@ -5219,6 +5257,12 @@ export interface components {
                     workspace_kind?: string | null;
                 }[];
                 current_run_id?: string | null;
+                direct_supervisor_agent_id?: string | null;
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                folded_subagent_count: number;
                 identity: {
                     agent_id: string;
                     /**
@@ -5251,6 +5295,11 @@ export interface components {
                     accepts_external_messages: boolean;
                     operator_hint?: string | null;
                 };
+                /**
+                 * @default independent
+                 * @enum {string}
+                 */
+                lifecycle_attachment: "independent" | "supervision_attached";
                 model: {
                     active_model?: string | null;
                     effective_fallback_models?: string[];
@@ -5288,11 +5337,19 @@ export interface components {
                     /** @enum {string} */
                     status: "current" | "committing" | "reconciliation_pending" | "repair_pending" | "owner_pending";
                 } | null;
+                operator_attention?: {
+                    /** @enum {string} */
+                    kind: "waiting_for_operator" | "blocked" | "cleanup_required" | "deletion_needs_attention";
+                    reason: string;
+                    /** Format: date-time */
+                    since: string;
+                } | null;
                 /**
                  * Format: uint
                  * @default 0
                  */
                 pending: number;
+                root_supervisor_agent_id?: string | null;
                 /**
                  * @default {
                  *       "posture": "unknown",
@@ -5450,6 +5507,12 @@ export interface components {
                         workspace_kind?: string | null;
                     }[];
                     current_run_id?: string | null;
+                    direct_supervisor_agent_id?: string | null;
+                    /**
+                     * Format: uint
+                     * @default 0
+                     */
+                    folded_subagent_count: number;
                     identity: {
                         agent_id: string;
                         /**
@@ -5482,6 +5545,11 @@ export interface components {
                         accepts_external_messages: boolean;
                         operator_hint?: string | null;
                     };
+                    /**
+                     * @default independent
+                     * @enum {string}
+                     */
+                    lifecycle_attachment: "independent" | "supervision_attached";
                     model: {
                         active_model?: string | null;
                         effective_fallback_models?: string[];
@@ -5519,11 +5587,19 @@ export interface components {
                         /** @enum {string} */
                         status: "current" | "committing" | "reconciliation_pending" | "repair_pending" | "owner_pending";
                     } | null;
+                    operator_attention?: {
+                        /** @enum {string} */
+                        kind: "waiting_for_operator" | "blocked" | "cleanup_required" | "deletion_needs_attention";
+                        reason: string;
+                        /** Format: date-time */
+                        since: string;
+                    } | null;
                     /**
                      * Format: uint
                      * @default 0
                      */
                     pending: number;
+                    root_supervisor_agent_id?: string | null;
                     /**
                      * @default {
                      *       "posture": "unknown",
@@ -8528,6 +8604,14 @@ export interface components {
             ok: boolean;
             user_id: string;
         };
+        /** @enum {string} */
+        OperatorAttentionKind: "waiting_for_operator" | "blocked" | "cleanup_required" | "deletion_needs_attention";
+        OperatorAttentionProjection: {
+            kind: components["schemas"]["OperatorAttentionKind"];
+            reason: string;
+            /** Format: date-time */
+            since: string;
+        };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         OperatorIngressRequest: {
             [key: string]: unknown;
@@ -10685,6 +10769,20 @@ export interface components {
             /** Format: date-time */
             ts: string;
             type: string;
+        };
+        SubagentListItem: {
+            direct_supervisor_agent_id: string | null;
+            identity: components["schemas"]["AgentIdentityView"];
+            latest_brief: components["schemas"]["AgentLatestBrief"] | null;
+            scheduling_posture: components["schemas"]["AgentPostureProjection"];
+            status: components["schemas"]["AgentStatus"];
+            /** Format: date-time */
+            updated_at: string;
+        };
+        SubagentListPage: {
+            limit: number;
+            next_cursor: string | null;
+            subagents: components["schemas"]["SubagentListItem"][];
         };
         /** SyncTemplateRemoteSourcesRequest */
         SyncTemplateRemoteSourcesRequest: {
@@ -12871,6 +12969,52 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listSubagents: {
+        parameters: {
+            query?: {
+                filter?: "folded" | "active" | "all";
+                limit?: number;
+                /** @description Opaque next_cursor from a page for the same supervisor and filter. */
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubagentListPage"];
                 };
             };
             /** @description Client error JSON response. */

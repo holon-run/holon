@@ -413,6 +413,7 @@ async fn full_fleet_summaries_filter_before_copy_and_keep_cold_agents_unloaded()
         record.name = Some(format!("{id} {}", "excluded 汉🦀".repeat(8192)));
         if private {
             record.visibility = AgentVisibility::Private;
+            record.ownership = Some(AgentOwnership::ParentSupervised);
         } else {
             record.status = AgentRegistryStatus::Deleting;
         }
@@ -466,6 +467,7 @@ async fn fleet_public_filter_does_not_copy_excluded_inventory_or_activate_cold_a
         record.name = Some(format!("{id}{}", "unselected 汉🦀".repeat(8192)));
         if private {
             record.visibility = AgentVisibility::Private;
+            record.ownership = Some(AgentOwnership::ParentSupervised);
         }
         if deleting {
             record.status = AgentRegistryStatus::Deleting;

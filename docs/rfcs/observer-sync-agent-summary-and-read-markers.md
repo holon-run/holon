@@ -527,12 +527,26 @@ participate in exact unread calculation.
 
 The roster snapshot is authoritative for membership, authorization visibility,
 and event-window anchors. In Phase 3 its visibility set is the same set of
-active public Agents exposed by the existing remote-access Agent list and
-global event stream. Private child Agents are not added to the Web roster.
-Future expansion to a broader authorized visibility model requires an explicit
-contract revision and visibility policy generation change. The roster is not a
+active Independent Agents and currently active or attention-worthy
+SupervisionAttached Agents. The remote-access Agent list uses the same
+membership rule. Creation lineage does not turn an Independent Agent into a
+child. The roster is not a
 conversation projection snapshot and does not allow the client to skip event
 replay.
+
+The roster returns current direct supervision and a flattened Independent root.
+Cold attached identities are counted at their root but do not consume hot
+roster entries. `GET /api/agents/{agent_id}/subagents` enumerates folded, active
+or all attached identities with the same remote-access authorization, without
+starting a runtime. The page cursor is a continuation over `(updated_at DESC,
+agent_id ASC)` for that supervisor and filter, not a pinned roster snapshot.
+
+Operator attention uses the timestamp of the underlying wait, recovery pause,
+or lifecycle transition. Live ACP permission and elicitation prompts contribute
+only their kind-specific reason and creation time, not their payload. The host
+captures that live metadata as the first SQLite read pins its committed view;
+answering, timing out or dropping a prompt removes it rather than relying on
+audit history to infer whether it is still pending.
 
 The following must be read under one consistent database view or an equivalent
 pinned snapshot:

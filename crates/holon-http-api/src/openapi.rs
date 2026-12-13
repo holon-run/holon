@@ -752,7 +752,7 @@ fn component_schemas() -> Map<String, Value> {
                 "visibility_scope_id": { "type": "string", "description": "Server-generated scope id derived from stable runtime identity, resolved authority, normalized visibility entitlement, and policy generation. Never contains credentials or tokens." },
                 "agents": {
                     "type": "array",
-                    "description": "Active public Agents visible to the caller in one committed read view. Private child Agents are never included. A failure to assemble one Agent fails the whole response.",
+                    "description": "Independent Agents, active or attention-bearing supervision-attached subagents, and parked NeedsAttention deletions visible in one committed read view. A failure to assemble one Agent fails the whole response.",
                     "items": { "$ref": "#/components/schemas/AgentRosterEntry" }
                 }
             },
@@ -785,9 +785,10 @@ fn component_schemas() -> Map<String, Value> {
             "type": "object",
             "description": "Committed event window for one Agent inside one snapshot read view. Values come from a committed database view, never from an in-memory watcher or a sequence allocator.",
             "properties": {
-                "event_head_seq": { "type": "integer", "minimum": 0, "description": "Greatest committed event_seq visible in the response read view." },
+                "event_head_seq": { "type": "integer", "format": "uint64", "minimum": 0, "description": "Greatest committed event_seq visible in the response read view." },
                 "oldest_retained_seq": {
                     "type": "integer",
+                    "format": "uint64",
                     "minimum": 0,
                     "description": "Durable retention floor. Zero means no retained prefix has ever been deleted; a positive value is the earliest sequence that may still be replayable."
                 }
@@ -805,7 +806,7 @@ fn component_schemas() -> Map<String, Value> {
                 "brief_id": { "type": "string" },
                 "created_event_seq": {
                     "oneOf": [
-                        { "type": "integer", "minimum": 0 },
+                        { "type": "integer", "format": "uint64", "minimum": 0 },
                         { "type": "null" }
                     ],
                     "description": "Immutable brief_created event linkage; null when the Brief cannot be linked to a unique retained event. Null-linked Briefs do not participate in exact unread calculation."
@@ -814,6 +815,35 @@ fn component_schemas() -> Map<String, Value> {
                 "preview": { "type": "string", "maxLength": 512, "description": "Bounded to 512 UTF-8 bytes. Full Brief content remains available from the canonical Brief APIs." }
             },
             "required": ["brief_id", "created_event_seq", "created_at", "preview"],
+            "additionalProperties": false
+        }),
+    );
+    schemas.insert(
+        "SubagentListPage".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "subagents": { "type": "array", "items": { "$ref": "#/components/schemas/SubagentListItem" } },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                "next_cursor": { "oneOf": [{ "type": "string" }, { "type": "null" }] }
+            },
+            "required": ["subagents", "limit", "next_cursor"],
+            "additionalProperties": false
+        }),
+    );
+    schemas.insert(
+        "SubagentListItem".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "identity": { "$ref": "#/components/schemas/AgentIdentityView" },
+                "status": { "$ref": "#/components/schemas/AgentStatus" },
+                "scheduling_posture": { "$ref": "#/components/schemas/AgentPostureProjection" },
+                "latest_brief": { "oneOf": [{ "$ref": "#/components/schemas/AgentLatestBrief" }, { "type": "null" }] },
+                "updated_at": { "type": "string", "format": "date-time" },
+                "direct_supervisor_agent_id": { "oneOf": [{ "type": "string" }, { "type": "null" }] }
+            },
+            "required": ["identity", "status", "scheduling_posture", "latest_brief", "updated_at", "direct_supervisor_agent_id"],
             "additionalProperties": false
         }),
     );

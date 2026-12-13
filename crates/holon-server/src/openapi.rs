@@ -66,7 +66,8 @@ const ROUTES: &[RouteSpec] = &[
     route_with_response("get", "/agents/brief-read-states", "briefReadStates", "agents", "Brief read states", "Return the authoritative per-Agent Brief read cursor and exact unread count for the current principal and visibility scope.", None, "BriefReadStates", AuthKind::RemoteAccess),
     route_with_response("get", "/agents/{agent_id}/brief-read-state", "briefReadState", "agents", "Brief read state", "Return the authoritative Brief read cursor and exact unread count for one visible public Agent.", None, "BriefReadState", AuthKind::RemoteAccess),
     route_with_response("post", "/agents/{agent_id}/brief-read-cursor", "markBriefRead", "agents", "Mark Briefs read", "Advance one Agent's Brief read cursor monotonically. Requested cursors beyond the committed event head are clamped to that head.", Some("MarkBriefReadRequest"), "MarkBriefReadResult", AuthKind::RemoteAccess),
-    route_with_response("get", "/agents/snapshot", "agentsSnapshot", "agents", "Agent roster snapshot", "Authoritative roster snapshot (RFC: observer sync): all-or-nothing membership with per-Agent event windows and latest Brief anchors from one committed read view. Served only while the agents.roster-snapshot.v1 capability is advertised; route registration alone is never sufficient.", None, "AgentRosterSnapshot", AuthKind::RemoteAccess),
+    route_with_response("get", "/agents/snapshot", "agentsSnapshot", "agents", "Agent roster snapshot", "Authoritative roster snapshot (RFC: observer sync): active Independent Agents and currently active or attention-worthy SupervisionAttached Agents, with per-Agent event windows and latest Brief anchors from one committed read view. Served only while the agents.roster-snapshot.v1 capability is advertised.", None, "AgentRosterSnapshot", AuthKind::RemoteAccess),
+    route_with_response("get", "/agents/{agent_id}/subagents", "listSubagents", "agents", "List subagents", "Read a page of active identities attached to the requested supervisor without waking them. An Independent root returns flattened descendants; an attached supervisor returns direct children. Order: updated_at descending, then agent_id ascending.", None, "SubagentListPage", AuthKind::RemoteAccess),
     route_with_response("get", "/agents/{agent_id}/projection-snapshot", "agentProjectionSnapshot", "agents", "Agent projection snapshot", "Per-Agent canonical projection snapshot for an active Agent, including subagents (RFC: observer sync): compact current state plus revision anchors at one committed consistency boundary. snapshot_through_seq equals the committed per-Agent event head of the same view; clients replay only event_seq greater than it. Served only while the agents.projection-snapshot.v1 capability is advertised; route registration alone is never sufficient.", None, "AgentProjectionSnapshot", AuthKind::RemoteAccess),
     route_with_response("get", "/agents/{agent_id}/conversation", "agentConversation", "agents", "Conversation summary snapshot", "Bounded conversation turn summaries, active turns, pending inputs, coverage boundary, and event head from one committed read transaction. Query parameters: limit and opaque before cursor. Served only while agents.conversation-read.v1 is advertised.", None, "ConversationSummaryResponse", AuthKind::RemoteAccess),
     route_with_response("post", "/agents/{agent_id}/conversation/locate", "agentConversationLocate", "agents", "Locate a canonical conversation source", "Resolve exact message or Brief ownership and a bounded bidirectional history window without mutating read markers. Non-conversation and pending sources are explicit.", Some("ConversationLocateRequest"), "ConversationLocateResponse", AuthKind::RemoteAccess),
@@ -764,6 +765,13 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
                 "description": "Opaque `model_ref` cursor returned by the preceding page. Pages concatenate back into the full filtered sequence; an unknown cursor returns `invalid_cursor` instead of restarting.",
                 "schema": { "type": "string", "minLength": 1 }
             }),
+        ]);
+    }
+    if spec.operation_id == "listSubagents" {
+        parameters.extend([
+            json!({"name": "filter", "in": "query", "schema": {"type": "string", "enum": ["folded", "active", "all"], "default": "folded"}}),
+            json!({"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}}),
+            json!({"name": "cursor", "in": "query", "description": "Opaque next_cursor from a page for the same supervisor and filter.", "schema": {"type": "string", "maxLength": 2048}}),
         ]);
     }
     if spec.operation_id == "listInboxEntries" {

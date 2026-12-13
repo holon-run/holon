@@ -9,6 +9,8 @@
   "oldest_retained_seq": 4,
   "projection": {
     "agent": {
+      "lifecycle_attachment": "independent",
+      "folded_subagent_count": 0,
       "identity": {
         "agent_id": "worker-a",
         "can_rename": false,

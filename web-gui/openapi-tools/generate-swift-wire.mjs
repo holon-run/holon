@@ -9,7 +9,14 @@ const toolsDirectory = dirname(fileURLToPath(import.meta.url));
 const outputDirectory = fileURLToPath(new URL(
   "../../packages/client-sdk-swift/Sources/HolonWire/Generated/", import.meta.url,
 ));
-const roots = ["HandshakeResponse", "AgentListResponse", "ErrorResponse", "SessionResponse"];
+const roots = [
+  "HandshakeResponse",
+  "AgentListResponse",
+  "AgentRosterSnapshot",
+  "SubagentListPage",
+  "ErrorResponse",
+  "SessionResponse",
+];
 const execFileAsync = promisify(execFile);
 
 function schemaClosure(schemas) {

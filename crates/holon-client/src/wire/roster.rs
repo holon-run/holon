@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use holon_domain::AgentListEntry;
+use holon_domain::{AgentIdentityView, AgentListEntry, AgentPostureProjection, AgentStatus};
 use serde::{Deserialize, Serialize};
 
 /// Authoritative roster snapshot for membership, authorization visibility,
@@ -13,8 +13,8 @@ pub struct AgentRosterSnapshot {
     pub runtime_id: String,
     pub event_log_epoch: String,
     pub visibility_scope_id: String,
-    /// Active public Agents visible to the caller. Private child Agents are
-    /// never included.
+    /// Active Independent Agents and currently active or attention-worthy
+    /// SupervisionAttached Agents visible to the caller.
     pub agents: Vec<AgentRosterEntry>,
 }
 
@@ -49,4 +49,21 @@ pub struct AgentLatestBrief {
     /// Bounded preview, at most `LATEST_BRIEF_PREVIEW_MAX_UTF8_BYTES`
     /// UTF-8 bytes. Full text remains available from the Brief APIs.
     pub preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SubagentListPage {
+    pub subagents: Vec<SubagentListItem>,
+    pub limit: usize,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SubagentListItem {
+    pub identity: AgentIdentityView,
+    pub status: AgentStatus,
+    pub scheduling_posture: AgentPostureProjection,
+    pub latest_brief: Option<AgentLatestBrief>,
+    pub updated_at: DateTime<Utc>,
+    pub direct_supervisor_agent_id: Option<String>,
 }

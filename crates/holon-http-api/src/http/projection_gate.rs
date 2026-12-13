@@ -33,6 +33,7 @@ pub(crate) const PROJECTION_STALE_FALLBACK_MAX_AGE: Duration = Duration::from_se
 pub(crate) enum ProjectionKey {
     AgentsList(Option<String>),
     AgentsRosterSnapshot(String),
+    Subagents(String, String),
     AgentProjectionSnapshot(String, String),
     AgentState(String),
 }
@@ -284,7 +285,9 @@ impl ProjectionGate {
             ProjectionKey::AgentState(id) | ProjectionKey::AgentProjectionSnapshot(id, _) => {
                 id == agent_id
             }
-            ProjectionKey::AgentsList(_) | ProjectionKey::AgentsRosterSnapshot(_) => true,
+            ProjectionKey::AgentsList(_)
+            | ProjectionKey::AgentsRosterSnapshot(_)
+            | ProjectionKey::Subagents(_, _) => true,
         };
         let mut state = self.state.lock().expect("projection gate lock poisoned");
         state.stale.retain(|key, _| !affected(key));

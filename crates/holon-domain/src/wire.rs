@@ -403,6 +403,7 @@ impl SlimAgentDto {
             effective_service_tier: self.model.effective_service_tier,
         };
         let mut summary = AgentListEntry {
+            roster: Default::default(),
             observation: None,
             identity: self.identity,
             status: self.agent.status.clone(),

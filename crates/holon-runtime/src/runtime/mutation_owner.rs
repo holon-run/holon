@@ -14,7 +14,8 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use super::{
     agent_list_projection::{
-        is_listed, AgentListProjection, AgentListProjectionSource, PUBLICATION_OPERATION,
+        is_list_publication_candidate, AgentListProjection, AgentListProjectionSource,
+        PUBLICATION_OPERATION,
     },
     mutation_witness::{MutationWitness, MutationWitnessKind},
     resident_input_evidence::{InputEvidenceScope, ResidentInputEvidence},
@@ -416,7 +417,10 @@ impl MutationOwnerRegistry {
         publisher.start_pending();
         let source = &publisher.source;
         let mut pending = Vec::new();
-        for identity in identities.iter().filter(|identity| is_listed(identity)) {
+        for identity in identities
+            .iter()
+            .filter(|identity| is_list_publication_candidate(identity))
+        {
             let slot = self.slot(&identity.agent_id, identity.incarnation);
             let publication = slot.publication.lock().expect("publication poisoned");
             if publication.recovery.is_none()
@@ -485,6 +489,22 @@ impl MutationOwnerRegistry {
     pub(crate) async fn shutdown_agent_list_repairs(&self) {
         if let Some(publisher) = &self.list_publisher {
             publisher.shutdown().await;
+        }
+    }
+
+    pub(crate) fn prepare_deleting_agent_list(&self, identity: &AgentIdentityRecord) {
+        if self.list_publisher.is_none() || identity.status != AgentRegistryStatus::Deleting {
+            return;
+        }
+        let slot = self.slot(&identity.agent_id, identity.incarnation);
+        let mut publication = slot.publication.lock().expect("publication poisoned");
+        if publication.recovery.is_none()
+            && !matches!(&publication.roster, PreparedAgentList::Ready(entry)
+                if entry.identity_revision == identity.revision)
+        {
+            publication.install_roster(PreparedAgentList::Ready(Arc::new(
+                AgentListProjection::unlisted_deleting(identity),
+            )));
         }
     }
 
@@ -2435,9 +2455,25 @@ impl MutationReservation {
             },
         };
         let Some(identity) = identity.filter(|identity| {
-            identity.incarnation == self.identity_incarnation() && is_listed(identity)
+            identity.incarnation == self.identity_incarnation()
+                && is_list_publication_candidate(identity)
         }) else {
             return PreparedAgentList::Unlisted;
+        };
+        let previous_meta = {
+            let publication = self
+                .owner
+                .slot
+                .publication
+                .lock()
+                .expect("publication poisoned");
+            match &publication.roster {
+                PreparedAgentList::Ready(projection) => Some(projection.roster_meta().clone()),
+                _ => publication
+                    .observer_roster
+                    .as_ref()
+                    .map(|published| published.projection.roster_meta().clone()),
+            }
         };
         let prepared = (|| -> anyhow::Result<_> {
             if let KnownCommit::State {
@@ -2460,6 +2496,7 @@ impl MutationReservation {
                     queue,
                     work.as_deref(),
                     scheduling.as_deref(),
+                    previous_meta.as_ref(),
                 )? {
                     return Ok(entry);
                 }

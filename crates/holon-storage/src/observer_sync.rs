@@ -39,6 +39,9 @@ const AGENT_ROSTER_IDENTITIES_SQL: &str = "SELECT i.agent_id,
        ON watermarks.scope_key = 'agent:' || i.agent_id
      WHERE i.status = 'active' AND i.visibility = 'public'
      ORDER BY i.agent_id";
+mod roster;
+pub use roster::{AgentListRelationRow, AgentRosterAnchors, AgentRosterCandidate};
+
 const AGENT_ROSTER_STATES_SQL: &str = "SELECT s.agent_id, s.payload_json,
        (SELECT COUNT(*) FROM queue_entries q
         WHERE q.agent_id = s.agent_id AND q.status IN ('queued', 'interrupted'))
@@ -1243,7 +1246,7 @@ impl ObserverSync {
     }
 
     /// Proves the roster read view is assemblable and sound for this database:
-    /// every active public member's identity and committed state payloads
+    /// every active candidate's identity and committed state payloads
     /// parse, latest-Brief timestamps parse, and event windows are ordered.
     /// A row that cannot assemble would fail a whole snapshot response, so the
     /// capability degrades instead.
@@ -1252,6 +1255,11 @@ impl ObserverSync {
             "agent_identities",
             "agent_states",
             "queue_entries",
+            "agent_lifecycle_attachment_records",
+            "agent_supervisions",
+            "agent_deletion_jobs",
+            "work_items",
+            "wait_conditions",
             "audit_events",
             "audit_event_retention_watermarks",
             "runtime_sequences",
@@ -1261,23 +1269,50 @@ impl ObserverSync {
                 return Ok(false);
             }
         }
-        let snapshot = self.collect_agent_roster_rows(connection)?;
-        for row in &snapshot.rows {
-            serde_json::from_str::<AgentIdentityRecord>(&row.identity_json).with_context(|| {
-                format!("unreadable roster identity payload for {}", row.agent_id)
-            })?;
-            if let Some(state_json) = row.agent_state_json.as_deref() {
-                serde_json::from_str::<holon_domain::AgentState>(state_json).with_context(
-                    || format!("unreadable roster agent state payload for {}", row.agent_id),
-                )?;
+        let candidates = self.collect_roster_candidates(connection)?;
+        let mut anchors = self.collect_selected_roster_anchors(
+            connection,
+            &candidates
+                .iter()
+                .map(|row| row.agent_id.as_str())
+                .collect::<Vec<_>>(),
+        )?;
+        for row in candidates {
+            let identity = serde_json::from_str::<AgentIdentityRecord>(&row.identity_json)
+                .with_context(|| {
+                    format!("unreadable roster identity payload for {}", row.agent_id)
+                })?;
+            anyhow::ensure!(
+                identity.agent_id == row.agent_id
+                    && (identity.status == holon_domain::AgentRegistryStatus::Active
+                        || (identity.status == holon_domain::AgentRegistryStatus::Deleting
+                            && row.deletion_since.is_some())),
+                "roster identity scope differs for {}",
+                row.agent_id
+            );
+            if let Some(state_json) = row.state_json.as_deref() {
+                let state = serde_json::from_str::<holon_domain::AgentState>(state_json)
+                    .with_context(|| {
+                        format!("unreadable roster agent state payload for {}", row.agent_id)
+                    })?;
+                anyhow::ensure!(state.id == row.agent_id, "roster state scope differs");
             }
-            if let Some(brief) = row.latest_brief.as_ref() {
+            for value in [row.state_updated_at, row.cleanup_since, row.deletion_since]
+                .into_iter()
+                .flatten()
+            {
+                chrono_datetime(&value)?;
+            }
+            let anchor = anchors
+                .remove(&row.agent_id)
+                .context("missing roster anchors")?;
+            if let Some(brief) = anchor.latest_brief {
                 chrono_datetime(&brief.created_at).with_context(|| {
                     format!("unreadable latest brief timestamp for {}", row.agent_id)
                 })?;
             }
             anyhow::ensure!(
-                row.event_head_seq.saturating_add(1) >= row.oldest_retained_seq,
+                anchor.event_head_seq.saturating_add(1) >= anchor.oldest_retained_seq,
                 "roster event window for {} is inverted",
                 row.agent_id
             );

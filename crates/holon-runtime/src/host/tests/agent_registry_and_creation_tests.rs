@@ -416,6 +416,567 @@ fn append_public_identity(host: &RuntimeHost, agent_id: &str) -> AgentIdentityRe
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
+async fn dynamic_roster_flattens_nested_supervision_and_pages_folded_children() -> Result<()> {
+    use holon_domain::{AgentLifecycleAttachment, OperatorAttentionKind};
+
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let root = append_public_identity(&host, "roster-root");
+    let historical = AgentIdentityRecord::new(
+        "historical-independent",
+        AgentKind::Named,
+        AgentVisibility::Private,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    )
+    .with_lineage_parent_agent_id(Some(root.agent_id.clone()));
+    db.agent_identities().upsert(&historical)?;
+    for (id, parent) in [("roster-a", "roster-root"), ("roster-b", "roster-a")] {
+        let task = format!("fixture-task-{id}");
+        let mut child = AgentIdentityRecord::new(
+            id,
+            AgentKind::Child,
+            AgentVisibility::Private,
+            AgentOwnership::ParentSupervised,
+            AgentProfilePreset::PrivateChild,
+            Some(parent.into()),
+            Some(task.clone()),
+        );
+        child.updated_at = root.updated_at;
+        db.agent_identities().upsert(&child)?;
+        let relations = supervised_creation_records(&child, parent, &task, None);
+        db.agent_canonical_relations()
+            .upsert_supervision(relations.supervision.as_ref().unwrap())?;
+    }
+
+    let entry = |id: &str| -> Result<_> {
+        Ok(host
+            .agent_roster_snapshot()?
+            .agents
+            .into_iter()
+            .find(|entry| entry.agent.identity.agent_id == id)
+            .map(|entry| entry.agent))
+    };
+    let independent = entry("historical-independent")?.unwrap();
+    assert_eq!(independent.roster.lifecycle_attachment, AgentLifecycleAttachment::Independent);
+    assert_eq!(independent.roster.root_supervisor_agent_id, None);
+    assert_eq!(entry("roster-root")?.unwrap().roster.folded_subagent_count, 2);
+    assert!(entry("roster-b")?.is_none());
+    let first = host.subagent_list_page_scoped(db, "roster-root", SubagentFilter::Folded, 1, None)?.unwrap();
+    assert_eq!(first.subagents[0].identity.agent_id, "roster-a");
+    let next = host.subagent_list_page_scoped(db, "roster-root", SubagentFilter::Folded, 1, first.next_key)?.unwrap();
+    assert_eq!(next.subagents[0].identity.agent_id, "roster-b");
+    assert_eq!(next.subagents[0].direct_supervisor_agent_id.as_deref(), Some("roster-a"));
+    assert!(next.next_key.is_none());
+    assert!(host.inner.runtimes.read().await.agents.is_empty());
+
+    let mut state = AgentState::new("roster-b");
+    state.status = AgentStatus::AwaitingTask;
+    db.agent_states().upsert_for_fixture(&state)?;
+    for id in ["historical-independent", "roster-a", "roster-b"] {
+        if let Some(identity) = db.agent_identities().latest(id)? {
+            host.cache_agent_identity(&identity)?;
+        }
+    }
+    host.refresh_agent_list()?;
+    let running = entry("roster-b")?.unwrap();
+    assert_eq!(running.roster.root_supervisor_agent_id.as_deref(), Some("roster-root"));
+    assert_eq!(running.roster.direct_supervisor_agent_id.as_deref(), Some("roster-a"));
+    assert_eq!(entry("roster-root")?.unwrap().roster.folded_subagent_count, 1);
+    assert!(host.list_agent_entries().await?.iter().any(|entry| entry.identity.agent_id == "roster-b"));
+
+    state.status = AgentStatus::Asleep;
+    state.projection_recovery_pause = Some(holon_domain::ProjectionRecoveryPause {
+        old_workspace_id: "missing-workspace".into(),
+        old_execution_root_id: "missing-root".into(),
+        reason: "fixture worktree is missing".into(),
+        paused_at: root.updated_at,
+        agent_home_confirmed_at: None,
+    });
+    db.agent_states().upsert_for_fixture(&state)?;
+    let attention = entry("roster-b")?.unwrap().roster.operator_attention.unwrap();
+    assert_eq!(attention.kind, OperatorAttentionKind::Blocked);
+    assert_eq!(attention.since, root.updated_at);
+    assert_eq!(entry("roster-b")?.unwrap().roster.operator_attention, Some(attention));
+    state.projection_recovery_pause = None;
+    db.agent_states().upsert_for_fixture(&state)?;
+    assert!(entry("roster-b")?.is_none());
+
+    let now = Utc::now();
+    db.queue_entries().upsert(&QueueEntryRecord {
+        message_id: "fixture-new-input".into(),
+        agent_id: "roster-b".into(),
+        priority: Priority::Normal,
+        status: QueueEntryStatus::Queued,
+        created_at: now,
+        updated_at: now,
+    })?;
+    let queued = entry("roster-b")?.unwrap();
+    assert_eq!(queued.pending, 1);
+    assert!(queued.roster.operator_attention.is_none());
+    assert!(host.inner.runtimes.read().await.agents.is_empty());
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn parked_deletion_needs_attention_enters_roster_without_loading_or_folding() -> Result<()> {
+    use holon_domain::{
+        AgentDeletionFailureKind, AgentDeletionJob, AgentDeletionMode, AgentDeletionPhase,
+        AgentDeletionRequiredInput, AgentDeletionStatus, AgentLifecycleAttachment,
+        OperatorAttentionKind,
+    };
+
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let root = append_public_identity(&host, "del-root");
+    let parked_at = root.updated_at + chrono::Duration::seconds(30);
+
+    let make_job = |deletion_id: &str, agent_id: &str, status: AgentDeletionStatus| {
+        AgentDeletionJob {
+            deletion_id: deletion_id.into(),
+            agent_id: agent_id.into(),
+            mode: AgentDeletionMode::Delete,
+            status,
+            phase: AgentDeletionPhase::Home,
+            requested_by: "operator".into(),
+            expected_identity_revision: 1,
+            cascade_private_children: false,
+            archive_path: None,
+            attempts: 3,
+            last_error: Some("fixture blocker".into()),
+            failure_kind: (status == AgentDeletionStatus::NeedsAttention)
+                .then_some(AgentDeletionFailureKind::TerminalInvariant),
+            required_input: (status == AgentDeletionStatus::NeedsAttention)
+                .then_some(AgentDeletionRequiredInput::OwnershipResolution),
+            abandon_cleanup: None,
+            next_attempt_at: None,
+            created_at: root.updated_at,
+            updated_at: parked_at,
+            completed_at: (status == AgentDeletionStatus::Completed).then_some(parked_at),
+            residue_verified_at: None,
+        }
+    };
+
+    let insert_job = |job: &AgentDeletionJob| -> Result<()> {
+        let status_str = serde_json::to_value(job.status)?
+            .as_str()
+            .unwrap()
+            .to_string();
+        let phase_str = serde_json::to_value(job.phase)?
+            .as_str()
+            .unwrap()
+            .to_string();
+        let payload = serde_json::to_string(job)?;
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO agent_deletion_jobs
+                 (deletion_id, agent_id, status, phase, created_at, updated_at, completed_at, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    job.deletion_id,
+                    job.agent_id,
+                    status_str,
+                    phase_str,
+                    job.created_at.to_rfc3339(),
+                    job.updated_at.to_rfc3339(),
+                    job.completed_at.map(|ts| ts.to_rfc3339()),
+                    payload,
+                ],
+            )?;
+            Ok(())
+        })
+    };
+
+    // Real parked deletion: Deleting + NeedsAttention under del-root.
+    let mut parked_child = AgentIdentityRecord::new(
+        "del-child-parked",
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some("del-root".into()),
+        Some("task-del-parked".into()),
+    );
+    parked_child.status = AgentRegistryStatus::Deleting;
+    db.agent_identities().upsert(&parked_child)?;
+    let relations = supervised_creation_records(&parked_child, "del-root", "task-del-parked", None);
+    db.agent_canonical_relations()
+        .upsert_supervision(relations.supervision.as_ref().unwrap())?;
+    let mut parked_job = make_job(
+        "del-job-parked",
+        "del-child-parked",
+        AgentDeletionStatus::NeedsAttention,
+    );
+    insert_job(&parked_job)?;
+    host.cache_agent_identity(&parked_child)?;
+
+    // Negative cases: Running, RetryableFailed, Completed (Deleted), Abandoned (Active).
+    for (id, status, job_status) in [
+        (
+            "del-running",
+            AgentRegistryStatus::Deleting,
+            AgentDeletionStatus::Running,
+        ),
+        (
+            "del-retryable",
+            AgentRegistryStatus::Deleting,
+            AgentDeletionStatus::RetryableFailed,
+        ),
+        (
+            "del-completed",
+            AgentRegistryStatus::Deleted,
+            AgentDeletionStatus::Completed,
+        ),
+        (
+            "del-abandoned",
+            AgentRegistryStatus::Active,
+            AgentDeletionStatus::Abandoned,
+        ),
+    ] {
+        let mut identity = AgentIdentityRecord::new(
+            id,
+            AgentKind::Named,
+            AgentVisibility::Public,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        );
+        identity.status = status;
+        db.agent_identities().upsert(&identity)?;
+        insert_job(&make_job(&format!("job-{id}"), id, job_status))?;
+        host.cache_agent_identity(&identity)?;
+    }
+    host.refresh_agent_list()?;
+
+    let snapshot = host.agent_roster_snapshot()?;
+    let snap_entry = |id: &str| {
+        snapshot
+            .agents
+            .iter()
+            .find(|entry| entry.agent.identity.agent_id == id)
+            .map(|entry| &entry.agent)
+    };
+    let parked = snap_entry("del-child-parked").expect("parked deletion must enter snapshot");
+    assert_eq!(parked.identity.status, AgentRegistryStatus::Deleting);
+    assert_eq!(
+        parked.roster.lifecycle_attachment,
+        AgentLifecycleAttachment::SupervisionAttached
+    );
+    assert_eq!(
+        parked.roster.direct_supervisor_agent_id.as_deref(),
+        Some("del-root")
+    );
+    assert_eq!(
+        parked.roster.root_supervisor_agent_id.as_deref(),
+        Some("del-root")
+    );
+    let attention = parked
+        .roster
+        .operator_attention
+        .as_ref()
+        .expect("parked deletion must project DeletionNeedsAttention");
+    assert_eq!(attention.kind, OperatorAttentionKind::DeletionNeedsAttention);
+    assert_eq!(attention.since, parked_at);
+
+    assert!(snap_entry("del-running").is_none());
+    assert!(snap_entry("del-retryable").is_none());
+    assert!(snap_entry("del-completed").is_none());
+    assert!(snap_entry("del-abandoned")
+        .expect("abandoned Active identity stays listed")
+        .roster
+        .operator_attention
+        .is_none());
+    assert_eq!(
+        snap_entry("del-root")
+            .unwrap()
+            .roster
+            .folded_subagent_count,
+        0
+    );
+
+    let list = host.list_agent_entries().await?;
+    let list_parked = list
+        .iter()
+        .find(|entry| entry.identity.agent_id == "del-child-parked")
+        .expect("parked deletion must enter /agents/list");
+    assert_eq!(
+        list_parked.roster.operator_attention.as_ref().map(|a| (a.kind, a.since)),
+        Some((OperatorAttentionKind::DeletionNeedsAttention, parked_at))
+    );
+    assert!(!list.iter().any(|entry| matches!(
+        entry.identity.agent_id.as_str(),
+        "del-running" | "del-retryable" | "del-completed"
+    )));
+
+    // Folded pagination must exclude parked deletions; Active includes it without waking.
+    let folded_page = host
+        .subagent_list_page_scoped(db, "del-root", SubagentFilter::Folded, 20, None)?
+        .unwrap();
+    assert!(folded_page.subagents.is_empty());
+    let active_page = host
+        .subagent_list_page_scoped(db, "del-root", SubagentFilter::Active, 20, None)?
+        .unwrap();
+    assert_eq!(active_page.subagents.len(), 1);
+    assert_eq!(active_page.subagents[0].identity.agent_id, "del-child-parked");
+    assert!(host.inner.runtimes.read().await.agents.is_empty());
+
+    // Leaving NeedsAttention (retry) removes it from snapshot and list.
+    parked_job.status = AgentDeletionStatus::Pending;
+    db.agent_deletions().update(&parked_job)?;
+    host.refresh_agent_list_identity(&parked_child);
+    assert!(!host
+        .agent_roster_snapshot()?
+        .agents
+        .iter()
+        .any(|entry| entry.agent.identity.agent_id == "del-child-parked"));
+    assert!(!host
+        .list_agent_entries()
+        .await?
+        .iter()
+        .any(|entry| entry.identity.agent_id == "del-child-parked"));
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn agent_scoped_operator_wait_without_work_item_enters_needs_you() -> Result<()> {
+    use holon_domain::{
+        AgentSchedulingPosture, OperatorAttentionKind, WaitConditionKind, WaitConditionRecord,
+        WaitConditionStatus, WakeSource,
+    };
+
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let root = append_public_identity(&host, "wait-root");
+    let child = AgentIdentityRecord::new(
+        "wait-child",
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some("wait-root".into()),
+        Some("task-wait-child".into()),
+    );
+    db.agent_identities().upsert(&child)?;
+    let relations = supervised_creation_records(&child, "wait-root", "task-wait-child", None);
+    db.agent_canonical_relations()
+        .upsert_supervision(relations.supervision.as_ref().unwrap())?;
+    let mut state = AgentState::new("wait-child");
+    state.status = AgentStatus::Asleep;
+    db.agent_states().upsert_for_fixture(&state)?;
+
+    let wait_created = chrono::DateTime::from_timestamp_millis(
+        (root.updated_at + chrono::Duration::seconds(15)).timestamp_millis(),
+    )
+    .expect("valid millisecond wait timestamp");
+    let wait = WaitConditionRecord {
+        id: "wait-agent-op".into(),
+        agent_id: "wait-child".into(),
+        work_item_id: None,
+        status: WaitConditionStatus::Active,
+        kind: WaitConditionKind::Operator,
+        source: None,
+        subject_ref: None,
+        waiting_for: "approve deployment".into(),
+        wake_sources: vec![WakeSource::OperatorInput],
+        continuation: None,
+        created_at: wait_created,
+        updated_at: wait_created,
+        expires_at: None,
+        resolved_at: None,
+        cancelled_at: None,
+        turn_id: None,
+        trigger_message_id: None,
+        triggered_at: None,
+    };
+    db.wait_conditions().upsert(&wait)?;
+    host.cache_agent_identity(&child)?;
+    host.refresh_agent_list()?;
+
+    let snap = host
+        .agent_roster_snapshot()?
+        .agents
+        .into_iter()
+        .find(|entry| entry.agent.identity.agent_id == "wait-child")
+        .expect("agent-scoped operator wait must surface in snapshot")
+        .agent;
+    assert_eq!(
+        snap.scheduling_posture.posture,
+        AgentSchedulingPosture::WaitingForOperator
+    );
+    assert_eq!(snap.scheduling_posture.reason, "approve deployment");
+    let attention = snap
+        .roster
+        .operator_attention
+        .expect("agent-scoped operator wait must project operator_attention");
+    assert_eq!(attention.kind, OperatorAttentionKind::WaitingForOperator);
+    assert_eq!(attention.reason, "approve deployment");
+    assert_eq!(attention.since, wait_created);
+
+    let list_entry = host
+        .list_agent_entries()
+        .await?
+        .into_iter()
+        .find(|entry| entry.identity.agent_id == "wait-child")
+        .expect("agent-scoped operator wait must surface in /agents/list");
+    assert_eq!(
+        list_entry.scheduling_posture.posture,
+        AgentSchedulingPosture::WaitingForOperator
+    );
+    assert_eq!(list_entry.roster.operator_attention, Some(attention));
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn legacy_supervised_child_resolves_supervisor_and_preserves_canonical_closed() -> Result<()> {
+    use holon_domain::{
+        AgentLifecycleAttachment, AgentSupervisionRecord, AgentSupervisionState, TaskKind,
+        TaskRecord, TaskStatus,
+    };
+
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let root = append_public_identity(&host, "legacy-root");
+
+    // SelfOwned with historical lineage stays Independent (never demoted).
+    let self_owned = AgentIdentityRecord::new(
+        "legacy-self-owned",
+        AgentKind::Named,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    )
+    .with_lineage_parent_agent_id(Some("legacy-root".into()));
+    db.agent_identities().upsert(&self_owned)?;
+    host.cache_agent_identity(&self_owned)?;
+
+    // Legacy supervised child without canonical supervision row, backed by delegated task.
+    let legacy_child = AgentIdentityRecord::new(
+        "legacy-child",
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some("legacy-root".into()),
+        Some("legacy-task-1".into()),
+    )
+    .with_lineage_parent_agent_id(Some("legacy-root".into()));
+    db.agent_identities().upsert(&legacy_child)?;
+    let make_child_task = |task_id: &str, owner: &str, child: &str| TaskRecord {
+        id: task_id.into(),
+        agent_id: owner.into(),
+        kind: TaskKind::ActorInvocation,
+        status: TaskStatus::Completed,
+        created_at: root.updated_at,
+        updated_at: root.updated_at,
+        parent_message_id: None,
+        work_item_id: None,
+        summary: None,
+        detail: Some(serde_json::json!({
+            "created_new_subagent": true,
+            "child_agent_id": child,
+        })),
+        recovery: None,
+    };
+    let legacy_task = make_child_task("legacy-task-1", "legacy-root", "legacy-child");
+    db.tasks().upsert(&legacy_task)?;
+    host.cache_agent_identity(&legacy_child)?;
+
+    // Legacy child whose canonical supervision is explicitly Closed must NOT be resurrected.
+    let closed_child = AgentIdentityRecord::new(
+        "legacy-closed-child",
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some("legacy-root".into()),
+        Some("legacy-task-closed".into()),
+    )
+    .with_lineage_parent_agent_id(Some("legacy-root".into()));
+    db.agent_identities().upsert(&closed_child)?;
+    let closed_task = make_child_task("legacy-task-closed", "legacy-root", "legacy-closed-child");
+    db.tasks().upsert(&closed_task)?;
+    db.agent_canonical_relations()
+        .upsert_supervision(&AgentSupervisionRecord {
+            supervision_id: "sup-closed".into(),
+            supervisor_agent_id: "legacy-root".into(),
+            child_agent_id: "legacy-closed-child".into(),
+            delegated_from_work_item_id: None,
+            delegated_from_task_id: Some("legacy-task-closed".into()),
+            state: AgentSupervisionState::Closed,
+            revision: 2,
+            created_at: root.updated_at,
+            updated_at: root.updated_at,
+        })?;
+    host.cache_agent_identity(&closed_child)?;
+
+    // Orphan legacy child without task evidence keeps supervisor None without failing roster.
+    let orphan_child = AgentIdentityRecord::new(
+        "legacy-orphan-child",
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some("legacy-root".into()),
+        Some("missing-task".into()),
+    );
+    db.agent_identities().upsert(&orphan_child)?;
+    host.cache_agent_identity(&orphan_child)?;
+    host.refresh_agent_list()?;
+
+    let snapshot = host.agent_roster_snapshot()?;
+    let self_entry = snapshot
+        .agents
+        .iter()
+        .find(|entry| entry.agent.identity.agent_id == "legacy-self-owned")
+        .unwrap();
+    assert_eq!(
+        self_entry.agent.roster.lifecycle_attachment,
+        AgentLifecycleAttachment::Independent
+    );
+    assert_eq!(self_entry.agent.roster.direct_supervisor_agent_id, None);
+    assert_eq!(self_entry.agent.roster.root_supervisor_agent_id, None);
+
+    let root_entry = snapshot
+        .agents
+        .iter()
+        .find(|entry| entry.agent.identity.agent_id == "legacy-root")
+        .unwrap();
+    assert_eq!(root_entry.agent.roster.folded_subagent_count, 1);
+
+    let folded = host
+        .subagent_list_page_scoped(db, "legacy-root", SubagentFilter::Folded, 20, None)?
+        .unwrap();
+    assert_eq!(folded.subagents.len(), 1);
+    assert_eq!(folded.subagents[0].identity.agent_id, "legacy-child");
+    assert_eq!(
+        folded.subagents[0].direct_supervisor_agent_id.as_deref(),
+        Some("legacy-root")
+    );
+
+    let list_root = host
+        .list_agent_entries()
+        .await?
+        .into_iter()
+        .find(|entry| entry.identity.agent_id == "legacy-root")
+        .unwrap();
+    assert_eq!(list_root.roster.folded_subagent_count, 1);
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
 async fn cold_roster_uses_one_reader_and_does_not_decode_terminal_work() -> Result<()> {
     let (_home, host) = test_host();
     let db = host.runtime_db();

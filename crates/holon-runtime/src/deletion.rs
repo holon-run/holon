@@ -1082,12 +1082,19 @@ impl RuntimeHost {
                                     now,
                                 );
                             match parked {
-                                Ok(true) => warn!(
-                                    agent_id = %agent_id,
-                                    deletion_id = %job.deletion_id,
-                                    attempts = job.attempts,
-                                    "deletion metadata checkpoint exhausted its retry budget; parked for operator attention"
-                                ),
+                                Ok(true) => {
+                                    warn!(
+                                        agent_id = %agent_id,
+                                        deletion_id = %job.deletion_id,
+                                        attempts = job.attempts,
+                                        "deletion metadata checkpoint exhausted its retry budget; parked for operator attention"
+                                    );
+                                    if let Ok(Some(identity)) =
+                                        self.agent_identity_record(&agent_id)
+                                    {
+                                        self.refresh_agent_list_identity(&identity);
+                                    }
+                                }
                                 Ok(false) => warn!(
                                     agent_id = %agent_id,
                                     deletion_id = %job.deletion_id,
@@ -1128,6 +1135,11 @@ impl RuntimeHost {
                     );
                     settle_deletion_failure(&mut job, &err, error_msg, Utc::now())?;
                     self.runtime_db().agent_deletions().update(&job)?;
+                    if job.status == AgentDeletionStatus::NeedsAttention {
+                        if let Ok(Some(identity)) = self.agent_identity_record(&agent_id) {
+                            self.refresh_agent_list_identity(&identity);
+                        }
+                    }
                     return Err(anyhow!(
                         "deletion job for {agent_id} failed at phase {phase:?}: {err}"
                     ));

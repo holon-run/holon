@@ -33,8 +33,136 @@ use super::{
 };
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use crate::runtime_event::ProjectionEffect;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use holon_client::wire::{SubagentListItem, SubagentListPage};
+
+#[derive(Debug, Deserialize)]
+pub struct SubagentQuery {
+    #[serde(default)]
+    filter: crate::host::SubagentFilter,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+pub async fn subagents(
+    State(state): State<Arc<AppState>>,
+    Path(agent_id): Path<String>,
+    headers: HeaderMap,
+    query: Result<Query<SubagentQuery>, axum::extract::rejection::QueryRejection>,
+) -> AxumResponse {
+    use crate::host::SubagentFilter;
+    const ROUTE: &str = "/agents/{agent_id}/subagents";
+    let started_at = std::time::Instant::now();
+    if let Err(error) = authorize_remote_access(&headers, &state) {
+        return authentication_error_response(error).into_response();
+    }
+    let invalid = |message| {
+        http_error(
+            StatusCode::BAD_REQUEST,
+            HttpErrorEnvelope::new("invalid_argument", message),
+        )
+        .into_response()
+    };
+    let Ok(Query(query)) = query else {
+        return invalid("invalid subagent list query");
+    };
+    let limit = query.limit.unwrap_or(20);
+    if !(1..=100).contains(&limit) {
+        return invalid("subagent list limit must be between 1 and 100");
+    }
+    let filter = match query.filter {
+        SubagentFilter::Folded => "folded",
+        SubagentFilter::Active => "active",
+        SubagentFilter::All => "all",
+    };
+    let after = if let Some(cursor) = query.cursor.as_deref() {
+        type Cursor = (u8, String, String, DateTime<Utc>, String);
+        let Some((1, parent, cursor_filter, at, id)) = (cursor.len() <= 2048)
+            .then(|| URL_SAFE_NO_PAD.decode(cursor).ok())
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<Cursor>(&bytes).ok())
+        else {
+            return invalid("invalid subagent list cursor");
+        };
+        if parent != agent_id || cursor_filter != filter || id.is_empty() {
+            return invalid("cursor does not match the requested subagent list");
+        }
+        Some((at, id))
+    } else {
+        None
+    };
+    let host = state.host.clone();
+    let budget = super::projection_gate::DEFAULT_BUILD_BUDGET;
+    let deadline = tokio::time::Instant::now() + budget;
+    let key = ProjectionKey::Subagents(
+        agent_id.clone(),
+        format!(
+            "{filter}:{limit}:{}",
+            query.cursor.as_deref().unwrap_or_default()
+        ),
+    );
+    let result = state
+        .projection_gate
+        .run_owned(key, deadline, budget, move |context| async move {
+            context
+                .blocking(move |scope| {
+                    let db = host.runtime_db().with_read_scope(scope);
+                    let page = host
+                        .subagent_list_page_scoped(&db, &agent_id, query.filter, limit, after)
+                        .map_err(error_response)
+                        .map_err(ProjectionFailure::from)?
+                        .ok_or_else(|| {
+                            ProjectionFailure::from(http_error(
+                                StatusCode::NOT_FOUND,
+                                HttpErrorEnvelope::new("not_found", "agent not found"),
+                            ))
+                        })?;
+                    let next_cursor = page
+                        .next_key
+                        .map(|(at, id)| {
+                            serde_json::to_vec(&(1_u8, agent_id, filter, at, id))
+                                .map(|wire| URL_SAFE_NO_PAD.encode(wire))
+                        })
+                        .transpose()
+                        .map_err(|error| ProjectionFailure::from(error_response(error.into())))?;
+                    let response = SubagentListPage {
+                        subagents: page
+                            .subagents
+                            .into_iter()
+                            .map(|item| SubagentListItem {
+                                identity: item.identity,
+                                status: item.status,
+                                scheduling_posture: item.scheduling_posture,
+                                latest_brief: item.latest_brief.map(|brief| AgentLatestBrief {
+                                    brief_id: brief.brief_id,
+                                    created_event_seq: brief.created_event_seq,
+                                    created_at: brief.created_at,
+                                    preview: brief.preview,
+                                }),
+                                updated_at: item.updated_at,
+                                direct_supervisor_agent_id: item.direct_supervisor_agent_id,
+                            })
+                            .collect(),
+                        limit,
+                        next_cursor,
+                    };
+                    let bytes = serde_json::to_vec(&response)
+                        .map_err(|error| ProjectionFailure::from(error_response(error.into())))?;
+                    db.check_read_scope()
+                        .map_err(error_response)
+                        .map_err(ProjectionFailure::from)?;
+                    Ok(bytes.into())
+                })
+                .await?
+        })
+        .await;
+    match result {
+        Ok(bytes) => traced_json_bytes(ROUTE, started_at, bytes),
+        Err(error) => projection_gate_error_response(ROUTE, error),
+    }
+}
 
 #[cfg(test)]
 #[path = "observer_sync/projection_decode_tests.rs"]
@@ -962,12 +1090,16 @@ mod tests {
         }
 
         async fn get_snapshot(state: AppState) -> (StatusCode, serde_json::Value) {
+            get_roster_route(state, "/api/agents/snapshot").await
+        }
+
+        async fn get_roster_route(state: AppState, uri: &str) -> (StatusCode, serde_json::Value) {
             let app = crate::http::router(state);
             let response = app
                 .oneshot(
                     Request::builder()
                         .method("GET")
-                        .uri("/api/agents/snapshot")
+                        .uri(uri)
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -977,6 +1109,36 @@ mod tests {
             let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
             let value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
             (status, value)
+        }
+
+        #[tokio::test]
+        async fn subagents_enforces_auth_and_validates_the_query_without_waking() {
+            let (home, seeded_host) = roster_test_host().await;
+            seeded_host.shutdown().await.unwrap();
+            drop(seeded_host);
+            // Agent creation loads the runtime; reopen its durable identity cold.
+            let config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+            let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))
+                .unwrap();
+            assert!(!host.has_runtime_entry_for_fixture("web").await);
+            let route = "/api/agents/web/subagents";
+            let mut private = AppState::for_tcp(host.clone());
+            private.require_control_token = true;
+            let (status, _) = get_roster_route(private, route).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            for suffix in ["?limit=0", "?limit=101", "?filter=other", "?cursor=invalid"] {
+                let (status, body) =
+                    get_roster_route(AppState::for_tcp(host.clone()), &format!("{route}{suffix}"))
+                        .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(body["code"], "invalid_argument");
+            }
+            assert!(!host.has_runtime_entry_for_fixture("web").await);
+            let (status, body) = get_roster_route(AppState::for_tcp(host.clone()), route).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["subagents"], serde_json::json!([]));
+            assert!(body["next_cursor"].is_null());
+            assert!(!host.has_runtime_entry_for_fixture("web").await);
         }
 
         #[tokio::test]
@@ -1079,8 +1241,11 @@ mod tests {
         async fn concurrent_snapshots_share_one_gate_and_queue_admission() {
             let (_home, host) = roster_test_host().await;
             let mut state = AppState::for_tcp(host.clone());
+            // Two permits allow the two distinct snapshot keys to warm/build
+            // concurrently without cross-key 429 rejections while 4 callers
+            // per key still share a single leader and queue admission.
             state.projection_gate =
-                Arc::new(crate::http::ProjectionGate::new(1, Duration::from_secs(60)));
+                Arc::new(crate::http::ProjectionGate::new(2, Duration::from_secs(60)));
             let app = crate::http::router(state.clone());
             let send = |uri: &'static str| {
                 let app = app.clone();

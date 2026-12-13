@@ -1,63 +1,29 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-struct RosterMemberFacts {
-    state: AgentState,
-    state_posture: Option<crate::types::AgentPostureProjection>,
+pub(crate) mod roster;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentFilter {
+    #[default]
+    Folded,
+    Active,
+    All,
 }
 
-fn roster_member_facts(
-    db: &RuntimeDb,
-    transaction: &rusqlite::Transaction<'_>,
-    rows: &[crate::runtime_db::AgentRosterRow],
-) -> Result<(
-    Vec<RosterMemberFacts>,
-    HashMap<String, crate::runtime_db::agent_list::AgentPostureFacts>,
-    BTreeMap<String, crate::types::WorkspaceEntry>,
-)> {
-    let mut members = Vec::new();
-    members.try_reserve_exact(rows.len())?;
-    let mut work_agents = Vec::new();
-    for row in rows {
-        db.check_read_cancellation()?;
-        let state = match row.agent_state_json.as_deref() {
-            Some(payload) => {
-                let mut state: AgentState = serde_json::from_str(payload).map_err(|error| {
-                    anyhow!(
-                        "unreadable roster agent state payload for {}: {error}",
-                        row.agent_id
-                    )
-                })?;
-                anyhow::ensure!(
-                    state.id == row.agent_id,
-                    "roster state scope differs for {}",
-                    row.agent_id
-                );
-                state.pending = row.pending_input_count;
-                state
-            }
-            None => try_stopped_unloaded_agent(&row.agent_id)?,
-        };
-        let state_posture =
-            crate::storage::derive_agent_posture_from_state(&state, row.pending_input_count > 0)?;
-        if state_posture.is_none() {
-            work_agents.push(row.agent_id.as_str());
-        }
-        members.push(RosterMemberFacts {
-            state,
-            state_posture,
-        });
-    }
+pub struct SubagentListItemData {
+    pub identity: AgentIdentityView,
+    pub status: AgentStatus,
+    pub scheduling_posture: holon_domain::AgentPostureProjection,
+    pub latest_brief: Option<AgentRosterLatestBriefData>,
+    pub updated_at: chrono::DateTime<Utc>,
+    pub direct_supervisor_agent_id: Option<String>,
+}
 
-    let workspace_ids = members
-        .iter()
-        .flat_map(|member| secondary_workspace_ids(&member.state))
-        .collect();
-    let work =
-        holon_storage::agent_registry::list::collect_roster_work_facts(transaction, &work_agents)?;
-    let workspaces =
-        holon_storage::workspace_context::workspace_entries_for_ids(transaction, &workspace_ids)?;
-    Ok((members, work, workspaces))
+pub struct SubagentListPageData {
+    pub subagents: Vec<SubagentListItemData>,
+    pub next_key: Option<(chrono::DateTime<Utc>, String)>,
 }
 
 fn secondary_workspace_ids(state: &AgentState) -> impl Iterator<Item = &str> {
@@ -83,6 +49,7 @@ fn agent_list_entry_from_snapshot_facts<'a>(
     let model = crate::runtime::try_agent_model_list_summary_for_catalog(catalog, &agent)?;
     let waiting_reason = crate::runtime::lightweight_agent_list_waiting_reason(&agent);
     Ok(AgentListEntry {
+        roster: Default::default(),
         observation: None,
         identity: AgentIdentityView::from_owned_record(identity, default_agent_id),
         lifecycle: holon_domain::AgentLifecycleHint::from_status(&agent.id, agent.status.clone()),
@@ -97,6 +64,27 @@ fn agent_list_entry_from_snapshot_facts<'a>(
             .map(crate::types::ActiveWorkspaceEntry::without_projection_metadata),
         attached_workspaces,
     })
+}
+
+fn roster_latest_brief(
+    row: Option<crate::runtime_db::AgentRosterLatestBriefRow>,
+) -> Result<Option<AgentRosterLatestBriefData>> {
+    row.map(|brief| {
+        Ok(AgentRosterLatestBriefData {
+            brief_id: brief.brief_id,
+            created_event_seq: brief
+                .created_event_seq
+                .map(u64::try_from)
+                .transpose()
+                .context("negative latest Brief linkage")?,
+            created_at: brief
+                .created_at
+                .parse()
+                .context("unreadable latest brief timestamp")?,
+            preview: brief_preview(brief.preview),
+        })
+    })
+    .transpose()
 }
 
 impl RuntimeHost {
@@ -240,6 +228,7 @@ impl RuntimeHost {
             .runtime_db
             .agent_secondary_workspace_list_entries(&agent);
         AgentListEntry {
+            roster: Default::default(),
             observation: None,
             identity: AgentIdentityView::from_record(identity, &self.config().default_agent_id),
             lifecycle: AgentLifecycleHint::from_status(&agent.id, agent.status.clone()),
@@ -302,6 +291,7 @@ impl RuntimeHost {
             .runtime_db
             .agent_secondary_workspace_list_entries(&agent);
         Ok(AgentListEntry {
+            roster: Default::default(),
             observation: None,
             identity: AgentIdentityView::from_record(identity, &self.config().default_agent_id),
             lifecycle: holon_domain::AgentLifecycleHint::from_status(
@@ -337,89 +327,144 @@ impl RuntimeHost {
     }
 
     fn agent_roster_snapshot_in_scoped(&self, db: &RuntimeDb) -> Result<AgentRosterSnapshotData> {
-        let (rows, (members, mut work, workspaces)) =
-            db.read_agent_roster_snapshot(|tx, rows| {
-                let facts = roster_member_facts(db, tx, &rows.rows)?;
-                Ok((rows, facts))
-            })?;
         let config = self.config();
         let catalog = crate::config::ModelListCatalog::from_config(&config);
-        let mut agents = Vec::new();
-        agents.try_reserve_exact(rows.rows.len())?;
-        for (row, member) in rows.rows.into_iter().zip(members) {
-            db.check_read_cancellation()?;
-            let identity: AgentIdentityRecord =
-                serde_json::from_str(&row.identity_json).map_err(|error| {
-                    anyhow!(
-                        "unreadable roster identity payload for {}: {error}",
-                        row.agent_id
-                    )
-                })?;
-            anyhow::ensure!(
-                identity.agent_id == row.agent_id,
-                "roster identity scope differs for {}",
-                row.agent_id
-            );
-            let latest_brief = row
-                .latest_brief
-                .map(|brief| -> Result<AgentRosterLatestBriefData> {
-                    Ok(AgentRosterLatestBriefData {
-                        brief_id: brief.brief_id,
-                        created_event_seq: brief
-                            .created_event_seq
-                            .map(|seq| {
-                                u64::try_from(seq).map_err(|_| {
-                                    anyhow!("negative latest brief linkage for {}", row.agent_id)
-                                })
-                            })
-                            .transpose()?,
-                        created_at: chrono::DateTime::parse_from_rfc3339(&brief.created_at)
-                            .map(|parsed| parsed.with_timezone(&Utc))
-                            .map_err(|error| {
-                                anyhow!(
-                                    "unreadable latest brief timestamp for {}: {error}",
-                                    row.agent_id
-                                )
-                            })?,
-                        preview: brief_preview(brief.preview),
+        db.read_committed_roster(|tx, observer| {
+            let members = roster::collect_members(db, tx, observer, &self.inner.roster_attention)?;
+            let (runtime_id, event_log_epoch, visibility_policy_generation) =
+                observer.roster_snapshot_metadata(tx)?;
+            let members = members
+                .into_values()
+                .filter(|member| member.hot)
+                .collect::<Vec<_>>();
+            let mut anchors = observer.collect_selected_roster_anchors(
+                tx,
+                &members
+                    .iter()
+                    .map(|member| member.identity.agent_id.as_str())
+                    .collect::<Vec<_>>(),
+            )?;
+            let workspace_ids = members
+                .iter()
+                .flat_map(|member| secondary_workspace_ids(&member.state))
+                .collect();
+            let workspaces =
+                holon_storage::workspace_context::workspace_entries_for_ids(tx, &workspace_ids)?;
+            let mut agents = Vec::with_capacity(members.len());
+            for member in members {
+                db.check_read_cancellation()?;
+                let anchor = anchors
+                    .remove(&member.identity.agent_id)
+                    .context("missing roster anchors")?;
+                let latest_brief = roster_latest_brief(anchor.latest_brief)?;
+                let mut seen = BTreeSet::new();
+                let attached_workspaces = secondary_workspace_ids(&member.state)
+                    .filter(|id| seen.insert(*id))
+                    .filter_map(|id| workspaces.get(id).cloned().map(Into::into))
+                    .collect();
+                let mut agent = agent_list_entry_from_snapshot_facts(
+                    member.identity,
+                    member.state,
+                    catalog,
+                    &config.default_agent_id,
+                    member.posture,
+                    attached_workspaces,
+                )?;
+                agent.roster = member.membership;
+                agents.push(AgentRosterEntryData {
+                    agent,
+                    event_head_seq: anchor.event_head_seq,
+                    oldest_retained_seq: anchor.oldest_retained_seq,
+                    latest_brief,
+                });
+            }
+            db.check_read_scope()?;
+            Ok(AgentRosterSnapshotData {
+                runtime_id,
+                event_log_epoch,
+                visibility_policy_generation,
+                agents,
+            })
+        })
+    }
+
+    pub fn subagent_list_page_scoped(
+        &self,
+        db: &RuntimeDb,
+        supervisor: &str,
+        filter: SubagentFilter,
+        limit: usize,
+        after: Option<(chrono::DateTime<Utc>, String)>,
+    ) -> Result<Option<SubagentListPageData>> {
+        anyhow::ensure!((1..=100).contains(&limit), "invalid subagent page limit");
+        db.check_read_scope()?;
+        let config = self.config();
+        db.read_committed_roster(|tx, observer| {
+            let Some(children) = roster::collect_subagents_for_supervisor(
+                db,
+                tx,
+                observer,
+                &self.inner.roster_attention,
+                supervisor,
+            )?
+            else {
+                return Ok(None);
+            };
+            let key = |member: &roster::Member| std::cmp::Reverse(member.updated_at);
+            let mut selected = children
+                .into_iter()
+                .filter(|member| match filter {
+                    SubagentFilter::Folded => {
+                        member.identity.status == AgentRegistryStatus::Active && !member.hot
+                    }
+                    SubagentFilter::Active => member.hot,
+                    SubagentFilter::All => true,
+                })
+                .filter(|member| {
+                    after.as_ref().is_none_or(|(at, id)| {
+                        (key(member), &member.identity.agent_id) > (std::cmp::Reverse(*at), id)
                     })
                 })
-                .transpose()?;
-            let state = member.state;
-            let posture = match member.state_posture {
-                Some(posture) => posture,
-                None => crate::storage::derive_roster_work_posture(
-                    &state,
-                    work.remove(&row.agent_id)
-                        .context("missing roster work facts")?,
-                )?,
-            };
-            let mut seen = BTreeSet::new();
-            let attached_workspaces = secondary_workspace_ids(&state)
-                .filter(|id| seen.insert(*id))
-                .filter_map(|id| workspaces.get(id).cloned().map(Into::into))
-                .collect();
-            let agent = agent_list_entry_from_snapshot_facts(
-                identity,
-                state,
-                catalog,
-                &config.default_agent_id,
-                posture,
-                attached_workspaces,
-            )?;
-            agents.push(AgentRosterEntryData {
-                agent,
-                event_head_seq: row.event_head_seq,
-                oldest_retained_seq: row.oldest_retained_seq,
-                latest_brief,
+                .collect::<Vec<_>>();
+            selected.sort_unstable_by(|a, b| {
+                (key(a), &a.identity.agent_id).cmp(&(key(b), &b.identity.agent_id))
             });
-        }
-        db.check_read_scope()?;
-        Ok(AgentRosterSnapshotData {
-            runtime_id: rows.runtime_id,
-            event_log_epoch: rows.event_log_epoch,
-            visibility_policy_generation: rows.visibility_policy_generation,
-            agents,
+            let has_more = selected.len() > limit;
+            selected.truncate(limit);
+            let next_key = selected
+                .last()
+                .filter(|_| has_more)
+                .map(|member| (member.updated_at, member.identity.agent_id.clone()));
+            let mut anchors = observer.collect_selected_roster_anchors(
+                tx,
+                &selected
+                    .iter()
+                    .map(|member| member.identity.agent_id.as_str())
+                    .collect::<Vec<_>>(),
+            )?;
+            let mut subagents = Vec::with_capacity(selected.len());
+            for member in selected {
+                db.check_read_cancellation()?;
+                let anchor = anchors
+                    .remove(&member.identity.agent_id)
+                    .context("missing subagent anchors")?;
+                subagents.push(SubagentListItemData {
+                    identity: AgentIdentityView::from_owned_record(
+                        member.identity,
+                        &config.default_agent_id,
+                    ),
+                    status: member.state.status,
+                    scheduling_posture: member.posture,
+                    latest_brief: roster_latest_brief(anchor.latest_brief)?,
+                    updated_at: member.updated_at,
+                    direct_supervisor_agent_id: member.membership.direct_supervisor_agent_id,
+                });
+            }
+            db.check_read_scope()?;
+            Ok(Some(SubagentListPageData {
+                subagents,
+                next_key,
+            }))
         })
     }
 
@@ -482,8 +527,26 @@ impl RuntimeHost {
         }
         let config = self.config();
         let catalog = crate::config::ModelListCatalog::from_config(&config);
-        let agent =
+        let mut agent =
             self.agent_list_entry_from_committed_state_in(identity, agent_state, catalog, db)?;
+        if let Some(attachment) = row.canonical_relations.lifecycle_attachment.as_ref() {
+            agent.roster.lifecycle_attachment = attachment.attachment;
+        }
+        if agent.roster.lifecycle_attachment
+            == holon_domain::AgentLifecycleAttachment::SupervisionAttached
+        {
+            agent.roster.direct_supervisor_agent_id = row
+                .canonical_relations
+                .supervision
+                .as_ref()
+                .filter(|supervision| {
+                    matches!(
+                        supervision.state,
+                        AgentSupervisionState::Active | AgentSupervisionState::CleanupRequired
+                    )
+                })
+                .map(|supervision| supervision.supervisor_agent_id.clone());
+        }
         let current_work_item = row
             .current_work_item
             .map(|work_item| -> Result<AgentWorkItemAnchorData> {

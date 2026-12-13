@@ -35,6 +35,8 @@ const kotlinRoots = [
   "ErrorResponse",
   "HandshakeResponse",
   "AgentListResponse",
+  "AgentRosterSnapshot",
+  "SubagentListPage",
   "CurrentUserResponse",
   "SessionExchangeRequest",
   "SessionResponse",
@@ -263,6 +265,141 @@ function renderKotlinAgentListObservation(schema) {
   ].join("\n");
 }
 
+function renderKotlinAgentRosterSnapshot(schema) {
+  const properties = schema.properties ?? {};
+  const fields = [
+    "agents",
+    "contract_version",
+    "event_log_epoch",
+    "runtime_id",
+    "visibility_scope_id",
+  ];
+  if (
+    Object.keys(properties).length !== fields.length ||
+    schema.required?.length !== fields.length ||
+    !fields.every((name) => schema.required.includes(name)) ||
+    properties.agents?.type !== "array" ||
+    properties.agents?.items?.$ref !== "#/components/schemas/AgentRosterEntry" ||
+    properties.contract_version?.type !== "integer" ||
+    properties.contract_version?.const !== 1 ||
+    properties.event_log_epoch?.type !== "string" ||
+    properties.runtime_id?.type !== "string" ||
+    properties.visibility_scope_id?.type !== "string"
+  ) {
+    throw new Error("Update the Kotlin AgentRosterSnapshot renderer to match its schema");
+  }
+  // OpenAPI Generator maps `type: integer, const: 1` to a kotlinx.serialization
+  // string enum (`@SerialName("1")`), which fails decoding numeric JSON `1`.
+  return [
+    "// Generated from docs/website/reference/openapi.json by web-gui/openapi-tools.",
+    "// Do not edit by hand. Run `make transport-types` from the repository root.",
+    "",
+    `package ${kotlinPackage}`,
+    "",
+    "import kotlinx.serialization.SerialName",
+    "import kotlinx.serialization.Serializable",
+    "",
+    "@Serializable",
+    "data class AgentRosterSnapshot(",
+    '    @SerialName("agents")',
+    "    val agents: kotlin.collections.List<AgentRosterEntry>,",
+    "",
+    '    @SerialName("contract_version")',
+    "    val contractVersion: kotlin.Int,",
+    "",
+    '    @SerialName("event_log_epoch")',
+    "    val eventLogEpoch: kotlin.String,",
+    "",
+    '    @SerialName("runtime_id")',
+    "    val runtimeId: kotlin.String,",
+    "",
+    '    @SerialName("visibility_scope_id")',
+    "    val visibilityScopeId: kotlin.String,",
+    ")",
+    "",
+  ].join("\n");
+}
+
+function renderKotlinAgentEventWindow(schema) {
+  const counters = ["event_head_seq", "oldest_retained_seq"];
+  const properties = schema.properties ?? {};
+  if (
+    Object.keys(properties).length !== counters.length ||
+    schema.required?.length !== counters.length ||
+    !counters.every((name) => schema.required.includes(name)) ||
+    !counters.every((name) =>
+      properties[name]?.type === "integer" && properties[name]?.format === "uint64"
+    )
+  ) {
+    throw new Error("Update the Kotlin AgentEventWindow renderer to match its schema");
+  }
+  return [
+    "// Generated from docs/website/reference/openapi.json by web-gui/openapi-tools.",
+    "// Do not edit by hand. Run `make transport-types` from the repository root.",
+    "",
+    `package ${kotlinPackage}`,
+    "",
+    "import kotlinx.serialization.SerialName",
+    "import kotlinx.serialization.Serializable",
+    "",
+    "@Serializable",
+    "data class AgentEventWindow(",
+    '    @SerialName("event_head_seq")',
+    "    val eventHeadSeq: kotlin.ULong,",
+    "",
+    '    @SerialName("oldest_retained_seq")',
+    "    val oldestRetainedSeq: kotlin.ULong,",
+    ")",
+    "",
+  ].join("\n");
+}
+
+function renderKotlinAgentLatestBrief(schema) {
+  const properties = schema.properties ?? {};
+  const fields = ["brief_id", "created_event_seq", "created_at", "preview"];
+  const seqVariants = properties.created_event_seq?.oneOf ?? [];
+  const hasUint64AndNull =
+    seqVariants.length === 2 &&
+    seqVariants.some((variant) => variant?.type === "integer" && variant?.format === "uint64") &&
+    seqVariants.some((variant) => variant?.type === "null");
+  if (
+    Object.keys(properties).length !== fields.length ||
+    schema.required?.length !== fields.length ||
+    !fields.every((name) => schema.required.includes(name)) ||
+    properties.brief_id?.type !== "string" ||
+    !hasUint64AndNull ||
+    properties.created_at?.type !== "string" ||
+    properties.preview?.type !== "string"
+  ) {
+    throw new Error("Update the Kotlin AgentLatestBrief renderer to match its schema");
+  }
+  return [
+    "// Generated from docs/website/reference/openapi.json by web-gui/openapi-tools.",
+    "// Do not edit by hand. Run `make transport-types` from the repository root.",
+    "",
+    `package ${kotlinPackage}`,
+    "",
+    "import kotlinx.serialization.SerialName",
+    "import kotlinx.serialization.Serializable",
+    "",
+    "@Serializable",
+    "data class AgentLatestBrief(",
+    '    @SerialName("brief_id")',
+    "    val briefId: kotlin.String,",
+    "",
+    '    @SerialName("created_event_seq")',
+    "    val createdEventSeq: kotlin.ULong? = null,",
+    "",
+    '    @SerialName("created_at")',
+    "    val createdAt: kotlin.String,",
+    "",
+    '    @SerialName("preview")',
+    "    val preview: kotlin.String,",
+    ")",
+    "",
+  ].join("\n");
+}
+
 async function generateKotlinModels(openapi) {
   const schemas = openapi.components?.schemas;
   if (!schemas) {
@@ -330,6 +467,18 @@ async function generateKotlinModels(openapi) {
     generated.set(
       "AgentListObservation.kt",
       renderKotlinAgentListObservation(schemas.AgentListObservation),
+    );
+    generated.set(
+      "AgentRosterSnapshot.kt",
+      renderKotlinAgentRosterSnapshot(schemas.AgentRosterSnapshot),
+    );
+    generated.set(
+      "AgentEventWindow.kt",
+      renderKotlinAgentEventWindow(schemas.AgentEventWindow),
+    );
+    generated.set(
+      "AgentLatestBrief.kt",
+      renderKotlinAgentLatestBrief(schemas.AgentLatestBrief),
     );
     return generated;
   } finally {

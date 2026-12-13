@@ -205,6 +205,7 @@ pub(crate) struct PendingAcpInteraction {
     pub(crate) created_at: chrono::DateTime<chrono::Utc>,
     pub(crate) request: AcpInteractionRequest,
     pub(crate) responder: tokio::sync::oneshot::Sender<AcpInteractionResolution>,
+    roster_prompt: Option<crate::host::roster_attention::RosterPromptGuard>,
 }
 
 impl PendingAcpInteraction {
@@ -928,14 +929,17 @@ impl AcpInteractionBroker {
             created_at: chrono::Utc::now(),
             request,
             responder,
+            roster_prompt: None,
         };
+        // Arm before the registration's audit await so a cancelled or failed
+        // audit cannot leave an unreachable interaction in the registry.
+        let guard = PendingInteractionGuard::new(Arc::clone(&runtime.inner), id.clone());
         if let Err(error) = runtime.register_acp_interaction(pending).await {
             tracing::warn!(%error, "failed to register ACP interaction");
             return None;
         }
         // Keep the registry entry and the waiting future paired: if this turn
         // is cancelled and the future is dropped, the guard removes the entry.
-        let guard = PendingInteractionGuard::new(Arc::clone(&runtime.inner), id.clone());
         match tokio::time::timeout(self.timeout, receiver).await {
             Ok(Ok(resolution)) => {
                 guard.disarm();
@@ -1038,18 +1042,31 @@ impl AcpInteractionChannel for AcpInteractionBroker {
 }
 
 impl super::RuntimeHandle {
-    async fn register_acp_interaction(&self, pending: PendingAcpInteraction) -> Result<()> {
+    async fn register_acp_interaction(&self, mut pending: PendingAcpInteraction) -> Result<()> {
         ensure!(
             pending.agent_id == self.instance_agent_id(),
             "ACP interaction agent does not match the runtime agent"
         );
         let interaction_id = pending.id.clone();
         let view = pending.to_value();
-        self.inner
-            .acp_interactions
-            .lock()
-            .await
-            .insert(interaction_id.clone(), pending);
+        {
+            let mut registry = self.inner.acp_interactions.lock().await;
+            if let Some(bridge) = &self.inner.host_bridge {
+                let reason = match &pending.request {
+                    AcpInteractionRequest::Permission { .. } => "ACP permission approval required",
+                    AcpInteractionRequest::Elicitation { .. } => {
+                        "ACP elicitation response required"
+                    }
+                };
+                pending.roster_prompt = bridge.track_roster_prompt(
+                    &pending.agent_id,
+                    &interaction_id,
+                    pending.created_at,
+                    reason,
+                );
+            }
+            registry.insert(interaction_id.clone(), pending);
+        }
         self.append_audit_event(
             "acp_interaction_requested",
             json!({
@@ -1148,9 +1165,11 @@ impl super::RuntimeHandle {
                     "interaction `{interaction_id}` is `{expected_kind}`, not `{actual_kind}`"
                 ));
             }
-            interactions
+            let mut pending = interactions
                 .remove(interaction_id)
-                .context("checked ACP interaction must still be pending")?
+                .context("checked ACP interaction must still be pending")?;
+            drop(pending.roster_prompt.take());
+            pending
         };
         let accepted = pending.responder.send(resolution.clone()).is_ok();
         if accepted {
@@ -5007,6 +5026,7 @@ mod acp_driver_tests {
                     tool_call_id: None,
                 },
                 responder,
+                roster_prompt: None,
             })
             .await
             .expect_err("reject an interaction owned by a different agent");
@@ -5024,6 +5044,90 @@ mod acp_driver_tests {
         assert!(!events
             .iter()
             .any(|event| event.kind == "acp_interaction_requested"));
+    }
+
+    #[tokio::test]
+    async fn live_acp_prompts_project_stable_roster_attention_until_settlement() -> Result<()> {
+        use holon_domain::OperatorAttentionKind;
+
+        let home = tempdir()?;
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"model":{"default":"openai/gpt-5.4"}}"#,
+        )?;
+        let config = crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+        let host = crate::host::RuntimeHost::new_with_provider(
+            config,
+            Arc::new(StubProvider::new("done")),
+        )?;
+        host.ensure_default_agent_identity()?;
+        let runtime = host.default_runtime().await?;
+        let agent_id = runtime.instance_agent_id();
+        let attention = || -> Result<_> {
+            Ok(host
+                .agent_roster_snapshot()?
+                .agents
+                .into_iter()
+                .find(|entry| entry.agent.identity.agent_id == agent_id)
+                .context("missing ACP test agent")?
+                .agent
+                .roster
+                .operator_attention)
+        };
+        assert!(attention()?.is_none());
+        let broker =
+            AcpInteractionBroker::new(Arc::downgrade(&runtime.inner), agent_id, Duration::ZERO);
+        let permission = AcpInteractionRequest::Permission {
+            tool_call: json!({"title": "not part of roster attention"}),
+            options: vec![],
+            scope: AcpGrantScope::default(),
+        };
+        let elicitation = AcpInteractionRequest::Elicitation {
+            message: "not part of roster attention".into(),
+            requested_schema: None,
+            tool_call_id: None,
+        };
+        for (request, reason) in [
+            (permission, "ACP permission approval required"),
+            (elicitation, "ACP elicitation response required"),
+        ] {
+            let created_at = chrono::Utc::now();
+            let (responder, _receiver) = tokio::sync::oneshot::channel();
+            runtime
+                .register_acp_interaction(PendingAcpInteraction {
+                    id: "acpint-roster".into(),
+                    agent_id: agent_id.into(),
+                    session_id: "s1".into(),
+                    created_at,
+                    request: request.clone(),
+                    responder,
+                    roster_prompt: None,
+                })
+                .await?;
+            let first = attention()?.context("missing prompt attention")?;
+            assert_eq!(first.kind, OperatorAttentionKind::WaitingForOperator);
+            assert_eq!(first.since, created_at);
+            assert_eq!(first.reason, reason);
+            assert_eq!(attention()?, Some(first));
+            let response = match request {
+                AcpInteractionRequest::Permission { .. } => json!({"decision": "reject_once"}),
+                AcpInteractionRequest::Elicitation { .. } => json!({"action": "decline"}),
+            };
+            assert_eq!(
+                runtime
+                    .resolve_acp_interaction_decision("acpint-roster", &response)
+                    .await?,
+                AcpInteractionOutcome::Resolved
+            );
+            assert!(attention()?.is_none());
+            assert!(broker.ask("s1", request).await.is_none());
+            assert!(
+                attention()?.is_none(),
+                "timed-out prompt must leave the roster"
+            );
+        }
+        host.shutdown().await?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -5065,6 +5169,7 @@ mod acp_driver_tests {
                     tool_call_id: None,
                 },
                 responder,
+                roster_prompt: None,
             })
             .await
             .expect("register interaction");

@@ -25,12 +25,14 @@ package run.holon.client.wire.generated.models
 
 import run.holon.client.wire.generated.models.ActiveWorkspaceEntry
 import run.holon.client.wire.generated.models.AgentIdentityView
+import run.holon.client.wire.generated.models.AgentLifecycleAttachment
 import run.holon.client.wire.generated.models.AgentLifecycleHint
 import run.holon.client.wire.generated.models.AgentListModelSummary
 import run.holon.client.wire.generated.models.AgentListObservation
 import run.holon.client.wire.generated.models.AgentListWorkspaceEntry
 import run.holon.client.wire.generated.models.AgentPostureProjection
 import run.holon.client.wire.generated.models.AgentStatus
+import run.holon.client.wire.generated.models.OperatorAttentionProjection
 import run.holon.client.wire.generated.models.WaitingReason
 
 import kotlinx.serialization.Serializable
@@ -46,9 +48,14 @@ import kotlinx.serialization.Contextual
  * @param activeWorkspaceEntry
  * @param attachedWorkspaces
  * @param currentRunId
+ * @param directSupervisorAgentId
+ * @param foldedSubagentCount
  * @param lifecycle
+ * @param lifecycleAttachment
  * @param observation
+ * @param operatorAttention
  * @param pending
+ * @param rootSupervisorAgentId
  * @param schedulingPosture
  * @param waitingReason
  */
@@ -74,14 +81,29 @@ data class AgentListEntry (
     @SerialName(value = "current_run_id")
     val currentRunId: kotlin.String? = null,
 
+    @SerialName(value = "direct_supervisor_agent_id")
+    val directSupervisorAgentId: kotlin.String? = null,
+
+    @SerialName(value = "folded_subagent_count")
+    val foldedSubagentCount: kotlin.Int? = 0,
+
     @SerialName(value = "lifecycle")
     val lifecycle: AgentLifecycleHint? = null,
+
+    @Contextual @SerialName(value = "lifecycle_attachment")
+    val lifecycleAttachment: AgentLifecycleAttachment? = null,
 
     @SerialName(value = "observation")
     val observation: AgentListObservation? = null,
 
+    @SerialName(value = "operator_attention")
+    val operatorAttention: OperatorAttentionProjection? = null,
+
     @SerialName(value = "pending")
     val pending: kotlin.Int? = 0,
+
+    @SerialName(value = "root_supervisor_agent_id")
+    val rootSupervisorAgentId: kotlin.String? = null,
 
     @SerialName(value = "scheduling_posture")
     val schedulingPosture: AgentPostureProjection? = null,
