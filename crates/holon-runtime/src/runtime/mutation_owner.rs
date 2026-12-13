@@ -492,6 +492,22 @@ impl MutationOwnerRegistry {
         }
     }
 
+    pub(crate) fn prepare_deleting_agent_list(&self, identity: &AgentIdentityRecord) {
+        if self.list_publisher.is_none() || identity.status != AgentRegistryStatus::Deleting {
+            return;
+        }
+        let slot = self.slot(&identity.agent_id, identity.incarnation);
+        let mut publication = slot.publication.lock().expect("publication poisoned");
+        if publication.recovery.is_none()
+            && !matches!(&publication.roster, PreparedAgentList::Ready(entry)
+                if entry.identity_revision == identity.revision)
+        {
+            publication.install_roster(PreparedAgentList::Ready(Arc::new(
+                AgentListProjection::unlisted_deleting(identity),
+            )));
+        }
+    }
+
     pub(crate) fn forget_agent_list(&self, agent_id: &str, incarnation: u64) {
         let slot = self
             .slots

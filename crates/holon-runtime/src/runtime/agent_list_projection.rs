@@ -158,7 +158,7 @@ impl AgentListProjection {
         }
     }
 
-    fn unlisted_deleting(identity: &AgentIdentityRecord) -> Self {
+    pub(super) fn unlisted_deleting(identity: &AgentIdentityRecord) -> Self {
         let mut absent = AgentState::new(identity.agent_id.clone());
         absent.status = AgentStatus::Stopped;
         let posture = AgentPostureProjection {
