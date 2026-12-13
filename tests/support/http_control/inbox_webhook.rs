@@ -670,8 +670,7 @@ pub async fn inbox_webhook_unread_backpressure_contract() -> Result<()> {
     .await
 }
 
-/// Declared agent callers are narrowed to self and must hold the
-/// ExternalTrigger capability family; both fail closed.
+/// A peer can manage the target's webhook only when the target allows it.
 pub async fn inbox_webhook_control_caller_authorization_is_fail_closed() -> Result<()> {
     let config = TestConfigBuilder::new()
         .with_control_token(TOKEN)
@@ -681,7 +680,6 @@ pub async fn inbox_webhook_control_caller_authorization_is_fail_closed() -> Resu
     let client = Client::new();
     let root = format!("{base}/api/control/agents/default/inbox/webhooks");
 
-    // Cross-agent declaration is rejected even with valid control auth.
     let cross = expect_json(
         client
             .post(format!("{root}/ensure"))
@@ -689,10 +687,10 @@ pub async fn inbox_webhook_control_caller_authorization_is_fail_closed() -> Resu
             .header(CALLER, "other")
             .send()
             .await?,
-        StatusCode::FORBIDDEN,
+        StatusCode::OK,
     )
     .await?;
-    assert_eq!(cross["code"], "agent_scope_denied");
+    assert!(cross["webhook_url"].is_string());
 
     let filters = json!({
         "receive": {"include": {"event_name": ["chat"]}},

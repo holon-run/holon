@@ -217,20 +217,13 @@ pub async fn inbox_reads_and_acks_owner_scoped_ledger() -> Result<()> {
             StatusCode::BAD_REQUEST
         );
     }
-    let denied = get("context?position=2")
-        .header(CALLER, "other")
-        .send()
-        .await?;
-    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-    let denied_missing = get("context?position=4")
-        .header(CALLER, "other")
-        .send()
-        .await?;
-    assert_eq!(denied_missing.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        denied.json::<Value>().await?,
-        denied_missing.json::<Value>().await?
-    );
+    for position in [2, 4] {
+        let path = format!("context?position={position}");
+        let direct = get(&path).send().await?;
+        let peer = get(&path).header(CALLER, "other").send().await?;
+        assert_eq!(peer.status(), direct.status());
+        assert_eq!(peer.json::<Value>().await?, direct.json::<Value>().await?);
+    }
     assert_eq!(expect_json(get("status").send().await?, ok).await?, before);
     assert_eq!(
         get("entries?ack_through=3").send().await?.status(),
@@ -396,17 +389,11 @@ pub async fn inbox_requires_control_auth_and_valid_self_declarations() -> Result
         (reqwest::Method::GET, lookup.clone()),
         (reqwest::Method::POST, ack.clone()),
     ] {
-        let cross = expect_json(
-            client
-                .request(method, url)
-                .bearer_auth(TOKEN)
-                .header(CALLER, "other")
-                .send()
-                .await?,
-            StatusCode::FORBIDDEN,
-        )
-        .await?;
-        assert_eq!(cross["code"], "agent_scope_denied");
+        let request = || client.request(method.clone(), &url).bearer_auth(TOKEN);
+        let direct = request().send().await?;
+        let peer = request().header(CALLER, "other").send().await?;
+        assert_eq!(peer.status(), direct.status());
+        assert_eq!(peer.bytes().await?, direct.bytes().await?);
     }
     assert_eq!(
         client.get(lookup).send().await?.status(),

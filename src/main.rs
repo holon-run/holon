@@ -560,29 +560,6 @@ async fn resolve_agent_id(client: &LocalClient, agent: Option<String>) -> Result
     }
 }
 
-/// Resolve the target agent for `agent trigger` commands. Agent caller mode
-/// fails closed: malformed ambient context errors before any request, and an
-/// explicit `--agent` other than the caller agent is rejected.
-async fn resolve_trigger_agent(
-    client: &LocalClient,
-    context: Option<AgentInvocationContext>,
-    agent: Option<String>,
-) -> Result<String> {
-    match (context, agent) {
-        (Some(context), Some(agent)) => {
-            if agent != context.caller_agent_id {
-                return Err(anyhow!(
-                    "agent_scope_denied: agent mode may only manage its own external trigger; \
-                     omit --agent to target the caller agent"
-                ));
-            }
-            Ok(agent)
-        }
-        (Some(context), None) => Ok(context.caller_agent_id),
-        (None, agent) => resolve_agent_id(client, agent).await,
-    }
-}
-
 /// Project the sanitized external trigger list response (limit=1) into a
 /// single-resource status object. Never carries token or URL material.
 fn trigger_status_json(response: &serde_json::Value) -> serde_json::Value {
@@ -614,18 +591,11 @@ fn trigger_status_json(response: &serde_json::Value) -> serde_json::Value {
 }
 
 async fn handle_agent_trigger(config: &AppConfig, command: AgentTriggerCommands) -> Result<()> {
-    // Fail closed on malformed or incomplete ambient caller context before
-    // any control request leaves this process.
-    let context = cli_invocation_context()?;
-    let _authority = authority_class_for_cli_context(context.clone())?;
-    let client = LocalClient::new(config.clone())?.with_caller_agent_id(
-        context
-            .as_ref()
-            .map(|context| context.caller_agent_id.clone()),
-    )?;
+    let caller = control_caller()?;
+    let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller.clone())?;
     match command {
         AgentTriggerCommands::Url { agent } => {
-            let agent_id = resolve_trigger_agent(&client, context, agent).await?;
+            let agent_id = control_target(&client, agent.as_deref(), caller.as_deref()).await?;
             let value: serde_json::Value = client
                 .post_control_json(
                     &format!("/control/agents/{agent_id}/external-triggers/ensure"),
@@ -635,7 +605,7 @@ async fn handle_agent_trigger(config: &AppConfig, command: AgentTriggerCommands)
             print_json(&value)
         }
         AgentTriggerCommands::Status { agent } => {
-            let agent_id = resolve_trigger_agent(&client, context, agent).await?;
+            let agent_id = control_target(&client, agent.as_deref(), caller.as_deref()).await?;
             let response: serde_json::Value = client
                 .get_control_json(&format!(
                     "/control/agents/{agent_id}/external-triggers?limit=1"
@@ -644,7 +614,7 @@ async fn handle_agent_trigger(config: &AppConfig, command: AgentTriggerCommands)
             print_json(&trigger_status_json(&response))
         }
         AgentTriggerCommands::Rotate { agent } => {
-            let agent_id = resolve_trigger_agent(&client, context, agent).await?;
+            let agent_id = control_target(&client, agent.as_deref(), caller.as_deref()).await?;
             let value: serde_json::Value = client
                 .post_control_json(
                     &format!("/control/agents/{agent_id}/reset-callback"),
@@ -654,7 +624,7 @@ async fn handle_agent_trigger(config: &AppConfig, command: AgentTriggerCommands)
             print_json(&value)
         }
         AgentTriggerCommands::Revoke { agent, id } => {
-            let agent_id = resolve_trigger_agent(&client, context, agent).await?;
+            let agent_id = control_target(&client, agent.as_deref(), caller.as_deref()).await?;
             let mut payload = serde_json::json!({});
             if let Some(external_trigger_id) = id {
                 payload["external_trigger_id"] = serde_json::json!(external_trigger_id);
@@ -2822,16 +2792,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trigger_agent_scope_rejects_cross_agent_targets() -> anyhow::Result<()> {
+    async fn trigger_agent_scope_prefers_explicit_target() -> anyhow::Result<()> {
         let client = LocalClient::new(test_config())?;
-        let context = Some(trigger_caller_context());
-        let denied = resolve_trigger_agent(&client, context.clone(), Some("agent-b".into())).await;
-        let error = denied.unwrap_err().to_string();
-        assert!(error.contains("agent_scope_denied"), "{error}");
-        let self_default = resolve_trigger_agent(&client, context.clone(), None).await?;
-        assert_eq!(self_default, "agent-a");
-        let explicit_self = resolve_trigger_agent(&client, context, Some("agent-a".into())).await?;
-        assert_eq!(explicit_self, "agent-a");
+        assert_eq!(
+            control_target(&client, Some("agent-b"), Some("agent-a")).await?,
+            "agent-b"
+        );
+        assert_eq!(
+            control_target(&client, None, Some("agent-a")).await?,
+            "agent-a"
+        );
         Ok(())
     }
 

@@ -2715,7 +2715,7 @@ pub async fn reset_callback(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
-    authorize_external_trigger_caller(&headers, &state, &agent_id).await?;
+    authorize_external_trigger_target(&headers, &state, &agent_id).await?;
     let runtime = state
         .host
         .get_operator_agent(&agent_id)
@@ -2772,30 +2772,18 @@ pub(super) fn declared_control_caller(
     Ok(Some(caller))
 }
 
-pub(super) async fn authorize_external_trigger_caller(
+pub(super) async fn authorize_external_trigger_target(
     headers: &HeaderMap,
     state: &AppState,
     target_agent_id: &str,
 ) -> Result<(), (StatusCode, Json<Value>)> {
-    let Some(caller) = declared_control_caller(headers)? else {
-        return Ok(());
-    };
-    if caller != target_agent_id {
-        return Err(http_error(
-            StatusCode::FORBIDDEN,
-            HttpErrorEnvelope::new(
-                "agent_scope_denied",
-                format!("agent caller {caller} may only manage its own external trigger"),
-            )
-            .extension("caller_agent_id", caller),
-        ));
-    }
-    let caller_runtime = state
+    declared_control_caller(headers)?;
+    let target = state
         .host
-        .get_operator_agent(caller)
+        .get_operator_agent(target_agent_id)
         .await
         .map_err(agent_access_error)?;
-    let allowed = caller_runtime
+    let allowed = target
         .allows_external_trigger_capability()
         .await
         .map_err(error_response)?;
@@ -2805,10 +2793,10 @@ pub(super) async fn authorize_external_trigger_caller(
             HttpErrorEnvelope::new(
                 "capability_denied",
                 format!(
-                    "agent {caller} capability policy does not allow the ExternalTrigger family"
+                    "agent {target_agent_id} capability policy does not allow the ExternalTrigger family"
                 ),
             )
-            .extension("caller_agent_id", caller),
+            .extension("target_agent_id", target_agent_id),
         ));
     }
     Ok(())
@@ -2820,7 +2808,7 @@ pub async fn ensure_external_trigger(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
-    authorize_external_trigger_caller(&headers, &state, &agent_id).await?;
+    authorize_external_trigger_target(&headers, &state, &agent_id).await?;
     let runtime = state
         .host
         .get_operator_agent(&agent_id)
@@ -2874,7 +2862,7 @@ pub async fn revoke_external_trigger(
     request: AxumRequest<Body>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(request.headers(), &state).map_err(authentication_error_response)?;
-    authorize_external_trigger_caller(request.headers(), &state, &agent_id).await?;
+    authorize_external_trigger_target(request.headers(), &state, &agent_id).await?;
     let (parts, body) = request.into_parts();
     let body = axum::body::to_bytes(body, 16 * 1024)
         .await
@@ -3008,7 +2996,7 @@ pub async fn list_external_triggers(
     Query(query): Query<ExternalTriggerListQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
-    authorize_external_trigger_caller(&headers, &state, &agent_id).await?;
+    authorize_external_trigger_target(&headers, &state, &agent_id).await?;
     state
         .host
         .get_operator_agent(&agent_id)

@@ -215,3 +215,195 @@ async fn u2_timezone_targets_only_b() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn u3_inbox_ack_scopes_the_shared_event_to_b() -> Result<()> {
+    use holon_inbox::{
+        BindingKind, BindingScope, BindingSpec, BindingStatus, BusinessKeys, IncomingEvent,
+        NotifyPolicy, Receipt, WakeClass,
+    };
+    use serde_json::json;
+    for caller in CALLERS {
+        let f = Fixture::new().await?;
+        f.host.mount_inbox().await?;
+        let ids = f
+            .host
+            .with_inbox(|store| {
+                let now = chrono::Utc::now();
+                let mut ids = Vec::new();
+                for id in [A, B] {
+                    let binding = store.upsert_binding(
+                        &BindingSpec {
+                            binding_id: id.into(),
+                            owner_agent_id: id.into(),
+                            kind: BindingKind::ExternalTrigger,
+                            notify_policy: NotifyPolicy::Quiet,
+                            quiet_window_ms: 0,
+                            max_hold_ms: 0,
+                            status: BindingStatus::Active,
+                            config: json!({}),
+                        },
+                        now,
+                    )?;
+                    for event in ["one", "two"] {
+                        let receipt = store.ingest(
+                            BindingScope {
+                                owner_agent_id: id,
+                                binding_id: id,
+                                generation: binding.generation,
+                            },
+                            IncomingEvent {
+                                external_event_id: Some(event),
+                                business_keys: BusinessKeys::from_plugin(
+                                    Some("v1:github:github.com:42:pr:7"),
+                                    None,
+                                ),
+                                source: "fixture",
+                                event_name: "peer",
+                                subject: None,
+                                group_key: Some("same"),
+                                wake_class: WakeClass::RecordOnly,
+                                summary: "shared",
+                                provenance: &json!({}),
+                                occurred_at: now,
+                                payload: None,
+                            },
+                            now,
+                        )?;
+                        let Receipt::Inserted(entry) = receipt else {
+                            panic!("fixture insert")
+                        };
+                        ids.push(entry.entry_id);
+                    }
+                }
+                Ok(ids)
+            })
+            .await?;
+        let b = "control/agents/peer-b/inbox";
+        for path in [
+            "status",
+            "entries",
+            "context?position=1",
+            "lookup?entity_key=v1:github:github.com:42:pr:7",
+        ] {
+            let value = f.get(caller, &format!("{b}/{path}")).await?;
+            assert!(!value.to_string().contains(&ids[0]));
+        }
+        assert_eq!(
+            f.request(caller, Method::GET, &format!("{b}/entries/{}", ids[0]))
+                .bearer_auth(TOKEN)
+                .send()
+                .await?
+                .status(),
+            404
+        );
+        f.cli(caller, &["inbox", "read", &ids[2], "--agent", B])
+            .await?;
+        f.cli(caller, &["inbox", "ack", "--agent", B, "--id", &ids[2]])
+            .await?;
+        assert_eq!(
+            f.get(None, &format!("{b}/status")).await?["unread_count"],
+            1
+        );
+        f.cli(
+            caller,
+            &["inbox", "read", "--ack-through", "2", "--agent", B],
+        )
+        .await?;
+        assert_eq!(
+            f.get(None, &format!("{b}/status")).await?["unread_count"],
+            0
+        );
+        assert_eq!(
+            f.get(None, "control/agents/peer-a/inbox/status").await?["unread_count"],
+            2
+        );
+        for path in [
+            "control/agents/peer-b/connectors",
+            "control/agents/peer-b/inbox/subscriptions",
+        ] {
+            assert_eq!(f.get(caller, path).await?, f.get(None, path).await?);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn u4_trigger_and_webhook_require_target_policy() -> Result<()> {
+    use holon::types::{
+        AgentCapabilityFamily, AgentCapabilityPolicyRecord, AgentCapabilityPolicyRule,
+        AgentPolicyEffect,
+    };
+    let f = Fixture::new().await?;
+    f.host.mount_inbox().await?;
+    let policy = |id: &str, revision, effect| {
+        f.host
+            .runtime_db()
+            .agent_canonical_relations()
+            .upsert_capability_policy(&AgentCapabilityPolicyRecord {
+                agent_id: id.into(),
+                revision,
+                rules: vec![AgentCapabilityPolicyRule {
+                    family: AgentCapabilityFamily::ExternalTrigger,
+                    effect,
+                }],
+                created_at: chrono::Utc::now(),
+            })
+    };
+    policy(A, 1, AgentPolicyEffect::Deny)?;
+    policy(B, 1, AgentPolicyEffect::Allow)?;
+    let paths = [
+        (Method::POST, "reset-callback"),
+        (Method::POST, "external-triggers/ensure"),
+        (Method::GET, "external-triggers"),
+        (Method::POST, "external-triggers/revoke"),
+        (Method::POST, "inbox/webhooks/ensure"),
+        (Method::GET, "inbox/webhooks"),
+        (Method::POST, "inbox/webhooks/rotate"),
+        (Method::POST, "inbox/webhooks/revoke"),
+    ];
+    for allowed in [true, false] {
+        if !allowed {
+            policy(A, 2, AgentPolicyEffect::Allow)?;
+            policy(B, 2, AgentPolicyEffect::Deny)?;
+        }
+        for caller in CALLERS {
+            let out = f
+                .command(caller, &["agent", "trigger", "status", "--agent", B])
+                .output()
+                .await?;
+            assert_eq!(
+                out.status.success(),
+                allowed,
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            for (method, path) in &paths {
+                let mut req = f
+                    .request(
+                        caller,
+                        method.clone(),
+                        &format!("control/agents/peer-b/{path}"),
+                    )
+                    .bearer_auth(TOKEN);
+                if *method == Method::POST {
+                    req = req.json(&serde_json::json!({}));
+                }
+                let response = req.send().await?;
+                if allowed {
+                    assert_eq!(response.status(), 200, "{path}");
+                    if path.ends_with("ensure") {
+                        assert_eq!(response.headers()["cache-control"], "no-store");
+                    }
+                    if *method == Method::GET {
+                        assert!(!response.text().await?.contains("_url\":"));
+                    }
+                } else {
+                    assert_eq!(response.status(), 403, "{path}");
+                    assert_eq!(response.json::<Value>().await?["code"], "capability_denied");
+                }
+            }
+        }
+    }
+    Ok(())
+}

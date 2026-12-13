@@ -851,18 +851,18 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
     let (host, base, server) = spawn_server_with_config(config).await?;
     let client = Client::new();
 
-    // Cross-agent caller fails closed before any MCP call.
-    let denied_caller = expect_json(
+    // A peer sees the same target grants.
+    let peer_list = expect_json(
         client
             .get(format!("{base}/api/control/agents/default/connectors"))
             .bearer_auth(CONTROL_TOKEN)
             .header("x-holon-caller-agent-id", "other-agent")
             .send()
             .await?,
-        StatusCode::FORBIDDEN,
+        StatusCode::OK,
     )
     .await?;
-    assert_eq!(denied_caller["code"], "agent_scope_denied");
+
 
     // Listing granted instances returns sanitized metadata.
     let listed = expect_json(
@@ -874,6 +874,7 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
         StatusCode::OK,
     )
     .await?;
+    assert_eq!(peer_list, listed);
     assert_eq!(listed["items"].as_array().unwrap().len(), 1);
     assert_eq!(listed["items"][0]["connector_id"], "mock-http");
     assert!(listed["items"][0].get("installation_id").is_none());
