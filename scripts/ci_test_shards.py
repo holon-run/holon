@@ -483,7 +483,7 @@ def lib_test_names(group: str) -> list[str]:
     return names
 
 
-def core_test_names(group: str, names: list[str], changed=()) -> list[str]:
+def core_test_names(group: str, names: list[str]) -> list[str]:
     """Resolve contract modules against the compiled inventory, without substring matches."""
     validate_lib_group(names, group)
     selected = set()
@@ -494,32 +494,41 @@ def core_test_names(group: str, names: list[str], changed=()) -> list[str]:
         if not matches:
             raise ValueError(f"group {group}: missing core contract {path}")
         selected.update(matches)
-    # Changed modules also run their extended cases. Paths come from the diff,
-    # but only exact names from the binary can enter the libtest command.
-    prefixes = tuple(module + "::" for module in changed)
-    selected.update(name for name in names if name.startswith(prefixes))
     core = sorted(selected)
     validate_lib_group(core, group)
     return core
 
 
-def changed_modules() -> list[str]:
-    changed = json.loads(os.environ.get("CI_RUNTIME_CHANGED_MODULES") or "[]")
-    if not isinstance(changed, list) or not all(isinstance(m, str) and m for m in changed):
-        raise ValueError("CI_RUNTIME_CHANGED_MODULES must be a list of module paths")
+def changed_tests() -> dict[str, list[str]]:
+    changed = json.loads(os.environ.get("CI_RUNTIME_CHANGED_TESTS") or "{}")
+    if not isinstance(changed, dict) or any(
+        g not in LIB_GROUPS or not isinstance(tests, list) or not tests
+        or not all(isinstance(name, str) and name.isidentifier() for name in tests)
+        for g, tests in changed.items()
+    ):
+        raise ValueError("CI_RUNTIME_CHANGED_TESTS must map groups to test function names")
     return changed
 
 
+def pr_selection(group: str, names: list[str]) -> list[str]:
+    core = core_test_names(group, names)
+    edited = set(changed_tests().get(group, ()))
+    # Resolve Rust function names to actual libtest paths. Retain all collisions.
+    matches = [name for name in names if name.split("::")[-1] in edited]
+    missing = edited - {name.split("::")[-1] for name in matches}
+    if missing:
+        print(f"::warning::No Linux test in {group} for {sorted(missing)}", file=sys.stderr)
+    if matches and not missing and os.environ.get("CI_RUNTIME_TESTS_ONLY") == "true":
+        return sorted(matches)
+    return sorted(set(core).union(matches))
+
+
 def lib_build_plan(shard: str, groups: list[str]) -> dict[str, list[str]]:
-    # Keep an expanded module on its original binary, including extended cases.
-    expanded = set()
-    for module in changed_modules():
-        expanded.add(lib_compile_group(module + "::test"))
-        if module == "runtime_db":
-            expanded.add("e")
+    # Only edits to test functions can require an original binary on a Core PR.
+    expanded = changed_tests()
     compact = [g for g in groups if g not in expanded
                and lib_group_environment(g).get("HOLON_TEST_TIER") == "core"]
-    if len(compact) < 2:
+    if not compact or len(groups) == 1:
         return {g: [g] for g in groups}
     return {CORE_BUILDS[shard]: compact, **{g: [g] for g in groups if g not in compact}}
 
@@ -571,7 +580,7 @@ def run_lib_shard(shard: str, test_threads: str | None = None) -> None:
         if group in CORE_BUILDS.values():
             selected = compact_selection(names, owners)
         elif tier == "core":
-            selected = core_test_names(group, names, changed_modules())
+            selected = pr_selection(group, names)
         else:
             validate_lib_group(names, group)
             selected = names
@@ -716,8 +725,8 @@ def command_args(args: argparse.Namespace) -> None:
         groups, application = lib_shard_scope(args.suite)
         for group, owners in lib_build_plan(args.suite, groups).items():
             if lib_group_environment(group).get("HOLON_TEST_TIER") == "core":
-                changed = shlex.quote(json.dumps(changed_modules()))
-                print(f"CI_RUNTIME_CHANGED_MODULES={changed} "
+                changed = shlex.quote(json.dumps(changed_tests()))
+                print(f"CI_RUNTIME_CHANGED_TESTS={changed} "
                       f"HOLON_TEST_TIER=core CI_RUNTIME_TEST_GROUPS='{json.dumps(owners)}' "
                       f"CI_RUNTIME_TESTS_ONLY=true python3 scripts/ci_test_shards.py "
                       f"run {args.suite} --test-threads={threads}")

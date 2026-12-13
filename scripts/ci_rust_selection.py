@@ -78,7 +78,9 @@ def select(paths, manifests, dependency_graph):
             continue
         if path.parts[0] == "src":
             production.add("holon")
-        elif path.parts[0] == "tests" and len(path.parts) == 2 and path.suffix == ".rs":
+        elif path.parts[0] == "tests" and path.suffix == ".rs" and (
+            len(path.parts) == 2 or path.parts[1] == "support"
+        ):
             # Cargo discovers top-level Rust integration targets in the root package.
             tests.add("holon")
         elif len(path.parts) >= 3 and path.parts[0] == "crates" and path.parts[1] in manifests:
@@ -174,7 +176,13 @@ def plan_outputs(paths, manifests, dependency_graph):
     cli_only = bool(rust_paths) and all(map(cli_source, rust_paths))
     groups = [runtime_test_group(path) for path in rust_paths]
     runtime_tests_only = bool(groups) and all(groups)
-    if cli_only:
+    # Root support modules are compiled by integration targets, including concurrent.
+    if rust_paths and all(p.parts[:2] == ("tests", "support") and p.suffix == ".rs"
+                          for p in rust_paths):
+        root, crates, tests_only = True, [], False
+        runtime_groups = []
+        shards = ["control", "cli", "misc"]
+    elif cli_only:
         root, crates, tests_only = True, [], False
         runtime_groups = []
         shards = ["lib-b", "cli"]
@@ -201,94 +209,106 @@ def plan_outputs(paths, manifests, dependency_graph):
     }
 
 
-# Retain the large matrices when their implementation or fixtures change.
-# Core is a positive contract list, so changed test files require full coverage.
-RUNTIME_FULL_GROUPS = {
-    "runtime/input_consumption": "a",
-    "runtime/task_result": "ae",
-    "runtime/turn": "a",
-    "runtime_db/current_query": "b",
-    "runtime_db/task_result_settlement": "ae",
-    "runtime_db/transitions": "ae",
-    "runtime_db/repositories": "b",
-    "memory/": "c",
-    "storage/": "d",
-    "workspace": "cd",
-}
-
-
 def runtime_tiers(paths, outputs):
-    """Choose tiers only within the runtime groups selected for a PR."""
-    if not (outputs["root"] or outputs["runtime_tests_only"]):
-        return {}
-    groups = outputs["runtime_test_groups"]
-
-    def full(reason):
-        return {group: ("full", reason) for group in groups}
-
-    if not paths:
-        return full("Comparison unavailable or empty")
-    if outputs["runtime_tests_only"]:
-        return full("Changed runtime tests")
-
-    affected = set()
-    for path in paths:
-        file = PurePosixPath(path)
-        if file.name in {"Cargo.toml", "Cargo.lock", "build.rs", "Makefile"} or path.startswith(
-            (".github/workflows/", "scripts/ci_", "crates/holon-storage/", "tests/support/")
-        ):
-            return full("Build, CI or storage change")
-        if not path.startswith("crates/holon-runtime/"):
-            continue
-        if not path.startswith("crates/holon-runtime/src/") or "migration" in path:
-            return full("Shared runtime input or migration")
-        relative = path.removeprefix("crates/holon-runtime/src/")
-        if (not (ROOT / file).is_file() or file.stem in {"lib", "support", "test_support"}
-                or {"support", "test_support"} & set(file.parts)):
-            return full("Shared or deleted runtime input")
-        if test_only(PurePosixPath("src", relative)):
-            # Nested test files may lack their own cfg. This can only promote
-            # an already selected group to full, never drop other groups.
-            module = PurePosixPath(relative).with_suffix("")
-            affected.add(runtime_test_group(file) or test_shards.lib_compile_group("::".join(module.parts)))
-        for prefix, owners in RUNTIME_FULL_GROUPS.items():
-            if relative.startswith(prefix):
-                affected.update(owners)
-    return {
-        group: ("full", "Changed test or extended matrix dependency")
-        if group in affected else ("core", "PR default")
-        for group in groups
-    }
+    """Execution tier within the selected Rust scope. Production paths never expand Core."""
+    if not paths or os.environ.get("CI_FORCE_FULL") == "true":
+        tier = ("full", "Requested Full" if paths else "Comparison unavailable")
+    else:
+        tier = ("core", "PR contracts and directly edited tests")
+    return dict.fromkeys(outputs["runtime_test_groups"], tier)
 
 
-def runtime_changed_modules(paths):
-    """Expand core with matching module families, including sibling test modules."""
-    modules = set()
-    for path in paths:
-        prefix = "crates/holon-runtime/src/"
-        if not path.startswith(prefix) or not path.endswith(".rs"):
-            continue
-        parts = PurePosixPath(path.removeprefix(prefix)).with_suffix("").parts
-        if parts[-1] == "mod":
-            parts = parts[:-1]
-        if not parts:
-            continue
-        # The runtime and database namespaces are split into many subsystems.
-        # Other owners (host, config, provider, etc.) are small enough to run whole.
-        if parts[0] in ("runtime", "runtime_db") and len(parts) > 1:
-            owner, module = parts[:2]
-            modules.update((f"{owner}::{module}", f"{owner}::{module}_tests",
-                            f"{owner}::tests::{module}"))
+# Only ordinary rustfmt-formatted tests can be identified without macro expansion.
+# Match against the compiled inventory before passing any names to libtest.
+TEST_FN = re.compile(
+    r'^(?P<indent>[ \t]*)#\[(?:tokio::)?test(?:\([^\n]*\))?\]\s*'
+    r'(?:#\[[^\n]+\]\s*)*(?:async\s+)?fn\s+(?P<name>\w+)\s*\(', re.M
+)
+
+
+def changed_test_functions(source, diff):
+    spans = []
+    for line in diff.splitlines():
+        hunk = re.match(r'^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@', line)
+        if hunk:
+            start = int(hunk[1])
+            spans.append((start, start + int(hunk[2] or 1) - 1))
+    for match in TEST_FN.finditer(source):
+        start = source.count("\n", 0, match.start()) + 1
+        signature = source[match.end():].split("\n", 1)[0]
+        if signature.rstrip().endswith("}"):
+            last = source.count("\n", 0, match.end()) + 1
         else:
-            modules.add(parts[0])
-    return sorted(modules)
+            end = source.find("\n" + match["indent"] + "}", match.end())
+            if end == -1:
+                continue
+            last = source.count("\n", 0, end) + 2
+        if any(lo <= last and hi >= start for lo, hi in spans):
+            yield match["name"]
+
+
+def runtime_changed_tests(base, paths):
+    changed = defaultdict(set)
+    for path in paths:
+        if not path.startswith("crates/holon-runtime/src/") or not path.endswith(".rs"):
+            continue
+        file = ROOT / path
+        if not file.is_file():
+            continue
+        source = file.read_text(encoding="utf-8")
+        if not TEST_FN.search(source):
+            continue
+        diff = subprocess.check_output(
+            ["git", "diff", "--no-renames", "-U0", base, "HEAD", "--", path],
+            cwd=ROOT, text=True, timeout=15,
+        )
+        relative = PurePosixPath(path).relative_to("crates/holon-runtime/src").with_suffix("")
+        group = runtime_test_group(PurePosixPath(path)) or test_shards.lib_compile_group(
+            "::".join((*relative.parts, "test"))
+        )
+        for name in changed_test_functions(source, diff):
+            changed[group].add(name)
+    return {group: sorted(names) for group, names in changed.items()}
+
+
+def scheduled_coverage():
+    """Only real, successful Rust jobs count. A skipped sweep cannot seed the next one."""
+    repo = os.environ["GITHUB_REPOSITORY"]
+    sha = os.environ["GITHUB_SHA"]
+
+    def api(path):
+        return json.loads(subprocess.check_output(
+            ["gh", "api", f"repos/{repo}/actions/{path}"], text=True, timeout=20,
+        ))
+
+    runs = api(f"workflows/ci.yml/runs?event=schedule&head_sha={sha}&status=completed&per_page=5")
+    required = {f"Rust Test ({shard})" for shard in RUST_TEST_SHARDS} | {"Rust Concurrent"}
+    for run in runs["workflow_runs"]:
+        if run["head_sha"] != sha:
+            continue
+        jobs = api(f"runs/{run['id']}/jobs?per_page=100")["jobs"]
+        results = {job["name"]: job["conclusion"] for job in jobs}
+        if any(results.get(name) not in (None, "skipped") for name in required):
+            return all(results.get(name) == "success" for name in required)
+    return False
+
+
+def scheduled():
+    try:
+        covered = scheduled_coverage()
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(f"::warning::Unable to verify scheduled Rust coverage ({type(error).__name__})")
+        covered = False
+    print("Rust Full already passed for this SHA" if covered else "Running Rust Full")
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        print(f"rust_sweep={json.dumps(not covered)}", file=output)
 
 
 def tier_summary(tiers):
     lines = [
         "### Runtime test tiers",
         "",
-        "Scheduled and manually dispatched sweeps always run full.",
+        "Scheduled Rust sweeps and manual runs execute Full.",
         "",
     ]
     if tiers:
@@ -316,15 +336,19 @@ def plan(base):
         paths = []
         outputs = plan_outputs(paths, manifests, None)
     if os.environ.get("GITHUB_EVENT_NAME") in (None, "pull_request"):
-        try:
-            tiers = runtime_tiers(paths, outputs)
-        except (OSError, UnicodeError):
-            tiers = runtime_tiers([], outputs)
+        if os.environ.get("CI_FORCE_FULL") == "true":
+            outputs = plan_outputs([], manifests, None)
+        tiers = runtime_tiers(paths, outputs)
         outputs["runtime_core_groups"] = [
             group for group, (tier, _) in tiers.items() if tier == "core"
         ]
         if outputs["runtime_core_groups"]:
-            outputs["runtime_changed_modules"] = runtime_changed_modules(paths)
+            try:
+                outputs["runtime_changed_tests"] = runtime_changed_tests(base, paths)
+            except (OSError, UnicodeError, subprocess.SubprocessError) as error:
+                print(f"::warning::Cannot identify edited tests ({type(error).__name__}), running Full")
+                tiers = runtime_tiers([], outputs)
+                outputs["runtime_core_groups"] = []
         summary = tier_summary(tiers)
         print(summary, file=sys.stderr)
         if dest := os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -402,13 +426,16 @@ def run_local_crates(crate_filter):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="action", required=True)
+    subcommands.add_parser("scheduled")
     plan_parser = subcommands.add_parser("plan")
     plan_parser.add_argument("base")
     run_parser = subcommands.add_parser("run")
     run_parser.add_argument("mode", choices=["check", "test"])
     subcommands.add_parser("run-local", help="test all independent crates or filter with CRATES")
     args = parser.parse_args()
-    if args.action == "plan":
+    if args.action == "scheduled":
+        scheduled()
+    elif args.action == "plan":
         plan(args.base)
     elif args.action == "run":
         run_crates(args.mode)

@@ -57,13 +57,14 @@ def condition(expression, event, changed=(), labels=(), docker="success"):
         lambda m: repr(m.group(1) in labels),
         expression,
     )
+    expression = expression.replace("github.event.action", "'synchronize'").replace("github.event.label.name", "''")
     expression = expression.replace("github.event_name", repr(event))
     expression = expression.replace("needs.docker.result", repr(docker))
     expression = re.sub(
         r"needs.changes.outputs.(\w+)",
         lambda m: repr(
             "true"
-            if (event in EVENTS[2:] if m.group(1) == "full_sweep" else m.group(1) in changed)
+            if (event in EVENTS[2:] and "rust_sweep" not in changed if m.group(1) == "full_sweep" else m.group(1) in changed)
             else "false"
         ),
         expression,
@@ -178,7 +179,7 @@ class CiEventMatrixTests(unittest.TestCase):
         for name in ("Build all targets, including benchmarks", "Check complete test crate with warnings denied"):
             self.assertFalse(condition(field(steps("rust-build")[name], "if", 8), "pull_request", cli))
         self.assertTrue(condition(
-            field(steps("rust-build")["Build application binaries"], "if", 8),
+            field(steps("rust-build")["Check main application"], "if", 8),
             "push", cli,
         ))
         runtime_tests = {"rust", "web", "crate_tests_only", "runtime_tests_only"}
@@ -188,7 +189,7 @@ class CiEventMatrixTests(unittest.TestCase):
         )
         self.assertEqual(
             selected("push", runtime_tests),
-            {"changes", "rust-test", "timing"},
+            {"changes", "timing"},
         )
         self.assertIn(
             'shard: ${{ fromJSON(needs.changes.outputs.rust_test_shards || '
@@ -202,8 +203,8 @@ class CiEventMatrixTests(unittest.TestCase):
         self.assertEqual(field(JOBS["rust-test"], "CI_RUNTIME_CORE_GROUPS", 6),
                          "${{ github.event_name == 'pull_request' && "
                          "needs.changes.outputs.runtime_core_groups || '[]' }}")
-        self.assertEqual(field(JOBS["rust-test"], "CI_RUNTIME_CHANGED_MODULES", 6),
-                         "${{ needs.changes.outputs.runtime_changed_modules }}")
+        self.assertEqual(field(JOBS["rust-test"], "CI_RUNTIME_CHANGED_TESTS", 6),
+                         "${{ needs.changes.outputs.runtime_changed_tests }}")
         self.assertNotIn("CI_RUNTIME_CORE_GROUPS", JOBS["rust-build"])
         self.assertIn("lib-test-selected-*.json", JOBS["rust-test"])
 
@@ -255,7 +256,13 @@ class CiEventMatrixTests(unittest.TestCase):
         )
         path.chmod(0o755)
 
-    def test_rust_build_compiles_runtime_libtest_when_full_test_matrix_is_skipped(self):
+    def test_rust_only_cadence(self):
+        self.assertIn('cron: "40 8,14,20 * * *"', WORKFLOW)
+        self.assertEqual(selected("schedule", {"rust_sweep"}),
+                         {"changes", "rust-test", "rust-concurrent", "timing"})
+        self.assertNotIn("  push:", (ROOT / ".github/workflows/web-e2e.yml").read_text())
+
+    def test_main_checks_bins_and_leaves_all_target_build_to_full_sweeps(self):
         step = steps("rust-build")["Build all targets, including benchmarks"]
         changed = {"rust", "root_rust"}
         with tempfile.TemporaryDirectory() as directory:
@@ -266,6 +273,15 @@ class CiEventMatrixTests(unittest.TestCase):
                 with self.subTest(event=event):
                     jobs = selected(event, changed)
                     self.assertIn("rust-build", jobs)
+                    if event == "push":
+                        build = steps("rust-build")
+                        self.assertEqual(command(build["Check main application"]), "cargo check --locked --bins")
+                        for name in ("Build all targets, including benchmarks", "Build application binaries",
+                                     "Check complete test crate with warnings denied",
+                                     "Check with local-onnx feature", "Check controlled recovery acceptance feature",
+                                     "Check independent Rust crates"):
+                            self.assertFalse(condition(field(build[name], "if", 8), event, changed))
+                        continue
                     if event == "pull_request":
                         self.assertFalse(condition(field(step, "if", 8), event, changed))
                         bins = steps("rust-build")["Build application binaries"]

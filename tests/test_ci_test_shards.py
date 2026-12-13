@@ -151,8 +151,10 @@ class CiTestShardsTests(unittest.TestCase):
         contracts = {"a": ("runtime::queue", "runtime::queue::one", "runtime::single")}
         with mock.patch.object(ci_test_shards, "CORE_CONTRACTS", contracts):
             self.assertEqual(ci_test_shards.core_test_names("a", names), sorted(names[:3]))
-            self.assertEqual(ci_test_shards.core_test_names("a", names, ["runtime::queue"]),
-                             sorted(names[:4]))
+            with mock.patch.dict(ci_test_shards.os.environ, CI_RUNTIME_CHANGED_TESTS='{"a":["scale"]}'):
+                self.assertEqual(ci_test_shards.pr_selection("a", names), sorted(names[:4]))
+                with mock.patch.dict(ci_test_shards.os.environ, CI_RUNTIME_TESTS_ONLY="true"):
+                    self.assertEqual(ci_test_shards.pr_selection("a", names), [names[3]])
             for actual in ([], names[1:], names * 2, names + ["host::wrong"]):
                 with self.subTest(actual=actual), self.assertRaises(ValueError):
                     ci_test_shards.core_test_names("a", actual)
@@ -231,16 +233,16 @@ class CiTestShardsTests(unittest.TestCase):
     def test_compact_plan_keeps_expanded_and_full_groups_on_original_binaries(self):
         env = {"CI_RUNTIME_CORE_GROUPS": '["a","b","c","d","e"]'}
         cases = [
-            ("lib-a", [], {"core-a": ["a", "c", "e"]}),
-            ("lib-b", [], {"core-b": ["b", "d"]}),
-            ("lib-a", ["runtime::queue"], {"core-a": ["c", "e"], "a": ["a"]}),
-            ("lib-a", ["runtime_db::transitions"], {"core-a": ["a", "c"], "e": ["e"]}),
-            ("lib-a", ["runtime_db"], {"core-a": ["a", "c"], "e": ["e"]}),
-            ("lib-b", ["runtime_db"], {"b": ["b"], "d": ["d"]}),
-            ("lib-b", ["host"], {"b": ["b"], "d": ["d"]}),
+            ("lib-a", {}, {"core-a": ["a", "c", "e"]}),
+            ("lib-b", {}, {"core-b": ["b", "d"]}),
+            ("lib-a", {"a": ["queue"]}, {"core-a": ["c", "e"], "a": ["a"]}),
+            ("lib-a", {"e": ["transition"]}, {"core-a": ["a", "c"], "e": ["e"]}),
+            ("lib-a", {"b": ["db"], "e": ["transaction"]}, {"core-a": ["a", "c"], "e": ["e"]}),
+            ("lib-b", {"b": ["db"], "e": ["transaction"]}, {"core-b": ["d"], "b": ["b"]}),
+            ("lib-b", {"d": ["host"]}, {"core-b": ["b"], "d": ["d"]}),
         ]
         for job, changed, expected in cases:
-            env["CI_RUNTIME_CHANGED_MODULES"] = json.dumps(changed)
+            env["CI_RUNTIME_CHANGED_TESTS"] = json.dumps(changed)
             with self.subTest(job=job, changed=changed), mock.patch.dict(ci_test_shards.os.environ, env):
                 groups = list(ci_test_shards.LIB_COMPILE_GROUPS[job])
                 self.assertEqual(ci_test_shards.lib_build_plan(job, groups), expected)
@@ -280,11 +282,11 @@ class CiTestShardsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing=.*open::second"):
                 ci_test_shards.run_lib_shard("lib-b")
 
-    def test_changed_module_runs_extended_cases_and_propagates_failures(self):
+    def test_changed_function_runs_extended_case_and_propagates_failures(self):
         names = ["runtime::one", "runtime::queue::extended_tests::case", "runtime::queues::other"]
         with tempfile.TemporaryDirectory() as target:
             env = {"CARGO_TARGET_DIR": target, "CI_RUNTIME_TEST_GROUPS": '["a"]',
-                   "CI_RUNTIME_CORE_GROUPS": '["a"]', "CI_RUNTIME_CHANGED_MODULES": '["runtime::queue"]'}
+                   "CI_RUNTIME_CORE_GROUPS": '["a"]', "CI_RUNTIME_CHANGED_TESTS": '{"a":["case"]}'}
             with mock.patch.dict(ci_test_shards.os.environ, env), \
                  mock.patch.object(ci_test_shards, "CORE_CONTRACTS", {"a": ("runtime::one",)}), \
                  mock.patch.object(ci_test_shards, "lib_test_names", return_value=names), \
@@ -293,6 +295,18 @@ class CiTestShardsTests(unittest.TestCase):
                 with self.assertRaises(ci_test_shards.subprocess.CalledProcessError):
                     ci_test_shards.run_lib_shard("lib-a")
                 self.assertEqual(run.call_args.args[0][-3:], ["--exact", *names[:2]])
+
+    def test_edited_tests_resolve_collisions_and_never_execute_an_empty_filter(self):
+        names = ["host::boot", "host::a::retry", "host::b::retry", "host::retry_other"]
+        with mock.patch.object(ci_test_shards, "CORE_CONTRACTS", {"d": ("host::boot",)}), \
+             mock.patch.dict(ci_test_shards.os.environ, CI_RUNTIME_TESTS_ONLY="true",
+                             CI_RUNTIME_CHANGED_TESTS='{"d":["retry"]}'):
+            self.assertEqual(ci_test_shards.pr_selection("d", names), names[1:3])
+            with mock.patch.dict(ci_test_shards.os.environ, CI_RUNTIME_CHANGED_TESTS='{"d":["absent"]}'):
+                self.assertEqual(ci_test_shards.pr_selection("d", names), names[:1])
+            with mock.patch.dict(ci_test_shards.os.environ, CI_RUNTIME_CHANGED_TESTS='{"d":["--ignored"]}'):
+                with self.assertRaises(ValueError):
+                    ci_test_shards.pr_selection("d", names)
 
     def test_full_ci_detects_removed_core_contracts(self):
         with mock.patch.dict(ci_test_shards.os.environ, CI_RUNTIME_CORE_GROUPS="[]"), \

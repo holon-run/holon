@@ -113,7 +113,6 @@ class RustSelectionTests(unittest.TestCase):
             "crates/holon-runtime/src/runtime_db/tests.rs",
             "crates/holon-runtime/src/runtime_db/missing_tests.rs",
             "crates/holon-runtime/Cargo.lock",
-            "tests/support/runtime_helpers.rs",
             "crates/holon-storage/src/lib.rs",
         ):
             with self.subTest(path=path):
@@ -136,48 +135,110 @@ class RustSelectionTests(unittest.TestCase):
         self.assertEqual(self.tiers("src/cli.rs"), {})
         self.assertEqual(self.tiers("crates/holon-daemon/src/tests/mod.rs"), {})
         self.assertEqual(self.tiers("crates/holon-runtime/src/runtime/tests/scheduler.rs"),
-                         {"a": "full"})
+                         {"a": "core"})
         self.assertEqual(self.tiers("tests/cli_json_contract.rs"), dict.fromkeys("abcde", "core"))
 
-    def test_core_default_and_full_matrix_owners_are_combined(self):
-        src = "crates/holon-runtime/src/"
-        reader = src + "runtime/agent_summary_read.rs"
-        expected = dict.fromkeys("abcde", "core")
-        self.assertEqual(self.tiers(reader, "docs/testing/README.md"), expected)
-        self.assertEqual(self.tiers("crates/holon-tui/src/lib.rs"), expected)
-        for path, owners in (
-            ("runtime/task_result_recovery.rs", "ae"),
-            ("runtime_db/current_query/event_page.rs", "b"),
-            ("memory/index.rs", "c"),
-            ("storage/mod.rs", "d"),
-        ):
-            with self.subTest(path=path):
-                tiers = self.tiers(reader, src + path)
-                self.assertEqual(tiers, {**expected, **dict.fromkeys(owners, "full")})
-        self.assertEqual(self.tiers(src + "memory/index.rs", src + "storage/mod.rs"),
-                         {**expected, "c": "full", "d": "full"})
-
-    def test_unknown_or_shared_changes_override_narrower_tier_suggestions(self):
-        reviewed = "crates/holon-runtime/src/runtime/agent_summary_read.rs"
-        full = dict.fromkeys("abcde", "full")
-        self.assertEqual(self.tiers(), full)
-        for path in ("crates/holon-runtime/src/runtime_db/migrations.rs",
+    def test_production_and_shared_changes_do_not_expand_runtime(self):
+        reader = "crates/holon-runtime/src/runtime/agent_summary_read.rs"
+        for path in ("crates/holon-runtime/src/runtime_db/transitions.rs",
+                     "crates/holon-runtime/src/runtime_db/migrations.rs",
+                     "crates/holon-runtime/src/mcp/schema.rs",
                      "crates/holon-runtime/src/runtime/tests/support.rs",
                      "crates/holon-runtime/src/runtime/missing_tests.rs",
-                     "tests/support/http_control.rs", "Cargo.lock", "scripts/ci_test_shards.py"):
+                     "crates/holon-storage/src/lib.rs", "tests/support/http_control.rs",
+                     "Cargo.lock", "scripts/ci_test_shards.py"):
             with self.subTest(path=path):
-                self.assertEqual(self.tiers(reviewed, path), full)
+                self.assertEqual(self.tiers(reader, path), dict.fromkeys("abcde", "core"))
+        self.assertEqual(self.tiers(), dict.fromkeys("abcde", "full"))
+        with patch.dict(os.environ, CI_FORCE_FULL="true"):
+            self.assertEqual(self.tiers(reader), dict.fromkeys("abcde", "full"))
 
-    def test_changed_modules_include_inline_and_sibling_test_owners(self):
-        src = "crates/holon-runtime/src/"
-        modules = selection.runtime_changed_modules([
-            src + "runtime_db/task_snapshot/reads.rs", src + "runtime_db/task_snapshot/mod.rs",
-            src + "host.rs", src + "host/agent_creation.rs", "tests/cli.rs", "README.md",
-        ])
-        self.assertEqual(modules, [
-            "host", "runtime_db::task_snapshot", "runtime_db::task_snapshot_tests",
-            "runtime_db::tests::task_snapshot",
-        ])
+    def test_root_support_only_targets_integrations(self):
+        plan = self.plan("tests/support/http_control.rs")
+        self.assertEqual(plan["runtime_test_groups"], [])
+        self.assertEqual(plan["rust_test_shards"], ["control", "cli", "misc"])
+        self.assertEqual(plan["crates"], [])
+
+    def test_changed_tests_from_real_diff(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(selection, "ROOT", Path(directory)):
+            def git(*args):
+                run(["git", *args], cwd=directory, check=True, capture_output=True)
+            git("init", "-q")
+            git("config", "commit.gpgsign", "false")
+            path = "crates/holon-runtime/src/runtime/tests/scheduler.rs"
+            file = Path(directory, path)
+            file.parent.mkdir(parents=True)
+            file.write_text("""#[test]
+fn unchanged() {
+    assert!(true);
+}
+#[tokio::test]
+async fn edited() {
+    old();
+    keep();
+}
+""")
+            def commit():
+                git("add", ".")
+                git("-c", "user.name=CI", "-c", "user.email=ci@example.test", "commit", "-qm", "test")
+            commit()
+            file.write_text(file.read_text().replace("    old();\n", "") + """#[test]
+fn added() {
+    check();
+}
+""")
+            commit()
+            self.assertEqual(selection.runtime_changed_tests("HEAD^", [path]),
+                             {"a": ["added", "edited"]})
+
+    def test_scheduled_coverage_requires_all_rust_jobs_on_same_sha(self):
+        runs = {"workflow_runs": [{"id": 3, "head_sha": "other"},
+                                  {"id": 2, "head_sha": "head"}, {"id": 1, "head_sha": "head"}]}
+        jobs = [{"name": f"Rust Test ({name})", "conclusion": "success"}
+                for name in selection.RUST_TEST_SHARDS]
+        jobs.append({"name": "Rust Concurrent", "conclusion": "success"})
+        for conclusion in ("success", "failure", "skipped"):
+            jobs[-1]["conclusion"] = conclusion
+            payloads = [runs, {"jobs": []}, {"jobs": jobs}]
+            with patch.dict(os.environ, GITHUB_REPOSITORY="org/repo", GITHUB_SHA="head"), \
+                 patch.object(selection.subprocess, "check_output", side_effect=list(map(json.dumps, payloads))):
+                self.assertEqual(selection.scheduled_coverage(), conclusion == "success")
+
+    def test_explicit_full_overrides_an_isolated_test_plan(self):
+        paths = ["crates/holon-runtime/src/runtime/tests/scheduler.rs"]
+        output = io.StringIO()
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request", CI_FORCE_FULL="true",
+                        GITHUB_OUTPUT="", GITHUB_STEP_SUMMARY=""), \
+             patch.object(selection, "changed_paths", return_value=paths), redirect_stdout(output):
+            selection.plan("HEAD")
+        plan = dict(line.split("=", 1) for line in output.getvalue().splitlines())
+        self.assertEqual(json.loads(plan["runtime_core_groups"]), [])
+        self.assertEqual(json.loads(plan["runtime_test_groups"]), list("abcde"))
+        self.assertEqual(json.loads(plan["rust_test_shards"]), list(selection.RUST_TEST_SHARDS))
+        self.assertNotIn("runtime_changed_tests", plan)
+
+    def test_schedule_lookup_failure_runs_full(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory, "outputs")
+            with patch.dict(os.environ, GITHUB_OUTPUT=str(output)), \
+                 patch.object(selection, "scheduled_coverage", side_effect=OSError), \
+                 redirect_stdout(io.StringIO()):
+                selection.scheduled()
+            self.assertEqual(output.read_text(), "rust_sweep=true\n")
+
+    def test_production_edits_do_not_pick_adjacent_tests(self):
+        source = """fn production() {}
+#[test]
+fn first() {}
+fn helper() {}
+#[tokio::test(flavor = "current_thread")]
+async fn second() {
+    check();
+}
+"""
+        diff = "@@ -1 +1 @@\n@@ -4 +4 @@"
+        self.assertEqual(list(selection.changed_test_functions(source, diff)), [])
+        self.assertEqual(list(selection.changed_test_functions(source, "@@ -7 +7 @@")), ["second"])
 
     def test_only_pr_plan_exports_core_groups(self):
         paths = ["crates/holon-runtime/src/runtime/agent_summary_read.rs"]
@@ -194,10 +255,7 @@ class RustSelectionTests(unittest.TestCase):
                 actual = dict(line.split("=", 1) for line in output.read_text().splitlines())
                 if event == "pull_request":
                     self.assertEqual(json.loads(actual.pop("runtime_core_groups")), list("abcde"))
-                    self.assertEqual(json.loads(actual.pop("runtime_changed_modules")), [
-                        "runtime::agent_summary_read", "runtime::agent_summary_read_tests",
-                        "runtime::tests::agent_summary_read",
-                    ])
+                    self.assertEqual(json.loads(actual.pop("runtime_changed_tests")), {})
                 self.assertEqual({key: json.loads(value) for key, value in actual.items()},
                                  self.plan(*paths))
                 if event == "pull_request":

@@ -3,7 +3,7 @@
 PRs compare the checked-out merge commit with its first parent. Pushes compare
 against the event's previous commit. If the diff or package declarations are
 unavailable, Rust CI uses the full existing set of checks. Scheduled and
-manual runs also use the full set.
+manual runs use the full Rust test set when due. See [CI event responsibilities](ci-event-responsibilities.md).
 
 - Changes confined to a standalone crate's `tests/`, `src/**/tests.rs`, or
   equivalent `tests` or `*_tests` modules run that crate's tests. Exported
@@ -13,15 +13,16 @@ manual runs also use the full set.
   its direct consumer's tests and ends propagation through that edge.
   Optional and target-specific path dependencies are included.
 - Root integration test targets at `tests/*.rs` select the root suite.
+  Only changing Rust files under `tests/support/` selects the integration and concurrent tests.
   Markdown RFCs do not expand the Rust selection.
 - Cargo manifests, lockfiles, and changes outside known ownership paths
-  select the full Rust set, including shared build and CI inputs.
+  select all Rust packages. Runtime tests still default to Core.
 - Changes affecting the root package retain the existing checks and
   `lib-a`/`lib-b` compile shards. An isolated crate test change skips the
   root suite, daemon-based Web and automatic scheduler gates, and shared SDK
   job. Explicit E2E labels still work.
 - PRs test selected standalone crates once in the [crates shard](ci-crate-lib-test-shard.md).
-  Pushes check them. Both use the shared root target directory. Domain
+  Standalone-only pushes check them. Root pushes check application binaries. Domain
   enables `error-sanitization`. The ONNX crate runs its default tests and
   the root feature check covers the optional integration.
 
@@ -36,7 +37,8 @@ The `cli` Rust Test job runs the five generated snapshot checks. Local
 snapshot validation is available through `make snapshots-check`.
 
 Changes confined to runtime test files with a single explicit compile
-group run that group on PRs and pushes. The selector reads the existing
+group select that group on PRs. Edited tests are resolved against its compiled
+inventory. Main pushes skip those tests. The selector reads the existing
 module cfg in source. Shared fixtures, module declarations, sources with
 ambiguous ownership, and mixed scopes follow the conservative selection.
 The matrix keeps the established shard names and memory budgets. Nightly

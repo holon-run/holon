@@ -42,8 +42,8 @@ rejects missing, extra, or duplicate names.
 For core runs, two additional selectors, `core-a` and `core-b`, each compile
 the contract modules and fixtures of one job. This keeps both jobs parallel
 while avoiding repeated compilation of the runtime within a job. A compact
-binary replaces at least two groups. A group needing full coverage or extra
-changed-module tests retains its original binary and is excluded from the
+binary covers the unchanged groups in a multi-group job. A group needing full
+coverage or directly edited tests retains its original binary and is excluded from the
 compact selection. The same contract resolver selects exact names in both
 layouts. Full CI jobs enumerate their compact binary once to check name parity,
 including tests added inside an existing contract module. The default `all`
@@ -57,8 +57,9 @@ The two library test jobs own all five groups. Root PR builds link the
 application binaries and let test jobs link their own test targets.
 PRs with the full root scope also check the explicit `all` selector with
 `cargo check --locked --all-targets` in both crates under `-D warnings`.
-Main pushes keep the staged all-target build including group `c`. Scheduled
-and manual runs use the same build with `lib-a` covering group `c`.
+Main pushes type-check application binaries. Daily and manual sweeps keep
+the staged all-target build with `lib-a` covering group `c`. Intermediate Rust
+sweeps execute the test matrix and concurrent tests only.
 
 `make build` first compiles the production library, then the selected libtest
 from `holon-runtime` without running it, and then compiles the application
