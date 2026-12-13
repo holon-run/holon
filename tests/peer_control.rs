@@ -407,3 +407,46 @@ async fn u4_trigger_and_webhook_require_target_policy() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn u5_queue_and_recovery_do_not_bypass_admission_or_resource_state() -> Result<()> {
+    let f = Fixture::new().await?;
+    let path = "control/agents/peer-b/queue/dispositions";
+    let before = f.get(None, path).await?;
+    for caller in CALLERS {
+        assert_eq!(
+            f.cli(caller, &["queue", "dispositions", "--agent", B])
+                .await?,
+            before
+        );
+        for (resource, body) in [
+            (
+                "queue/dead-letters/missing/ack",
+                serde_json::json!({"identity_incarnation":1}),
+            ),
+            ("quarantine/retry", serde_json::json!({})),
+            (
+                "workspace/exit",
+                serde_json::json!({"confirm_agent_home_recovery":true}),
+            ),
+        ] {
+            let url = format!("control/agents/peer-b/{resource}");
+            let request = || f.request(caller, Method::POST, &url).json(&body);
+            assert_eq!(request().bearer_auth("invalid").send().await?.status(), 401);
+            let result = request().bearer_auth(TOKEN).send().await?;
+            match resource {
+                "quarantine/retry" => assert_eq!(
+                    result.json::<Value>().await?["code"],
+                    "agent_not_constructor_quarantined"
+                ),
+                "workspace/exit" => assert_eq!(
+                    result.error_for_status()?.json::<Value>().await?["recovery_status"],
+                    "projection_recovery_not_paused"
+                ),
+                _ => assert_eq!(result.status(), StatusCode::NOT_FOUND),
+            }
+        }
+        assert_eq!(f.get(None, path).await?, before);
+    }
+    Ok(())
+}

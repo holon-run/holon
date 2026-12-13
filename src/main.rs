@@ -7334,17 +7334,12 @@ async fn run_daemon_command(
         ),
         DaemonCommands::Quarantine {
             retry: Some(agent_id),
-        } => {
-            anyhow::ensure!(
-                cli_invocation_context()?.is_none(),
-                "quarantine retry is an operator-only operation"
-            );
-            DaemonCommandPayload::Data(
-                LocalClient::new(config.clone())?
-                    .retry_constructor_quarantine(&agent_id)
-                    .await?,
-            )
-        }
+        } => DaemonCommandPayload::Data(
+            LocalClient::new(config.clone())?
+                .with_caller_agent_id(control_caller()?)?
+                .retry_constructor_quarantine(&agent_id)
+                .await?,
+        ),
         DaemonCommands::ValidateStartup { migrate } => {
             use holon::startup_validation::{ReportStatus, StartupValidationMode};
             let mode = if migrate {
@@ -7524,12 +7519,7 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
             confirm_agent_home_recovery,
         } => {
             let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
-            if confirm_agent_home_recovery {
-                anyhow::ensure!(
-                    cli_invocation_context()?.is_none(),
-                    "AgentHome recovery confirmation is only available to operators"
-                );
-            }
+            let client = client.with_caller_agent_id(control_caller()?)?;
             print_json(&serde_json::to_value(
                 client
                     .exit_workspace_with_recovery_confirmation(&agent, confirm_agent_home_recovery)
@@ -7873,11 +7863,7 @@ async fn handle_queue_command(config: &AppConfig, command: QueueCommands) -> Res
     use holon::client::wire::QueueDispositionsQuery;
     use holon::types::QueueDisposition;
 
-    anyhow::ensure!(
-        cli_invocation_context()?.is_none(),
-        "queue dispositions are operator-only"
-    );
-    let client = LocalClient::new(config.clone())?;
+    let client = LocalClient::new(config.clone())?.with_caller_agent_id(control_caller()?)?;
     match command {
         QueueCommands::Dispositions {
             agent,

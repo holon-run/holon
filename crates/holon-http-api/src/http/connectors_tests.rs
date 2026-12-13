@@ -125,7 +125,7 @@ fn drop_audit_events_table(state: &AppState) {
 }
 
 #[tokio::test]
-async fn shared_definition_write_is_rejected_on_loopback_tcp_without_token() {
+async fn shared_definition_write_uses_ordinary_loopback_admission() {
     let home = tempdir().unwrap();
     let state = connector_test_state(&home, AppState::for_tcp, None);
     let app = router(state.clone());
@@ -133,13 +133,10 @@ async fn shared_definition_write_is_rejected_on_loopback_tcp_without_token() {
 
     let (status, body) = put_definition(&app, "alpha", None, DEFINITION_BODY).await;
 
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(body["code"], "auth_required");
-    assert_eq!(config_bytes(&home), before, "config must stay unchanged");
-    assert!(
-        audit_events(&state, None).is_empty(),
-        "no audit event for a rejected write"
-    );
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["connector_id"], "alpha");
+    assert_ne!(config_bytes(&home), before);
+    assert!(!audit_events(&state, None).is_empty());
 }
 
 #[tokio::test]

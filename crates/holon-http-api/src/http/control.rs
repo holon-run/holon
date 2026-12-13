@@ -2119,15 +2119,8 @@ pub async fn retry_constructor_quarantine(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    if !state.uses_trusted_local_admission()
-        && !state.require_control_token
-        && state.host.config().auth.mode == crate::authentication::AuthenticationMode::Local
-    {
-        return Err(super::forbidden(
-            "quarantine retry requires trusted local control or authenticated operator control",
-        ));
-    }
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
     let incarnation = state
         .host
         .retry_constructor_quarantine(&agent_id)
@@ -2140,28 +2133,14 @@ pub async fn retry_constructor_quarantine(
     })))
 }
 
-fn authorize_queue_disposition_operator(
-    headers: &HeaderMap,
-    state: &AppState,
-) -> Result<(), (StatusCode, Json<Value>)> {
-    if !state.uses_trusted_local_admission()
-        && !state.require_control_token
-        && state.host.config().auth.mode == crate::authentication::AuthenticationMode::Local
-    {
-        return Err(super::forbidden(
-            "queue dispositions require trusted local control or authenticated operator control",
-        ));
-    }
-    authorize_control(headers, state).map_err(authentication_error_response)
-}
-
 pub async fn queue_dispositions(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(query): Query<holon_client::wire::QueueDispositionsQuery>,
 ) -> Result<Json<holon_client::wire::QueueDispositionsPage>, (StatusCode, Json<Value>)> {
-    authorize_queue_disposition_operator(&headers, &state)?;
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
     query.cursor_position().map_err(bad_request)?;
     let result = tokio::task::spawn_blocking(move || {
         state
@@ -2183,7 +2162,8 @@ pub async fn acknowledge_queue_dead_letter(
     headers: HeaderMap,
     Json(request): Json<holon_client::wire::AckDeadLetterRequest>,
 ) -> Result<StatusCode, (StatusCode, Json<Value>)> {
-    authorize_queue_disposition_operator(&headers, &state)?;
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
     let found = tokio::task::spawn_blocking(move || {
         state.host.runtime_db().acknowledge_queue_dead_letter(
             &agent_id,
@@ -2398,30 +2378,15 @@ pub async fn exit_workspace(
     headers: HeaderMap,
     ApiJson(request): ApiJson<ExitWorkspaceRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let admission =
+        super::control_admission(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
     if request.confirm_agent_home_recovery {
-        let operator = if state.uses_trusted_local_admission() {
-            "trusted_local_operator".to_owned()
-        } else {
-            // Do not admit same-origin App requests carrying only a browser
-            // cookie. This requires an explicit control credential.
-            let credential = super::bearer_session_credential(&headers)
-                .ok_or(AuthenticationError::Rejected(
-                    "operator bearer credential required",
-                ))
-                .map_err(authentication_error_response)?;
-            match super::authenticate_session_credential(&credential, &state) {
-                Ok(session) => format!("user:{}", session.user_id),
-                Err(AuthenticationError::Rejected(_))
-                    if state.require_control_token
-                        && state.host.config().auth.mode
-                            == crate::authentication::AuthenticationMode::Local =>
-                {
-                    super::authorize_control_token_credential(&headers, &state)
-                        .map_err(authentication_error_response)?;
-                    "static_control_operator".to_owned()
-                }
-                Err(error) => return Err(authentication_error_response(error)),
-            }
+        let operator = match admission {
+            super::ControlAdmission::TrustedLocal => "trusted_local_operator".to_owned(),
+            super::ControlAdmission::Local => "local_control".to_owned(),
+            super::ControlAdmission::StaticToken => "static_control_operator".to_owned(),
+            super::ControlAdmission::Session(id) => format!("user:{id}"),
         };
         let status = state
             .host
@@ -2434,7 +2399,6 @@ pub async fn exit_workspace(
             "recovery_status": status,
         })));
     }
-    authorize_control(&headers, &state).map_err(authentication_error_response)?;
     let admission_context = control_admission_context(&state);
     let provided_trust = request.authority_class;
     let runtime = state
