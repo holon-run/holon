@@ -20244,6 +20244,14 @@
               "objective": {
                 "type": "string"
               },
+              "parked_at": {
+                "description": "Stable entry timestamp of the current manual park (`blocked_by` set or\n `plan_status == NeedsInput`). Stamped on entering the park and cleared\n when leaving it, so attention `since` stays stable across unrelated\n objective/todo edits.",
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "plan_artifact": {
                 "properties": {
                   "bytes": {
@@ -20563,6 +20571,14 @@
               },
               "objective": {
                 "type": "string"
+              },
+              "parked_at": {
+                "description": "Stable entry timestamp of the current manual park (`blocked_by` set or\n `plan_status == NeedsInput`). Stamped on entering the park and cleared\n when leaving it, so attention `since` stays stable across unrelated\n objective/todo edits.",
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "plan_artifact": {
                 "properties": {
@@ -28471,6 +28487,14 @@
           },
           "objective": {
             "type": "string"
+          },
+          "parked_at": {
+            "description": "Stable entry timestamp of the current manual park (`blocked_by` set or\n `plan_status == NeedsInput`). Stamped on entering the park and cleared\n when leaving it, so attention `since` stays stable across unrelated\n objective/todo edits.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "plan_artifact": {
             "properties": {

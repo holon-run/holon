@@ -3736,6 +3736,9 @@ impl RuntimeHandle {
         let mut record = WorkItemRecord::new(agent_id.clone(), objective, WorkItemState::Open);
         if let Some(plan_status) = plan_status {
             record.plan_status = plan_status;
+            if plan_status == WorkItemPlanStatus::NeedsInput {
+                record.parked_at = Some(record.created_at);
+            }
         }
         let (_, plan_preparation) = self
             .prepare_work_plan_file(&mut record, plan.as_deref())
@@ -4682,6 +4685,16 @@ impl RuntimeHandle {
             wrote_item = true;
         }
         if wrote_item {
+            // NeedsInput takes precedence: an older descriptive note must not
+            // backdate operator attention, nor should editing it restart the wait.
+            let was_waiting = existing.plan_status == WorkItemPlanStatus::NeedsInput;
+            let waiting = record.plan_status == WorkItemPlanStatus::NeedsInput;
+            if waiting != was_waiting
+                || (!waiting && record.blocked_by.is_some() != existing.blocked_by.is_some())
+            {
+                record.parked_at =
+                    (waiting || record.blocked_by.is_some()).then_some(record.updated_at);
+            }
             let (plan_artifact_changed, plan_preparation) =
                 self.prepare_work_plan_file(&mut record, None).await?;
             record.revision = existing.revision + 1;
@@ -4792,6 +4805,7 @@ impl RuntimeHandle {
             revision: existing.revision + 1,
             state: WorkItemState::Completing,
             blocked_by: None,
+            parked_at: None,
             recheck_at: None,
             recheck_consumed_at: None,
             result_brief_id: existing.result_brief_id.clone(),
@@ -5839,6 +5853,7 @@ impl RuntimeHandle {
             revision: existing.revision + 1,
             state: WorkItemState::Completed,
             blocked_by: None,
+            parked_at: None,
             recheck_at: None,
             recheck_consumed_at: None,
             result_brief_id: Some(brief.id.clone()),

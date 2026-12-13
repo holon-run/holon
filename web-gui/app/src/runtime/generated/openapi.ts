@@ -9572,6 +9572,14 @@ export interface components {
                 created_at: string;
                 id: string;
                 objective: string;
+                /**
+                 * Format: date-time
+                 * @description Stable entry timestamp of the current manual park (`blocked_by` set or
+                 *      `plan_status == NeedsInput`). Stamped on entering the park and cleared
+                 *      when leaving it, so attention `since` stays stable across unrelated
+                 *      objective/todo edits.
+                 */
+                parked_at?: string | null;
                 plan_artifact?: {
                     /** Format: uint64 */
                     bytes: number;
@@ -9661,6 +9669,14 @@ export interface components {
                 created_at: string;
                 id: string;
                 objective: string;
+                /**
+                 * Format: date-time
+                 * @description Stable entry timestamp of the current manual park (`blocked_by` set or
+                 *      `plan_status == NeedsInput`). Stamped on entering the park and cleared
+                 *      when leaving it, so attention `since` stays stable across unrelated
+                 *      objective/todo edits.
+                 */
+                parked_at?: string | null;
                 plan_artifact?: {
                     /** Format: uint64 */
                     bytes: number;
@@ -11862,6 +11878,14 @@ export interface components {
             created_at: string;
             id: string;
             objective: string;
+            /**
+             * Format: date-time
+             * @description Stable entry timestamp of the current manual park (`blocked_by` set or
+             *      `plan_status == NeedsInput`). Stamped on entering the park and cleared
+             *      when leaving it, so attention `since` stays stable across unrelated
+             *      objective/todo edits.
+             */
+            parked_at?: string | null;
             plan_artifact?: {
                 /** Format: uint64 */
                 bytes: number;

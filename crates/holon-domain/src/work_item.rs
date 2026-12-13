@@ -257,6 +257,12 @@ pub struct WorkItemRecord {
     /// Descriptive note; never used as a scheduling gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_by: Option<String>,
+    /// Stable entry timestamp of the current manual park (`blocked_by` set or
+    /// `plan_status == NeedsInput`). Stamped on entering the park and cleared
+    /// when leaving it, so attention `since` stays stable across unrelated
+    /// objective/todo edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_at: Option<DateTime<Utc>>,
     /// Historical wait-derived blocker metadata. New waits do not write it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_by_wait_id: Option<String>,
@@ -297,6 +303,7 @@ impl WorkItemRecord {
             todo_list: Vec::new(),
             work_refs: Vec::new(),
             blocked_by: None,
+            parked_at: None,
             blocked_by_wait_id: None,
             recheck_at: None,
             recheck_consumed_at: None,

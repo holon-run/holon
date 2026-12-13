@@ -3,8 +3,8 @@ use super::*;
 use crate::ingress::WakeHint;
 use crate::runtime_error::RuntimeError;
 use crate::types::{
-    WaitConditionKind, WaitConditionRecord, WaitConditionStatus, WakeSource, WorkItemRecord,
-    WorkItemState,
+    WaitConditionKind, WaitConditionRecord, WaitConditionStatus, WakeSource, WorkItemPlanStatus,
+    WorkItemRecord, WorkItemState,
 };
 use chrono::{DateTime, Utc};
 
@@ -1588,6 +1588,11 @@ impl RuntimeHandle {
             record = WorkItemRecord {
                 revision: existing.revision + 1,
                 blocked_by: None,
+                parked_at: if existing.plan_status == WorkItemPlanStatus::NeedsInput {
+                    existing.parked_at
+                } else {
+                    None
+                },
                 blocked_by_wait_id: None,
                 recheck_at: None,
                 recheck_consumed_at: None,
