@@ -770,7 +770,6 @@ export function AgentOverviewPanel({
           agentId={agent.id}
           connection={connection}
           onOpenConnectorManager={onOpenConnectorManager}
-          onOpenConnectorSettings={onOpenConnectorSettings}
         />
       ) : null}
 
@@ -950,7 +949,7 @@ export function AgentSkillManagerPanel({
   );
 }
 
-function CollapsibleInspectorCard({
+export function CollapsibleInspectorCard({
   title,
   summary,
   badge,

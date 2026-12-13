@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ChevronDown,
-  ChevronRight,
   ExternalLink,
   Pencil,
   Plug,
@@ -16,6 +15,7 @@ import { useTranslation } from "react-i18next";
 
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
+import { CollapsibleInspectorCard } from "./AgentOverviewPanel";
 
 type SubscriptionBadgeTone = "neutral" | "accent" | "success" | "warning" | "danger" | "muted";
 import { createRuntimeClient } from "../../runtime/client";
@@ -212,12 +212,10 @@ export function AgentConnectorsOverviewSection({
   agentId,
   connection,
   onOpenConnectorManager,
-  onOpenConnectorSettings,
 }: {
   agentId: string;
   connection: RuntimeConnection;
   onOpenConnectorManager: () => void;
-  onOpenConnectorSettings?: () => void;
 }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
@@ -227,96 +225,90 @@ export function AgentConnectorsOverviewSection({
     expanded,
   );
   const degradedCount = useMemo(
-    () => subscriptions.filter((sub) => sub.status === "degraded" || sub.status === "revoked" || Boolean(sub.lastError)).length,
+    () =>
+      subscriptions.filter(
+        (sub) => sub.status === "degraded" || (sub.status !== "revoked" && Boolean(sub.lastError)),
+      ).length,
     [subscriptions],
   );
 
   return (
-    <details
-      className="inspector-card inspector-collapsible"
-      open={expanded}
-      onToggle={(event) => setExpanded(event.currentTarget.open)}
-    >
-      <summary className="inspector-collapsible-summary">
-        <ChevronRight size={14} className="inspector-collapsible-chevron" aria-hidden="true" />
-        <span>
-          {expanded
-            ? t("rightPanel.connectors.cardTitle", { count: connectors.length })
-            : t("settings.tabConnectors")}
-        </span>
-        {degradedCount > 0 ? (
+    <CollapsibleInspectorCard
+      title={
+        expanded
+          ? t("rightPanel.connectors.cardTitle", { count: connectors.length })
+          : t("settings.tabConnectors")
+      }
+      defaultOpen={false}
+      onOpenChange={setExpanded}
+      badge={
+        degradedCount > 0 ? (
           <Badge tone="danger">
             {t("rightPanel.connectors.degradedBadge", { count: degradedCount })}
           </Badge>
-        ) : null}
-      </summary>
-      <div className="inspector-collapsible-body">
-        <p className="inspector-muted">{t("rightPanel.connectors.cardDesc")}</p>
-        {error ? <p className="inspector-error">{error}</p> : null}
-        {connectors.length > 0 ? (
-          <ul className="inspector-list agent-skill-list">
-            {connectors.map((connector) => {
-              const cls = classifyAgentConnectorBinding(agentId, detailsById[connector.connectorId]);
-              const subs = subscriptions.filter((sub) => sub.connectorId === connector.connectorId);
-              const hasSubError = subs.some((sub) => sub.status === "degraded" || Boolean(sub.lastError));
-              return (
-                <li key={connector.connectorId}>
-                  <button
-                    type="button"
-                    className="agent-skill-open"
-                    onClick={onOpenConnectorManager}
-                  >
-                    <div className="inspector-list-head">
-                      <strong>{connector.connectorId}</strong>
-                      <span className="agent-connector-badges">
-                        <Badge tone="neutral">{connector.transport}</Badge>
-                        {cls.hasDirect ? (
-                          <Badge tone="success">{t("rightPanel.connectors.directBadge")}</Badge>
-                        ) : null}
-                        {cls.hasWildcard ? (
-                          <Badge tone="accent">{t("rightPanel.connectors.inheritedBadge")}</Badge>
-                        ) : null}
-                        {hasSubError ? (
-                          <Badge tone="danger">{t("rightPanel.connectors.errorBadge")}</Badge>
-                        ) : null}
-                      </span>
-                    </div>
-                    <small>
-                      {t("rightPanel.connectors.overviewSummary", {
-                        tools: connector.grantedTools.length > 0 ? connector.grantedTools.join(", ") : "—",
-                        events: connector.grantedEvents.length,
-                      })}
-                    </small>
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        ) : (
-          <p className="inspector-muted">
-            {loading ? t("common.loading") : t("rightPanel.connectors.noneBound")}
-          </p>
-        )}
-        <div className="agent-skill-actions">
-          <button
-            type="button"
-            className="agent-skill-refresh"
-            onClick={() => void refresh()}
-            disabled={loading}
-          >
-            {loading ? t("common.refreshing") : t("common.refresh")}
-          </button>
-          <button type="button" onClick={onOpenConnectorManager}>
-            {t("rightPanel.connectors.manageAction")}…
-          </button>
-          {onOpenConnectorSettings ? (
-            <button type="button" onClick={onOpenConnectorSettings}>
-              {t("rightPanel.connectors.openSettingsAction")}
-            </button>
-          ) : null}
-        </div>
+        ) : undefined
+      }
+    >
+      <p className="inspector-muted">{t("rightPanel.connectors.cardDesc")}</p>
+      {error ? <p className="inspector-error">{error}</p> : null}
+      {connectors.length > 0 ? (
+        <ul className="inspector-list agent-skill-list">
+          {connectors.map((connector) => {
+            const cls = classifyAgentConnectorBinding(agentId, detailsById[connector.connectorId]);
+            const subs = subscriptions.filter((sub) => sub.connectorId === connector.connectorId);
+            const hasSubError = subs.some((sub) => sub.status === "degraded" || Boolean(sub.lastError));
+            return (
+              <li key={connector.connectorId}>
+                <button
+                  type="button"
+                  className="agent-skill-open"
+                  onClick={onOpenConnectorManager}
+                >
+                  <div className="inspector-list-head">
+                    <strong>{connector.connectorId}</strong>
+                    <span className="agent-connector-badges">
+                      <Badge tone="neutral">{connector.transport}</Badge>
+                      {cls.hasDirect ? (
+                        <Badge tone="success">{t("rightPanel.connectors.directBadge")}</Badge>
+                      ) : null}
+                      {cls.hasWildcard ? (
+                        <Badge tone="accent">{t("rightPanel.connectors.inheritedBadge")}</Badge>
+                      ) : null}
+                      {hasSubError ? (
+                        <Badge tone="danger">{t("rightPanel.connectors.errorBadge")}</Badge>
+                      ) : null}
+                    </span>
+                  </div>
+                  <small>
+                    {t("rightPanel.connectors.overviewSummary", {
+                      tools: connector.grantedTools.length > 0 ? connector.grantedTools.join(", ") : "—",
+                      events: connector.grantedEvents.length,
+                    })}
+                  </small>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        <p className="inspector-muted">
+          {loading ? t("common.loading") : t("rightPanel.connectors.noneBound")}
+        </p>
+      )}
+      <div className="agent-skill-actions">
+        <button
+          type="button"
+          className="agent-skill-refresh"
+          onClick={() => void refresh()}
+          disabled={loading}
+        >
+          {loading ? t("common.refreshing") : t("common.refresh")}
+        </button>
+        <button type="button" onClick={onOpenConnectorManager}>
+          {t("rightPanel.connectors.manageAction")}…
+        </button>
       </div>
-    </details>
+    </CollapsibleInspectorCard>
   );
 }
 
@@ -366,7 +358,10 @@ export function AgentConnectorManagerPanel({
   );
 
   const orphanSubscriptions = useMemo(
-    () => subscriptions.filter((sub) => !boundConnectorIds.has(sub.connectorId)),
+    () =>
+      subscriptions.filter(
+        (sub) => !boundConnectorIds.has(sub.connectorId) && sub.status !== "revoked",
+      ),
     [boundConnectorIds, subscriptions],
   );
 

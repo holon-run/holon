@@ -160,7 +160,7 @@ export function ConnectorBindingsModal({
         if (event.target === event.currentTarget && !saving) onClose();
       }}
     >
-      <div className="modal-card" style={{ maxWidth: 680 }}>
+      <div className="modal-card connector-modal-card">
         <div className="modal-head">
           <div>
             <strong>{t("settings.connectors.bindingsTitle", { connectorId })}</strong>
@@ -177,326 +177,349 @@ export function ConnectorBindingsModal({
           </button>
         </div>
 
-        <div className="modal-body settings-section-stack">
-          {errorMessage ? <div className="settings-error-banner">{errorMessage}</div> : null}
+        <form className="connector-modal-form" onSubmit={(event) => void handleSubmit(event)}>
+          <div className="modal-body">
+            {errorMessage ? <div className="settings-error-banner">{errorMessage}</div> : null}
 
-          <div className="settings-section-stack">
-            <strong>{t("settings.connectors.currentBindingsHeading")}</strong>
-            {detail.bindings.length === 0 ? (
-              <p className="settings-muted">{t("settings.connectors.noBindingsYet")}</p>
-            ) : (
-              detail.bindings.map((binding) => (
-                <div key={binding.agentId} className="settings-provider-row">
-                  <div className="settings-provider-meta">
-                    <div className="settings-provider-title">
-                      <code>{binding.agentId === "*" ? "* (All agents)" : binding.agentId}</code>
-                      {binding.tools.length > 0 ? (
-                        <Badge tone="neutral">
-                          {t("settings.connectors.toolsBadge", { tools: binding.tools.join(", ") })}
-                        </Badge>
-                      ) : null}
-                      {binding.events.length > 0 ? (
-                        <Badge tone="accent">
-                          {t("settings.connectors.eventsBadge", {
-                            events: binding.events.map((e) => e.eventName).join(", "),
-                          })}
-                        </Badge>
-                      ) : null}
+            <div className="connector-section-group">
+              <strong>{t("settings.connectors.currentBindingsHeading")}</strong>
+              {detail.bindings.length === 0 ? (
+                <p className="settings-muted">{t("settings.connectors.noBindingsYet")}</p>
+              ) : (
+                detail.bindings.map((binding) => (
+                  <div key={binding.agentId} className="settings-provider-row">
+                    <div className="settings-provider-meta">
+                      <div className="settings-provider-title">
+                        <code>{binding.agentId === "*" ? "* (All agents)" : binding.agentId}</code>
+                        {binding.tools.length > 0 ? (
+                          <Badge tone="neutral">
+                            {t("settings.connectors.toolsBadge", { tools: binding.tools.join(", ") })}
+                          </Badge>
+                        ) : null}
+                        {binding.events.length > 0 ? (
+                          <Badge tone="accent">
+                            {t("settings.connectors.eventsBadge", {
+                              events: binding.events.map((e) => e.eventName).join(", "),
+                            })}
+                          </Badge>
+                        ) : null}
+                      </div>
                     </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="btn-danger-outline"
+                      disabled={saving}
+                      onClick={() => void onRemoveBinding(binding.agentId, connectorId)}
+                    >
+                      <Trash2 size={14} aria-hidden="true" />
+                      {t("settings.connectors.unbindAction")}
+                    </Button>
                   </div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    className="btn-danger-outline"
-                    disabled={saving}
-                    onClick={() => void onRemoveBinding(binding.agentId, connectorId)}
-                  >
-                    <Trash2 size={14} aria-hidden="true" />
-                    {t("settings.connectors.unbindAction")}
-                  </Button>
-                </div>
-              ))
-            )}
-          </div>
+                ))
+              )}
+            </div>
 
-          <form className="settings-section-stack" onSubmit={(event) => void handleSubmit(event)}>
-            <strong>{t("settings.connectors.addOrUpdateBindingHeading")}</strong>
+            <div className="connector-subpanel">
+              <strong className="connector-subpanel-title">
+                {t("settings.connectors.addOrUpdateBindingHeading")}
+              </strong>
 
-            <div className="settings-form-row">
-              <label>
-                <span>{t("settings.connectors.targetAgentLabel")}</span>
-                <select
-                  value={agentSelector}
-                  disabled={saving}
-                  onChange={(event) => setAgentSelector(event.target.value)}
-                >
-                  <option value="*">{t("settings.connectors.allAgentsOption")}</option>
-                  {agents.map((agent) => (
-                    <option key={agent.id} value={agent.id}>
-                      {agent.name ? `${agent.name} (${agent.id})` : agent.id}
-                    </option>
-                  ))}
-                  <option value="__custom__">{t("settings.connectors.customAgentOption")}</option>
-                </select>
-              </label>
-              {agentSelector === "__custom__" ? (
+              <div className="connector-form-grid">
                 <label>
-                  <span>{t("settings.connectors.customAgentIdLabel")}</span>
-                  <input
-                    type="text"
-                    value={customAgentId}
+                  <span>{t("settings.connectors.targetAgentLabel")}</span>
+                  <select
+                    value={agentSelector}
                     disabled={saving}
-                    placeholder="agent-id"
-                    onChange={(event) => setCustomAgentId(event.target.value)}
-                  />
+                    onChange={(event) => setAgentSelector(event.target.value)}
+                  >
+                    <option value="*">{t("settings.connectors.allAgentsOption")}</option>
+                    {agents.map((agent) => (
+                      <option key={agent.id} value={agent.id}>
+                        {agent.name ? `${agent.name} (${agent.id})` : agent.id}
+                      </option>
+                    ))}
+                    <option value="__custom__">{t("settings.connectors.customAgentOption")}</option>
+                  </select>
                 </label>
-              ) : null}
-            </div>
-
-            <div className="settings-form-row">
-              <label>
-                <span>{t("settings.connectors.toolScopeLabel")}</span>
-                <select
-                  value={toolMode}
-                  disabled={saving}
-                  onChange={(event) => setToolMode(event.target.value as "all" | "selected")}
-                >
-                  <option value="all">{t("settings.connectors.allToolsOption")}</option>
-                  <option value="selected">{t("settings.connectors.selectedToolsOption")}</option>
-                </select>
-              </label>
-            </div>
-
-            {toolMode === "selected" ? (
-              <div className="settings-section-stack">
-                {catalogTools.length > 0 ? (
-                  <>
+                {agentSelector === "__custom__" ? (
+                  <label>
+                    <span>{t("settings.connectors.customAgentIdLabel")}</span>
                     <input
                       type="text"
-                      value={toolFilter}
-                      placeholder={t("settings.connectors.filterToolsPlaceholder")}
-                      onChange={(event) => setToolFilter(event.target.value)}
+                      value={customAgentId}
+                      disabled={saving}
+                      placeholder="agent-id"
+                      onChange={(event) => setCustomAgentId(event.target.value)}
                     />
-                    <div style={{ maxHeight: 160, overflowY: "auto", display: "grid", gap: 6 }}>
-                      {filteredTools.map((tool) => (
-                        <label key={tool.name} style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                          <input
-                            type="checkbox"
-                            checked={selectedTools.includes(tool.name)}
-                            onChange={() => toggleTool(tool.name)}
-                          />
-                          <code>{tool.name}</code>
-                          {tool.description ? <span className="settings-muted">{tool.description}</span> : null}
-                        </label>
+                  </label>
+                ) : (
+                  <label>
+                    <span>{t("settings.connectors.toolScopeLabel")}</span>
+                    <select
+                      value={toolMode}
+                      disabled={saving}
+                      onChange={(event) => setToolMode(event.target.value as "all" | "selected")}
+                    >
+                      <option value="all">{t("settings.connectors.allToolsOption")}</option>
+                      <option value="selected">{t("settings.connectors.selectedToolsOption")}</option>
+                    </select>
+                  </label>
+                )}
+              </div>
+
+              {agentSelector === "__custom__" ? (
+                <label>
+                  <span>{t("settings.connectors.toolScopeLabel")}</span>
+                  <select
+                    value={toolMode}
+                    disabled={saving}
+                    onChange={(event) => setToolMode(event.target.value as "all" | "selected")}
+                  >
+                    <option value="all">{t("settings.connectors.allToolsOption")}</option>
+                    <option value="selected">{t("settings.connectors.selectedToolsOption")}</option>
+                  </select>
+                </label>
+              ) : null}
+
+              {toolMode === "selected" ? (
+                <div className="connector-section-group">
+                  {catalogTools.length > 0 ? (
+                    <>
+                      <input
+                        type="text"
+                        value={toolFilter}
+                        placeholder={t("settings.connectors.filterToolsPlaceholder")}
+                        onChange={(event) => setToolFilter(event.target.value)}
+                      />
+                      <div className="connector-checklist-box">
+                        {filteredTools.map((tool) => (
+                          <label key={tool.name} className="connector-inline-check">
+                            <input
+                              type="checkbox"
+                              checked={selectedTools.includes(tool.name)}
+                              onChange={() => toggleTool(tool.name)}
+                            />
+                            <code>{tool.name}</code>
+                            {tool.description ? <span className="settings-muted">{tool.description}</span> : null}
+                          </label>
+                        ))}
+                      </div>
+                    </>
+                  ) : (
+                    <p className="settings-muted">{t("settings.connectors.noCachedToolsHint")}</p>
+                  )}
+
+                  <div className="connector-inline-add">
+                    <input
+                      type="text"
+                      value={customToolInput}
+                      placeholder={t("settings.connectors.manualToolPlaceholder")}
+                      onChange={(event) => setCustomToolInput(event.target.value)}
+                    />
+                    <Button type="button" variant="secondary" size="sm" disabled={saving} onClick={addCustomTool}>
+                      <Plus size={14} aria-hidden="true" />
+                      {t("settings.connectors.addToolAction")}
+                    </Button>
+                  </div>
+
+                  {selectedTools.length > 0 ? (
+                    <div className="settings-inline-actions">
+                      {selectedTools.map((toolName) => (
+                        <Badge key={toolName} tone="neutral">
+                          {toolName}{" "}
+                          <button
+                            type="button"
+                            aria-label={`Remove ${toolName}`}
+                            onClick={() => toggleTool(toolName)}
+                            style={{ background: "none", border: "none", cursor: "pointer", padding: 0, color: "inherit" }}
+                          >
+                            ×
+                          </button>
+                        </Badge>
                       ))}
                     </div>
-                  </>
-                ) : (
-                  <p className="settings-muted">{t("settings.connectors.noCachedToolsHint")}</p>
-                )}
-
-                <div className="settings-form-row">
-                  <input
-                    type="text"
-                    value={customToolInput}
-                    placeholder={t("settings.connectors.manualToolPlaceholder")}
-                    onChange={(event) => setCustomToolInput(event.target.value)}
-                  />
-                  <Button type="button" variant="secondary" disabled={saving} onClick={addCustomTool}>
-                    <Plus size={14} aria-hidden="true" />
-                    {t("settings.connectors.addToolAction")}
-                  </Button>
+                  ) : null}
                 </div>
+              ) : null}
 
-                {selectedTools.length > 0 ? (
-                  <div className="settings-inline-actions" style={{ flexWrap: "wrap" }}>
-                    {selectedTools.map((toolName) => (
-                      <Badge key={toolName} tone="neutral">
-                        {toolName}{" "}
-                        <button
-                          type="button"
-                          aria-label={`Remove ${toolName}`}
-                          onClick={() => toggleTool(toolName)}
-                          style={{ background: "none", border: "none", cursor: "pointer", padding: 0 }}
-                        >
-                          ×
-                        </button>
-                      </Badge>
-                    ))}
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
-
-            {mcp ? (
-              <div className="settings-section-stack">
-                <strong>{t("settings.connectors.eventScopeLabel")}</strong>
-                {catalogEvents.length > 0 ? (
-                  <div className="settings-inline-actions" style={{ flexWrap: "wrap" }}>
-                    {catalogEvents.map((ev) => (
-                      <Button
-                        key={ev.name}
-                        type="button"
-                        variant="secondary"
-                        disabled={saving || eventDrafts.some((item) => item.eventName === ev.name)}
-                        onClick={() => addEventDraft(ev.name)}
-                      >
-                        <Plus size={12} aria-hidden="true" />
-                        {ev.name}
-                      </Button>
-                    ))}
-                  </div>
-                ) : null}
-                <div className="settings-form-row">
-                  <input
-                    type="text"
-                    value={customEventInput}
-                    placeholder={t("settings.connectors.manualEventPlaceholder")}
-                    onChange={(event) => setCustomEventInput(event.target.value)}
-                  />
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    disabled={saving}
-                    onClick={() => addEventDraft(customEventInput)}
-                  >
-                    <Plus size={14} aria-hidden="true" />
-                    {t("settings.connectors.addEventAction")}
-                  </Button>
-                </div>
-
-                {eventDrafts.map((ev, evIndex) => (
-                  <div key={ev.eventName} className="settings-callout settings-section-stack">
-                    <div className="settings-card-head">
-                      <code>{ev.eventName}</code>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        onClick={() =>
-                          setEventDrafts((prev) => prev.filter((_, idx) => idx !== evIndex))
-                        }
-                      >
-                        <X size={14} aria-hidden="true" />
-                      </Button>
-                    </div>
+              {mcp ? (
+                <div className="connector-section-group">
+                  <strong>{t("settings.connectors.eventScopeLabel")}</strong>
+                  <p className="settings-muted">{t("settings.connectors.eventScopeArgHint")}</p>
+                  {catalogEvents.length > 0 ? (
                     <div className="settings-inline-actions">
-                      <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        <input
-                          type="checkbox"
-                          checked={ev.allowPoll}
-                          onChange={(event) =>
-                            setEventDrafts((prev) =>
-                              prev.map((item, idx) =>
-                                idx === evIndex ? { ...item, allowPoll: event.target.checked } : item,
-                              ),
-                            )
-                          }
-                        />
-                        poll
-                      </label>
-                      <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        <input
-                          type="checkbox"
-                          checked={ev.allowStream}
-                          onChange={(event) =>
-                            setEventDrafts((prev) =>
-                              prev.map((item, idx) =>
-                                idx === evIndex ? { ...item, allowStream: event.target.checked } : item,
-                              ),
-                            )
-                          }
-                        />
-                        stream
-                      </label>
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        onClick={() =>
-                          setEventDrafts((prev) =>
-                            prev.map((item, idx) =>
-                              idx === evIndex
-                                ? { ...item, args: [...item.args, { key: "", value: "" }] }
-                                : item,
-                            ),
-                          )
-                        }
-                      >
-                        <Plus size={12} aria-hidden="true" />
-                        {t("settings.connectors.addEventArg")}
-                      </Button>
+                      {catalogEvents.map((ev) => (
+                        <Button
+                          key={ev.name}
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          disabled={saving || eventDrafts.some((item) => item.eventName === ev.name)}
+                          onClick={() => addEventDraft(ev.name)}
+                        >
+                          <Plus size={12} aria-hidden="true" />
+                          {ev.name}
+                        </Button>
+                      ))}
                     </div>
-                    {ev.args.map((arg, argIdx) => (
-                      <div key={argIdx} className="settings-form-row">
-                        <input
-                          type="text"
-                          placeholder="repo"
-                          value={arg.key}
-                          onChange={(event) =>
-                            setEventDrafts((prev) =>
-                              prev.map((item, idx) =>
-                                idx === evIndex
-                                  ? {
-                                      ...item,
-                                      args: item.args.map((a, aIdx) =>
-                                        aIdx === argIdx ? { ...a, key: event.target.value } : a,
-                                      ),
-                                    }
-                                  : item,
-                              ),
-                            )
-                          }
-                        />
-                        <input
-                          type="text"
-                          placeholder="holon-run/holon"
-                          value={arg.value}
-                          onChange={(event) =>
-                            setEventDrafts((prev) =>
-                              prev.map((item, idx) =>
-                                idx === evIndex
-                                  ? {
-                                      ...item,
-                                      args: item.args.map((a, aIdx) =>
-                                        aIdx === argIdx ? { ...a, value: event.target.value } : a,
-                                      ),
-                                    }
-                                  : item,
-                              ),
-                            )
-                          }
-                        />
+                  ) : null}
+                  <div className="connector-inline-add">
+                    <input
+                      type="text"
+                      value={customEventInput}
+                      placeholder={t("settings.connectors.manualEventPlaceholder")}
+                      onChange={(event) => setCustomEventInput(event.target.value)}
+                    />
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={saving}
+                      onClick={() => addEventDraft(customEventInput)}
+                    >
+                      <Plus size={14} aria-hidden="true" />
+                      {t("settings.connectors.addEventAction")}
+                    </Button>
+                  </div>
+
+                  {eventDrafts.map((ev, evIndex) => (
+                    <div key={ev.eventName} className="connector-event-card">
+                      <div className="connector-kv-head">
+                        <code>{ev.eventName}</code>
                         <Button
                           type="button"
                           variant="ghost"
+                          size="sm"
                           onClick={() =>
-                            setEventDrafts((prev) =>
-                              prev.map((item, idx) =>
-                                idx === evIndex
-                                  ? { ...item, args: item.args.filter((_, aIdx) => aIdx !== argIdx) }
-                                  : item,
-                              ),
-                            )
+                            setEventDrafts((prev) => prev.filter((_, idx) => idx !== evIndex))
                           }
                         >
                           <X size={14} aria-hidden="true" />
                         </Button>
                       </div>
-                    ))}
-                  </div>
-                ))}
-              </div>
-            ) : null}
-
-            <div className="modal-actions">
-              <Button type="button" variant="secondary" disabled={saving} onClick={onClose}>
-                {t("common.close")}
-              </Button>
-              <Button type="submit" variant="accent" disabled={saving}>
-                {saving ? t("common.saving") : t("settings.connectors.saveBindingAction")}
-              </Button>
+                      <div className="settings-inline-actions">
+                        <label className="connector-inline-check">
+                          <input
+                            type="checkbox"
+                            checked={ev.allowPoll}
+                            onChange={(event) =>
+                              setEventDrafts((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === evIndex ? { ...item, allowPoll: event.target.checked } : item,
+                                ),
+                              )
+                            }
+                          />
+                          <span>poll</span>
+                        </label>
+                        <label className="connector-inline-check">
+                          <input
+                            type="checkbox"
+                            checked={ev.allowStream}
+                            onChange={(event) =>
+                              setEventDrafts((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === evIndex ? { ...item, allowStream: event.target.checked } : item,
+                                ),
+                              )
+                            }
+                          />
+                          <span>stream</span>
+                        </label>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          onClick={() =>
+                            setEventDrafts((prev) =>
+                              prev.map((item, idx) =>
+                                idx === evIndex
+                                  ? { ...item, args: [...item.args, { key: "", value: "" }] }
+                                  : item,
+                              ),
+                            )
+                          }
+                        >
+                          <Plus size={12} aria-hidden="true" />
+                          {t("settings.connectors.addEventArg")}
+                        </Button>
+                      </div>
+                      {ev.args.map((arg, argIdx) => (
+                        <div key={argIdx} className="connector-kv-row">
+                          <input
+                            type="text"
+                            placeholder="repo"
+                            value={arg.key}
+                            onChange={(event) =>
+                              setEventDrafts((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === evIndex
+                                    ? {
+                                        ...item,
+                                        args: item.args.map((a, aIdx) =>
+                                          aIdx === argIdx ? { ...a, key: event.target.value } : a,
+                                        ),
+                                      }
+                                    : item,
+                                ),
+                              )
+                            }
+                          />
+                          <input
+                            type="text"
+                            placeholder="owner/repo"
+                            value={arg.value}
+                            onChange={(event) =>
+                              setEventDrafts((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === evIndex
+                                    ? {
+                                        ...item,
+                                        args: item.args.map((a, aIdx) =>
+                                          aIdx === argIdx ? { ...a, value: event.target.value } : a,
+                                        ),
+                                      }
+                                    : item,
+                                ),
+                              )
+                            }
+                          />
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            onClick={() =>
+                              setEventDrafts((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === evIndex
+                                    ? { ...item, args: item.args.filter((_, aIdx) => aIdx !== argIdx) }
+                                    : item,
+                                ),
+                              )
+                            }
+                          >
+                            <X size={14} aria-hidden="true" />
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
             </div>
-          </form>
-        </div>
+          </div>
+
+          <div className="connector-modal-footer">
+            <Button type="button" variant="secondary" disabled={saving} onClick={onClose}>
+              {t("common.close")}
+            </Button>
+            <Button type="submit" variant="accent" disabled={saving}>
+              {saving ? t("common.saving") : t("settings.connectors.saveBindingAction")}
+            </Button>
+          </div>
+        </form>
       </div>
     </div>
   );

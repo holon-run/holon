@@ -274,7 +274,7 @@ export function CredentialsSettingsSection({
             if (event.target === event.currentTarget && !saving) setModalOpen(false);
           }}
         >
-          <div className="modal-card">
+          <div className="modal-card connector-modal-card">
             <div className="modal-head">
               <div>
                 <strong>
@@ -293,10 +293,11 @@ export function CredentialsSettingsSection({
               </button>
             </div>
 
-            <form className="modal-body settings-section-stack" onSubmit={(event) => void handleSave(event)}>
+            <form className="connector-modal-form" onSubmit={(event) => void handleSave(event)}>
+              <div className="modal-body">
               {errorMessage ? <div className="settings-error-banner">{errorMessage}</div> : null}
 
-              <div className="settings-form-row">
+              <div className="connector-form-grid">
                 <label>
                   <span>{t("settings.credentials.profileIdLabel")}</span>
                   <input
@@ -487,7 +488,9 @@ export function CredentialsSettingsSection({
                 </div>
               ) : null}
 
-              <div className="modal-actions">
+              </div>
+
+              <div className="connector-modal-footer">
                 <Button type="button" variant="secondary" disabled={saving} onClick={() => setModalOpen(false)}>
                   {t("common.cancel")}
                 </Button>

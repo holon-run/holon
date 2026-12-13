@@ -14,7 +14,7 @@ import {
 interface ConnectorPresetPickerModalProps {
   open: boolean;
   existingConnectorIds: readonly string[];
-  onSelect: (draft: ConnectorFormDraft, credentialDraft?: CredentialFormDraft) => void;
+  onSelect: (draft: ConnectorFormDraft, credentialDraft?: CredentialFormDraft, preset?: ConnectorPreset) => void;
   onClose: () => void;
 }
 
@@ -46,12 +46,12 @@ export function ConnectorPresetPickerModal({
   function choosePreset(preset: ConnectorPreset) {
     const { draft, credentialDraft } = preset.buildDraft(existingConnectorIds);
     setQuery("");
-    onSelect(draft, credentialDraft);
+    onSelect(draft, credentialDraft, preset);
   }
 
   function chooseCustom() {
     setQuery("");
-    onSelect(emptyConnectorDraft("stdio"), undefined);
+    onSelect(emptyConnectorDraft("stdio"), undefined, undefined);
   }
 
   return (
@@ -67,7 +67,7 @@ export function ConnectorPresetPickerModal({
         }
       }}
     >
-      <div className="modal-card" style={{ maxWidth: 720, maxHeight: "88vh", display: "flex", flexDirection: "column" }}>
+      <div className="modal-card connector-modal-card connector-modal-card--wide">
         <div className="modal-head">
           <div>
             <strong>{t("settings.connectors.presets.pickerTitle")}</strong>
@@ -86,7 +86,7 @@ export function ConnectorPresetPickerModal({
           </button>
         </div>
 
-        <div className="modal-body settings-section-stack" style={{ overflowY: "auto" }}>
+        <div className="modal-body">
           <div className="connector-preset-search">
             <Search size={14} aria-hidden="true" />
             <input
@@ -99,7 +99,7 @@ export function ConnectorPresetPickerModal({
           </div>
 
           {officialPresets.length > 0 ? (
-            <div className="settings-section-stack">
+            <div className="connector-section-group">
               <div className="connector-preset-group-head">
                 <h4>{t("settings.connectors.presets.officialGroupTitle")}</h4>
                 <p className="settings-muted">{t("settings.connectors.presets.officialGroupDesc")}</p>
@@ -117,7 +117,7 @@ export function ConnectorPresetPickerModal({
                         <Plug size={14} aria-hidden="true" />
                         <strong>{t(preset.titleKey)}</strong>
                       </span>
-                      <Badge tone="accent">{preset.transport}</Badge>
+                      <Badge tone="accent">{t(`settings.connectors.transport.${preset.transport}`)}</Badge>
                     </div>
                     {preset.packageName ? (
                       <code className="connector-preset-package">{preset.packageName}</code>
@@ -130,7 +130,7 @@ export function ConnectorPresetPickerModal({
           ) : null}
 
           {genericPresets.length > 0 ? (
-            <div className="settings-section-stack">
+            <div className="connector-section-group">
               <div className="connector-preset-group-head">
                 <h4>{t("settings.connectors.presets.genericGroupTitle")}</h4>
                 <p className="settings-muted">{t("settings.connectors.presets.genericGroupDesc")}</p>
@@ -148,7 +148,7 @@ export function ConnectorPresetPickerModal({
                         <Wrench size={14} aria-hidden="true" />
                         <strong>{t(preset.titleKey)}</strong>
                       </span>
-                      <Badge tone="neutral">{preset.transport}</Badge>
+                      <Badge tone="neutral">{t(`settings.connectors.transport.${preset.transport}`)}</Badge>
                     </div>
                     <p className="settings-muted">{t(preset.summaryKey)}</p>
                   </button>
@@ -160,22 +160,22 @@ export function ConnectorPresetPickerModal({
           {officialPresets.length === 0 && genericPresets.length === 0 ? (
             <p className="settings-muted">{t("settings.connectors.presets.noMatches")}</p>
           ) : null}
+        </div>
 
-          <div className="modal-actions">
-            <Button type="button" variant="secondary" onClick={chooseCustom}>
-              {t("settings.connectors.presets.customAction")}
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              onClick={() => {
-                setQuery("");
-                onClose();
-              }}
-            >
-              {t("common.cancel")}
-            </Button>
-          </div>
+        <div className="connector-modal-footer">
+          <Button type="button" variant="secondary" onClick={chooseCustom}>
+            {t("settings.connectors.presets.customAction")}
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            onClick={() => {
+              setQuery("");
+              onClose();
+            }}
+          >
+            {t("common.cancel")}
+          </Button>
         </div>
       </div>
     </div>

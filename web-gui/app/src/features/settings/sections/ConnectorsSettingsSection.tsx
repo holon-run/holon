@@ -27,6 +27,7 @@ import {
   type ConnectorFormDraft,
   type CredentialFormDraft,
 } from "./connector-form-helpers";
+import { identifyConnectorPreset, type ConnectorPreset } from "./connector-presets";
 
 interface ConnectorsSettingsSectionProps {
   connection: RuntimeConnection;
@@ -71,9 +72,11 @@ export function ConnectorsSettingsSection({
   const [presetPickerOpen, setPresetPickerOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editorMode, setEditorMode] = useState<"create" | "edit">("create");
+  const [editorPreset, setEditorPreset] = useState<ConnectorPreset | undefined>();
   const [editorDraft, setEditorDraft] = useState<ConnectorFormDraft>(() => emptyConnectorDraft());
   const [editorCredDraft, setEditorCredDraft] = useState<CredentialFormDraft | undefined>();
   const [editorSaving, setEditorSaving] = useState(false);
+  const [detailsById, setDetailsById] = useState<Record<string, ConnectorDetail>>({});
 
   const [bindingsOpen, setBindingsOpen] = useState(false);
   const [bindingsDetail, setBindingsDetail] = useState<ConnectorDetail | null>(null);
@@ -90,19 +93,53 @@ export function ConnectorsSettingsSection({
     void onRefreshConnectors();
   }, [onRefreshConnectors]);
 
-  const openCreateEditor = useCallback((draft?: ConnectorFormDraft, credDraft?: CredentialFormDraft) => {
-    setEditorMode("create");
-    setEditorDraft(draft ?? emptyConnectorDraft());
-    setEditorCredDraft(credDraft);
-    setEditorOpen(true);
-  }, []);
+  useEffect(() => {
+    if (connectors.length === 0) {
+      setDetailsById({});
+      return;
+    }
+    let cancelled = false;
+    void Promise.all(
+      connectors.map(async (item) => {
+        try {
+          const detail = await client.getConnector(item.connectorId);
+          return [item.connectorId, detail] as const;
+        } catch {
+          return null;
+        }
+      }),
+    ).then((entries) => {
+      if (cancelled) return;
+      const next: Record<string, ConnectorDetail> = {};
+      for (const entry of entries) {
+        if (entry) next[entry[0]] = entry[1];
+      }
+      setDetailsById(next);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, connectors]);
+
+  const openCreateEditor = useCallback(
+    (draft?: ConnectorFormDraft, credDraft?: CredentialFormDraft, preset?: ConnectorPreset) => {
+      setEditorMode("create");
+      setEditorPreset(preset);
+      setEditorDraft(draft ?? emptyConnectorDraft());
+      setEditorCredDraft(credDraft);
+      setEditorOpen(true);
+    },
+    [],
+  );
 
   async function openEditEditor(connectorId: string) {
     setBusyId(connectorId);
     setActionError(undefined);
     try {
       const detail = await client.getConnector(connectorId);
+      setDetailsById((prev) => ({ ...prev, [connectorId]: detail }));
       setEditorMode("edit");
+      setEditorPreset(undefined);
       setEditorDraft(draftFromConnectorDefinition(connectorId, detail.definition));
       setEditorCredDraft(undefined);
       setEditorOpen(true);
@@ -256,7 +293,7 @@ export function ConnectorsSettingsSection({
             {renderAddLauncher ? (
               renderAddLauncher(openCreateEditor)
             ) : (
-              <Button type="button" variant="accent" onClick={() => setPresetPickerOpen(true)}>
+              <Button type="button" variant="accent" className="bg-accent" onClick={() => setPresetPickerOpen(true)}>
                 <Plus size={14} aria-hidden="true" />
                 {t("settings.connectors.addAction")}
               </Button>
@@ -308,6 +345,9 @@ export function ConnectorsSettingsSection({
           <div className="settings-provider-list">
             {connectors.map((connector) => {
               const isBusy = busyId === connector.connectorId;
+              const detail = detailsById[connector.connectorId];
+              const matchedPreset = identifyConnectorPreset(connector, detail);
+              const bindings = detail?.bindings ?? [];
               const missingCredential = Boolean(
                 connector.credentialProfile && !configuredProfiles.has(connector.credentialProfile),
               );
@@ -317,14 +357,27 @@ export function ConnectorsSettingsSection({
                     <div className="settings-provider-title">
                       <Plug size={15} aria-hidden="true" />
                       <code>{connector.connectorId}</code>
-                      <Badge tone="neutral">{connector.transport}</Badge>
+                      {matchedPreset ? (
+                        <Badge tone="accent">{t(matchedPreset.titleKey)}</Badge>
+                      ) : null}
+                      <Badge tone="neutral">
+                        {t(`settings.connectors.transport.${connector.transport}`, {
+                          defaultValue: connector.transport,
+                        })}
+                      </Badge>
                       <Badge tone={connector.enabled ? "success" : "warning"}>
                         {connector.enabled ? t("common.enabled") : t("common.disabled")}
                       </Badge>
                       {connector.credentialProfile ? (
-                        <Badge tone={missingCredential ? "danger" : "accent"}>
-                          {missingCredential ? <ShieldAlert size={12} aria-hidden="true" /> : null}
-                          {connector.credentialProfile}
+                        <Badge tone={missingCredential ? "danger" : "success"}>
+                          {missingCredential ? <ShieldAlert size={12} aria-hidden="true" /> : <KeyRound size={12} aria-hidden="true" />}
+                          {missingCredential
+                            ? t("settings.connectors.missingCredentialBadge", {
+                                profile: connector.credentialProfile,
+                              })
+                            : t("settings.connectors.readyCredentialBadge", {
+                                profile: connector.credentialProfile,
+                              })}
                         </Badge>
                       ) : null}
                     </div>
@@ -339,6 +392,27 @@ export function ConnectorsSettingsSection({
                       {" · "}
                       {t("settings.connectors.bindingCount", { count: connector.bindingCount })}
                     </p>
+                    {bindings.length > 0 ? (
+                      <div className="connector-bound-chips">
+                        <span className="settings-muted">{t("settings.connectors.boundAgentsLabel")}</span>
+                        {bindings.map((binding) => (
+                          <button
+                            key={binding.agentId}
+                            type="button"
+                            className="connector-bound-chip"
+                            onClick={() => void openBindings(connector.connectorId)}
+                          >
+                            <code>{binding.agentId === "*" ? "* (all)" : binding.agentId}</code>
+                            <span>
+                              {binding.tools.includes("*")
+                                ? "all tools"
+                                : `${binding.tools.length} tool(s)`}
+                              {binding.events.length > 0 ? `, ${binding.events.length} event(s)` : ""}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
                   </div>
 
                   <div className="settings-inline-actions">
@@ -398,9 +472,9 @@ export function ConnectorsSettingsSection({
       <ConnectorPresetPickerModal
         open={presetPickerOpen}
         existingConnectorIds={connectors.map((connector) => connector.connectorId)}
-        onSelect={(draft, credentialDraft) => {
+        onSelect={(draft, credentialDraft, preset) => {
           setPresetPickerOpen(false);
-          openCreateEditor(draft, credentialDraft);
+          openCreateEditor(draft, credentialDraft, preset);
         }}
         onClose={() => setPresetPickerOpen(false)}
       />
@@ -408,6 +482,7 @@ export function ConnectorsSettingsSection({
       <ConnectorEditorModal
         open={editorOpen}
         mode={editorMode}
+        preset={editorPreset}
         initialDraft={editorDraft}
         initialCredentialDraft={editorCredDraft}
         credentialProfiles={credentialStore.profiles}

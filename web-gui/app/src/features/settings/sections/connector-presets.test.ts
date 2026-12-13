@@ -4,6 +4,7 @@ import { buildConnectorDefinitionFromDraft } from "./connector-form-helpers";
 import {
   CONNECTOR_PRESETS,
   filterConnectorPresets,
+  identifyConnectorPreset,
   resolveUniqueConnectorId,
 } from "./connector-presets";
 
@@ -34,12 +35,13 @@ describe("connector-presets", () => {
     expect(ghBundle.draft.env).toEqual([{ key: "GITHUB_TOKEN", value: "{{secret}}" }]);
     expect(buildConnectorDefinitionFromDraft(ghBundle.draft).error).toBeUndefined();
 
-    // Feishu maps multi-field credential template
+    // Feishu maps multi-field credential template + default API base
     const feishuBundle = feishu!.buildDraft([]);
     expect(feishuBundle.draft.connectorId).toBe("feishu");
     expect(feishuBundle.draft.env).toEqual([
       { key: "FEISHU_APP_ID", value: "{{app_id}}" },
       { key: "FEISHU_APP_SECRET", value: "{{app_secret}}" },
+      { key: "FEISHU_API_BASE", value: "https://open.feishu.cn/open-apis" },
     ]);
     expect(feishuBundle.credentialDraft?.mode).toBe("fields");
     expect(feishuBundle.credentialDraft?.fields).toEqual([
@@ -87,5 +89,29 @@ describe("connector-presets", () => {
       "generic-openapi",
     ]);
     expect(filterConnectorPresets(CONNECTOR_PRESETS, "nonexistent-xyz", identity)).toEqual([]);
+  });
+
+  it("identifies official plugin presets from env keys or description", () => {
+    expect(
+      identifyConnectorPreset({
+        connectorId: "github-org",
+        description: null,
+        envKeys: ["GITHUB_TOKEN"],
+      })?.id,
+    ).toBe("agentinbox-github-mcp");
+    expect(
+      identifyConnectorPreset({
+        connectorId: "my-tg",
+        description: null,
+        envKeys: ["TELEGRAM_BOT_TOKEN"],
+      })?.id,
+    ).toBe("agentinbox-telegram-mcp");
+    expect(
+      identifyConnectorPreset({
+        connectorId: "custom-api",
+        description: "Internal REST service",
+        envKeys: [],
+      }),
+    ).toBeUndefined();
   });
 });
