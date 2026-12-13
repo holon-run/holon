@@ -409,4 +409,23 @@ describe("deriveSidebarSubtreeState", () => {
     expect(state.visibleFoldedChildren).toHaveLength(1);
     expect(state.hasMore).toBe(false);
   });
+
+  it("triggers a refresh via needsFoldedLoad when a stale cached root is expanded after subagents folded", () => {
+    const root = makeAgent("holon-ops", { foldedSubagentCount: 4 });
+    const group = buildSidebarRosterModel([root], {
+      foldedByRootId: {
+        "holon-ops": {
+          loaded: true,
+          loading: false,
+          stale: true,
+          revision: 1,
+          nextCursor: null,
+          items: [makeFolded("s1"), makeFolded("s2"), makeFolded("s3")],
+        },
+      },
+    }).roots[0];
+
+    expect(deriveSidebarSubtreeState(group).needsFoldedLoad).toBe(false);
+    expect(deriveSidebarSubtreeState(group, { openOverride: true }).needsFoldedLoad).toBe(true);
+  });
 });

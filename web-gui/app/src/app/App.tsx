@@ -151,7 +151,6 @@ export function App() {
   const [sidebarWorkspaceFilter, setSidebarWorkspaceFilter] = useState(ALL_WORKSPACES_FILTER);
   const [subtreeOpenByRootId, setSubtreeOpenByRootId] = useState<Record<string, boolean>>({});
   const [subagentLimitByRootId, setSubagentLimitByRootId] = useState<Record<string, number>>({});
-  const prevFoldedCountByRootRef = useRef<Record<string, number>>({});
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const agentListRef = useRef<HTMLDivElement>(null);
   const route = useRuntimeStore((state) => state.route);
@@ -520,33 +519,24 @@ export function App() {
     ],
   );
 
-  // Lazily fetch idle subagents when a root is expanded and has visible slots for them,
-  // and refresh expanded lists automatically when server `folded_subagent_count` changes.
+  // Lazily fetch or refresh idle subagents whenever an expanded root has visible slots
+  // for unloaded or snapshot-invalidated (`stale`) subagents.
   useEffect(() => {
-    const prevCounts = prevFoldedCountByRootRef.current;
-    const nextCounts: Record<string, number> = {};
     const navCompact = navCollapsed && !mobileNavOpen;
     for (const group of sidebarRoster.roots) {
       const rootId = group.root.id;
-      nextCounts[rootId] = group.foldedCount;
+      const visibleLimit = subagentLimitByRootId[rootId] ?? SIDEBAR_SUBAGENT_INITIAL_LIMIT;
       const subtree = deriveSidebarSubtreeState(group, {
         openOverride: subtreeOpenByRootId[rootId],
-        visibleLimit: subagentLimitByRootId[rootId],
+        visibleLimit,
         navCompact,
       });
       if (subtree.needsFoldedLoad) {
-        void loadFoldedSubagents(rootId);
-      } else if (
-        subtree.showSubtree
-        && group.foldedState?.loaded
-        && prevCounts[rootId] !== undefined
-        && prevCounts[rootId] !== group.foldedCount
-        && group.foldedCount > 0
-      ) {
-        void loadFoldedSubagents(rootId, { refresh: true });
+        const refresh = Boolean(group.foldedState?.stale);
+        const limit = Math.min(100, Math.max(20, visibleLimit));
+        void loadFoldedSubagents(rootId, refresh ? { refresh: true, limit } : { limit });
       }
     }
-    prevFoldedCountByRootRef.current = nextCounts;
   }, [
     loadFoldedSubagents,
     mobileNavOpen,
@@ -1121,8 +1111,11 @@ export function App() {
                   const showMoreSubagents = () => {
                     const nextLimit = Math.max(currentLimit, group.activeChildren.length) + SIDEBAR_SUBAGENT_LOAD_STEP;
                     setSubagentLimitByRootId((current) => ({ ...current, [rootId]: nextLimit }));
-                    if (!group.foldedState?.loaded) {
-                      void loadFoldedSubagents(rootId);
+                    if (!group.foldedState?.loaded || group.foldedState.stale) {
+                      void loadFoldedSubagents(rootId, {
+                        refresh: Boolean(group.foldedState?.stale),
+                        limit: Math.min(100, Math.max(20, nextLimit)),
+                      });
                     } else if (subtree.shouldFetchNextPageOnMore) {
                       void loadFoldedSubagents(rootId, { append: true });
                     }
