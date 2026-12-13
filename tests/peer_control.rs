@@ -123,3 +123,95 @@ async fn malformed_declaration_is_not_an_absent_caller() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn u1_explicit_views_and_defaults() -> Result<()> {
+    let f = Fixture::new().await?;
+    let before = f.host.workspace_entries()?.len();
+    for caller in CALLERS {
+        let parent = f.cli(caller, &["agent", "list", "--parent", B]).await?;
+        assert_eq!(parent, serde_json::json!([]));
+        assert_eq!(parent, f.get(caller, "agents/list?parent=peer-b").await?);
+        let scoped = f.cli(caller, &["workspace", "list", "--agent", B]).await?;
+        assert_eq!(scoped["agent_id"], B);
+        assert_eq!(
+            scoped,
+            f.get(caller, "control/workspaces?agent=peer-b").await?
+        );
+        let all = f.cli(caller, &["workspace", "list", "--all"]).await?;
+        assert!(all["agent_id"].is_null());
+        assert_eq!(all, f.get(caller, "control/workspaces?all=true").await?);
+        for (path, status) in [
+            ("control/workspaces?agent=", 400),
+            ("control/workspaces?agent=missing", 404),
+            ("control/workspaces?all=true&agent=peer-b", 400),
+        ] {
+            let response = f
+                .request(caller, Method::GET, path)
+                .bearer_auth(TOKEN)
+                .send()
+                .await?;
+            assert_eq!(response.status(), status);
+            assert!(!response.text().await?.contains("workspace_anchor"));
+        }
+        assert_eq!(
+            f.request(caller, Method::GET, "control/workspaces?all=true")
+                .bearer_auth("invalid")
+                .send()
+                .await?
+                .status(),
+            401
+        );
+    }
+    assert_eq!(f.cli(Some(A), &["workspace", "list"]).await?["agent_id"], A);
+    assert_eq!(
+        f.cli(Some(B), &["agent", "list", "--parent", "self"])
+            .await?,
+        serde_json::json!([])
+    );
+    for args in [
+        &["workspace", "list"][..],
+        &["agent", "list", "--parent", "self"],
+    ] {
+        assert!(!f.command(None, args).output().await?.status.success());
+    }
+    assert_eq!(f.host.workspace_entries()?.len(), before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn u2_timezone_targets_only_b() -> Result<()> {
+    let f = Fixture::new().await?;
+    let a = "control/agents/peer-a/timezone";
+    let b = "control/agents/peer-b/timezone";
+    let before = f.get(None, a).await?;
+    let original = f.get(None, b).await?;
+    for caller in CALLERS {
+        assert_eq!(
+            f.cli(caller, &["agent", "timezone", "get"]).await?["agent_id"],
+            caller.unwrap_or("default")
+        );
+        assert_eq!(
+            f.cli(caller, &["agent", "timezone", "get", B]).await?,
+            original
+        );
+        f.cli(caller, &["agent", "timezone", "set", "Asia/Tokyo", B])
+            .await?;
+        let changed = f.get(caller, b).await?;
+        assert_eq!(changed["effective_timezone"], "Asia/Tokyo");
+        for (token, zone, status) in [(TOKEN, "not/a_zone", 400), ("invalid", "UTC", 401)] {
+            let response = f
+                .request(caller, Method::POST, b)
+                .bearer_auth(token)
+                .json(&serde_json::json!({"timezone":zone}))
+                .send()
+                .await?;
+            assert_eq!(response.status(), status);
+            assert_eq!(f.get(None, b).await?, changed);
+        }
+        f.cli(caller, &["agent", "timezone", "clear", B]).await?;
+        assert_eq!(f.get(None, b).await?, original);
+        assert_eq!(f.get(None, a).await?, before);
+    }
+    Ok(())
+}

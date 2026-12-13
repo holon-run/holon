@@ -477,7 +477,7 @@ impl LocalClient {
     }
 
     pub async fn list_agent_entries(&self) -> Result<Vec<AgentListEntry>> {
-        self.get_json("/agents/list").await
+        self.get_control_json("/agents/list").await
     }
 
     pub async fn public_agent_roster(&self) -> Result<Vec<AgentListEntry>> {
@@ -501,7 +501,7 @@ impl LocalClient {
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("parent", parent_agent_id)
             .finish();
-        self.get_json(&format!("/agents/list?{query}")).await
+        self.get_control_json(&format!("/agents/list?{query}")).await
     }
 
     pub async fn operator_agent_tree(&self) -> Result<AgentTreeProjection> {

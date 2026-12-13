@@ -7536,7 +7536,7 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
             Ok(())
         }
         WorkspaceCommands::List { agent, all } => {
-            let caller = cli_invocation_context()?.map(|context| context.caller_agent_id);
+            let caller = control_caller()?;
             let view = workspace_list_view(agent.as_deref(), all, caller.as_deref())?;
             let client = client.with_caller_agent_id(caller)?;
             print_json(&serde_json::to_value(client.list_workspaces(view).await?)?)
@@ -7889,21 +7889,13 @@ fn cli_target_agent(config: &AppConfig, explicit: Option<String>) -> Result<Stri
         .unwrap_or_else(|| config.default_agent_id.clone()))
 }
 
-fn cli_agent_list_parent(parent: String) -> Result<String> {
-    let context = cli_invocation_context()?;
+fn cli_agent_list_parent(parent: String, caller: Option<&str>) -> Result<String> {
     if parent == "self" {
-        return context
-            .map(|context| context.caller_agent_id)
-            .ok_or_else(|| anyhow!("agent_scope_denied: --parent self requires agent mode"));
+        return caller
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow!("--parent self requires agent mode"));
     }
-    if let Some(context) = context {
-        if context.caller_agent_id != parent {
-            return Err(anyhow!(
-                "agent_scope_denied: agent mode may only query its own direct children; \
-                 use --parent self"
-            ));
-        }
-    }
+    holon::types::ids::validate_agent_id_format(&parent)?;
     Ok(parent)
 }
 
@@ -8065,14 +8057,16 @@ fn read_report_input(report: Option<String>, report_file: Option<PathBuf>) -> Re
 async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>) -> Result<()> {
     match command {
         None | Some(AgentCommands::List { parent: None }) => {
-            let client = LocalClient::new(config.clone())?;
+            let client =
+                LocalClient::new(config.clone())?.with_caller_agent_id(control_caller()?)?;
             print_json(&serde_json::to_value(client.list_agent_entries().await?)?)
         }
         Some(AgentCommands::List {
             parent: Some(parent),
         }) => {
-            let parent = cli_agent_list_parent(parent)?;
-            let client = LocalClient::new(config.clone())?;
+            let caller = control_caller()?;
+            let parent = cli_agent_list_parent(parent, caller.as_deref())?;
+            let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller)?;
             print_json(&serde_json::to_value(
                 client.list_agent_entries_for_parent(&parent).await?,
             )?)
@@ -8210,23 +8204,26 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
             .await
         }
         Some(AgentCommands::Timezone { command }) => {
-            if cli_invocation_context()?.is_some() {
-                return Err(anyhow!(
-                    "agent_scope_denied: agent timezone commands require operator mode"
-                ));
-            }
-            let client = LocalClient::new(config.clone())?;
+            let caller = control_caller()?;
+            let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller.clone())?;
+            let target = |explicit: Option<String>| -> Result<String> {
+                let id = explicit
+                    .or_else(|| caller.clone())
+                    .unwrap_or_else(|| config.default_agent_id.clone());
+                holon::types::ids::validate_agent_id_format(&id)?;
+                Ok(id)
+            };
             match command {
                 holon::cli::AgentTimezoneCommands::Get { agent_id } => {
-                    let agent = agent_id.unwrap_or_else(|| config.default_agent_id.clone());
+                    let agent = target(agent_id)?;
                     print_json(&client.agent_timezone(&agent).await?)
                 }
                 holon::cli::AgentTimezoneCommands::Set { timezone, agent_id } => {
-                    let agent = agent_id.unwrap_or_else(|| config.default_agent_id.clone());
+                    let agent = target(agent_id)?;
                     print_json(&client.set_agent_timezone(&agent, timezone).await?)
                 }
                 holon::cli::AgentTimezoneCommands::Clear { agent_id } => {
-                    let agent = agent_id.unwrap_or_else(|| config.default_agent_id.clone());
+                    let agent = target(agent_id)?;
                     print_json(&client.clear_agent_timezone(&agent).await?)
                 }
             }

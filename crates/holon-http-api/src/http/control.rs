@@ -2294,18 +2294,7 @@ pub async fn list_workspaces(
     if target.is_some_and(|id| id.trim().is_empty()) {
         return Err(bad_request("--agent requires a non-empty agent ID"));
     }
-    // The target selector cannot elevate a declared caller. Check before
-    // looking up the target so denials reveal neither existence nor paths.
-    if caller.is_some_and(|caller| query.all || target.is_some_and(|id| id != caller)) {
-        return Err(http_error(
-            StatusCode::FORBIDDEN,
-            HttpErrorEnvelope::new(
-                "agent_scope_denied",
-                "agent callers may only list their own workspace bindings",
-            ),
-        ));
-    }
-    let agent_id = target.or(caller);
+    let agent_id = if query.all { None } else { target.or(caller) };
     let (mut entries, active_id) = if query.all {
         (
             state.host.workspace_entries().map_err(error_response)?,
@@ -2523,6 +2512,7 @@ pub async fn get_agent_timezone(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
     let runtime = state
         .host
         .get_operator_agent(&agent_id)
@@ -2544,6 +2534,7 @@ pub async fn set_agent_timezone(
     ApiJson(request): ApiJson<SetAgentTimezoneRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
     let admission_context = control_admission_context(&state);
     let provided_trust = request.authority_class;
     crate::prompt::time::parse_timezone(&request.timezone)
@@ -2586,6 +2577,7 @@ pub async fn clear_agent_timezone(
     ApiJson(request): ApiJson<ClearAgentTimezoneRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
     let admission_context = control_admission_context(&state);
     let provided_trust = request.authority_class;
     let runtime = state
