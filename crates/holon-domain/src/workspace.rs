@@ -208,7 +208,8 @@ pub struct WorktreeArtifactMetadata {
     pub git_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<WorktreeGeneration>,
-    /// The generation for which runtime durably began physical removal.
+    /// A generation token for historical cleanup, or a non-replayable
+    /// `explicit:` operation ID (never proof of the original checkout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removal_intent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

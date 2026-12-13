@@ -87,10 +87,27 @@ changing the lookup columns:
 
 New managed-worktree registrations record a checkout generation separate from
 branch, HEAD, and Git paths. Those Git values can all be identical after a
-worktree is deleted and replaced. A removal intent records the generation
-being removed, not permission to remove any future checkout at its path.
+worktree is deleted and replaced. Automatic task cleanup, agent deletion and
+recovery must prove the original instance. Their removal intents record the
+generation being removed, not permission to remove a replacement at its path.
 Existing registrations without generation evidence are not upgraded from
 whatever checkout happens to occupy their paths.
+
+An explicit `RemoveWorktree` instead targets the **current** linked checkout
+in the caller's attached workspace, regardless of creator. Both ID and path
+require a live registration matching Git's inventory, root, common and admin
+directories and branch or detached state. A rebuild before the call is allowed;
+missing or conflicting historical generation evidence is not a veto. An
+archived ID returns `already_removed` and never follows a reused path.
+
+Preflight checks occupancy, lock, cleanliness, `return_to` and branch policy
+before switching away. Directory handles pin the current instance across the
+switch and cleanup lease. Recheck identity, HEAD and safety conditions under
+the lease and again after persisting an `explicit:` operation ID. This ID is
+not generation evidence and cannot authorize replay. Only the live call can
+confirm Git removal and archive that exact intent. A path already absent at
+entry follows the separate ID-only, keep-branch double-absence checks; registry
+retirement never reports physical removal.
 
 Generation capture requires filesystem birth times for the checkout and the
 repository's common Git directory, plus a durable marker in the checkout's

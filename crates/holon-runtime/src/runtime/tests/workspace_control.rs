@@ -8,6 +8,8 @@ use crate::runtime::workspace_control::{
 };
 use crate::types::{WorkspaceOccupancyRecord, WorktreeProvenance};
 
+mod explicit_removal;
+
 fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .args(args)
@@ -1022,7 +1024,7 @@ async fn lifecycle_rejections_preserve_worktree_receipts_and_state() -> Result<(
         .workspace;
     let cases = [
         ("checkout_identity_mismatch", "worktree_removal_blocked"),
-        ("worktree_generation_mismatch", "worktree_removal_blocked"),
+        ("wrong_git_dir", "worktree_removal_blocked"),
         ("worktree_occupied", "worktree_removal_blocked"),
         ("worktree_locked", "worktree_removal_blocked"),
         (
@@ -1055,12 +1057,14 @@ async fn lifecycle_rejections_preserve_worktree_receipts_and_state() -> Result<(
         let root = created.execution_root_id.unwrap();
         let path = created.worktree_path.unwrap();
         let mut args = json!({"execution_root_id": root, "return_to": "canonical"});
+        let mut entry = rows.get(&root)?.unwrap();
+        entry.worktree.as_mut().unwrap().generation = None;
+        rows.upsert(&entry)?;
         match reason {
             "checkout_identity_mismatch" => {
                 git(&path, &["switch", "--detach"]);
             }
-            "worktree_generation_mismatch" => {
-                let mut entry = rows.get(&root)?.unwrap();
+            "wrong_git_dir" => {
                 entry.worktree.as_mut().unwrap().git_dir = Some(path.join("wrong-generation"));
                 rows.upsert(&entry)?;
             }
@@ -1092,7 +1096,7 @@ async fn lifecycle_rejections_preserve_worktree_receipts_and_state() -> Result<(
             "merged_into_required" => args["branch_policy"] = json!("delete_if_merged"),
             "return_to_required" => {
                 args.as_object_mut().unwrap().remove("return_to");
-                active_root = Some(root);
+                active_root = Some(root.clone());
             }
             "retained_dirty" => std::fs::write(path.join("dirty"), b"keep me")?,
             "already_removed" => {
@@ -1103,7 +1107,7 @@ async fn lifecycle_rejections_preserve_worktree_receipts_and_state() -> Result<(
             }
             _ => unreachable!(),
         }
-        fixtures.push((reason, kind, path));
+        fixtures.push((reason, kind, path, root));
         calls.push(ScriptedProviderStep::tool_use(
             reason,
             REMOVE_WORKTREE,
@@ -1115,7 +1119,7 @@ async fn lifecycle_rejections_preserve_worktree_receipts_and_state() -> Result<(
 
     let active = runtime.workspace_state_result().await?.active.unwrap();
     assert_eq!(Some(active.execution_root_id), active_root);
-    for (reason, kind, path) in fixtures {
+    for (reason, kind, path, root) in fixtures {
         if kind.is_empty() {
             let (_, record) = lifecycle_tool_record(&runtime, "tool_executed", reason)?;
             assert_eq!(record.status, ToolExecutionStatus::Success);
@@ -1127,11 +1131,20 @@ async fn lifecycle_rejections_preserve_worktree_receipts_and_state() -> Result<(
                 &runtime,
                 reason,
                 kind,
-                reason,
+                if reason == "wrong_git_dir" {
+                    "checkout_identity_mismatch"
+                } else {
+                    reason
+                },
                 &[path.to_str().unwrap(), lock_reason],
             )?;
         }
         assert_eq!(path.exists(), reason != "already_removed", "{reason}");
+        if path.exists() {
+            let entry = rows.get(&root)?.unwrap();
+            assert!(entry.removed_at.is_none(), "{reason}");
+            assert!(entry.worktree.unwrap().removal_intent.is_none(), "{reason}");
+        }
         git(
             repo.path(),
             &["show-ref", "--verify", &format!("refs/heads/{reason}")],

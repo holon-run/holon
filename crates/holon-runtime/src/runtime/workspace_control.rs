@@ -1,3 +1,4 @@
+use super::worktree_evidence::CurrentCheckout;
 use super::*;
 
 use std::collections::hash_map::Entry;
@@ -14,6 +15,11 @@ use crate::types::{
     RemoveWorktreeResult, SwitchWorkspaceResult, WorkspaceStateResult, WorktreeArtifactMetadata,
     WorktreeCleanupEvidence, WorktreeProvenance,
 };
+
+#[cfg(all(test, holon_lib_test_shard = "a"))]
+tokio::task_local! {
+    pub(super) static BEFORE_REMOVAL_RECHECK: Box<dyn Fn(&ExecutionRootEntry) + Send + Sync>;
+}
 
 #[derive(Debug, Clone)]
 pub(crate) enum WorkspaceSwitchTarget {
@@ -1017,6 +1023,61 @@ impl RuntimeHandle {
         super::worktree_evidence::archive_absent(db, workspace, evidence)
     }
 
+    async fn explicit_removal_record(
+        &self,
+        workspace: &WorkspaceEntry,
+        entry: &ExecutionRootEntry,
+    ) -> Result<GitWorktreeRecord> {
+        let mismatch = || LifecycleRejection::CheckoutIdentityMismatch.into_error();
+        let metadata = entry.worktree.as_ref().ok_or_else(mismatch)?;
+        let mut matches = self
+            .git_worktree_records(workspace)
+            .await
+            .map_err(|_| mismatch())?
+            .into_iter()
+            .filter(|record| record.path == entry.filesystem_path);
+        let record = matches.next().ok_or_else(mismatch)?;
+        if matches.next().is_some()
+            || metadata.branch_ref != record.branch_ref
+            || metadata.detached != record.detached
+        {
+            return Err(mismatch());
+        }
+        if record.locked.is_some() {
+            return Err(LifecycleRejection::WorktreeLocked.into_error());
+        }
+        Ok(record)
+    }
+
+    async fn recheck_explicit_removal(
+        &self,
+        workspace: &WorkspaceEntry,
+        entry: &ExecutionRootEntry,
+        record: &GitWorktreeRecord,
+        current: &CurrentCheckout,
+    ) -> Result<()> {
+        #[cfg(all(test, holon_lib_test_shard = "a"))]
+        let _ = BEFORE_REMOVAL_RECHECK.try_with(|hook| hook(entry));
+        if self.explicit_removal_record(workspace, entry).await?.head != record.head
+            || !self
+                .changed_files(workspace, &record.path)
+                .await?
+                .is_empty()
+        {
+            return Err(LifecycleRejection::CheckoutIdentityMismatch.into_error());
+        }
+        let live = CurrentCheckout::inspect(workspace, entry)
+            .map_err(|_| LifecycleRejection::CheckoutIdentityMismatch.into_error())?;
+        if live != *current {
+            return Err(LifecycleRejection::WorktreeGenerationMismatch.into_error());
+        }
+        self.inner
+            .runtime_db
+            .execution_root_entries()
+            .check_worktree_retirable(entry)
+            .map_err(|_| LifecycleRejection::WorktreeOccupied.into_error())
+    }
+
     pub(crate) async fn remove_registered_worktree_selector(
         &self,
         execution_root_id: Option<&str>,
@@ -1091,7 +1152,9 @@ impl RuntimeHandle {
             .workspace_entry_for_use(&entry.workspace_id)
             .await?
             .ok_or_else(|| anyhow!("workspace `{}` was not found", entry.workspace_id))?;
-        if super::worktree_evidence::path_is_absent(&entry)? {
+        if super::worktree_evidence::path_is_absent(&entry)
+            .map_err(|_| LifecycleRejection::CheckoutIdentityMismatch.into_error())?
+        {
             anyhow::ensure!(
                 execution_root_id.is_some(),
                 "missing worktrees may only be retired by execution_root_id"
@@ -1123,14 +1186,8 @@ impl RuntimeHandle {
                 summary_text: Some("only the registration was retired; no filesystem, Git metadata or branch changes".into()),
             });
         }
-        let worktree_metadata = entry
-            .worktree
-            .as_ref()
-            .ok_or_else(|| {
-                anyhow!(
-                    "registered worktree identity metadata is unavailable for                      `{resolved_execution_root_id}`; verify ownership read-only via workspace                      registration and `git worktree list`; ownership is not inferred from task                      names, paths, or the git list (#4770 rule 5)"
-                )
-            })?;
+        let current = CurrentCheckout::inspect(&workspace, &entry)
+            .map_err(|_| LifecycleRejection::CheckoutIdentityMismatch.into_error())?;
         let active_target = state
             .active_workspace_entry
             .as_ref()
@@ -1210,52 +1267,7 @@ impl RuntimeHandle {
             return Err(LifecycleRejection::WorktreeOccupied.into_error());
         }
 
-        let records = self.git_worktree_records(&workspace).await?;
-        let record = records
-            .into_iter()
-            .find(|record| record.path == entry.filesystem_path)
-            .ok_or_else(|| anyhow!("registered worktree is missing from live git state"))?;
-        let expected_common_dir = worktree_metadata
-            .git_common_dir
-            .as_ref()
-            .ok_or_else(|| anyhow!("registered repository identity is unavailable"))?;
-        let actual_common_dir_text = self
-            .git_stdout_at(&workspace, &record.path, &["rev-parse", "--git-common-dir"])
-            .await?;
-        let actual_common_dir =
-            crate::system::workspace::normalize_path(&if Path::new(&actual_common_dir_text)
-                .is_absolute()
-            {
-                PathBuf::from(actual_common_dir_text)
-            } else {
-                record.path.join(actual_common_dir_text)
-            })?;
-        let expected_git_dir = worktree_metadata
-            .git_dir
-            .as_ref()
-            .ok_or_else(|| anyhow!("registered worktree generation identity is unavailable"))?;
-        let actual_git_dir_text = self
-            .git_stdout_at(&workspace, &record.path, &["rev-parse", "--git-dir"])
-            .await?;
-        let actual_git_dir =
-            crate::system::workspace::normalize_path(&if Path::new(&actual_git_dir_text)
-                .is_absolute()
-            {
-                PathBuf::from(actual_git_dir_text)
-            } else {
-                record.path.join(actual_git_dir_text)
-            })?;
-        if actual_common_dir != *expected_common_dir || actual_git_dir != *expected_git_dir {
-            return Err(LifecycleRejection::WorktreeGenerationMismatch.into_error());
-        }
-        if worktree_metadata.branch_ref != record.branch_ref
-            || worktree_metadata.detached != record.detached
-        {
-            return Err(LifecycleRejection::CheckoutIdentityMismatch.into_error());
-        }
-        if record.locked.is_some() {
-            return Err(LifecycleRejection::WorktreeLocked.into_error());
-        }
+        let record = self.explicit_removal_record(&workspace, &entry).await?;
         let changed_files = self.changed_files(&workspace, &record.path).await?;
         if !changed_files.is_empty() {
             update_cleanup_evidence(&mut entry, "retained_dirty", changed_files.clone(), None);
@@ -1329,16 +1341,17 @@ impl RuntimeHandle {
             Some(bridge) => Some(
                 bridge
                     .acquire_workspace_cleanup_lease(&resolved_execution_root_id)
-                    .await?,
+                    .await
+                    .map_err(|_| LifecycleRejection::WorktreeOccupied.into_error())?,
             ),
             None => None,
         };
-        let intent = super::worktree_evidence::prepare_physical_removal(
-            &self.inner.runtime_db,
-            &workspace,
-            &entry,
-            false,
-        )?;
+        let rows = self.inner.runtime_db.execution_root_entries();
+        self.recheck_explicit_removal(&workspace, &entry, &record, &current)
+            .await?;
+        let intent = rows.begin_explicit_worktree_removal(&entry)?;
+        self.recheck_explicit_removal(&workspace, &intent, &record, &current)
+            .await?;
         let remove = self
             .run_git(
                 &workspace,
@@ -1366,7 +1379,7 @@ impl RuntimeHandle {
             });
         }
 
-        super::worktree_evidence::archive_absent(&self.inner.runtime_db, &workspace, &intent)?;
+        current.archive_removed(&self.inner.runtime_db, &workspace, &intent)?;
         let mut branch_deleted = false;
         if branch_policy == WorktreeBranchPolicy::DeleteIfMerged && branch_retained_reason.is_none()
         {
