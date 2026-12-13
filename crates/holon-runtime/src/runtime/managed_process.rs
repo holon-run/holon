@@ -114,8 +114,8 @@ mod tests {
         runtime::control_cancellation::ControlCancellationRegistry,
         system::{
             CaptureSpec, EffectiveExecution, ExecutionProfile, ExecutionScopeKind, LocalSystem,
-            ProcessHost, ProcessPurpose, ProcessRequest, ProgramInvocation, StdioSpec, StopSignal,
-            WorkspaceProjectionKind, WorkspaceView,
+            ProcessEnvPolicy, ProcessHost, ProcessPurpose, ProcessRequest, ProgramInvocation,
+            StdioSpec, StopSignal, WorkspaceProjectionKind, WorkspaceView,
         },
     };
     fn scope() -> InputEvidenceScope {
@@ -156,6 +156,7 @@ mod tests {
             },
             cwd: None,
             env: vec![],
+            env_policy: ProcessEnvPolicy::default(),
             stdin: StdioSpec::Null,
             tty: false,
             capture: CaptureSpec::NONE,

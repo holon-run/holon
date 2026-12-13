@@ -14,9 +14,9 @@ use crate::{
             read_output, BoundedOutputBuffer, BoundedOutputFile, OutputChunk, OutputStream,
         },
         process::ProcessNotStarted,
-        CaptureSpec, ExecutionScopeKind, ExecutionSnapshot, ProcessHost, ProcessPurpose,
-        ProcessRequest, ProgramInvocation, RunningProcess, RunningProcessExitStatus, StdioSpec,
-        StopSignal,
+        CaptureSpec, ExecutionScopeKind, ExecutionSnapshot, ProcessEnvPolicy, ProcessHost,
+        ProcessPurpose, ProcessRequest, ProgramInvocation, RunningProcess,
+        RunningProcessExitStatus, StdioSpec, StopSignal,
     },
     tool::helpers::{
         command_cost_diagnostics, command_digest, command_display, command_preview,
@@ -869,6 +869,17 @@ impl RuntimeHandle {
         if let Some(trigger_url) = trigger.url {
             env.push(("HOLON_EXTERNAL_TRIGGER_URL".to_string(), trigger_url));
         }
+        // Runtime-effective deployment keys: a nested `holon` CLI spawned by
+        // a command task must target this runtime even when it runs with a
+        // non-default home or socket (#4937).
+        env.extend(
+            self.inner
+                .config_snapshot
+                .load()
+                .deployment_env
+                .iter()
+                .cloned(),
+        );
 
         Ok(ResolvedCommandTask {
             spec: spec.clone(),
@@ -880,6 +891,32 @@ impl RuntimeHandle {
             #[cfg(test)]
             output_open_errno: None,
         })
+    }
+
+    /// Host-inherited `HOLON_*` keys stripped before a command task spawns.
+    ///
+    /// The runtime injects the current agent/turn's `HOLON_*` values into
+    /// `resolved.env` explicitly. Any other `HOLON_*` key lingering in the
+    /// host process (stale turn context from an older restart, control-plane
+    /// tokens, external trigger URLs) must not pass through to command
+    /// subprocesses.
+    ///
+    /// Windows environment names are case-insensitive, so case-variant
+    /// spellings of runtime keys are stripped there too; Unix keeps
+    /// exact-case matching. Keys that are not valid UTF-8 are skipped
+    /// instead of panicking: the runtime only sets UTF-8 key names.
+    fn inherited_holon_env_keys() -> Vec<String> {
+        std::env::vars_os()
+            .filter(|(key, _)| {
+                let key = key.as_encoded_bytes();
+                if cfg!(windows) {
+                    key.to_ascii_uppercase().starts_with(b"HOLON_")
+                } else {
+                    key.starts_with(b"HOLON_")
+                }
+            })
+            .filter_map(|(key, _)| key.into_string().ok())
+            .collect()
     }
 
     // RunningCommand already owns a spawned OS process. Transfer it to a tracked
@@ -1713,6 +1750,9 @@ impl RuntimeHandle {
                     },
                     cwd: Some(resolved.workdir.clone()),
                     env: resolved.env.clone(),
+                    env_policy: ProcessEnvPolicy::InheritStripped {
+                        remove: Self::inherited_holon_env_keys(),
+                    },
                     stdin: if resolved.spec.accepts_input {
                         StdioSpec::Piped
                     } else {
@@ -3631,6 +3671,147 @@ mod tests {
         assert!(!env.contains_key("HOLON_EXTERNAL_TRIGGER_URL"));
         assert!(!env.contains_key("HOLON_EXTERNAL_TRIGGER_SCOPE"));
         assert!(!env.contains_key("HOLON_EXTERNAL_TRIGGER_DELIVERY_MODE"));
+    }
+
+    // --- command-task host HOLON_* isolation (#4937 AC3) ---
+
+    /// Host keys a long-lived `holon serve` may carry that a command task
+    /// must never inherit when the current turn does not set them.
+    const COMMAND_HOST_POLLUTION: &[&str] = &[
+        "HOLON_CONTROL_TOKEN",
+        "HOLON_EXTERNAL_TRIGGER_URL",
+        "HOLON_CALLER_SOURCE_WORK_ITEM_ID",
+        "HOLON_CALLER_SOURCE_TASK_ID",
+    ];
+
+    /// Deployment keys polluted in the host environment: stripped like any
+    /// other `HOLON_*` key, then re-injected with this runtime's effective
+    /// values (#4937 review).
+    const COMMAND_DEPLOYMENT_POLLUTION: &[&str] =
+        &["HOLON_HOME", "HOLON_SOCKET_PATH", "HOLON_HTTP_ADDR"];
+
+    struct CommandEnvGuard {
+        snapshots: Vec<(String, Option<std::ffi::OsString>)>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    /// Uses the crate-wide env lock so other env-mutating tests cannot
+    /// observe this pollution concurrently.
+    fn pollute_command_host_env() -> CommandEnvGuard {
+        let lock = crate::test_env::lock_env();
+        let mut snapshots = Vec::new();
+        for key in COMMAND_HOST_POLLUTION
+            .iter()
+            .chain(COMMAND_DEPLOYMENT_POLLUTION)
+        {
+            snapshots.push((key.to_string(), std::env::var_os(key)));
+            std::env::set_var(key, "host-polluted");
+        }
+        CommandEnvGuard {
+            snapshots,
+            _lock: lock,
+        }
+    }
+
+    impl Drop for CommandEnvGuard {
+        fn drop(&mut self) {
+            for (key, original) in &self.snapshots {
+                match original {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn command_task_env_strips_host_holon_keys_and_keeps_turn_values() {
+        let (home, _workspace, runtime) = test_runtime();
+        let _guard = pollute_command_host_env();
+
+        let spec = CommandTaskSpec {
+            cmd: "env".into(),
+            workdir: None,
+            shell: None,
+            login: false,
+            tty: false,
+            yield_time_ms: 10,
+            max_output_tokens: None,
+            accepts_input: false,
+            terminal_reentry: false,
+        };
+        let resolved = resolved_command(&runtime, &spec).await;
+        let mut running = runtime
+            .start_command_process(&resolved, None, crate::tool::names::EXEC_COMMAND)
+            .await
+            .expect("start command process");
+
+        let mut output = String::new();
+        while let Some(chunk) = running.output_rx.recv().await {
+            output.push_str(&chunk.text);
+        }
+        let status = running
+            .process
+            .wait()
+            .await
+            .expect("wait for command process");
+        assert!(status.success(), "env dump failed: {status}");
+
+        let seen: std::collections::BTreeMap<String, String> = output
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+
+        // The agent without work item, task, or trigger keeps only the
+        // current agent/turn values; polluted host keys must not pass through.
+        for key in COMMAND_HOST_POLLUTION {
+            assert!(
+                !seen.contains_key(*key),
+                "command task inherited polluted host key `{key}`: {seen:?}"
+            );
+        }
+        assert_eq!(seen.get("HOLON_RUNTIME").map(String::as_str), Some("1"));
+        assert_eq!(
+            seen.get("HOLON_AGENT_ID").map(String::as_str),
+            Some("default")
+        );
+        let expected_home = home.path().to_string_lossy().into_owned();
+        assert_eq!(
+            seen.get("HOLON_AGENT_HOME").map(String::as_str),
+            Some(expected_home.as_str())
+        );
+        // Deployment keys are stripped from the host and re-injected with
+        // this runtime's effective values; unconfigured keys stay absent.
+        assert_eq!(
+            seen.get("HOLON_HOME").map(String::as_str),
+            Some(expected_home.as_str())
+        );
+        assert!(!seen.contains_key("HOLON_SOCKET_PATH"));
+        assert!(!seen.contains_key("HOLON_HTTP_ADDR"));
+        assert!(!seen.contains_key("HOLON_CALLER_AGENT_ID"));
+        assert!(!seen.contains_key("HOLON_EXTERNAL_TRIGGER_URL"));
+        assert!(seen.contains_key("PATH"));
+    }
+
+    #[tokio::test]
+    async fn command_resolution_injects_runtime_deployment_env() {
+        let (home, _workspace, runtime) = test_runtime();
+        let _guard = pollute_command_host_env();
+
+        let spec = command_spec(false, false);
+        let resolved = resolved_command(&runtime, &spec).await;
+        let env = resolved_env(&resolved);
+        let expected_home = home.path().to_string_lossy().into_owned();
+
+        // The polluted host HOLON_HOME is stripped and replaced with this
+        // runtime's effective home, so a nested `holon` CLI targets this
+        // runtime instead of a wrong default home (#4937).
+        assert_eq!(env.get("HOLON_HOME"), Some(&expected_home));
+        // Socket/http deployment keys are injected only when configured; the
+        // test runtime configures neither, so the polluted values stay gone.
+        assert!(!env.contains_key("HOLON_SOCKET_PATH"));
+        assert!(!env.contains_key("HOLON_HTTP_ADDR"));
     }
 
     #[tokio::test]

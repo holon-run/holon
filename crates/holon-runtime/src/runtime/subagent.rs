@@ -3,8 +3,8 @@ use std::ffi::OsString;
 
 use crate::provider::{ConversationMessage, ProviderTurnRequest};
 use crate::system::{
-    CaptureSpec, ExecutionScopeKind, FileHost, ProcessHost, ProcessPurpose, ProcessRequest,
-    ProgramInvocation, StdioSpec,
+    CaptureSpec, ExecutionScopeKind, FileHost, ProcessEnvPolicy, ProcessHost, ProcessPurpose,
+    ProcessRequest, ProgramInvocation, StdioSpec,
 };
 
 impl RuntimeHandle {
@@ -62,6 +62,7 @@ impl RuntimeHandle {
                     },
                     cwd: Some(original_cwd.clone()),
                     env: vec![],
+                    env_policy: ProcessEnvPolicy::default(),
                     stdin: StdioSpec::Null,
                     tty: false,
                     capture: CaptureSpec::BOTH,
@@ -134,6 +135,7 @@ impl RuntimeHandle {
                     },
                     cwd: Some(original_cwd.clone()),
                     env: vec![],
+                    env_policy: ProcessEnvPolicy::default(),
                     stdin: StdioSpec::Null,
                     tty: false,
                     capture: CaptureSpec::BOTH,
@@ -438,6 +440,7 @@ impl RuntimeHandle {
                     },
                     cwd: Some(worktree_path.to_path_buf()),
                     env: vec![],
+                    env_policy: ProcessEnvPolicy::default(),
                     stdin: StdioSpec::Null,
                     tty: false,
                     capture: CaptureSpec::BOTH,

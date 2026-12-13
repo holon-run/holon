@@ -32,6 +32,7 @@ fn request(command: &str) -> ProcessRequest {
         },
         cwd: None,
         env: vec![],
+        env_policy: ProcessEnvPolicy::default(),
         stdin: StdioSpec::Null,
         tty: false,
         capture: super::super::CaptureSpec::NONE,

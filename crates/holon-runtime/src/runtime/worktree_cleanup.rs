@@ -3,6 +3,7 @@ use super::*;
 use crate::host_registry::WorkspaceCleanupLeaseGuard;
 use crate::runtime_db::repositories::WorktreeCleanupTask;
 use crate::runtime_db::task_snapshot::TaskDomainLoadRequest;
+use crate::system::ProcessEnvPolicy;
 use crate::system::{EffectiveExecution, LocalSystem};
 use crate::types::{ExecutionRootEntry, WorktreeProvenance};
 
@@ -154,6 +155,7 @@ impl<'a> FrozenWorktreeCleanup<'a> {
                     },
                     cwd: Some(cwd.to_path_buf()),
                     env: vec![],
+                    env_policy: ProcessEnvPolicy::default(),
                     stdin: StdioSpec::Null,
                     tty: false,
                     capture: CaptureSpec::BOTH,
@@ -390,6 +392,7 @@ impl FrozenWorktreeCleanup<'_> {
                     },
                     cwd: Some(repo.clone()),
                     env: vec![],
+                    env_policy: ProcessEnvPolicy::default(),
                     stdin: StdioSpec::Null,
                     tty: false,
                     capture: CaptureSpec::BOTH,
