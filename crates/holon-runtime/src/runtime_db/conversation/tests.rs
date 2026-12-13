@@ -18,7 +18,7 @@ use crate::domain::conversation::{
     ResultState, StreamCursor, TerminalOutcome, TurnKey, CONVERSATION_QUERY_VERSION,
     CONVERSATION_SCHEMA_VERSION,
 };
-use crate::runtime_db::RuntimeDb;
+use crate::runtime_db::{temp_fixture::TempRuntimeDb, RuntimeDb};
 use crate::types::{
     AgentIdentityRecord, AgentKind, AgentOwnership, AgentProfilePreset, AgentRegistryStatus,
     AgentVisibility, AuditEvent, AuthorityClass, BriefKind, BriefRecord, ContinuationTriggerKind,
@@ -336,7 +336,8 @@ fn summary_snapshot_keeps_records_and_event_head_on_one_concurrent_read_view() -
 
 #[test]
 fn summary_rejects_unbounded_brief_membership() -> Result<()> {
-    let (_temp_dir, _db_path, _lock_path, db) = runtime_db()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     db.turn_records().upsert(&terminal(
         turn("turn-many-briefs", 1),
         TurnTerminalKind::Completed,
@@ -442,7 +443,8 @@ fn shadow_diagnostics_compare_bounded_metadata_and_report_legacy_briefs() -> Res
 
 #[test]
 fn history_keyset_preserves_upper_bound_and_legacy_ties() -> Result<()> {
-    let (_temp_dir, _db_path, _lock_path, db) = runtime_db()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     for record in [
         terminal(
             turn("turn-a", 1),
@@ -514,7 +516,8 @@ fn history_keyset_preserves_upper_bound_and_legacy_ties() -> Result<()> {
 
 #[test]
 fn summary_includes_assigned_input_previews() -> Result<()> {
-    let (_temp_dir, _db_path, _lock_path, db) = runtime_db()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     let mut message = MessageEnvelope::new(
         AGENT_ID,
         MessageKind::OperatorPrompt,
@@ -1429,26 +1432,43 @@ fn conversation_schema_backfill_preserves_existing_unsettled_results() -> Result
 
 #[test]
 fn terminal_result_attention_matrix_is_typed() -> Result<()> {
-    let (_temp_dir, _db_path, _lock_path, db) = runtime_db()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     let cases = [
-        (TurnTerminalKind::Completed, None),
-        (TurnTerminalKind::Aborted, Some(Attention::Interrupted)),
+        (
+            TurnTerminalKind::Completed,
+            TerminalOutcome::Completed,
+            None,
+        ),
+        (
+            TurnTerminalKind::Interrupted,
+            TerminalOutcome::Interrupted,
+            Some(Attention::Interrupted),
+        ),
+        (
+            TurnTerminalKind::Aborted,
+            TerminalOutcome::Aborted,
+            Some(Attention::Interrupted),
+        ),
         (
             TurnTerminalKind::BaselineOverBudget,
+            TerminalOutcome::BaselineOverBudget,
             Some(Attention::Failed {
                 outcome: TerminalOutcome::BaselineOverBudget,
             }),
         ),
         (
             TurnTerminalKind::DeferredToFallback,
+            TerminalOutcome::DeferredToFallback,
             Some(Attention::Interrupted),
         ),
         (
             TurnTerminalKind::ProviderFailedNeedsRecovery,
+            TerminalOutcome::ProviderFailedNeedsRecovery,
             Some(Attention::Interrupted),
         ),
     ];
-    for (index, (kind, _)) in cases.iter().enumerate() {
+    for (index, (kind, _, _)) in cases.iter().enumerate() {
         db.turn_records().upsert(&terminal(
             turn(&format!("turn-{index}"), index as u64 + 1),
             *kind,
@@ -1462,7 +1482,7 @@ fn terminal_result_attention_matrix_is_typed() -> Result<()> {
     ))?;
 
     let page = db.conversation().summary_page(AGENT_ID, 10, None, None)?;
-    for (index, (kind, expected_attention)) in cases.iter().enumerate() {
+    for (index, (kind, outcome, expected_attention)) in cases.iter().enumerate() {
         let summary = page
             .turns
             .iter()
@@ -1470,13 +1490,12 @@ fn terminal_result_attention_matrix_is_typed() -> Result<()> {
             .expect("matrix turn");
         assert_eq!(
             summary.execution,
-            ExecutionState::Terminal {
-                outcome: (*kind).into(),
-            }
+            ExecutionState::Terminal { outcome: *outcome },
+            "{kind:?}"
         );
-        assert_eq!(&summary.attention, expected_attention);
-        assert_eq!(summary.result, ResultState::Pending);
-        assert!(!summary.settled);
+        assert_eq!(&summary.attention, expected_attention, "{kind:?}");
+        assert_eq!(summary.result, ResultState::Pending, "{kind:?}");
+        assert!(!summary.settled, "{kind:?}");
     }
     let no_brief = page
         .turns
@@ -1495,7 +1514,8 @@ fn terminal_result_attention_matrix_is_typed() -> Result<()> {
 
 #[test]
 fn settled_result_without_canonical_linkage_is_unavailable() -> Result<()> {
-    let (_temp_dir, _db_path, _lock_path, db) = runtime_db()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     db.turn_records().upsert(&terminal(
         turn("turn-missing-canonical-result", 1),
         TurnTerminalKind::Completed,
@@ -1578,7 +1598,8 @@ fn turn_and_brief_revisions_are_idempotent_under_late_brief_race() -> Result<()>
 
 #[test]
 fn pending_input_tracks_queue_assignment_without_disappearing() -> Result<()> {
-    let (_temp_dir, _db_path, _lock_path, db) = runtime_db()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     let mut pending_message = MessageEnvelope::new(
         AGENT_ID,
         MessageKind::OperatorPrompt,
@@ -1652,7 +1673,8 @@ fn pending_input_tracks_queue_assignment_without_disappearing() -> Result<()> {
 
 #[test]
 fn transcript_coverage_changes_advance_the_turn_summary_revision() -> Result<()> {
-    let (_temp_dir, _db_path, _lock_path, db) = runtime_db()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     db.turn_records().upsert(&turn("turn-live-coverage", 1))?;
     let before = db
         .conversation()
@@ -1689,7 +1711,8 @@ fn transcript_coverage_changes_advance_the_turn_summary_revision() -> Result<()>
 
 #[test]
 fn activity_keyset_is_stable_and_source_updates_replace_in_place() -> Result<()> {
-    let (_temp_dir, _db_path, _lock_path, db) = runtime_db()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     let mut message = MessageEnvelope::new(
         AGENT_ID,
         MessageKind::OperatorPrompt,
@@ -1915,135 +1938,70 @@ fn insert_raw_source_kind(
 }
 
 #[test]
-fn unknown_transcript_kind_reports_unknown_activity_type() -> Result<()> {
-    let (_temp_dir, _db_path, _lock_path, db) = runtime_db()?;
-    db.turn_records()
-        .upsert(&turn("turn-future-transcript", 1))?;
+fn activity_pages_report_partial_coverage_for_the_requested_turn() -> Result<()> {
+    use DetailCoverageReason::{LegacyOwnership, RetentionGap, UnknownActivityType};
+
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
+    for record in [
+        turn("unknown-transcript", 1),
+        turn("unknown-source", 2),
+        turn("missing-tool", 3),
+        turn("mixed-gap", 4),
+    ] {
+        db.turn_records().upsert(&record)?;
+    }
+    let mut legacy = turn("legacy", 5);
+    legacy.trigger = None;
+    db.turn_records().upsert(&legacy)?;
+
     insert_raw_transcript_kind(
-        &db,
+        db,
         "transcript-future",
-        "turn-future-transcript",
+        "unknown-transcript",
         "future_kind",
         2,
     )?;
-
-    let page = db
-        .conversation()
-        .activities(AGENT_ID, "turn-future-transcript", 10, None, None)?
-        .expect("turn");
-    assert_eq!(
-        page.turn.detail_coverage,
-        DetailCoverage::Partial {
-            reason: DetailCoverageReason::UnknownActivityType
-        }
-    );
-    assert_eq!(page.coverage, page.turn.detail_coverage);
-    assert!(page.activities.is_empty());
-    Ok(())
-}
-
-#[test]
-fn unknown_source_kind_reports_unknown_activity_type() -> Result<()> {
-    let (_temp_dir, _db_path, _lock_path, db) = runtime_db()?;
-    db.turn_records().upsert(&turn("turn-future-source", 1))?;
     insert_raw_source_kind(
-        &db,
+        db,
         "future_activity",
         "activity-future",
-        "turn-future-source",
+        "unknown-source",
         3,
     )?;
+    insert_raw_source_kind(db, "tool", "tool-retained-out", "missing-tool", 4)?;
 
-    let page = db
-        .conversation()
-        .activities(AGENT_ID, "turn-future-source", 10, None, None)?
-        .expect("turn");
-    assert_eq!(
-        page.turn.detail_coverage,
-        DetailCoverage::Partial {
-            reason: DetailCoverageReason::UnknownActivityType
-        }
-    );
-    // The unmodeled row is not rendered, and the page fallback must not relabel
-    // it as a retention gap.
-    assert_eq!(page.coverage, page.turn.detail_coverage);
-    assert!(page.activities.is_empty());
-    Ok(())
-}
+    // Missing canonical evidence takes priority over both kinds of unknown activity.
+    insert_raw_source_kind(db, "tool", "tool-mixed", "mixed-gap", 5)?;
+    insert_raw_source_kind(db, "future_activity", "activity-mixed", "mixed-gap", 6)?;
+    insert_raw_transcript_kind(db, "transcript-mixed", "mixed-gap", "future_kind", 2)?;
 
-#[test]
-fn known_source_missing_canonical_row_reports_retention_gap() -> Result<()> {
-    let (_temp_dir, _db_path, _lock_path, db) = runtime_db()?;
-    db.turn_records().upsert(&turn("turn-retention-gap", 1))?;
-    insert_raw_source_kind(&db, "tool", "tool-retained-out", "turn-retention-gap", 4)?;
-
-    let page = db
-        .conversation()
-        .activities(AGENT_ID, "turn-retention-gap", 10, None, None)?
-        .expect("turn");
-    assert_eq!(
-        page.turn.detail_coverage,
-        DetailCoverage::Partial {
-            reason: DetailCoverageReason::RetentionGap
-        }
-    );
-    assert_eq!(page.coverage, page.turn.detail_coverage);
-    assert!(page.activities.is_empty());
-    Ok(())
-}
-
-#[test]
-fn legacy_turn_without_trigger_reports_legacy_ownership() -> Result<()> {
-    let (_temp_dir, _db_path, _lock_path, db) = runtime_db()?;
-    let mut record = turn("turn-legacy", 1);
-    record.trigger = None;
-    db.turn_records().upsert(&record)?;
-
-    let page = db
-        .conversation()
-        .activities(AGENT_ID, "turn-legacy", 10, None, None)?
-        .expect("turn");
-    assert_eq!(
-        page.turn.detail_coverage,
-        DetailCoverage::Partial {
-            reason: DetailCoverageReason::LegacyOwnership
-        }
-    );
-    assert_eq!(page.coverage, page.turn.detail_coverage);
-    Ok(())
-}
-
-#[test]
-fn retention_gap_outranks_unknown_activity_type() -> Result<()> {
-    let (_temp_dir, _db_path, _lock_path, db) = runtime_db()?;
-    db.turn_records().upsert(&turn("turn-mixed-gap", 1))?;
-    insert_raw_source_kind(&db, "tool", "tool-retained-out", "turn-mixed-gap", 4)?;
-    insert_raw_source_kind(
-        &db,
-        "future_activity",
-        "activity-future",
-        "turn-mixed-gap",
-        5,
-    )?;
-    insert_raw_transcript_kind(&db, "transcript-future", "turn-mixed-gap", "future_kind", 2)?;
-
-    let page = db
-        .conversation()
-        .activities(AGENT_ID, "turn-mixed-gap", 10, None, None)?
-        .expect("turn");
-    assert_eq!(
-        page.turn.detail_coverage,
-        DetailCoverage::Partial {
-            reason: DetailCoverageReason::RetentionGap
-        }
-    );
-    assert_eq!(page.coverage, page.turn.detail_coverage);
+    for (turn_id, reason) in [
+        ("unknown-transcript", UnknownActivityType),
+        ("unknown-source", UnknownActivityType),
+        ("missing-tool", RetentionGap),
+        ("mixed-gap", RetentionGap),
+        ("legacy", LegacyOwnership),
+    ] {
+        let page = db
+            .conversation()
+            .activities(AGENT_ID, turn_id, 10, None, None)?
+            .unwrap_or_else(|| panic!("missing turn {turn_id}"));
+        let expected = DetailCoverage::Partial { reason };
+        assert_eq!(page.turn.detail_coverage, expected, "turn={turn_id}");
+        assert_eq!(page.coverage, expected, "page for {turn_id}");
+        assert!(
+            page.activities.is_empty(),
+            "unexpected activity for {turn_id}"
+        );
+    }
     Ok(())
 }
 
 #[test]
 fn unknown_transcript_outside_the_page_keeps_the_turn_partial() -> Result<()> {
-    let (_temp_dir, _db_path, _lock_path, db) = runtime_db()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     let mut message = MessageEnvelope::new(
         AGENT_ID,
         MessageKind::OperatorPrompt,
@@ -2064,7 +2022,7 @@ fn unknown_transcript_outside_the_page_keeps_the_turn_partial() -> Result<()> {
     record.input_message_ids = vec![message.id.clone()];
     db.turn_records().upsert(&record)?;
     insert_raw_transcript_kind(
-        &db,
+        db,
         "transcript-future",
         "turn-off-page-unknown",
         "future_kind",
@@ -2716,7 +2674,8 @@ fn activity_display_extracts_text_before_truncation_and_omits_provider_state() -
 
 #[test]
 fn summary_timing_uses_canonical_turn_records_without_brief_delivery() -> Result<()> {
-    let (_temp_dir, _db_path, _lock_path, db) = runtime_db()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     let record = turn("timed-turn", 1);
     db.turn_records().upsert(&record)?;
     let active = db.conversation().summary_page(AGENT_ID, 10, None, None)?;
@@ -2743,7 +2702,8 @@ fn summary_timing_uses_canonical_turn_records_without_brief_delivery() -> Result
 #[test]
 fn pending_inputs_classify_canonical_sources_before_turn_assignment() -> Result<()> {
     use crate::domain::conversation::PresentationClass;
-    let (_temp_dir, _db_path, _lock_path, db) = runtime_db()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     for (index, (kind, trigger_kind, expected)) in [
         (
             MessageKind::OperatorPrompt,
@@ -3064,7 +3024,8 @@ fn started_request(turn_id: &str, request_id: &str) -> ModelRequestEvidence {
 
 #[test]
 fn model_request_started_and_finished_pair_into_one_revised_activity() -> Result<()> {
-    let (_temp_dir, _path, _lock, db) = runtime_db()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     db.turn_records().upsert(&turn("turn-model-pair", 1))?;
 
     let started = started_request("turn-model-pair", "turn-model-pair:1:1");
@@ -3110,7 +3071,8 @@ fn model_request_started_and_finished_pair_into_one_revised_activity() -> Result
 
 #[test]
 fn consecutive_dispatches_stay_distinct_and_ordered() -> Result<()> {
-    let (_temp_dir, _path, _lock, db) = runtime_db()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     db.turn_records().upsert(&turn("turn-model-multi", 1))?;
 
     for ordinal in 1..=3 {
@@ -3146,7 +3108,8 @@ fn consecutive_dispatches_stay_distinct_and_ordered() -> Result<()> {
 
 #[test]
 fn unpaired_started_is_in_flight_until_terminal_then_unfinished() -> Result<()> {
-    let (_temp_dir, _path, _lock, db) = runtime_db()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     let record = turn("turn-model-unfinished", 1);
     db.turn_records().upsert(&record)?;
     db.record_model_request_evidence(
@@ -3178,7 +3141,8 @@ fn unpaired_started_is_in_flight_until_terminal_then_unfinished() -> Result<()> 
 
 #[test]
 fn model_switch_replay_is_idempotent_and_orders_before_after_switch_request() -> Result<()> {
-    let (_temp_dir, _path, _lock, db) = runtime_db()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     db.turn_records().upsert(&turn("turn-model-switch", 1))?;
 
     let switch = ModelSwitchEvidence {
@@ -3216,7 +3180,8 @@ fn model_switch_replay_is_idempotent_and_orders_before_after_switch_request() ->
 
 #[test]
 fn model_switch_slot_rewrite_takes_the_latest_attempt_and_bumps_revision() -> Result<()> {
-    let (_temp_dir, _path, _lock, db) = runtime_db()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     db.turn_records()
         .upsert(&turn("turn-model-switch-rewrite", 1))?;
 
@@ -3348,7 +3313,8 @@ fn source_kind_registry_is_unique_and_model_kinds_prove_coverage() -> Result<()>
     }
     assert_eq!(seen.len(), ConversationSourceKind::ALL.len());
 
-    let (_temp_dir, _path, _lock, db) = runtime_db()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     db.turn_records().upsert(&turn("turn-model-coverage", 1))?;
     db.record_model_request_evidence(
         AGENT_ID,
