@@ -311,7 +311,7 @@ const en = {
     filterByWorkspace: "Filter by workspace",
     systemNav: "Manage & settings",
     needsYou: "Needs You",
-    needsYouAria: "Agents needing your attention",
+    subagentAttentionCount: "{{count}} waiting",
     viaAgent: "via {{name}}",
     attentionWaitingForOperator: "Waiting for you",
     attentionBlocked: "Blocked",

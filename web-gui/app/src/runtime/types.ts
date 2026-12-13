@@ -432,6 +432,8 @@ export interface AgentSummary {
   footer: string;
   subtitle: string;
   lastBrief: string;
+  /** ISO-8601 timestamp of the latest canonical brief from roster snapshots or live events. */
+  latestBriefAt?: string;
   lastTurnTime: string;
   pending: number;
   activeTaskCount: number;

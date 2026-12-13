@@ -1,12 +1,6 @@
-import type { AgentSummary, OperatorAttention, SubagentSummary } from "../runtime/types";
-import type { FoldedSubagentsState } from "../runtime/runtime-store";
-
-export interface NeedsYouEntry {
-  agent: AgentSummary;
-  attention: OperatorAttention;
-  /** Resolved semantic display name of the direct/root supervisor for subagents. */
-  viaLabel?: string;
-}
+import { deriveAgentStatusProjection } from "../runtime/agent-status";
+import type { AgentSummary, SubagentSummary } from "../runtime/types";
+import type { AgentRosterActivity, FoldedSubagentsState } from "../runtime/runtime-store";
 
 export interface SidebarSubagentEntry {
   agent: AgentSummary;
@@ -32,7 +26,6 @@ export interface SidebarRootGroup {
 
 export interface SidebarRosterModel {
   displayNameById: Map<string, string>;
-  needsYou: NeedsYouEntry[];
   roots: SidebarRootGroup[];
   orphanSubagents: SidebarSubagentEntry[];
   /** Total Level 0 independent roots before text/workspace filtering. */
@@ -45,28 +38,161 @@ export interface SidebarRosterOptions {
   navCollapsed?: boolean;
   mobileNavOpen?: boolean;
   foldedByRootId?: Record<string, FoldedSubagentsState>;
+  rosterActivityByAgentId?: Record<string, AgentRosterActivity>;
   extraAgents?: ReadonlyArray<AgentSummary | undefined>;
+}
+
+export interface SidebarSubtreeViewState {
+  hasActiveChildren: boolean;
+  hasFolded: boolean;
+  hasSubtree: boolean;
+  /** True when the root only has folded (idle) subagents so the root toggle directly expands/loads them in one click. */
+  foldedOnly: boolean;
+  foldedExpanded: boolean;
+  subtreeCollapsed: boolean;
+  showSubtree: boolean;
+  /** True when an active search filter forces this subtree open so collapsing it is disabled. */
+  lockedOpenByFilter: boolean;
+  /** Secondary "idle subagents" toggle only appears when active children are also present and folded isn't filter-locked. */
+  showFoldedSectionToggle: boolean;
+  /** Aggregated attention indicator surfaced on the root row while its active subagents are collapsed. */
+  collapsedChildAttention?: {
+    count: number;
+    tone: "attention" | "danger";
+  };
+  badgeCount: number;
+}
+
+export function deriveSidebarSubtreeState(
+  group: SidebarRootGroup,
+  options: {
+    collapsed?: boolean;
+    foldedExpanded?: boolean;
+    navCompact?: boolean;
+  } = {},
+): SidebarSubtreeViewState {
+  const hasActiveChildren = group.activeChildren.length > 0;
+  const hasFolded =
+    group.foldedCount > 0
+    || group.foldedChildren.length > 0
+    || Boolean(group.foldedState?.loading || group.foldedState?.error);
+  const hasSubtree = hasActiveChildren || hasFolded;
+  const foldedOnly = !hasActiveChildren && hasFolded;
+  const foldedLockedOpen = group.matchedByChild && group.foldedChildren.length > 0;
+  const foldedExpanded = Boolean(options.foldedExpanded) || foldedLockedOpen;
+  const subtreeCollapsed = foldedOnly
+    ? !foldedExpanded
+    : !group.matchedByChild && Boolean(options.collapsed);
+  const showSubtree = hasSubtree && !subtreeCollapsed && !options.navCompact;
+
+  let collapsedChildAttention: SidebarSubtreeViewState["collapsedChildAttention"];
+  if (subtreeCollapsed && hasActiveChildren) {
+    let count = 0;
+    let tone: "attention" | "danger" = "attention";
+    for (const child of group.activeChildren) {
+      const attention = child.agent.operatorAttention;
+      if (!attention) continue;
+      count += 1;
+      if (attention.kind === "blocked" || attention.kind === "deletion_needs_attention") {
+        tone = "danger";
+      }
+    }
+    if (count > 0) {
+      collapsedChildAttention = { count, tone };
+    }
+  }
+
+  return {
+    hasActiveChildren,
+    hasFolded,
+    hasSubtree,
+    foldedOnly,
+    foldedExpanded,
+    subtreeCollapsed,
+    showSubtree,
+    lockedOpenByFilter: group.matchedByChild,
+    showFoldedSectionToggle: hasActiveChildren && hasFolded && !foldedLockedOpen,
+    collapsedChildAttention,
+    badgeCount: hasActiveChildren ? group.activeChildren.length : group.foldedCount,
+  };
 }
 
 export function isSupervisionAttachedAgent(agent: Pick<AgentSummary, "lifecycleAttachment">): boolean {
   return agent.lifecycleAttachment === "supervision_attached";
 }
 
-function compareStableAgentOrder(left: Pick<AgentSummary, "id">, right: Pick<AgentSummary, "id">): number {
-  if (left.id === right.id) return 0;
-  if (left.id === "default") return -1;
-  if (right.id === "default") return 1;
+function parseTimestampMs(value: string | null | undefined): number {
+  if (!value) return Number.NEGATIVE_INFINITY;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+}
+
+function isRunningAgent(agent: AgentSummary): boolean {
+  const lifecycle = agent.lifecycle.trim().toLowerCase().replace(/[_\s]+/g, "-");
+  if (lifecycle === "booting") return true;
+  return deriveAgentStatusProjection(agent, true).kind === "running";
+}
+
+function isStoppedAgent(agent: AgentSummary): boolean {
+  return !agent.operatorAttention && deriveAgentStatusProjection(agent, true).kind === "stopped";
+}
+
+function agentSortTier(agent: AgentSummary): number {
+  if (isRunningAgent(agent)) return 0;
+  if (isStoppedAgent(agent)) return 2;
+  return 1;
+}
+
+function agentActivityMs(
+  agent: AgentSummary,
+  activityByAgentId: Readonly<Record<string, AgentRosterActivity>>,
+): number {
+  const activity = activityByAgentId[agent.id];
+  return Math.max(
+    parseTimestampMs(activity?.operatorAt),
+    parseTimestampMs(activity?.briefAt),
+    parseTimestampMs(agent.latestBriefAt),
+    parseTimestampMs(agent.operatorAttention?.since),
+  );
+}
+
+function compareDisplayOrder(
+  left: Pick<AgentSummary, "id" | "name">,
+  right: Pick<AgentSummary, "id" | "name">,
+): number {
+  const leftLabel = (left.name?.trim() || left.id).toLowerCase();
+  const rightLabel = (right.name?.trim() || right.id).toLowerCase();
+  const labelOrder = leftLabel.localeCompare(rightLabel);
+  if (labelOrder !== 0) return labelOrder;
   return left.id.localeCompare(right.id);
 }
 
-function compareAttentionSince(left: NeedsYouEntry, right: NeedsYouEntry): number {
-  const leftMs = Date.parse(left.attention.since);
-  const rightMs = Date.parse(right.attention.since);
-  const leftValid = Number.isFinite(leftMs);
-  const rightValid = Number.isFinite(rightMs);
-  if (leftValid && rightValid && leftMs !== rightMs) return leftMs - rightMs;
-  if (leftValid !== rightValid) return leftValid ? -1 : 1;
-  return compareStableAgentOrder(left.agent, right.agent);
+function compareRank(
+  leftTier: number,
+  leftActivityMs: number,
+  leftAgent: Pick<AgentSummary, "id" | "name">,
+  rightTier: number,
+  rightActivityMs: number,
+  rightAgent: Pick<AgentSummary, "id" | "name">,
+): number {
+  if (leftTier !== rightTier) return leftTier - rightTier;
+  if (leftActivityMs !== rightActivityMs) return leftActivityMs > rightActivityMs ? -1 : 1;
+  return compareDisplayOrder(leftAgent, rightAgent);
+}
+
+function compareAgentsByActivity(
+  left: AgentSummary,
+  right: AgentSummary,
+  activityByAgentId: Readonly<Record<string, AgentRosterActivity>>,
+): number {
+  return compareRank(
+    agentSortTier(left),
+    agentActivityMs(left, activityByAgentId),
+    left,
+    agentSortTier(right),
+    agentActivityMs(right, activityByAgentId),
+    right,
+  );
 }
 
 export function buildDisplayNameLookup(
@@ -128,24 +254,22 @@ export function buildSidebarRosterModel(
   const query = applyFilters ? (options.filterText ?? "").trim().toLowerCase() : "";
   const workspaceMatcher = applyFilters ? options.workspaceMatcher : undefined;
   const foldedByRootId = options.foldedByRootId ?? {};
+  const activityByAgentId = options.rosterActivityByAgentId ?? {};
   const displayNameById = buildDisplayNameLookup(agents, foldedByRootId, options.extraAgents);
 
   // Separate Level 0 independent roots from supervision-attached subagents.
-  // Parked `Deleting + NeedsAttention` subagents surface in `Needs You` only
-  // and are never folded into a supervisor subtree.
+  // Supervision-attached entries (including Deleting+NeedsAttention) stay under
+  // their living Level 0 root and bubble the root group up; only detached or
+  // parentless subagents fall back to `orphanSubagents` at Level 0.
   const independentRoots: AgentSummary[] = [];
   const attachedActive: AgentSummary[] = [];
   for (const agent of agents) {
     if (isSupervisionAttachedAgent(agent)) {
-      if (agent.lifecycle.toLowerCase() !== "deleting") {
-        attachedActive.push(agent);
-      }
+      attachedActive.push(agent);
     } else {
       independentRoots.push(agent);
     }
   }
-  independentRoots.sort(compareStableAgentOrder);
-  attachedActive.sort(compareStableAgentOrder);
 
   const rootById = new Map(independentRoots.map((root) => [root.id, root]));
   const activeByRootId = new Map<string, SidebarSubagentEntry[]>();
@@ -174,31 +298,14 @@ export function buildSidebarRosterModel(
     }
   }
 
-  // Needs You: flat 0-indent floating section strictly backed by server `operatorAttention`.
-  const needsYou: NeedsYouEntry[] = [];
-  for (const agent of agents) {
-    if (!agent.operatorAttention) continue;
-    const rootForWorkspace =
-      isSupervisionAttachedAgent(agent) && agent.rootSupervisorAgentId
-        ? rootById.get(agent.rootSupervisorAgentId)
-        : undefined;
-    if (workspaceMatcher && !workspaceMatcher(agent) && !(rootForWorkspace && workspaceMatcher(rootForWorkspace))) {
-      continue;
-    }
-    if (!matchesAgentText(agent, query)) continue;
-    const viaId = isSupervisionAttachedAgent(agent)
-      ? (agent.directSupervisorAgentId ?? agent.rootSupervisorAgentId ?? undefined)
-      : undefined;
-    needsYou.push({
-      agent,
-      attention: agent.operatorAttention,
-      viaLabel: resolveAgentDisplayName(viaId, displayNameById),
-    });
+  for (const bucket of activeByRootId.values()) {
+    bucket.sort((left, right) => compareAgentsByActivity(left.agent, right.agent, activityByAgentId));
   }
-  needsYou.sort(compareAttentionSince);
+  orphanSubagents.sort((left, right) => compareAgentsByActivity(left.agent, right.agent, activityByAgentId));
 
-  // Build Level 0 root groups with strictly 1-level children (active + on-demand folded).
-  const roots: SidebarRootGroup[] = [];
+  // Build Level 0 root groups with strictly 1-level children (active + on-demand folded),
+  // then rank each root group by its own + active children's highest running/activity priority.
+  const rankedRoots: Array<{ group: SidebarRootGroup; tier: number; activityMs: number }> = [];
   for (const root of independentRoots) {
     const allActive = activeByRootId.get(root.id) ?? [];
     const activeIds = new Set(allActive.map((entry) => entry.agent.id));
@@ -231,15 +338,31 @@ export function buildSidebarRosterModel(
       continue;
     }
 
-    roots.push({
-      root,
-      activeChildren: rootMatchesDirect ? allActive : matchingActive,
-      foldedCount: root.foldedSubagentCount ?? 0,
-      foldedState,
-      foldedChildren: rootMatchesDirect ? allFolded : matchingFolded,
-      matchedByChild: !rootMatchesDirect,
+    const activeChildren = rootMatchesDirect ? allActive : matchingActive;
+    let tier = agentSortTier(root);
+    let activityMs = agentActivityMs(root, activityByAgentId);
+    for (const child of activeChildren) {
+      tier = Math.min(tier, agentSortTier(child.agent));
+      activityMs = Math.max(activityMs, agentActivityMs(child.agent, activityByAgentId));
+    }
+
+    rankedRoots.push({
+      group: {
+        root,
+        activeChildren,
+        foldedCount: root.foldedSubagentCount ?? 0,
+        foldedState,
+        foldedChildren: rootMatchesDirect ? allFolded : matchingFolded,
+        matchedByChild: !rootMatchesDirect,
+      },
+      tier,
+      activityMs,
     });
   }
+
+  rankedRoots.sort((left, right) =>
+    compareRank(left.tier, left.activityMs, left.group.root, right.tier, right.activityMs, right.group.root),
+  );
 
   const filteredOrphans = orphanSubagents.filter(
     (entry) =>
@@ -249,8 +372,7 @@ export function buildSidebarRosterModel(
 
   return {
     displayNameById,
-    needsYou,
-    roots,
+    roots: rankedRoots.map((entry) => entry.group),
     orphanSubagents: filteredOrphans,
     totalRootCount: independentRoots.length,
   };

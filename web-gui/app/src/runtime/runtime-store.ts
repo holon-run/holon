@@ -4550,6 +4550,7 @@ function preserveResourceOwnedAgent(
         name: incoming.name,
         canRename: incoming.canRename,
         lastBrief: incoming.lastBrief || cached.lastBrief,
+        ...(incoming.latestBriefAt !== undefined ? { latestBriefAt: incoming.latestBriefAt } : cached.latestBriefAt !== undefined ? { latestBriefAt: cached.latestBriefAt } : {}),
         ...(incoming.lifecycleAttachment !== undefined ? { lifecycleAttachment: incoming.lifecycleAttachment } : {}),
         ...(incoming.directSupervisorAgentId !== undefined ? { directSupervisorAgentId: incoming.directSupervisorAgentId } : {}),
         ...(incoming.rootSupervisorAgentId !== undefined ? { rootSupervisorAgentId: incoming.rootSupervisorAgentId } : {}),
@@ -4574,6 +4575,7 @@ function mergeAgentStateIntoState(state: RuntimeStoreState, agentId: string, fre
   const mergedAgent = patchAgentWorkItems({
     ...freshAgent,
     lastBrief: cachedAgent?.lastBrief || freshAgent.lastBrief,
+    latestBriefAt: freshAgent.latestBriefAt ?? cachedAgent?.latestBriefAt ?? rosterOwner?.latestBriefAt,
     lifecycleAttachment: freshAgent.lifecycleAttachment ?? rosterOwner?.lifecycleAttachment,
     directSupervisorAgentId:
       freshAgent.directSupervisorAgentId !== undefined
@@ -4631,10 +4633,17 @@ function sortAgentsByRosterActivity(
     if (lifecycle !== 0) return lifecycle;
     const leftActivity = rosterActivityByAgentId[left.id];
     const rightActivity = rosterActivityByAgentId[right.id];
-    const operator = compareIsoDesc(leftActivity?.operatorAt, rightActivity?.operatorAt);
-    if (operator !== 0) return operator;
-    const brief = compareIsoDesc(leftActivity?.briefAt, rightActivity?.briefAt);
-    if (brief !== 0) return brief;
+    const leftLatest = Math.max(
+      sortableTime(leftActivity?.operatorAt ?? ""),
+      sortableTime(leftActivity?.briefAt ?? ""),
+      sortableTime(left.latestBriefAt ?? ""),
+    );
+    const rightLatest = Math.max(
+      sortableTime(rightActivity?.operatorAt ?? ""),
+      sortableTime(rightActivity?.briefAt ?? ""),
+      sortableTime(right.latestBriefAt ?? ""),
+    );
+    if (leftLatest !== rightLatest) return rightLatest - leftLatest;
     return left.id.localeCompare(right.id);
   });
 }
@@ -4648,12 +4657,6 @@ function compareStoppedLast(left: AgentSummary, right: AgentSummary): number {
 
 function isStoppedAgent(agent: AgentSummary): boolean {
   return agent.lifecycle.toLowerCase() === "stopped";
-}
-
-function compareIsoDesc(left: string | undefined, right: string | undefined): number {
-  const leftTime = sortableTime(left ?? "");
-  const rightTime = sortableTime(right ?? "");
-  return rightTime - leftTime;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -4814,8 +4817,8 @@ export function agentDetailErrorKind(error: unknown): string {
 export function agentBriefPatchFromEvents(
   events: StreamEventEnvelopeDto[],
   briefRecordsById: Record<string, RuntimeBriefRecord> = {},
-): Pick<AgentSummary, "lastBrief" | "lastTurnTime"> | undefined {
-  let patch: Pick<AgentSummary, "lastBrief" | "lastTurnTime"> | undefined;
+): Pick<AgentSummary, "lastBrief" | "lastTurnTime" | "latestBriefAt"> | undefined {
+  let patch: Pick<AgentSummary, "lastBrief" | "lastTurnTime" | "latestBriefAt"> | undefined;
   for (const event of events) {
     if (!canApplySessionEvent(event)) continue;
     if (event.type !== "brief_created") continue;
@@ -4827,6 +4830,7 @@ export function agentBriefPatchFromEvents(
     patch = {
       lastBrief: resolvedText,
       lastTurnTime: formatTime(createdAt),
+      ...(createdAt ? { latestBriefAt: createdAt } : {}),
     };
   }
   return patch;
@@ -4867,7 +4871,7 @@ function patchBootstrapAgent(
   bootstrap: RuntimeBootstrap,
   agentId: string,
   runPatch: Pick<AgentSummary, "currentRunId" | "lifecycle"> | undefined,
-  briefPatch: Pick<AgentSummary, "lastBrief" | "lastTurnTime"> | undefined,
+  briefPatch: Pick<AgentSummary, "lastBrief" | "lastTurnTime" | "latestBriefAt"> | undefined,
 ): RuntimeBootstrap {
   if (!runPatch && !briefPatch) return bootstrap;
   return {
@@ -4879,7 +4883,7 @@ function patchBootstrapAgent(
 function patchAgentDetail(
   detail: AgentDetail | null,
   runPatch: Pick<AgentSummary, "currentRunId" | "lifecycle"> | undefined,
-  briefPatch: Pick<AgentSummary, "lastBrief" | "lastTurnTime"> | undefined,
+  briefPatch: Pick<AgentSummary, "lastBrief" | "lastTurnTime" | "latestBriefAt"> | undefined,
 ): AgentDetail | null {
   if (!detail || (!runPatch && !briefPatch)) return detail;
   return {
