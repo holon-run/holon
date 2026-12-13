@@ -3541,8 +3541,30 @@ fn markdown_alt_text(name: Option<&str>) -> Option<String> {
     (!alt.trim().is_empty()).then(|| alt.trim().to_string())
 }
 
+/// Characters that would break a bare Markdown link destination or be
+/// misinterpreted as URL delimiters by clients. Non-ASCII bytes stay
+/// percent-encoded (they decode the same way).
+static MARKDOWN_PATH_SEGMENT_ESCAPE: percent_encoding::AsciiSet = percent_encoding::CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'(')
+    .add(b')')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'[')
+    .add(b'\\')
+    .add(b']')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}')
+    .add(b'|')
+    .add(b'^');
+
 fn percent_encode_path_segment(segment: &str) -> String {
-    percent_encoding::utf8_percent_encode(segment, percent_encoding::NON_ALPHANUMERIC).to_string()
+    percent_encoding::utf8_percent_encode(segment, &MARKDOWN_PATH_SEGMENT_ESCAPE).to_string()
 }
 
 fn markdown_absolute_path(path: &std::path::Path) -> String {
@@ -3683,6 +3705,30 @@ mod tests {
             .collect::<Vec<_>>();
         files.sort();
         files
+    }
+
+    #[test]
+    fn markdown_absolute_path_keeps_readable_characters_literal() {
+        let path = std::path::Path::new(
+            "/Users/jolestar/.holon/agents/subagent_53d58c44443eea8/media/inbox/20261213T170614639Z-1-Screenshot-2026-12-14-at-1-05-25.png",
+        );
+        let markdown = markdown_absolute_path(path);
+        assert_eq!(markdown, path.to_string_lossy());
+        assert!(!markdown.contains('%'), "unexpected encoding: {markdown}");
+    }
+
+    #[test]
+    fn markdown_absolute_path_escapes_link_breaking_characters() {
+        let path = std::path::Path::new("/tmp/a b#c?d%e(f)[g]<h>`i\\j\"k.png");
+        let markdown = markdown_absolute_path(path);
+        assert_eq!(
+            markdown,
+            "/tmp/a%20b%23c%3Fd%25e%28f%29%5Bg%5D%3Ch%3E%60i%5Cj%22k.png"
+        );
+        let decoded = percent_encoding::percent_decode_str(&markdown)
+            .decode_utf8()
+            .unwrap();
+        assert_eq!(decoded.as_ref(), path.to_string_lossy().as_ref());
     }
 
     #[test]
