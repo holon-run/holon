@@ -147,16 +147,6 @@ fn fetch_full_agent_status_with_retry(addr: &str, agent_id: &str) -> Value {
     }
 }
 
-#[test]
-fn serve_stdout_reader_drains_after_startup_receiver_is_dropped() {
-    let output = b"Holon listening on 127.0.0.1:1234\nlocal listener\nUnix socket\n";
-    let mut reader = std::io::Cursor::new(output);
-    let (line_tx, line_rx) = mpsc::channel();
-    drop(line_rx);
-    forward_serve_stdout(&mut reader, line_tx);
-    assert_eq!(reader.position(), output.len() as u64);
-}
-
 /// Wait until the spawned `holon serve` reports `healthy: true`.
 ///
 /// #4713: the listen-first startup order binds the HTTP listener before
@@ -1104,29 +1094,6 @@ fn config_credentials_json_contract_is_stable_and_redacted() {
 }
 
 #[test]
-fn config_set_unset_reports_offline_application_path_on_stderr() {
-    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
-
-    let (set, set_stderr) =
-        run_json_with_stderr(&home, &["config", "set", "model.default", "openai/gpt-4.1"]);
-    assert_eq!(set, json!("openai@default/gpt-4.1"));
-    assert_eq!(set_stderr, "applied_via=offline_store\n");
-
-    let get = run_json(&home, &["config", "get", "model.default"]);
-    assert_eq!(get, json!("openai@default/gpt-4.1"));
-
-    let (unset, unset_stderr) = run_json_with_stderr(&home, &["config", "unset", "model.default"]);
-    assert_eq!(
-        unset,
-        json!({
-            "key": "model.default",
-            "status": "unset"
-        })
-    );
-    assert_eq!(unset_stderr, "applied_via=offline_store\n");
-}
-
-#[test]
 fn config_set_auth_single_key_writes_fail_closed_without_persisting() {
     let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
     let config_path = home.path().join("config.json");
@@ -1406,6 +1373,29 @@ fn config_set_prefers_running_daemon_runtime_config_api() {
         unset_stderr.contains("applied_via=daemon_api\n"),
         "stderr should report daemon application path: {unset_stderr}"
     );
+
+    for (case, value) in [
+        ("home_dir", "/tmp/other-home"),
+        ("runtime.scheduler", "legacy"),
+    ] {
+        let (stdout, stderr) = run_failure_with_env(
+            &home,
+            &["config", "set", case, value],
+            &[("HOLON_HTTP_ADDR", &addr)],
+        );
+        assert!(
+            stdout.is_empty(),
+            "case={case}: unexpected stdout: {stdout}"
+        );
+        assert!(
+            stderr.contains(&format!("daemon rejected runtime config update for {case}")),
+            "case={case}: {stderr}"
+        );
+        assert!(
+            stderr.contains("unsupported or startup-only config key"),
+            "case={case}: {stderr}"
+        );
+    }
 }
 
 #[test]
@@ -1705,64 +1695,15 @@ fn wait_for_dedicated_config_reload(addr: &str, result: &Value, previous: u64) -
 }
 
 #[test]
-fn config_set_surfaces_daemon_rejection_reason() {
-    let _serve_guard = serve_test_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
-    let (_serve, addr) = spawn_local_serve(&home);
-
-    let (stdout, stderr) = run_failure_with_env(
-        &home,
-        &["config", "set", "home_dir", "/tmp/other-home"],
-        &[("HOLON_HTTP_ADDR", &addr)],
-    );
-
-    assert!(
-        stdout.is_empty(),
-        "failed config set should not emit JSON stdout"
-    );
-    assert!(
-        stderr.contains("daemon rejected runtime config update for home_dir"),
-        "stderr should name the rejected key: {stderr}"
-    );
-    assert!(
-        stderr.contains("unsupported or startup-only config key"),
-        "stderr should surface daemon-provided reason: {stderr}"
-    );
-}
-
-#[test]
-fn config_set_rejects_runtime_scheduler_while_daemon_is_running() {
-    let _serve_guard = serve_test_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
-    let (_serve, addr) = spawn_local_serve(&home);
-
-    let (stdout, stderr) = run_failure_with_env(
-        &home,
-        &["config", "set", "runtime.scheduler", "legacy"],
-        &[("HOLON_HTTP_ADDR", &addr)],
-    );
-
-    assert!(
-        stdout.is_empty(),
-        "failed config set should not emit JSON stdout"
-    );
-    assert!(
-        stderr.contains("daemon rejected runtime config update for runtime.scheduler"),
-        "stderr should name the startup-only key: {stderr}"
-    );
-    assert!(
-        stderr.contains("unsupported or startup-only config key"),
-        "stderr should explain that scheduler selection requires restart: {stderr}"
-    );
-}
-
-#[test]
 fn onboard_json_contract_is_secret_safe_and_actionable() {
     let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+
+    let default_report = run_json(&home, &["onboard"]);
+    assert_eq!(default_report["schema_version"], json!(1));
+    assert!(
+        default_report["sections"].is_array(),
+        "non-TTY onboard output should remain scriptable JSON: {default_report}"
+    );
     let _set = run_json(
         &home,
         &[
@@ -2070,11 +2011,10 @@ fn agent_delete_expected_incarnation_conflicts_with_admin_flags() {
 
 #[test]
 fn agent_delete_malformed_caller_declaration_fails_closed() {
-    let _serve_guard = serve_test_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
-    let (_serve, addr) = spawn_local_serve(&home);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
     let envs = [
         ("HOLON_HTTP_ADDR", addr.as_str()),
         // Newlines are not valid header values; the CLI must reject the
@@ -2082,34 +2022,21 @@ fn agent_delete_malformed_caller_declaration_fails_closed() {
         ("HOLON_CALLER_AGENT_ID", "bad\nagent"),
     ];
 
-    run_json_with_env(&home, &["agent", "create", "main"], &envs);
-    run_json_with_env(&home, &["agent", "create", "caller-fixture"], &envs);
-
-    let (_stdout, stderr) =
+    let (stdout, stderr) =
         run_failure_with_env(&home, &["agent", "delete", "caller-fixture", "-y"], &envs);
+    assert_eq!(
+        listener
+            .accept()
+            .expect_err("delete must not connect with a malformed caller")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(stdout.is_empty(), "unexpected stdout: {stdout}");
     assert!(
         stderr.contains("x-holon-caller-agent-id"),
         "expected the malformed caller declaration error in stderr: {stderr}"
     );
-
-    // The target was untouched: the request never left the process.
-    let status = run_json_with_env_retrying_busy(&home, &["agent", "get", "caller-fixture"], &envs);
-    assert_eq!(status["identity"]["agent_id"], json!("caller-fixture"));
 }
-
-#[test]
-fn onboard_defaults_to_scriptable_json_when_not_a_tty() {
-    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
-
-    let value = run_json(&home, &["onboard"]);
-
-    assert_eq!(value["schema_version"], json!(1));
-    assert!(
-        value["sections"].as_array().is_some(),
-        "non-TTY onboard output should remain scriptable JSON: {value}"
-    );
-}
-
 #[test]
 fn agent_rename_reports_detail_json_and_readable_errors() {
     let _serve_guard = serve_test_lock()

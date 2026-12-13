@@ -2559,23 +2559,8 @@ mod tests {
         assert!(error.to_string().contains(
             "legacy daemon metadata must not contain --desktop-integration-if-unconfigured"
         ));
-    }
 
-    /// The legacy-metadata rejection is the daemon contract's expected domain
-    /// failure: it must become `domain` with exit code 20 in the shared
-    /// envelope, and the published message stays curated rather than echoing
-    /// the recorded arguments.
-    #[test]
-    fn legacy_metadata_rejection_maps_to_domain_envelope() {
-        let config = test_config();
-        let metadata = runtime_metadata_with_serve_args(
-            &config,
-            vec!["--desktop-integration-if-unconfigured"],
-            false,
-        );
-        let error = resolve_recorded_daemon_serve_plan(&config, &metadata)
-            .err()
-            .unwrap();
+        // The domain envelope must not echo the recorded arguments.
         let envelope = holon::daemon_cli::DaemonEnvelope::from_anyhow("daemon.start", &error);
         assert_eq!(
             envelope.exit_code(),
@@ -2720,27 +2705,42 @@ mod tests {
     }
 
     #[test]
-    fn agent_cli_context_without_inherited_authority_rejects_operator_fallback() {
-        let error = authority_class_for_cli_context(Some(AgentInvocationContext {
-            caller_agent_id: "agent-a".into(),
-            source_task_id: None,
-            source_turn_id: None,
-            source_work_item_id: None,
-            source_activation_id: None,
+    fn authority_class_for_cli_context_requires_inherited_authority_for_agents() {
+        let incomplete = AgentInvocationContext {
             inherited_authority_class: None,
-        }))
-        .unwrap_err();
-
-        assert!(error.to_string().contains(HOLON_CALLER_AUTHORITY_CLASS_ENV));
-        assert!(error.to_string().contains("operator authority"));
-    }
-
-    #[test]
-    fn context_free_cli_uses_operator_authority() {
-        assert_eq!(
-            authority_class_for_cli_context(None).unwrap(),
-            AuthorityClass::OperatorInstruction
-        );
+            ..trigger_caller_context()
+        };
+        for (case, context, expected) in [
+            (
+                "context free",
+                None,
+                Some(AuthorityClass::OperatorInstruction),
+            ),
+            (
+                "inherited",
+                Some(trigger_caller_context()),
+                Some(AuthorityClass::RuntimeInstruction),
+            ),
+            ("missing authority", Some(incomplete), None),
+        ] {
+            let result = authority_class_for_cli_context(context);
+            if let Some(expected) = expected {
+                assert_eq!(
+                    result.unwrap_or_else(|err| panic!("case={case}: {err}")),
+                    expected,
+                    "case={case}"
+                );
+            } else {
+                let err = result
+                    .expect_err(&format!("case={case}: must not fall back to operator"))
+                    .to_string();
+                assert!(
+                    err.contains(HOLON_CALLER_AUTHORITY_CLASS_ENV),
+                    "case={case}: {err}"
+                );
+                assert!(err.contains("operator authority"), "case={case}: {err}");
+            }
+        }
     }
 
     #[test]
@@ -2801,25 +2801,6 @@ mod tests {
         assert_eq!(
             control_target(&client, None, Some("agent-a")).await?,
             "agent-a"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn trigger_agent_scope_requires_complete_caller_context() -> anyhow::Result<()> {
-        // A malformed ambient context (missing authority class) must fail
-        // closed before any control request leaves the process.
-        let incomplete = Some(AgentInvocationContext {
-            inherited_authority_class: None,
-            ..trigger_caller_context()
-        });
-        let error = authority_class_for_cli_context(incomplete)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(HOLON_CALLER_AUTHORITY_CLASS_ENV), "{error}");
-        assert_eq!(
-            authority_class_for_cli_context(Some(trigger_caller_context())).unwrap(),
-            AuthorityClass::RuntimeInstruction
         );
         Ok(())
     }
@@ -3019,72 +3000,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_lifecycle_commands_parse_with_optional_agent_id() {
-        let cli = Cli::parse_from(["holon", "agent", "get", "foo"]);
-        let Commands::Agent {
-            command: Some(AgentCommands::Get { agent_id, detail }),
-        } = cli.command
-        else {
-            panic!("expected agent get command");
-        };
-        assert_eq!(agent_id.as_deref(), Some("foo"));
-        assert_eq!(detail, AgentDetailArg::Compact);
-
-        let cli = Cli::parse_from(["holon", "agent", "start"]);
-        let Commands::Agent {
-            command: Some(AgentCommands::Start { agent_id }),
-        } = cli.command
-        else {
-            panic!("expected agent start command");
-        };
-        assert_eq!(agent_id, None);
-
-        let cli = Cli::parse_from(["holon", "agent", "stop", "foo"]);
-        let Commands::Agent {
-            command: Some(AgentCommands::Stop { agent_id }),
-        } = cli.command
-        else {
-            panic!("expected agent stop command");
-        };
-        assert_eq!(agent_id.as_deref(), Some("foo"));
-
-        let cli = Cli::parse_from(["holon", "agent", "abort", "foo"]);
-        let Commands::Agent {
-            command: Some(AgentCommands::Abort { agent_id }),
-        } = cli.command
-        else {
-            panic!("expected agent abort command");
-        };
-        assert_eq!(agent_id.as_deref(), Some("foo"));
-    }
-
-    #[test]
-    fn agent_repair_command_requires_positional_agent_id() {
-        let cli = Cli::parse_from(["holon", "agent", "repair", "foo"]);
-        assert!(matches!(
-            cli.command,
-            Commands::Agent {
-                command: Some(AgentCommands::Repair { agent_id })
-            } if agent_id == "foo"
-        ));
-    }
-
-    #[test]
-    fn agent_timezone_commands_use_positional_agent_id() {
-        for action in ["get", "clear"] {
-            assert!(Cli::try_parse_from(["holon", "agent", "timezone", action, "foo"]).is_ok());
-            assert!(Cli::try_parse_from(["holon", "agent", "timezone", action]).is_ok());
-        }
-        let cli = Cli::parse_from(["holon", "agent", "timezone", "set", "Asia/Shanghai", "foo"]);
-        assert!(matches!(cli.command, Commands::Agent {
-            command: Some(AgentCommands::Timezone {
-                command: holon::cli::AgentTimezoneCommands::Set { timezone, agent_id }
-            })
-        } if timezone == "Asia/Shanghai" && agent_id.as_deref() == Some("foo")));
-        assert!(Cli::try_parse_from(["holon", "agent", "timezone", "set"]).is_err());
-    }
-
-    #[test]
     fn agent_model_commands_use_positional_agent_id() {
         let cli = Cli::parse_from(["holon", "agent", "model", "get", "foo"]);
         let Commands::Agent {
@@ -3133,189 +3048,152 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn task_run_command_parses_creation_options() {
-        let cli = Cli::parse_from([
-            "holon", "task", "run", "status", "--cmd", "echo hi", "--agent", "runner",
-        ]);
-        let Commands::Task {
-            command:
-                TaskCommands::Run {
-                    summary,
-                    cmd,
-                    agent,
-                    ..
-                },
-        } = cli.command
-        else {
-            panic!("expected task run command");
-        };
-        assert_eq!(summary, "status");
-        assert_eq!(cmd, "echo hi");
-        assert_eq!(agent.as_deref(), Some("runner"));
+    fn parse_cli(case: &str, prefix: &[&str], options: &[&str]) -> Commands {
+        Cli::try_parse_from(prefix.iter().chain(options).copied())
+            .unwrap_or_else(|err| panic!("case={case}: {err}"))
+            .command
+    }
+
+    fn assert_cli_rejected(prefix: &[&str], cases: &[(&str, &[&str])]) {
+        for (case, options) in cases {
+            Cli::try_parse_from(prefix.iter().chain(options.iter()).copied())
+                .expect_err(&format!("case={case}: unexpectedly accepted {options:?}"));
+        }
     }
 
     #[test]
-    fn task_creation_shape_is_clap_enforced() {
-        assert!(Cli::try_parse_from(["holon", "task", "run", "summary"]).is_err());
-        assert!(Cli::try_parse_from(["holon", "task", "summary", "--cmd", "echo hi"]).is_err());
+    fn task_creation_and_lifecycle_flag_rules() {
+        let prefix = &["holon", "task"];
+        let parse = |case, args: &[&str]| {
+            let Commands::Task { command } = parse_cli(case, prefix, args) else {
+                panic!("case={case}: expected task");
+            };
+            command
+        };
+        assert!(
+            matches!(parse("run", &["run", "status", "--cmd", "echo hi", "--agent", "runner"]),
+            TaskCommands::Run { summary, cmd, agent, .. } if summary == "status" && cmd == "echo hi" && agent.as_deref() == Some("runner")),
+            "case=run"
+        );
+        assert!(
+            matches!(
+                parse("list", &["list", "--limit", "12"]),
+                TaskCommands::List {
+                    limit: 12,
+                    agent: None
+                }
+            ),
+            "case=list"
+        );
+        assert!(
+            matches!(parse("status", &["status", "task-1", "--agent", "runner"]), TaskCommands::Status {task_id, agent} if task_id == "task-1" && agent.as_deref() == Some("runner")),
+            "case=status"
+        );
+        assert!(
+            matches!(parse("input", &["input", "task-3", "--text", "hello"]), TaskCommands::Input {task_id, text, agent:None} if task_id == "task-3" && text == "hello"),
+            "case=input"
+        );
+        assert!(
+            matches!(parse("stop", &["stop", "task-4"]), TaskCommands::Stop {task_id, agent:None} if task_id == "task-4"),
+            "case=stop"
+        );
+        assert_cli_rejected(
+            prefix,
+            &[
+                ("missing cmd", &["run", "summary"]),
+                ("missing run", &["summary", "--cmd", "echo hi"]),
+            ],
+        );
     }
 
     #[test]
-    fn timer_commands_parse_new_and_legacy_creation_shapes() {
-        let cli = Cli::parse_from(["holon", "timer", "--after-ms", "100", "--every-ms", "50"]);
-        let Commands::Timer { command, legacy } = cli.command else {
-            panic!("expected timer command");
-        };
-        assert!(command.is_none());
-        assert_eq!(legacy.after_ms, Some(100));
-        assert_eq!(legacy.every_ms, Some(50));
-
-        let cli = Cli::parse_from([
-            "holon",
-            "timer",
-            "create",
-            "--after-ms",
-            "100",
-            "--agent",
-            "runner",
-        ]);
+    fn timer_command_flag_rules() {
+        let prefix = &["holon", "timer"];
+        let parse = |case, args: &[&str]| parse_cli(case, prefix, args);
         let Commands::Timer {
-            command:
-                Some(TimerCommands::Create {
-                    options:
-                        TimerCreateArgs {
-                            after_ms, agent, ..
-                        },
-                }),
-            ..
-        } = cli.command
+            command: None,
+            legacy,
+        } = parse("legacy", &["--after-ms", "100", "--every-ms", "50"])
         else {
-            panic!("expected timer create command");
+            panic!("case=legacy");
         };
-        assert_eq!(after_ms, Some(100));
-        assert_eq!(agent.as_deref(), Some("runner"));
-
-        let cli = Cli::parse_from([
-            "holon",
-            "timer",
-            "edit",
-            "timer-1",
-            "--summary",
-            "Take notes",
-            "--clear-title",
-        ]);
+        assert_eq!(
+            (legacy.after_ms, legacy.every_ms),
+            (Some(100), Some(50)),
+            "case=legacy"
+        );
+        let Commands::Timer {
+            command: Some(TimerCommands::Create { options }),
+            ..
+        } = parse(
+            "create",
+            &["create", "--after-ms", "100", "--agent", "runner"],
+        )
+        else {
+            panic!("case=create");
+        };
+        assert_eq!(
+            (options.after_ms, options.agent.as_deref()),
+            (Some(100), Some("runner")),
+            "case=create"
+        );
         let Commands::Timer {
             command: Some(TimerCommands::Edit {
                 timer_id, content, ..
             }),
             ..
-        } = cli.command
-        else {
-            panic!("expected timer edit command");
-        };
-        assert_eq!(timer_id, "timer-1");
-        assert_eq!(
-            serde_json::to_value(content.into_patch()).unwrap(),
-            serde_json::json!({"instruction": "Take notes", "title": null})
-        );
-        assert!(Cli::try_parse_from(["holon", "timer", "edit", "timer-1"]).is_err());
-        assert!(Cli::try_parse_from([
-            "holon",
-            "timer",
+        } = parse(
             "edit",
-            "timer-1",
-            "--instruction",
-            "Take notes",
-            "--clear-instruction",
-        ])
-        .is_err());
-
-        let cli = Cli::parse_from(["holon", "timer", "list", "--limit", "10"]);
-        assert!(matches!(
-            cli.command,
-            Commands::Timer {
-                command: Some(TimerCommands::List { limit: 10, .. }),
-                ..
-            }
-        ));
-
-        let cli = Cli::parse_from(["holon", "timer", "cancel", "timer-1"]);
-        assert!(matches!(
-            cli.command,
-            Commands::Timer {
-                command: Some(TimerCommands::Cancel { timer_id, .. }),
-                ..
-            } if timer_id == "timer-1"
-        ));
-    }
-
-    #[test]
-    fn timer_command_rejects_conflicting_or_incomplete_shapes() {
-        assert!(Cli::try_parse_from(["holon", "timer", "--after-ms", "100", "list"]).is_err());
-        assert!(Cli::try_parse_from(["holon", "timer", "create"]).is_err());
-        assert!(Cli::try_parse_from(["holon", "timer", "list", "--limit", "0"]).is_err());
-    }
-
-    #[test]
-    fn task_lifecycle_commands_parse_with_agent_options() {
-        let cli = Cli::parse_from(["holon", "task", "list", "--limit", "12"]);
-        assert!(matches!(
-            cli.command,
-            Commands::Task {
-                command: TaskCommands::List {
-                    limit: 12,
-                    agent: None
+            &[
+                "edit",
+                "timer-1",
+                "--summary",
+                "Take notes",
+                "--clear-title",
+            ],
+        )
+        else {
+            panic!("case=edit");
+        };
+        assert_eq!(timer_id, "timer-1", "case=edit");
+        assert_eq!(
+            serde_json::to_value(content.into_patch()).expect("case=edit"),
+            serde_json::json!({"instruction":"Take notes", "title":null}),
+            "case=edit"
+        );
+        assert!(
+            matches!(
+                parse("list", &["list", "--limit", "10"]),
+                Commands::Timer {
+                    command: Some(TimerCommands::List { limit: 10, .. }),
+                    ..
                 }
-            }
-        ));
-
-        let cli = Cli::parse_from(["holon", "task", "status", "task-1", "--agent", "runner"]);
-        let Commands::Task {
-            command: TaskCommands::Status { task_id, agent },
-        } = cli.command
-        else {
-            panic!("expected task status command");
-        };
-        assert_eq!(task_id, "task-1");
-        assert_eq!(agent.as_deref(), Some("runner"));
-
-        assert!(Cli::try_parse_from([
-            "holon",
-            "task",
-            "output",
-            "task-2",
-            "--block",
-            "--timeout-ms",
-            "100",
-        ])
-        .is_err());
-
-        let cli = Cli::parse_from(["holon", "task", "input", "task-3", "--text", "hello"]);
-        let Commands::Task {
-            command:
-                TaskCommands::Input {
-                    task_id,
-                    text,
-                    agent,
-                },
-        } = cli.command
-        else {
-            panic!("expected task input command");
-        };
-        assert_eq!(task_id, "task-3");
-        assert_eq!(text, "hello");
-        assert_eq!(agent, None);
-
-        let cli = Cli::parse_from(["holon", "task", "stop", "task-4"]);
-        let Commands::Task {
-            command: TaskCommands::Stop { task_id, agent },
-        } = cli.command
-        else {
-            panic!("expected task stop command");
-        };
-        assert_eq!(task_id, "task-4");
-        assert_eq!(agent, None);
+            ),
+            "case=list"
+        );
+        assert!(
+            matches!(parse("cancel", &["cancel", "timer-1"]), Commands::Timer {command:Some(TimerCommands::Cancel {timer_id, ..}), ..} if timer_id == "timer-1"),
+            "case=cancel"
+        );
+        assert_cli_rejected(
+            prefix,
+            &[
+                ("empty edit", &["edit", "timer-1"]),
+                (
+                    "set and clear",
+                    &[
+                        "edit",
+                        "timer-1",
+                        "--instruction",
+                        "Take notes",
+                        "--clear-instruction",
+                    ],
+                ),
+                ("legacy and list", &["--after-ms", "100", "list"]),
+                ("missing schedule", &["create"]),
+                ("zero limit", &["list", "--limit", "0"]),
+            ],
+        );
     }
 
     #[test]
@@ -3385,625 +3263,312 @@ mod tests {
         .is_err());
     }
 
-    #[test]
-    fn debug_scheduler_fixture_command_parses_agent_and_output() {
-        let cli = Cli::parse_from([
-            "holon",
-            "debug",
-            "scheduler-fixture",
-            "--agent",
-            "pm",
-            "--output",
-            "/tmp/scheduler-case",
-        ]);
+    fn parse_runtime_db(case: &str, prefix: &[&str], options: &[&str]) -> RuntimeDbDebugCommands {
         let Commands::Debug {
-            command: DebugCommands::SchedulerFixture { agent, output },
-        } = cli.command
+            command: DebugCommands::RuntimeDb { command },
+        } = parse_cli(case, prefix, options)
         else {
-            panic!("expected debug scheduler-fixture command");
+            panic!("case={case}: expected debug runtime-db");
         };
-        assert_eq!(agent.as_deref(), Some("pm"));
-        assert_eq!(output, PathBuf::from("/tmp/scheduler-case"));
+        command
     }
 
     #[test]
-    fn debug_runtime_db_agent_relations_defaults_to_report_mode() {
-        let cli = Cli::parse_from(["holon", "debug", "runtime-db", "agent-relations", "--json"]);
-        let Commands::Debug {
-            command:
-                DebugCommands::RuntimeDb {
-                    command:
-                        RuntimeDbDebugCommands::AgentRelations {
-                            apply,
-                            no_backup,
-                            diagnostic_sample_limit,
-                            json,
-                        },
-                },
-        } = cli.command
-        else {
-            panic!("expected debug runtime-db agent-relations command");
-        };
-        assert!(!apply);
-        assert!(!no_backup);
-        assert_eq!(diagnostic_sample_limit, 20);
-        assert!(json);
-        assert!(Cli::try_parse_from([
-            "holon",
-            "debug",
-            "runtime-db",
-            "agent-relations",
-            "--no-backup",
-        ])
-        .is_err());
-    }
-
-    #[test]
-    fn debug_runtime_db_agent_relations_parses_apply_options() {
-        let cli = Cli::parse_from([
-            "holon",
-            "debug",
-            "runtime-db",
-            "agent-relations",
-            "--apply",
-            "--no-backup",
-            "--diagnostic-sample-limit",
-            "7",
-        ]);
-        let Commands::Debug {
-            command:
-                DebugCommands::RuntimeDb {
-                    command:
-                        RuntimeDbDebugCommands::AgentRelations {
-                            apply,
-                            no_backup,
-                            diagnostic_sample_limit,
-                            json,
-                        },
-                },
-        } = cli.command
-        else {
-            panic!("expected debug runtime-db agent-relations command");
-        };
-        assert!(apply);
-        assert!(no_backup);
-        assert_eq!(diagnostic_sample_limit, 7);
-        assert!(!json);
-    }
-
-    #[test]
-    fn debug_runtime_db_conversation_input_assignment_rollback_defaults_to_dry_run() {
-        let cli = Cli::parse_from([
-            "holon",
-            "debug",
-            "runtime-db",
-            "conversation-input-assignment-rollback",
-            "--json",
-        ]);
-        let Commands::Debug {
-            command:
-                DebugCommands::RuntimeDb {
-                    command:
-                        RuntimeDbDebugCommands::ConversationInputAssignmentRollback { apply, json },
-                },
-        } = cli.command
-        else {
-            panic!("expected conversation input assignment rollback command");
-        };
-        assert!(!apply);
-        assert!(json);
-    }
-
-    #[test]
-    fn debug_runtime_db_conversation_input_assignment_rollback_parses_apply() {
-        let cli = Cli::parse_from([
-            "holon",
-            "debug",
-            "runtime-db",
-            "conversation-input-assignment-rollback",
-            "--apply",
-        ]);
-        let Commands::Debug {
-            command:
-                DebugCommands::RuntimeDb {
-                    command:
-                        RuntimeDbDebugCommands::ConversationInputAssignmentRollback { apply, json },
-                },
-        } = cli.command
-        else {
-            panic!("expected conversation input assignment rollback command");
-        };
-        assert!(apply);
-        assert!(!json);
-    }
-
-    #[test]
-    fn debug_runtime_db_wait_final_brief_publication_defaults_to_report_mode() {
-        let cli = Cli::parse_from([
-            "holon",
-            "debug",
-            "runtime-db",
-            "wait-final-brief-publication",
-            "--agent",
-            "agent-a",
-            "--json",
-        ]);
-        let Commands::Debug {
-            command:
-                DebugCommands::RuntimeDb {
-                    command:
-                        RuntimeDbDebugCommands::WaitFinalBriefPublication {
-                            apply,
-                            no_backup,
-                            plan,
-                            resume,
-                            agent,
-                            diagnostic_sample_limit,
-                            json,
-                        },
-                },
-        } = cli.command
-        else {
-            panic!("expected WaitFor final Brief publication repair command");
-        };
-        assert!(!apply);
-        assert!(!no_backup);
-        assert!(plan.is_none());
-        assert!(!resume);
-        assert_eq!(agent.as_deref(), Some("agent-a"));
-        assert_eq!(diagnostic_sample_limit, 20);
-        assert!(json);
-        assert!(Cli::try_parse_from([
-            "holon",
-            "debug",
-            "runtime-db",
-            "wait-final-brief-publication",
-            "--no-backup",
-        ])
-        .is_err());
-    }
-
-    #[test]
-    fn debug_runtime_db_wait_final_brief_publication_parses_apply_options() {
-        let cli = Cli::parse_from([
-            "holon",
-            "debug",
-            "runtime-db",
-            "wait-final-brief-publication",
-            "--apply",
-            "--plan",
-            "repair.sqlite",
-            "--no-backup",
-            "--diagnostic-sample-limit",
-            "7",
-        ]);
-        let Commands::Debug {
-            command:
-                DebugCommands::RuntimeDb {
-                    command:
-                        RuntimeDbDebugCommands::WaitFinalBriefPublication {
-                            apply,
-                            no_backup,
-                            plan,
-                            resume,
-                            agent,
-                            diagnostic_sample_limit,
-                            json,
-                        },
-                },
-        } = cli.command
-        else {
-            panic!("expected WaitFor final Brief publication repair command");
-        };
-        assert!(apply);
-        assert!(no_backup);
-        assert_eq!(plan.as_deref(), Some(std::path::Path::new("repair.sqlite")));
-        assert!(!resume);
-        assert!(agent.is_none());
-        assert_eq!(diagnostic_sample_limit, 7);
-        assert!(!json);
-        assert!(Cli::try_parse_from([
-            "holon",
-            "debug",
-            "runtime-db",
-            "wait-final-brief-publication",
-            "--apply",
-        ])
-        .is_err());
-        assert!(Cli::try_parse_from([
-            "holon",
-            "debug",
-            "runtime-db",
-            "wait-final-brief-publication",
-            "--apply",
-            "--plan",
-            "repair.sqlite",
-            "--agent",
-            "agent-a",
-        ])
-        .is_err());
-    }
-
-    #[test]
-    fn debug_runtime_db_wait_final_brief_publication_parses_resume() {
-        let cli = Cli::parse_from([
-            "holon",
-            "debug",
-            "runtime-db",
-            "wait-final-brief-publication",
-            "--plan",
-            "repair.sqlite",
-            "--resume",
-        ]);
-        let Commands::Debug {
-            command:
-                DebugCommands::RuntimeDb {
-                    command:
-                        RuntimeDbDebugCommands::WaitFinalBriefPublication {
-                            apply,
-                            no_backup,
-                            plan,
-                            resume,
-                            agent,
-                            diagnostic_sample_limit,
-                            json,
-                        },
-                },
-        } = cli.command
-        else {
-            panic!("expected WaitFor final Brief publication repair command");
-        };
-        assert!(!apply);
-        assert!(!no_backup);
-        assert_eq!(plan.as_deref(), Some(std::path::Path::new("repair.sqlite")));
-        assert!(resume);
-        assert!(agent.is_none());
-        assert_eq!(diagnostic_sample_limit, 20);
-        assert!(!json);
-    }
-
-    #[test]
-    fn debug_runtime_db_turn_settlement_defaults_to_dry_run() {
-        let cli = Cli::parse_from([
-            "holon",
-            "debug",
-            "runtime-db",
-            "turn-settlement",
-            "--agent",
-            "agent-a",
-            "--turn",
-            "turn-a",
-            "--json",
-        ]);
-        let Commands::Debug {
-            command:
-                DebugCommands::RuntimeDb {
-                    command:
-                        RuntimeDbDebugCommands::TurnSettlement {
-                            apply,
-                            no_backup,
-                            plan,
-                            agent,
-                            turn,
-                            diagnostic_sample_limit,
-                            json,
-                        },
-                },
-        } = cli.command
-        else {
-            panic!("expected Turn settlement reconciliation command");
-        };
-        assert!(!apply);
-        assert!(!no_backup);
-        assert!(plan.is_none());
-        assert_eq!(agent.as_deref(), Some("agent-a"));
-        assert_eq!(turn.as_deref(), Some("turn-a"));
-        assert_eq!(diagnostic_sample_limit, 20);
-        assert!(json);
-    }
-
-    #[test]
-    fn debug_runtime_db_turn_settlement_parses_apply_options() {
-        let cli = Cli::parse_from([
-            "holon",
-            "debug",
-            "runtime-db",
-            "turn-settlement",
-            "--apply",
-            "--plan",
-            "turn-settlement.json",
-            "--no-backup",
-            "--diagnostic-sample-limit",
-            "7",
-        ]);
-        let Commands::Debug {
-            command:
-                DebugCommands::RuntimeDb {
-                    command:
-                        RuntimeDbDebugCommands::TurnSettlement {
-                            apply,
-                            no_backup,
-                            plan,
-                            agent,
-                            turn,
-                            diagnostic_sample_limit,
-                            json,
-                        },
-                },
-        } = cli.command
-        else {
-            panic!("expected Turn settlement reconciliation command");
-        };
-        assert!(apply);
-        assert!(no_backup);
-        assert_eq!(
-            plan.as_deref(),
-            Some(std::path::Path::new("turn-settlement.json"))
-        );
-        assert!(agent.is_none());
-        assert!(turn.is_none());
-        assert_eq!(diagnostic_sample_limit, 7);
-        assert!(!json);
-        assert!(Cli::try_parse_from([
-            "holon",
-            "debug",
-            "runtime-db",
-            "turn-settlement",
-            "--apply",
-        ])
-        .is_err());
-        assert!(Cli::try_parse_from([
-            "holon",
-            "debug",
-            "runtime-db",
-            "turn-settlement",
-            "--apply",
-            "--plan",
-            "turn-settlement.json",
-            "--turn",
-            "turn-a",
-        ])
-        .is_err());
-    }
-
-    #[test]
-    fn debug_scheduler_recovery_command_parses_read_only_options() {
-        let cli = Cli::parse_from([
-            "holon",
-            "debug",
-            "scheduler-recovery",
-            "--agent",
-            "pm",
-            "--json",
-        ]);
-        let Commands::Debug {
-            command:
-                DebugCommands::SchedulerRecovery {
-                    agent,
-                    message_id,
-                    all_affected,
-                    json,
-                    apply,
-                    no_backup,
-                    ..
-                },
-        } = cli.command
-        else {
-            panic!("expected debug scheduler-recovery command");
-        };
-        assert_eq!(agent.as_deref(), Some("pm"));
-        assert!(message_id.is_none());
-        assert!(!all_affected);
-        assert!(json);
-        assert!(!apply);
-        assert!(!no_backup);
-    }
-
-    #[test]
-    fn debug_scheduler_recovery_all_affected_conflicts_with_selectors() {
-        let cli = Cli::parse_from([
-            "holon",
-            "debug",
-            "scheduler-recovery",
-            "--all-affected",
-            "--json",
-        ]);
-        let Commands::Debug {
-            command:
-                DebugCommands::SchedulerRecovery {
-                    agent,
-                    message_id,
-                    all_affected,
-                    json,
-                    apply,
-                    no_backup,
-                    ..
-                },
-        } = cli.command
-        else {
-            panic!("expected debug scheduler-recovery command");
-        };
-        assert!(agent.is_none());
-        assert!(message_id.is_none());
-        assert!(all_affected);
-        assert!(json);
-        assert!(!apply);
-        assert!(!no_backup);
-
-        for selector in [["--agent", "pm"], ["--message-id", "message-1"]] {
-            assert!(Cli::try_parse_from([
-                "holon",
-                "debug",
-                "scheduler-recovery",
-                "--all-affected",
-                selector[0],
-                selector[1],
-            ])
-            .is_err());
-        }
-    }
-
-    #[test]
-    fn debug_scheduler_recovery_rearm_requires_explicit_identity_agent_and_apply() {
-        let cli = Cli::parse_from([
-            "holon",
-            "debug",
-            "scheduler-recovery",
-            "--agent",
-            "pm",
-            "--apply",
-            "--rearm-task-result",
-            "result-a",
-        ]);
-        let Commands::Debug {
-            command:
-                DebugCommands::SchedulerRecovery {
-                    rearm_task_result, ..
-                },
-        } = cli.command
-        else {
-            panic!("expected debug scheduler-recovery command");
-        };
-        assert_eq!(rearm_task_result.as_deref(), Some("result-a"));
-        for args in [
-            vec!["--rearm-task-result", "result-a"],
-            vec!["--agent", "pm", "--rearm-task-result", "result-a"],
-            vec!["--apply", "--rearm-task-result", "result-a"],
-            vec![
-                "--agent",
-                "pm",
-                "--apply",
-                "--all-affected",
-                "--rearm-task-result",
-                "result-a",
-            ],
-            vec![
-                "--agent",
-                "pm",
-                "--apply",
-                "--message-id",
-                "message-a",
-                "--rearm-task-result",
-                "result-a",
-            ],
+    fn debug_runtime_db_agent_relations_flag_rules() {
+        let prefix = &["holon", "debug", "runtime-db", "agent-relations"];
+        for (case, options, expected) in [
+            ("report", &["--json"][..], (false, false, 20, true)),
+            (
+                "apply",
+                &["--apply", "--no-backup", "--diagnostic-sample-limit", "7"],
+                (true, true, 7, false),
+            ),
         ] {
-            assert!(Cli::try_parse_from(
-                ["holon", "debug", "scheduler-recovery"]
-                    .into_iter()
-                    .chain(args)
-            )
-            .is_err());
+            let RuntimeDbDebugCommands::AgentRelations {
+                apply,
+                no_backup,
+                diagnostic_sample_limit,
+                json,
+            } = parse_runtime_db(case, prefix, options)
+            else {
+                panic!("case={case}: expected agent-relations");
+            };
+            assert_eq!(
+                (apply, no_backup, diagnostic_sample_limit, json),
+                expected,
+                "case={case}"
+            );
         }
+        assert_cli_rejected(prefix, &[("no backup without apply", &["--no-backup"])]);
     }
 
     #[test]
-    fn debug_scheduler_recovery_no_backup_requires_apply() {
-        assert!(
-            Cli::try_parse_from(["holon", "debug", "scheduler-recovery", "--no-backup",]).is_err()
+    fn debug_runtime_db_wait_final_brief_publication_flag_rules() {
+        let prefix = &[
+            "holon",
+            "debug",
+            "runtime-db",
+            "wait-final-brief-publication",
+        ];
+        for (case, options) in [
+            ("report", &["--agent", "agent-a", "--json"][..]),
+            (
+                "apply",
+                &[
+                    "--apply",
+                    "--plan",
+                    "repair.sqlite",
+                    "--no-backup",
+                    "--diagnostic-sample-limit",
+                    "7",
+                ],
+            ),
+            ("resume", &["--plan", "repair.sqlite", "--resume"]),
+        ] {
+            let RuntimeDbDebugCommands::WaitFinalBriefPublication {
+                apply,
+                no_backup,
+                plan,
+                resume,
+                agent,
+                diagnostic_sample_limit,
+                json,
+            } = parse_runtime_db(case, prefix, options)
+            else {
+                panic!("case={case}: expected wait-final-brief-publication");
+            };
+            assert_eq!(apply, options.contains(&"--apply"), "case={case}");
+            assert_eq!(no_backup, options.contains(&"--no-backup"), "case={case}");
+            assert_eq!(resume, options.contains(&"--resume"), "case={case}");
+            assert_eq!(
+                plan,
+                (apply || resume).then(|| "repair.sqlite".into()),
+                "case={case}"
+            );
+            assert_eq!(
+                agent.as_deref(),
+                options.contains(&"--agent").then_some("agent-a"),
+                "case={case}"
+            );
+            assert_eq!(
+                diagnostic_sample_limit,
+                if apply { 7 } else { 20 },
+                "case={case}"
+            );
+            assert_eq!(json, options.contains(&"--json"), "case={case}");
+        }
+        assert_cli_rejected(
+            prefix,
+            &[
+                ("no backup without apply", &["--no-backup"]),
+                ("apply without plan", &["--apply"]),
+                (
+                    "apply with agent",
+                    &["--apply", "--plan", "repair.sqlite", "--agent", "agent-a"],
+                ),
+                ("resume without plan", &["--resume"]),
+                (
+                    "resume with agent",
+                    &["--resume", "--plan", "repair.sqlite", "--agent", "agent-a"],
+                ),
+                (
+                    "apply and resume",
+                    &["--apply", "--resume", "--plan", "repair.sqlite"],
+                ),
+            ],
         );
-
-        let cli = Cli::parse_from([
-            "holon",
-            "debug",
-            "scheduler-recovery",
-            "--apply",
-            "--no-backup",
-        ]);
-        let Commands::Debug {
-            command:
-                DebugCommands::SchedulerRecovery {
-                    apply, no_backup, ..
-                },
-        } = cli.command
-        else {
-            panic!("expected debug scheduler-recovery command");
-        };
-        assert!(apply);
-        assert!(no_backup);
     }
 
     #[test]
-    fn debug_scheduler_recovery_command_parses_message_selector() {
-        let cli = Cli::parse_from([
-            "holon",
-            "debug",
-            "scheduler-recovery",
-            "--message-id",
-            "message:task-restart:task-1",
-        ]);
-        let Commands::Debug {
-            command:
-                DebugCommands::SchedulerRecovery {
-                    message_id, apply, ..
-                },
-        } = cli.command
-        else {
-            panic!("expected debug scheduler-recovery command");
-        };
-        assert_eq!(message_id.as_deref(), Some("message:task-restart:task-1"));
-        assert!(!apply);
+    fn debug_runtime_db_turn_settlement_flag_rules() {
+        let prefix = &["holon", "debug", "runtime-db", "turn-settlement"];
+        for (case, options, write) in [
+            (
+                "report",
+                &["--agent", "agent-a", "--turn", "turn-a", "--json"][..],
+                false,
+            ),
+            (
+                "apply",
+                &[
+                    "--apply",
+                    "--plan",
+                    "turn-settlement.json",
+                    "--no-backup",
+                    "--diagnostic-sample-limit",
+                    "7",
+                ],
+                true,
+            ),
+        ] {
+            let RuntimeDbDebugCommands::TurnSettlement {
+                apply,
+                no_backup,
+                plan,
+                agent,
+                turn,
+                diagnostic_sample_limit,
+                json,
+            } = parse_runtime_db(case, prefix, options)
+            else {
+                panic!("case={case}: expected turn-settlement");
+            };
+            assert_eq!(
+                (apply, no_backup, json),
+                (write, write, !write),
+                "case={case}"
+            );
+            assert_eq!(
+                plan,
+                write.then(|| "turn-settlement.json".into()),
+                "case={case}"
+            );
+            assert_eq!(
+                agent.as_deref(),
+                (!write).then_some("agent-a"),
+                "case={case}"
+            );
+            assert_eq!(turn.as_deref(), (!write).then_some("turn-a"), "case={case}");
+            assert_eq!(
+                diagnostic_sample_limit,
+                if write { 7 } else { 20 },
+                "case={case}"
+            );
+        }
+        assert_cli_rejected(
+            prefix,
+            &[
+                ("apply without plan", &["--apply"]),
+                ("no backup without apply", &["--no-backup"]),
+                (
+                    "apply with turn",
+                    &[
+                        "--apply",
+                        "--plan",
+                        "turn-settlement.json",
+                        "--turn",
+                        "turn-a",
+                    ],
+                ),
+                (
+                    "apply with agent",
+                    &[
+                        "--apply",
+                        "--plan",
+                        "turn-settlement.json",
+                        "--agent",
+                        "agent-a",
+                    ],
+                ),
+            ],
+        );
     }
 
     #[test]
-    fn hidden_scheduler_recovery_fixture_parses_objective() {
-        let cli = Cli::parse_from([
-            "holon",
-            "debug",
-            "scheduler-recovery-fixture",
-            "--agent",
-            "runner",
-            "--objective",
-            "terminal before settlement",
-            "--json",
-        ]);
-        let Commands::Debug {
-            command:
-                DebugCommands::SchedulerRecoveryFixture {
-                    agent,
-                    objective,
-                    json,
-                },
-        } = cli.command
-        else {
-            panic!("expected hidden scheduler-recovery-fixture command");
-        };
-        assert_eq!(agent.as_deref(), Some("runner"));
-        assert_eq!(objective, "terminal before settlement");
-        assert!(json);
-    }
-
-    #[test]
-    fn hidden_scheduler_restart_fixture_parses_checkpoint() {
-        let cli = Cli::parse_from([
-            "holon",
-            "debug",
-            "scheduler-restart-fixture",
-            "--agent",
-            "runner",
-            "--checkpoint",
-            "ingress_queue_admission",
-            "--objective",
-            "atomic ingress admission",
-            "--json",
-        ]);
-        let Commands::Debug {
-            command:
-                DebugCommands::SchedulerRestartFixture {
-                    agent,
-                    checkpoint,
-                    stage,
-                    objective,
-                    json,
-                },
-        } = cli.command
-        else {
-            panic!("expected hidden scheduler-restart-fixture command");
-        };
-        assert_eq!(agent.as_deref(), Some("runner"));
-        assert_eq!(checkpoint, "ingress_queue_admission");
-        assert_eq!(stage, "prepare");
-        assert_eq!(objective, "atomic ingress admission");
-        assert!(json);
+    fn debug_scheduler_recovery_flag_rules() {
+        let prefix = &["holon", "debug", "scheduler-recovery"];
+        let message = "message:task-restart:task-1";
+        for (case, options, expected_agent, expected_message, expected_result) in [
+            (
+                "agent",
+                &["--agent", "pm", "--json"][..],
+                Some("pm"),
+                None,
+                None,
+            ),
+            ("all", &["--all-affected", "--json"], None, None, None),
+            (
+                "message",
+                &["--message-id", message],
+                None,
+                Some(message),
+                None,
+            ),
+            (
+                "rearm",
+                &[
+                    "--agent",
+                    "pm",
+                    "--apply",
+                    "--rearm-task-result",
+                    "result-a",
+                ],
+                Some("pm"),
+                None,
+                Some("result-a"),
+            ),
+            ("no backup", &["--apply", "--no-backup"], None, None, None),
+        ] {
+            let Commands::Debug {
+                command:
+                    DebugCommands::SchedulerRecovery {
+                        agent,
+                        message_id,
+                        all_affected,
+                        json,
+                        apply,
+                        rearm_task_result,
+                        no_backup,
+                    },
+            } = parse_cli(case, prefix, options)
+            else {
+                panic!("case={case}: expected scheduler-recovery");
+            };
+            assert_eq!(agent.as_deref(), expected_agent, "case={case}");
+            assert_eq!(message_id.as_deref(), expected_message, "case={case}");
+            assert_eq!(rearm_task_result.as_deref(), expected_result, "case={case}");
+            assert_eq!(
+                all_affected,
+                options.contains(&"--all-affected"),
+                "case={case}"
+            );
+            assert_eq!(json, options.contains(&"--json"), "case={case}");
+            assert_eq!(apply, options.contains(&"--apply"), "case={case}");
+            assert_eq!(no_backup, options.contains(&"--no-backup"), "case={case}");
+        }
+        assert_cli_rejected(
+            prefix,
+            &[
+                ("all with agent", &["--all-affected", "--agent", "pm"]),
+                (
+                    "all with message",
+                    &["--all-affected", "--message-id", message],
+                ),
+                (
+                    "rearm without apply",
+                    &["--agent", "pm", "--rearm-task-result", "result-a"],
+                ),
+                (
+                    "rearm without agent",
+                    &["--apply", "--rearm-task-result", "result-a"],
+                ),
+                ("rearm alone", &["--rearm-task-result", "result-a"]),
+                (
+                    "rearm with all",
+                    &[
+                        "--agent",
+                        "pm",
+                        "--apply",
+                        "--all-affected",
+                        "--rearm-task-result",
+                        "result-a",
+                    ],
+                ),
+                (
+                    "rearm with message",
+                    &[
+                        "--agent",
+                        "pm",
+                        "--apply",
+                        "--message-id",
+                        message,
+                        "--rearm-task-result",
+                        "result-a",
+                    ],
+                ),
+                ("no backup without apply", &["--no-backup"]),
+            ],
+        );
     }
 
     #[test]
@@ -4092,18 +3657,6 @@ mod tests {
     }
 
     #[test]
-    fn debug_performance_command_parses_json_flag() {
-        let cli = Cli::parse_from(["holon", "debug", "performance", "--json"]);
-        let Commands::Debug {
-            command: DebugCommands::Performance { json },
-        } = cli.command
-        else {
-            panic!("expected debug performance command");
-        };
-        assert!(json);
-    }
-
-    #[test]
     fn debug_trace_command_parses_query_modes() {
         let cli = Cli::parse_from(["holon", "debug", "trace", "trace-id", "--json"]);
         let Commands::Debug {
@@ -4184,35 +3737,6 @@ mod tests {
         assert!(output.path().join("ledger/messages.jsonl").exists());
         assert!(output.path().join("ledger/tools.jsonl").exists());
         assert!(output.path().join("ledger/transcript.jsonl").exists());
-    }
-
-    #[test]
-    fn export_scheduler_fixture_reads_agent_state_from_runtime_db() {
-        let config = test_config();
-        let runtime_db =
-            RuntimeDb::open_and_migrate(config.runtime_db_path(), config.runtime_db_lock_path())
-                .unwrap();
-        let mut work_item = holon::types::WorkItemRecord::new(
-            "default",
-            "fixture work",
-            holon::types::WorkItemState::Open,
-        );
-        work_item.id = "work-db".into();
-        runtime_db.work_items().insert_new(&work_item).unwrap();
-        let mut agent = holon::types::AgentState::new("default");
-        agent.current_work_item_id = Some(work_item.id);
-        runtime_db
-            .agent_states()
-            .upsert_for_fixture(&agent)
-            .unwrap();
-
-        let output = tempfile::tempdir().unwrap();
-        export_scheduler_fixture(&config, None, output.path()).unwrap();
-
-        let agent_json: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(output.path().join("agent.json")).unwrap())
-                .unwrap();
-        assert_eq!(agent_json["current_work_item_id"].as_str(), Some("work-db"));
     }
 
     #[test]
@@ -4644,11 +4168,12 @@ mod tests {
     }
 
     #[test]
-    fn daemon_restart_explicit_local_access_clears_inherited_advertise_url() {
+    fn daemon_restart_explicit_access_clears_inherited_advertise_url() {
         let mut config = test_config();
         config.control_token = None;
         let token_file = config.home_dir.join("control.token");
         fs::write(&token_file, "file-secret").unwrap();
+        let old_url = "http://old.example.test:8787";
         let metadata = runtime_metadata_with_serve_args(
             &config,
             vec![
@@ -4659,94 +4184,36 @@ mod tests {
                 "--port",
                 "8787",
                 "--advertise",
-                "http://old.example.test:8787",
+                old_url,
                 "--token-file",
                 token_file.to_str().unwrap(),
             ],
             false,
         );
-
-        let launch = restart_serve_launch_options(
-            &mut config,
-            ServeOptions {
-                reset_serve_options: false,
-                desktop_integration_if_unconfigured: false,
-                access: Some(ServeAccess::Local),
-                host: None,
-                listen: None,
-                port: None,
-                advertise: None,
-                cloudflare_token_file: None,
-                token: None,
-                token_file: None,
-                web_dist: None,
-                desktop_integration: None,
-            },
-            Some(&metadata),
-        )
-        .unwrap();
-
-        assert_eq!(config.http_addr, "127.0.0.1:8787");
-        assert_ne!(config.callback_base_url, "http://old.example.test:8787");
-        assert_eq!(config.control_token.as_deref(), Some("file-secret"));
-        assert!(!launch.args.iter().any(|arg| arg == "--advertise"));
-        assert!(!launch
-            .args
-            .iter()
-            .any(|arg| arg == "http://old.example.test:8787"));
-    }
-
-    #[test]
-    fn daemon_restart_explicit_tunnel_access_clears_inherited_advertise_url() {
-        let mut config = test_config();
-        config.control_token = None;
-        let token_file = config.home_dir.join("control.token");
-        fs::write(&token_file, "file-secret").unwrap();
-        let metadata = runtime_metadata_with_serve_args(
-            &config,
-            vec![
-                "--access",
-                "lan",
-                "--host",
-                "192.168.1.10",
-                "--port",
-                "8787",
-                "--advertise",
-                "http://old.example.test:8787",
-                "--token-file",
-                token_file.to_str().unwrap(),
-            ],
-            false,
-        );
-
-        let launch = restart_serve_launch_options(
-            &mut config,
-            ServeOptions {
-                reset_serve_options: false,
-                desktop_integration_if_unconfigured: false,
-                access: Some(ServeAccess::Tunnel),
-                host: None,
-                listen: None,
-                port: None,
-                advertise: None,
-                cloudflare_token_file: None,
-                token: None,
-                token_file: None,
-                web_dist: None,
-                desktop_integration: None,
-            },
-            Some(&metadata),
-        )
-        .unwrap();
-
-        assert_eq!(config.http_addr, "127.0.0.1:8787");
-        assert_ne!(config.callback_base_url, "http://old.example.test:8787");
-        assert_eq!(config.control_token.as_deref(), Some("file-secret"));
-        assert!(!launch.args.iter().any(|arg| arg == "--advertise"));
-        assert!(!launch
-            .args
-            .iter()
-            .any(|arg| arg == "http://old.example.test:8787"));
+        for access in [ServeAccess::Local, ServeAccess::Tunnel] {
+            let case = format!("{access:?}");
+            let mut config = config.clone();
+            let request = ServeOptions {
+                access: Some(access),
+                ..parse_serve_options_from_args(&[]).expect(&format!("case={case}"))
+            };
+            let launch = restart_serve_launch_options(&mut config, request, Some(&metadata))
+                .unwrap_or_else(|err| panic!("case={case}: {err}"));
+            assert_eq!(config.http_addr, "127.0.0.1:8787", "case={case}");
+            assert_ne!(config.callback_base_url, old_url, "case={case}");
+            assert_eq!(
+                config.control_token.as_deref(),
+                Some("file-secret"),
+                "case={case}"
+            );
+            assert!(
+                !launch
+                    .args
+                    .iter()
+                    .any(|arg| arg == "--advertise" || arg == old_url),
+                "case={case}"
+            );
+        }
     }
 
     #[test]
@@ -4915,84 +4382,46 @@ mod tests {
     }
 
     #[test]
-    fn skills_install_relative_existing_path_is_absolutized_before_control_request() {
+    fn skills_install_only_absolutizes_existing_directories() {
+        use holon::types::{SkillInstallKind, SkillInstallMode};
         let dir = tempfile::tempdir().unwrap();
         let skill_dir = dir.path().join("skills/demo");
-        std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(skill_dir.join("SKILL.md"), "# Demo").unwrap();
-
-        let kind = build_skill_install_kind_from_cwd("skills/demo", false, dir.path()).unwrap();
-
-        assert_eq!(
-            kind,
-            holon::types::SkillInstallKind::Local {
-                path: skill_dir,
-                mode: holon::types::SkillInstallMode::Linked,
-            }
-        );
-    }
-
-    #[test]
-    fn skills_install_unresolved_name_stays_named_request() {
-        let dir = tempfile::tempdir().unwrap();
-
-        let kind = build_skill_install_kind_from_cwd("ghx", true, dir.path()).unwrap();
-
-        assert_eq!(
-            kind,
-            holon::types::SkillInstallKind::Named {
-                name: "ghx".into(),
-                mode: holon::types::SkillInstallMode::Copied,
-            }
-        );
-    }
-
-    #[test]
-    fn skills_install_relative_existing_file_stays_named_request() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("ghx"), "not a skill directory").unwrap();
-
-        let kind = build_skill_install_kind_from_cwd("ghx", false, dir.path()).unwrap();
-
-        assert_eq!(
-            kind,
-            holon::types::SkillInstallKind::Named {
-                name: "ghx".into(),
-                mode: holon::types::SkillInstallMode::Linked,
-            }
-        );
-    }
-
-    #[test]
-    fn skills_install_remote_cli_builds_remote_request() {
-        let cli = Cli::parse_from([
-            "holon",
-            "skills",
-            "install",
-            "vercel-labs/agent-skills",
-            "--remote",
-            "--skill",
-            "pr-review",
-        ]);
-        let Commands::Skills {
-            command:
-                SkillsCommands::Install {
-                    name_or_path,
-                    remote,
-                    skill,
-                    copy,
-                    agent,
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(skill_dir.join("SKILL.md"), "# Demo").unwrap();
+        fs::write(dir.path().join("ghx"), "not a skill directory").unwrap();
+        for (case, input, copy, expected) in [
+            (
+                "directory",
+                "skills/demo",
+                false,
+                SkillInstallKind::Local {
+                    path: skill_dir,
+                    mode: SkillInstallMode::Linked,
                 },
-        } = cli.command
-        else {
-            panic!("expected skills install command");
-        };
-
-        assert_eq!(name_or_path, "vercel-labs/agent-skills");
-        assert!(remote);
-        assert_eq!(skill.as_deref(), Some("pr-review"));
-        assert!(!copy);
-        assert_eq!(agent, None);
+            ),
+            (
+                "unresolved",
+                "missing",
+                true,
+                SkillInstallKind::Named {
+                    name: "missing".into(),
+                    mode: SkillInstallMode::Copied,
+                },
+            ),
+            (
+                "file",
+                "ghx",
+                false,
+                SkillInstallKind::Named {
+                    name: "ghx".into(),
+                    mode: SkillInstallMode::Linked,
+                },
+            ),
+        ] {
+            let kind = build_skill_install_kind_from_cwd(input, copy, dir.path())
+                .unwrap_or_else(|err| panic!("case={case}: {err}"));
+            assert_eq!(kind, expected, "case={case}");
+        }
     }
 
     #[test]

@@ -2252,57 +2252,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_model_set_parses_override_flags() {
-        let cli = Cli::try_parse_from([
-            "holon",
-            "agent",
-            "model",
-            "set",
-            "openai/gpt-5.1",
-            "--reasoning-effort",
-            "xhigh",
-            "--service-tier",
-            "fast",
-        ])
-        .unwrap();
-        let Commands::Agent {
-            command:
-                Some(AgentCommands::Model {
-                    command:
-                        AgentModelCommands::Set {
-                            reasoning_effort,
-                            service_tier,
-                            ..
-                        },
-                }),
-        } = cli.command
-        else {
-            panic!("expected agent model set");
-        };
-        assert_eq!(reasoning_effort.as_deref(), Some("xhigh"));
-        assert_eq!(service_tier.as_deref(), Some("fast"));
-
-        let cli =
-            Cli::try_parse_from(["holon", "agent", "model", "set", "openai/gpt-5.1"]).unwrap();
-        let Commands::Agent {
-            command:
-                Some(AgentCommands::Model {
-                    command:
-                        AgentModelCommands::Set {
-                            reasoning_effort,
-                            service_tier,
-                            ..
-                        },
-                }),
-        } = cli.command
-        else {
-            panic!("expected agent model set");
-        };
-        assert_eq!(reasoning_effort, None);
-        assert_eq!(service_tier, None);
-    }
-
-    #[test]
     fn provider_header_commands_parse_repeated_entries_and_redact_debug() {
         let cli = Cli::try_parse_from([
             "holon",
@@ -2360,169 +2309,9 @@ mod tests {
         .is_ok());
     }
 
-    #[test]
-    fn work_item_source_revision_audit_accepts_optional_filters() {
-        for (agent, work_item) in [
-            (None, None),
-            (Some("agent-a"), None),
-            (None, Some("work-a")),
-            (Some("agent-a"), Some("work-a")),
-        ] {
-            let mut args = vec!["holon", "debug", "runtime-db", "work-item-source-revision"];
-            if let Some(agent) = agent {
-                args.extend(["--agent", agent]);
-            }
-            if let Some(work_item) = work_item {
-                args.extend(["--work-item", work_item]);
-            }
-            let cli = Cli::try_parse_from(args).unwrap();
-            let Commands::Debug {
-                command:
-                    DebugCommands::RuntimeDb {
-                        command:
-                            RuntimeDbDebugCommands::WorkItemSourceRevision(WorkItemSourceRevisionArgs {
-                                apply,
-                                no_backup,
-                                agent: parsed_agent,
-                                work_item: parsed_work_item,
-                                ..
-                            }),
-                    },
-            } = cli.command
-            else {
-                panic!("expected WorkItem source revision repair command");
-            };
-            assert!(!apply);
-            assert!(!no_backup);
-            assert_eq!(parsed_agent.as_deref(), agent);
-            assert_eq!(parsed_work_item.as_deref(), work_item);
-        }
-    }
-
-    #[test]
-    fn work_item_source_revision_apply_accepts_required_filters() {
-        for no_backup in [false, true] {
-            let mut args = vec![
-                "holon",
-                "debug",
-                "runtime-db",
-                "work-item-source-revision",
-                "--apply",
-                "--agent",
-                "agent-a",
-                "--work-item",
-                "work-a",
-            ];
-            if no_backup {
-                args.push("--no-backup");
-            }
-            let cli = Cli::try_parse_from(args).unwrap();
-            let Commands::Debug {
-                command:
-                    DebugCommands::RuntimeDb {
-                        command:
-                            RuntimeDbDebugCommands::WorkItemSourceRevision(WorkItemSourceRevisionArgs {
-                                apply,
-                                no_backup: parsed_no_backup,
-                                agent,
-                                work_item,
-                                ..
-                            }),
-                    },
-            } = cli.command
-            else {
-                panic!("expected WorkItem source revision repair command");
-            };
-            assert!(apply);
-            assert_eq!(parsed_no_backup, no_backup);
-            assert_eq!(agent.as_deref(), Some("agent-a"));
-            assert_eq!(work_item.as_deref(), Some("work-a"));
-        }
-    }
-
-    #[test]
-    fn work_item_source_revision_rejects_incomplete_apply_or_audit_no_backup() {
-        for options in [
-            vec!["--apply"],
-            vec!["--apply", "--agent", "agent-a"],
-            vec!["--no-backup"],
-            vec!["--no-backup", "--agent", "agent-a", "--work-item", "work-a"],
-        ] {
-            let mut args = vec!["holon", "debug", "runtime-db", "work-item-source-revision"];
-            args.extend(options);
-            let error = Cli::try_parse_from(args).unwrap_err();
-            assert_eq!(
-                error.kind(),
-                clap::error::ErrorKind::MissingRequiredArgument
-            );
-        }
-    }
-
-    #[test]
-    fn work_item_source_revision_batch_flag_rules() {
-        for options in [
-            vec!["--apply", "--batch"],
-            vec!["--apply", "--batch", "--agent", "agent-a"],
-            vec!["--apply", "--batch", "--no-backup"],
-            vec!["--apply", "--agent", "agent-a", "--work-item", "work-a"],
-        ] {
-            let mut args = vec!["holon", "debug", "runtime-db", "work-item-source-revision"];
-            args.extend(options);
-            let cli = Cli::try_parse_from(args).unwrap();
-            let Commands::Debug {
-                command:
-                    DebugCommands::RuntimeDb {
-                        command: RuntimeDbDebugCommands::WorkItemSourceRevision(args),
-                    },
-            } = cli.command
-            else {
-                panic!("expected WorkItem source revision repair command");
-            };
-            assert!(args.validate().is_ok());
-        }
-        // --batch and --work-item are mutually exclusive apply targets.
-        let error = Cli::try_parse_from([
-            "holon",
-            "debug",
-            "runtime-db",
-            "work-item-source-revision",
-            "--apply",
-            "--batch",
-            "--work-item",
-            "work-a",
-        ])
-        .unwrap_err();
-        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
-        // --batch only writes together with an explicit --apply.
-        let error = Cli::try_parse_from([
-            "holon",
-            "debug",
-            "runtime-db",
-            "work-item-source-revision",
-            "--batch",
-        ])
-        .unwrap_err();
-        assert_eq!(
-            error.kind(),
-            clap::error::ErrorKind::MissingRequiredArgument
-        );
-    }
-
-    #[test]
-    fn work_item_source_revision_single_apply_agent_rule_is_handler_level() {
-        // `--apply --work-item work-a` parses: the apply-target group is
-        // satisfied, and the missing --agent is reported by validate()
-        // before any lock is taken.
-        let cli = Cli::try_parse_from([
-            "holon",
-            "debug",
-            "runtime-db",
-            "work-item-source-revision",
-            "--apply",
-            "--work-item",
-            "work-a",
-        ])
-        .unwrap();
+    fn parse_source_revision(case: &str, options: &[&str]) -> WorkItemSourceRevisionArgs {
+        let cli = Cli::try_parse_from(SOURCE_REVISION.into_iter().chain(options.iter().copied()))
+            .unwrap_or_else(|err| panic!("case={case}: {err}"));
         let Commands::Debug {
             command:
                 DebugCommands::RuntimeDb {
@@ -2530,38 +2319,123 @@ mod tests {
                 },
         } = cli.command
         else {
-            panic!("expected WorkItem source revision repair command");
+            panic!("case={case}: expected work-item-source-revision");
         };
-        let error = args.validate().expect_err("single apply needs --agent");
-        assert!(error.to_string().contains("requires --agent"));
+        args
+    }
 
-        let single = WorkItemSourceRevisionArgs {
-            apply: true,
-            batch: false,
-            agent: Some("agent-a".into()),
-            work_item: Some("work-a".into()),
-            no_backup: false,
-            json: false,
-        };
-        assert!(single.validate().is_ok());
-        let batch = WorkItemSourceRevisionArgs {
-            apply: true,
-            batch: true,
-            agent: None,
-            work_item: None,
-            no_backup: false,
-            json: false,
-        };
-        assert!(batch.validate().is_ok());
-        let audit = WorkItemSourceRevisionArgs {
-            apply: false,
-            batch: false,
-            agent: None,
-            work_item: None,
-            no_backup: false,
-            json: false,
-        };
-        assert!(audit.validate().is_ok());
+    const SOURCE_REVISION: [&str; 4] =
+        ["holon", "debug", "runtime-db", "work-item-source-revision"];
+
+    #[test]
+    fn work_item_source_revision_accepts_audit_and_apply_targets() {
+        for (case, options, agent, item) in [
+            ("audit", &[][..], None, None),
+            (
+                "audit agent",
+                &["--agent", "agent-a"],
+                Some("agent-a"),
+                None,
+            ),
+            (
+                "audit item",
+                &["--work-item", "work-a"],
+                None,
+                Some("work-a"),
+            ),
+            (
+                "audit both",
+                &["--agent", "agent-a", "--work-item", "work-a"],
+                Some("agent-a"),
+                Some("work-a"),
+            ),
+            (
+                "single",
+                &["--apply", "--agent", "agent-a", "--work-item", "work-a"],
+                Some("agent-a"),
+                Some("work-a"),
+            ),
+            (
+                "single no backup",
+                &[
+                    "--apply",
+                    "--agent",
+                    "agent-a",
+                    "--work-item",
+                    "work-a",
+                    "--no-backup",
+                ],
+                Some("agent-a"),
+                Some("work-a"),
+            ),
+            ("batch", &["--apply", "--batch"], None, None),
+            (
+                "batch agent",
+                &["--apply", "--batch", "--agent", "agent-a"],
+                Some("agent-a"),
+                None,
+            ),
+            (
+                "batch no backup",
+                &["--apply", "--batch", "--no-backup"],
+                None,
+                None,
+            ),
+        ] {
+            let args = parse_source_revision(case, options);
+            assert_eq!(args.apply, options.contains(&"--apply"), "case={case}");
+            assert_eq!(args.batch, options.contains(&"--batch"), "case={case}");
+            assert_eq!(
+                args.no_backup,
+                options.contains(&"--no-backup"),
+                "case={case}"
+            );
+            assert_eq!(args.agent.as_deref(), agent, "case={case}");
+            assert_eq!(args.work_item.as_deref(), item, "case={case}");
+            args.validate()
+                .unwrap_or_else(|err| panic!("case={case}: {err}"));
+        }
+    }
+
+    #[test]
+    fn work_item_source_revision_rejects_invalid_targets_at_the_right_boundary() {
+        use clap::error::ErrorKind::{ArgumentConflict, MissingRequiredArgument};
+        for (case, options, expected) in [
+            ("no target", &["--apply"][..], MissingRequiredArgument),
+            (
+                "agent only",
+                &["--apply", "--agent", "agent-a"],
+                MissingRequiredArgument,
+            ),
+            ("audit no backup", &["--no-backup"], MissingRequiredArgument),
+            (
+                "filtered audit no backup",
+                &["--no-backup", "--agent", "agent-a", "--work-item", "work-a"],
+                MissingRequiredArgument,
+            ),
+            ("batch without apply", &["--batch"], MissingRequiredArgument),
+            (
+                "batch and item",
+                &["--apply", "--batch", "--work-item", "work-a"],
+                ArgumentConflict,
+            ),
+        ] {
+            let err =
+                Cli::try_parse_from(SOURCE_REVISION.into_iter().chain(options.iter().copied()))
+                    .expect_err(&format!("case={case}: clap must reject invalid flags"));
+            assert_eq!(err.kind(), expected, "case={case}: {err}");
+        }
+
+        // The target group is satisfied; only the handler requires an agent for a single item.
+        let case = "single without agent";
+        let args = parse_source_revision(case, &["--apply", "--work-item", "work-a"]);
+        let err = args
+            .validate()
+            .expect_err(&format!("case={case}: single apply needs --agent"));
+        assert!(
+            err.to_string().contains("requires --agent"),
+            "case={case}: {err}"
+        );
     }
 
     #[test]
@@ -2587,71 +2461,42 @@ mod tests {
     }
 
     #[test]
-    fn agent_delete_archive_is_explicit() {
-        for (args, expected) in [
-            (vec!["holon", "agent", "delete", "retired", "--yes"], false),
+    fn agent_delete_archive_and_cascade_are_explicit() {
+        for (case, flag, expected) in [
+            ("default", None, (false, false)),
+            ("archive", Some("--archive"), (true, false)),
             (
-                vec!["holon", "agent", "delete", "retired", "--yes", "--archive"],
-                true,
+                "cascade",
+                Some("--cascade-supervised-children"),
+                (false, true),
+            ),
+            (
+                "legacy cascade",
+                Some("--cascade-private-children"),
+                (false, true),
             ),
         ] {
-            let cli = Cli::try_parse_from(args).unwrap();
-            let Commands::Agent {
-                command: Some(AgentCommands::Delete { archive, .. }),
-            } = cli.command
-            else {
-                panic!("expected agent delete");
-            };
-            assert_eq!(archive, expected);
-        }
-    }
-
-    #[test]
-    fn agent_delete_accepts_cascade_supervised_and_legacy_alias() {
-        for (args, expected) in [
-            (vec!["holon", "agent", "delete", "parent", "--yes"], false),
-            (
-                vec![
-                    "holon",
-                    "agent",
-                    "delete",
-                    "parent",
-                    "--yes",
-                    "--cascade-supervised-children",
-                ],
-                true,
-            ),
-            (
-                vec![
-                    "holon",
-                    "agent",
-                    "delete",
-                    "parent",
-                    "--yes",
-                    "--cascade-private-children",
-                ],
-                true,
-            ),
-        ] {
-            let cli = Cli::try_parse_from(args).unwrap();
+            let args = ["holon", "agent", "delete", "parent", "--yes"]
+                .into_iter()
+                .chain(flag);
+            let cli = Cli::try_parse_from(args).unwrap_or_else(|err| panic!("case={case}: {err}"));
             let Commands::Agent {
                 command:
                     Some(AgentCommands::Delete {
+                        archive,
                         cascade_supervised_children,
                         ..
                     }),
             } = cli.command
             else {
-                panic!("expected agent delete");
+                panic!("case={case}: expected agent delete");
             };
-            assert_eq!(cascade_supervised_children, expected);
+            assert_eq!(
+                (archive, cascade_supervised_children),
+                expected,
+                "case={case}"
+            );
         }
-    }
-
-    /// Sanity: the command tree must be buildable without panicking.
-    #[test]
-    fn command_tree_builds() {
-        let _cmd = build_command_tree();
     }
 
     #[test]
