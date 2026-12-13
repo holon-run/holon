@@ -389,11 +389,12 @@ test("real parent delegation exposes a private child conversation, operator inpu
     await expect(page).toHaveURL(parentUrl);
     await expect(page.locator(".message-list")).toContainText(PARENT_BRIEF, { timeout: 30_000 });
     // After completing and going quiet, the renamed subagent folds under its root
-    // and can be inspected on demand via the Folded subagents disclosure.
-    const foldedToggle = page.locator('.agent-root-group[data-root-agent-id="default"]').getByRole("button", { name: /Folded subagents \(\d+\)/ });
+    // and can be inspected by expanding that root's subtree.
+    const defaultRoot = page.locator('.agent-root-group[data-root-agent-id="default"]');
+    const foldedToggle = defaultRoot.locator('button.agent-subtree-toggle[aria-expanded="false"]');
     await expect(foldedToggle).toBeVisible({ timeout: 30_000 });
     await foldedToggle.click();
-    await expect(page.locator(".agent-folded-row").filter({ hasText: "pr/5182:child-worker" })).toBeVisible({ timeout: 15_000 });
+    await expect(defaultRoot.locator(".agent-folded-row").filter({ hasText: "pr/5182:child-worker" })).toBeVisible({ timeout: 15_000 });
     const result = await openParentTaskResult(page);
     await expect(result).toContainText(CHILD_BRIEF);
     const originalChildLink = result.getByRole("link", { name: "Open agent conversation" });
