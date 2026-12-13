@@ -525,6 +525,7 @@ async fn assert_runtime_prompt_uses_configured_user_home(
             &parent_state.id,
             &task,
             None,
+            None,
             recovered.agent_home().as_path(),
         )
         .await

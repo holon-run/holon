@@ -249,7 +249,7 @@ impl RuntimeHost {
         &self,
         agent_id: &str,
     ) -> std::result::Result<SchedulerRepairInspection, PublicAgentError> {
-        self.public_agent_identity(agent_id)?;
+        self.active_agent_identity(agent_id)?;
         let storage = self
             .agent_storage_read_only(agent_id)
             .map_err(PublicAgentError::Runtime)?;
@@ -297,7 +297,7 @@ impl RuntimeHost {
         &self,
         agent_id: &str,
     ) -> std::result::Result<String, PublicAgentError> {
-        self.public_agent_identity(agent_id)?;
+        self.active_agent_identity(agent_id)?;
         let storage = self
             .agent_storage_read_only(agent_id)
             .map_err(PublicAgentError::Runtime)?;

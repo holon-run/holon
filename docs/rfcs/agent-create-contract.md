@@ -183,21 +183,21 @@ contents, provider credentials, workspace secrets, and task trace are never
 included. A failure receipt must still be safe to log and expose to an
 authorized caller.
 
-## 7. Name contract reserved for Phase 2
+## 7. Display name contract
 
-`name` is a display identity, not an allocation key for scheduling. The Phase 2
-implementation must use one namespace per owner/runtime scope, trim surrounding
-whitespace, apply Unicode-aware case folding for uniqueness, and reject empty,
-overlong, control-character, and separator-containing values. The exact maximum
-length and allowed character vector must be implemented from the tests below,
-not inferred from UI rendering.
+`name` is a display label, not a routing or allocation key. Create and rename
+trim surrounding whitespace and reject empty values, more than 64 Unicode
+scalar values, and control characters. Separators such as `/`, `\`, and `:`
+are allowed. Display names may repeat, including names on deleted identities.
 
-Create and rename use an atomic uniqueness check. A conflict returns
-`identity_conflict`; it never silently changes the requested name. Rename does
-not change `agent_id`, owner, authority, task target, or historical references.
-Names associated with `Deleting` or `Deleted` identities remain unavailable
-until the lifecycle/tombstone policy explicitly releases them; technical ids
-are never reused.
+`InvokeAgent(new_subagent)` accepts an optional display name. Without one,
+clients fall back to the Agent ID. New subagent IDs start with `subagent_`;
+existing IDs, including `tmp_child_` IDs, are unchanged.
+
+Authenticated control callers can rename any active Agent. Rename does not
+change its `agent_id`, incarnation, owner, authority, task target, or
+historical references. A declared caller is recorded for audit, not used as
+an authorization grant.
 
 ## 8. Phase 0 executable test vectors
 
@@ -219,8 +219,8 @@ transport adapters:
 | bootstrap failure | failure after core commit | successful create result identifies the active Agent as `degraded`; explicit repair retries incomplete steps |
 | repair replay | repeat or concurrent repair | successful steps are skipped and initial message is enqueued at most once |
 | repair conflict | user changed managed file/workspace/model before repair | degraded conflict; user state is not overwritten |
-| name normalization | equivalent normalized names in one namespace | First succeeds, second is `identity_conflict` |
-| tombstone name | name belongs to deleted/tombstoned identity | Conflict; no silent reuse |
+| name normalization | equivalent normalized display names | Both succeed; Agent IDs remain distinct |
+| tombstone name | name belongs to deleted/tombstoned identity | Display name is reusable; the tombstone is unchanged |
 
 These vectors are contract tests, not permission to add storage or endpoint
 behavior in Phase 0.

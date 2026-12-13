@@ -346,6 +346,7 @@ impl RuntimeHostBridge {
         authority_class: AuthorityClass,
         worktree: bool,
         template: Option<String>,
+        name: Option<String>,
         model_resolution: AgentModelResolution,
     ) -> Result<ChildTaskSpawn> {
         #[cfg(test)]
@@ -360,6 +361,7 @@ impl RuntimeHostBridge {
                 authority_class,
                 worktree,
                 template,
+                name,
                 model_resolution,
             )
             .await

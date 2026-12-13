@@ -10266,26 +10266,42 @@ CREATE TABLE storage_domains (
     }
 
     #[test]
-    fn agent_projection_snapshot_rows_absent_for_inaccessible_identities() -> Result<()> {
+    fn agent_projection_snapshot_rows_include_only_active_identities() -> Result<()> {
         let (_temp_dir, db_path, lock_path) = temp_paths()?;
         let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
         db.agent_identities().upsert(&agent_identity("member", 0))?;
-        let mut private = agent_identity("child-private", 0);
-        private.visibility = AgentVisibility::Private;
-        db.agent_identities().upsert(&private)?;
-        let mut deleted = agent_identity("member-deleted", 0);
-        deleted.status = AgentRegistryStatus::Deleted;
-        db.agent_identities().upsert(&deleted)?;
+        db.agent_identities().upsert(&AgentIdentityRecord::new(
+            "child-private",
+            AgentKind::Child,
+            AgentVisibility::Private,
+            AgentOwnership::ParentSupervised,
+            AgentProfilePreset::PrivateChild,
+            Some("member".into()),
+            None,
+        ))?;
+        for (agent_id, status) in [
+            ("member-deleting", AgentRegistryStatus::Deleting),
+            ("member-deleted", AgentRegistryStatus::Deleted),
+        ] {
+            let mut identity = agent_identity(agent_id, 0);
+            identity.status = status;
+            db.agent_identities().upsert(&identity)?;
+        }
 
-        for agent_id in ["child-private", "member-deleted", "never-existed"] {
+        for agent_id in ["member", "child-private"] {
+            let snapshot = db.agent_projection_snapshot_rows(agent_id)?;
+            assert_eq!(
+                snapshot.row.as_ref().map(|row| row.agent_id.as_str()),
+                Some(agent_id)
+            );
+        }
+        for agent_id in ["member-deleting", "member-deleted", "never-existed"] {
             let snapshot = db.agent_projection_snapshot_rows(agent_id)?;
             assert!(
                 snapshot.row.is_none(),
                 "{agent_id} must not assemble projection anchors"
             );
         }
-        // Metadata stays readable only for real members.
-        assert!(db.agent_projection_snapshot_rows("member")?.row.is_some());
         Ok(())
     }
 

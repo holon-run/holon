@@ -220,6 +220,7 @@ impl Fixture {
                     &scope.agent_id,
                     &task,
                     None,
+                    None,
                     &host.agent_data_dir(&scope.agent_id),
                 )
                 .await?;

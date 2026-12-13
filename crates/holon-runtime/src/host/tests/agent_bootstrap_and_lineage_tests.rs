@@ -1378,7 +1378,7 @@ async fn child_runtime_reconfigures_provider_when_inheriting_model_override() {
     let parent_agent_home = host.agent_data_dir(&parent_state.id);
     let task = test_child_supervision_task(&parent_state.id, "task-1");
     let child_identity = host
-        .create_child_identity(&parent_state.id, &task, None, &parent_agent_home)
+        .create_child_identity(&parent_state.id, &task, None, None, &parent_agent_home)
         .await
         .unwrap();
     let relations = host
@@ -1455,7 +1455,7 @@ async fn child_identity_template_resolves_parent_agent_template_catalog() {
 
     let task = test_child_supervision_task(&parent_state.id, "task-1");
     let child_identity = host
-        .create_child_identity(&parent_state.id, &task, Some("worker"), &parent_agent_home)
+        .create_child_identity(&parent_state.id, &task, Some("worker"), None, &parent_agent_home)
         .await
         .unwrap();
     let child_home = host.agent_data_dir(&child_identity.agent_id);

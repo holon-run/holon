@@ -10,6 +10,7 @@ impl RuntimeHost {
         authority_class: AuthorityClass,
         worktree: bool,
         template: Option<String>,
+        name: Option<String>,
         model_resolution: AgentModelResolution,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<ChildTaskSpawn>> + Send + 'a>>
     {
@@ -22,6 +23,7 @@ impl RuntimeHost {
             authority_class,
             worktree,
             template,
+            name,
             model_resolution,
             None,
         ))
@@ -35,6 +37,7 @@ impl RuntimeHost {
         authority_class: AuthorityClass,
         worktree: bool,
         template: Option<String>,
+        name: Option<String>,
         model_resolution: AgentModelResolution,
         original_source: Option<&crate::runtime::OriginalChildTaskProducer>,
     ) -> Result<ChildTaskSpawn> {
@@ -45,6 +48,7 @@ impl RuntimeHost {
                 &parent_state.id,
                 task,
                 template.as_deref(),
+                name.as_deref(),
                 &parent_agent_home,
             )
             .await?;

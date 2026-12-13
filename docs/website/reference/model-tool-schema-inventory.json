@@ -1646,7 +1646,7 @@
                 },
                 "can_rename": {
                   "default": false,
-                  "description": "True when this identity satisfies the backend rename guard (public\n and self-owned). UI surfaces use this to\n show the rename entry point; the rename endpoint stays authoritative.",
+                  "description": "True for an active Agent. The rename endpoint still checks control authorization.",
                   "type": "boolean"
                 },
                 "delegated_from_task_id": {
@@ -2228,7 +2228,7 @@
       "stability": "stable"
     },
     {
-      "description": "Invoke an agent asynchronously and return its `agent_id`, whether this request\ncreated it, and a `TaskHandle`. `target` is a strict discriminated union: use\n`kind=existing_agent` with `agent_id` and optional `reply_timeout_ms`, or `kind=new_subagent` with optional\n`template`, `workspace_mode`, and `model`. `initial_message` is required.\n\nFor `existing_agent`, the handle waits for the first later durable message from\nthat agent, or a runtime-derived final brief strictly bound to this request.\nExplicit messages remain preferred; concurrent waits may observe the same\nexplicit message. Neither channel proves business completion. The target is\nnever reconfigured or reparented. `target.reply_timeout_ms` defaults to 1800000\n(30 minutes); 0 means unlimited. The deadline survives restart. Expiry fails\nonly the wait with `reply_timeout`, without stopping the agent or resending work.\n\nFor `new_subagent`, the handle remains a result-bearing supervised child task.\nCaller provenance and authority are bound by the current runtime context and\ncannot be supplied in the request.\n\nA newly invoked reusable subagent is retained after its invocation completes.\nThe current supervising parent owns cleanup: reuse it while needed, then call\n`DeleteAgent` with the current identity incarnation. Creation requires no TTL.\n",
+      "description": "Invoke an agent asynchronously and return its `agent_id`, whether this request\ncreated it, and a `TaskHandle`. `target` is a strict discriminated union: use\n`kind=existing_agent` with `agent_id` and optional `reply_timeout_ms`, or `kind=new_subagent` with optional\n`template`, `name`, `workspace_mode`, and `model`. `initial_message` is\nrequired.\n\nFor `existing_agent`, the handle waits for the first later durable message from\nthat agent, or a runtime-derived final brief strictly bound to this request.\nExplicit messages remain preferred; concurrent waits may observe the same\nexplicit message. Neither channel proves business completion. The target is\nnever reconfigured or reparented. `target.reply_timeout_ms` defaults to 1800000\n(30 minutes); 0 means unlimited. The deadline survives restart. Expiry fails\nonly the wait with `reply_timeout`, without stopping the agent or resending work.\n\nFor `new_subagent`, the handle remains a result-bearing supervised child task.\nCaller provenance and authority are bound by the current runtime context and\ncannot be supplied in the request.\n`target.name` is an optional display label. Use a short, descriptive name\nfor a child that will be reused, such as `PR #5160 · wait-fence`. After\ntrimming, the name must contain 1–64 characters and no control characters.\nOmitting it keeps the generated `agent_id` as the display fallback.\n\nA newly invoked reusable subagent is retained after its invocation completes.\nThe current supervising parent owns cleanup: reuse it while needed, then call\n`DeleteAgent` with the current identity incarnation. Creation requires no TTL.\n",
       "family": "agent_creation",
       "freeform_grammar": null,
       "input_schema": {
@@ -2345,6 +2345,13 @@
                     ],
                     "type": [
                       "object",
+                      "null"
+                    ]
+                  },
+                  "name": {
+                    "description": "Optional display name for the new subagent, validated by the\n agent name rules; omitted keeps the generated identity unnamed.",
+                    "type": [
+                      "string",
                       "null"
                     ]
                   },

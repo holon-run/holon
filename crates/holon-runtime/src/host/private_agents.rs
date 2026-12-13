@@ -211,9 +211,10 @@ impl RuntimeHost {
         parent_agent_id: &str,
         task: &TaskRecord,
         template: Option<&str>,
+        name: Option<&str>,
         catalog_agent_home: &Path,
     ) -> Result<AgentIdentityRecord> {
-        let child_agent_id = ids::runtime_id(TEMP_CHILD_AGENT_PREFIX.trim_end_matches('_'));
+        let child_agent_id = ids::runtime_id(SUBAGENT_AGENT_PREFIX.trim_end_matches('_'));
         self.validate_agent_id(&child_agent_id)?;
         let config = self.config();
         let template_home = config
@@ -245,6 +246,7 @@ impl RuntimeHost {
             Some(task.id.clone()),
         )
         .with_lineage_parent_agent_id(Some(parent_agent_id.to_string()));
+        record.name = name.map(normalize_agent_name).transpose()?;
         record.durability = Some(AgentDurability::Ephemeral);
         let relations = supervised_creation_records(
             &record,

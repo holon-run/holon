@@ -956,7 +956,6 @@ fn component_schemas() -> Map<String, Value> {
         "TaskStopRequest",
         "CreateWorkItemRequest",
         "CreateAgentRequest",
-        "RenameAgentRequest",
         "AttachWorkspaceRequest",
         "DetachWorkspaceRequest",
         "SetAgentModelRequest",
@@ -980,6 +979,10 @@ fn component_schemas() -> Map<String, Value> {
     ] {
         schemas.insert(name.into(), request_schema.clone());
     }
+    schemas.insert(
+        "RenameAgentRequest".into(),
+        component_schema::<holon_client::wire::RenameAgentRequest>(),
+    );
     schemas.insert("ExitWorkspaceRequest".into(), json!({
         "type": "object",
         "properties": {

@@ -18,8 +18,11 @@ describe("validateAgentDisplayName", () => {
     expect(validateAgentDisplayName("a".repeat(65))).toBe("tooLong");
   });
 
-  it("rejects path separators and control characters", () => {
-    for (const value of ["a/b", "a\\b", "a:b", "a\nb", "a\u0000b", "a\u007fb", "a\u0085b"]) {
+  it("accepts branch/PR-like separators and rejects control characters", () => {
+    for (const value of ["feat/pr-5160", "fix(runtime): wait fence", "a\\b"]) {
+      expect(validateAgentDisplayName(value)).toBeUndefined();
+    }
+    for (const value of ["a\nb", "a\u0000b", "a\u007fb", "a\u0085b"]) {
       expect(validateAgentDisplayName(value)).toBe("invalidChars");
     }
   });

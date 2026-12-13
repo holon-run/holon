@@ -430,7 +430,7 @@ export interface paths {
         };
         /**
          * Agent projection snapshot
-         * @description Per-Agent canonical projection snapshot (RFC: observer sync): compact current state plus revision anchors at one committed consistency boundary. snapshot_through_seq equals the committed per-Agent event head of the same view; clients replay only event_seq greater than it. Served only while the agents.projection-snapshot.v1 capability is advertised; route registration alone is never sufficient.
+         * @description Per-Agent canonical projection snapshot for an active Agent, including subagents (RFC: observer sync): compact current state plus revision anchors at one committed consistency boundary. snapshot_through_seq equals the committed per-Agent event head of the same view; clients replay only event_seq greater than it. Served only while the agents.projection-snapshot.v1 capability is advertised; route registration alone is never sufficient.
          */
         get: operations["agentProjectionSnapshot"];
         put?: never;
@@ -1474,7 +1474,7 @@ export interface paths {
         };
         /**
          * Agent detail
-         * @description Return the canonical Agent identity, lifecycle, profile, and deletion detail.
+         * @description Return the canonical Agent identity, lifecycle, profile, and deletion detail. Active subagents are addressable by ID even when omitted from the roster.
          */
         get: operations["agentDetail"];
         put?: never;
@@ -1848,7 +1848,7 @@ export interface paths {
         head?: never;
         /**
          * Rename agent
-         * @description Update the public display name without changing the technical agent identity or lifecycle target.
+         * @description Update the display name of an active Agent, including a subagent, without changing its ID or incarnation. Display names need not be unique. A declared caller is an audit trace, not an authorization grant.
          */
         patch: operations["renameAgent"];
         trace?: never;
@@ -3885,9 +3885,7 @@ export interface components {
             identity: {
                 agent_id: string;
                 /**
-                 * @description True when this identity satisfies the backend rename guard (public
-                 *      and self-owned). UI surfaces use this to
-                 *      show the rename entry point; the rename endpoint stays authoritative.
+                 * @description True for an active Agent. The rename endpoint still checks control authorization.
                  * @default false
                  */
                 can_rename: boolean;
@@ -3976,9 +3974,7 @@ export interface components {
             identity: {
                 agent_id: string;
                 /**
-                 * @description True when this identity satisfies the backend rename guard (public
-                 *      and self-owned). UI surfaces use this to
-                 *      show the rename entry point; the rename endpoint stays authoritative.
+                 * @description True for an active Agent. The rename endpoint still checks control authorization.
                  * @default false
                  */
                 can_rename: boolean;
@@ -4061,9 +4057,7 @@ export interface components {
             identity: {
                 agent_id: string;
                 /**
-                 * @description True when this identity satisfies the backend rename guard (public
-                 *      and self-owned). UI surfaces use this to
-                 *      show the rename entry point; the rename endpoint stays authoritative.
+                 * @description True for an active Agent. The rename endpoint still checks control authorization.
                  * @default false
                  */
                 can_rename: boolean;
@@ -4390,9 +4384,7 @@ export interface components {
             identity: {
                 agent_id: string;
                 /**
-                 * @description True when this identity satisfies the backend rename guard (public
-                 *      and self-owned). UI surfaces use this to
-                 *      show the rename entry point; the rename endpoint stays authoritative.
+                 * @description True for an active Agent. The rename endpoint still checks control authorization.
                  * @default false
                  */
                 can_rename: boolean;
@@ -4442,9 +4434,7 @@ export interface components {
         AgentIdentityView: {
             agent_id: string;
             /**
-             * @description True when this identity satisfies the backend rename guard (public
-             *      and self-owned). UI surfaces use this to
-             *      show the rename entry point; the rename endpoint stays authoritative.
+             * @description True for an active Agent. The rename endpoint still checks control authorization.
              * @default false
              */
             can_rename: boolean;
@@ -4615,9 +4605,7 @@ export interface components {
                     identity: {
                         agent_id: string;
                         /**
-                         * @description True when this identity satisfies the backend rename guard (public
-                         *      and self-owned). UI surfaces use this to
-                         *      show the rename entry point; the rename endpoint stays authoritative.
+                         * @description True for an active Agent. The rename endpoint still checks control authorization.
                          * @default false
                          */
                         can_rename: boolean;
@@ -4874,9 +4862,7 @@ export interface components {
                 identity: {
                     agent_id: string;
                     /**
-                     * @description True when this identity satisfies the backend rename guard (public
-                     *      and self-owned). UI surfaces use this to
-                     *      show the rename entry point; the rename endpoint stays authoritative.
+                     * @description True for an active Agent. The rename endpoint still checks control authorization.
                      * @default false
                      */
                     can_rename: boolean;
@@ -5216,9 +5202,7 @@ export interface components {
                 identity: {
                     agent_id: string;
                     /**
-                     * @description True when this identity satisfies the backend rename guard (public
-                     *      and self-owned). UI surfaces use this to
-                     *      show the rename entry point; the rename endpoint stays authoritative.
+                     * @description True for an active Agent. The rename endpoint still checks control authorization.
                      * @default false
                      */
                     can_rename: boolean;
@@ -5449,9 +5433,7 @@ export interface components {
                     identity: {
                         agent_id: string;
                         /**
-                         * @description True when this identity satisfies the backend rename guard (public
-                         *      and self-owned). UI surfaces use this to
-                         *      show the rename entry point; the rename endpoint stays authoritative.
+                         * @description True for an active Agent. The rename endpoint still checks control authorization.
                          * @default false
                          */
                         can_rename: boolean;
@@ -9540,9 +9522,10 @@ export interface components {
         RemoveTemplateRequest: {
             [key: string]: unknown;
         };
-        /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
+        /** RenameAgentRequest */
         RenameAgentRequest: {
-            [key: string]: unknown;
+            /** @description Display name: after trimming, 1–64 Unicode scalar values and no control characters. */
+            name: string;
         };
         /** RepairWorkspaceRequest */
         RepairWorkspaceRequest: {

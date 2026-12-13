@@ -1,7 +1,8 @@
 Invoke an agent asynchronously and return its `agent_id`, whether this request
 created it, and a `TaskHandle`. `target` is a strict discriminated union: use
 `kind=existing_agent` with `agent_id` and optional `reply_timeout_ms`, or `kind=new_subagent` with optional
-`template`, `workspace_mode`, and `model`. `initial_message` is required.
+`template`, `name`, `workspace_mode`, and `model`. `initial_message` is
+required.
 
 For `existing_agent`, the handle waits for the first later durable message from
 that agent, or a runtime-derived final brief strictly bound to this request.
@@ -14,6 +15,10 @@ only the wait with `reply_timeout`, without stopping the agent or resending work
 For `new_subagent`, the handle remains a result-bearing supervised child task.
 Caller provenance and authority are bound by the current runtime context and
 cannot be supplied in the request.
+`target.name` is an optional display label. Use a short, descriptive name
+for a child that will be reused, such as `PR #5160 · wait-fence`. After
+trimming, the name must contain 1–64 characters and no control characters.
+Omitting it keeps the generated `agent_id` as the display fallback.
 
 A newly invoked reusable subagent is retained after its invocation completes.
 The current supervising parent owns cleanup: reuse it while needed, then call

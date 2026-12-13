@@ -229,6 +229,7 @@ async fn supervised_child_worktree_cleanup_survives_task_completion_and_reload()
         .invoke(crate::types::InvokeAgentRequest {
             target: crate::types::InvokeAgentTarget::NewSubagent {
                 template: None,
+                name: None,
                 workspace_mode: crate::types::ChildAgentWorkspaceMode::Inherit,
                 model_resolution: Some(model_resolution),
             },

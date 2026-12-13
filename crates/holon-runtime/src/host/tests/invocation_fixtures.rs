@@ -110,6 +110,7 @@ async fn invoke_new_subagent(
         .invoke(InvokeAgentRequest {
             target: InvokeAgentTarget::NewSubagent {
                 template,
+                name: None,
                 workspace_mode: ChildAgentWorkspaceMode::Inherit,
                 model_resolution: Some(model_resolution),
             },
