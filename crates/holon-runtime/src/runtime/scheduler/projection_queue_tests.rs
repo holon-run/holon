@@ -1,6 +1,8 @@
 use super::*;
 use crate::types::{TodoItem, TodoItemState, WorkItemPlanStatus, WorkItemState};
-use crate::work_item_scheduling::{derive_work_item_scheduling, WorkItemSchedulingFacts};
+use crate::work_item_scheduling::{
+    derive_work_item_scheduling, WorkItemSchedulingFacts, WorkItemSchedulingProjection,
+};
 use std::collections::BTreeMap;
 
 fn presence_projection(
