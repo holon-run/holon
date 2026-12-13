@@ -350,15 +350,18 @@ def timed_lib_command(command: list[str], label: str) -> list[str]:
     return command
 
 
-def lib_test_names(group: str) -> list[str]:
+def lib_test_names(group: str, *, tier: str | None = None) -> list[str]:
     """Enumerate tests in one runtime libtest group."""
+    env = lib_group_environment(group)
+    if tier is not None:
+        env["HOLON_TEST_TIER"] = tier
     completed = subprocess.run(
         timed_lib_command([*RUNTIME_LIB, "--", "--list"], f"libtest listing {group} (runtime)"),
         cwd=REPO_ROOT,
         stdout=subprocess.PIPE,
         text=True,
         check=True,
-        env=lib_group_environment(group),
+        env=env,
     )
     names: list[str] = []
     for line in completed.stdout.splitlines():
@@ -366,6 +369,27 @@ def lib_test_names(group: str) -> list[str]:
         if separator and kind == "test" and name:
             names.append(name)
     return names
+
+
+def verify_tier_lists(group: str, full: list[str], core: list[str]) -> None:
+    """Only tests in an explicitly extended module may disappear from core."""
+    validate_lib_group(full, group)
+    validate_lib_group(core, group)
+    expected = {name for name in full if "extended_tests" not in name.split("::")[:-1]}
+    missing = sorted(expected.difference(core))
+    extra = sorted(set(core) - expected)
+    if missing or extra:
+        raise ValueError(f"group {group} core mismatch: missing={missing[:10]}, extra={extra[:10]}")
+
+
+def command_verify_tiers(args: argparse.Namespace) -> None:
+    for group in args.groups:
+        full = lib_test_names(group, tier="full")
+        core = lib_test_names(group, tier="core")
+        verify_tier_lists(group, full, core)
+        print(f"group {group}: full={len(full)}, core={len(core)}")
+        for name in sorted(set(full) - set(core)):
+            print(f"  extended: {name}")
 
 
 def run_lib_shard(shard: str, test_threads: str | None = None) -> None:
@@ -597,6 +621,9 @@ def build_parser() -> argparse.ArgumentParser:
     validate.set_defaults(func=command_validate)
     task_fixtures = subparsers.add_parser("task-fixtures")
     task_fixtures.set_defaults(func=command_task_fixtures)
+    tiers = subparsers.add_parser("verify-tiers", help="compare full and core runtime test names")
+    tiers.add_argument("groups", nargs="+", choices=LIB_GROUPS)
+    tiers.set_defaults(func=command_verify_tiers)
     verify = subparsers.add_parser("verify-lib-lists")
     verify.add_argument("--baseline", type=Path, required=True)
     verify.add_argument("--directory", type=Path, required=True)

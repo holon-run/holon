@@ -143,6 +143,27 @@ class CiTestShardsTests(unittest.TestCase):
             [*ci_test_shards.RUNTIME_LIB, "--", "--list"],
         )
 
+    def test_tier_audit_allows_only_explicit_extended_modules(self):
+        core = ["runtime::tests::batch", "runtime::tests::extended_tests"]
+        full = core + ["runtime::tests::extended_tests::scale"]
+        ci_test_shards.verify_tier_lists("a", full, list(reversed(core)))
+        ci_test_shards.verify_tier_lists("a", core, core)
+        for actual in ([], core[:1], full, core * 2, core + ["runtime::unexpected"]):
+            with self.subTest(actual=actual), self.assertRaises(ValueError):
+                ci_test_shards.verify_tier_lists("a", full, actual)
+
+    def test_tier_audit_enumerates_both_modes_in_the_same_group(self):
+        outputs = [
+            mock.Mock(stdout="runtime::batch: test\nruntime::extended_tests::scale: test\n"),
+            mock.Mock(stdout="runtime::batch: test\n"),
+        ]
+        args = ci_test_shards.build_parser().parse_args(["verify-tiers", "a"])
+        with mock.patch.object(ci_test_shards.subprocess, "run", side_effect=outputs) as run:
+            args.func(args)
+        envs = [call.kwargs["env"] for call in run.call_args_list]
+        self.assertEqual([env["HOLON_TEST_TIER"] for env in envs], ["full", "core"])
+        self.assertEqual([env["HOLON_LIB_TEST_SHARD"] for env in envs], ["a", "a"])
+
     def test_compile_groups_cover_each_group_once(self):
         groups = [g for job in ci_test_shards.LIB_SHARDS
                   for g in ci_test_shards.LIB_COMPILE_GROUPS[job]]

@@ -1,6 +1,6 @@
 # Rust 核心测试分层提案
 
-基线为 `f170aaf4c`。当前阶段只展示计划。已有 CI 执行范围和发布门禁保持不变。继续使用 Cargo 和 libtest。[nextest 试点结论](https://github.com/holon-run/holon/issues/4273#issuecomment-7667060050) 留待分层后复评。
+基线为 `f170aaf4c`。PR 只展示计划，实际 CI 仍在所选组运行全量测试。核心层可在本地显式启用，发布门禁保持不变。继续使用 Cargo 和 libtest。[nextest 试点结论](https://github.com/holon-run/holon/issues/4273#issuecomment-7667060050) 留待分层后复评。
 
 ## 查看预览
 
@@ -8,7 +8,7 @@
 
 - 当前只为三个生产文件预览缩减。修改 `runtime/agent_summary_read.rs` 或 `host/agent_list_read.rs` 时，a 与 d 组全量，以覆盖 runtime 和 host 两端的读取。修改 `x_search.rs` 时，a、c、d 组全量，包含运行时调度、工具和配置。路径均相对 `crates/holon-runtime/src`。
 - 根包 CLI、control 分片直接拥有的集成测试入口变动时，这些独立测试目标仍正常执行。只改此类入口时可预览全部 runtime 组为核心。共享夹具和未识别改动仍建议全量。
-- 可在本地运行 `HOLON_TEST_TIER=core HOLON_LIB_TEST_SHARD=a cargo test --locked --manifest-path crates/holon-runtime/Cargo.toml --lib -- --list`。目前只有构建脚本的独立测试夹具演示了扩展用例的筛选，仓库中的实际测试均保留在核心集合，不能从预览推算节省时间。
+- 可在本地运行 `HOLON_TEST_TIER=core HOLON_LIB_TEST_SHARD=a cargo test --locked --manifest-path crates/holon-runtime/Cargo.toml --lib -- --list`。去掉 `-- --list` 可执行该组核心测试。去掉 `HOLON_TEST_TIER=core` 可对照默认全量模式。
 
 ## 先试 holon-runtime
 
@@ -22,7 +22,15 @@
 | lib-b | b，其他 runtime_db | 1,435 | 1,348 |
 | lib-b | d，host 等 | 865 | 631 |
 
-首批各选 a、b 中一个有可重复耗时证据的测试模块。两组占上述执行时间之和约 71%。采样候选为 `runtime::tests` 和 `runtime_db::task_snapshot`，先拆解到行为和用例，不能按模块大小直接降级。全量分片的并行墙钟时间不能由上表简单相加得出。
+a 和 b 占上述执行时间之和约 71%。首次试点选择该次 CI 中超过 60 秒且可独立验证较小规模的两组场景。跨版本迁移回归继续留在核心层。只有显式选择 core 时才跳过以下扩展用例。
+
+| 组 | 核心层保留的行为 | 全量额外覆盖 |
+| --- | --- | --- |
+| a，`input_consumption_p1::recovery_batching` | 命令任务与子任务的 1、2、8、9 条恢复投递，直接投递 9 条跨批次，忙碌时退避和精确等待者。验证每个结果身份、队列清空和结算 | 直接投递、恢复投递分别跑到 64 条扫描边界 |
+| b，`current_read_writes_tests::event_page` | 1,000 条事件下检查不筛选、稀疏匹配、无匹配，保留顺序、解码行数、排序次数和 SQLite 指令数对照 | 同一断言覆盖 10,000 和 50,000 条历史 |
+
+修改批量投递、恢复、事件读取、索引或上述测试时，继续按现有规则全量验证相关组。
+本地用 `python3 scripts/ci_test_shards.py verify-tiers a b` 依次编译每组的 full 和 core 并比较真实清单。核心清单必须非空且恰好等于全量清单去掉 `extended_tests` 子模块。该检查不运行测试，也不能发现两边同时丢失的测试。分层时仍应对照改动前的全量清单，明确拆分和重命名关系，核对忽略状态。
 
 ## 标记规则
 
