@@ -526,9 +526,9 @@ impl RuntimeDb {
                             .get(&agent_id)
                             .is_some_and(|members| members.contains(&Key::new(Family::Attempt, &attempt_id)))
                     }),
-                );
+                )?;
                 match applied {
-                    Ok(Some(facts)) => {
+                    StartupExecutionCommandOutcome::Applied(facts) => {
                         if input_scopes.is_some() {
                             input_facts.entry(agent_id.clone()).or_default().extend(facts);
                             input_commands.entry(agent_id.clone()).or_default().push(command.clone());
@@ -601,8 +601,8 @@ impl RuntimeDb {
                             report.recovered_execution_agent_ids.push(agent_id.clone());
                         }
                     }
-                    Ok(None) => {}
-                    Err(error) => {
+                    StartupExecutionCommandOutcome::NoWrites => {}
+                    StartupExecutionCommandOutcome::ValidationRejected(error) => {
                         // Fail closed: continuing startup with an attempt we
                         // could not settle would leave later admissions
                         // blocked by a non-retryable protocol error.
@@ -785,9 +785,7 @@ fn finalize_interrupted_replay_sources_at_startup_tx(
     use crate::runtime_db::task_result_settlement::live_turn::{
         attached_turn_by_id_tx, unique_interrupted_turn_attachments_tx,
     };
-    use crate::runtime_db::task_result_settlement::{
-        settle_activation_tx, TaskResultSettlementDisposition,
-    };
+    use crate::runtime_db::task_result_settlement::TaskResultSettlementDisposition;
 
     let mut writes = FinalizedInterruptedWrites::default();
     let interrupted_agents: Vec<String> = {
@@ -834,14 +832,20 @@ fn finalize_interrupted_replay_sources_at_startup_tx(
                     reason: reason.clone(),
                     finalized_at: recovered_at.to_rfc3339(),
                 });
-            let facts = apply_startup_execution_command_tx(tx, &agent_id, &command, true, None)
-                .with_context(|| {
-                    format!(
-                        "startup finalization rejected for interrupted attempt {} of agent {agent_id}",
-                        attempt.attempt_id
-                    )
-                })?
-                .unwrap_or_default();
+            let facts = match apply_startup_execution_command_tx(
+                tx, &agent_id, &command, true, None,
+            )? {
+                StartupExecutionCommandOutcome::Applied(facts) => facts,
+                StartupExecutionCommandOutcome::NoWrites => Vec::new(),
+                StartupExecutionCommandOutcome::ValidationRejected(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "startup finalization rejected for interrupted attempt {} of agent {agent_id}",
+                            attempt.attempt_id
+                        )
+                    });
+                }
+            };
             writes
                 .input_facts
                 .entry(agent_id.clone())
@@ -1076,11 +1080,13 @@ fn reconcile_work_item_source_revisions_at_startup_tx(
             crate::domain::execution_protocol::ExecutionProtocolCommand::ReconcileWorkItemSourceRevision(
                 reconcile,
             );
-        let facts = match apply_startup_execution_command_tx(tx, &agent_id, &command, true, None) {
-            Ok(Some(facts)) => facts,
-            Ok(None) => continue,
-            Err(error) => {
+        let facts = match apply_startup_execution_command_tx(tx, &agent_id, &command, true, None)? {
+            StartupExecutionCommandOutcome::Applied(facts) => facts,
+            StartupExecutionCommandOutcome::NoWrites => continue,
+            StartupExecutionCommandOutcome::ValidationRejected(error) => {
                 // Fail closed: recovery never widens reconcile authority.
+                // Persistence/readback errors propagate via `?` above so the
+                // outer transaction rolls back rather than committing partial state.
                 tracing::warn!(
                     agent_id = %agent_id,
                     work_item_id = %work_item_id,
@@ -1854,17 +1860,28 @@ fn startup_current_recovery_scope<'a>(
     })
 }
 
+enum StartupExecutionCommandOutcome {
+    Applied(Vec<db::input_evidence_snapshot::CanonicalInputEvidence>),
+    NoWrites,
+    ValidationRejected(anyhow::Error),
+}
+
 /// Shared execution-protocol command validator and persistence helper used across
 /// startup recovery phases (open attempt settlement, interrupted finalization,
 /// and WorkItem source_revision reconciliation).
+///
+/// Validation rejections (before any SQL writes) are returned as
+/// `Ok(StartupExecutionCommandOutcome::ValidationRejected(_))`, while any
+/// persistence or readback failure propagates as `Err(_)` so the outer startup
+/// transaction always rolls back rather than committing partial state.
 fn apply_startup_execution_command_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
     command: &crate::domain::execution_protocol::ExecutionProtocolCommand,
     collect_input_facts: bool,
     deleting_proof: Option<&mut db::input_evidence_snapshot::ExistingAdmissionInputProof>,
-) -> Result<Option<Vec<db::input_evidence_snapshot::CanonicalInputEvidence>>> {
-    let Some(prepared) = execution_protocol_repository::validate_execution_commands_tx(
+) -> Result<StartupExecutionCommandOutcome> {
+    let prepared = match execution_protocol_repository::validate_execution_commands_tx(
         tx,
         agent_id,
         None,
@@ -1872,9 +1889,10 @@ fn apply_startup_execution_command_tx(
         &[],
         &[],
         &[],
-    )?
-    else {
-        return Ok(None);
+    ) {
+        Ok(Some(prepared)) => prepared,
+        Ok(None) => return Ok(StartupExecutionCommandOutcome::NoWrites),
+        Err(error) => return Ok(StartupExecutionCommandOutcome::ValidationRejected(error)),
     };
     if let Some(proof) = deleting_proof {
         proof.allow_execution_recovery_tx(tx, command)?;
@@ -1885,10 +1903,10 @@ fn apply_startup_execution_command_tx(
                 tx,
                 Some(prepared),
             )?;
-        Ok(Some(facts))
+        Ok(StartupExecutionCommandOutcome::Applied(facts))
     } else {
         execution_protocol_repository::persist_execution_commands_tx(tx, Some(prepared))?;
-        Ok(Some(Vec::new()))
+        Ok(StartupExecutionCommandOutcome::Applied(Vec::new()))
     }
 }
 
@@ -1933,13 +1951,17 @@ pub(super) fn verify_post_recovery_invariants_tx(
     let mut violations = Vec::new();
 
     // 1. Active agent open WorkItem source_revision drift.
+    // Filter on the indexed scalar `state` / `revision` / `source_revision`
+    // columns so closed history rows and JSON payloads are never loaded.
     {
         let mut statement = tx.prepare(
-            "SELECT w.agent_id, w.work_item_id, w.payload_json, e.payload_json
+            "SELECT w.agent_id, w.work_item_id, e.source_revision, w.revision
              FROM work_items w
              JOIN execution_protocol_work_items e
                ON e.agent_id = w.agent_id AND e.work_item_id = w.work_item_id
-             WHERE (?1 IS NULL OR w.agent_id IN (SELECT value FROM json_each(?1)))
+             WHERE w.state = 'open'
+               AND e.source_revision <> w.revision
+               AND (?1 IS NULL OR w.agent_id IN (SELECT value FROM json_each(?1)))
                AND NOT EXISTS (
                  SELECT 1 FROM agent_identities i
                  WHERE i.agent_id = w.agent_id AND i.status <> 'active'
@@ -1951,29 +1973,20 @@ pub(super) fn verify_post_recovery_invariants_tx(
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
+                    row.get::<_, u64>(2)?,
+                    row.get::<_, u64>(3)?,
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        for (agent_id, work_item_id, work_json, execution_json) in rows {
-            let work: crate::types::WorkItemRecord = serde_json::from_str(&work_json)?;
-            if work.state != crate::types::WorkItemState::Open {
-                continue;
-            }
-            let execution: crate::domain::execution_protocol::WorkItemExecutionRecord =
-                serde_json::from_str(&execution_json)?;
-            if execution.source_revision != work.revision {
-                violations.push(StartupRecoveryInvariantViolation {
-                    agent_id,
-                    kind: StartupRecoveryInvariantViolationKind::WorkItemSourceRevisionDrift,
-                    entity_id: work_item_id,
-                    detail: format!(
-                        "source_revision={} durable_revision={}",
-                        execution.source_revision, work.revision
-                    ),
-                });
-            }
+        for (agent_id, work_item_id, source_revision, durable_revision) in rows {
+            violations.push(StartupRecoveryInvariantViolation {
+                agent_id,
+                kind: StartupRecoveryInvariantViolationKind::WorkItemSourceRevisionDrift,
+                entity_id: work_item_id,
+                detail: format!(
+                    "source_revision={source_revision} durable_revision={durable_revision}"
+                ),
+            });
         }
     }
 

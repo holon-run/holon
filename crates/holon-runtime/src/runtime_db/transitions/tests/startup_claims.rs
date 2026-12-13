@@ -1271,6 +1271,21 @@ fn post_recovery_invariant_self_check_detects_all_residual_violation_classes() -
             },
         )?;
 
+        // Closed WorkItem with malformed JSON payload must be ignored in SQL
+        // before any payload deserialization.
+        tx.execute(
+            "INSERT INTO work_items (
+                work_item_id, agent_id, state, objective, revision, created_at, updated_at, payload_json
+             ) VALUES ('work-closed-corrupt', ?1, 'completed', 'done', 2, ?2, ?2, 'not-json')",
+            params![active_id, now.to_rfc3339()],
+        )?;
+        tx.execute(
+            "INSERT INTO execution_protocol_work_items (
+                agent_id, work_item_id, source_revision, generation, lifecycle_state, payload_json
+             ) VALUES (?1, 'work-closed-corrupt', 1, 1, 'terminal', 'not-json')",
+            params![active_id],
+        )?;
+
         let violations = startup_recovery::verify_post_recovery_invariants_tx(tx, None)?;
         assert_eq!(violations.len(), 5, "violations: {violations:?}");
         assert!(violations.iter().all(|v| v.agent_id == active_id));
@@ -1297,5 +1312,79 @@ fn post_recovery_invariant_self_check_detects_all_residual_violation_classes() -
         }));
         Ok(())
     })?;
+    Ok(())
+}
+
+#[test]
+fn startup_source_revision_reconcile_propagates_persistence_failure_and_rolls_back() -> Result<()> {
+    let (_dir, db) = runtime_db()?;
+    let agent_id = "startup-reconcile-persist-fail";
+    let now = Utc::now();
+    db.agent_identities().upsert(&active_agent(agent_id))?;
+    db.agent_states()
+        .upsert_for_fixture(&AgentState::new(agent_id))?;
+    let work = WorkItemRecord::new(agent_id, "persist failure rollback", WorkItemState::Open);
+    db.transaction(|tx| {
+        insert_new_work_item_tx(tx, &work)?;
+        let mut advanced = work.clone();
+        advanced.revision = 2;
+        update_expected_work_item_tx(tx, &advanced, 1)?;
+        let mut state = ExecutionProtocolState::empty(agent_id);
+        state.work_items.insert(
+            work.id.clone(),
+            crate::domain::execution_protocol::WorkItemExecutionRecord {
+                source_revision: 1,
+                state: crate::domain::execution_protocol::WorkItemExecutionState::Runnable {
+                    generation: 1,
+                    recovery_ref: None,
+                },
+            },
+        );
+        persist_state_tx(tx, &state)?;
+        append_audit_event_tx(
+            tx,
+            Some(agent_id),
+            &AuditEvent {
+                id: "audit:work-written:rev2".into(),
+                event_seq: 0,
+                event_log_epoch: String::new(),
+                created_at: now,
+                kind: "work_item_written".into(),
+                contract_version: crate::runtime_event::LEGACY_RUNTIME_EVENT_CONTRACT_VERSION,
+                payload_schema: crate::runtime_event::LEGACY_PAYLOAD_SCHEMA.to_string(),
+                payload_schema_version: 1,
+                data: serde_json::json!({
+                    "agent_id": agent_id,
+                    "work_item_id": &work.id,
+                    "revision": 2,
+                }),
+            },
+        )?;
+        tx.execute_batch(
+            "CREATE TRIGGER fail_reconcile_receipt_insert
+             BEFORE INSERT ON execution_protocol_command_results
+             WHEN NEW.command_kind = 'reconcile_work_item_source_revision'
+             BEGIN SELECT RAISE(ABORT, 'injected receipt persistence failure'); END;",
+        )?;
+        Ok(())
+    })?;
+
+    let error = db
+        .recover_interrupted_runtime_state_at_startup()
+        .expect_err("persistence failure must propagate and roll back the startup transaction");
+    assert!(
+        format!("{error:#}").contains("injected receipt persistence failure"),
+        "unexpected error: {error:#}"
+    );
+    let source_revision: u64 = db.connection()?.query_row(
+        "SELECT source_revision FROM execution_protocol_work_items
+         WHERE agent_id = ?1 AND work_item_id = ?2",
+        params![agent_id, &work.id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        source_revision, 1,
+        "partial protocol update must roll back when receipt persistence fails"
+    );
     Ok(())
 }
