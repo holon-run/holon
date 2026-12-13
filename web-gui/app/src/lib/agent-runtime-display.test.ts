@@ -93,4 +93,44 @@ describe("agent-runtime-display and roster projection", () => {
     expect(formatAgentDriverDisplay(nativeAgent, i18next.t.bind(i18next))).toBe("Native");
     expect(formatAgentModelDisplay(nativeAgent, i18next.t.bind(i18next))).toBe("openai/gpt-5.4");
   });
+
+  it("infers ACP executionDriver from runtime_model when legacy execution_driver is omitted", () => {
+    const snapshot = {
+      contract_version: "agents.roster-snapshot.v1",
+      runtime_id: "rt-1",
+      event_log_epoch: 1,
+      visibility_scope_id: "scope-1",
+      agents: [
+        {
+          agent: {
+            identity: { agent_id: "acp-no-driver", name: "ACP Only", can_rename: true, incarnation: 1 },
+            status: "idle",
+            scheduling_posture: { posture: "idle", reason: "ready" },
+            lifecycle: "accepts_external_messages",
+            pending: 0,
+            model: {
+              source: "runtime_default",
+              effective_model: "openai@default/gpt-5.4",
+              runtime_default_model: "openai@default/gpt-5.4",
+            },
+            runtime_model: {
+              kind: "acp",
+              acp: {
+                source: "harness_default",
+                current_model: "gemini-2.5-pro",
+                choices: [],
+              },
+            },
+          },
+          event_window: { event_head_seq: 3, oldest_retained_seq: 1 },
+        },
+      ],
+    } as unknown as AgentRosterSnapshotDto;
+
+    const [agent] = projectRosterAgents(snapshot);
+    expect(agent.executionDriver).toEqual({ kind: "acp" });
+    expect(agent.acpModel?.current_model).toBe("gemini-2.5-pro");
+    expect(formatAgentDriverDisplay(agent, i18next.t.bind(i18next))).toBe("ACP");
+    expect(formatAgentModelDisplay(agent, i18next.t.bind(i18next))).toBe("gemini-2.5-pro");
+  });
 });

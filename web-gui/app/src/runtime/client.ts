@@ -2968,14 +2968,16 @@ function projectAgent(entry: AgentListEntryDto, state?: AgentStateDto, brief?: B
   const serviceTierModel = state?.agent?.model ?? entry.model;
   const modelReasoningEffort = state?.agent?.model?.override_reasoning_effort ?? entry.model?.override_reasoning_effort ?? undefined;
   const rawExecutionDriver = state?.agent?.execution_driver ?? entry.execution_driver ?? undefined;
+  const runtimeModel = state?.agent?.runtime_model ?? entry.runtime_model ?? undefined;
   const executionDriver = rawExecutionDriver
     ? {
       kind: rawExecutionDriver.kind,
       harnessProfile: rawExecutionDriver.harness_profile ?? undefined,
       role: rawExecutionDriver.role ?? undefined,
     }
-    : undefined;
-  const runtimeModel = state?.agent?.runtime_model ?? entry.runtime_model ?? undefined;
+    : runtimeModel?.kind === "acp"
+      ? { kind: "acp" as const }
+      : undefined;
   const acpModel =
     (runtimeModel?.kind === "acp" ? runtimeModel.acp : undefined)
     ?? state?.agent?.agent?.acp_model
