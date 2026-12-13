@@ -7472,13 +7472,10 @@ fn daemon_status_blocker(
 }
 
 async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands) -> Result<()> {
-    let client = LocalClient::new(config.clone())?;
+    let caller = control_caller()?;
+    let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller.clone())?;
     match command {
         WorkspaceCommands::Repair { path } => {
-            anyhow::ensure!(
-                cli_invocation_context()?.is_none(),
-                "workspace repair is an operator-only operation"
-            );
             anyhow::ensure!(
                 !path.as_os_str().is_empty(),
                 "workspace path must not be empty"
@@ -7501,9 +7498,7 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
             Ok(())
         }
         WorkspaceCommands::List { agent, all } => {
-            let caller = control_caller()?;
             let view = workspace_list_view(agent.as_deref(), all, caller.as_deref())?;
-            let client = client.with_caller_agent_id(caller)?;
             print_json(&serde_json::to_value(client.list_workspaces(view).await?)?)
         }
         WorkspaceCommands::Attach { agent, path } => {
@@ -7519,7 +7514,6 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
             confirm_agent_home_recovery,
         } => {
             let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
-            let client = client.with_caller_agent_id(control_caller()?)?;
             print_json(&serde_json::to_value(
                 client
                     .exit_workspace_with_recovery_confirmation(&agent, confirm_agent_home_recovery)
@@ -7539,10 +7533,6 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
             workspace_id,
             apply,
         } => {
-            anyhow::ensure!(
-                cli_invocation_context()?.is_none(),
-                "workspace reconcile is only available to operators"
-            );
             print_json(&serde_json::to_value(
                 client
                     .reconcile_workspace_roots(&workspace_id, apply)

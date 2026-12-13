@@ -450,3 +450,54 @@ async fn u5_queue_and_recovery_do_not_bypass_admission_or_resource_state() -> Re
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn u5_workspace_management_preserves_offline_boundaries() -> Result<()> {
+    let f = Fixture::new().await?;
+    let dir = tempfile::tempdir()?;
+    let ws = f.host.ensure_workspace_entry(dir.path().into())?;
+    for caller in CALLERS {
+        let repair = f
+            .cli(
+                caller,
+                &["workspace", "repair", dir.path().to_str().unwrap()],
+            )
+            .await?;
+        assert_eq!(repair["status"], "unchanged");
+        for apply in [false, true] {
+            let mut args = vec!["workspace", "reconcile", &ws.workspace_id];
+            if apply {
+                args.push("--apply");
+            }
+            let report = f.cli(caller, &args).await?;
+            assert_eq!(report["applied"], apply);
+            assert_eq!(report["workspace_id"], ws.workspace_id);
+        }
+        if caller.is_some() {
+            for (args, reason) in [
+                (
+                    &["config", "credentials", "list"][..],
+                    "local operator-only",
+                ),
+                (
+                    &[
+                        "debug",
+                        "scheduler-recovery",
+                        "--agent",
+                        B,
+                        "--apply",
+                        "--rearm-task-result",
+                        "synthetic",
+                    ][..],
+                    "requires operator mode",
+                ),
+            ] {
+                let output = f.command(caller, args).output().await?;
+                assert!(!output.status.success());
+                assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
+                assert!(output.stdout.is_empty());
+            }
+        }
+    }
+    Ok(())
+}
