@@ -46,6 +46,47 @@ test result: ok. 4 passed; 0 failed; finished in 0.25s
         )
         self.assertEqual(report["individual_test_timing"]["status"], "unavailable")
 
+    def test_build_time_is_separate_from_running_and_linker_output(self):
+        report = parse_test_log(
+            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 4m 21s\n"
+            "    Finished `test` profile [unoptimized] target(s) in 0.21s\n"
+            "libtest listing a (runtime): 261.89 s elapsed, 123 KiB peak RSS\n"
+            "     Running tests/one.rs (target/debug/deps/x)\n"
+            "test result: ok. 1 passed; finished in 2.45s\n"
+        )
+        self.assertAlmostEqual(report["cargo_build_seconds"], 261.21)
+        self.assertAlmostEqual(report["total_reported_seconds"], 2.45)
+
+    def test_timing_rolls_up_cache_matches_and_reports_each_shard(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from scripts.ci_timing import build_parser
+
+        parser = build_parser()
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            root = Path(directory)
+            jobs = root / "jobs.json"
+            jobs.write_text("[]")
+            paths = []
+            for name, hit in [("lib-a", "true"), ("misc", "false"), ("crates", "")]:
+                log = root / name
+                log.write_text("Finished `test` profile [unoptimized] target(s) in 1m 30s\n")
+                paths.append(str(root / (name + ".json")))
+                args = parser.parse_args(["parse-test-log", "--input", str(log),
+                                         "--output", paths[-1], "--shard", name, "--cache-hit", hit])
+                args.func(args)
+            summary = root / "summary.md"
+            result = root / "result.json"
+            args = parser.parse_args(["summarize", "--current-jobs", str(jobs),
+                                      "--history-dir", str(root / "empty"),
+                                      "--rust-test-targets", *paths, "--output", str(result),
+                                      "--summary", str(summary)])
+            args.func(args)
+            report = json.loads(result.read_text())
+            self.assertEqual(report["rust_test_targets"]["cargo_build_seconds"], 270)
+            self.assertIn("1/2 test shards hit exactly", summary.read_text())
+            self.assertIn("| crates | unknown | 1.50 |", summary.read_text())
+
     def test_parse_test_log_accepts_downloaded_github_job_logs(self):
         report = parse_test_log(
             "\n".join(

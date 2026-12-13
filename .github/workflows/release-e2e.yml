@@ -102,8 +102,13 @@ jobs:
       HOLON_TEST_TIER: full
       RUSTFLAGS: -D warnings
       CARGO_INCREMENTAL: "0"
+      # Match CI's lib-a/lib-b profile and read their dependency cache.
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: "true"
       CARGO_PROFILE_TEST_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
       CARGO_BUILD_JOBS: "2"
       HOLON_TEST_SATURATION_HEARTBEAT_BUDGET_MS: "1000"
     steps:
@@ -115,7 +120,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           prefix-key: v1-rust
-          key: ci-rust
+          shared-key: ci-rust-rust-test
           env-vars: RUSTFLAGS
           cache-bin: false
           save-if: false
