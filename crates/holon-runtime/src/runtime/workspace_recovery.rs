@@ -2,21 +2,22 @@
 //! projection.
 //!
 //! Cold wakes and loaded dispatch share this gate before any queue claim.
-//! Only a root that is confirmed absent from both the filesystem and Git,
-//! with no in-flight business, is recovered transactionally back to
-//! AgentHome; every ambiguous or busy case blocks dispatch and leaves the
-//! persisted state untouched. The transactional commit lives in
+//! A registered worktree root confirmed missing from the filesystem can
+//! fall back to AgentHome without proving Git cleanup. Ambiguous or busy
+//! cases block dispatch. The transactional commit lives in
 //! `runtime_db::projection_recovery`.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use serde_json::json;
 
 use super::RuntimeHandle;
 use crate::system::{WorkspaceAccessMode, WorkspaceProjectionKind};
-use crate::types::{AgentState, ExecutionRootEntry, ProjectionRecoveryPause, WorkspaceEntry};
+use crate::types::{
+    AgentState, ExecutionRootEntry, ProjectionRecoveryNotice, ProjectionRecoveryPause,
+    WorkspaceEntry,
+};
 
 /// Reason recorded when a lost projection is recovered back to AgentHome.
 /// Operator confirmation permits new AgentHome work without clearing the marker.
@@ -28,6 +29,7 @@ pub(crate) struct RecoveredProjection {
     pub workspace_id: String,
     pub execution_root_id: String,
     pub execution_root: PathBuf,
+    pub occupancies: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -36,13 +38,12 @@ pub(crate) enum ProjectionGateDecision {
     /// claiming may proceed.
     Proceed,
     /// Evidence is missing, ambiguous, unreadable, or business is still in
-    /// flight: block dispatch and keep the persisted state untouched.
+    /// flight: block dispatch without changing the active projection.
     Blocked {
         reason: &'static str,
         detail: serde_json::Value,
     },
-    /// The directory entry and Git knowledge are both absent with no
-    /// in-flight business: recover the holder to AgentHome in one transaction.
+    /// The directory entry is absent with no in-flight business.
     Recover(RecoveredProjection),
 }
 
@@ -270,20 +271,40 @@ pub(crate) async fn claim_projection_gate(
             {
                 return Ok(ProjectionGateDecision::Proceed);
             }
-            check_git_evidence(runtime, state, entry, root, false).await
+            check_live_git_evidence(runtime, state, entry, root).await
         }
         Ok(_) => Ok(blocked("projection_path_not_directory", None)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if has_execution_in_flight(state)
-                || runtime.inner.runtime_db.with_read(|connection| {
-                    crate::runtime_db::projection_recovery::has_persisted_business(
-                        connection, &state.id,
-                    )
-                })?
-            {
+            if has_execution_in_flight(state) {
                 return Ok(blocked("in_flight_business", None));
             }
-            check_git_evidence(runtime, state, entry, root, true).await
+            if root.is_none() {
+                return Ok(blocked("root_registry_missing", None));
+            }
+            use crate::runtime_db::projection_recovery::{
+                active_root_occupancies, persisted_business_blocker,
+            };
+            let (business, occupancies) = runtime.inner.runtime_db.with_read(|connection| {
+                Ok((
+                    persisted_business_blocker(connection, &state.id)?,
+                    active_root_occupancies(connection, &entry.execution_root_id)?,
+                ))
+            })?;
+            if let Some(reason) = business {
+                return Ok(blocked(reason, None));
+            }
+            if let Err(error) = checked_agent_home(runtime.inner.storage.data_dir(), &state.id) {
+                return Ok(blocked(
+                    "projection_agent_home_unavailable",
+                    Some(error.to_string()),
+                ));
+            }
+            Ok(ProjectionGateDecision::Recover(RecoveredProjection {
+                workspace_id: entry.workspace_id.clone(),
+                execution_root_id: entry.execution_root_id.clone(),
+                execution_root: entry.execution_root.clone(),
+                occupancies,
+            }))
         }
         Err(error) => Ok(blocked(
             "projection_path_unreadable",
@@ -292,12 +313,11 @@ pub(crate) async fn claim_projection_gate(
     }
 }
 
-async fn check_git_evidence(
+async fn check_live_git_evidence(
     runtime: &RuntimeHandle,
     state: &AgentState,
     entry: &crate::types::ActiveWorkspaceEntry,
     root: Option<ExecutionRootEntry>,
-    require_absence: bool,
 ) -> Result<ProjectionGateDecision> {
     let runtime_db = &runtime.inner.runtime_db;
     let workspace: Option<WorkspaceEntry> = runtime_db
@@ -324,28 +344,15 @@ async fn check_git_evidence(
     };
     // Fresh filesystem and Git evidence runs off the async reactor.
     let evidence = tokio::task::spawn_blocking(move || {
-        if require_absence {
-            super::worktree_evidence::require_double_absent(&workspace, &root)
-        } else {
-            super::worktree_evidence::verify_live_generation(&workspace, &root)
-        }
+        super::worktree_evidence::verify_live_generation(&workspace, &root)
     })
     .await
     .context("projection evidence worker failed")
     .and_then(|result| result);
     match evidence {
-        Ok(()) if !require_absence => Ok(ProjectionGateDecision::Proceed),
-        Ok(()) => Ok(ProjectionGateDecision::Recover(RecoveredProjection {
-            workspace_id: entry.workspace_id.clone(),
-            execution_root_id: entry.execution_root_id.clone(),
-            execution_root: entry.execution_root.clone(),
-        })),
+        Ok(()) => Ok(ProjectionGateDecision::Proceed),
         Err(error) => Ok(ProjectionGateDecision::Blocked {
-            reason: if require_absence {
-                "double_absent_unconfirmed"
-            } else {
-                "live_generation_unconfirmed"
-            },
+            reason: "live_generation_unconfirmed",
             detail: json!({
                 "agent_id": state.id,
                 "execution_root_id": entry.execution_root_id,
@@ -355,29 +362,33 @@ async fn check_git_evidence(
     }
 }
 
-/// Build the AgentHome posture the recovery transaction installs. Old tasks,
-/// queue, and status semantics are preserved; only the projection fields and
-/// the durable pause marker move.
+pub(crate) fn checked_agent_home(
+    data_dir: &Path,
+    agent_id: &str,
+) -> Result<crate::types::ActiveWorkspaceEntry> {
+    let home = super::workspace::canonical_agent_home_active_entry(
+        data_dir,
+        agent_id,
+        WorkspaceAccessMode::ExclusiveWrite,
+    )?;
+    std::fs::read_dir(&home.cwd).context("AgentHome is not readable")?;
+    Ok(home)
+}
+
+/// Build the AgentHome posture without changing queue admission.
 pub(crate) fn build_agent_home_recovery_state(
     state: &AgentState,
     data_dir: &Path,
     evidence: &RecoveredProjection,
-    now: DateTime<Utc>,
 ) -> Result<AgentState> {
     let mut next = state.clone();
     next.worktree_session = None;
-    next.active_workspace_entry = Some(super::workspace::canonical_agent_home_active_entry(
-        data_dir,
-        &state.id,
-        WorkspaceAccessMode::ExclusiveWrite,
-    )?);
-    next.projection_recovery_pause = Some(ProjectionRecoveryPause {
-        old_workspace_id: evidence.workspace_id.clone(),
+    next.active_workspace_entry = Some(checked_agent_home(data_dir, &state.id)?);
+    next.projection_dispatch_block = None;
+    next.projection_recovery_notice = Some(Box::new(ProjectionRecoveryNotice {
         old_execution_root_id: evidence.execution_root_id.clone(),
-        reason: PROJECTION_RECOVERY_PAUSE_REASON.to_string(),
-        paused_at: now,
-        agent_home_confirmed_at: None,
-    });
+        old_execution_root: evidence.execution_root.clone(),
+    }));
     Ok(next)
 }
 
@@ -395,13 +406,13 @@ pub(super) async fn recover_to_agent_home(
         "projection recovery cannot run while a resident run is in flight"
     );
     let data_dir = runtime.inner.storage.data_dir().to_path_buf();
-    let next = build_agent_home_recovery_state(state, &data_dir, evidence, runtime.now())?;
     let command = crate::runtime_db::projection_recovery::ProjectionRecoveryCommand {
         agent_id: state.id.clone(),
         expected_incarnation: Some(runtime.inner.identity_incarnation),
         expected_agent_state: Box::new(state.clone()),
-        next_agent_state: Box::new(next),
         old_execution_root_id: evidence.execution_root_id.clone(),
+        expected_occupancies: evidence.occupancies.clone(),
+        data_dir,
         audit_event: crate::types::AuditEvent::legacy(
             "projection_recovered_to_agent_home",
             json!({
@@ -454,30 +465,108 @@ mod tests {
         state
     }
 
-    #[tokio::test]
-    async fn live_worktree_dispatches_with_background_task_but_double_absence_holds() -> Result<()>
-    {
-        use super::super::scheduler_executor::{RunLoopPoll, SchedulerDecisionExecutor};
-        use crate::runtime::tests::support::{context_config, StubProvider};
-        use crate::runtime::workspace_control::ExistingWorktreePolicy;
-        use crate::types::{
-            AuthorityClass, MessageBody, MessageEnvelope, MessageKind, MessageOrigin, Priority,
-            QueueEntryStatus, TaskKind, TaskRecord, TaskStatus,
-        };
-        use std::{process::Command, sync::Arc};
+    use chrono::Utc;
 
-        let home = tempfile::tempdir()?;
-        let repo = home.path().canonicalize()?.join("repo");
+    fn existing_paused_home(
+        state: &AgentState,
+        data_dir: &Path,
+        paused_at: chrono::DateTime<Utc>,
+    ) -> AgentState {
+        let old = state.active_workspace_entry.as_ref().unwrap();
+        let mut next = state.clone();
+        next.worktree_session = None;
+        next.active_workspace_entry = Some(checked_agent_home(data_dir, &state.id).unwrap());
+        next.projection_recovery_pause = Some(ProjectionRecoveryPause {
+            old_workspace_id: old.workspace_id.clone(),
+            old_execution_root_id: old.execution_root_id.clone(),
+            reason: PROJECTION_RECOVERY_PAUSE_REASON.into(),
+            paused_at,
+            agent_home_confirmed_at: None,
+        });
+        next
+    }
+
+    use crate::provider::{
+        AgentProvider, ConversationMessage, ProviderTurnRequest, ProviderTurnResponse, StubProvider,
+    };
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct RecoveryFixtureProvider {
+        prompts: tokio::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentProvider for RecoveryFixtureProvider {
+        async fn complete_turn(
+            &self,
+            request: ProviderTurnRequest,
+        ) -> Result<ProviderTurnResponse> {
+            let mut context: Vec<_> = request
+                .prompt_frame
+                .context_blocks
+                .iter()
+                .map(|block| block.text.as_str())
+                .collect();
+            for message in &request.conversation {
+                match message {
+                    ConversationMessage::UserText(text) => context.push(text),
+                    ConversationMessage::UserBlocks(blocks) => {
+                        context.extend(blocks.iter().map(|block| block.text.as_str()));
+                    }
+                    _ => {}
+                }
+            }
+            self.prompts.lock().await.push(context.join("\n"));
+            StubProvider::new("fixture response")
+                .complete_turn(request)
+                .await
+        }
+
+        fn configured_model_refs(&self) -> Vec<String> {
+            StubProvider::new("").configured_model_refs()
+        }
+    }
+
+    fn open_fixture_runtime(
+        home: &Path,
+        workspace: &WorkspaceEntry,
+        provider: Arc<dyn AgentProvider>,
+    ) -> Result<RuntimeHandle> {
+        use crate::runtime::tests::support::context_config;
+
+        RuntimeHandle::new(
+            "recovery-gate",
+            home.join("agent"),
+            workspace.clone(),
+            String::new(),
+            provider,
+            "recovery-gate".into(),
+            context_config(),
+        )
+    }
+
+    fn fixture_git(repo: &Path, args: &[&str]) -> Result<()> {
+        let output = std::process::Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    async fn fixture_with_worktree(
+        home: &Path,
+    ) -> Result<(RuntimeHandle, WorkspaceEntry, PathBuf)> {
+        use crate::runtime::workspace_control::ExistingWorktreePolicy;
+
+        let repo = home.canonicalize()?.join("repo");
         std::fs::create_dir(&repo)?;
-        let git = |args: &[&str]| -> Result<()> {
-            let output = Command::new("git").current_dir(&repo).args(args).output()?;
-            anyhow::ensure!(
-                output.status.success(),
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            Ok(())
-        };
+        let git = |args: &[&str]| fixture_git(&repo, args);
         git(&["init", "--quiet"])?;
         git(&[
             "-c",
@@ -491,14 +580,10 @@ mod tests {
             "fixture",
         ])?;
         let workspace = WorkspaceEntry::new("fixture", repo.clone(), None);
-        let runtime = RuntimeHandle::new(
-            "recovery-gate",
-            home.path().join("agent"),
-            workspace.clone(),
-            String::new(),
-            Arc::new(StubProvider::new("unused")),
-            "recovery-gate".into(),
-            context_config(),
+        let runtime = open_fixture_runtime(
+            home,
+            &workspace,
+            Arc::new(StubProvider::new("fixture response")),
         )?;
         let checkout = repo.with_file_name("checkout");
         let path = checkout.to_str().context("fixture checkout path")?;
@@ -513,28 +598,36 @@ mod tests {
                 Some(path),
             )
             .await?;
-        // The idle projection normally retains the ID of the last settled turn.
-        {
-            let mut guard = runtime.begin_mutation().await?;
-            assert!(guard.state.current_run_id.is_none());
-            guard.state.current_turn_id = Some(crate::ids::turn_id());
-            guard.persist_state(&runtime.inner.storage).await?;
-        }
-        let held = runtime
-            .enqueue(MessageEnvelope::new(
-                "recovery-gate",
-                MessageKind::OperatorPrompt,
-                MessageOrigin::Operator {
-                    actor_id: Some("operator".into()),
-                    actor_display_name: None,
-                },
-                AuthorityClass::OperatorInstruction,
-                Priority::Normal,
-                MessageBody::Text {
-                    text: "Old project input".into(),
-                },
-            ))
-            .await?;
+        Ok((runtime, workspace, checkout))
+    }
+
+    fn fixture_prompt(text: &str) -> crate::types::MessageEnvelope {
+        use crate::types::{
+            AuthorityClass, MessageBody, MessageEnvelope, MessageKind, MessageOrigin, Priority,
+        };
+
+        MessageEnvelope::new(
+            "recovery-gate",
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: Some("operator".into()),
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text { text: text.into() },
+        )
+    }
+
+    #[tokio::test]
+    async fn live_worktree_dispatches_with_background_task_but_missing_root_waits_for_settlement(
+    ) -> Result<()> {
+        use super::super::scheduler_executor::{RunLoopPoll, SchedulerDecisionExecutor};
+        use crate::types::{Priority, QueueEntryStatus, TaskKind, TaskRecord, TaskStatus};
+
+        let home = tempfile::tempdir()?;
+        let (runtime, workspace, checkout) = fixture_with_worktree(home.path()).await?;
+        let held = runtime.enqueue(fixture_prompt("Old project input")).await?;
         let state = runtime.agent_state().await?;
         assert_eq!(state.pending, 1);
         let active = state.active_workspace_entry.as_ref().unwrap();
@@ -559,12 +652,34 @@ mod tests {
             ProjectionGateDecision::Proceed
         ));
 
-        git(&["worktree", "remove", path])?;
-        let root = db
+        fixture_git(
+            &workspace.workspace_anchor,
+            &[
+                "worktree",
+                "remove",
+                checkout.to_str().context("fixture checkout path")?,
+            ],
+        )?;
+        let mut root = db
             .execution_root_entries()
             .get(&active.execution_root_id)?
             .context("fixture worktree registration")?;
-        super::super::worktree_evidence::require_double_absent(&workspace, &root)?;
+        let metadata = root
+            .worktree
+            .as_mut()
+            .context("fixture worktree metadata")?;
+        metadata.generation = None;
+        metadata.git_common_dir = None;
+        db.execution_root_entries().upsert(&root)?;
+        assert!(super::super::worktree_evidence::require_double_absent(&workspace, &root).is_err());
+        db.queue_entries().upsert(&crate::types::QueueEntryRecord {
+            message_id: "historical-interjection".into(),
+            agent_id: state.id.clone(),
+            priority: Priority::Interject,
+            status: QueueEntryStatus::Interjected,
+            created_at: runtime.now(),
+            updated_at: runtime.now(),
+        })?;
         assert!(matches!(
             claim_projection_gate(&runtime, &state).await?,
             ProjectionGateDecision::Blocked {
@@ -577,7 +692,18 @@ mod tests {
             scheduler.poll().await?,
             RunLoopPoll::AuthorityBlocked
         ));
-        assert_eq!(runtime.agent_state().await?, state);
+        let blocked = runtime.agent_state().await?;
+        assert_eq!(blocked.active_workspace_entry, state.active_workspace_entry);
+        let blocker = blocked.projection_dispatch_block.unwrap();
+        assert_eq!(blocker.reason, "in_flight_business");
+        assert!(matches!(
+            scheduler.poll().await?,
+            RunLoopPoll::AuthorityBlocked
+        ));
+        assert_eq!(
+            runtime.agent_state().await?.projection_dispatch_block,
+            Some(blocker)
+        );
         assert_eq!(
             db.queue_entries().latest(&held.id)?.unwrap().status,
             QueueEntryStatus::Queued
@@ -595,33 +721,32 @@ mod tests {
             guard.state.current_run_id = Some(crate::ids::run_id());
             guard.persist_state(&runtime.inner.storage).await?;
         }
-        assert!(matches!(scheduler.poll().await?, RunLoopPoll::Idle));
-        let recovered = runtime.agent_state().await?;
-        assert!(recovered.current_run_id.is_none());
+        let RunLoopPoll::Message(scheduled) = scheduler.poll().await? else {
+            anyhow::bail!("expected original input to dispatch without confirmation");
+        };
+        assert_eq!(scheduled.message.id, held.id);
+        let recovered = &scheduled.running_state;
         let entry = recovered.active_workspace_entry.as_ref().unwrap();
         assert_eq!(entry.workspace_id, format!("agent_home:{}", state.id));
+        assert_eq!(entry.cwd, runtime.inner.storage.data_dir());
         assert!(recovered.worktree_session.is_none());
+        assert!(recovered.projection_dispatch_block.is_none());
+        assert!(recovered.projection_recovery_pause.is_none());
         assert_eq!(
             recovered
-                .projection_recovery_pause
+                .projection_recovery_notice
                 .as_ref()
-                .map(|pause| pause.old_execution_root_id.as_str()),
-            Some(active.execution_root_id.as_str())
+                .unwrap()
+                .old_execution_root,
+            checkout
         );
-        assert!(matches!(
-            scheduler.poll().await?,
-            RunLoopPoll::AuthorityBlocked
-        ));
         assert_eq!(
             db.queue_entries().latest(&held.id)?.unwrap().status,
-            QueueEntryStatus::Queued
+            QueueEntryStatus::Dequeued
         );
-        assert_eq!(recovered.current_turn_id, state.current_turn_id);
         assert_eq!(
-            runtime
-                .confirm_agent_home_recovery("user:op".into())
-                .await?,
-            "agent_home_confirmed"
+            db.execution_root_entries().get(&active.execution_root_id)?,
+            Some(root)
         );
         Ok(())
     }
@@ -645,6 +770,165 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn missing_root_recovery_preserves_original_queue_across_restarts() -> Result<()> {
+        use super::super::scheduler_executor::{RunLoopPoll, SchedulerDecisionExecutor};
+        use super::super::{workspace_control::WorkspaceSwitchTarget, LoopControlOptions};
+        use crate::types::{Priority, QueueEntryRecord, QueueEntryStatus};
+
+        for (count, restart_after_commit) in [(3, false), (1, true)] {
+            let home = tempfile::tempdir()?;
+            let (runtime, workspace, checkout) = fixture_with_worktree(home.path()).await?;
+            let mut messages = Vec::new();
+            for text in [
+                "Original assignment now obsolete",
+                "Second input",
+                "Third input",
+            ]
+            .into_iter()
+            .take(count)
+            {
+                messages.push(runtime.enqueue(fixture_prompt(text)).await?);
+            }
+            let state = runtime.agent_state().await?;
+            let root_id = &state
+                .active_workspace_entry
+                .as_ref()
+                .unwrap()
+                .execution_root_id;
+            let db = &runtime.inner.runtime_db;
+            let mut root = db
+                .execution_root_entries()
+                .get(root_id)?
+                .context("fixture root")?;
+            let metadata = root.worktree.as_mut().context("fixture metadata")?;
+            metadata.generation = None;
+            metadata.git_common_dir = None;
+            db.execution_root_entries().upsert(&root)?;
+            db.queue_entries().upsert(&QueueEntryRecord {
+                message_id: "historical-interjection".into(),
+                agent_id: state.id.clone(),
+                priority: Priority::Interject,
+                status: QueueEntryStatus::Interjected,
+                created_at: runtime.now(),
+                updated_at: runtime.now(),
+            })?;
+            fixture_git(
+                &workspace.workspace_anchor,
+                &[
+                    "worktree",
+                    "remove",
+                    checkout.to_str().context("fixture path")?,
+                ],
+            )?;
+            if restart_after_commit {
+                let mut guard = runtime.begin_mutation().await?;
+                let expected = guard.state.clone();
+                let ProjectionGateDecision::Recover(evidence) =
+                    claim_projection_gate(&runtime, &expected).await?
+                else {
+                    anyhow::bail!("fixture cannot recover before restart");
+                };
+                recover_to_agent_home(&runtime, &mut guard, &expected, &evidence).await?;
+                for message in &messages {
+                    assert_eq!(
+                        db.queue_entries().latest(&message.id)?.unwrap().status,
+                        QueueEntryStatus::Queued
+                    );
+                }
+            }
+            drop(runtime);
+
+            let provider = Arc::new(RecoveryFixtureProvider::default());
+            let runtime = open_fixture_runtime(home.path(), &workspace, provider.clone())?;
+            runtime.bootstrap_with_startup_observation(None).await?;
+            let scheduler = SchedulerDecisionExecutor::new(&runtime);
+            // Expect original IDs, never a replay or replacement.
+            for (index, expected) in messages.iter().enumerate() {
+                let RunLoopPoll::Message(scheduled) = scheduler.poll().await? else {
+                    anyhow::bail!("original input {index} did not dispatch after restart");
+                };
+                assert_eq!(scheduled.message.id, expected.id);
+                let running = &scheduled.running_state;
+                let active = running.active_workspace_entry.as_ref().unwrap();
+                assert_eq!(
+                    active.workspace_id,
+                    crate::types::agent_home_workspace_id(&state.id)
+                );
+                assert_eq!(active.cwd, runtime.inner.storage.data_dir());
+                assert_eq!(
+                    running
+                        .projection_recovery_notice
+                        .as_ref()
+                        .unwrap()
+                        .old_execution_root,
+                    checkout
+                );
+                runtime
+                    .process_scheduled_interactive_message_for_test(
+                        scheduled,
+                        LoopControlOptions {
+                            max_tool_rounds: None,
+                        },
+                    )
+                    .await?;
+                if index == 0 {
+                    let prompts = provider.prompts.lock().await;
+                    let prompt = prompts
+                        .first()
+                        .context("provider did not receive a prompt")?;
+                    assert!(prompt.contains("Original assignment now obsolete"));
+                    assert!(prompt.contains("SwitchWorkspace"));
+                    assert!(prompt.contains(&checkout.display().to_string()));
+                    assert!(prompt.contains("now in your AgentHome"));
+                }
+            }
+            assert!(matches!(scheduler.poll().await?, RunLoopPoll::Idle));
+            assert_eq!(provider.prompts.lock().await.len(), count);
+            let db = &runtime.inner.runtime_db;
+            for message in &messages {
+                assert_eq!(
+                    db.queue_entries().latest(&message.id)?.unwrap().status,
+                    QueueEntryStatus::Processed
+                );
+            }
+            let fresh = runtime
+                .enqueue(fixture_prompt("New input after recovery"))
+                .await?;
+            let RunLoopPoll::Message(scheduled) = scheduler.poll().await? else {
+                anyhow::bail!("new input did not dispatch after restart");
+            };
+            assert_eq!(scheduled.message.id, fresh.id);
+            runtime
+                .process_scheduled_interactive_message_for_test(
+                    scheduled,
+                    LoopControlOptions {
+                        max_tool_rounds: None,
+                    },
+                )
+                .await?;
+            assert_eq!(
+                db.queue_entries().latest(&fresh.id)?.unwrap().status,
+                QueueEntryStatus::Processed
+            );
+            runtime
+                .switch_workspace_target(
+                    WorkspaceSwitchTarget::WorkspaceId(workspace.workspace_id.clone()),
+                    None,
+                )
+                .await?;
+            let switched = runtime.agent_state().await?;
+            assert_eq!(
+                switched.active_workspace_entry.unwrap().workspace_id,
+                workspace.workspace_id
+            );
+            assert!(switched.projection_recovery_notice.is_none());
+            assert_eq!(db.execution_root_entries().get(root_id)?, Some(root));
+            assert!(!checkout.try_exists()?);
+        }
+        Ok(())
+    }
+
     #[test]
     fn agent_home_confirmation_only_releases_provably_local_work() {
         use crate::types::{
@@ -655,17 +939,10 @@ mod tests {
         use RecoveryQueueAdmission::*;
 
         let old = worktree_state("agent-a");
-        let active = old.active_workspace_entry.as_ref().unwrap();
-        let evidence = RecoveredProjection {
-            workspace_id: active.workspace_id.clone(),
-            execution_root_id: active.execution_root_id.clone(),
-            execution_root: active.execution_root.clone(),
-        };
         let temp = tempfile::tempdir().unwrap();
         let paused_at = Utc::now();
         let confirmed_at = paused_at + chrono::TimeDelta::seconds(1);
-        let mut state =
-            build_agent_home_recovery_state(&old, temp.path(), &evidence, paused_at).unwrap();
+        let mut state = existing_paused_home(&old, temp.path(), paused_at);
         let mut prompt = MessageEnvelope::new(
             "agent-a",
             MessageKind::OperatorPrompt,
@@ -717,7 +994,12 @@ mod tests {
 
         let mut work =
             WorkItemRecord::new("agent-a", "agent-local maintenance", WorkItemState::Open);
-        work.workspace_id = evidence.workspace_id;
+        work.workspace_id = old
+            .active_workspace_entry
+            .as_ref()
+            .unwrap()
+            .workspace_id
+            .clone();
         work.created_at = prompt.created_at;
         assert!(!is_new_agent_home_work(&state, &work));
         work.workspace_id = crate::types::agent_home_workspace_id("agent-a");
@@ -750,7 +1032,7 @@ mod tests {
             AgentHomeWork
         );
 
-        state.active_workspace_entry = Some(active.clone());
+        state.active_workspace_entry = old.active_workspace_entry;
         assert_eq!(recovery_queue_admission(&state, &tick, &entry), Hold);
         state.projection_recovery_pause = None;
         assert_eq!(recovery_queue_admission(&state, &tick, &entry), Ordinary);
@@ -766,17 +1048,10 @@ mod tests {
         use RecoveryQueueAdmission::*;
 
         let old = worktree_state("agent-a");
-        let active = old.active_workspace_entry.as_ref().unwrap();
-        let evidence = RecoveredProjection {
-            workspace_id: active.workspace_id.clone(),
-            execution_root_id: active.execution_root_id.clone(),
-            execution_root: active.execution_root.clone(),
-        };
         let home = tempfile::tempdir().unwrap();
         let confirmed_at = Utc::now();
         let fresh = confirmed_at + chrono::TimeDelta::seconds(1);
-        let mut state =
-            build_agent_home_recovery_state(&old, home.path(), &evidence, confirmed_at).unwrap();
+        let mut state = existing_paused_home(&old, home.path(), confirmed_at);
         let mut work = WorkItemRecord::new("agent-a", "AgentHome work", WorkItemState::Open);
         work.workspace_id = crate::types::agent_home_workspace_id("agent-a");
         work.created_at = fresh;
@@ -859,7 +1134,7 @@ mod tests {
                 ..work.clone()
             },
             WorkItemRecord {
-                workspace_id: evidence.workspace_id,
+                workspace_id: old.active_workspace_entry.unwrap().workspace_id,
                 ..work.clone()
             },
             WorkItemRecord {
@@ -904,7 +1179,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_state_swaps_projection_and_records_pause() {
+    fn recovery_state_swaps_projection_without_pause() {
         let state = worktree_state("agent-d");
         let evidence = RecoveredProjection {
             workspace_id: "ws-1".into(),
@@ -915,23 +1190,20 @@ mod tests {
                 .execution_root_id
                 .clone(),
             execution_root: PathBuf::from("/tmp/holon-root"),
+            occupancies: Vec::new(),
         };
-        let next = build_agent_home_recovery_state(
-            &state,
-            Path::new("/tmp/holon-data"),
-            &evidence,
-            Utc::now(),
-        )
-        .expect("recovery state builds");
+        let data = tempfile::tempdir().unwrap();
+        let next = build_agent_home_recovery_state(&state, data.path(), &evidence).unwrap();
         assert!(next.worktree_session.is_none());
         let entry = next.active_workspace_entry.as_ref().unwrap();
         assert_eq!(
             entry.projection_kind,
             WorkspaceProjectionKind::CanonicalRoot
         );
-        let pause = next.projection_recovery_pause.as_ref().unwrap();
-        assert_eq!(pause.old_execution_root_id, evidence.execution_root_id);
-        assert_eq!(pause.reason, PROJECTION_RECOVERY_PAUSE_REASON);
+        assert!(next.projection_recovery_pause.is_none());
+        let notice = next.projection_recovery_notice.as_ref().unwrap();
+        assert_eq!(notice.old_execution_root_id, evidence.execution_root_id);
+        assert_eq!(notice.old_execution_root, evidence.execution_root);
         // Old tasks and posture semantics are preserved.
         assert_eq!(next.id, state.id);
         assert_eq!(next.status, state.status);

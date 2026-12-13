@@ -1086,7 +1086,7 @@ impl ExecutionRootEntryRepository<'_> {
             .read_for_preparation(|tx| Self::get_on(tx, execution_root_id))
     }
 
-    fn get_on(
+    pub(super) fn get_on(
         connection: &Connection,
         execution_root_id: &str,
     ) -> Result<Option<ExecutionRootEntry>> {

@@ -780,14 +780,13 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         )
     }
 
-    /// Contract 5080/4 pre-claim gate: validate the active workspace projection
-    /// before claiming queued work. A confirmed-missing root (filesystem and
-    /// Git both absent, no in-flight business) is recovered transactionally
-    /// back to AgentHome with a durable pause; anything ambiguous, unreadable,
-    /// or busy blocks dispatch and keeps the persisted state untouched.
+    /// Validate the active workspace projection before claiming queued work.
+    /// Transactional fallback changes the projection, not queue admission.
+    /// After planning, retry instead of using a plan made for the old root.
     async fn reconcile_projection_recovery_gate(
         &self,
         guard: &mut super::state_mutation::RuntimeMutation,
+        planned: bool,
     ) -> Result<Option<RunLoopPoll>> {
         let state = guard.committed_state();
         if matches!(state.status, AgentStatus::Stopped)
@@ -798,7 +797,15 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         let decision =
             super::workspace_recovery::claim_projection_gate(self.runtime, state).await?;
         match decision {
-            super::workspace_recovery::ProjectionGateDecision::Proceed => Ok(None),
+            super::workspace_recovery::ProjectionGateDecision::Proceed => {
+                if guard.state.projection_dispatch_block.take().is_some() {
+                    guard.persist_state(&self.runtime.inner.storage).await?;
+                    if planned {
+                        return Ok(Some(RunLoopPoll::Idle));
+                    }
+                }
+                Ok(None)
+            }
             super::workspace_recovery::ProjectionGateDecision::Blocked { reason, detail } => {
                 tracing::warn!(
                     agent_id = %state.id,
@@ -806,6 +813,9 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                     detail = %detail,
                     "projection gate blocked dispatch before claim"
                 );
+                if reason != "projection_recovery_pause" {
+                    self.record_projection_dispatch_block(guard, reason).await?;
+                }
                 Ok(Some(RunLoopPoll::AuthorityBlocked))
             }
             super::workspace_recovery::ProjectionGateDecision::Recover(evidence) => {
@@ -818,25 +828,59 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                     &evidence,
                 )
                 .await;
-                let poll = if result.is_ok() {
-                    RunLoopPoll::Idle
-                } else {
-                    RunLoopPoll::AuthorityBlocked
-                };
                 match result {
-                    Ok(()) => tracing::info!(
-                        agent_id = %agent_id,
-                        "agent recovered to AgentHome after confirmed projection loss"
-                    ),
-                    Err(error) => tracing::warn!(
-                        agent_id = %agent_id,
-                        error = %error,
-                        "projection recovery commit failed; state retained for retry"
-                    ),
+                    Ok(()) => {
+                        tracing::info!(agent_id = %agent_id,
+                            "agent recovered to AgentHome after confirmed projection loss");
+                        Ok(planned.then_some(RunLoopPoll::Idle))
+                    }
+                    Err(error) => {
+                        tracing::warn!(agent_id = %agent_id, error = %error,
+                            "projection recovery commit failed; state retained for retry");
+                        Ok(Some(RunLoopPoll::AuthorityBlocked))
+                    }
                 }
-                Ok(Some(poll))
             }
         }
+    }
+
+    async fn record_projection_dispatch_block(
+        &self,
+        guard: &mut super::state_mutation::RuntimeMutation,
+        reason: &str,
+    ) -> Result<()> {
+        let Some(entry) = guard.state.active_workspace_entry.as_ref() else {
+            return Ok(());
+        };
+        let previous = guard
+            .state
+            .projection_dispatch_block
+            .as_ref()
+            .filter(|block| block.execution_root_id == entry.execution_root_id);
+        if previous.is_some_and(|block| block.reason == reason) {
+            return Ok(());
+        }
+        let release_condition = match reason {
+            "in_flight_business" => "wait for live execution, tasks, and claims to settle",
+            "projection_claim_evidence_conflict" => {
+                "reconcile the current claim and settlement evidence"
+            }
+            "projection_agent_home_unavailable" => "restore access to this agent's AgentHome",
+            "projection_cwd_unreadable" => "restore a readable cwd within the worktree",
+            "projection_path_unreadable" | "projection_path_not_directory" => {
+                "restore a readable worktree directory or confirm the root is absent"
+            }
+            _ => "restore a consistent active worktree registration and filesystem evidence",
+        };
+        guard.state.projection_dispatch_block =
+            Some(Box::new(crate::types::ProjectionDispatchBlock {
+                execution_root_id: entry.execution_root_id.clone(),
+                reason: reason.into(),
+                first_observed_at: previous
+                    .map_or_else(|| self.runtime.now(), |block| block.first_observed_at),
+                release_condition: release_condition.into(),
+            }));
+        guard.persist_state(&self.runtime.inner.storage).await
     }
 
     pub(super) async fn reconcile_stale_run_projection(
@@ -1253,7 +1297,8 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         // before any queue claim, for cold wakes and loaded dispatch alike.
         let projection_gate = {
             let mut guard = self.runtime.begin_mutation().await?;
-            self.reconcile_projection_recovery_gate(&mut guard).await?
+            self.reconcile_projection_recovery_gate(&mut guard, false)
+                .await?
         };
         if let Some(poll) = projection_gate {
             crate::diagnostics::record_scheduler_poll(poll.outcome_name(), started_at.elapsed());
@@ -2458,7 +2503,10 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 // Planning may yield to filesystem changes or a workspace
                 // switch after the poll-time check. Revalidate under the
                 // reservation used to commit the claim.
-                if let Some(poll) = self.reconcile_projection_recovery_gate(&mut guard).await? {
+                if let Some(poll) = self
+                    .reconcile_projection_recovery_gate(&mut guard, true)
+                    .await?
+                {
                     return Ok(PrepareMessageOutcome::Poll(poll));
                 }
                 let scheduling_request =
@@ -5641,11 +5689,8 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_admits_verified_agent_home_task_result_for_settlement_only() -> Result<()> {
-        use crate::runtime::workspace_recovery::{
-            build_agent_home_recovery_state, RecoveredProjection,
-        };
         use crate::runtime_db::task_result_settlement::TaskResultSettlementState;
-        use crate::types::{CommandTaskSpec, TaskStatus};
+        use crate::types::{CommandTaskSpec, ProjectionRecoveryPause, TaskStatus};
 
         let dir = tempdir()?;
         let workspace = tempdir()?;
@@ -5661,22 +5706,16 @@ mod tests {
         let confirmed_at = runtime.now() - chrono::TimeDelta::seconds(1);
         {
             let mut guard = runtime.begin_mutation().await?;
-            guard.state = build_agent_home_recovery_state(
-                &guard.state,
-                dir.path(),
-                &RecoveredProjection {
-                    workspace_id: "lost-workspace".into(),
-                    execution_root_id: "lost-root".into(),
-                    execution_root: workspace.path().join("lost-checkout"),
-                },
-                confirmed_at,
-            )?;
-            guard
-                .state
-                .projection_recovery_pause
-                .as_mut()
-                .unwrap()
-                .agent_home_confirmed_at = Some(confirmed_at);
+            guard.state.active_workspace_entry = Some(
+                super::workspace_recovery::checked_agent_home(dir.path(), &guard.state.id)?,
+            );
+            guard.state.projection_recovery_pause = Some(ProjectionRecoveryPause {
+                old_workspace_id: "lost-workspace".into(),
+                old_execution_root_id: "lost-root".into(),
+                reason: super::workspace_recovery::PROJECTION_RECOVERY_PAUSE_REASON.into(),
+                paused_at: confirmed_at,
+                agent_home_confirmed_at: Some(confirmed_at),
+            });
             guard.persist_state(runtime.storage()).await?;
         }
         let work = runtime

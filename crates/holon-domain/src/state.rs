@@ -312,11 +312,14 @@ pub struct AgentState {
     pub active_workspace_entry: Option<ActiveWorkspaceEntry>,
     #[serde(default)]
     pub worktree_session: Option<WorktreeSession>,
-    /// Contract 5080/4: durable pause recorded when a lost workspace
-    /// projection was recovered back to AgentHome. Dispatch stays blocked
-    /// while present; only an explicit root switch may clear it.
+    /// Existing recovery pause. Automatic fallback for a missing worktree
+    /// does not create one or clear an independent pause.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projection_recovery_pause: Option<ProjectionRecoveryPause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_recovery_notice: Option<Box<ProjectionRecoveryNotice>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_dispatch_block: Option<Box<ProjectionDispatchBlock>>,
     #[serde(default)]
     pub turn_index: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -475,6 +478,22 @@ pub struct ProjectionRecoveryPause {
     pub agent_home_confirmed_at: Option<DateTime<Utc>>,
 }
 
+/// Runtime-owned context notice retained while operating from fallback Home.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectionRecoveryNotice {
+    pub old_execution_root_id: String,
+    pub old_execution_root: std::path::PathBuf,
+}
+
+/// Durable status evidence for a projection gate that still defers dispatch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectionDispatchBlock {
+    pub execution_root_id: String,
+    pub reason: String,
+    pub first_observed_at: DateTime<Utc>,
+    pub release_condition: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentStateChangedEvent {
     pub agent_id: String,
@@ -607,6 +626,8 @@ impl AgentState {
             active_workspace_entry: None,
             worktree_session: None,
             projection_recovery_pause: None,
+            projection_recovery_notice: None,
+            projection_dispatch_block: None,
             turn_index: 0,
             current_turn_id: None,
             current_turn_work_item_id: None,
