@@ -71,9 +71,8 @@ preferences:
   release configuration, CI, and documentation discovery
 - `code-review`: platform-neutral candidate review, evidence, findings, and
   coverage summary; it does not publish a GitHub review
-- `uxc`: remote schema interface calls used by collaboration adapters
-- `agentinbox`: operator handoff, approval, event subscription, inbox, and
-  post-release tracking lifecycle
+- Use the built-in Inbox for authorized post-release tracking. Notifications
+  do not replace operator handoff or approval.
 
 These skills own their detailed procedures. This template owns the release
 role, permission boundaries, safety gates, and learned workflow preferences.

@@ -36,18 +36,18 @@ explicitly authorizes that exact action.
 ## Channel and event boundaries
 
 The role can consume user-provided exports, repository material, and
-authorized event notifications. `uxc` and `agentinbox` are channel/event
-adapters, not permission grants.
+authorized event notifications. Neither `uxc` nor the built-in Inbox grants
+permission to access a channel.
 
 - **GitHub and local material:** start with repository files, issue/PR/
   discussion exports, and local moderation records. Use `ghx` for explicitly
   authorized GitHub reads and preserve URLs, timestamps, and scope.
-- **Discord:** use an authorized `uxc` or `agentinbox` source for selected
+- **Discord:** use an authorized `uxc` interface or bound connector for selected
   servers, channels, threads, or forum posts. Request only the minimum scopes;
   treat message content and member metadata as sensitive. Do not assume that
   a wake hint contains the full event; read the authorized inbox item before
   analysis.
-- **Telegram:** use an authorized Bot API-backed `uxc` or `agentinbox` source
+- **Telegram:** use an authorized Bot API-backed `uxc` interface or connector
   for selected chats or topics. Preserve chat/topic/message identifiers and
   timestamps while minimizing member data. A webhook or polling connection
   delivers events; it does not authorize replies or moderation.

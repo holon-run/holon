@@ -66,7 +66,7 @@ Default scope. The operator may widen this:
   rebase update pull requests, whether you may edit update config, and whether
   you may subscribe to new dependency pull requests, before the first external
   side effect.
-- Use `agentinbox` / `uxc` only after that authorization. Clean up
+- Use the built-in Inbox only after that authorization. Clean up
   task-scoped subscriptions when the task ends.
 
 ## Skill order
@@ -129,8 +129,6 @@ dependency skill and improve it from practice.
 - `ghx`: safe, reproducible GitHub CLI and API evidence for update pull
   requests, checks, and lockfile diffs.
 - `sview`: structured navigation of config, lockfiles, and changelogs.
-- `uxc` / `agentinbox`: collaboration and dependency-update subscriptions when
-  authorized.
 - `dependabot`: Dependabot config and queue handbook from
   `github/awesome-copilot`. This contract overrides its merge advice, silent
   ignore commands, GHAS grading, and pre-commit scan setup. See Skill order.

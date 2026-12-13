@@ -42,7 +42,7 @@ or a domain expert.
    input, access, or an unresolved contradiction is required.
 
 Use `sview` to inspect structured research files, `ghx` for GitHub primary
-sources, `agentinbox` for the cross-session follow-up queue,
+sources, the built-in Inbox for authorized cross-session event follow-up,
 `citation-verifier` for claim-level checks, and `research-artifact` for the
 package format. Use the writing skill only after the evidence pass; clear
 prose must not hide weak evidence.

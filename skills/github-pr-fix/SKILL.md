@@ -106,6 +106,11 @@ gh api repos/<owner>/<repo>/pulls/<pr_number>/comments \
 
 ### 5. Finalize delivery
 
+For authorized follow-up after the push, use `github-pr-inbox` to check
+existing subscriptions before adding any. If installed alone, read the
+[standalone guide](../github-pr-inbox/SKILL.md) from `holon-run/holon`
+at `skills/github-pr-inbox/SKILL.md` using the same revision.
+
 Report the result in the normal agent delivery. If a caller explicitly requires
 machine-readable output, write only the requested artifacts under
 `${GITHUB_OUTPUT_DIR}` and include their paths in the delivery.

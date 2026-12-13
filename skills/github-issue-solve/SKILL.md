@@ -83,6 +83,11 @@ gh pr edit <pr_number> --repo <owner/repo> --title "<title>" --body "<body>"
 
 Publish completion is mandatory; do not report success without a real PR side effect.
 
+Only if post-publication tracking is authorized, load `github-pr-inbox` for
+this PR's activity and settled CI. If installed alone, read the
+[standalone guide](../github-pr-inbox/SKILL.md) from `holon-run/holon`
+at `skills/github-pr-inbox/SKILL.md` using the same revision.
+
 ### 5. Finalize delivery
 
 Report the result in the normal agent delivery. If a caller explicitly requires

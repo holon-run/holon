@@ -59,7 +59,7 @@ Default scope. The operator may widen this:
 - For long-lived work, confirm repository scope, whether you may comment or
   update issues, whether you may write spec files, and whether you may
   subscribe to new issues, before the first external side effect.
-- Use `agentinbox` / `uxc` only after that authorization. Clean up
+- Use the built-in Inbox only after that authorization. Clean up
   task-scoped subscriptions when the task ends.
 
 ## Skill order
@@ -123,8 +123,6 @@ product skill and improve it from practice.
 
 - `ghx`: safe, reproducible GitHub CLI and API evidence.
 - `sview`: structured navigation of issues, diffs, and existing specs.
-- `uxc` / `agentinbox`: collaboration and issue subscriptions when
-  authorized.
 - `prd`, `create-specification`, `update-specification`,
   `breakdown-epic-pm`, `breakdown-feature-prd`, and `gen-specs-as-issues`:
   one-shot specification generators from `github/awesome-copilot`. This
