@@ -112,6 +112,62 @@ class RustSelectionTests(unittest.TestCase):
                 self.assertEqual(plan["rust_test_shards"], list(selection.RUST_TEST_SHARDS))
         self.assertFalse(self.plan("src/cli.rs", "crates/holon-runtime/src/runtime/tests/scheduler.rs")["cli_only"])
 
+    def tiers(self, *paths):
+        preview = selection.runtime_tier_preview(paths, self.plan(*paths))
+        return {group: tier for group, (tier, _) in preview.items()}
+
+    def test_tier_preview_respects_existing_narrow_plans(self):
+        self.assertEqual(self.tiers("src/cli.rs"), {})
+        self.assertEqual(self.tiers("crates/holon-daemon/src/tests/mod.rs"), {})
+        self.assertEqual(self.tiers("crates/holon-runtime/src/runtime/tests/scheduler.rs"),
+                         {"a": "full"})
+        self.assertEqual(self.tiers("tests/cli_json_contract.rs"), dict.fromkeys("abcde", "core"))
+
+    def test_tier_preview_includes_consumers_and_unions_changed_test_groups(self):
+        src = "crates/holon-runtime/src/"
+        roster = src + "host/agent_list_read.rs"
+        expected = {"a": "full", "b": "core", "c": "core", "d": "full", "e": "core"}
+        self.assertEqual(self.tiers(roster), expected)
+        reader = src + "runtime_db/reader_pool_tests.rs"
+        expected["b"] = "full"
+        self.assertEqual(self.tiers(roster, reader), expected)
+        self.assertEqual(self.tiers(reader, roster, "tests/http_control.rs"), expected)
+        expected["c"] = "full"
+        self.assertEqual(self.tiers(reader, roster, src + "x_search.rs"), expected)
+
+    def test_unknown_or_shared_changes_override_narrower_tier_suggestions(self):
+        reviewed = "crates/holon-runtime/src/runtime/agent_summary_read.rs"
+        full = dict.fromkeys("abcde", "full")
+        self.assertEqual(self.tiers(), full)
+        for path in ("crates/holon-runtime/src/runtime_db/migrations.rs",
+                     "crates/holon-runtime/src/runtime/tests/support.rs",
+                     "crates/holon-runtime/src/runtime/missing_tests.rs",
+                     "tests/support/http_control.rs", "Cargo.lock", "scripts/ci_test_shards.py"):
+            with self.subTest(path=path):
+                self.assertEqual(self.tiers(reviewed, path), full)
+
+    def test_tier_preview_does_not_change_executable_outputs(self):
+        paths = ["crates/holon-runtime/src/runtime/agent_summary_read.rs"]
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory, "outputs")
+                summary = Path(directory, "summary")
+                with patch.dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_OUTPUT=str(output),
+                                GITHUB_STEP_SUMMARY=str(summary)), \
+                        patch.object(selection, "changed_paths", return_value=paths), \
+                        patch.object(selection, "reverse_dependencies", return_value=self.graph), \
+                        redirect_stdout(io.StringIO()):
+                    selection.plan("HEAD")
+                actual = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual({key: json.loads(value) for key, value in actual.items()},
+                                 self.plan(*paths))
+                self.assertNotIn("core", output.read_text())
+                if event == "pull_request":
+                    self.assertIn("| lib-b | b | core |", summary.read_text())
+                    self.assertIn("| lib-a | a | full |", summary.read_text())
+                else:
+                    self.assertFalse(summary.exists())
+
     def test_golden_db_gate_paths_run_the_full_test_shard_set(self):
         # #4716: PRs touching the migration chain, the runtime_db, or the
         # host startup-recovery surface must run the golden-db replay gate,

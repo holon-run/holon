@@ -1,6 +1,14 @@
 # Rust 核心测试分层提案
 
-草案基于 `f170aaf4c`。本次只设计，不改变当前 CI、发布门禁或本地命令。继续使用 Cargo 和 libtest。[nextest 试点结论](https://github.com/holon-run/holon/issues/4273#issuecomment-7667060050) 留待分层后复评。
+基线为 `f170aaf4c`。当前阶段只展示计划。已有 CI 执行范围和发布门禁保持不变。继续使用 Cargo 和 libtest。[nextest 试点结论](https://github.com/holon-run/holon/issues/4273#issuecomment-7667060050) 留待分层后复评。
+
+## 查看预览
+
+涉及 Rust 的 PR 在 Detect changes 的步骤摘要里展示已选 runtime 组、建议层级和原因。建议只写入日志和摘要，不传给执行任务。本地用 `python3 scripts/ci_rust_selection.py plan origin/main` 比较已提交的 HEAD 和基线。标准输出仍是现有的 CI 选择结果，建议写入标准错误。
+
+- 当前只为三个生产文件预览缩减。修改 `runtime/agent_summary_read.rs` 或 `host/agent_list_read.rs` 时，a 与 d 组全量，以覆盖 runtime 和 host 两端的读取。修改 `x_search.rs` 时，a、c、d 组全量，包含运行时调度、工具和配置。路径均相对 `crates/holon-runtime/src`。
+- 根包 CLI、control 分片直接拥有的集成测试入口变动时，这些独立测试目标仍正常执行。只改此类入口时可预览全部 runtime 组为核心。共享夹具和未识别改动仍建议全量。
+- 可在本地运行 `HOLON_TEST_TIER=core HOLON_LIB_TEST_SHARD=a cargo test --locked --manifest-path crates/holon-runtime/Cargo.toml --lib -- --list`。目前只有构建脚本的独立测试夹具演示了扩展用例的筛选，仓库中的实际测试均保留在核心集合，不能从预览推算节省时间。
 
 ## 先试 holon-runtime
 
@@ -20,7 +28,7 @@
 
 - 新测试默认核心。明确保留入队与去重、唤醒与中断恢复、Task 结算、权限隔离、提交与回滚、兼容性及数据完整性的关键回归。唯一保护某项风险的用例即使很慢也留在核心。
 - 只把有同一风险代表用例的扩展矩阵、长历史及规模变体移入独立测试子模块。评审时给出保留的核心测试名、额外覆盖、强制全跑的变更范围和耗时证据。共享 fixture 留在两种模式都能访问的位置。宿主依赖和执行时长均不能单独决定层级。
-- 拟在现有 build.rs 增加 `HOLON_TEST_TIER=core|full`。未设置时为 full，非法值报错。注册 check-cfg 和 rerun-if-env-changed，只对 runtime 测试模块使用下列条件，保留父模块的分片条件。生产代码、依赖 feature、线程数和重试策略不变。
+- 根包和 runtime 的共享构建脚本支持 `HOLON_TEST_TIER=core|full`。未设置时为 full，非法值报错。已注册 check-cfg 和 rerun-if-env-changed。后续只对审核过的 runtime 测试模块使用下列条件，保留父模块的分片条件。生产代码、依赖 feature、线程数和重试策略不变。
 
 ```rust
 #[cfg(all(test, not(holon_core_tests_only)))]

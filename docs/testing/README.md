@@ -46,6 +46,12 @@ removing its check. A green run, unchanged coverage, fewer tests, or faster CI
 is supporting evidence, not proof that the right failures are still caught.
 Record non-obvious decisions in the PR; no per-test form is required.
 
+## Runtime tier preview
+
+Rust PRs show a proposed core/full split in the Detect changes summary.
+The preview does not change test execution. See the [tier proposal and local
+commands](core-test-tiers-proposal.md) for the pilot scope.
+
 ## Existing fixtures and acceptance procedures
 
 - [Explicit task-ready fixtures](task-fixtures.md)
