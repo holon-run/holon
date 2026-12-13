@@ -27,10 +27,11 @@ import { ToolExecutionContent } from "./ToolExecutionRenderers";
 import { AgentTasksPanel } from "./AgentTasksPanel";
 import { TimerContentEditor, timerContentValues, timerDisplayName, type TimerContentPatch } from "./TimerContentEditor";
 import { AgentWorkItemsPanel } from "./AgentWorkItemsPanel";
+import { AgentConnectorsOverviewSection } from "./AgentConnectorManagerPanel";
 import { RuntimeHttpError } from "../../runtime/client";
 import { useRuntimeStore } from "../../runtime/runtime-store";
 import { isAgentHomeWorkspace } from "./RightSidePanel";
-import type { AgentSummary, AgentControlAction, AgentDeletionStatus, SkillCatalogEntry, SkillCatalogState, TaskSummary, TaskTargetRef, ToolExecutionDetailState, WorkItemDetailState, WorkItemSummary } from "../../runtime/types";
+import type { AgentSummary, AgentControlAction, AgentDeletionStatus, RuntimeConnection, SkillCatalogEntry, SkillCatalogState, TaskSummary, TaskTargetRef, ToolExecutionDetailState, WorkItemDetailState, WorkItemSummary } from "../../runtime/types";
 import type { components } from "../../runtime/generated/openapi";
 import { useTranslation } from "react-i18next";
 import i18next from "i18next";
@@ -49,6 +50,9 @@ interface AgentOverviewPanelProps {
   onDisableAgentSkill: (name: string) => void;
   onOpenSkill: (skillId: string) => void;
   onOpenSkillManager: () => void;
+  connection?: RuntimeConnection;
+  onOpenConnectorManager?: () => void;
+  onOpenConnectorSettings?: () => void;
   onBrowseFiles: (location: import("../../runtime/types").WorkspaceFileLocation) => void;
   onControlAgent?: (action: AgentControlAction) => Promise<void>;
   onDeleteAgent?: (cascadePrivateChildren: boolean) => Promise<void>;
@@ -374,6 +378,9 @@ export function AgentOverviewPanel({
   onDisableAgentSkill,
   onOpenSkill,
   onOpenSkillManager,
+  connection,
+  onOpenConnectorManager,
+  onOpenConnectorSettings,
   onBrowseFiles,
   onControlAgent,
   onDeleteAgent,
@@ -757,6 +764,15 @@ export function AgentOverviewPanel({
           </button>
         </div>
       </CollapsibleInspectorCard>
+
+      {connection && onOpenConnectorManager ? (
+        <AgentConnectorsOverviewSection
+          agentId={agent.id}
+          connection={connection}
+          onOpenConnectorManager={onOpenConnectorManager}
+          onOpenConnectorSettings={onOpenConnectorSettings}
+        />
+      ) : null}
 
       {onControlAgent || onDeleteAgent ? (
         <CollapsibleInspectorCard
