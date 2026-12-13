@@ -3086,6 +3086,13 @@
         "required": false
       },
       {
+        "long": "receive-filter",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "retire-on-terminal",
         "short": null,
         "default_value": null,
@@ -3097,6 +3104,13 @@
       },
       {
         "long": "ttl",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "wake-filter",
         "short": null,
         "default_value": null,
         "possible_values": null,
@@ -3236,6 +3250,13 @@
         "required": false
       },
       {
+        "long": "receive-filter",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "retire-on-terminal",
         "short": null,
         "default_value": null,
@@ -3247,6 +3268,13 @@
       },
       {
         "long": "ttl",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "wake-filter",
         "short": null,
         "default_value": null,
         "possible_values": null,
@@ -3333,6 +3361,20 @@
       },
       {
         "long": "quiet-window-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "receive-filter",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "wake-filter",
         "short": null,
         "default_value": null,
         "possible_values": null,

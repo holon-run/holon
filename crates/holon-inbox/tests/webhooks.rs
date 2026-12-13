@@ -55,6 +55,7 @@ fn webhook_ensure_is_idempotent_and_returns_the_same_token() {
                 notify_policy: NotifyPolicy::Quiet,
                 quiet_window_ms: 500,
                 max_hold_ms: 900,
+                filters: None,
             },
             || token(2),
             at(10),

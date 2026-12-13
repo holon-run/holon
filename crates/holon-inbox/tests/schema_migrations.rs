@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 const APPLICATION_ID: i64 = 0x4849_4e42;
-const CURRENT_VERSION: i64 = 4;
+const CURRENT_VERSION: i64 = 5;
 
 fn legacy_database(conn: &Connection, version: i64) {
     // Build actual historical schemas, never by stamping a current schema.
@@ -16,6 +16,10 @@ fn legacy_database(conn: &Connection, version: i64) {
     }
     if version >= 3 {
         conn.execute_batch(include_str!("fixtures/schema_v3_migration.sql"))
+            .unwrap();
+    }
+    if version >= 4 {
+        conn.execute_batch(include_str!("fixtures/schema_v4_migration.sql"))
             .unwrap();
     }
     conn.pragma_update(None, "application_id", APPLICATION_ID)
@@ -60,7 +64,7 @@ fn current_schema(conn: &Connection) -> Vec<String> {
 }
 
 #[test]
-fn v1_v2_and_v3_upgrade_to_the_fresh_v4_schema() {
+fn historical_databases_upgrade_to_the_fresh_schema() {
     let dir = tempfile::tempdir().unwrap();
     let fresh_path = dir.path().join("fresh.db");
     let fresh = Connection::open(&fresh_path).unwrap();
@@ -68,7 +72,7 @@ fn v1_v2_and_v3_upgrade_to_the_fresh_v4_schema() {
     drop(InboxStore::open(&fresh_path, InboxConfig::default()).unwrap());
     let expected_schema = current_schema(&fresh);
 
-    for version in [1, 2, 3] {
+    for version in 1..CURRENT_VERSION {
         let path = dir.path().join(format!("v{version}.db"));
         let conn = Connection::open(&path).unwrap();
         legacy_database(&conn, version);
@@ -81,9 +85,16 @@ fn v1_v2_and_v3_upgrade_to_the_fresh_v4_schema() {
                  'old event', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
         )
         .unwrap();
-        if version == 3 {
+        if version >= 3 {
             conn.execute(
                 "UPDATE inbox_bindings SET mcp_failure_kind = 'input_contract' WHERE binding_id = 'old-binding'",
+                [],
+            )
+            .unwrap();
+        }
+        if version >= 4 {
+            conn.execute(
+                "UPDATE inbox_entries SET entity_key = 'v1:test:42', operation_key = 'v1:test:42:write' WHERE entry_id = 'old-entry'",
                 [],
             )
             .unwrap();
@@ -118,7 +129,14 @@ fn v1_v2_and_v3_upgrade_to_the_fresh_v4_schema() {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        assert_eq!(entry, ("old event".into(), None, None), "v{version}");
+        assert_eq!(entry.0, "old event", "v{version}");
+        assert_eq!(entry.1.as_deref(), (version >= 4).then_some("v1:test:42"));
+        assert_eq!(
+            entry.2.as_deref(),
+            (version >= 4).then_some("v1:test:42:write")
+        );
+        let (unread, groups) = store.read_wake_preview("alice", 1, 1).unwrap();
+        assert_eq!((unread, groups.len()), (1, 1), "v{version}");
         let diagnostic: Option<String> = conn
             .query_row(
                 "SELECT mcp_failure_kind FROM inbox_bindings WHERE binding_id = 'old-binding'",
@@ -128,7 +146,7 @@ fn v1_v2_and_v3_upgrade_to_the_fresh_v4_schema() {
             .unwrap();
         assert_eq!(
             diagnostic.as_deref(),
-            (version == 3).then_some("input_contract")
+            (version >= 3).then_some("input_contract")
         );
         let new_token = format!("tok-{:032}", 2);
         let webhook = store
