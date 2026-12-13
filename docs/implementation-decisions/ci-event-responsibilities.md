@@ -1,38 +1,31 @@
 # CI event responsibilities
 
-Decision:
+Pull requests keep path-scoped gates. The [runtime tier selector](../testing/core-test-tiers.md)
+runs Core plus directly edited tests. Expanding an entire module for a production
+change forced recompilation of large test binaries even for a handful of cases.
 
-- Pull requests retain path-scoped build, quality and test gates.
-- Main pushes retain path-scoped builds and compile checks, not test execution
-  or non-build quality gates.
-- The daily `02:40 UTC` schedule and `workflow_dispatch` retain full coverage,
-  including the five existing Apple jobs. Their conditions are unchanged.
+Main pushes preserve image publication, cache writes and the per-commit status
+used by Beta Train. PRs and scheduled runs own test execution. Chromium P0 runs
+on PRs, nightly and manual runs.
 
-Mixed entrypoints must select the appropriate command, not skip the whole job:
+Daily CI at 02:40 UTC and manual CI retain the full platform matrix. Three
+intermediate schedules at 08:40, 14:40 and 20:40 UTC run the Rust tests and
+concurrent suite. The latest actual scheduled Rust result for the same SHA
+can suppress duplicate work. Skipped jobs cannot prove coverage. A failed
+lookup runs the tests. The CI Timing summary reports Rust status separately
+from platform results.
 
 | Component | Main push | PR / nightly / manual |
 | --- | --- | --- |
-| Rust | Existing build/check commands; independent crates use `cargo check` | PRs link binaries and check all targets for root changes. Full sweeps also link benchmarks and examples. The crates shard tests selected packages. |
+| Rust | `cargo check --locked --bins` for root scope, selected crate checks for standalone scope | PRs link binaries and check all targets for root changes. Full sweeps also link benchmarks and examples. The crates shard tests selected packages. |
 | Web | `make web` (including API, App and Conversation SDK builds) | `make web-ci` |
 | Conversation SDK | `npm ci && npm run build` | `make conversation-sdk-ci` |
 | Android | Existing APK/AAB tasks, without unit tests | Existing tooling/unit/screenshot/lint and packaging gates |
 | Docker | Existing image build | Image build, smoke and E2E validation |
 
-Reason:
-
-The main-push safety net detects compilation/build failures without repeating
-PR tests. A successful main-push build is not evidence of logical correctness.
-The [independent crate selector](ci-crate-lib-test-shard.md) supplies the
-same manifest list for push checks and PR tests, including `holon-web-retrieval`.
-`make build` includes `cargo test --no-run`: compiling test targets is allowed;
-running them is not.
-
-Boundary:
-
-Path filters, runners, resource budgets, timeouts, retry policy, concurrency,
-and existing image publication are unchanged. Main pushes no longer export
-images solely for skipped downstream test jobs. Build errors remain fatal;
-the timing summary does not replace the underlying job conclusions.
+The main-push check catches compilation failures but cannot establish logical
+correctness. The daily all-target build still links tests and benchmarks.
+Beta retains its candidate-specific runtime and E2E checks.
 
 Verification:
 

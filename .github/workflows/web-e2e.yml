@@ -10,15 +10,6 @@ on:
       - "build.rs"
       - "src/**"
       - "web-gui/**"
-  push:
-    branches: [main]
-    paths:
-      - ".github/workflows/web-e2e.yml"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "build.rs"
-      - "src/**"
-      - "web-gui/**"
   schedule:
     - cron: "37 3 * * *"
   workflow_dispatch:
@@ -34,7 +25,6 @@ permissions:
 jobs:
   chromium-p0:
     name: Chromium P0
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:

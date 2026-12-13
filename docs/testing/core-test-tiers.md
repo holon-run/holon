@@ -22,7 +22,7 @@ Core 要回答两个问题。新节点能否启动、接收输入并交付结果
 | lib-b · d | 配置、监听优先、启动隔离、默认 Agent、单次执行 |
 | lib-a · e | 原子提交、回滚、启动重放、任务结算和停止凭据 |
 
-同一任务有至少两个组只需跑核心契约时，合并编译一次。`core-a` 覆盖 a、c、e，`core-b` 覆盖 b、d。需要 full 或补跑变更模块的组仍单独编译，合并目标会排除这些组。只有一个组可合并时也沿用原目标。这样普通 PR 最少编译两个 runtime 测试目标，两个任务仍能并行。
+普通 PR 的两个任务并行编译。`core-a` 覆盖 a、c、e，`core-b` 覆盖 b、d。直接修改测试函数时，该组使用原目标，保证能枚举 Full 中的用例。其余组仍共用合并目标。只选一个组时沿用原目标。
 
 编译后先用 libtest 枚举该目标的清单，核对归属、重复项和空组。模块按 `::` 边界匹配，包含子模块，跳过 `extended_tests`。CI 中任何契约路径没有匹配项都会失败，即使本次选择 full。Core 将解析后的名字通过 `--exact` 交给 libtest。Full 不传用例过滤器。原有 `#[ignore]` 规则不变。CI 产物 `lib-test-names-*.json` 和 `lib-test-selected-*.json` 分别记录该目标编译出的用例和实际选中清单。共享辅助代码可能带入额外测试，因此合并目标仍需精确筛选。
 
@@ -30,14 +30,15 @@ Core 要回答两个问题。新节点能否启动、接收输入并交付结果
 
 新增用例如果属于核心契约模块，会自动随该模块运行。其他用例进入 full。为新增的关键行为选择一个能观察失败的稳定契约模块或单个测试，在清单中明确归属。大规模变体应与核心用例共享断言并放在 `extended_tests` 子模块。
 
-## PR 如何补充覆盖
+## PR 的选择边界
 
-[选择器](../../scripts/ci_rust_selection.py) 保留已有包、作业和编译组选择。对每个已选 runtime 组，以下规则取并集，full 优先。
+[选择器](../../scripts/ci_rust_selection.py) 先按依赖和路径选择任务，再对已选 runtime 组应用以下规则。
 
-- 普通 PR 运行核心契约，再加上变更模块的测试，包括该模块下的扩展用例。对 `runtime` 和 `runtime_db`，匹配下一层子模块及同名测试模块。例如修改 `runtime_db/task_snapshot/reads.rs` 会覆盖 `runtime_db::task_snapshot`、`runtime_db::task_snapshot_tests`、`runtime_db::tests::task_snapshot`。其余按顶层模块匹配。这是按路径补充覆盖，无法推断全部间接调用。
-- 修改测试文件会让所属组跑 full。仅修改可精确归属的测试文件时保留原来的窄选择。涉及批量投递、任务结算、事件读取、索引、存储和工作区的路径按 `RUNTIME_FULL_GROUPS` 提升相关组。
-- 不可用的 diff、共享构建输入、CI 工作流、共享测试支持、数据库迁移、`holon-storage`、删除 runtime 文件等情况保留 full。未提供核心组时默认 full，非法组名报错。
-- push 沿用已有选择。每日定时和手动触发的 CI 运行全量。Beta Train 打新标签前要求 [Release E2E](../../.github/workflows/release-e2e.yml) 成功。两个 Beta runtime 任务检出候选镜像对应的 SHA，独立于 E2E 的 harness_ref，运行五组 full。
+- 普通代码修改只执行 Core。修改存储、迁移或共享夹具不会自动扩大到整个模块或 Full。独立 crate 和进程级测试仍由各自的任务执行。只改根 `tests/support/**/*.rs` 时，测试任务覆盖 control、cli、misc 和 concurrent，不选 runtime 单测和独立 crate。
+- 选择器从 Git 差异识别常规 `#[test]` 和 `#[tokio::test]` 函数。普通 PR 在 Core 上补跑新增和修改的函数。只改能精确归组的独立测试文件时，若找到所有目标，就只跑这些用例。按所属组和函数名匹配编译清单，重名时保留所有匹配项。未匹配时发出警告并保留 Core。
+- 宏展开、条件编译、共享辅助函数和间接影响无法仅靠文本差异完整推断。需要扩大覆盖时给 PR 添加 `ci:full` 标签，在 CI 路径过滤范围内触发完整 Rust 测试。移除标签后下一次提交恢复默认选择。差异不可用时保守回退 Full。
+- 每天 UTC 02:40 和手动触发保留全平台全量。UTC 08:40、14:40、20:40 检查同一提交最近的定时 Rust 测试结果。六个分片和并发测试全部成功才跳过，失败或无法确认时重跑。查看 CI Timing 的 Rust Full 摘要及失败任务日志。
+- main push 对根程序执行 `cargo check --locked --bins`，独立 crate 范围的提交执行所选 crate 检查。保留镜像发布和 Beta 的 main 状态门禁。Beta Train 打标签前仍要求 [Release E2E](../../.github/workflows/release-e2e.yml) 在候选版本上完成两个 runtime 任务的五组 Full。
 
 ## 本地验证
 

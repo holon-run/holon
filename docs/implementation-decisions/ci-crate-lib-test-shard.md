@@ -9,7 +9,7 @@ default features. The root build separately checks the `local-onnx` feature.
 The [dependency selector](ci-rust-dependency-selection.md) supplies the PR
 selection. A change confined to an independent crate's tests runs the
 `crates` shard alone within the Rust Test matrix. A root-only change can
-omit that shard. Pushes check selected packages in Rust build. Shared inputs,
+omit that shard. Standalone-only pushes check selected packages in Rust build. Shared inputs,
 missing comparisons, scheduled sweeps and manual sweeps use all independent
 packages. A missing or null selection means all, an empty array means none,
 and an unknown name fails the job.
@@ -17,8 +17,7 @@ and an unknown name fails the job.
 The shard discovers `crates/*/Cargo.toml` because the packages have their own
 manifests and lockfiles outside a Cargo workspace. Its coverage check still
 requires a library target and excludes only `holon-runtime`, whose tests
-belong to the memory-bounded `lib-a` and `lib-b` jobs. New manifests trigger
-full validation.
+belong to the memory-bounded `lib-a` and `lib-b` jobs. New manifests select all packages. Runtime test tiers are decided separately.
 
 Previously the `crates` shard ran every independent library while Rust build
 also tested selected packages in separate target directories. That compiled

@@ -59,6 +59,7 @@ on:
       - "scripts/beta-real-lib-*.sh"
       - "scripts/test-beta-real-lib-smoke-*.sh"
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     branches: [main]
     paths:
       - ".github/workflows/ci.yml"
@@ -122,12 +123,13 @@ on:
     # Nightly full-sweep safety net: PRs and main pushes skip Apple jobs,
     # so every enabled tier still runs once a day.
     - cron: "40 2 * * *"
+    - cron: "40 8,14,20 * * *"
 
 concurrency:
   # Main pushes get a per-commit group: a group allows only one running and
   # one pending run, so queued main CI runs were cancelled when the next push
   # arrived. PRs keep the per-PR group with cancel-on-update.
-  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.event.schedule || github.event.pull_request.number || github.ref }}-${{ github.event.action == 'labeled' && github.event.label.name != 'ci:full' && github.run_id || 'active' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -136,15 +138,16 @@ permissions:
 jobs:
   changes:
     name: Detect changes
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:full'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
+      actions: read
     outputs:
-      # Full sweep = workflow_dispatch or schedule: every tier runs and
-      # path filters are ignored (the filter step is skipped).
-      full_sweep: ${{ github.event_name != 'push' && github.event_name != 'pull_request' }}
+      full_sweep: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '40 2 * * *' }}
+      rust_sweep: ${{ steps.cadence.outputs.rust_sweep }}
       docker: ${{ steps.filter.outputs.docker }}
       rust: ${{ steps.filter.outputs.rust }}
       root_rust: ${{ steps.rust-selection.outputs.root || steps.filter.outputs.rust }}
@@ -154,7 +157,7 @@ jobs:
       runtime_tests_only: ${{ steps.rust-selection.outputs.runtime_tests_only }}
       runtime_test_groups: ${{ steps.rust-selection.outputs.runtime_test_groups }}
       runtime_core_groups: ${{ steps.rust-selection.outputs.runtime_core_groups }}
-      runtime_changed_modules: ${{ steps.rust-selection.outputs.runtime_changed_modules }}
+      runtime_changed_tests: ${{ steps.rust-selection.outputs.runtime_changed_tests }}
       rust_test_shards: ${{ steps.rust-selection.outputs.rust_test_shards }}
       template_validation: ${{ steps.filter.outputs.template_validation }}
       beta_smoke_scripts: ${{ steps.filter.outputs.beta_smoke_scripts }}
@@ -173,6 +176,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
+      - name: Check scheduled Rust coverage
+        id: cadence
+        if: github.event.schedule == '40 8,14,20 * * *'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_rust_selection.py scheduled
       - uses: dorny/paths-filter@v3
         id: filter
         if: github.event_name == 'push' || github.event_name == 'pull_request'
@@ -326,8 +335,9 @@ jobs:
 
       - name: Select Rust test packages
         id: rust-selection
-        if: steps.filter.outputs.rust == 'true'
+        if: steps.filter.outputs.rust == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full')
         env:
+          CI_FORCE_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') }}
           PUSH_BASE: ${{ github.event.before }}
         run: |
           base=HEAD^1
@@ -1071,8 +1081,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      # On a push, compile c here because the full Rust Test matrix is skipped.
-      HOLON_LIB_TEST_SHARD: c
       RUSTFLAGS: -D warnings
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
@@ -1101,21 +1109,21 @@ jobs:
         run: echo "Rust cache exact match = ${{ steps.rust-cache.outputs.cache-hit }}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build all targets, including benchmarks
-        if: needs.changes.outputs.full_sweep == 'true' || (github.event_name == 'push' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.cli_only != 'true')
+        if: needs.changes.outputs.full_sweep == 'true'
         run: make build
         env:
           # Scheduled and manual runs already compile c in lib-a.
-          SKIP_RUNTIME_LIBTEST_BUILD: ${{ github.event_name != 'push' && '1' || '0' }}
+          SKIP_RUNTIME_LIBTEST_BUILD: '1'
 
       - name: Build application binaries
         # PR test jobs already link the test targets. Still type-check all targets below.
-        if: needs.changes.outputs.cli_only == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true')
+        if: github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true'
         run: cargo build --locked --bins
 
       # No CI job runs the default complete test crate; keep that selector
       # warning-free. See docs/implementation-decisions/lib-test-compile-shards.md.
       - name: Check complete test crate with warnings denied
-        if: needs.changes.outputs.full_sweep == 'true' || (needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.cli_only != 'true')
+        if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || (needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.cli_only != 'true'))
         run: |
           cargo check --locked --all-targets
           cargo check --locked --manifest-path crates/holon-runtime/Cargo.toml --target-dir target --all-targets
@@ -1125,15 +1133,19 @@ jobs:
       # Release binaries build with --features local-onnx (see release.yml);
       # keep the feature-gated path compiling on CI.
       - name: Check with local-onnx feature
-        if: needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true'
+        if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true')
         run: cargo check --locked --features local-onnx
 
       - name: Check controlled recovery acceptance feature
-        if: needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true'
+        if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true')
         run: cargo check --locked --features recovery-acceptance
 
+      - name: Check main application
+        if: github.event_name == 'push' && needs.changes.outputs.root_rust == 'true'
+        run: cargo check --locked --bins
+
       - name: Check independent Rust crates
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && needs.changes.outputs.root_rust != 'true'
         env:
           RUST_CRATE_SELECTION: ${{ needs.changes.outputs.rust_crates }}
         run: python3 scripts/ci_rust_selection.py run check
@@ -1143,7 +1155,7 @@ jobs:
     # Compile under the 16 GB runner budget; see docs/implementation-decisions/ci-rust-memory-budget.md.
     name: Rust Test (${{ matrix.shard }})
     needs: changes
-    if: needs.changes.outputs.runtime_tests_only == 'true' || (github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true' || (needs.changes.outputs.rust == 'true' && needs.changes.outputs.rust_crates != '[]')))
+    if: github.event_name != 'push' && (needs.changes.outputs.runtime_tests_only == 'true' || needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.rust_sweep == 'true' || needs.changes.outputs.root_rust == 'true' || (needs.changes.outputs.rust == 'true' && needs.changes.outputs.rust_crates != '[]'))
     runs-on: ubuntu-latest
     # Temporarily allow lib-a to finish the full sweep (see #4944).
     timeout-minutes: ${{ matrix.shard == 'lib-a' && 75 || 60 }}
@@ -1155,7 +1167,7 @@ jobs:
       CI_CLI_ONLY: ${{ needs.changes.outputs.cli_only }}
       CI_RUNTIME_TESTS_ONLY: ${{ needs.changes.outputs.runtime_tests_only }}
       CI_RUNTIME_TEST_GROUPS: ${{ needs.changes.outputs.runtime_test_groups }}
-      CI_RUNTIME_CHANGED_MODULES: ${{ needs.changes.outputs.runtime_changed_modules }}
+      CI_RUNTIME_CHANGED_TESTS: ${{ needs.changes.outputs.runtime_changed_tests }}
       CI_RUNTIME_CORE_GROUPS: ${{ github.event_name == 'pull_request' && needs.changes.outputs.runtime_core_groups || '[]' }}
       CI_LIB_COMPILE_TIMING: "true"
       RUSTFLAGS: -D warnings
@@ -1237,7 +1249,7 @@ jobs:
     # Compile under the 16 GB runner budget; see docs/implementation-decisions/ci-rust-memory-budget.md.
     name: Rust Concurrent
     needs: changes
-    if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || (needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.cli_only != 'true'))
+    if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.rust_sweep == 'true' || (needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.cli_only != 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -1272,10 +1284,6 @@ jobs:
 
       - name: Test concurrent runtime lifecycles
         run: make test-concurrent
-
-      - name: Repeat core lifecycle tests on main
-        if: github.event_name == 'push'
-        run: make test-concurrent-repeat CONCURRENT_REPEATS=2
 
   e2e-scheduler:
     name: Scheduler Live Canary (optional)
@@ -1574,7 +1582,7 @@ jobs:
       - rust-concurrent
       - e2e-scheduler
       - scheduler-e2e-required
-    if: always() && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.rust == 'true')
+    if: always() && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.rust_sweep == 'true' || needs.changes.outputs.rust == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -1582,6 +1590,17 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+
+      - name: Report scheduled Rust regression status
+        if: github.event_name == 'schedule'
+        env:
+          MATRIX: ${{ needs.rust-test.result }}
+          CONCURRENT: ${{ needs.rust-concurrent.result }}
+        run: |
+          echo "Rust Full — test matrix $MATRIX, concurrent $CONCURRENT" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$MATRIX" != success || "$CONCURRENT" != success ]]; then
+            echo "::error::Scheduled Rust Full did not pass on $GITHUB_SHA"
+          fi
 
       - name: Download Rust test timing
         continue-on-error: true
