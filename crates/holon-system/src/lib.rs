@@ -27,7 +27,7 @@ pub use types::{
     workspace_access_mode_label, workspace_projection_kind_label, workspace_projection_label,
     CaptureSpec, DirEntry, EditOptions, EffectiveExecution, ExecutionBackendKind,
     ExecutionGuaranteeLevel, ExecutionPolicySnapshot, ExecutionProfile, ExecutionRootRef,
-    ExecutionScopeKind, ExecutionSnapshot, FileContent, FileRead, FileStat,
+    ExecutionScopeKind, ExecutionSnapshot, FileContent, FileRead, FileStat, ProcessEnvPolicy,
     ProcessExecutionCapabilitySnapshot, ProcessPurpose, ProcessRequest, ProcessResult,
     ProgramInvocation, RemoveOptions, ResourceAuthoritySnapshot, RunningProcessExitStatus,
     StdioSpec, StopSignal, WorkspaceAccessMode, WorkspaceProjectionKind, WriteOptions,

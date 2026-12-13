@@ -7,8 +7,8 @@ pub(crate) use cleanup::cleanup_completion_worktree_for_test;
 pub(crate) use cleanup::{cleanup_frozen_worktree, FrozenWorktreeCleanup, ObservedWorktreeCleanup};
 
 use crate::system::{
-    file::FileHost, CaptureSpec, ExecutionScopeKind, ProcessHost, ProcessPurpose, ProcessRequest,
-    ProgramInvocation, StdioSpec,
+    file::FileHost, CaptureSpec, ExecutionScopeKind, ProcessEnvPolicy, ProcessHost, ProcessPurpose,
+    ProcessRequest, ProgramInvocation, StdioSpec,
 };
 use crate::types::{WorkspaceProjectionMetadata, WorktreeSession};
 
@@ -203,6 +203,7 @@ impl RuntimeHandle {
                     },
                     cwd: Some(original_cwd.clone()),
                     env: vec![],
+                    env_policy: ProcessEnvPolicy::default(),
                     stdin: StdioSpec::Null,
                     tty: false,
                     capture: CaptureSpec::BOTH,
@@ -1285,6 +1286,7 @@ async fn git_output(
                 },
                 cwd: Some(cwd.to_path_buf()),
                 env: vec![],
+                env_policy: ProcessEnvPolicy::default(),
                 stdin: StdioSpec::Null,
                 tty: false,
                 capture: CaptureSpec::BOTH,

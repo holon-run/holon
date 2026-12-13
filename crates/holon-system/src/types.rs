@@ -58,6 +58,23 @@ pub enum ProgramInvocation {
     },
 }
 
+/// How a spawned process inherits the host environment.
+///
+/// `req.env` is always overlaid after the policy runs, so explicit entries win
+/// in every mode.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ProcessEnvPolicy {
+    /// Overlay `req.env` onto the full host environment (legacy behavior).
+    #[default]
+    Inherit,
+    /// Replace the environment entirely: only `req.env` is visible to the
+    /// child process.
+    Exclusive,
+    /// Keep the host environment except the listed keys, then overlay
+    /// `req.env`.
+    InheritStripped { remove: Vec<String> },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessPurpose {
     ToolExec,
@@ -96,6 +113,7 @@ pub struct ProcessRequest {
     pub program: ProgramInvocation,
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
+    pub env_policy: ProcessEnvPolicy,
     pub stdin: StdioSpec,
     pub tty: bool,
     pub capture: CaptureSpec,

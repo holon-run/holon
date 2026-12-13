@@ -517,6 +517,32 @@ pub async fn daemon_start_with_timeout(
     Ok(result)
 }
 
+/// Single-turn runtime variables stripped from a freshly launched `holon serve`.
+///
+/// `holon daemon start/restart` may run inside an agent command environment;
+/// those one-turn keys must not be baked into the long-lived serve process.
+/// Variables the serve process legitimately reads from the environment
+/// (`HOLON_CONTROL_TOKEN`, `HOLON_CONTROL_AUTH_MODE`, an explicitly
+/// configured default `HOLON_AGENT_ID`) are deliberately not listed.
+fn daemon_single_turn_env_keys_from<I>(vars: I) -> Vec<String>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    vars.into_iter()
+        .filter(|(key, _)| {
+            key == "HOLON_AGENT_HOME"
+                || key == "HOLON_RUNTIME"
+                || key.starts_with("HOLON_CALLER_")
+                || key.starts_with("HOLON_EXTERNAL_TRIGGER_")
+        })
+        .map(|(key, _)| key)
+        .collect()
+}
+
+fn daemon_single_turn_env_keys() -> Vec<String> {
+    daemon_single_turn_env_keys_from(std::env::vars())
+}
+
 async fn daemon_start_unlocked(
     config: &dyn DaemonConfig,
     serve_args: &[OsString],
@@ -618,6 +644,9 @@ async fn daemon_start_unlocked(
     }
     command.env("HOLON_CONTROL_AUTH_MODE", config.control_auth_mode_env());
     command.env(PRE_SERVER_PREPARED_ENV, &startup.startup_id);
+    for key in daemon_single_turn_env_keys() {
+        command.env_remove(key);
+    }
     if let Some(summary) = startup_summary {
         command.env(DAEMON_SERVE_RESOLUTION_ENV, summary);
     } else {
@@ -1813,4 +1842,53 @@ fn process_has_exited(_pid: u32) -> bool {
 pub(crate) fn proc_stat_state(stat: &str) -> Option<&str> {
     let after_comm = stat.rfind(')')?;
     stat[after_comm + 1..].split_whitespace().next()
+}
+
+#[cfg(test)]
+mod env_isolation_tests {
+    use super::*;
+
+    /// `holon daemon start/restart` must not bake single-turn variables into
+    /// the long-lived `holon serve` child (#4937 AC4).
+    #[test]
+    fn daemon_launch_strips_single_turn_env_keys_only() {
+        let vars = vec![
+            ("HOLON_AGENT_HOME".to_string(), "/agent/home".to_string()),
+            ("HOLON_RUNTIME".to_string(), "1".to_string()),
+            (
+                "HOLON_CALLER_AGENT_ID".to_string(),
+                "other-agent".to_string(),
+            ),
+            (
+                "HOLON_CALLER_SOURCE_WORK_ITEM_ID".to_string(),
+                "work_123".to_string(),
+            ),
+            (
+                "HOLON_EXTERNAL_TRIGGER_URL".to_string(),
+                "http://127.0.0.1/trigger".to_string(),
+            ),
+            // Legitimate serve-environment links stay inherited.
+            (
+                "HOLON_CONTROL_TOKEN".to_string(),
+                "control-token".to_string(),
+            ),
+            ("HOLON_CONTROL_AUTH_MODE".to_string(), "token".to_string()),
+            ("HOLON_AGENT_ID".to_string(), "default-agent".to_string()),
+            ("PATH".to_string(), "/usr/bin".to_string()),
+        ];
+
+        let mut stripped = daemon_single_turn_env_keys_from(vars);
+        stripped.sort();
+        assert_eq!(
+            stripped,
+            vec![
+                "HOLON_AGENT_HOME".to_string(),
+                "HOLON_CALLER_AGENT_ID".to_string(),
+                "HOLON_CALLER_SOURCE_WORK_ITEM_ID".to_string(),
+                "HOLON_EXTERNAL_TRIGGER_URL".to_string(),
+                "HOLON_RUNTIME".to_string(),
+            ],
+            "single-turn keys must be stripped, keep control-plane and explicit-agent keys"
+        );
+    }
 }

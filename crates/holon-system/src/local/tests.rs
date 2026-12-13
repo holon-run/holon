@@ -44,6 +44,7 @@ async fn runs_shell_and_argv_commands() {
                 },
                 cwd: None,
                 env: vec![],
+                env_policy: ProcessEnvPolicy::default(),
                 stdin: StdioSpec::Null,
                 tty: false,
                 capture: CaptureSpec::BOTH,
@@ -66,6 +67,7 @@ async fn runs_shell_and_argv_commands() {
                 },
                 cwd: None,
                 env: vec![],
+                env_policy: ProcessEnvPolicy::default(),
                 stdin: StdioSpec::Null,
                 tty: false,
                 capture: CaptureSpec::BOTH,
@@ -139,6 +141,7 @@ async fn spawns_and_stops_background_processes() {
                 },
                 cwd: None,
                 env: vec![],
+                env_policy: ProcessEnvPolicy::default(),
                 stdin: StdioSpec::Null,
                 tty: false,
                 capture: CaptureSpec::NONE,
@@ -169,6 +172,7 @@ async fn force_stops_background_process_without_grace_period() {
                 },
                 cwd: None,
                 env: vec![],
+                env_policy: ProcessEnvPolicy::default(),
                 stdin: StdioSpec::Null,
                 tty: false,
                 capture: CaptureSpec::NONE,
@@ -199,6 +203,7 @@ async fn spawns_processes_with_writable_piped_stdin() {
                 },
                 cwd: None,
                 env: vec![],
+                env_policy: ProcessEnvPolicy::default(),
                 stdin: StdioSpec::Piped,
                 tty: false,
                 capture: CaptureSpec::BOTH,
@@ -234,6 +239,7 @@ async fn spawns_tty_processes_with_writable_terminal_input() {
                 },
                 cwd: None,
                 env: vec![],
+                env_policy: ProcessEnvPolicy::default(),
                 stdin: StdioSpec::Null,
                 tty: true,
                 capture: CaptureSpec::BOTH,
@@ -268,4 +274,204 @@ async fn read_allows_absolute_paths_outside_execution_root() {
         .unwrap();
     assert_eq!(read.path, external);
     assert_eq!(read.content, "skill body");
+}
+
+// --- ProcessEnvPolicy isolation tests (#4937 AC1) ---
+
+/// Host-inherited keys simulating a polluted `holon serve` environment.
+const POLLUTED_ENV_KEYS: &[&str] = &[
+    "HOLON_AGENT_ID",
+    "HOLON_CALLER_AGENT_ID",
+    "HOLON_CONTROL_TOKEN",
+    "HOLON_EXTERNAL_TRIGGER_URL",
+];
+
+/// Serializes tests that mutate the process environment.
+static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct PollutedEnvGuard {
+    snapshots: Vec<(String, Option<std::ffi::OsString>)>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Pollutes the host environment with the listed keys, restoring each original
+/// value on drop. Tests touching the environment run serialized.
+fn pollute_host_env(extra: &[&str]) -> PollutedEnvGuard {
+    let lock = ENV_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut snapshots = Vec::new();
+    for key in POLLUTED_ENV_KEYS
+        .iter()
+        .copied()
+        .chain(extra.iter().copied())
+    {
+        snapshots.push((key.to_string(), std::env::var_os(key)));
+        std::env::set_var(key, "host-polluted");
+    }
+    PollutedEnvGuard {
+        snapshots,
+        _lock: lock,
+    }
+}
+
+impl Drop for PollutedEnvGuard {
+    fn drop(&mut self) {
+        for (key, original) in &self.snapshots {
+            match original {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+fn parse_env_dump(output: &str) -> std::collections::BTreeMap<String, String> {
+    output
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
+        .collect()
+}
+
+#[tokio::test]
+async fn exclusive_env_policy_replaces_the_host_environment() {
+    let _guard = pollute_host_env(&["NON_ALLOWLIST_MARKER"]);
+    let (_dir, execution) = effective_execution();
+    let system = LocalSystem::new();
+    let result = system
+        .run(
+            &execution,
+            ProcessRequest {
+                program: ProgramInvocation::Argv {
+                    program: "env".into(),
+                    args: vec![],
+                },
+                cwd: None,
+                env: vec![("ENV_POLICY_PROBE".to_string(), "exclusive".to_string())],
+                env_policy: ProcessEnvPolicy::Exclusive,
+                stdin: StdioSpec::Null,
+                tty: false,
+                capture: CaptureSpec::BOTH,
+                timeout: None,
+                purpose: ProcessPurpose::ToolExec,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(result.exit_status.success());
+    let seen = parse_env_dump(&String::from_utf8_lossy(&result.stdout));
+    assert_eq!(
+        seen.keys().collect::<Vec<_>>(),
+        vec!["ENV_POLICY_PROBE"],
+        "exclusive policy must expose only the request env, saw: {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn inherit_stripped_env_policy_keeps_regular_keys_and_removes_listed() {
+    let _guard = pollute_host_env(&[]);
+    let (_dir, execution) = effective_execution();
+    let system = LocalSystem::new();
+    let result = system
+        .run(
+            &execution,
+            ProcessRequest {
+                program: ProgramInvocation::Argv {
+                    program: "env".into(),
+                    args: vec![],
+                },
+                cwd: None,
+                env: vec![("ENV_POLICY_PROBE".to_string(), "stripped".to_string())],
+                env_policy: ProcessEnvPolicy::InheritStripped {
+                    remove: POLLUTED_ENV_KEYS
+                        .iter()
+                        .map(|key| key.to_string())
+                        .collect(),
+                },
+                stdin: StdioSpec::Null,
+                tty: false,
+                capture: CaptureSpec::BOTH,
+                timeout: None,
+                purpose: ProcessPurpose::ToolExec,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(result.exit_status.success());
+    let seen = parse_env_dump(&String::from_utf8_lossy(&result.stdout));
+    assert!(
+        seen.contains_key("PATH"),
+        "inherit-stripped policy must keep regular host variables"
+    );
+    for key in POLLUTED_ENV_KEYS {
+        assert!(
+            !seen.contains_key(*key),
+            "inherit-stripped policy must remove `{key}`, saw: {seen:?}"
+        );
+    }
+    assert_eq!(
+        seen.get("ENV_POLICY_PROBE").map(String::as_str),
+        Some("stripped")
+    );
+}
+
+#[tokio::test]
+async fn pty_exclusive_env_policy_replaces_the_host_environment() {
+    let _guard = pollute_host_env(&["NON_ALLOWLIST_MARKER"]);
+    let (_dir, execution) = effective_execution();
+    let system = LocalSystem::new();
+    // portable-pty resolves the program through the *child* environment, so
+    // an exclusive PTY env must carry PATH the way the harness allowlist does.
+    let path_value = std::env::var("PATH").unwrap_or_default();
+    let mut process = system
+        .spawn(
+            &execution,
+            ProcessRequest {
+                program: ProgramInvocation::Shell {
+                    command: "env".into(),
+                    shell: Some("sh".into()),
+                    login: false,
+                },
+                cwd: None,
+                env: vec![
+                    ("ENV_POLICY_PROBE".to_string(), "exclusive".to_string()),
+                    ("PATH".to_string(), path_value),
+                ],
+                env_policy: ProcessEnvPolicy::Exclusive,
+                stdin: StdioSpec::Null,
+                tty: true,
+                capture: CaptureSpec::BOTH,
+                timeout: None,
+                purpose: ProcessPurpose::CommandTask,
+            },
+        )
+        .await
+        .unwrap();
+    let mut stdout = process.take_stdout().unwrap();
+    let mut output = String::new();
+    stdout.read_to_string(&mut output).await.unwrap();
+    let status = process.wait().await.unwrap();
+    assert!(status.success());
+    let seen = parse_env_dump(&output);
+    // The shell itself injects bookkeeping variables such as PWD/SHELL, so a
+    // strict key-set assertion is not stable here. What the exclusive policy
+    // guarantees is that nothing from the polluted host environment passes
+    // through: the HOLON_* keys, the non-allowlisted marker, and any other
+    // host variable the shell does not re-create.
+    for key in POLLUTED_ENV_KEYS {
+        assert!(
+            !seen.contains_key(*key),
+            "pty exclusive policy must not leak `{key}`, saw: {seen:?}"
+        );
+    }
+    assert!(
+        !seen.contains_key("NON_ALLOWLIST_MARKER"),
+        "pty exclusive policy must not leak non-allowlisted host variables: {seen:?}"
+    );
+    assert_eq!(
+        seen.get("ENV_POLICY_PROBE").map(String::as_str),
+        Some("exclusive")
+    );
+    assert!(seen.contains_key("PATH"));
 }

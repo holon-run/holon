@@ -14,9 +14,9 @@ use crate::{
             read_output, BoundedOutputBuffer, BoundedOutputFile, OutputChunk, OutputStream,
         },
         process::ProcessNotStarted,
-        CaptureSpec, ExecutionScopeKind, ExecutionSnapshot, ProcessHost, ProcessPurpose,
-        ProcessRequest, ProgramInvocation, RunningProcess, RunningProcessExitStatus, StdioSpec,
-        StopSignal,
+        CaptureSpec, ExecutionScopeKind, ExecutionSnapshot, ProcessEnvPolicy, ProcessHost,
+        ProcessPurpose, ProcessRequest, ProgramInvocation, RunningProcess,
+        RunningProcessExitStatus, StdioSpec, StopSignal,
     },
     tool::helpers::{
         command_cost_diagnostics, command_digest, command_display, command_preview,
@@ -882,6 +882,20 @@ impl RuntimeHandle {
         })
     }
 
+    /// Host-inherited `HOLON_*` keys stripped before a command task spawns.
+    ///
+    /// The runtime injects the current agent/turn's `HOLON_*` values into
+    /// `resolved.env` explicitly. Any other `HOLON_*` key lingering in the
+    /// host process (stale turn context from an older restart, control-plane
+    /// tokens, external trigger URLs) must not pass through to command
+    /// subprocesses.
+    fn inherited_holon_env_keys() -> Vec<String> {
+        std::env::vars()
+            .filter(|(key, _)| key.starts_with("HOLON_"))
+            .map(|(key, _)| key)
+            .collect()
+    }
+
     // RunningCommand already owns a spawned OS process. Transfer it to a tracked
     // worker synchronously, before the API caller can drop its first await.
     fn register_command_task(
@@ -1713,6 +1727,9 @@ impl RuntimeHandle {
                     },
                     cwd: Some(resolved.workdir.clone()),
                     env: resolved.env.clone(),
+                    env_policy: ProcessEnvPolicy::InheritStripped {
+                        remove: Self::inherited_holon_env_keys(),
+                    },
                     stdin: if resolved.spec.accepts_input {
                         StdioSpec::Piped
                     } else {
@@ -3631,6 +3648,112 @@ mod tests {
         assert!(!env.contains_key("HOLON_EXTERNAL_TRIGGER_URL"));
         assert!(!env.contains_key("HOLON_EXTERNAL_TRIGGER_SCOPE"));
         assert!(!env.contains_key("HOLON_EXTERNAL_TRIGGER_DELIVERY_MODE"));
+    }
+
+    // --- command-task host HOLON_* isolation (#4937 AC3) ---
+
+    /// Host keys a long-lived `holon serve` may carry that a command task
+    /// must never inherit when the current turn does not set them.
+    const COMMAND_HOST_POLLUTION: &[&str] = &[
+        "HOLON_CONTROL_TOKEN",
+        "HOLON_EXTERNAL_TRIGGER_URL",
+        "HOLON_CALLER_SOURCE_WORK_ITEM_ID",
+        "HOLON_CALLER_SOURCE_TASK_ID",
+    ];
+
+    static COMMAND_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct CommandEnvGuard {
+        snapshots: Vec<(String, Option<std::ffi::OsString>)>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    fn pollute_command_host_env() -> CommandEnvGuard {
+        let lock = COMMAND_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut snapshots = Vec::new();
+        for key in COMMAND_HOST_POLLUTION {
+            snapshots.push((key.to_string(), std::env::var_os(key)));
+            std::env::set_var(key, "host-polluted");
+        }
+        CommandEnvGuard {
+            snapshots,
+            _lock: lock,
+        }
+    }
+
+    impl Drop for CommandEnvGuard {
+        fn drop(&mut self) {
+            for (key, original) in &self.snapshots {
+                match original {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn command_task_env_strips_host_holon_keys_and_keeps_turn_values() {
+        let (home, _workspace, runtime) = test_runtime();
+        let _guard = pollute_command_host_env();
+
+        let spec = CommandTaskSpec {
+            cmd: "env".into(),
+            workdir: None,
+            shell: None,
+            login: false,
+            tty: false,
+            yield_time_ms: 10,
+            max_output_tokens: None,
+            accepts_input: false,
+            terminal_reentry: false,
+        };
+        let resolved = resolved_command(&runtime, &spec).await;
+        let mut running = runtime
+            .start_command_process(&resolved, None, crate::tool::names::EXEC_COMMAND)
+            .await
+            .expect("start command process");
+
+        let mut output = String::new();
+        while let Some(chunk) = running.output_rx.recv().await {
+            output.push_str(&chunk.text);
+        }
+        let status = running
+            .process
+            .wait()
+            .await
+            .expect("wait for command process");
+        assert!(status.success(), "env dump failed: {status}");
+
+        let seen: std::collections::BTreeMap<String, String> = output
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+
+        // The agent without work item, task, or trigger keeps only the
+        // current agent/turn values; polluted host keys must not pass through.
+        for key in COMMAND_HOST_POLLUTION {
+            assert!(
+                !seen.contains_key(*key),
+                "command task inherited polluted host key `{key}`: {seen:?}"
+            );
+        }
+        assert_eq!(seen.get("HOLON_RUNTIME").map(String::as_str), Some("1"));
+        assert_eq!(
+            seen.get("HOLON_AGENT_ID").map(String::as_str),
+            Some("default")
+        );
+        let expected_home = home.path().to_string_lossy().into_owned();
+        assert_eq!(
+            seen.get("HOLON_AGENT_HOME").map(String::as_str),
+            Some(expected_home.as_str())
+        );
+        assert!(!seen.contains_key("HOLON_CALLER_AGENT_ID"));
+        assert!(!seen.contains_key("HOLON_EXTERNAL_TRIGGER_URL"));
+        assert!(seen.contains_key("PATH"));
     }
 
     #[tokio::test]

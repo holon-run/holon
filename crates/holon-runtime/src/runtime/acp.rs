@@ -34,7 +34,7 @@ use crate::system::process::{
     RegisteredProcessGroupProbe, RegisteredProcessGroupQuiescence, RunningProcess,
 };
 use crate::system::{
-    CaptureSpec, EffectiveExecution, ProcessHost, ProcessPurpose, ProcessRequest,
+    CaptureSpec, EffectiveExecution, ProcessEnvPolicy, ProcessHost, ProcessPurpose, ProcessRequest,
     ProgramInvocation, StdioSpec, StopSignal,
 };
 use crate::types::{AuthorityClass, ToolExecutionRecord, ToolExecutionStatus, TranscriptEntry};
@@ -1778,6 +1778,44 @@ fn harness_env(env: &BTreeMap<String, String>) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Base system variables a cleared Windows environment still needs.
+///
+/// The harness runs with `ProcessEnvPolicy::Exclusive`, so on Windows the
+/// allowlisted profile environment alone would miss variables every child
+/// process startup path relies on (`CreateProcess` semantics keep a few keys
+/// required for system paths and shell resolution).
+#[cfg(windows)]
+const WINDOWS_SYSTEM_ENV: &[&str] = &[
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+];
+
+/// The final environment the harness process is launched with.
+///
+/// The result replaces the host environment entirely; on Windows it is
+/// amended with the host's base system variables that were not allowlisted.
+fn harness_launch_env(env: Vec<(String, String)>) -> Vec<(String, String)> {
+    #[cfg(windows)]
+    let mut env = env;
+    #[cfg(windows)]
+    {
+        for key in WINDOWS_SYSTEM_ENV {
+            if env.iter().any(|(name, _)| name == key) {
+                continue;
+            }
+            if let Ok(value) = std::env::var(key) {
+                env.push((key.to_string(), value));
+            }
+        }
+    }
+    env
+}
+
 /// Prompt text handed to the harness for one delegated turn.
 ///
 /// The handoff carries task-level content only. Holon framing, tool
@@ -2005,6 +2043,7 @@ async fn spawn_harness(
     let (request, env) = launch_request(profile, execution)?;
     let launch = profile.spec.build_launch(&request);
     ensure_permission_gate_preserved(&launch, profile)?;
+    let env = harness_launch_env(env);
 
     let system = runtime.system();
     let scope = super::resident_input_evidence::InputEvidenceScope {
@@ -2027,6 +2066,7 @@ async fn spawn_harness(
                 },
                 cwd: Some(execution.workspace.execution_root().to_path_buf()),
                 env,
+                env_policy: ProcessEnvPolicy::Exclusive,
                 stdin: StdioSpec::Piped,
                 tty: false,
                 capture: CaptureSpec::BOTH,
@@ -4326,6 +4366,136 @@ mod acp_driver_tests {
             .profiles
             .insert(holon_acp::antigravity::NAME.to_string(), overrides);
         config
+    }
+
+    // --- spawn_harness exclusive-environment integration (#4937 AC2) ---
+
+    /// Host keys simulating a polluted `holon serve` environment.
+    const HARNESS_HOST_POLLUTION: &[&str] = &[
+        "HOLON_AGENT_ID",
+        "HOLON_AGENT_HOME",
+        "HOLON_CALLER_AGENT_ID",
+        "HOLON_CALLER_SOURCE_TURN_ID",
+        "HOLON_CALLER_AUTHORITY_CLASS",
+        "HOLON_CONTROL_TOKEN",
+        "HOLON_CONTROL_AUTH_MODE",
+        "HOLON_EXTERNAL_TRIGGER_URL",
+        "HOLON_RUNTIME",
+        "NON_ALLOWLIST_MARKER",
+    ];
+
+    static HARNESS_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct HarnessEnvGuard {
+        snapshots: Vec<(String, Option<std::ffi::OsString>)>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    /// Pollutes the host environment with the full set of `HOLON_*` keys a
+    /// long-lived `holon serve` process may carry, restoring originals on drop.
+    fn pollute_harness_host_env() -> HarnessEnvGuard {
+        let lock = HARNESS_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut snapshots = Vec::new();
+        for key in HARNESS_HOST_POLLUTION {
+            snapshots.push((key.to_string(), std::env::var_os(key)));
+            std::env::set_var(key, "host-polluted");
+        }
+        HarnessEnvGuard {
+            snapshots,
+            _lock: lock,
+        }
+    }
+
+    impl Drop for HarnessEnvGuard {
+        fn drop(&mut self) {
+            for (key, original) in &self.snapshots {
+                match original {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_harness_runs_with_exclusive_allowlisted_environment() {
+        let (_home, _workspace, runtime) = acp_continuity_runtime();
+        let dir = tempdir().unwrap();
+        let exec = execution(dir.path(), true);
+
+        // A stand-in harness that dumps its own environment to a file. It
+        // never speaks the ACP protocol; spawn_harness only launches the
+        // process and bridges stdio, so the dump is observable after exit.
+        let env_out = dir.path().join("harness-env.txt");
+        let script = dir.path().join("mock-harness.sh");
+        std::fs::write(&script, "#!/bin/sh\nenv > \"$MOCK_HARNESS_ENV_OUT\"\n")
+            .expect("write mock harness");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod mock harness");
+        }
+
+        let mut overrides = crate::config::AcpHarnessProfileConfigFile::default();
+        overrides.program = Some(script.to_string_lossy().into_owned());
+        let mut profile_env = std::collections::BTreeMap::new();
+        profile_env.insert(
+            "MOCK_HARNESS_ENV_OUT".to_string(),
+            env_out.to_string_lossy().into_owned(),
+        );
+        overrides.env = Some(profile_env);
+        let mut config = crate::config::AcpConfigFile::default();
+        config
+            .profiles
+            .insert(holon_acp::antigravity::NAME.to_string(), overrides);
+
+        let _guard = pollute_harness_host_env();
+
+        let profile = resolve_profile(&config, &antigravity_binding(), &exec).expect("profile");
+        let gate = Arc::new(unattended_gate(&exec));
+        let spawned = spawn_harness(&runtime, &profile, &exec, gate)
+            .await
+            .expect("spawned harness");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !env_out.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "mock harness never dumped its environment"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = spawned.process.lock().await.wait().await;
+
+        let dump = std::fs::read_to_string(&env_out).expect("harness env dump");
+        let seen: std::collections::BTreeMap<String, String> = dump
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+
+        for key in seen.keys() {
+            assert!(
+                !key.starts_with("HOLON_"),
+                "harness environment leaked `{key}`: {seen:?}"
+            );
+        }
+        assert!(
+            seen.contains_key("PATH"),
+            "allowlisted PATH missing from harness environment: {seen:?}"
+        );
+        assert!(
+            !seen.contains_key("NON_ALLOWLIST_MARKER"),
+            "non-allowlisted host variable leaked: {seen:?}"
+        );
+        assert_eq!(
+            seen.get("MOCK_HARNESS_ENV_OUT").map(String::as_str),
+            Some(env_out.to_string_lossy().as_ref()),
+            "profile env override missing: {seen:?}"
+        );
     }
 
     #[test]
