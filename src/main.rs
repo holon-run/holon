@@ -7952,6 +7952,65 @@ async fn handle_queue_command(config: &AppConfig, command: QueueCommands) -> Res
     }
 }
 
+async fn control_target(
+    client: &LocalClient,
+    explicit_agent: Option<&str>,
+    caller: Option<&str>,
+) -> Result<String> {
+    let agent_id = match explicit_agent.or(caller) {
+        Some(agent) => agent.to_owned(),
+        None => client
+            .configured_default_agent_id()
+            .await?
+            .ok_or_else(|| anyhow!("no default agent configured; create an agent first"))?,
+    };
+    holon::types::ids::validate_agent_id_format(&agent_id)?;
+    Ok(agent_id)
+}
+
+fn control_caller() -> Result<Option<String>> {
+    use holon::types::{
+        ids::validate_agent_id_format, HOLON_CALLER_AGENT_ID_ENV, HOLON_CALLER_AUTHORITY_CLASS_ENV,
+        HOLON_CALLER_SOURCE_ACTIVATION_ID_ENV, HOLON_CALLER_SOURCE_TASK_ID_ENV,
+        HOLON_CALLER_SOURCE_TURN_ID_ENV, HOLON_CALLER_SOURCE_WORK_ITEM_ID_ENV,
+    };
+    // The shared context parser treats some present but invalid values as
+    // absent. Control commands must never turn such a declaration into operator
+    // mode (or silently discard malformed optional provenance).
+    for name in [
+        HOLON_CALLER_AGENT_ID_ENV,
+        HOLON_CALLER_AUTHORITY_CLASS_ENV,
+        HOLON_CALLER_SOURCE_TASK_ID_ENV,
+        HOLON_CALLER_SOURCE_TURN_ID_ENV,
+        HOLON_CALLER_SOURCE_WORK_ITEM_ID_ENV,
+        HOLON_CALLER_SOURCE_ACTIVATION_ID_ENV,
+    ] {
+        if let Some(raw) = std::env::var_os(name) {
+            let value = raw
+                .to_str()
+                .filter(|value| {
+                    !value.is_empty()
+                        && *value == value.trim()
+                        && !value.chars().any(char::is_control)
+                })
+                .ok_or_else(|| anyhow!("invalid control caller context: {name}"))?;
+            if name == HOLON_CALLER_AGENT_ID_ENV {
+                validate_agent_id_format(value)
+                    .map_err(|_| anyhow!("invalid control caller context: {name}"))?;
+            }
+        }
+    }
+
+    let context = cli_invocation_context().map_err(|_| {
+        anyhow!(
+            "invalid control caller context: check {HOLON_CALLER_AGENT_ID_ENV} \
+             and {HOLON_CALLER_AUTHORITY_CLASS_ENV}"
+        )
+    })?;
+    authority_class_for_cli_context(context.clone())?;
+    Ok(context.map(|context| context.caller_agent_id))
+}
+
 fn cli_invocation_context() -> Result<Option<AgentInvocationContext>> {
     AgentInvocationContext::from_env().map_err(|error| anyhow!(error))
 }

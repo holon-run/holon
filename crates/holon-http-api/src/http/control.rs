@@ -2775,6 +2775,8 @@ pub(super) fn declared_control_caller(
             "{HOLON_CALLER_AGENT_ID_HEADER} header must not be empty"
         )));
     }
+    holon_domain::ids::validate_agent_id_format(caller)
+        .map_err(|_| bad_request("x-holon-caller-agent-id is not a valid agent id"))?;
     Ok(Some(caller))
 }
 

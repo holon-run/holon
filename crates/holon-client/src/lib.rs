@@ -423,12 +423,12 @@ impl LocalClient {
     }
 
     /// Declare the ambient agent caller for subsequent control requests.
-    /// The server narrows the request scope to the declared agent and
-    /// validates that agent's ExternalTrigger capability; the declaration
-    /// itself is not authentication material.
+    /// This is provenance and a possible default, not authentication or
+    /// a replacement for the explicit target.
     pub fn with_caller_agent_id(mut self, caller_agent_id: Option<String>) -> Result<Self> {
         if let Some(caller) = caller_agent_id.as_deref() {
             validate_header_value(HOLON_CALLER_AGENT_ID_HEADER, caller)?;
+            holon_domain::ids::validate_agent_id_format(caller)?;
         }
         self.caller_agent_id = caller_agent_id;
         Ok(self)

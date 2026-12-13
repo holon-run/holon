@@ -6,17 +6,12 @@ use holon::{
     },
     client::LocalClient,
     config::AppConfig,
-    types::{
-        ids::validate_agent_id_format, HOLON_CALLER_AGENT_ID_ENV, HOLON_CALLER_AUTHORITY_CLASS_ENV,
-        HOLON_CALLER_SOURCE_ACTIVATION_ID_ENV, HOLON_CALLER_SOURCE_TASK_ID_ENV,
-        HOLON_CALLER_SOURCE_TURN_ID_ENV, HOLON_CALLER_SOURCE_WORK_ITEM_ID_ENV,
-    },
 };
 use serde_json::{json, Map, Value};
 use url::Url;
 
 pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<()> {
-    let caller = caller_agent_id()?;
+    let caller = super::control_caller()?;
     let client = LocalClient::new(config)?.with_caller_agent_id(caller.clone())?;
     let explicit_agent = match &command {
         InboxCommands::Status { agent }
@@ -28,14 +23,7 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
         | InboxCommands::Subscribe { agent, .. }
         | InboxCommands::Sub { agent, .. } => agent.as_deref(),
     };
-    let agent_id = match explicit_agent.or(caller.as_deref()) {
-        Some(agent) => agent.to_owned(),
-        None => client
-            .configured_default_agent_id()
-            .await?
-            .ok_or_else(|| anyhow!("no default agent configured; create an agent first"))?,
-    };
-    validate_agent_id_format(&agent_id)?;
+    let agent_id = super::control_target(&client, explicit_agent, caller.as_deref()).await?;
 
     // Captured before `command` is consumed below: `doctor` without `--json`
     // renders compact human-readable diagnostics instead of raw JSON.
@@ -436,44 +424,6 @@ fn validate_webhook_name(name: &str) -> Result<()> {
         bail!("invalid webhook name");
     }
     Ok(())
-}
-
-pub(super) fn caller_agent_id() -> Result<Option<String>> {
-    // The shared context parser treats some present but invalid values as
-    // absent. Inbox commands must never turn such a declaration into operator
-    // mode (or silently discard malformed optional provenance).
-    for name in [
-        HOLON_CALLER_AGENT_ID_ENV,
-        HOLON_CALLER_AUTHORITY_CLASS_ENV,
-        HOLON_CALLER_SOURCE_TASK_ID_ENV,
-        HOLON_CALLER_SOURCE_TURN_ID_ENV,
-        HOLON_CALLER_SOURCE_WORK_ITEM_ID_ENV,
-        HOLON_CALLER_SOURCE_ACTIVATION_ID_ENV,
-    ] {
-        if let Some(raw) = std::env::var_os(name) {
-            let value = raw
-                .to_str()
-                .filter(|value| {
-                    !value.is_empty()
-                        && *value == value.trim()
-                        && !value.chars().any(char::is_control)
-                })
-                .ok_or_else(|| anyhow!("invalid inbox caller context: {name}"))?;
-            if name == HOLON_CALLER_AGENT_ID_ENV {
-                validate_agent_id_format(value)
-                    .map_err(|_| anyhow!("invalid inbox caller context: {name}"))?;
-            }
-        }
-    }
-
-    let context = super::cli_invocation_context().map_err(|_| {
-        anyhow!(
-            "invalid inbox caller context: check {HOLON_CALLER_AGENT_ID_ENV} \
-             and {HOLON_CALLER_AUTHORITY_CLASS_ENV}"
-        )
-    })?;
-    super::authority_class_for_cli_context(context.clone())?;
-    Ok(context.map(|context| context.caller_agent_id))
 }
 
 fn page_query(options: &InboxReadOptions) -> String {
