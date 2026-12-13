@@ -11,9 +11,9 @@ from collections import defaultdict
 from pathlib import Path, PurePosixPath
 
 if __package__:
-    from .ci_test_shards import LIB_COMPILE_GROUPS, LIB_GROUPS, LIB_SHARDS
+    from .ci_test_shards import LIB_COMPILE_GROUPS, LIB_GROUPS, LIB_SHARDS, lib_compile_group
 else:
-    from ci_test_shards import LIB_COMPILE_GROUPS, LIB_GROUPS, LIB_SHARDS
+    from ci_test_shards import LIB_COMPILE_GROUPS, LIB_GROUPS, LIB_SHARDS, lib_compile_group
 
 ROOT = Path(__file__).resolve().parent.parent
 # Root Rust jobs check local-onnx through its feature and run the runtime
@@ -196,16 +196,139 @@ def plan_outputs(paths, manifests, dependency_graph):
     }
 
 
+# Retain the large matrices when their implementation or fixtures change.
+# Core is a positive contract list, so changed test files require full coverage.
+RUNTIME_FULL_GROUPS = {
+    "runtime/input_consumption": "a",
+    "runtime/task_result": "ae",
+    "runtime/turn": "a",
+    "runtime_db/current_query": "b",
+    "runtime_db/task_result_settlement": "ae",
+    "runtime_db/transitions": "ae",
+    "runtime_db/repositories": "b",
+    "memory/": "c",
+    "storage/": "d",
+    "workspace": "cd",
+}
+
+
+def runtime_tiers(paths, outputs):
+    """Choose tiers only within the runtime groups selected for a PR."""
+    if not (outputs["root"] or outputs["runtime_tests_only"]):
+        return {}
+    groups = outputs["runtime_test_groups"]
+
+    def full(reason):
+        return {group: ("full", reason) for group in groups}
+
+    if not paths:
+        return full("Comparison unavailable or empty")
+    if outputs["runtime_tests_only"]:
+        return full("Changed runtime tests")
+
+    affected = set()
+    for path in paths:
+        file = PurePosixPath(path)
+        if file.name in {"Cargo.toml", "Cargo.lock", "build.rs", "Makefile"} or path.startswith(
+            (".github/workflows/", "scripts/ci_", "crates/holon-storage/", "tests/support/")
+        ):
+            return full("Build, CI or storage change")
+        if not path.startswith("crates/holon-runtime/"):
+            continue
+        if not path.startswith("crates/holon-runtime/src/") or "migration" in path:
+            return full("Shared runtime input or migration")
+        relative = path.removeprefix("crates/holon-runtime/src/")
+        if (not (ROOT / file).is_file() or file.stem in {"lib", "support", "test_support"}
+                or {"support", "test_support"} & set(file.parts)):
+            return full("Shared or deleted runtime input")
+        if test_only(PurePosixPath("src", relative)):
+            # Nested test files may lack their own cfg. This can only promote
+            # an already selected group to full, never drop other groups.
+            module = PurePosixPath(relative).with_suffix("")
+            affected.add(runtime_test_group(file) or lib_compile_group("::".join(module.parts)))
+        for prefix, owners in RUNTIME_FULL_GROUPS.items():
+            if relative.startswith(prefix):
+                affected.update(owners)
+    return {
+        group: ("full", "Changed test or extended matrix dependency")
+        if group in affected else ("core", "PR default")
+        for group in groups
+    }
+
+
+def runtime_changed_modules(paths):
+    """Expand core with matching module families, including sibling test modules."""
+    modules = set()
+    for path in paths:
+        prefix = "crates/holon-runtime/src/"
+        if not path.startswith(prefix) or not path.endswith(".rs"):
+            continue
+        parts = PurePosixPath(path.removeprefix(prefix)).with_suffix("").parts
+        if parts[-1] == "mod":
+            parts = parts[:-1]
+        if not parts:
+            continue
+        # The runtime and database namespaces are split into many subsystems.
+        # Other owners (host, config, provider, etc.) are small enough to run whole.
+        if parts[0] in ("runtime", "runtime_db") and len(parts) > 1:
+            owner, module = parts[:2]
+            modules.update((f"{owner}::{module}", f"{owner}::{module}_tests",
+                            f"{owner}::tests::{module}"))
+        else:
+            modules.add(parts[0])
+    return sorted(modules)
+
+
+def tier_summary(tiers):
+    lines = [
+        "### Runtime test tiers",
+        "",
+        "Scheduled and manually dispatched sweeps always run full.",
+        "",
+    ]
+    if tiers:
+        lines += ["| Job | Group | Tier | Reason |", "| --- | --- | --- | --- |"]
+        for job, groups in LIB_COMPILE_GROUPS.items():
+            for group in groups:
+                if group in tiers:
+                    tier, reason = tiers[group]
+                    lines.append(f"| {job} | {group} | {tier} | {reason} |")
+    else:
+        lines.append("No runtime library groups selected.")
+    return "\n".join(lines) + "\n"
+
+
 def plan(base):
     manifests = crate_manifests()
     try:
+        paths = changed_paths(base)
         outputs = plan_outputs(
-            changed_paths(base), manifests,
+            paths, manifests,
             lambda: reverse_dependencies({"holon": ROOT / "Cargo.toml", **manifests}),
         )
     except (subprocess.SubprocessError, ValueError, KeyError, OSError) as error:
         print(f"::warning::Rust selection fell back to all checks ({type(error).__name__})")
-        outputs = plan_outputs([], manifests, None)
+        paths = []
+        outputs = plan_outputs(paths, manifests, None)
+    if os.environ.get("GITHUB_EVENT_NAME") in (None, "pull_request"):
+        try:
+            tiers = runtime_tiers(paths, outputs)
+        except (OSError, UnicodeError):
+            tiers = runtime_tiers([], outputs)
+        outputs["runtime_core_groups"] = [
+            group for group, (tier, _) in tiers.items() if tier == "core"
+        ]
+        if outputs["runtime_core_groups"]:
+            outputs["runtime_changed_modules"] = runtime_changed_modules(paths)
+        summary = tier_summary(tiers)
+        print(summary, file=sys.stderr)
+        if dest := os.environ.get("GITHUB_STEP_SUMMARY"):
+            try:
+                with open(dest, "a", encoding="utf-8") as file:
+                    file.write(summary)
+            except OSError:
+                print("::warning::Could not append runtime test tiers")
+
     lines = [f"{key}={json.dumps(value)}\n" for key, value in outputs.items()]
     print("".join(lines), end="")
     if output := os.environ.get("GITHUB_OUTPUT"):

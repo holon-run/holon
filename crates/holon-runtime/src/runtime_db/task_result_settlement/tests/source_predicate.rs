@@ -1028,9 +1028,21 @@ fn with_non_reply_material(
 }
 
 #[test]
-fn non_reply_projection_handles_64_independent_tasks_without_full_materialization() -> Result<()> {
+fn non_reply_projection_shares_independent_command_and_child_metadata() -> Result<()> {
+    check_non_reply_projection(4)
+}
+
+mod extended_tests {
+    #[test]
+    fn non_reply_projection_handles_64_independent_tasks_without_full_materialization(
+    ) -> anyhow::Result<()> {
+        super::check_non_reply_projection(64)
+    }
+}
+
+fn check_non_reply_projection(count: usize) -> Result<()> {
     let (_dir, db) = runtime_db();
-    let records: Vec<_> = (0..64)
+    let records: Vec<_> = (0..count)
         .map(|index| {
             live_result(
                 &db,
@@ -1060,7 +1072,7 @@ fn non_reply_projection_handles_64_independent_tasks_without_full_materializatio
             &first,
             &metadata.borrow().as_ref().unwrap().tasks[&records[0].task_id].record,
         ));
-        assert_eq!(metadata.borrow().as_ref().unwrap().tasks.len(), 64);
+        assert_eq!(metadata.borrow().as_ref().unwrap().tasks.len(), count);
         assert!(read.shared_metadata.unwrap().borrow().is_none());
         Ok(())
     })

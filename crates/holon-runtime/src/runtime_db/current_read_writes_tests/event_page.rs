@@ -22,7 +22,18 @@ fn append(f: &Fixture, index: usize) -> Result<()> {
 
 #[test]
 fn finite_event_page_cost_evidence() -> Result<()> {
-    for count in [1_000, 10_000, 50_000] {
+    check_event_page_costs(&[1_000])
+}
+
+mod extended_tests {
+    #[test]
+    fn finite_event_page_cost_evidence_with_long_history() -> anyhow::Result<()> {
+        super::check_event_page_costs(&[10_000, 50_000])
+    }
+}
+
+fn check_event_page_costs(counts: &[usize]) -> Result<()> {
+    for &count in counts {
         let f = Fixture::new()?;
         f.db.transaction(|tx| {
             for index in 0..count {
@@ -78,7 +89,7 @@ fn finite_event_page_cost_evidence() -> Result<()> {
                         .map(|event| event.id.clone())
                         .collect::<Vec<_>>()
                 );
-                assert!(page.costs.vm_steps < vm_steps);
+                assert!(page.costs.vm_steps < vm_steps, "history={count}");
                 eprintln!(
                     "Event-page kind index history={count} sequence_index_vm={vm_steps} canonical_kind_vm={}",
                     page.costs.vm_steps

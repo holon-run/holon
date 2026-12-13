@@ -46,6 +46,14 @@ removing its check. A green run, unchanged coverage, fewer tests, or faster CI
 is supporting evidence, not proof that the right failures are still caught.
 Record non-obvious decisions in the PR; no per-test form is required.
 
+## Runtime test tiers
+
+Runtime PR checks run the core contracts and tests in changed modules.
+Sensitive changes and edits to tests can promote groups to full. Local Cargo
+tests, nightly and manual sweeps, and Beta candidate checks use full coverage.
+See [contract ownership and local commands](core-test-tiers.md) when adding
+a startup, delivery, authorization or recovery contract.
+
 ## Existing fixtures and acceptance procedures
 
 - [Explicit task-ready fixtures](task-fixtures.md)

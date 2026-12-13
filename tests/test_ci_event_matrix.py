@@ -196,6 +196,33 @@ class CiEventMatrixTests(unittest.TestCase):
             JOBS["rust-test"],
         )
 
+    def test_runtime_tier_reductions_only_reach_pull_requests(self):
+        self.assertIn("runtime_core_groups: ${{ steps.rust-selection.outputs.runtime_core_groups }}",
+                      JOBS["changes"])
+        self.assertEqual(field(JOBS["rust-test"], "CI_RUNTIME_CORE_GROUPS", 6),
+                         "${{ github.event_name == 'pull_request' && "
+                         "needs.changes.outputs.runtime_core_groups || '[]' }}")
+        self.assertEqual(field(JOBS["rust-test"], "CI_RUNTIME_CHANGED_MODULES", 6),
+                         "${{ needs.changes.outputs.runtime_changed_modules }}")
+        self.assertNotIn("CI_RUNTIME_CORE_GROUPS", JOBS["rust-build"])
+        self.assertIn("lib-test-selected-*.json", JOBS["rust-test"])
+
+    def test_beta_waits_for_both_full_runtime_jobs_on_candidate(self):
+        release = (ROOT / ".github/workflows/release-e2e.yml").read_text()
+        job = re.split(r"\n  [a-z][a-z0-9-]*:\n",
+                       release.split("  beta-runtime-full:\n", 1)[1], 1)[0]
+        self.assertIn("if: contains(inputs.release_tag, '-beta.')", job)
+        self.assertIn("ref: ${{ needs.candidate.outputs.sha }}", job)
+        self.assertIn("shard: [lib-a, lib-b]", job)
+        self.assertIn("HOLON_TEST_TIER: full", job)
+        self.assertNotIn("CI_RUNTIME_TEST_GROUPS:", job)
+        self.assertNotIn("CI_RUNTIME_CORE_GROUPS:", job)
+        self.assertNotIn("continue-on-error", job)
+        self.assertIn("make test-shard SHARD=${{ matrix.shard }}", job)
+        train = (ROOT / ".github/workflows/beta-train.yml").read_text()
+        self.assertLess(train.index('gh run watch "$run_id" --repo "$GITHUB_REPOSITORY" --exit-status'),
+                        train.index('git tag "$beta_tag" "$GITHUB_SHA"'))
+
     def test_full_rust_test_matrix_covers_the_shared_checks(self):
         plan = plan_outputs(["Makefile"], {}, None)
         self.assertIn("lib-a", plan["rust_test_shards"])

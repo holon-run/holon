@@ -710,22 +710,31 @@ impl AgentProvider for ResultFallbackProvider {
 #[cfg(holon_lib_test_shard = "a")]
 #[tokio::test(start_paused = true)]
 async fn task_result_provider_fallback_transfers_initial_snapshot_and_converges() {
-    assert_task_result_provider_fallback().await;
+    assert_task_result_provider_fallback(&[
+        (TaskStatus::Completed, 1),
+        (TaskStatus::Completed, 2),
+        (TaskStatus::Completed, 8),
+        (TaskStatus::Completed, 9),
+        (TaskStatus::Failed, 1),
+        (TaskStatus::Cancelled, 1),
+    ])
+    .await;
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+mod extended_tests {
+    #[tokio::test(start_paused = true)]
+    async fn provider_fallback_across_three_batches() {
+        super::assert_task_result_provider_fallback(&[(super::TaskStatus::Completed, 17)]).await;
+    }
 }
 
 fn assert_task_result_provider_fallback(
+    cases: &'static [(TaskStatus, usize)],
 ) -> std::pin::Pin<Box<impl std::future::Future<Output = ()>>> {
     Box::pin(async move {
         for kind in [TaskKind::CommandTask, TaskKind::ChildAgentTask] {
-            for (status, count) in [
-                (TaskStatus::Completed, 1usize),
-                (TaskStatus::Completed, 2),
-                (TaskStatus::Completed, 8),
-                (TaskStatus::Completed, 9),
-                (TaskStatus::Completed, 17),
-                (TaskStatus::Failed, 1),
-                (TaskStatus::Cancelled, 1),
-            ] {
+            for (status, count) in cases.iter().cloned() {
                 let provider = Arc::new(ResultFallbackProvider::default());
                 let harness = LifecycleHarness::with_provider(provider.clone());
                 let runtime = harness.runtime();

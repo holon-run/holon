@@ -15,7 +15,7 @@ struct BaselineProvider {
 #[tokio::test]
 async fn reply_wait_terminal_result_preaccumulation_baseline() {
     let mut passed = true;
-    for count in [1, 2, 8, 9, 16, 17] {
+    for count in [1, 2, 8, 9] {
         passed &= terminal_result_baseline(TaskKind::AgentMessageWait, count).await;
     }
     assert!(passed, "reply-wait matrix violated result consumption");
@@ -494,7 +494,7 @@ async fn terminal_result_baseline(kind: TaskKind, count: usize) -> bool {
 #[tokio::test]
 async fn command_terminal_result_preaccumulation_baseline() {
     let mut passed = true;
-    for count in [1, 2, 8, 9, 16, 17] {
+    for count in [1, 2, 8, 9] {
         passed &= terminal_result_baseline(TaskKind::CommandTask, count).await;
     }
     assert!(passed, "command matrix violated result consumption");
@@ -503,8 +503,28 @@ async fn command_terminal_result_preaccumulation_baseline() {
 #[tokio::test]
 async fn child_terminal_result_preaccumulation_baseline() {
     let mut passed = true;
-    for count in [1, 2, 8, 9, 16, 17] {
+    for count in [1, 2, 8, 9] {
         passed &= terminal_result_baseline(TaskKind::ChildAgentTask, count).await;
     }
     assert!(passed, "child matrix violated result consumption");
+}
+
+mod extended_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn terminal_results_at_second_batch_boundary() {
+        for kind in [
+            TaskKind::AgentMessageWait,
+            TaskKind::CommandTask,
+            TaskKind::ChildAgentTask,
+        ] {
+            for count in [16, 17] {
+                assert!(
+                    terminal_result_baseline(kind.clone(), count).await,
+                    "{kind:?} count={count}"
+                );
+            }
+        }
+    }
 }

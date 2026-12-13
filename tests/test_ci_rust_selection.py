@@ -112,6 +112,84 @@ class RustSelectionTests(unittest.TestCase):
                 self.assertEqual(plan["rust_test_shards"], list(selection.RUST_TEST_SHARDS))
         self.assertFalse(self.plan("src/cli.rs", "crates/holon-runtime/src/runtime/tests/scheduler.rs")["cli_only"])
 
+    def tiers(self, *paths):
+        preview = selection.runtime_tiers(paths, self.plan(*paths))
+        return {group: tier for group, (tier, _) in preview.items()}
+
+    def test_tier_selection_respects_existing_narrow_plans(self):
+        self.assertEqual(self.tiers("src/cli.rs"), {})
+        self.assertEqual(self.tiers("crates/holon-daemon/src/tests/mod.rs"), {})
+        self.assertEqual(self.tiers("crates/holon-runtime/src/runtime/tests/scheduler.rs"),
+                         {"a": "full"})
+        self.assertEqual(self.tiers("tests/cli_json_contract.rs"), dict.fromkeys("abcde", "core"))
+
+    def test_core_default_and_full_matrix_owners_are_combined(self):
+        src = "crates/holon-runtime/src/"
+        reader = src + "runtime/agent_summary_read.rs"
+        expected = dict.fromkeys("abcde", "core")
+        self.assertEqual(self.tiers(reader, "docs/testing/README.md"), expected)
+        self.assertEqual(self.tiers("crates/holon-tui/src/lib.rs"), expected)
+        for path, owners in (
+            ("runtime/task_result_recovery.rs", "ae"),
+            ("runtime_db/current_query/event_page.rs", "b"),
+            ("memory/index.rs", "c"),
+            ("storage/mod.rs", "d"),
+        ):
+            with self.subTest(path=path):
+                tiers = self.tiers(reader, src + path)
+                self.assertEqual(tiers, {**expected, **dict.fromkeys(owners, "full")})
+        self.assertEqual(self.tiers(src + "memory/index.rs", src + "storage/mod.rs"),
+                         {**expected, "c": "full", "d": "full"})
+
+    def test_unknown_or_shared_changes_override_narrower_tier_suggestions(self):
+        reviewed = "crates/holon-runtime/src/runtime/agent_summary_read.rs"
+        full = dict.fromkeys("abcde", "full")
+        self.assertEqual(self.tiers(), full)
+        for path in ("crates/holon-runtime/src/runtime_db/migrations.rs",
+                     "crates/holon-runtime/src/runtime/tests/support.rs",
+                     "crates/holon-runtime/src/runtime/missing_tests.rs",
+                     "tests/support/http_control.rs", "Cargo.lock", "scripts/ci_test_shards.py"):
+            with self.subTest(path=path):
+                self.assertEqual(self.tiers(reviewed, path), full)
+
+    def test_changed_modules_include_inline_and_sibling_test_owners(self):
+        src = "crates/holon-runtime/src/"
+        modules = selection.runtime_changed_modules([
+            src + "runtime_db/task_snapshot/reads.rs", src + "runtime_db/task_snapshot/mod.rs",
+            src + "host.rs", src + "host/agent_creation.rs", "tests/cli.rs", "README.md",
+        ])
+        self.assertEqual(modules, [
+            "host", "runtime_db::task_snapshot", "runtime_db::task_snapshot_tests",
+            "runtime_db::tests::task_snapshot",
+        ])
+
+    def test_only_pr_plan_exports_core_groups(self):
+        paths = ["crates/holon-runtime/src/runtime/agent_summary_read.rs"]
+        for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
+            with self.subTest(event=event), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory, "outputs")
+                summary = Path(directory, "summary")
+                with patch.dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_OUTPUT=str(output),
+                                GITHUB_STEP_SUMMARY=str(summary)), \
+                        patch.object(selection, "changed_paths", return_value=paths), \
+                        patch.object(selection, "reverse_dependencies", return_value=self.graph), \
+                        redirect_stdout(io.StringIO()):
+                    selection.plan("HEAD")
+                actual = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                if event == "pull_request":
+                    self.assertEqual(json.loads(actual.pop("runtime_core_groups")), list("abcde"))
+                    self.assertEqual(json.loads(actual.pop("runtime_changed_modules")), [
+                        "runtime::agent_summary_read", "runtime::agent_summary_read_tests",
+                        "runtime::tests::agent_summary_read",
+                    ])
+                self.assertEqual({key: json.loads(value) for key, value in actual.items()},
+                                 self.plan(*paths))
+                if event == "pull_request":
+                    self.assertIn("| lib-b | b | core |", summary.read_text())
+                    self.assertIn("| lib-a | a | core |", summary.read_text())
+                else:
+                    self.assertFalse(summary.exists())
+
     def test_golden_db_gate_paths_run_the_full_test_shard_set(self):
         # #4716: PRs touching the migration chain, the runtime_db, or the
         # host startup-recovery surface must run the golden-db replay gate,
@@ -237,6 +315,7 @@ class RustSelectionTests(unittest.TestCase):
                 plan = {key: json.loads(value) for key, value in (
                     line.split("=", 1) for line in output.read_text().splitlines()
                 )}
+                self.assertEqual(plan.pop("runtime_core_groups", []), [])
                 self.assertEqual(plan, self.plan())
                 self.assertTrue(plan["root"])
                 self.assertIsNone(plan["crates"])

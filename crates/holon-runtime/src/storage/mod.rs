@@ -3173,12 +3173,21 @@ mod tests {
     }
 
     #[test]
-    fn cloned_storage_serializes_concurrent_large_task_appends() {
+    fn cloned_storage_serializes_concurrent_task_appends() {
+        check_concurrent_task_appends(4, 2);
+    }
+
+    mod extended_tests {
+        #[test]
+        fn cloned_storage_serializes_concurrent_large_task_appends() {
+            super::check_concurrent_task_appends(8, 40);
+        }
+    }
+
+    fn check_concurrent_task_appends(thread_count: usize, records_per_thread: usize) {
         let dir = tempdir().unwrap();
         let storage = AppStorage::new_for_test(dir.path()).unwrap();
         let now = Utc::now();
-        let thread_count = 8;
-        let records_per_thread = 40;
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(thread_count));
         let mut handles = Vec::new();
 

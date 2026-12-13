@@ -1,4 +1,5 @@
 import io
+import json
 import re
 import tempfile
 import unittest
@@ -143,6 +144,33 @@ class CiTestShardsTests(unittest.TestCase):
             [*ci_test_shards.RUNTIME_LIB, "--", "--list"],
         )
 
+    def test_core_contracts_match_module_boundaries_and_exact_tests(self):
+        names = ["runtime::queue::one", "runtime::queue::inner::two", "runtime::single",
+                 "runtime::queue::extended_tests::scale", "runtime::queue_other::three",
+                 "runtime::single_extra", "runtime::other::queue::four"]
+        contracts = {"a": ("runtime::queue", "runtime::queue::one", "runtime::single")}
+        with mock.patch.object(ci_test_shards, "CORE_CONTRACTS", contracts):
+            self.assertEqual(ci_test_shards.core_test_names("a", names), sorted(names[:3]))
+            self.assertEqual(ci_test_shards.core_test_names("a", names, ["runtime::queue"]),
+                             sorted(names[:4]))
+            for actual in ([], names[1:], names * 2, names + ["host::wrong"]):
+                with self.subTest(actual=actual), self.assertRaises(ValueError):
+                    ci_test_shards.core_test_names("a", actual)
+
+    def test_each_group_has_owned_core_contracts(self):
+        self.assertEqual(set(ci_test_shards.CORE_CONTRACTS), set(ci_test_shards.LIB_GROUPS))
+        for group, paths in ci_test_shards.CORE_CONTRACTS.items():
+            self.assertTrue(paths)
+            for path in paths:
+                self.assertEqual(ci_test_shards.lib_compile_group(path), group)
+
+    def test_tier_audit_uses_one_inventory_and_rejects_missing_contracts(self):
+        args = ci_test_shards.build_parser().parse_args(["verify-tiers", "a"])
+        with mock.patch.object(ci_test_shards, "lib_test_names", return_value=["runtime::one"]) as listing:
+            with self.assertRaisesRegex(ValueError, "missing core contract"):
+                args.func(args)
+            listing.assert_called_once_with("a")
+
     def test_compile_groups_cover_each_group_once(self):
         groups = [g for job in ci_test_shards.LIB_SHARDS
                   for g in ci_test_shards.LIB_COMPILE_GROUPS[job]]
@@ -178,6 +206,53 @@ class CiTestShardsTests(unittest.TestCase):
             self.assertEqual(ci_test_shards.os.environ["HOLON_LIB_TEST_SHARD"], "b")
         with self.assertRaises(ValueError):
             ci_test_shards.lib_group_environment("typo")
+
+    def test_core_execution_uses_exact_names_and_keeps_complete_inventory(self):
+        for selected, expected in (("", "full"), ('["b"]', "full"), ('["a"]', "core")):
+            with self.subTest(selected=selected), tempfile.TemporaryDirectory() as target:
+                env = {"CARGO_TARGET_DIR": target, "CI_RUNTIME_TEST_GROUPS": '["a"]',
+                       "CI_RUNTIME_CORE_GROUPS": selected, "HOLON_TEST_TIER": "core"}
+                with mock.patch.dict(ci_test_shards.os.environ, env), \
+                     mock.patch.object(ci_test_shards, "CORE_CONTRACTS", {"a": ("runtime::one",)}), \
+                     mock.patch.object(ci_test_shards.subprocess, "run") as run:
+                    run.return_value.stdout = "runtime::one: test\nruntime::one_extra: test\n"
+                    run.return_value.returncode = 0
+                    ci_test_shards.run_lib_shard("lib-a")
+                    self.assertEqual(run.call_count, 2)
+                    filters = ["--exact", "runtime::one"] if expected == "core" else []
+                    self.assertEqual(run.call_args.args[0], [
+                        *ci_test_shards.RUNTIME_LIB, "--", "--test-threads=2", *filters])
+                    output = Path(target) / "ci-timing"
+                    full = ["runtime::one", "runtime::one_extra"]
+                    self.assertEqual(json.loads((output / "lib-test-names-a.json").read_text()), full)
+                    self.assertEqual(json.loads((output / "lib-test-selected-a.json").read_text()),
+                                     full[:1] if expected == "core" else full)
+
+    def test_changed_module_runs_extended_cases_and_propagates_failures(self):
+        names = ["runtime::one", "runtime::queue::extended_tests::case", "runtime::queues::other"]
+        with tempfile.TemporaryDirectory() as target:
+            env = {"CARGO_TARGET_DIR": target, "CI_RUNTIME_TEST_GROUPS": '["a"]',
+                   "CI_RUNTIME_CORE_GROUPS": '["a"]', "CI_RUNTIME_CHANGED_MODULES": '["runtime::queue"]'}
+            with mock.patch.dict(ci_test_shards.os.environ, env), \
+                 mock.patch.object(ci_test_shards, "CORE_CONTRACTS", {"a": ("runtime::one",)}), \
+                 mock.patch.object(ci_test_shards, "lib_test_names", return_value=names), \
+                 mock.patch.object(ci_test_shards.subprocess, "run") as run:
+                run.return_value.returncode = 101
+                with self.assertRaises(ci_test_shards.subprocess.CalledProcessError):
+                    ci_test_shards.run_lib_shard("lib-a")
+                self.assertEqual(run.call_args.args[0][-3:], ["--exact", *names[:2]])
+
+    def test_full_ci_detects_removed_core_contracts(self):
+        with mock.patch.dict(ci_test_shards.os.environ, CI_RUNTIME_CORE_GROUPS="[]"), \
+             mock.patch.object(ci_test_shards, "lib_test_names", return_value=["runtime::other"]), \
+             self.assertRaisesRegex(ValueError, "missing core contract"):
+            ci_test_shards.run_lib_shard("lib-a")
+
+    def test_invalid_core_plan_does_not_silently_reduce_coverage(self):
+        for selected in ('"a"', '["x"]', 'not-json'):
+            with mock.patch.dict(ci_test_shards.os.environ, CI_RUNTIME_CORE_GROUPS=selected), \
+                 self.assertRaises(ValueError):
+                ci_test_shards.lib_group_environment("a")
 
     def test_group_enumeration_selects_cfg_before_compilation(self):
         with mock.patch.object(ci_test_shards.subprocess, "run") as run:

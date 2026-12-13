@@ -13,19 +13,37 @@ enum EntryPath {
 }
 
 #[tokio::test(start_paused = true)]
-async fn p1_recovery_batching_pre_cutoff_1_2_8_9_64_preserves_delivery_identities() {
+async fn p1_recovery_batching_pre_cutoff_1_2_8_9_preserves_delivery_identities() {
     for kind in [TaskKind::CommandTask, TaskKind::ChildAgentTask] {
-        for count in [1usize, 2, 8, 9, 64] {
+        for count in [1usize, 2, 8, 9] {
             Box::pin(assert_pre_cutoff_batches(kind, count, EntryPath::Recovery)).await;
         }
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn p1_direct_batching_64_preserves_delivery_identities() {
-    // The existing direct/baseline tests cover 1/2/8/9; extend their scan boundary.
+async fn p1_direct_batching_9_preserves_delivery_identities() {
+    // One result spills into a second batch, even without a recovery wake.
     for kind in [TaskKind::CommandTask, TaskKind::ChildAgentTask] {
-        Box::pin(assert_pre_cutoff_batches(kind, 64, EntryPath::Direct)).await;
+        Box::pin(assert_pre_cutoff_batches(kind, 9, EntryPath::Direct)).await;
+    }
+}
+
+mod extended_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn p1_direct_batching_64_preserves_delivery_identities() {
+        for kind in [TaskKind::CommandTask, TaskKind::ChildAgentTask] {
+            Box::pin(assert_pre_cutoff_batches(kind, 64, EntryPath::Direct)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn p1_recovery_batching_pre_cutoff_64_preserves_delivery_identities() {
+        for kind in [TaskKind::CommandTask, TaskKind::ChildAgentTask] {
+            Box::pin(assert_pre_cutoff_batches(kind, 64, EntryPath::Recovery)).await;
+        }
     }
 }
 

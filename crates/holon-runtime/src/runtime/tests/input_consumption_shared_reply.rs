@@ -1711,7 +1711,18 @@ fn all_settled(runtime: &RuntimeHandle, sources: &[String]) -> bool {
 
 #[tokio::test(start_paused = true)]
 async fn p1_shared_reply_waiter_matrix_drains_by_identity_with_restart() {
-    for count in [1usize, 2, 8, 9, 16, 17] {
+    check_shared_reply_counts(&[1, 2, 8, 9]).await;
+}
+
+mod extended_tests {
+    #[tokio::test(start_paused = true)]
+    async fn shared_reply_waiters_cross_second_batch_after_restart() {
+        super::check_shared_reply_counts(&[16, 17]).await;
+    }
+}
+
+async fn check_shared_reply_counts(counts: &[usize]) {
+    for &count in counts {
         let provider = Arc::new(SharedReplyProvider::default());
         let mut harness = LifecycleHarness::with_provider(provider.clone());
         let work = owner(harness.runtime(), "shared reply owner").await;
