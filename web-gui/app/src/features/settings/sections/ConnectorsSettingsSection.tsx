@@ -20,6 +20,7 @@ import type {
 } from "../../../runtime/types";
 import { ConnectorBindingsModal } from "./ConnectorBindingsModal";
 import { ConnectorEditorModal } from "./ConnectorEditorModal";
+import { ConnectorPresetPickerModal } from "./ConnectorPresetPickerModal";
 import {
   draftFromConnectorDefinition,
   emptyConnectorDraft,
@@ -67,6 +68,7 @@ export function ConnectorsSettingsSection({
   const [statusMessage, setStatusMessage] = useState<string | undefined>();
   const [recentlySavedId, setRecentlySavedId] = useState<string | null>(null);
 
+  const [presetPickerOpen, setPresetPickerOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editorMode, setEditorMode] = useState<"create" | "edit">("create");
   const [editorDraft, setEditorDraft] = useState<ConnectorFormDraft>(() => emptyConnectorDraft());
@@ -254,7 +256,7 @@ export function ConnectorsSettingsSection({
             {renderAddLauncher ? (
               renderAddLauncher(openCreateEditor)
             ) : (
-              <Button type="button" variant="accent" onClick={() => openCreateEditor()}>
+              <Button type="button" variant="accent" onClick={() => setPresetPickerOpen(true)}>
                 <Plus size={14} aria-hidden="true" />
                 {t("settings.connectors.addAction")}
               </Button>
@@ -296,7 +298,7 @@ export function ConnectorsSettingsSection({
               renderAddLauncher ? (
                 renderAddLauncher(openCreateEditor)
               ) : (
-                <Button type="button" variant="accent" onClick={() => openCreateEditor()}>
+                <Button type="button" variant="accent" onClick={() => setPresetPickerOpen(true)}>
                   {t("settings.connectors.addAction")}
                 </Button>
               )
@@ -392,6 +394,16 @@ export function ConnectorsSettingsSection({
           </div>
         )}
       </Card>
+
+      <ConnectorPresetPickerModal
+        open={presetPickerOpen}
+        existingConnectorIds={connectors.map((connector) => connector.connectorId)}
+        onSelect={(draft, credentialDraft) => {
+          setPresetPickerOpen(false);
+          openCreateEditor(draft, credentialDraft);
+        }}
+        onClose={() => setPresetPickerOpen(false)}
+      />
 
       <ConnectorEditorModal
         open={editorOpen}
