@@ -107,6 +107,7 @@ import type {
   CodexDeviceLoginState,
   CredentialMutationResult,
   CredentialStoreState,
+  SetCredentialOptions,
   RuntimeBriefRecord,
   RuntimeTaskOutputResult,
   RuntimeMessageEnvelope,
@@ -445,7 +446,7 @@ export interface RuntimeStoreState {
   enableAgentSkill: (agentId: string | undefined, name: string) => Promise<boolean>;
   disableAgentSkill: (agentId: string | undefined, name: string) => Promise<boolean>;
   refreshCredentialStore: () => Promise<void>;
-  setCredential: (profile: string, kind: string, material: string) => Promise<CredentialMutationResult | undefined>;
+  setCredential: (profile: string, kind: string, material: string, options?: SetCredentialOptions) => Promise<CredentialMutationResult | undefined>;
   deleteCredential: (profile: string) => Promise<void>;
   startCodexDeviceLogin: (providerId?: string) => Promise<void>;
   clearCodexDeviceLogin: () => void;
@@ -2957,11 +2958,11 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     }
   },
 
-  setCredential: async (profile, kind, material) => {
+  setCredential: async (profile, kind, material, options) => {
     const request = captureClientRequest();
     const configSequence = ++runtimeConfigRequestSequence;
     try {
-      const result = await request.client.setCredential(profile, kind, material);
+      const result = await request.client.setCredential(profile, kind, material, options);
       if (!isCurrentClientRequest(request)) return undefined;
       if (result.profile) {
         set((state) => ({
