@@ -4,7 +4,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import "../../i18n";
-import type { TaskSummary, TaskTargetRef } from "../../runtime/types";
+import { useRuntimeStore } from "../../runtime/runtime-store";
+import type { AgentSummary, TaskSummary, TaskTargetRef } from "../../runtime/types";
 import { AgentTasksPanel } from "./AgentTasksPanel";
 
 const task = (id: string, overrides: Partial<TaskSummary> = {}): TaskSummary => ({
@@ -22,6 +23,10 @@ beforeEach(() => {
 afterEach(async () => {
   for (const root of roots.splice(0)) await act(async () => root.unmount());
   document.body.innerHTML = "";
+  useRuntimeStore.setState((state) => ({
+    bootstrap: { ...state.bootstrap, agents: [] },
+    foldedSubagentsByRootId: {},
+  }));
   vi.unstubAllGlobals();
 });
 
@@ -130,5 +135,57 @@ describe("AgentTasksPanel", () => {
     const { host } = await renderPanel([legacy, { ...task("unknown"), summary: "InvokeAgent child_guess" }]);
     expect(host.querySelector("a")).toBeNull();
     expect(host.textContent).toContain("legacy-child");
+  });
+
+  it("displays the subagent semantic name and operator attention badge and updates live on rename", async () => {
+    const childSummary: AgentSummary = {
+      id: "sub-raw-123",
+      name: "pr/5182:initial",
+      badge: "SU",
+      profile: "public",
+      lifecycle: "asleep",
+      focusSummary: "Approve rollout",
+      workspace: "default",
+      attention: "",
+      model: "test-model",
+      footer: "asleep · waiting-for-operator",
+      subtitle: "asleep · default",
+      lastBrief: "",
+      lastTurnTime: "",
+      pending: 0,
+      activeTaskCount: 0,
+      waitingCount: 1,
+      posture: "waiting-for-operator",
+      postureReason: "Approve rollout",
+      lifecycleAttachment: "supervision_attached",
+      operatorAttention: {
+        kind: "waiting_for_operator",
+        reason: "Approve rollout",
+        since: "2026-12-13T09:00:00Z",
+      },
+    };
+    useRuntimeStore.setState((state) => ({
+      bootstrap: { ...state.bootstrap, agents: [childSummary] },
+    }));
+
+    const childTask: TaskSummary = {
+      ...task("delegate-1"),
+      kind: "child_agent",
+      target: { kind: "child_agent", agent_id: "sub-raw-123", incarnation: 2 },
+    };
+    const { host } = await renderPanel([childTask]);
+    expect(host.querySelector(".task-conversation-name")?.textContent).toBe("pr/5182:initial");
+    expect(host.querySelector(".needs-you-badge")?.textContent).toBe("Waiting for you");
+
+    await act(async () => {
+      useRuntimeStore.setState((state) => ({
+        bootstrap: {
+          ...state.bootstrap,
+          agents: [{ ...childSummary, name: "pr/5182:renamed", operatorAttention: null, posture: "active-turn" }],
+        },
+      }));
+    });
+    expect(host.querySelector(".task-conversation-name")?.textContent).toBe("pr/5182:renamed");
+    expect(host.querySelector(".needs-you-badge")).toBeNull();
   });
 });

@@ -303,15 +303,44 @@ function ChildAgentTaskSection({
   const supervision = status.child_supervision;
   const tokenUsage = status.token_usage;
   const childAgentId = status.child_agent_id ?? supervision?.child_agent_id;
+  const liveChild = useRuntimeStore((state) => {
+    if (!childAgentId) return undefined;
+    return (
+      state.bootstrap.agents.find((agent) => agent.id === childAgentId)
+      ?? state.sessionsByAgentId[childAgentId]?.detail?.agent
+    );
+  });
+  const foldedChild = useRuntimeStore((state) => {
+    if (!childAgentId || liveChild) return undefined;
+    for (const group of Object.values(state.foldedSubagentsByRootId)) {
+      const folded = group.items.find((item) => item.agentId === childAgentId);
+      if (folded) return folded;
+    }
+    return undefined;
+  });
+  const resolvedChildName = liveChild?.name ?? foldedChild?.name;
+  const resolvedChildAttention = liveChild?.operatorAttention ?? null;
 
   return (
     <div className="task-detail-section">
       <h3 className="task-detail-section-title">{t("inspector.childAgent")}</h3>
       <dl className="inspector-facts">
+        {resolvedChildName ? (
+          <div>
+            <dt>{t("agent.nameLabel")}</dt>
+            <dd><strong>{resolvedChildName}</strong></dd>
+          </div>
+        ) : null}
         {childAgentId ? (
           <div>
             <dt>{t("inspector.agentId")}</dt>
             <dd><code>{childAgentId}</code></dd>
+          </div>
+        ) : null}
+        {resolvedChildAttention ? (
+          <div>
+            <dt>{t("app.needsYou")}</dt>
+            <dd>{resolvedChildAttention.reason}</dd>
           </div>
         ) : null}
         {observability?.phase ? (

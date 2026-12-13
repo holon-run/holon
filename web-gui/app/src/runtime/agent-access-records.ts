@@ -106,6 +106,43 @@ export function clearAgentAccessRecords(): void {
   context = undefined;
   publish();
 }
+
+/** Reflect an immediate operator rename on any mounted access record for `agentId`. */
+export function patchAgentAccessIdentity(
+  agentId: string,
+  patch: { name?: string | null; canRename?: boolean; incarnation?: number },
+): void {
+  let changed = false;
+  for (const record of records.values()) {
+    if (record.options.agentId !== agentId) continue;
+    if (
+      patch.incarnation !== undefined
+      && record.pinnedIncarnation !== undefined
+      && record.pinnedIncarnation !== patch.incarnation
+    ) {
+      continue;
+    }
+    const update = (agent: AgentSummary | undefined): AgentSummary | undefined => {
+      if (!agent) return agent;
+      const nextName = patch.name === null ? undefined : (patch.name ?? agent.name);
+      const nextCanRename = patch.canRename ?? agent.canRename;
+      if (agent.name === nextName && agent.canRename === nextCanRename) return agent;
+      changed = true;
+      return { ...agent, name: nextName, canRename: nextCanRename };
+    };
+    const nextAgent = update(record.access.agent);
+    const nextIdleAgent = update(record.idleAccess.agent);
+    const nextLastAgent = update(record.lastAgent);
+    if (nextAgent !== record.access.agent) {
+      record.access = { ...record.access, agent: nextAgent };
+    }
+    if (nextIdleAgent !== record.idleAccess.agent) {
+      record.idleAccess = { ...record.idleAccess, agent: nextIdleAgent };
+    }
+    record.lastAgent = nextLastAgent;
+  }
+  if (changed) publish();
+}
 function terminal(status: AgentAccessStatus): boolean {
   return !["loading", "revalidating", "available", "error"].includes(status);
 }

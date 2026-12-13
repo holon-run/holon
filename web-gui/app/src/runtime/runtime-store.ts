@@ -82,6 +82,7 @@ import {
   type SessionProjectionAction,
 } from "./session-projection";
 import { canApplySessionEvent } from "./session-events";
+import { patchAgentAccessIdentity } from "./agent-access-records";
 import type {
   AddSkillInput,
   AgentDetail,
@@ -115,6 +116,7 @@ import type {
   RuntimeSearchOptions,
   SkillCatalogState,
   SkillDetailState,
+  SubagentSummary,
   RuntimeTranscriptEntry,
   RuntimeToolExecutionRecord,
   FileReference,
@@ -297,6 +299,14 @@ function retainPendingOperatorPrompts(
   return retained.length === prompts.length ? null : retained;
 }
 
+export interface FoldedSubagentsState {
+  items: SubagentSummary[];
+  nextCursor: string | null;
+  loading: boolean;
+  loaded: boolean;
+  error?: string;
+}
+
 export interface RuntimeStoreState {
   route: RouteKey;
   selectedAgentId: string;
@@ -362,6 +372,7 @@ export interface RuntimeStoreState {
   briefReadStateByAgentId: Record<string, BriefReadStateDto>;
   briefReadStatesLoading: boolean;
   briefReadStatesError?: string;
+  foldedSubagentsByRootId: Record<string, FoldedSubagentsState>;
   sessionsByAgentId: Record<string, AgentSessionState>;
   skillInstallJobs: SkillInstallJob[];
   resumeRevision: number;
@@ -456,6 +467,8 @@ export interface RuntimeStoreState {
   controlAgent: (agentId: string | undefined, action: AgentControlAction) => Promise<void>;
   deleteAgent: (agentId: string | undefined, cascadePrivateChildren?: boolean) => Promise<void>;
   renameAgent: (agentId: string | undefined, name: string) => Promise<void>;
+  loadFoldedSubagents: (rootAgentId: string, options?: { append?: boolean; refresh?: boolean; limit?: number }) => Promise<void>;
+  clearFoldedSubagentsForRoot: (rootAgentId: string) => void;
   /** Operator-triggered per-agent sync retry over the roster HTTP cycle (#3808 slice 2). */
   retryAgentSync: (agentId: string) => void;
 }
@@ -1371,6 +1384,7 @@ async function applyRosterSnapshotToStore(
       ...(identityReset ? {
         agentCreations: {},
         agentCreationContext: state.agentCreationContext + 1,
+        foldedSubagentsByRootId: {},
       } : {}),
       sessionsByAgentId,
       rosterActivityByAgentId,
@@ -1846,6 +1860,7 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
   briefReadStateByAgentId: {},
   briefReadStatesLoading: false,
   briefReadStatesError: undefined,
+  foldedSubagentsByRootId: {},
   sessionsByAgentId: {},
   skillInstallJobs: loadSkillInstallJobs(),
   resumeRevision: 0,
@@ -2146,6 +2161,7 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
       searchResultContentLoadingBySourceRef: {},
       searchResultContentErrorBySourceRef: {},
       sessionsByAgentId: {},
+      foldedSubagentsByRootId: {},
       rosterActivityByAgentId: readStoredRosterActivity(currentRemoteKey(normalizedConfig)),
       briefReadStateByAgentId: {},
       briefReadStatesLoading: false,
@@ -3708,8 +3724,56 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     if (!agentId) return;
     const request = captureClientRequest();
     try {
-      await request.client.renameAgent(agentId, name);
+      const detail = await request.client.renameAgent(agentId, name);
       if (!isCurrentClientRequest(request)) return;
+      const nextName = detail?.identity?.name === null ? undefined : (detail?.identity?.name ?? name.trim());
+      const nextCanRename = detail?.identity?.can_rename;
+      patchAgentAccessIdentity(agentId, {
+        name: nextName ?? null,
+        canRename: nextCanRename,
+        incarnation: detail?.identity?.incarnation,
+      });
+      set((state) => {
+        const patchSummary = (agent: AgentSummary): AgentSummary =>
+          agent.id === agentId
+            ? { ...agent, name: nextName, ...(nextCanRename !== undefined ? { canRename: nextCanRename } : {}) }
+            : agent;
+        const agents = state.bootstrap.agents.map(patchSummary);
+        const existingSession = state.sessionsByAgentId[agentId];
+        const sessionsByAgentId = existingSession?.detail
+          ? {
+              ...state.sessionsByAgentId,
+              [agentId]: {
+                ...existingSession,
+                detail: {
+                  ...existingSession.detail,
+                  agent: patchSummary(existingSession.detail.agent),
+                },
+              },
+            }
+          : state.sessionsByAgentId;
+        let foldedChanged = false;
+        const foldedEntries = Object.entries(state.foldedSubagentsByRootId).map(([rootId, entry]) => {
+          if (!entry.items.some((item) => item.agentId === agentId)) return [rootId, entry] as const;
+          foldedChanged = true;
+          return [
+            rootId,
+            {
+              ...entry,
+              items: entry.items.map((item) =>
+                item.agentId === agentId
+                  ? { ...item, name: nextName, ...(nextCanRename !== undefined ? { canRename: nextCanRename } : {}) }
+                  : item,
+              ),
+            },
+          ] as const;
+        });
+        return {
+          bootstrap: { ...state.bootstrap, agents },
+          sessionsByAgentId,
+          ...(foldedChanged ? { foldedSubagentsByRootId: Object.fromEntries(foldedEntries) } : {}),
+        };
+      });
       if (!refreshSelectedAgentResources(agentId)) await get().refreshAgentState(agentId);
       if (get().discovery.mode === "authoritative") {
         // The authoritative roster owns the displayed identity; one snapshot
@@ -3722,6 +3786,83 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
       if (!isCurrentClientRequest(request)) return;
       throw error;
     }
+  },
+  loadFoldedSubagents: async (rootAgentId, options = {}) => {
+    if (!rootAgentId) return;
+    const existing = get().foldedSubagentsByRootId[rootAgentId];
+    if (existing?.loading) return;
+    const append = options.append === true;
+    const cursor = append ? (existing?.nextCursor ?? undefined) : undefined;
+    if (append && !cursor) return;
+    if (!append && !options.refresh && existing?.loaded && !existing.error) return;
+    const request = captureClientRequest();
+    set((state) => ({
+      foldedSubagentsByRootId: {
+        ...state.foldedSubagentsByRootId,
+        [rootAgentId]: {
+          items: existing?.items ?? [],
+          nextCursor: existing?.nextCursor ?? null,
+          loaded: existing?.loaded ?? false,
+          loading: true,
+          error: undefined,
+        },
+      },
+    }));
+    try {
+      const page = await request.client.listAgentSubagents(rootAgentId, {
+        filter: "folded",
+        limit: options.limit ?? 20,
+        cursor,
+      });
+      if (!isCurrentClientRequest(request)) return;
+      set((state) => {
+        const current = state.foldedSubagentsByRootId[rootAgentId];
+        const baseItems = append ? (current?.items ?? []) : [];
+        const seen = new Set(baseItems.map((item) => item.agentId));
+        const mergedItems = [
+          ...baseItems,
+          ...page.subagents.filter((item) => !seen.has(item.agentId)),
+        ];
+        return {
+          foldedSubagentsByRootId: {
+            ...state.foldedSubagentsByRootId,
+            [rootAgentId]: {
+              items: mergedItems,
+              nextCursor: page.nextCursor,
+              loading: false,
+              loaded: true,
+              error: undefined,
+            },
+          },
+        };
+      });
+    } catch (error) {
+      if (!isCurrentClientRequest(request)) return;
+      const message = error instanceof Error ? error.message : String(error);
+      set((state) => {
+        const current = state.foldedSubagentsByRootId[rootAgentId];
+        return {
+          foldedSubagentsByRootId: {
+            ...state.foldedSubagentsByRootId,
+            [rootAgentId]: {
+              items: current?.items ?? [],
+              nextCursor: current?.nextCursor ?? null,
+              loading: false,
+              loaded: current?.loaded ?? false,
+              error: message,
+            },
+          },
+        };
+      });
+    }
+  },
+  clearFoldedSubagentsForRoot: (rootAgentId) => {
+    set((state) => {
+      if (!(rootAgentId in state.foldedSubagentsByRootId)) return state;
+      const next = { ...state.foldedSubagentsByRootId };
+      delete next[rootAgentId];
+      return { foldedSubagentsByRootId: next };
+    });
   },
   deleteAgent: async (agentId, cascadePrivateChildren = false) => {
     if (!agentId) return;
@@ -4403,8 +4544,17 @@ function preserveResourceOwnedAgent(
   afterSequence = 0,
 ): AgentSummary {
   let agent = (resources?.state?.dataRequestId ?? 0) > afterSequence
-    ? { ...cached, name: incoming.name, canRename: incoming.canRename,
-        lastBrief: incoming.lastBrief || cached.lastBrief }
+    ? {
+        ...cached,
+        name: incoming.name,
+        canRename: incoming.canRename,
+        lastBrief: incoming.lastBrief || cached.lastBrief,
+        ...(incoming.lifecycleAttachment !== undefined ? { lifecycleAttachment: incoming.lifecycleAttachment } : {}),
+        ...(incoming.directSupervisorAgentId !== undefined ? { directSupervisorAgentId: incoming.directSupervisorAgentId } : {}),
+        ...(incoming.rootSupervisorAgentId !== undefined ? { rootSupervisorAgentId: incoming.rootSupervisorAgentId } : {}),
+        ...(incoming.operatorAttention !== undefined ? { operatorAttention: incoming.operatorAttention } : {}),
+        ...(incoming.foldedSubagentCount !== undefined ? { foldedSubagentCount: incoming.foldedSubagentCount } : {}),
+      }
     : incoming;
   if ((resources?.workItems?.dataRequestId ?? 0) > afterSequence) {
     agent = patchAgentWorkItems(agent, cached.workItems ?? [], true);
@@ -4415,12 +4565,31 @@ function preserveResourceOwnedAgent(
 function mergeAgentStateIntoState(state: RuntimeStoreState, agentId: string, freshAgent: AgentSummary): Partial<RuntimeStoreState> {
   const session = state.sessionsByAgentId[agentId] ?? emptyAgentSession();
   const cachedDetail = session.detail;
-  const cachedAgent = cachedDetail?.agent ?? state.bootstrap.agents.find((agent) => agent.id === agentId);
+  const rosterAgent = state.bootstrap.agents.find((agent) => agent.id === agentId);
+  const cachedAgent = cachedDetail?.agent ?? rosterAgent;
+  const rosterOwner = rosterAgent ?? cachedAgent;
   // State owns the active snapshot, including authoritative empty membership.
   // A previous list response must not resurrect newly terminal active items.
   const mergedAgent = patchAgentWorkItems({
     ...freshAgent,
     lastBrief: cachedAgent?.lastBrief || freshAgent.lastBrief,
+    lifecycleAttachment: freshAgent.lifecycleAttachment ?? rosterOwner?.lifecycleAttachment,
+    directSupervisorAgentId:
+      freshAgent.directSupervisorAgentId !== undefined
+        ? freshAgent.directSupervisorAgentId
+        : rosterOwner?.directSupervisorAgentId,
+    rootSupervisorAgentId:
+      freshAgent.rootSupervisorAgentId !== undefined
+        ? freshAgent.rootSupervisorAgentId
+        : rosterOwner?.rootSupervisorAgentId,
+    operatorAttention:
+      freshAgent.operatorAttention !== undefined
+        ? freshAgent.operatorAttention
+        : rosterOwner?.operatorAttention,
+    foldedSubagentCount:
+      freshAgent.foldedSubagentCount !== undefined
+        ? freshAgent.foldedSubagentCount
+        : rosterOwner?.foldedSubagentCount,
   }, freshAgent.workItems ?? [], true);
   const detail = cachedDetail ? { ...cachedDetail, agent: mergedAgent } : createLiveAgentDetail(mergedAgent);
   const agents = state.bootstrap.agents.map((agent) => (agent.id === agentId ? mergedAgent : agent));

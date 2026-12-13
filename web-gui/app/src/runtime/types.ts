@@ -353,14 +353,57 @@ export interface DashboardMetric {
   tone?: "default" | "attention" | "muted";
 }
 
+export type AgentLifecycleAttachment = "independent" | "supervision_attached";
+
+export type OperatorAttentionKind =
+  | "waiting_for_operator"
+  | "blocked"
+  | "cleanup_required"
+  | "deletion_needs_attention";
+
+export interface OperatorAttention {
+  kind: OperatorAttentionKind;
+  reason: string;
+  since: string;
+}
+
+export interface SubagentSummary {
+  agentId: string;
+  name?: string;
+  canRename?: boolean;
+  incarnation?: number;
+  directSupervisorAgentId?: string | null;
+  status: string;
+  posture: string;
+  postureReason: string;
+  updatedAt: string;
+  latestBriefPreview?: string;
+}
+
+export interface SubagentListPageResult {
+  subagents: SubagentSummary[];
+  nextCursor: string | null;
+  limit: number;
+}
+
 export interface AgentSummary {
   id: string;
   /** Operator-facing display name; the technical identity stays `id`. */
   name?: string;
-  /** Backend-computed rename eligibility (public, self-owned, non-default). */
+  /** Backend-computed rename eligibility; the rename endpoint stays authoritative. */
   canRename?: boolean;
   /** Monotonic incarnation counter; 1 unless the id was recreated after a completed deletion. */
   incarnation?: number;
+  /** Server-projected lifecycle attachment (`independent` vs `supervision_attached`). */
+  lifecycleAttachment?: AgentLifecycleAttachment;
+  /** Direct supervising agent id when `supervision_attached`. */
+  directSupervisorAgentId?: string | null;
+  /** Top-level independent root supervisor id for 1-level sidebar flattening. */
+  rootSupervisorAgentId?: string | null;
+  /** Authoritative operator-attention projection driving the `Needs You` section. */
+  operatorAttention?: OperatorAttention | null;
+  /** Count of folded (inactive, non-attention) subagents under this root. */
+  foldedSubagentCount?: number;
   badge: string;
   badgeTone?: "muted";
   badgeHue?: number;

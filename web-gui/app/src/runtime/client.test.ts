@@ -9,6 +9,7 @@ import {
   isAuthRequiredError,
   isTimeoutAbortError,
   projectModelOptions,
+  projectRosterAgents,
   REQUIRED_OBSERVER_SYNC_CAPABILITIES,
 } from "./client";
 import type { components } from "./generated/openapi";
@@ -2114,6 +2115,117 @@ describe("createRuntimeClient agent naming", () => {
       expect.objectContaining({ id: "main", canRename: false, incarnation: undefined }),
     );
     expect(bootstrap.agents[1].name).toBeUndefined();
+  });
+
+  it("projects S2 roster membership fields and queries paginated folded subagents", async () => {
+    const requestedUrls: string[] = [];
+    const client = createRuntimeClient({
+      mode: "remote",
+      baseUrl: "http://holon.test",
+      fetchImpl: (async (input) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        if (url.endsWith("/api/agents/snapshot")) {
+          return Response.json({
+            contract_version: 1,
+            runtime_id: "rt-1",
+            event_log_epoch: "epoch-1",
+            visibility_scope_id: "scope-1",
+            agents: [
+              {
+                agent: {
+                  identity: { agent_id: "root-a", name: "Coordinator", incarnation: 1, can_rename: true },
+                  status: "awake_idle",
+                  lifecycle_attachment: "independent",
+                  direct_supervisor_agent_id: null,
+                  root_supervisor_agent_id: null,
+                  operator_attention: null,
+                  folded_subagent_count: 3,
+                },
+                event_window: { event_head_seq: 10, oldest_retained_seq: 1 },
+                latest_brief: null,
+              },
+              {
+                agent: {
+                  identity: { agent_id: "sub-1", name: "pr/5182:ui", incarnation: 1, can_rename: true },
+                  status: "asleep",
+                  lifecycle_attachment: "supervision_attached",
+                  direct_supervisor_agent_id: "root-a",
+                  root_supervisor_agent_id: "root-a",
+                  operator_attention: {
+                    kind: "waiting_for_operator",
+                    reason: "Approve layout",
+                    since: "2026-12-13T09:00:00Z",
+                  },
+                  folded_subagent_count: 0,
+                },
+                event_window: { event_head_seq: 4, oldest_retained_seq: 1 },
+                latest_brief: { brief_id: "b-1", created_at: "2026-12-13T09:00:00Z", created_event_seq: 4, preview: "Ready" },
+              },
+            ],
+          });
+        }
+        if (url.includes("/api/agents/root-a/subagents")) {
+          return Response.json({
+            limit: 10,
+            next_cursor: "cursor-next",
+            subagents: [
+              {
+                identity: { agent_id: "sub-old", name: "fix/5180", incarnation: 2, can_rename: true },
+                direct_supervisor_agent_id: "sub-1",
+                status: "asleep",
+                scheduling_posture: { posture: "idle", reason: "idle" },
+                updated_at: "2026-12-13T08:00:00Z",
+                latest_brief: { brief_id: "b-old", created_at: "2026-12-13T08:00:00Z", created_event_seq: 2, preview: "Done" },
+              },
+            ],
+          });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const { snapshot } = await client.getAgentRosterSnapshot();
+    const projected = projectRosterAgents(snapshot);
+    expect(projected[0]).toMatchObject({
+      id: "root-a",
+      lifecycleAttachment: "independent",
+      foldedSubagentCount: 3,
+      operatorAttention: null,
+    });
+    expect(projected[1]).toMatchObject({
+      id: "sub-1",
+      name: "pr/5182:ui",
+      lifecycleAttachment: "supervision_attached",
+      directSupervisorAgentId: "root-a",
+      rootSupervisorAgentId: "root-a",
+      operatorAttention: {
+        kind: "waiting_for_operator",
+        reason: "Approve layout",
+        since: "2026-12-13T09:00:00Z",
+      },
+    });
+
+    const page = await client.listAgentSubagents("root-a", { filter: "folded", limit: 10, cursor: "c-1" });
+    expect(requestedUrls.at(-1)).toBe("http://holon.test/api/agents/root-a/subagents?filter=folded&limit=10&cursor=c-1");
+    expect(page).toEqual({
+      limit: 10,
+      nextCursor: "cursor-next",
+      subagents: [
+        {
+          agentId: "sub-old",
+          name: "fix/5180",
+          canRename: true,
+          incarnation: 2,
+          directSupervisorAgentId: "sub-1",
+          status: "asleep",
+          posture: "idle",
+          postureReason: "idle",
+          updatedAt: "2026-12-13T08:00:00Z",
+          latestBriefPreview: "Done",
+        },
+      ],
+    });
   });
 });
 
