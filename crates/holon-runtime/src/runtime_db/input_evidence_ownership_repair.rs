@@ -5,7 +5,11 @@ use holon_storage::episode_continuity::bytes_digest;
 use holon_storage::migrations::{V133IndexValidationError, V133Progress};
 use rusqlite::{params, OptionalExtension, Transaction};
 
-use super::input_evidence_ownership_upgrade::{validate_canonical, Fingerprint, TABLES};
+use super::input_evidence_ownership_upgrade::{
+    capture_digest_matches_tx, historical_error, validate_canonical, Fingerprint, TABLES,
+};
+use super::EvidencePass;
+use crate::runtime_db::input_evidence_snapshot::legacy_recovery::validate_seed_overlay_on;
 use crate::{
     runtime::resident_input_evidence::{InputEvidenceFamily as Family, InputEvidenceKey as Key},
     types::{
@@ -14,7 +18,14 @@ use crate::{
     },
 };
 
-pub(super) fn backfill_tx(tx: &Transaction<'_>) -> Result<()> {
+pub(super) fn repair_tx(tx: &Transaction<'_>, pass: &mut EvidencePass) -> Result<()> {
+    // When v132 and v133 are both pending, decide each unresolved current
+    // record once. An existing v132 ledger entry always uses standalone reclaim.
+    let boundary = if pass.consolidate {
+        upgrade_boundary(tx)?
+    } else {
+        None
+    };
     let mut identities = tx.prepare(
         "SELECT agent_id,status,payload_json FROM agent_identities
          WHERE status IN ('active','deleting')",
@@ -43,8 +54,14 @@ pub(super) fn backfill_tx(tx: &Transaction<'_>) -> Result<()> {
         if identity.status == AgentRegistryStatus::Active {
             repair_queue_tx(tx, agent, incarnation, now)?;
         }
-        repair_history_tx(tx, agent, incarnation, now)?;
+        let reclaim_seed = if pass.consolidate {
+            verified_bound_seed_tx(tx, agent, incarnation, boundary.as_deref())?
+        } else {
+            None
+        };
+        repair_history_tx(tx, agent, incarnation, now, reclaim_seed.as_deref(), pass)?;
     }
+    pass.repaired_current = pass.consolidate;
     Ok(())
 }
 
@@ -54,9 +71,11 @@ fn repair_queue_tx(
     incarnation: i64,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    let mut candidates = tx.prepare_cached(
-        "SELECT q.message_id,q.status,q.payload_json,
-                m.identity_incarnation,m.payload_json,m.content_hash,
+    // Queue status is mutable. Close each page before changing the queue.
+    let mut after = String::new();
+    loop {
+        let mut candidates = tx.prepare_cached(
+            "SELECT q.message_id,q.status,q.payload_json,
                 COALESCE(p.prune_revision,c.revision,1)
          FROM queue_entries q
          LEFT JOIN messages m ON m.evidence_id=q.message_id AND m.agent_id=q.agent_id
@@ -67,102 +86,110 @@ fn repair_queue_tx(
             AND p.identity_incarnation=q.identity_incarnation AND p.family='message'
             AND p.record_id=q.message_id
          WHERE q.agent_id=?1 AND q.identity_incarnation=?2
-           AND q.status IN ('queued','interrupted') AND m.identity_incarnation IS NULL",
-    )?;
-    let candidates = candidates
-        .query_map(params![agent, incarnation], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, i64>(6)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, status, queue_json, payload, hash, revision) in candidates {
-        let mut queue: QueueEntryRecord = serde_json::from_str(&queue_json)?;
-        ensure!(
-            queue.agent_id == agent
-                && queue.message_id == id
-                && matches!(
-                    (status.as_str(), &queue.status),
-                    ("queued", QueueEntryStatus::Queued)
-                        | ("interrupted", QueueEntryStatus::Interrupted)
-                ),
-            "v132 queue column and payload identity/status differ"
-        );
-        let consumed = is_consumed_tx(tx, agent, &id)?;
-        let valid = payload.as_deref().is_some_and(|payload| {
-            serde_json::from_str::<MessageEnvelope>(payload)
-                .is_ok_and(|message| message.agent_id == agent && message.id == id)
-                && hash
-                    .as_deref()
-                    .and_then(|hash| hash.strip_prefix("sha256:"))
-                    == Some(bytes_digest(payload.as_bytes()).as_str())
-        });
-        if !consumed && valid {
-            tx.execute(
-                "DELETE FROM input_evidence_prune_tombstones WHERE agent_id=?1
+           AND q.status IN ('queued','interrupted') AND m.identity_incarnation IS NULL
+           AND q.message_id >= ?3 ORDER BY q.message_id LIMIT 64",
+        )?;
+        let candidates = candidates
+            .query_map(params![agent, incarnation, after], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let Some(last) = candidates.last() else {
+            break;
+        };
+        after.clone_from(&last.0);
+        // The last row is now either bound or quarantined, so >= will skip it.
+        for (id, status, queue_json, revision) in candidates {
+            let mut queue: QueueEntryRecord = serde_json::from_str(&queue_json)?;
+            ensure!(
+                queue.agent_id == agent
+                    && queue.message_id == id
+                    && matches!(
+                        (status.as_str(), &queue.status),
+                        ("queued", QueueEntryStatus::Queued)
+                            | ("interrupted", QueueEntryStatus::Interrupted)
+                    ),
+                "v132 queue column and payload identity/status differ"
+            );
+            let consumed = is_consumed_tx(tx, agent, &id)?;
+            // Large canonical bodies are fetched one at a time, outside the queue page.
+            let body = tx
+                .prepare_cached(
+                    "SELECT payload_json,content_hash FROM messages
+                     WHERE agent_id=?1 AND evidence_id=?2",
+                )?
+                .query_row(params![agent, id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })
+                .optional()?;
+            let valid = body.as_ref().is_some_and(|(payload, hash)| {
+                serde_json::from_str::<MessageEnvelope>(payload)
+                    .is_ok_and(|message| message.agent_id == agent && message.id == id)
+                    && hash
+                        .as_deref()
+                        .and_then(|hash| hash.strip_prefix("sha256:"))
+                        == Some(bytes_digest(payload.as_bytes()).as_str())
+            });
+            if !consumed && valid {
+                tx.execute(
+                    "DELETE FROM input_evidence_prune_tombstones WHERE agent_id=?1
                  AND identity_incarnation=?2 AND family='message' AND record_id=?3",
-                params![agent, incarnation, id],
-            )?;
-            let changed = tx.execute(
-                "UPDATE messages SET identity_incarnation=?2,input_evidence_revision=?4,
-                     input_evidence_birth_seq=(
-                         SELECT b.birth_seq FROM input_query_birth_members b
-                         JOIN input_query_birth_cursors c USING(agent_id,identity_incarnation)
-                         WHERE b.agent_id=?1 AND b.identity_incarnation=?2 AND b.family='message'
-                           AND b.record_id=?3 AND b.birth_seq>0 AND b.birth_seq<=c.high_water)
-                 WHERE agent_id=?1 AND evidence_id=?3 AND identity_incarnation IS NULL",
-                params![agent, incarnation, id, revision],
-            )?;
-            ensure!(changed == 1, "v132 live Message disappeared during repair");
-            record_audit_tx(
-                tx,
-                agent,
-                incarnation,
-                "message",
-                &id,
-                revision,
-                "recovered",
-                "v132_restored_unconsumed_queue_message",
-                now,
-            )?;
-        } else {
-            queue.status = QueueEntryStatus::Quarantined;
-            queue.updated_at = queue.updated_at.max(now);
-            let changed = tx.execute(
-                "UPDATE queue_entries SET status='quarantined',updated_at=?4,payload_json=?5
-                 WHERE agent_id=?1 AND identity_incarnation=?2 AND message_id=?3
-                   AND status IN ('queued','interrupted')",
-                params![
+                    params![agent, incarnation, id],
+                )?;
+                ensure!(
+                    restore_current_tx(tx, agent, incarnation, Family::Message, &id, revision)?,
+                    "v132 live Message disappeared during repair"
+                );
+                record_audit_tx(
+                    tx,
                     agent,
                     incarnation,
-                    id,
-                    queue.updated_at.to_rfc3339(),
-                    serde_json::to_string(&queue)?
-                ],
-            )?;
-            ensure!(changed == 1, "v132 queue entry disappeared during repair");
-            preserve_absence_tx(tx, agent, incarnation, "message", &id, revision)?;
-            let reason = if consumed {
-                "v132_quarantined_consumed_queue_message"
+                    "message",
+                    &id,
+                    revision,
+                    "recovered",
+                    "v132_restored_unconsumed_queue_message",
+                    now,
+                )?;
             } else {
-                "v132_quarantined_invalid_queue_message"
-            };
-            record_audit_tx(
-                tx,
-                agent,
-                incarnation,
-                "message",
-                &id,
-                revision,
-                "degraded",
-                reason,
-                now,
-            )?;
+                queue.status = QueueEntryStatus::Quarantined;
+                queue.updated_at = queue.updated_at.max(now);
+                let changed = tx.execute(
+                    "UPDATE queue_entries SET status='quarantined',updated_at=?4,payload_json=?5
+                 WHERE agent_id=?1 AND identity_incarnation=?2 AND message_id=?3
+                   AND status IN ('queued','interrupted')",
+                    params![
+                        agent,
+                        incarnation,
+                        id,
+                        queue.updated_at.to_rfc3339(),
+                        serde_json::to_string(&queue)?
+                    ],
+                )?;
+                ensure!(changed == 1, "v132 queue entry disappeared during repair");
+                preserve_absence_tx(tx, agent, incarnation, "message", &id, revision)?;
+                let reason = if consumed {
+                    "v132_quarantined_consumed_queue_message"
+                } else {
+                    "v132_quarantined_invalid_queue_message"
+                };
+                record_audit_tx(
+                    tx,
+                    agent,
+                    incarnation,
+                    "message",
+                    &id,
+                    revision,
+                    "degraded",
+                    reason,
+                    now,
+                )?;
+            }
         }
     }
     Ok(())
@@ -184,11 +211,36 @@ fn is_consumed_tx(tx: &Transaction<'_>, agent: &str, message: &str) -> Result<bo
         .query_row(params![agent, message], |row| row.get(0))?)
 }
 
+fn restore_current_tx(
+    tx: &Transaction<'_>,
+    agent: &str,
+    incarnation: i64,
+    family: Family,
+    id: &str,
+    revision: i64,
+) -> Result<bool> {
+    let (_, table, key) = TABLES[family as usize];
+    let updated = tx
+        .prepare_cached(&format!(
+            "UPDATE {table} SET identity_incarnation=?2,input_evidence_revision=?4,
+              input_evidence_birth_seq=(
+                  SELECT b.birth_seq FROM input_query_birth_members b
+                  JOIN input_query_birth_cursors c USING(agent_id,identity_incarnation)
+                  WHERE b.agent_id=?1 AND b.identity_incarnation=?2 AND b.family=?5
+                    AND b.record_id=?3 AND b.birth_seq>0 AND b.birth_seq<=c.high_water)
+             WHERE agent_id=?1 AND {key}=?3 AND identity_incarnation IS NULL",
+        ))?
+        .execute(params![agent, incarnation, id, revision, family.as_str()])?;
+    Ok(updated == 1)
+}
+
 fn repair_history_tx(
     tx: &Transaction<'_>,
     agent: &str,
     incarnation: i64,
     now: DateTime<Utc>,
+    reclaim_seed: Option<&str>,
+    pass: &EvidencePass,
 ) -> Result<()> {
     let binding = tx
         .prepare_cached(
@@ -209,11 +261,18 @@ fn repair_history_tx(
         return Ok(());
     }
 
-    let mut verified_captures = std::collections::BTreeMap::new();
+    let checks = pass.checks(agent, incarnation, seed.as_deref());
+    if checks.is_some_and(|checks| checks.current_complete) {
+        return Ok(());
+    }
+    let mut verified_captures = checks
+        .map(|checks| checks.seals.clone())
+        .unwrap_or_default();
     for (family, table, key) in TABLES {
         let family_name = family.as_str();
         let mut candidates = tx.prepare(&format!(
-            "SELECT c.record_id,c.revision,c.qualification,c.seed_id,c.content_digest,r.payload_json
+            "SELECT c.record_id,c.revision,c.qualification,c.seed_id,c.content_digest,r.payload_json,
+                    c.fingerprint_json,r.identity_incarnation
              FROM input_evidence_current c
              LEFT JOIN {table} r ON r.agent_id=c.agent_id AND r.{key}=c.record_id
              WHERE c.agent_id=?1 AND c.identity_incarnation=?2 AND c.family=?3
@@ -260,27 +319,20 @@ fn repair_history_tx(
                     )?;
                 }
             }
-            let changed = if proof {
-                tx.prepare_cached(&format!(
-                    "UPDATE {table} SET identity_incarnation=?2,input_evidence_revision=?4,
-                     input_evidence_birth_seq=(
-                         SELECT b.birth_seq FROM input_query_birth_members b
-                         JOIN input_query_birth_cursors c USING(agent_id,identity_incarnation)
-                         WHERE b.agent_id=?1 AND b.identity_incarnation=?2 AND b.family=?5
-                           AND b.record_id=?3 AND b.birth_seq>0 AND b.birth_seq<=c.high_water)
-                     WHERE agent_id=?1 AND {key}=?3 AND identity_incarnation IS NULL",
-                ))?
-                .execute(params![
-                    agent,
-                    incarnation,
-                    id,
-                    revision,
-                    family_name
-                ])?
-            } else {
-                0
-            };
-            if changed == 1 {
+            let mut reason = "v132_restored_proven_historical_ownership";
+            if !proof
+                && qualification == "legacy_prepared"
+                && candidate_seed == seed
+                && row.get_ref(7)? == rusqlite::types::ValueRef::Null
+            {
+                if let (Some(seed), Some(digest), Ok(fingerprint)) =
+                    (reclaim_seed, digest, row.get_ref(6)?.as_str())
+                {
+                    proof = reclaim_proven(tx, agent, seed, family, id, digest, fingerprint)?;
+                    reason = RECLAIM_REASON;
+                }
+            }
+            if proof && restore_current_tx(tx, agent, incarnation, family, id, revision)? {
                 record_audit_tx(
                     tx,
                     agent,
@@ -289,7 +341,7 @@ fn repair_history_tx(
                     id,
                     revision,
                     "recovered",
-                    "v132_restored_proven_historical_ownership",
+                    reason,
                     now,
                 )?;
             } else {
@@ -384,113 +436,6 @@ fn captured_body_tx(
     Ok(false)
 }
 
-fn capture_digest_matches_tx(
-    tx: &Transaction<'_>,
-    seed: &str,
-    phase: &str,
-    expected: &str,
-) -> Result<bool> {
-    let mut statement = tx.prepare_cached(
-        "SELECT e.family,e.record_id,e.fingerprint_json,a.proof_json
-         FROM input_evidence_eligibility e
-         LEFT JOIN input_evidence_seed_attempt_turns a ON a.seed_id=e.seed_id
-           AND a.capture_phase=e.capture_phase AND e.family='attempt' AND a.attempt_id=e.record_id
-         WHERE e.seed_id=?1 AND e.capture_phase=?2",
-    )?;
-    let mut rows = statement.query(params![seed, phase])?;
-    let mut members = Vec::new();
-    while let Some(row) = rows.next()? {
-        let Ok(family) = Family::from_str(row.get_ref(0)?.as_str()?) else {
-            continue;
-        };
-        members.push((
-            Key::new(family, row.get::<_, String>(1)?),
-            row.get::<_, String>(2)?,
-            row.get::<_, Option<String>>(3)?,
-        ));
-    }
-    members.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let pairs = |sql: &str| -> Result<Vec<(String, String)>> {
-        Ok(tx
-            .prepare_cached(sql)?
-            .query_map(params![seed, phase], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?)
-    };
-    let sources = pairs(
-        "SELECT source_message_id,content_digest FROM input_evidence_execution_seed_sources
-         WHERE seed_id=?1 AND capture_phase=?2 ORDER BY source_message_id",
-    )?;
-    let work = pairs(
-        "SELECT work_item_id,presence FROM input_evidence_execution_seed_work
-         WHERE seed_id=?1 AND capture_phase=?2 ORDER BY work_item_id",
-    )?;
-    let matches = |sources: Vec<(String, String)>, work: Vec<(String, String)>| -> Result<bool> {
-        let sources = bytes_digest(&serde_json::to_vec(&sources)?);
-        let work = bytes_digest(&serde_json::to_vec(&work)?);
-        if bytes_digest(&serde_json::to_vec(&(&members, &sources, &work))?) == expected {
-            return Ok(true);
-        }
-        // Older seals predate the Attempt/Turn proof column.
-        if members.iter().any(|(_, _, proof)| proof.is_some()) {
-            let without_proofs: Vec<_> = members
-                .iter()
-                .map(|(key, fingerprint, _)| (key, fingerprint, None::<String>))
-                .collect();
-            return Ok(
-                bytes_digest(&serde_json::to_vec(&(without_proofs, &sources, &work))?) == expected,
-            );
-        }
-        Ok(false)
-    };
-    if matches(sources, work)? {
-        return Ok(true);
-    }
-    if phase != "first_import" {
-        return Ok(false);
-    }
-
-    // Like v130, rebuild first_import's selected subset: the observations
-    // are keyed by seed and may still carry an earlier phase.
-    let sources = pairs(
-        "WITH selected AS (
-           SELECT e.record_id AS id
-           FROM input_evidence_eligibility e
-           WHERE e.seed_id=?1 AND e.capture_phase=?2 AND e.mandatory=1 AND e.family='message'
-           UNION
-           SELECT json_extract(CASE WHEN json_valid(a.payload_json) THEN a.payload_json END,'$.source_message_id')
-           FROM input_evidence_eligibility e
-           JOIN episode_continuity_seeds s ON s.seed_id=e.seed_id
-           JOIN execution_protocol_attempts a ON a.agent_id=s.agent_id AND a.attempt_id=e.record_id
-           WHERE e.seed_id=?1 AND e.capture_phase=?2 AND e.mandatory=1 AND e.family='attempt'
-         )
-         SELECT o.source_message_id,o.content_digest
-         FROM input_evidence_execution_seed_sources o JOIN selected ON selected.id=o.source_message_id
-         WHERE o.seed_id=?1 ORDER BY o.source_message_id",
-    )?;
-    let work = pairs(
-        "WITH selected AS (
-           SELECT j.value AS id
-           FROM episode_continuity_imports i JOIN json_each(
-             CASE WHEN json_valid(i.roots_json) THEN i.roots_json END,'$.work_item_ids'
-           ) j WHERE i.seed_id=?1 AND j.type='text'
-           UNION
-           SELECT e.record_id
-           FROM input_evidence_eligibility e
-           WHERE e.seed_id=?1 AND e.capture_phase=?2 AND e.mandatory=1 AND e.family='work_execution'
-           UNION
-           SELECT json_extract(CASE WHEN json_valid(m.payload_json) THEN m.payload_json END,'$.work_item_id')
-           FROM input_evidence_eligibility e
-           JOIN episode_continuity_seeds s ON s.seed_id=e.seed_id
-           JOIN messages m ON m.agent_id=s.agent_id AND m.message_id=e.record_id
-           WHERE e.seed_id=?1 AND e.capture_phase=?2 AND e.mandatory=1 AND e.family='message'
-         )
-         SELECT o.work_item_id,o.presence
-         FROM input_evidence_execution_seed_work o JOIN selected ON selected.id=o.work_item_id
-         WHERE o.seed_id=?1 ORDER BY o.work_item_id",
-    )?;
-    matches(sources, work)
-}
-
 fn preserve_absence_tx(
     tx: &Transaction<'_>,
     agent: &str,
@@ -531,25 +476,30 @@ fn record_audit_tx(
     Ok(())
 }
 
-/// v133 final ownership reclaim before physical shadow-table retirement:
-/// validates active continuity bindings and per-record canonical integrity
-/// without requiring the retired `input_evidence_captures.metadata_digest`
-/// outer table seal, removing only `v132_unproven_historical_ownership`
-/// tombstones when an unowned canonical row is proven and bound.
-pub(super) fn reclaim_before_shadow_drop_tx(
+fn upgrade_boundary(tx: &Transaction<'_>) -> Result<Option<String>> {
+    Ok(tx
+        .query_row(
+            "SELECT value FROM runtime_metadata WHERE key=?1",
+            [holon_storage::episode_continuity::UPGRADE_BOUNDARY_KEY],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub(super) fn reclaim_tx(
     tx: &Transaction<'_>,
     progress: &V133Progress,
+    pass: &EvidencePass,
 ) -> Result<()> {
-    reclaim_before_shadow_drop_with_query(tx, progress, COLD_RECLAIM_QUERY)
+    reclaim_before_shadow_drop_with_query(tx, progress, COLD_RECLAIM_QUERY, pass)
 }
 
 fn reclaim_before_shadow_drop_with_query(
     tx: &Transaction<'_>,
     progress: &V133Progress,
     cold_query: &str,
+    pass: &EvidencePass,
 ) -> Result<()> {
-    use holon_storage::episode_continuity::UPGRADE_BOUNDARY_KEY;
-
     let has_current: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='input_evidence_current')",
         [],
@@ -559,13 +509,7 @@ fn reclaim_before_shadow_drop_with_query(
         return Ok(());
     }
 
-    let upgrade_boundary: Option<String> = tx
-        .query_row(
-            "SELECT value FROM runtime_metadata WHERE key=?1",
-            [UPGRADE_BOUNDARY_KEY],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let upgrade_boundary = upgrade_boundary(tx)?;
 
     progress.phase("reclaim_identities");
     let mut identities = tx.prepare(
@@ -605,7 +549,9 @@ fn reclaim_before_shadow_drop_with_query(
         if let Some(seed) =
             verified_bound_seed_tx(tx, agent, incarnation, upgrade_boundary.as_deref())?
         {
-            reclaim_current_records_tx(tx, agent, incarnation, &seed, now, &reclaim)?;
+            if !pass.repaired_current {
+                reclaim_current_records_tx(tx, agent, incarnation, &seed, now, &reclaim)?;
+            }
             reclaim_cold_seed_members_tx(
                 tx,
                 agent,
@@ -614,6 +560,8 @@ fn reclaim_before_shadow_drop_with_query(
                 &reclaim,
                 cold_query,
                 &mut cold_indexes_ready,
+                pass.checks(agent, incarnation, Some(&seed))
+                    .is_some_and(|checks| checks.cold_complete),
             )?;
         }
         progress.phase("reclaim_identities");
@@ -720,6 +668,58 @@ fn verified_bound_seed_tx(
     Ok(Some(seed_id))
 }
 
+const RECLAIM_REASON: &str = "v133_reclaimed_canonical_ownership_before_shadow_drop";
+
+fn valid_proof(result: Result<()>) -> Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if historical_error(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+// The outer capture seal can be stale after v115/v123/v124. Only exact
+// membership and canonical bytes under a verified binding can supersede it.
+fn reclaim_proven(
+    tx: &Transaction<'_>,
+    agent: &str,
+    seed: &str,
+    family: Family,
+    id: &str,
+    digest: &str,
+    fingerprint: &str,
+) -> Result<bool> {
+    let (eligible, overlay): (bool, bool) = tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM input_evidence_eligibility
+                        WHERE seed_id=?1 AND family=?2 AND record_id=?3),
+                EXISTS(SELECT 1 FROM input_evidence_seed_recovery_current
+                        WHERE seed_id=?1 AND family=?2 AND record_id=?3)",
+        )?
+        .query_row(params![seed, family.as_str(), id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    let member = if overlay {
+        valid_proof(validate_seed_overlay_on(tx, seed, &Key::new(family, id)))?
+    } else {
+        eligible
+    };
+    if !member {
+        return Ok(false);
+    }
+    let Ok(frozen) = serde_json::from_str::<Fingerprint>(fingerprint) else {
+        return Ok(false);
+    };
+    valid_proof(validate_canonical(
+        tx,
+        agent,
+        family,
+        id,
+        &frozen,
+        Some(digest),
+    ))
+}
+
 fn reclaim_current_records_tx(
     tx: &Transaction<'_>,
     agent: &str,
@@ -744,17 +744,9 @@ fn reclaim_current_records_tx(
                           AND a.family=?3 AND a.record_id=c.record_id
                           AND a.disposition='degraded'
                           AND a.reason='v132_unproven_historical_ownership'
-                    ),
-                    EXISTS(
-                        SELECT 1 FROM input_evidence_eligibility e
-                        WHERE e.seed_id=?4 AND e.family=?3 AND e.record_id=c.record_id
-                    ),
-                    EXISTS(
-                        SELECT 1 FROM input_evidence_seed_recovery_current sr
-                        WHERE sr.seed_id=?4 AND sr.family=?3 AND sr.record_id=c.record_id
                     )
              FROM input_evidence_current c
-             JOIN {table} r ON r.agent_id=c.agent_id AND r.{key}=c.record_id
+             CROSS JOIN {table} r ON r.agent_id=c.agent_id AND r.{key}=c.record_id
              WHERE c.agent_id=?1 AND c.identity_incarnation=?2 AND c.family=?3
                AND c.availability='present' AND c.qualification='legacy_prepared'
                AND c.seed_id=?4 AND typeof(c.revision)='integer' AND c.revision>0
@@ -767,11 +759,11 @@ fn reclaim_current_records_tx(
                      AND q.status IN ('queued','interrupted','dequeued','interjected'))",
         ))?;
         let mut rows = stmt.query(params![agent, incarnation, family_name, seed])?;
-        let mut candidates = Vec::new();
+        let mut reclaimed = 0;
         let mut scanned = 0;
         while let Some(row) = rows.next()? {
             scanned += 1;
-            progress.count(scanned, 0);
+            progress.count(scanned - 1, reclaimed);
             let Ok(id) = row.get::<_, String>(0) else {
                 continue;
             };
@@ -786,75 +778,13 @@ fn reclaim_current_records_tx(
             };
             let has_tombstone: bool = row.get(4)?;
             let is_v132_tombstone: bool = row.get(5)?;
-            let in_eligibility: bool = row.get(6)?;
-            let in_recovery_overlay: bool = row.get(7)?;
-            candidates.push((
-                id,
-                revision,
-                digest,
-                fingerprint_raw,
-                has_tombstone,
-                is_v132_tombstone,
-                in_eligibility,
-                in_recovery_overlay,
-            ));
-        }
-        drop(rows);
-        drop(stmt);
-
-        progress.finish(scanned, 0);
-        progress.enter("current_apply", Some(family));
-        let mut processed = 0;
-        let mut reclaimed = 0;
-        for (
-            id,
-            revision,
-            digest,
-            fingerprint_raw,
-            has_tombstone,
-            is_v132_tombstone,
-            in_eligibility,
-            in_recovery_overlay,
-        ) in candidates
-        {
-            processed += 1;
-            progress.count(processed - 1, reclaimed);
             if has_tombstone && !is_v132_tombstone {
                 continue;
             }
-            let membership_ok = if in_recovery_overlay {
-                crate::runtime_db::input_evidence_snapshot::legacy_recovery::validate_seed_overlay_on(
-                    tx,
-                    seed,
-                    &Key::new(family, &id),
-                )
-                .is_ok()
-            } else {
-                in_eligibility
-            };
-            if !membership_ok {
+            if !reclaim_proven(tx, agent, seed, family, &id, &digest, &fingerprint_raw)? {
                 continue;
             }
-            let Ok(frozen) = serde_json::from_str::<Fingerprint>(&fingerprint_raw) else {
-                continue;
-            };
-            if validate_canonical(tx, agent, family, &id, &frozen, Some(&digest)).is_err() {
-                continue;
-            }
-            let changed = tx
-                .prepare_cached(&format!(
-                    "UPDATE {table}
-                     SET identity_incarnation=?2,
-                         input_evidence_revision=?4,
-                         input_evidence_birth_seq=(
-                             SELECT b.birth_seq FROM input_query_birth_members b
-                             JOIN input_query_birth_cursors c USING(agent_id,identity_incarnation)
-                             WHERE b.agent_id=?1 AND b.identity_incarnation=?2 AND b.family=?5
-                               AND b.record_id=?3 AND b.birth_seq>0 AND b.birth_seq<=c.high_water)
-                     WHERE agent_id=?1 AND {key}=?3 AND identity_incarnation IS NULL",
-                ))?
-                .execute(params![agent, incarnation, &id, revision, family_name])?;
-            if changed == 1 {
+            if restore_current_tx(tx, agent, incarnation, family, &id, revision)? {
                 if has_tombstone {
                     tx.prepare_cached(
                         "DELETE FROM input_evidence_prune_tombstones
@@ -870,18 +800,18 @@ fn reclaim_current_records_tx(
                     &id,
                     revision,
                     "recovered",
-                    "v133_reclaimed_canonical_ownership_before_shadow_drop",
+                    RECLAIM_REASON,
                     now,
                 )?;
                 reclaimed += 1;
             }
         }
-        progress.finish(processed, reclaimed);
+        progress.finish(scanned, reclaimed);
     }
     Ok(())
 }
 
-const COLD_RECLAIM_QUERY: &str =
+pub(super) const COLD_RECLAIM_QUERY: &str =
     "SELECT m.family,m.record_id,m.fingerprint_json,m.capture_phase,COALESCE(r.revision,1)
      FROM input_evidence_seed_membership m
      LEFT JOIN input_evidence_seed_recovery_current r
@@ -983,6 +913,7 @@ fn ensure_cold_reclaim_index_tx(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reclaim_cold_seed_members_tx(
     tx: &Transaction<'_>,
     agent: &str,
@@ -991,6 +922,7 @@ fn reclaim_cold_seed_members_tx(
     progress: &ReclaimProgress<'_>,
     cold_query: &str,
     indexes_ready: &mut bool,
+    already_bound: bool,
 ) -> Result<()> {
     let has_membership_view: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='view' AND name='input_evidence_seed_membership')",
@@ -1004,14 +936,19 @@ fn reclaim_cold_seed_members_tx(
         ensure_cold_reclaim_indexes_tx(tx, progress.progress)?;
         *indexes_ready = true;
     }
+    if already_bound {
+        return Ok(());
+    }
     let incarnation = progress.incarnation;
     // The query may scan/sort before yielding any family; do not guess one.
     progress.enter("cold_scan", None);
     let mut stmt = tx.prepare_cached(cold_query)?;
     let mut rows = stmt.query(params![seed, agent, incarnation])?;
-    let mut candidates = Vec::new();
-    let mut scanning = None;
-    let mut scanned = 0;
+    // The cursor reads only immutable shadow tables. Canonical updates
+    // and audit writes cannot change membership or the selected order.
+    let mut applying = None;
+    let mut processed = 0;
+    let mut reclaimed = 0;
     while let Some(row) = rows.next()? {
         let Ok(family_raw) = row.get::<_, String>(0) else {
             continue;
@@ -1019,16 +956,17 @@ fn reclaim_cold_seed_members_tx(
         let Ok(family) = Family::from_str(&family_raw) else {
             continue;
         };
-        if scanning != Some(family) {
-            if scanning.is_some() {
-                progress.finish(scanned, 0);
+        if applying != Some(family) {
+            if applying.is_some() {
+                progress.finish(processed, reclaimed);
             }
-            scanning = Some(family);
-            progress.enter("cold_scan", scanning);
-            scanned = 0;
+            applying = Some(family);
+            progress.enter("cold_apply", applying);
+            processed = 0;
+            reclaimed = 0;
         }
-        scanned += 1;
-        progress.count(scanned, 0);
+        progress.count(processed, reclaimed);
+        processed += 1;
         let Ok(id) = row.get::<_, String>(1) else {
             continue;
         };
@@ -1041,38 +979,11 @@ fn reclaim_cold_seed_members_tx(
         let Ok(revision) = row.get::<_, i64>(4) else {
             continue;
         };
-        candidates.push((family, id, fingerprint_raw, phase, revision));
-    }
-    drop(rows);
-    drop(stmt);
-
-    progress.finish(scanned, 0);
-
-    let mut applying = None;
-    let mut processed = 0;
-    let mut reclaimed = 0;
-    for (family, id, fingerprint_raw, phase, revision) in candidates {
-        if applying != Some(family) {
-            if applying.is_some() {
-                progress.finish(processed, reclaimed);
-            }
-            applying = Some(family);
-            progress.enter("cold_apply", applying);
-            processed = 0;
-            reclaimed = 0;
-        }
-        processed += 1;
-        progress.count(processed - 1, reclaimed);
         if id.is_empty() || revision <= 0 {
             continue;
         }
         let phase_ok = if phase == "startup_recovery" {
-            crate::runtime_db::input_evidence_snapshot::legacy_recovery::validate_seed_overlay_on(
-                tx,
-                seed,
-                &Key::new(family, &id),
-            )
-            .is_ok()
+            valid_proof(validate_seed_overlay_on(tx, seed, &Key::new(family, &id)))?
         } else {
             matches!(phase.as_str(), "upgrade" | "legacy_import" | "first_import")
         };
@@ -1082,7 +993,7 @@ fn reclaim_cold_seed_members_tx(
         let Ok(frozen) = serde_json::from_str::<Fingerprint>(&fingerprint_raw) else {
             continue;
         };
-        if validate_canonical(tx, agent, family, &id, &frozen, None).is_err() {
+        if !valid_proof(validate_canonical(tx, agent, family, &id, &frozen, None))? {
             continue;
         }
         let (_, table, key) = TABLES[family as usize];
@@ -1269,7 +1180,7 @@ mod tests {
         }
         assert_eq!(current_schema_version(&db)?, 132);
         let tx = db.transaction()?;
-        backfill_tx(&tx)?;
+        repair_tx(&tx, &mut EvidencePass::default())?;
         let evidence: (u64, i64, String, String, Option<i64>) = tx.query_row(
             "SELECT p.identity_incarnation,p.prune_revision,a.disposition,a.reason,
                     m.identity_incarnation
@@ -1551,7 +1462,7 @@ mod tests {
             }
             migrate_through(&mut db, 132)?;
             let tx = db.transaction()?;
-            backfill_tx(&tx)?;
+            repair_tx(&tx, &mut EvidencePass::default())?;
             let (status, payload, prune, disposition, reason): (
                 String,
                 String,
@@ -1595,6 +1506,44 @@ mod tests {
             assert_eq!(reason, format!("v132_quarantined_{suffix}_queue_message"));
             tx.commit()?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn queue_repair_visits_all_pages_while_changing_status() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let config = hermetic_app_config(&home)?;
+        let message = seed_legacy_startup_queue(&config, 130)?;
+        let mut db = rusqlite::Connection::open(config.runtime_db_path())?;
+        let tx = db.transaction()?;
+        for i in 0..151 {
+            let entry = QueueEntryRecord {
+                agent_id: message.agent_id.clone(),
+                message_id: format!("missing-{i}"),
+                priority: message.priority.clone(),
+                status: QueueEntryStatus::Queued,
+                created_at: message.created_at,
+                updated_at: message.created_at,
+            };
+            assert!(upsert_queue_entry_tx(&tx, &entry)?);
+        }
+        tx.execute(
+            "UPDATE queue_entries SET identity_incarnation=1,current_read_revision=1
+                     WHERE identity_incarnation IS NULL",
+            [],
+        )?;
+        tx.commit()?;
+        migrate_through(&mut db, 132)?;
+        let quarantined: i64 = db.query_row(
+            "SELECT count(*) FROM queue_entries WHERE status='quarantined' AND message_id LIKE 'missing-%'",
+            [], |r| r.get(0))?;
+        assert_eq!(quarantined, 151);
+        let revision: i64 = db.query_row(
+            "SELECT input_evidence_revision FROM messages WHERE evidence_id=?1",
+            [&message.id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(revision, 7);
         Ok(())
     }
 
@@ -1918,7 +1867,7 @@ mod tests {
         Ok(())
     }
 
-    pub(super) fn seed_v132_stale_seal_fixture(
+    pub(super) fn seed_v129_stale_seal_fixture(
         db: &mut rusqlite::Connection,
     ) -> Result<AgentIdentityRecord> {
         use crate::types::{BriefKind, BriefRecord};
@@ -2143,6 +2092,13 @@ mod tests {
         )?;
         tx.commit()?;
 
+        Ok(identity)
+    }
+
+    pub(super) fn seed_v132_stale_seal_fixture(
+        db: &mut rusqlite::Connection,
+    ) -> Result<AgentIdentityRecord> {
+        let identity = seed_v129_stale_seal_fixture(db)?;
         // Through v132, the stale outer capture seal causes all 4 records to be tombstoned.
         migrate_through(db, 132)?;
         let pre_v133_tombstones: i64 = db.query_row(

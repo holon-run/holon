@@ -283,6 +283,35 @@ Episode anchors and result rows on the caller's SQLite view. Runtime validates
 the command, original Turn and receipt, then coordinates the State, Audit,
 index and checkpoint changes in the original transaction.
 
+## Consolidating the v130–v133 ownership handoff
+
+The published ledger and transaction boundaries remain intact. A single
+upgrade can reuse InputEvidence proofs across those boundaries while the
+legacy tables are immutable. Reuse requires the same agent, incarnation and
+seed. The runtime keeps only completion flags and phase seal results for up
+to 4,096 scopes. Other scopes use the standalone checks. A commit by another
+connection invalidates this state, and reopening always starts without it.
+
+- v130 installs the three ownership checks together before backfill. It
+  hashes ordered eligibility rows and execution observations incrementally,
+  preserving both historical Attempt proof formats. A completed current or
+  cold scan can be skipped later. An incomplete scan retains its repair path.
+- v131 preserves Task and transcript relations. It validates each checkpoint
+  and inventory before binding any fixed members. The latest explicit
+  present proof takes precedence over the fixed inventory.
+- v132 repairs mutable queues in pages of 64, reading one Message body at a
+  time. When v133 is pending it also applies the v133 member and canonical
+  body checks to unresolved legacy records before writing a degradation.
+  Successful reclaims receive the final recovery audit directly. Queue
+  exclusions, real prunes and generation boundaries still apply.
+- An upgrade starting at v132 runs standalone v133 reclaim. Shadow retirement
+  still commits atomically with the remaining reclaim work and v133 ledger
+  entry. A failed retirement can be retried from the last committed version.
+
+These bounds cover application-side candidate collections. Individual JSON
+records and checkpoints, SQLite index construction, temporary sorts and the
+transaction journal still consume resources. Backup verification is unchanged.
+
 ## Retired Over-Defense Mechanisms
 
 To keep upgrades, offline repairs, and steady-state writes simple and resilient,

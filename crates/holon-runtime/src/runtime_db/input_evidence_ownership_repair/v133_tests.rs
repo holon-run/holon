@@ -18,7 +18,7 @@ fn check_repaired_indexes(tx: &Transaction<'_>, step: RuntimeBackfill<'_>) -> Re
     let RuntimeBackfill::RetireShadowQualificationTables(progress) = step else {
         unreachable!("only v133 is applied")
     };
-    reclaim_before_shadow_drop_tx(tx, progress)?;
+    reclaim_tx(tx, progress, &EvidencePass::default())?;
     for index in ["input_native_known_current", "input_native_known_birth"] {
         let key: String = tx.query_row(
             "SELECT group_concat(name,',') FROM
@@ -268,14 +268,14 @@ fn legacy_reclaim(tx: &Transaction<'_>, step: RuntimeBackfill<'_>) -> Result<()>
     let RuntimeBackfill::RetireShadowQualificationTables(progress) = step else {
         unreachable!("only v133 is applied")
     };
-    reclaim_before_shadow_drop_with_query(tx, progress, &legacy_query())
+    reclaim_before_shadow_drop_with_query(tx, progress, &legacy_query(), &EvidencePass::default())
 }
 
 fn fail_after_reclaim(tx: &Transaction<'_>, step: RuntimeBackfill<'_>) -> Result<()> {
     let RuntimeBackfill::RetireShadowQualificationTables(progress) = step else {
         unreachable!("only v133 is applied")
     };
-    reclaim_before_shadow_drop_tx(tx, progress)?;
+    reclaim_tx(tx, progress, &EvidencePass::default())?;
     let (owner, _, _) = message_owner(tx, "cold-shared")?;
     assert_eq!(owner, Some(1), "fault must run after successful reclaim");
     anyhow::bail!("injected after v133 reclaim")
@@ -454,5 +454,73 @@ fn v133_incompatible_indexes_fail_closed_and_rollback_index_repair() -> Result<(
             |r| r.get::<_, bool>(0),
         )?);
     }
+    Ok(())
+}
+
+#[test]
+fn direct_and_resumed_upgrades_match_standalone_reclaim() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("v129.sqlite");
+    let mut source = Connection::open(&path)?;
+    seed_v129_stale_seal_fixture(&mut source)?;
+    drop(source);
+    // Use identical historical payloads and timestamps for every upgrade.
+    let copy = |name: &str| -> Result<_> {
+        let dest = dir.path().join(name);
+        std::fs::copy(&path, &dest)?;
+        let db = Connection::open(dest)?;
+        db.execute_batch("PRAGMA foreign_keys=ON")?;
+        Ok(db)
+    };
+    let mut reference = copy("reference")?;
+    migrate_through(&mut reference, 133)?;
+    let expected = ownership_snapshot(&reference)?;
+    for version in 129..=132 {
+        let mut db = copy(&format!("from-{version}"))?;
+        migrate_through(&mut db, version)?;
+        if matches!(version, 130 | 131) {
+            db.execute_batch(
+                "CREATE TEMP TRIGGER reject_transient_prunes
+                BEFORE INSERT ON input_evidence_prune_tombstones
+                WHEN NEW.record_id IN ('msg-valid','brief-valid','tool-hashless')
+                BEGIN SELECT RAISE(ABORT,'transient v132 tombstone'); END;",
+            )?;
+        }
+        crate::runtime_db::migrations::migrate(&mut db)?;
+        assert_eq!(ownership_snapshot(&db)?, expected, "from v{version}");
+        assert_eq!(ledger(&db)?, 1);
+        assert_eq!(retirement(&db)?, retirement(&reference)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn external_commit_invalidates_completed_repair_before_shadow_drop() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("concurrent.sqlite");
+    let mut db = Connection::open(&path)?;
+    seed_v129_stale_seal_fixture(&mut db)?;
+    let mut pass = EvidencePass {
+        consolidate: true,
+        ..Default::default()
+    };
+    for migration in MIGRATIONS
+        .iter()
+        .filter(|m| (130..=133).contains(&m.version))
+    {
+        migrations::apply_migration(&mut db, migration, |tx, step| {
+            crate::runtime_db::migrations::apply_runtime_backfill(tx, step, &mut pass)
+        })?;
+        if migration.version == 132 {
+            assert_eq!(message_owner(&db, "msg-valid")?.1, Some(5));
+            let other = Connection::open(&path)?;
+            other.execute(
+                "UPDATE messages SET identity_incarnation=NULL,input_evidence_revision=NULL,
+                           input_evidence_birth_seq=NULL WHERE evidence_id='msg-valid'",
+                [],
+            )?;
+        }
+    }
+    assert_eq!(message_owner(&db, "msg-valid")?.1, Some(5));
     Ok(())
 }

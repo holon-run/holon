@@ -173,7 +173,7 @@ impl V133Progress {
 pub(super) fn apply(
     connection: &mut Connection,
     migration: &Migration,
-    runtime_backfill: ApplyRuntimeBackfill,
+    runtime_backfill: impl FnOnce(&Transaction<'_>, RuntimeBackfill<'_>) -> Result<()>,
     started: Instant,
 ) -> Result<()> {
     let progress = V133Progress::new(started);
@@ -223,7 +223,7 @@ pub(super) fn apply(
 fn apply_transaction(
     connection: &mut Connection,
     migration: &Migration,
-    runtime_backfill: ApplyRuntimeBackfill,
+    runtime_backfill: impl FnOnce(&Transaction<'_>, RuntimeBackfill<'_>) -> Result<()>,
     progress: &V133Progress,
 ) -> std::result::Result<(), (anyhow::Error, &'static str)> {
     let transaction = begin_migration_transaction(connection)

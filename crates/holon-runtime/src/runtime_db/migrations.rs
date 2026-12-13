@@ -17,7 +17,9 @@ pub use migrations::{
 
 #[cfg(test)]
 pub(crate) fn apply_migration(connection: &mut Connection, migration: &Migration) -> Result<()> {
-    migrations::apply_migration(connection, migration, apply_runtime_backfill)
+    migrations::apply_migration(connection, migration, |tx, step| {
+        apply_runtime_backfill(tx, step, &mut EvidencePass::default())
+    })
 }
 
 #[cfg(test)]
@@ -189,8 +191,62 @@ pub(crate) fn rewind_canonical_work_schema_for_test(connection: &Connection) -> 
     Ok(())
 }
 
+// Only a single uninterrupted migration run can reuse proofs. Each version
+// still commits independently. A reopened database takes the recovery path.
+#[derive(Default)]
+struct EvidencePass {
+    consolidate: bool,
+    repaired_current: bool,
+    data_version: Option<i64>,
+    scopes: std::collections::BTreeMap<String, ScopeChecks>,
+}
+
+#[derive(Default)]
+struct ScopeChecks {
+    incarnation: i64,
+    seed: Option<String>,
+    current_complete: bool,
+    seals: std::collections::BTreeMap<String, bool>,
+    cold_complete: bool,
+}
+
+impl EvidencePass {
+    // A commit by another connection invalidates proofs across version boundaries.
+    fn begin_step(&mut self, tx: &Transaction<'_>) -> Result<()> {
+        let version: i64 = tx.query_row("PRAGMA main.data_version", [], |row| row.get(0))?;
+        if self
+            .data_version
+            .replace(version)
+            .is_some_and(|prior| prior != version)
+        {
+            self.scopes.clear();
+            self.repaired_current = false;
+        }
+        Ok(())
+    }
+
+    fn remember(&mut self, agent: &str, checks: ScopeChecks) {
+        // Uncached scopes take the standalone path.
+        if self.consolidate && self.scopes.len() < 4096 {
+            self.scopes.insert(agent.to_owned(), checks);
+        }
+    }
+
+    fn checks(&self, agent: &str, incarnation: i64, seed: Option<&str>) -> Option<&ScopeChecks> {
+        self.scopes
+            .get(agent)
+            .filter(|scope| scope.incarnation == incarnation && scope.seed.as_deref() == seed)
+    }
+}
+
 pub(super) fn migrate(connection: &mut Connection) -> Result<()> {
-    migrations::migrate(connection, apply_runtime_backfill)
+    let mut pass = EvidencePass {
+        consolidate: true,
+        ..Default::default()
+    };
+    migrations::migrate(connection, |tx, step| {
+        apply_runtime_backfill(tx, step, &mut pass)
+    })
 }
 
 /// Seals current dispatches that the fixed v99 upgrade could not seal because a
@@ -210,7 +266,11 @@ pub(super) fn backfill_legacy_dispatch_seals(connection: &mut Connection) -> Res
     Ok(())
 }
 
-fn apply_runtime_backfill(transaction: &Transaction<'_>, step: RuntimeBackfill<'_>) -> Result<()> {
+fn apply_runtime_backfill(
+    transaction: &Transaction<'_>,
+    step: RuntimeBackfill<'_>,
+    pass: &mut EvidencePass,
+) -> Result<()> {
     match step {
         RuntimeBackfill::EpisodeContinuity => {
             super::episode_snapshot::capture_episode_continuity_upgrade_tx(
@@ -246,16 +306,19 @@ fn apply_runtime_backfill(transaction: &Transaction<'_>, step: RuntimeBackfill<'
             super::episode_snapshot::current_upgrade::backfill_tx(transaction)?;
         }
         RuntimeBackfill::CanonicalInputEvidenceOwnership => {
-            input_evidence_ownership_upgrade::backfill_tx(transaction)?;
+            pass.begin_step(transaction)?;
+            input_evidence_ownership_upgrade::backfill_tx(transaction, pass)?;
         }
         RuntimeBackfill::CanonicalTaskOwnership => {
             super::task_ownership_upgrade::backfill_tx(transaction)?;
         }
         RuntimeBackfill::RepairInputEvidenceOwnership => {
-            input_evidence_ownership_repair::backfill_tx(transaction)?;
+            pass.begin_step(transaction)?;
+            input_evidence_ownership_repair::repair_tx(transaction, pass)?;
         }
         RuntimeBackfill::RetireShadowQualificationTables(progress) => {
-            input_evidence_ownership_repair::reclaim_before_shadow_drop_tx(transaction, progress)?;
+            pass.begin_step(transaction)?;
+            input_evidence_ownership_repair::reclaim_tx(transaction, progress, pass)?;
         }
         RuntimeBackfill::DispatchMemory => {
             super::dispatch_memory::capture_legacy_dispatches_at_upgrade_tx(transaction)?;

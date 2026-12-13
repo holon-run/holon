@@ -441,3 +441,46 @@ fn v131_rolls_back_on_sqlite_read_or_write_failures() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn v131_latest_present_proof_overrides_both_upgrade_and_inventory() -> Result<()> {
+    let mut db = v130()?;
+    let tx = db.transaction()?;
+    fixed_seed(&tx, "owner", SeedCase::Healthy)?;
+    // The imported proofs were sealed correctly, but no longer match the
+    // canonical bodies. Falling back to either older proof would bind them.
+    let keys = ["task:eligible-owner", "task:task-owner"];
+    let digests: BTreeMap<_, _> = keys.map(|key| (key.to_owned(), "0".repeat(64))).into();
+    let checkpoint = Checkpoint {
+        policy_version: 1,
+        query_inventory: None,
+        task_table_observed: true,
+        result_table_observed: true,
+        record_digests: digests.clone(),
+        projection_digests: digests,
+        unavailable_refs: BTreeSet::new(),
+        terminal: None,
+    };
+    let roots = json!({"task_domain_checkpoint":checkpoint}).to_string();
+    tx.execute(
+        "INSERT INTO episode_continuity_imports (seed_id,checkpoint_digest,roots_json,captured_at)
+                VALUES('seed-owner',?1,?2,?3)",
+        params![bytes_digest(roots.as_bytes()), roots, AT],
+    )?;
+    tx.execute(
+        "INSERT INTO task_domain_captures VALUES('seed-owner','first_import',?1)",
+        [bytes_digest(&serde_json::to_vec(&checkpoint)?)],
+    )?;
+    for id in ["eligible-owner", "task-owner"] {
+        tx.execute("INSERT INTO task_domain_eligibility VALUES('seed-owner','first_import','task',?1,'present',?2,?2)",
+                  params![id,"0".repeat(64)])?;
+    }
+    tx.commit()?;
+    upgrade(&mut db)?;
+    for id in ["eligible-owner", "task-owner"] {
+        assert_eq!(ownership(&db, Family::Task, id)?, (None, None));
+    }
+    assert_eq!(audit(&db)?["skipped_records"], 2);
+    assert_eq!(audit(&db)?["skipped_seeds"], 0);
+    Ok(())
+}
