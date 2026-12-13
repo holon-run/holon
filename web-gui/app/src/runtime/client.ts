@@ -12,6 +12,10 @@ import type {
   AgentConnectorSummary,
   AgentConnectorToolSummary,
   AgentInboxSubscriptionSummary,
+  AgentInboxWebhookEnsureInput,
+  AgentInboxWebhookEnsureResult,
+  AgentInboxWebhookListResult,
+  AgentInboxWebhookRevokeResult,
   AgentDeletionResult,
   AgentDeletionStatus,
   AgentTemplateCatalogDiagnostic,
@@ -550,6 +554,9 @@ type ConnectorBindingRemoveDto = components["schemas"]["ConnectorBindingRemoveRe
 type AgentConnectorListDto = components["schemas"]["McpInstallationListResponse"];
 type AgentConnectorToolListDto = components["schemas"]["McpToolListResponse"];
 type InboxSubscriptionListDto = components["schemas"]["InboxMcpSubscriptionListResponse"];
+type InboxWebhookListDto = components["schemas"]["InboxWebhookListResponse"];
+type InboxWebhookEnsureDto = components["schemas"]["InboxWebhookEnsureResponse"];
+type InboxWebhookRevokeDto = components["schemas"]["InboxWebhookRevokeResponse"];
 
 function mapConnectorSummary(dto: ConnectorDefinitionListDto["instances"][number]): ConnectorSummary {
   return {
@@ -1919,6 +1926,122 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         updatedAt: item.updated_at,
         expiresAt: item.expires_at ?? null,
       }));
+    },
+    async listAgentInboxWebhooks(agentId: string): Promise<AgentInboxWebhookListResult> {
+      if (!baseUrl) {
+        return { agentId, callbackBaseUrlIsLoopback: false, items: [] };
+      }
+      const response = await getJson<InboxWebhookListDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/inbox/webhooks`,
+        { headers: requestHeaders, timeoutMs: USER_ACTION_TIMEOUT_MS },
+      );
+      return {
+        agentId: response.agent_id,
+        callbackBaseUrlIsLoopback: response.callback_base_url_is_loopback,
+        items: (response.items ?? []).map((item) => ({
+          bindingId: item.binding_id,
+          webhookName: item.webhook_name,
+          status: item.status,
+          generation: item.generation,
+          notifyPolicy: item.notify_policy,
+          quietWindowMs: item.quiet_window_ms,
+          maxHoldMs: item.max_hold_ms,
+          tokenFingerprint: item.token_fingerprint,
+          callbackBaseUrlIsLoopback: item.callback_base_url_is_loopback,
+          gapDetected: item.gap_detected,
+          lastError: item.last_error ?? null,
+        })),
+      };
+    },
+    async ensureAgentInboxWebhook(
+      agentId: string,
+      input: AgentInboxWebhookEnsureInput = {},
+    ): Promise<AgentInboxWebhookEnsureResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const payload: Record<string, unknown> = {};
+      if (input.name !== undefined && input.name !== null && input.name.trim() !== "") {
+        payload.name = input.name.trim();
+      }
+      if (input.policy !== undefined && input.policy !== null) {
+        payload.policy = input.policy;
+      }
+      if (input.quietWindowMs !== undefined && input.quietWindowMs !== null) {
+        payload.quiet_window_ms = input.quietWindowMs;
+      }
+      if (input.maxHoldMs !== undefined && input.maxHoldMs !== null) {
+        payload.max_hold_ms = input.maxHoldMs;
+      }
+      const response = await postJson<InboxWebhookEnsureDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/inbox/webhooks/ensure`,
+        payload,
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return {
+        agentId: response.agent_id,
+        bindingId: response.binding_id,
+        webhookName: response.webhook_name,
+        status: response.status,
+        generation: response.generation,
+        rotated: response.rotated,
+        tokenFingerprint: response.token_fingerprint,
+        webhookUrl: response.webhook_url,
+      };
+    },
+    async rotateAgentInboxWebhook(
+      agentId: string,
+      name: string,
+    ): Promise<AgentInboxWebhookEnsureResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<InboxWebhookEnsureDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/inbox/webhooks/rotate`,
+        { name },
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return {
+        agentId: response.agent_id,
+        bindingId: response.binding_id,
+        webhookName: response.webhook_name,
+        status: response.status,
+        generation: response.generation,
+        rotated: response.rotated,
+        tokenFingerprint: response.token_fingerprint,
+        webhookUrl: response.webhook_url,
+      };
+    },
+    async revokeAgentInboxWebhook(
+      agentId: string,
+      name: string,
+    ): Promise<AgentInboxWebhookRevokeResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<InboxWebhookRevokeDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/inbox/webhooks/revoke`,
+        { name },
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return {
+        agentId: response.agent_id,
+        bindingId: response.binding_id,
+        webhookName: response.webhook_name,
+        status: response.status,
+        generation: response.generation,
+      };
     },
     async startCodexDeviceLogin(providerId = "openai-codex"): Promise<CodexDeviceLoginResponse> {
       if (!baseUrl) {

@@ -28,6 +28,7 @@ import { AgentTasksPanel } from "./AgentTasksPanel";
 import { TimerContentEditor, timerContentValues, timerDisplayName, type TimerContentPatch } from "./TimerContentEditor";
 import { AgentWorkItemsPanel } from "./AgentWorkItemsPanel";
 import { AgentConnectorsOverviewSection } from "./AgentConnectorManagerPanel";
+import { AgentWebhooksOverviewSection } from "./AgentWebhookManagerPanel";
 import { RuntimeHttpError } from "../../runtime/client";
 import { useRuntimeStore } from "../../runtime/runtime-store";
 import { isAgentHomeWorkspace } from "./RightSidePanel";
@@ -52,6 +53,7 @@ interface AgentOverviewPanelProps {
   onOpenSkillManager: () => void;
   connection?: RuntimeConnection;
   onOpenConnectorManager?: () => void;
+  onOpenWebhookManager?: () => void;
   onOpenConnectorSettings?: () => void;
   onBrowseFiles: (location: import("../../runtime/types").WorkspaceFileLocation) => void;
   onControlAgent?: (action: AgentControlAction) => Promise<void>;
@@ -380,6 +382,7 @@ export function AgentOverviewPanel({
   onOpenSkillManager,
   connection,
   onOpenConnectorManager,
+  onOpenWebhookManager,
   onOpenConnectorSettings,
   onBrowseFiles,
   onControlAgent,
@@ -770,6 +773,14 @@ export function AgentOverviewPanel({
           agentId={agent.id}
           connection={connection}
           onOpenConnectorManager={onOpenConnectorManager}
+        />
+      ) : null}
+
+      {connection && onOpenWebhookManager ? (
+        <AgentWebhooksOverviewSection
+          agentId={agent.id}
+          connection={connection}
+          onOpenWebhookManager={onOpenWebhookManager}
         />
       ) : null}
 
