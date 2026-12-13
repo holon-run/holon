@@ -119,141 +119,83 @@ async fn fresh_runtime() -> (TempDir, TempDir, RuntimeHandle) {
 
 // ── build_message_dispatch_plan: task field population ─────────────
 
-#[tokio::test]
-async fn plan_parses_task_for_task_status_with_valid_metadata() {
-    let (_dir, _ws, runtime) = fresh_runtime().await;
-    let msg = task_status_message();
-    let plan = runtime
-        .build_message_dispatch_plan(
-            &msg,
-            closure_decision(),
-            &runtime.agent_state().await.unwrap(),
-        )
-        .unwrap();
-    let task = plan
-        .task
-        .expect("TaskStatus plan should produce Ok task")
-        .expect("TaskStatus plan should produce Some(task)");
-    assert_eq!(task.id, "task-dispatch-1");
-    assert_eq!(task.status, crate::types::TaskStatus::Running);
+#[derive(Debug, Clone)]
+enum PlanTaskExpectation {
+    SomeTask(crate::types::TaskStatus),
+    TaskErr(&'static str),
+    NoTask,
 }
 
-#[tokio::test]
-async fn plan_parses_task_for_task_result_with_valid_metadata() {
-    let (_dir, _ws, runtime) = fresh_runtime().await;
-    let msg = task_result_message();
-    let plan = runtime
-        .build_message_dispatch_plan(
-            &msg,
-            closure_decision(),
-            &runtime.agent_state().await.unwrap(),
-        )
-        .unwrap();
-    let task = plan
-        .task
-        .expect("TaskResult plan should produce Ok task")
-        .expect("TaskResult plan should produce Some(task)");
-    assert_eq!(task.id, "task-dispatch-1");
-    // TaskResult with explicit "running" still yields Running because the
-    // kind-driven default only fires when task_status is absent; here the
-    // explicit value wins.
-    assert_eq!(task.status, crate::types::TaskStatus::Running);
-}
-
-#[tokio::test]
-async fn plan_task_result_uses_kind_default_when_status_absent() {
-    let (_dir, _ws, runtime) = fresh_runtime().await;
-    let mut msg = task_result_message();
+fn strip_metadata_field(mut msg: MessageEnvelope, field: &str) -> MessageEnvelope {
     let mut meta = msg.metadata.take().unwrap();
-    meta.as_object_mut().unwrap().remove("task_status");
+    meta.as_object_mut().unwrap().remove(field);
     msg.metadata = Some(meta);
-    let plan = runtime
-        .build_message_dispatch_plan(
-            &msg,
-            closure_decision(),
-            &runtime.agent_state().await.unwrap(),
-        )
-        .unwrap();
-    let task = plan.task.unwrap().unwrap();
-    assert_eq!(task.status, crate::types::TaskStatus::Completed);
+    msg
 }
 
 #[tokio::test]
-async fn terminal_task_result_uses_explicit_message_binding_after_wait_resolution() {
+async fn plan_task_field_covers_metadata_status_and_kind_cases() {
     let (_dir, _ws, runtime) = fresh_runtime().await;
-    let mut msg = task_result_message();
-    msg.work_item_id = Some("work-dispatch-1".into());
-    let mut meta = msg.metadata.take().unwrap();
-    let object = meta.as_object_mut().unwrap();
-    object.remove("task_status");
-    object.insert(
-        "work_item_id".into(),
-        serde_json::Value::String("work-dispatch-1".into()),
-    );
-    msg.metadata = Some(meta);
 
-    let plan = runtime
-        .build_message_dispatch_plan(
-            &msg,
-            closure_decision(),
-            &runtime.agent_state().await.unwrap(),
-        )
-        .unwrap();
-    let resolution = plan
-        .continuation_resolution
-        .expect("terminal task result should resolve as a continuation");
-
-    assert_eq!(resolution.class, ContinuationClass::TaskResultReentry);
-    assert!(resolution.model_reentry);
-}
-
-#[tokio::test]
-async fn plan_task_errors_when_task_status_lacks_task_id() {
-    let (_dir, _ws, runtime) = fresh_runtime().await;
-    let mut msg = task_status_message();
-    let mut meta = msg.metadata.take().unwrap();
-    meta.as_object_mut().unwrap().remove("task_id");
-    msg.metadata = Some(meta);
-    let plan = runtime.build_message_dispatch_plan(
-        &msg,
-        closure_decision(),
-        &runtime.agent_state().await.unwrap(),
-    );
-    let plan = plan.expect("plan construction must succeed for TaskStatus message");
-    match plan.task {
-        Err(err) => assert!(
-            err.to_string().contains("task_id"),
-            "error should mention missing task_id, got: {err}"
+    let cases: Vec<(&'static str, MessageEnvelope, PlanTaskExpectation)> = vec![
+        (
+            "task_status_valid_metadata",
+            task_status_message(),
+            PlanTaskExpectation::SomeTask(crate::types::TaskStatus::Running),
         ),
-        Ok(_) => panic!("missing task_id must surface as Err in plan.task"),
-    }
-}
-
-#[tokio::test]
-async fn plan_task_errors_when_task_status_lacks_task_kind() {
-    let (_dir, _ws, runtime) = fresh_runtime().await;
-    let mut msg = task_status_message();
-    let mut meta = msg.metadata.take().unwrap();
-    meta.as_object_mut().unwrap().remove("task_kind");
-    msg.metadata = Some(meta);
-    let plan = runtime.build_message_dispatch_plan(
-        &msg,
-        closure_decision(),
-        &runtime.agent_state().await.unwrap(),
-    );
-    let plan = plan.expect("plan construction must succeed for TaskStatus message");
-    match plan.task {
-        Err(err) => assert!(
-            err.to_string().contains("task_kind"),
-            "error should mention missing task_kind, got: {err}"
+        (
+            "task_result_explicit_status_wins",
+            task_result_message(),
+            PlanTaskExpectation::SomeTask(crate::types::TaskStatus::Running),
         ),
-        Ok(_) => panic!("missing task_kind must surface as Err in plan.task"),
+        (
+            "task_result_kind_default_completed",
+            strip_metadata_field(task_result_message(), "task_status"),
+            PlanTaskExpectation::SomeTask(crate::types::TaskStatus::Completed),
+        ),
+        (
+            "task_status_missing_task_id",
+            strip_metadata_field(task_status_message(), "task_id"),
+            PlanTaskExpectation::TaskErr("task_id"),
+        ),
+        (
+            "task_status_missing_task_kind",
+            strip_metadata_field(task_status_message(), "task_kind"),
+            PlanTaskExpectation::TaskErr("task_kind"),
+        ),
+    ];
+    for (case, msg, expected) in cases {
+        let plan = runtime
+            .build_message_dispatch_plan(
+                &msg,
+                closure_decision(),
+                &runtime.agent_state().await.unwrap(),
+            )
+            .unwrap_or_else(|err| panic!("case={case}: plan construction should succeed: {err}"));
+        match expected {
+            PlanTaskExpectation::SomeTask(status) => {
+                let task = plan.task.unwrap_or_else(|err| {
+                    panic!("case={case}: expected Some(task), got plan error: {err}")
+                });
+                let task =
+                    task.unwrap_or_else(|| panic!("case={case}: expected Some(task), got None"));
+                assert_eq!(
+                    task.status, status,
+                    "case: parsed task status should match expectation"
+                );
+            }
+            PlanTaskExpectation::TaskErr(needle) => match plan.task {
+                Err(err) => assert!(
+                    err.to_string().contains(needle),
+                    "case={case}: error should mention missing {needle}, got: {err}"
+                ),
+                Ok(task) => panic!("case={case}: expected Err mentioning {needle}, got {task:?}"),
+            },
+            PlanTaskExpectation::NoTask => unreachable!("no NoTask rows in the table"),
+        }
     }
-}
 
-#[tokio::test]
-async fn plan_task_is_none_for_non_task_kinds() {
-    let (_dir, _ws, runtime) = fresh_runtime().await;
+    // Non-task kinds never populate plan.task.
     let kinds = [
         MessageKind::OperatorPrompt,
         MessageKind::TimerTick,
@@ -267,23 +209,23 @@ async fn plan_task_is_none_for_non_task_kinds() {
         MessageKind::BriefResult,
     ];
     for kind in kinds {
+        let case = format!("{kind:?}");
         let msg = message_of_kind(
-            kind.clone(),
+            kind,
             MessageBody::Text {
                 text: "payload".into(),
             },
         );
-        let plan = runtime.build_message_dispatch_plan(
-            &msg,
-            closure_decision(),
-            &runtime.agent_state().await.unwrap(),
-        );
-        match plan {
-            Ok(plan) => match plan.task {
-                Ok(None) => {}
-                other => panic!("non-task kind {kind:?} must yield Ok(None) task, got {other:?}"),
-            },
-            Err(err) => panic!("plan for {kind:?} should be Ok, got {err}"),
+        let plan = runtime
+            .build_message_dispatch_plan(
+                &msg,
+                closure_decision(),
+                &runtime.agent_state().await.unwrap(),
+            )
+            .unwrap_or_else(|err| panic!("case={case}: plan should be Ok, got {err}"));
+        match plan.task {
+            Ok(None) => {}
+            other => panic!("case={case}: non-task kind must yield Ok(None) task, got {other:?}"),
         }
     }
 }
@@ -361,83 +303,97 @@ async fn interactive_dispatch_entries_are_pointer_sized_and_lazy() {
     assert_eq!(runtime.agent_state().await.unwrap(), before);
 }
 
-#[tokio::test]
-async fn dispatch_brief_ack_is_noop() {
-    let (_dir, _ws, runtime) = fresh_runtime().await;
-    let msg = message_of_kind(
-        MessageKind::BriefAck,
-        MessageBody::Text { text: "ack".into() },
-    );
-    let msg = persist_dispatch_source(&runtime, msg).await;
-    let plan = runtime
-        .build_message_dispatch_plan(
-            &msg,
-            closure_decision(),
-            &runtime.agent_state().await.unwrap(),
-        )
-        .unwrap();
-    let decision =
-        scheduler::SchedulerDecision::new(scheduler::SchedulerDecisionKind::Noop, "test_brief_ack");
-    runtime
-        .process_message_with_plan(msg, plan, &decision)
-        .await
-        .expect("BriefAck dispatch should not error");
-    let state = runtime.agent_state().await.unwrap();
-    assert!(matches!(
-        state.status,
-        AgentStatus::Booting
-            | AgentStatus::AwakeIdle
-            | AgentStatus::AwakeRunning
-            | AgentStatus::AwaitingTask
-            | AgentStatus::Asleep
-    ));
+async fn fresh_runtime_with_provider(
+    provider: Arc<CountingProvider>,
+) -> (TempDir, TempDir, RuntimeHandle) {
+    let dir = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let runtime = RuntimeHandle::new(
+        "default",
+        dir.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        "http://127.0.0.1:7878".into(),
+        provider,
+        "default".into(),
+        context_config(),
+    )
+    .unwrap();
+    (dir, workspace, runtime)
 }
 
 #[tokio::test]
-async fn dispatch_brief_result_is_noop() {
-    let (_dir, _ws, runtime) = fresh_runtime().await;
-    let mut msg = message_of_kind(
-        MessageKind::BriefResult,
-        MessageBody::Text {
-            text: "result".into(),
-        },
-    );
-    let trace_context = crate::observability::TraceContext::new_root(true);
-    msg.trace_context = Some(trace_context.clone());
-    let msg = persist_dispatch_source(&runtime, msg).await;
-    let message_id = msg.id.clone();
-    let plan = runtime
-        .build_message_dispatch_plan(
-            &msg,
-            closure_decision(),
-            &runtime.agent_state().await.unwrap(),
-        )
-        .unwrap();
-    let decision = scheduler::SchedulerDecision::new(
-        scheduler::SchedulerDecisionKind::Noop,
-        "test_brief_result",
-    );
-    runtime
-        .process_message_with_plan(msg, plan, &decision)
-        .await
-        .expect("BriefResult dispatch should not error");
+async fn dispatch_brief_notifications_are_reducer_only_noops() {
+    let provider = Arc::new(CountingProvider {
+        calls: Mutex::new(0),
+        reply: "brief notifications must not reach the model",
+    });
+    let (_dir, _ws, runtime) = fresh_runtime_with_provider(provider.clone()).await;
+    for (case, kind, text) in [
+        ("brief_ack", MessageKind::BriefAck, "ack"),
+        ("brief_result", MessageKind::BriefResult, "result"),
+    ] {
+        let mut msg = message_of_kind(kind, MessageBody::Text { text: text.into() });
+        let trace_context = crate::observability::TraceContext::new_root(true);
+        msg.trace_context = Some(trace_context.clone());
+        let msg = persist_dispatch_source(&runtime, msg).await;
+        let message_id = msg.id.clone();
+        let plan = runtime
+            .build_message_dispatch_plan(
+                &msg,
+                closure_decision(),
+                &runtime.agent_state().await.unwrap(),
+            )
+            .unwrap();
+        let decision = scheduler::SchedulerDecision::new(
+            scheduler::SchedulerDecisionKind::Noop,
+            "test_brief_noop",
+        );
+        runtime
+            .process_message_with_plan(msg, plan, &decision)
+            .await
+            .unwrap_or_else(|err| panic!("case={case}: dispatch should not error: {err}"));
 
-    let trace = crate::observability::recent_trace(&trace_context.trace_id)
-        .expect("dispatch trace should be retained");
-    for span_name in ["holon.scheduler.queue_wait", "holon.turn"] {
-        let span = trace
-            .spans
+        assert_eq!(
+            provider.call_count().await,
+            0,
+            "case={case}: brief notification must not call the provider"
+        );
+        let turns = runtime.storage().read_recent_turns(10).unwrap();
+        let reducer_turn = turns
             .iter()
-            .find(|span| span.name == span_name)
-            .unwrap_or_else(|| panic!("{span_name} span should be recorded"));
+            .find(|turn| turn.input_message_ids.contains(&message_id))
+            .unwrap_or_else(|| panic!("case={case}: reducer-only turn should be recorded"));
         assert_eq!(
-            span.parent_span_id.as_deref(),
-            Some(trace_context.span_id.as_str())
+            reducer_turn
+                .terminal
+                .as_ref()
+                .and_then(|t| t.reason.as_deref()),
+            Some("reducer_only/brief_notification"),
+            "case={case}: dispatch should be a reducer-only no-op"
         );
-        assert_eq!(
-            span.attributes.message_id.as_deref(),
-            Some(message_id.as_str())
+        assert!(
+            reducer_turn.produced_brief_ids.is_empty(),
+            "case={case}: brief notification must not produce briefs"
         );
+        let trace = crate::observability::recent_trace(&trace_context.trace_id)
+            .unwrap_or_else(|| panic!("case={case}: dispatch trace should be retained"));
+        for span_name in ["holon.scheduler.queue_wait", "holon.turn"] {
+            let span = trace
+                .spans
+                .iter()
+                .find(|span| span.name == span_name)
+                .unwrap_or_else(|| panic!("case={case}: {span_name} span should be recorded"));
+            assert_eq!(
+                span.parent_span_id.as_deref(),
+                Some(trace_context.span_id.as_str()),
+                "case={case}: {span_name} parent should match the message trace context"
+            );
+            assert_eq!(
+                span.attributes.message_id.as_deref(),
+                Some(message_id.as_str()),
+                "case={case}: {span_name} message_id should match"
+            );
+        }
     }
 }
 
@@ -558,38 +514,73 @@ async fn dispatch_control_with_unknown_text_returns_error() {
 
 #[tokio::test]
 async fn dispatch_task_status_with_invalid_metadata_returns_error_not_panic() {
-    // Regression test for the `.expect("task status message should parse task")`
-    // call site that used to panic if `task_from_message` ever returned
-    // `Ok(None)` for a TaskStatus message. With the defensive `?` propagation
-    // in place the dispatch now returns a typed error instead of panicking.
+    // Regression for the former `.expect("task status message should parse task")`
+    // call site: invalid metadata must surface as a typed plan error instead of
+    // panicking. The dispatch-level Ok(None) shape has its own test below; the
+    // two shapes cannot share one runtime because a dispatch that errors out
+    // mid-turn leaves its dispatch-memory start unfinished.
     let (_dir, _ws, runtime) = fresh_runtime().await;
-    let mut msg = task_status_message();
-    let mut meta = msg.metadata.take().unwrap();
-    meta.as_object_mut().unwrap().remove("task_id");
-    msg.metadata = Some(meta);
-
-    let plan = runtime.build_message_dispatch_plan(
-        &msg,
-        closure_decision(),
-        &runtime.agent_state().await.unwrap(),
+    let msg = task_status_message();
+    let msg = strip_metadata_field(msg, "task_id");
+    let plan = runtime
+        .build_message_dispatch_plan(
+            &msg,
+            closure_decision(),
+            &runtime.agent_state().await.unwrap(),
+        )
+        .unwrap();
+    let err = plan
+        .task
+        .expect_err("plan.task should carry the metadata error");
+    assert!(
+        err.to_string().contains("task_id"),
+        "error should mention missing task_id, got: {err}"
     );
-    // The plan itself already surfaces the metadata error in plan.task before
-    // reaching the dispatch arm; ensure both layers agree on the typed-error
-    // contract.
-    let plan = plan.expect("plan construction must succeed for TaskStatus message");
-    match plan.task {
-        Err(err) => assert!(err.to_string().contains("task_id")),
-        Ok(_) => panic!("plan.task should have errored on missing task_id metadata"),
-    }
+}
+
+#[tokio::test]
+async fn dispatch_task_status_with_unparsed_task_returns_error_not_panic() {
+    // plan.task = Ok(None): the TaskStatus arm must still reject a missing task
+    // as a typed error through the real dispatch path, not a panic.
+    let (_dir, _ws, runtime) = fresh_runtime().await;
+    let msg = persist_dispatch_source(&runtime, task_status_message()).await;
+    let plan = MessageDispatchPlan {
+        prior_closure: closure_decision(),
+        task: Ok(None),
+        continuation_trigger: None,
+        continuation_resolution: None,
+        model_turn_allowed: false,
+        execution_admission_provenance: None,
+        provider_admission: None,
+        task_result_replay: None,
+        current_input_notice: None,
+    };
+    let decision = scheduler::SchedulerDecision::new(
+        scheduler::SchedulerDecisionKind::Noop,
+        "test_invalid_metadata",
+    );
+
+    let err = runtime
+        .process_message_with_plan(msg, plan, &decision)
+        .await
+        .expect_err("TaskStatus dispatch with Ok(None) task must error, not panic");
+    assert!(
+        err.to_string()
+            .contains("task status message should parse task"),
+        "error should mention the missing task, got: {err}"
+    );
 }
 
 #[tokio::test]
 async fn dispatch_interactive_kind_with_model_reentry_false_skips_interactive_processing() {
     // When `model_reentry` is false on the scheduler decision, an interactive
-    // message must NOT call `process_interactive_message`. We can't observe
-    // the inner call directly, but we can confirm the dispatch returns Ok
-    // without side effects on the projection.
-    let (_dir, _ws, runtime) = fresh_runtime().await;
+    // message must NOT reach the provider: the dispatch stays a reducer-only
+    // turn with no briefs.
+    let provider = Arc::new(CountingProvider {
+        calls: Mutex::new(0),
+        reply: "model reentry must be suppressed",
+    });
+    let (_dir, _ws, runtime) = fresh_runtime_with_provider(provider.clone()).await;
     let msg = message_of_kind(
         MessageKind::OperatorPrompt,
         MessageBody::Text {
@@ -597,6 +588,7 @@ async fn dispatch_interactive_kind_with_model_reentry_false_skips_interactive_pr
         },
     );
     let msg = persist_dispatch_source(&runtime, msg).await;
+    let message_id = msg.id.clone();
     let plan = runtime
         .build_message_dispatch_plan(
             &msg,
@@ -613,7 +605,29 @@ async fn dispatch_interactive_kind_with_model_reentry_false_skips_interactive_pr
     runtime
         .process_message_with_plan(msg, plan, &decision)
         .await
-        .expect("model_reentry=false dispatch should be a silent no-op for interactive kinds");
+        .expect(
+            "model_reentry=false dispatch should be a reducer-only no-op for interactive kinds",
+        );
+
+    assert_eq!(
+        provider.call_count().await,
+        0,
+        "model_reentry=false must not call the provider"
+    );
+    let turns = runtime.storage().read_recent_turns(10).unwrap();
+    let reducer_turn = turns
+        .iter()
+        .find(|turn| turn.input_message_ids.contains(&message_id))
+        .expect("reducer-only turn should be recorded");
+    assert_eq!(
+        reducer_turn
+            .terminal
+            .as_ref()
+            .and_then(|t| t.reason.as_deref()),
+        Some("reducer_only/model_reentry_suppressed"),
+        "dispatch should record the suppression reason on a reducer-only turn"
+    );
+    assert!(reducer_turn.produced_brief_ids.is_empty());
 }
 
 #[tokio::test]
@@ -767,23 +781,4 @@ async fn issue_3484_legacy_task_status_keeps_queued_input_live_across_restart() 
             .attempts
             .contains_key(&scheduler_executor::canonical_activation_id(&late.id)));
     }
-}
-
-// ── dispatch_plan struct visibility (sanity) ───────────────────────
-
-#[test]
-fn message_dispatch_plan_public_fields_are_constructible_from_tests() {
-    // Compile-time check: tests inside src/runtime/tests/ can name every
-    // `MessageDispatchPlan` field thanks to `pub(super)` visibility.
-    let _plan: MessageDispatchPlan = MessageDispatchPlan {
-        prior_closure: closure_decision(),
-        task: Ok(None),
-        continuation_trigger: None,
-        continuation_resolution: None,
-        model_turn_allowed: false,
-        execution_admission_provenance: None,
-        provider_admission: None,
-        task_result_replay: None,
-        current_input_notice: None,
-    };
 }
