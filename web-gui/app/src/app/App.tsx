@@ -15,9 +15,12 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, use
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import {
+  AlertCircle,
   ArrowLeft,
   Boxes,
+  ChevronDown,
   ChevronLeft,
+  ChevronRight,
   Copy,
   Check,
   Folder,
@@ -32,6 +35,8 @@ import {
   Settings as SettingsIcon,
   type LucideIcon,
 } from "lucide-react";
+import { buildSidebarRosterModel, resolveAgentDisplayName } from "./sidebar-roster";
+import { isAgentRenameable } from "../features/right-panel/agent-rename";
 
 import holonMarkUrl from "../assets/holon-mark.png";
 import { AgentPage } from "../features/agent/AgentPage";
@@ -138,6 +143,9 @@ export function App() {
   const createAgentSubmitting = useRef(false);
   const [agentFilter, setAgentFilter] = useState("");
   const [sidebarWorkspaceFilter, setSidebarWorkspaceFilter] = useState(ALL_WORKSPACES_FILTER);
+  const [collapsedRootIds, setCollapsedRootIds] = useState<Record<string, boolean>>({});
+  const [expandedFoldedRoots, setExpandedFoldedRoots] = useState<Record<string, boolean>>({});
+  const prevFoldedCountByRootRef = useRef<Record<string, number>>({});
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const agentListRef = useRef<HTMLDivElement>(null);
   const route = useRuntimeStore((state) => state.route);
@@ -311,6 +319,8 @@ export function App() {
   const controlAgent = useRuntimeStore((state) => state.controlAgent);
   const deleteAgent = useRuntimeStore((state) => state.deleteAgent);
   const renameAgentAction = useRuntimeStore((state) => state.renameAgent);
+  const foldedSubagentsByRootId = useRuntimeStore((state) => state.foldedSubagentsByRootId);
+  const loadFoldedSubagents = useRuntimeStore((state) => state.loadFoldedSubagents);
   const {
     detail: selectedAgentDetail,
     loading: agentDetailLoading,
@@ -476,20 +486,44 @@ export function App() {
     }
   }, [sidebarWorkspaceFilter, sidebarWorkspaceOptions]);
 
-  // Keep `visibleAgents`'s synchronous `rosterActivityByAgentId` ordering (stopped last ->
-  // recent operator/brief activity -> ID) so async `/notifications/pending` and
-  // `/brief-read-states` updates never shuffle the sidebar list under the user's cursor.
-  const sortedSidebarAgents = useMemo(() => {
-    const normalizedFilter = agentFilter.trim().toLowerCase();
-    return visibleAgents.filter((agent) => {
-      if (navCollapsed && !mobileNavOpen) return true;
-      if (!agentMatchesWorkspaceFilter(agent, sidebarWorkspaceFilter)) return false;
-      if (!normalizedFilter) return true;
-      return `${agent.name ?? ""} ${agent.id} ${agent.workspaceSummary?.name ?? agent.workspace}`
-        .toLowerCase()
-        .includes(normalizedFilter);
-    });
-  }, [agentFilter, mobileNavOpen, navCollapsed, sidebarWorkspaceFilter, visibleAgents]);
+  // Build the hybrid sidebar model:
+  // 1) Top `Needs You` floating section driven strictly by server `operator_attention`
+  // 2) Stable Level 0 independent roots (never jumping by activity)
+  // 3) Strictly max 1-level active subagents + on-demand folded subagents per root
+  const sidebarRoster = useMemo(
+    () =>
+      buildSidebarRosterModel(visibleAgents, {
+        filterText: agentFilter,
+        workspaceMatcher: (agent) => agentMatchesWorkspaceFilter(agent, sidebarWorkspaceFilter),
+        navCollapsed,
+        mobileNavOpen,
+        foldedByRootId: foldedSubagentsByRootId,
+        extraAgents: [selectedAgent],
+      }),
+    [agentFilter, foldedSubagentsByRootId, mobileNavOpen, navCollapsed, selectedAgent, sidebarWorkspaceFilter, visibleAgents],
+  );
+
+  // When a root's folded subagent list is already expanded and the server's
+  // `folded_subagent_count` changes (e.g. a subagent finishes and folds, or wakes),
+  // refresh that expanded list automatically without preloading unexpanded roots.
+  useEffect(() => {
+    const prevCounts = prevFoldedCountByRootRef.current;
+    const nextCounts: Record<string, number> = {};
+    for (const group of sidebarRoster.roots) {
+      const rootId = group.root.id;
+      nextCounts[rootId] = group.foldedCount;
+      if (
+        expandedFoldedRoots[rootId]
+        && prevCounts[rootId] !== undefined
+        && prevCounts[rootId] !== group.foldedCount
+      ) {
+        if (group.foldedCount > 0) {
+          void loadFoldedSubagents(rootId, { refresh: true });
+        }
+      }
+    }
+    prevFoldedCountByRootRef.current = nextCounts;
+  }, [expandedFoldedRoots, loadFoldedSubagents, sidebarRoster.roots]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -748,22 +782,66 @@ export function App() {
 
   if (route === "files") return <FilePreviewPage />;
 
-  const renderSidebarAgentEntry = (agent: AgentSummary) => {
+  const attentionKindLabel = (kind: NonNullable<AgentSummary["operatorAttention"]>["kind"]): string => {
+    switch (kind) {
+      case "waiting_for_operator":
+        return t("app.attentionWaitingForOperator");
+      case "blocked":
+        return t("app.attentionBlocked");
+      case "cleanup_required":
+        return t("app.attentionCleanupRequired");
+      case "deletion_needs_attention":
+        return t("app.attentionDeletionNeedsAttention");
+    }
+  };
+
+  const attentionKindTone = (kind: NonNullable<AgentSummary["operatorAttention"]>["kind"]): "attention" | "danger" =>
+    kind === "blocked" || kind === "deletion_needs_attention" ? "danger" : "attention";
+
+  const renderSidebarAgentEntry = (
+    agent: AgentSummary,
+    entryOptions?: {
+      isSubagent?: boolean;
+      viaLabel?: string;
+      fromAgentId?: string;
+      subagentCount?: number;
+      hasSubtree?: boolean;
+      subtreeCollapsed?: boolean;
+      onToggleSubtree?: () => void;
+    },
+  ) => {
     const status = deriveAgentDisplayStatus(agent, t, agentStateIsCurrent);
     const workSummary = agent.currentWork?.objective;
-    const secondaryText = workSummary || (agent.name && agent.name !== agent.id ? agent.id : undefined);
+    const isSubagent = entryOptions?.isSubagent === true;
+    const viaLabel = entryOptions?.viaLabel;
+    const viaText = viaLabel ? t("app.viaAgent", { name: viaLabel }) : undefined;
+    const baseSecondary = workSummary || (agent.name && agent.name !== agent.id ? agent.id : undefined);
+    const secondaryText = viaText && baseSecondary ? `${viaText} · ${baseSecondary}` : (viaText ?? baseSecondary);
     const unreadView = briefReadStateByAgentId[agent.id]
       ? { mode: "exact" as const, count: briefReadStateByAgentId[agent.id].unread_count }
       : null;
     const isSelected = route === "agent" && selectedAgentId === agent.id;
+    const showSubtreeToggle = Boolean(entryOptions?.hasSubtree && entryOptions?.onToggleSubtree && !(navCollapsed && !mobileNavOpen));
 
     return (
-      <div className="agent-list-entry" key={agent.id}>
+      <div
+        className={`agent-list-entry${isSubagent ? " is-subagent" : ""}${showSubtreeToggle ? " has-subtree-toggle" : ""}`}
+        data-subagent-depth={isSubagent ? "1" : "0"}
+        key={agent.id}
+      >
         <button
-          className={`agent-row ${isSelected ? "is-selected" : ""} ${agent.lifecycle}`}
-          title={`${agent.name ? `${agent.name} (${agent.id})` : agent.id} · ${agent.focusSummary} · ${status.title}${workSummary ? ` · ${workSummary}` : ""}`}
+          className={`agent-row${isSubagent ? " is-subagent" : ""} ${isSelected ? "is-selected" : ""} ${agent.lifecycle}`}
+          title={`${agent.name ? `${agent.name} (${agent.id})` : agent.id}${viaText ? ` · ${viaText}` : ""} · ${agent.focusSummary} · ${status.title}${workSummary ? ` · ${workSummary}` : ""}`}
           type="button"
-          onClick={() => navigateAgent(agent.id)}
+          onClick={() =>
+            navigateAgent(
+              agent.id,
+              undefined,
+              isSubagent
+                ? { incarnation: agent.incarnation, fromAgentId: entryOptions?.fromAgentId }
+                : undefined,
+            )
+          }
         >
           <AgentAvatar
             agentId={agent.id}
@@ -775,7 +853,7 @@ export function App() {
             </span>
             {secondaryText ? (
               <span className="agent-row-meta" title={secondaryText}>
-                <span>{workSummary ? truncateToWidth(workSummary, AGENT_ROW_SUMMARY_MAX_WIDTH) : secondaryText}</span>
+                <span>{workSummary && !viaText ? truncateToWidth(workSummary, AGENT_ROW_SUMMARY_MAX_WIDTH) : secondaryText}</span>
               </span>
             ) : null}
           </span>
@@ -792,6 +870,30 @@ export function App() {
             <AgentStatusIndicator className="agent-row-status-dot" status={status} />
           </span>
         </button>
+        {showSubtreeToggle ? (
+          <button
+            className="agent-subtree-toggle"
+            type="button"
+            aria-expanded={!entryOptions?.subtreeCollapsed}
+            aria-label={
+              entryOptions?.subtreeCollapsed
+                ? t("app.expandSubagents", { count: entryOptions?.subagentCount ?? 0 })
+                : t("app.collapseSubagents", { count: entryOptions?.subagentCount ?? 0 })
+            }
+            title={
+              entryOptions?.subtreeCollapsed
+                ? t("app.expandSubagents", { count: entryOptions?.subagentCount ?? 0 })
+                : t("app.collapseSubagents", { count: entryOptions?.subagentCount ?? 0 })
+            }
+            onClick={(event) => {
+              event.stopPropagation();
+              entryOptions?.onToggleSubtree?.();
+            }}
+          >
+            {entryOptions?.subtreeCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+            <span>{entryOptions?.subagentCount ?? 0}</span>
+          </button>
+        ) : null}
         <AgentIdCopyButton agentId={agent.id} />
       </div>
     );
@@ -879,9 +981,63 @@ export function App() {
         </nav>
 
         <section className="side-section agent-switcher" aria-label={t("app.agents")}>
+          {sidebarRoster.needsYou.length > 0 && !(navCollapsed && !mobileNavOpen) ? (
+            <div className="needs-you-section" role="region" aria-label={t("app.needsYouAria")}>
+              <div className="needs-you-heading">
+                <AlertCircle size={13} aria-hidden="true" />
+                <span>{t("app.needsYou")}</span>
+                <strong>{sidebarRoster.needsYou.length}</strong>
+              </div>
+              <div className="needs-you-list">
+                {sidebarRoster.needsYou.map(({ agent, attention, viaLabel }) => {
+                  const isSelected = route === "agent" && selectedAgentId === agent.id;
+                  const tone = attentionKindTone(attention.kind);
+                  const kindText = attentionKindLabel(attention.kind);
+                  const viaText = viaLabel ? t("app.viaAgent", { name: viaLabel }) : undefined;
+                  const metaText = [viaText, attention.reason].filter(Boolean).join(" · ");
+                  return (
+                    <button
+                      key={`needs-you:${agent.id}`}
+                      type="button"
+                      className={`needs-you-row tone-${tone}${isSelected ? " is-selected" : ""}`}
+                      title={`${agent.name ? `${agent.name} (${agent.id})` : agent.id}${viaText ? ` · ${viaText}` : ""} · ${kindText}: ${attention.reason}`}
+                      onClick={() =>
+                        navigateAgent(
+                          agent.id,
+                          undefined,
+                          agent.lifecycleAttachment === "supervision_attached"
+                            ? {
+                                incarnation: agent.incarnation,
+                                fromAgentId: agent.directSupervisorAgentId ?? agent.rootSupervisorAgentId ?? undefined,
+                              }
+                            : undefined,
+                        )
+                      }
+                    >
+                      <AgentAvatar
+                        agentId={agent.id}
+                        expression={deriveAgentAvatarExpression(agent, agentStateIsCurrent)}
+                      />
+                      <span className="needs-you-main">
+                        <span className="needs-you-title">
+                          <strong>{agent.name ?? agent.id}</strong>
+                          <span className={`needs-you-badge tone-${tone}`}>{kindText}</span>
+                        </span>
+                        {metaText ? (
+                          <span className="needs-you-meta" title={metaText}>
+                            {truncateToWidth(metaText, AGENT_ROW_SUMMARY_MAX_WIDTH)}
+                          </span>
+                        ) : null}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
           <div className="side-heading">
             <span>{t("app.agents")}</span>
-            <strong>{visibleAgents.length}</strong>
+            <strong>{sidebarRoster.totalRootCount}</strong>
             <button
               className="side-heading-add"
               type="button"
@@ -936,12 +1092,148 @@ export function App() {
                   </button>
                 ) : null}
               </div>
-            ) : sortedSidebarAgents.length === 0 ? (
+            ) : sidebarRoster.roots.length === 0 && sidebarRoster.orphanSubagents.length === 0 ? (
               <div className="agent-list-state" role="status">
                 <strong>{t("dashboard.noMatchingAgents")}</strong>
               </div>
             ) : (
-              sortedSidebarAgents.map(renderSidebarAgentEntry)
+              <>
+                {sidebarRoster.roots.map((group) => {
+                  const rootId = group.root.id;
+                  const hasActiveChildren = group.activeChildren.length > 0;
+                  const hasFolded = group.foldedCount > 0 || Boolean(expandedFoldedRoots[rootId]);
+                  const hasSubtree = hasActiveChildren || hasFolded;
+                  const subtreeCollapsed = !group.matchedByChild && Boolean(collapsedRootIds[rootId]);
+                  const showSubtree = hasSubtree && !subtreeCollapsed && !(navCollapsed && !mobileNavOpen);
+                  const foldedExpanded = Boolean(expandedFoldedRoots[rootId]);
+                  const subagentBadgeCount = hasActiveChildren ? group.activeChildren.length : group.foldedCount;
+                  return (
+                    <div className="agent-root-group" data-root-agent-id={rootId} key={rootId}>
+                      {renderSidebarAgentEntry(group.root, {
+                        hasSubtree,
+                        subagentCount: subagentBadgeCount,
+                        subtreeCollapsed,
+                        onToggleSubtree: () =>
+                          setCollapsedRootIds((current) => ({ ...current, [rootId]: !current[rootId] })),
+                      })}
+                      {showSubtree ? (
+                        <div className="agent-subagent-tree" data-depth="1" role="group" aria-label={group.root.name ?? rootId}>
+                          {group.activeChildren.map((child) =>
+                            renderSidebarAgentEntry(child.agent, {
+                              isSubagent: true,
+                              viaLabel: child.viaLabel,
+                              fromAgentId: child.agent.directSupervisorAgentId ?? rootId,
+                            }),
+                          )}
+                          {hasFolded ? (
+                            <div className="agent-folded-section">
+                              <button
+                                type="button"
+                                className="agent-folded-toggle"
+                                aria-expanded={foldedExpanded}
+                                onClick={() => {
+                                  const nextExpanded = !foldedExpanded;
+                                  setExpandedFoldedRoots((current) => ({ ...current, [rootId]: nextExpanded }));
+                                  if (nextExpanded) {
+                                    void loadFoldedSubagents(rootId);
+                                  }
+                                }}
+                              >
+                                {foldedExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                                <span>
+                                  {foldedExpanded
+                                    ? t("app.foldedSubagentsHide", { count: group.foldedCount })
+                                    : t("app.foldedSubagentsToggle", { count: group.foldedCount })}
+                                </span>
+                              </button>
+                              {foldedExpanded ? (
+                                <div className="agent-folded-list">
+                                  {group.foldedState?.loading && group.foldedChildren.length === 0 ? (
+                                    <div className="agent-folded-status" role="status">
+                                      <LoaderCircle size={12} className="spin" aria-hidden="true" />
+                                      <span>{t("app.foldedSubagentsLoading")}</span>
+                                    </div>
+                                  ) : group.foldedState?.error && group.foldedChildren.length === 0 ? (
+                                    <div className="agent-folded-status is-error" role="alert">
+                                      <span>{group.foldedState.error}</span>
+                                      <button
+                                        type="button"
+                                        className="agent-folded-action"
+                                        onClick={() => void loadFoldedSubagents(rootId, { refresh: true })}
+                                      >
+                                        {t("app.foldedSubagentsRetry")}
+                                      </button>
+                                    </div>
+                                  ) : group.foldedChildren.length === 0 && group.foldedState?.loaded ? (
+                                    <div className="agent-folded-status">{t("app.foldedSubagentsEmpty")}</div>
+                                  ) : (
+                                    <>
+                                      {group.foldedChildren.map(({ item, viaLabel }) => {
+                                        const isSelected = route === "agent" && selectedAgentId === item.agentId;
+                                        const viaText = viaLabel ? t("app.viaAgent", { name: viaLabel }) : undefined;
+                                        const secondary = [
+                                          viaText,
+                                          item.latestBriefPreview || (item.name && item.name !== item.agentId ? item.agentId : undefined),
+                                        ]
+                                          .filter(Boolean)
+                                          .join(" · ");
+                                        return (
+                                          <button
+                                            key={`folded:${item.agentId}`}
+                                            type="button"
+                                            className={`agent-folded-row${isSelected ? " is-selected" : ""}`}
+                                            data-subagent-depth="1"
+                                            title={`${item.name ? `${item.name} (${item.agentId})` : item.agentId}${viaText ? ` · ${viaText}` : ""} · ${item.postureReason}`}
+                                            onClick={() =>
+                                              navigateAgent(item.agentId, undefined, {
+                                                incarnation: item.incarnation,
+                                                fromAgentId: item.directSupervisorAgentId ?? rootId,
+                                              })
+                                            }
+                                          >
+                                            <AgentAvatar agentId={item.agentId} expression="sleeping" />
+                                            <span className="agent-folded-main">
+                                              <strong>{item.name ?? item.agentId}</strong>
+                                              {secondary ? (
+                                                <span className="agent-folded-meta" title={secondary}>
+                                                  {truncateToWidth(secondary, AGENT_ROW_SUMMARY_MAX_WIDTH)}
+                                                </span>
+                                              ) : null}
+                                            </span>
+                                          </button>
+                                        );
+                                      })}
+                                      {group.foldedState?.nextCursor ? (
+                                        <button
+                                          type="button"
+                                          className="agent-folded-more"
+                                          disabled={group.foldedState.loading}
+                                          onClick={() => void loadFoldedSubagents(rootId, { append: true })}
+                                        >
+                                          {group.foldedState.loading
+                                            ? t("app.foldedSubagentsLoading")
+                                            : t("app.foldedSubagentsLoadMore")}
+                                        </button>
+                                      ) : null}
+                                    </>
+                                  )}
+                                </div>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+                {sidebarRoster.orphanSubagents.map((child) =>
+                  renderSidebarAgentEntry(child.agent, {
+                    isSubagent: true,
+                    viaLabel: child.viaLabel,
+                    fromAgentId: child.agent.directSupervisorAgentId ?? child.agent.rootSupervisorAgentId ?? undefined,
+                  }),
+                )}
+              </>
             )}
           </div>
         </section>
@@ -1120,6 +1412,7 @@ export function App() {
               && rosterAgent.incarnation === activeAgent.incarnation
               ? () => controlAgent(activeAgent.id, "start") : undefined}
             parentAgentId={agentAccess.parentAgentId ?? fromAgentParam}
+            parentAgentName={resolveAgentDisplayName(agentAccess.parentAgentId ?? fromAgentParam, sidebarRoster.displayNameById)}
             parentTaskId={agentAccess.parentTaskId}
             onBackToParent={(agentAccess.parentAgentId ?? fromAgentParam)
               ? () => navigateAgent(agentAccess.parentAgentId ?? fromAgentParam!)
@@ -1354,7 +1647,7 @@ export function App() {
             await deleteAgent(selectedAgent.id, cascade);
             pushBrowserRoute("dashboard");
           } : undefined}
-          onRenameAgent={rosterAgent?.id === selectedAgent.id ? async (name) => { await renameAgentAction(selectedAgent.id, name); } : undefined}
+          onRenameAgent={isAgentRenameable(selectedAgent) ? async (name) => { await renameAgentAction(selectedAgent.id, name); } : undefined}
           connection={bootstrap.connection}
           skillCatalog={agentSkillCatalog}
           availableSkillCatalog={skillCatalog}

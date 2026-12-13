@@ -227,9 +227,14 @@ async function openParentTaskResult(page: Page) {
   });
   const disclosure = receipt.locator(".conversation-detail-toggle");
   await expect(disclosure).toBeVisible();
-  if (await disclosure.getAttribute("aria-expanded") === "false") await disclosure.click();
   const openResult = receipt.getByRole("button", { name: "Open task result", exact: true });
-  await expect(openResult).toBeVisible();
+  await expect.poll(async () => {
+    if (await openResult.isVisible()) return true;
+    if (await disclosure.getAttribute("aria-expanded") === "false") {
+      await disclosure.click();
+    }
+    return await openResult.isVisible();
+  }, { timeout: 10_000 }).toBe(true);
   await openResult.click();
   return page.locator(".task-detail");
 }
@@ -271,9 +276,23 @@ test("real parent delegation exposes a private child conversation, operator inpu
     expect(activeTask.target).toEqual(target);
     provider.setChildTarget(childId, incarnation);
 
-    // A real private child must not be promoted into the public sidebar roster.
-    const roster = await readDaemonJsonWithRetry<Array<{ agent_id: string }>>(daemon, "/agents/list");
-    expect(JSON.stringify(roster)).not.toContain(childId);
+    // Under S2 dynamic roster admission (#5181), an active subagent appears as
+    // a supervision-attached child under its root rather than a Level 0 root.
+    const roster = await readDaemonJsonWithRetry<Array<{
+      identity?: { agent_id?: string };
+      lifecycle_attachment?: string;
+      root_supervisor_agent_id?: string | null;
+    }>>(daemon, "/agents/list");
+    const childRosterEntry = roster.find((entry) => entry.identity?.agent_id === childId);
+    expect(childRosterEntry).toBeDefined();
+    expect(childRosterEntry?.lifecycle_attachment).toBe("supervision_attached");
+    expect(childRosterEntry?.root_supervisor_agent_id).toBe(daemon.agentId);
+    expect(
+      roster.some(
+        (entry) =>
+          entry.identity?.agent_id === childId && entry.lifecycle_attachment === "independent",
+      ),
+    ).toBe(false);
     const childPath = `/agents/${encodeURIComponent(childId)}/conversation?incarnation=${incarnation}&from=${encodeURIComponent(daemon.agentId)}`;
     const bareChildPath = `/agents/${encodeURIComponent(childId)}/conversation?incarnation=${incarnation}`;
     await openContextPanel(page);
@@ -288,6 +307,14 @@ test("real parent delegation exposes a private child conversation, operator inpu
     // In-app navigation keeps the explicit parent provenance for the way back.
     await expect(page.getByRole("link", { name: "Back to parent agent", exact: true })).toBeVisible();
     await expect(page.locator(".message-list")).toContainText(CHILD_INPUT);
+
+    // Rename the active subagent with `/` and `:` and verify immediate sync.
+    await openContextPanel(page);
+    await page.getByRole("button", { name: "Rename agent", exact: true }).click();
+    await page.getByRole("textbox", { name: "Name", exact: true }).fill("pr/5182:child-worker");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.locator(".topbar")).toContainText("pr/5182:child-worker");
+    await expect(page.locator('.agent-list-entry[data-subagent-depth="1"]').filter({ hasText: "pr/5182:child-worker" })).toBeVisible();
 
     // Exercise a fresh document with no selected-agent cache, then a reload.
     const cold = await page.context().newPage();
@@ -361,6 +388,12 @@ test("real parent delegation exposes a private child conversation, operator inpu
     await page.goBack();
     await expect(page).toHaveURL(parentUrl);
     await expect(page.locator(".message-list")).toContainText(PARENT_BRIEF, { timeout: 30_000 });
+    // After completing and going quiet, the renamed subagent folds under its root
+    // and can be inspected on demand via the Folded subagents disclosure.
+    const foldedToggle = page.locator('.agent-root-group[data-root-agent-id="default"]').getByRole("button", { name: /Folded subagents \(\d+\)/ });
+    await expect(foldedToggle).toBeVisible({ timeout: 30_000 });
+    await foldedToggle.click();
+    await expect(page.locator(".agent-folded-row").filter({ hasText: "pr/5182:child-worker" })).toBeVisible({ timeout: 15_000 });
     const result = await openParentTaskResult(page);
     await expect(result).toContainText(CHILD_BRIEF);
     const originalChildLink = result.getByRole("link", { name: "Open agent conversation" });

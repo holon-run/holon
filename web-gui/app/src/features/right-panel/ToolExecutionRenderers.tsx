@@ -4,6 +4,7 @@ import type { MouseEvent, ReactNode } from "react";
 import { formatToolExecutionDetail } from "../inspector/ActivityInspectorPanel";
 import { compactModelRouteDisplay } from "../../lib/model-route-ref";
 import { useRuntimeStore } from "../../runtime/runtime-store";
+import { pathForRoute } from "../../app/routes";
 import { parseWorkspaceImageRef, WorkspaceImage } from "../../components/MarkdownContent";
 import type { ResolvedFileLocation, RuntimeToolExecutionRecord } from "../../runtime/types";
 
@@ -1018,20 +1019,43 @@ function SpawnAgentRenderer({ record }: { record: RuntimeToolExecutionRecord }) 
   const { t } = useTranslation();
   const input = isRecord(record.input) ? record.input : {};
   const output = unwrapToolOutput(record.output ?? record.result);
-  const agentId = nestedText(output, ["agent_id"]);
-  const childAgentId = nestedText(output, ["child_agent_id"]);
+  const targetInput = isRecord(nestedValue(input, ["target"])) ? nestedValue(input, ["target"]) : undefined;
+  const agentId = nestedText(output, ["agent_id"]) ?? nestedText(targetInput, ["agent_id"]);
+  const childAgentId = nestedText(output, ["child_agent_id"]) ?? nestedText(output, ["target_agent_id"]);
+  const targetAgentId = childAgentId ?? agentId;
+  const resolvedName = useRuntimeStore((state) => {
+    if (!targetAgentId) return undefined;
+    const live = state.bootstrap.agents.find((agent) => agent.id === targetAgentId)
+      ?? state.sessionsByAgentId[targetAgentId]?.detail?.agent;
+    if (live?.name) return live.name;
+    for (const group of Object.values(state.foldedSubagentsByRootId)) {
+      const folded = group.items.find((item) => item.agentId === targetAgentId);
+      if (folded?.name) return folded.name;
+    }
+    return undefined;
+  });
+  const requestedName = nestedText(targetInput, ["name"]) ?? nestedText(input, ["name"]) ?? nestedText(output, ["name"]);
+  const displayName = resolvedName ?? requestedName;
   const supervisionTaskId = nestedText(output, ["supervision_task_id"]);
   const taskHandle = isRecord(nestedValue(output, ["task_handle"])) ? nestedValue(output, ["task_handle"]) : undefined;
-  const taskId = nestedText(taskHandle, ["task_id"]);
+  const taskId = nestedText(taskHandle, ["task_id"]) ?? nestedText(output, ["task_id"]);
   const preset = nestedText(input, ["preset"]);
-  const template = nestedText(input, ["template"]);
-  const workspaceMode = nestedText(input, ["workspace_mode"]);
+  const template = nestedText(input, ["template"]) ?? nestedText(targetInput, ["template"]);
+  const workspaceMode = nestedText(input, ["workspace_mode"]) ?? nestedText(targetInput, ["workspace_mode"]);
   const initialMessage = nestedText(input, ["initial_message"]);
 
   return (
     <>
+      {displayName ? <SimpleField label={t("agent.nameLabel")} value={displayName} /> : null}
       <SimpleField label="Agent ID" value={agentId} />
       {childAgentId ? <SimpleField label="Child agent" value={childAgentId} /> : null}
+      {targetAgentId ? (
+        <p className="inspector-muted">
+          <a className="task-conversation-open" href={pathForRoute("agent", targetAgentId)}>
+            {t("inspector.openConversation")}
+          </a>
+        </p>
+      ) : null}
       {taskId || supervisionTaskId ? <SimpleField label="Task ID" value={taskId ?? supervisionTaskId} /> : null}
       {preset ? <SimpleField label="Preset" value={preset} /> : null}
       {template ? <SimpleField label="Template" value={template} /> : null}
@@ -1283,6 +1307,7 @@ export function ToolExecutionContent({
     case "GetAgent":
       return wrapFailed(<GetAgentRenderer record={record} />, record, error, failed, t);
     case "SpawnAgent":
+    case "InvokeAgent":
       return wrapFailed(<SpawnAgentRenderer record={record} />, record, error, failed, t);
     case "WaitFor":
       return wrapFailed(<WaitForRenderer record={record} />, record, error, failed, t);

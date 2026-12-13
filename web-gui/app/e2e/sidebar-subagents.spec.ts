@@ -1,0 +1,398 @@
+import { expect, test } from "@playwright/test";
+import { sessionFor } from "./test-session";
+
+interface MutableAgent {
+  id: string;
+  name: string | null;
+  incarnation: number;
+  can_rename: boolean;
+  status: string;
+  posture: string;
+  postureReason: string;
+  lifecycle_attachment: "independent" | "supervision_attached";
+  direct_supervisor_agent_id: string | null;
+  root_supervisor_agent_id: string | null;
+  operator_attention: {
+    kind: "waiting_for_operator" | "blocked" | "cleanup_required" | "deletion_needs_attention";
+    reason: string;
+    since: string;
+  } | null;
+  folded_subagent_count: number;
+  inHotRoster: boolean;
+}
+
+function toListEntry(agent: MutableAgent) {
+  return {
+    identity: {
+      agent_id: agent.id,
+      name: agent.name,
+      incarnation: agent.incarnation,
+      can_rename: agent.can_rename,
+      status: "active",
+    },
+    status: agent.status,
+    scheduling_posture: {
+      posture: agent.posture,
+      reason: agent.postureReason,
+    },
+    pending: 0,
+    current_run_id: agent.status === "awake_running" ? `run-${agent.id}` : null,
+    lifecycle_attachment: agent.lifecycle_attachment,
+    direct_supervisor_agent_id: agent.direct_supervisor_agent_id,
+    root_supervisor_agent_id: agent.root_supervisor_agent_id,
+    operator_attention: agent.operator_attention,
+    folded_subagent_count: agent.folded_subagent_count,
+  };
+}
+
+function toAgentState(agent: MutableAgent) {
+  return {
+    agent: {
+      identity: {
+        agent_id: agent.id,
+        name: agent.name,
+        incarnation: agent.incarnation,
+        can_rename: agent.can_rename,
+        kind: "named",
+        status: "active",
+        is_default_agent: false,
+      },
+      agent: {
+        id: agent.id,
+        status: agent.status,
+        current_work_item_id: null,
+      },
+      scheduling_posture: {
+        posture: agent.posture,
+        reason: agent.postureReason,
+      },
+      lifecycle: {
+        accepts_external_messages: true,
+      },
+      closure: {},
+      active_task_count: 0,
+    },
+    session: {
+      pending_count: 0,
+      current_run_id: agent.status === "awake_running" ? `run-${agent.id}` : null,
+    },
+    workspace: { workspaces: [] },
+    tasks: [],
+    timers: [],
+    waits: [],
+    work_items: [],
+  };
+}
+
+test("sidebar Needs You, 1-level active subagents, on-demand folded list, and folded subagent rename", async ({
+  page,
+  context,
+}, info) => {
+  const session = sessionFor(info, "sidebar-subagents");
+  await context.addCookies([{ name: "holon_e2e_session", value: session, domain: "127.0.0.1", path: "/" }]);
+  await page.addInitScript(() => {
+    localStorage.setItem("holon.webGui.languageMode.v1", "en");
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  const agents = new Map<string, MutableAgent>([
+    [
+      "root-alpha",
+      {
+        id: "root-alpha",
+        name: "Alpha Lead",
+        incarnation: 1,
+        can_rename: true,
+        status: "awake_idle",
+        posture: "idle",
+        postureReason: "idle",
+        lifecycle_attachment: "independent",
+        direct_supervisor_agent_id: null,
+        root_supervisor_agent_id: null,
+        operator_attention: null,
+        folded_subagent_count: 1,
+        inHotRoster: true,
+      },
+    ],
+    [
+      "root-beta",
+      {
+        id: "root-beta",
+        name: "Beta Lead",
+        incarnation: 1,
+        can_rename: true,
+        status: "awake_idle",
+        posture: "idle",
+        postureReason: "idle",
+        lifecycle_attachment: "independent",
+        direct_supervisor_agent_id: null,
+        root_supervisor_agent_id: null,
+        operator_attention: null,
+        folded_subagent_count: 0,
+        inHotRoster: true,
+      },
+    ],
+    [
+      "sub-1",
+      {
+        id: "sub-1",
+        name: "pr/5182:lead",
+        incarnation: 1,
+        can_rename: true,
+        status: "awake_running",
+        posture: "active_turn",
+        postureReason: "implementing",
+        lifecycle_attachment: "supervision_attached",
+        direct_supervisor_agent_id: "root-alpha",
+        root_supervisor_agent_id: "root-alpha",
+        operator_attention: null,
+        folded_subagent_count: 0,
+        inHotRoster: true,
+      },
+    ],
+    [
+      "sub-2",
+      {
+        id: "sub-2",
+        name: "test:runner",
+        incarnation: 1,
+        can_rename: true,
+        status: "awake_running",
+        posture: "active_turn",
+        postureReason: "running tests",
+        lifecycle_attachment: "supervision_attached",
+        direct_supervisor_agent_id: "sub-1",
+        root_supervisor_agent_id: "root-alpha",
+        operator_attention: null,
+        folded_subagent_count: 0,
+        inHotRoster: true,
+      },
+    ],
+    [
+      "sub-folded-1",
+      {
+        id: "sub-folded-1",
+        name: "pr/5180:done",
+        incarnation: 2,
+        can_rename: true,
+        status: "asleep",
+        posture: "idle",
+        postureReason: "completed",
+        lifecycle_attachment: "supervision_attached",
+        direct_supervisor_agent_id: "root-alpha",
+        root_supervisor_agent_id: "root-alpha",
+        operator_attention: null,
+        folded_subagent_count: 0,
+        inHotRoster: false,
+      },
+    ],
+  ]);
+
+  const subagentRequests: string[] = [];
+
+  await page.route("**/api/agents/snapshot", async (route) => {
+    const hot = [...agents.values()].filter((agent) => agent.inHotRoster);
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        contract_version: 1,
+        runtime_id: "e2e-runtime",
+        event_log_epoch: "e2e-epoch",
+        visibility_scope_id: "e2e-scope",
+        agents: hot.map((agent) => ({
+          agent: toListEntry(agent),
+          event_window: { event_head_seq: 1, oldest_retained_seq: 0 },
+          latest_brief: null,
+        })),
+      }),
+    });
+  });
+
+  await page.route("**/api/agents/*/subagents*", async (route) => {
+    const url = new URL(route.request().url());
+    subagentRequests.push(`${url.pathname}${url.search}`);
+    const match = url.pathname.match(/\/api\/agents\/([^/]+)\/subagents$/);
+    const rootId = match ? decodeURIComponent(match[1]) : "";
+    const folded = [...agents.values()].filter(
+      (agent) => !agent.inHotRoster && agent.root_supervisor_agent_id === rootId,
+    );
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        limit: 20,
+        next_cursor: null,
+        subagents: folded.map((agent) => ({
+          identity: toListEntry(agent).identity,
+          direct_supervisor_agent_id: agent.direct_supervisor_agent_id,
+          status: agent.status,
+          scheduling_posture: { posture: agent.posture, reason: agent.postureReason },
+          updated_at: "2026-12-13T09:00:00Z",
+          latest_brief: {
+            brief_id: `brief-${agent.id}`,
+            created_at: "2026-12-13T09:00:00Z",
+            created_event_seq: 1,
+            preview: "Finished verification",
+          },
+        })),
+      }),
+    });
+  });
+
+  await page.route("**/api/control/agents/*/detail", async (route) => {
+    const url = new URL(route.request().url());
+    const match = url.pathname.match(/\/api\/control\/agents\/([^/]+)\/detail$/);
+    const agentId = match ? decodeURIComponent(match[1]) : "";
+    const agent = agents.get(agentId);
+    if (!agent) {
+      await route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "not_found" }) });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        identity: toListEntry(agent).identity,
+        display_name: agent.name ?? agent.id,
+        canonical_relations: {
+          agent_id: agent.id,
+          resolution: "resolved",
+          supervision: agent.direct_supervisor_agent_id
+            ? {
+                supervision_id: `sup-${agent.id}`,
+                supervisor_agent_id: agent.direct_supervisor_agent_id,
+                child_agent_id: agent.id,
+                state: "active",
+                delegated_from_task_id: `task-${agent.id}`,
+              }
+            : null,
+        },
+      }),
+    });
+  });
+
+  await page.route("**/api/control/agents/*/name", async (route) => {
+    const url = new URL(route.request().url());
+    const match = url.pathname.match(/\/api\/control\/agents\/([^/]+)\/name$/);
+    const agentId = match ? decodeURIComponent(match[1]) : "";
+    const agent = agents.get(agentId);
+    const body = route.request().postDataJSON() as { name?: string };
+    if (!agent || !body?.name) {
+      await route.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({ error: "bad_request" }) });
+      return;
+    }
+    agent.name = body.name;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        identity: toListEntry(agent).identity,
+        display_name: agent.name,
+        canonical_relations: {},
+      }),
+    });
+  });
+
+  await page.route("**/api/agents/*/state", async (route) => {
+    const url = new URL(route.request().url());
+    const match = url.pathname.match(/\/api\/agents\/([^/]+)\/state$/);
+    const agentId = match ? decodeURIComponent(match[1]) : "";
+    const agent = agents.get(agentId);
+    if (!agent) {
+      await route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "not_found" }) });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      headers: {
+        "x-holon-agent-id": agent.id,
+        "x-holon-agent-incarnation": String(agent.incarnation),
+      },
+      body: JSON.stringify(toAgentState(agent)),
+    });
+  });
+
+  await page.goto("/agents/root-alpha/conversation", { waitUntil: "domcontentloaded" });
+  const alphaGroup = page.locator('.agent-root-group[data-root-agent-id="root-alpha"]');
+  await expect(alphaGroup).toBeVisible();
+
+  // 1. Needs You is completely hidden when no agent has operator_attention, and no folded request fired.
+  await expect(page.locator(".needs-you-section")).toHaveCount(0);
+  expect(subagentRequests).toEqual([]);
+
+  // 2. Permanent roots remain in stable order; multi-hop Root -> Sub1 -> Sub2 stays strictly 1 level deep.
+  const rootIds = await page.locator(".agent-root-group").evaluateAll((els) =>
+    els.map((el) => el.getAttribute("data-root-agent-id")),
+  );
+  expect(rootIds).toEqual(["root-alpha", "root-beta"]);
+
+  const alphaTree = alphaGroup.locator(".agent-subagent-tree");
+  await expect(alphaTree).toHaveCount(1);
+  await expect(alphaTree.locator(".agent-subagent-tree")).toHaveCount(0);
+  const activeSubEntries = alphaTree.locator('.agent-list-entry[data-subagent-depth="1"]');
+  await expect(activeSubEntries).toHaveCount(2);
+  await expect(activeSubEntries.nth(0)).toContainText("pr/5182:lead");
+  await expect(activeSubEntries.nth(1)).toContainText("test:runner");
+  await expect(activeSubEntries.nth(1)).toContainText("via pr/5182:lead");
+
+  // 3. Collapse root-alpha, then surface sub-2 into Needs You; it must float even while root-alpha is collapsed.
+  await alphaGroup.locator(".agent-subtree-toggle").click();
+  await expect(alphaTree).toHaveCount(0);
+
+  agents.get("sub-2")!.operator_attention = {
+    kind: "waiting_for_operator",
+    reason: "Approve deploy",
+    since: "2026-12-13T09:10:00Z",
+  };
+  agents.get("sub-2")!.posture = "waiting_for_operator";
+  await page.reload({ waitUntil: "domcontentloaded" });
+  // Collapse root-alpha again after reload to prove Needs You ignores root collapse state.
+  await alphaGroup.locator(".agent-subtree-toggle").click();
+  await expect(alphaGroup.locator(".agent-subagent-tree")).toHaveCount(0);
+
+  const needsYou = page.locator(".needs-you-section");
+  await expect(needsYou).toBeVisible();
+  const needsYouRow = needsYou.locator(".needs-you-row");
+  await expect(needsYouRow).toHaveCount(1);
+  await expect(needsYouRow).toContainText("test:runner");
+  await expect(needsYouRow).toContainText("Waiting for you");
+  await expect(needsYouRow).toContainText("via pr/5182:lead");
+
+  // Clicking Needs You opens the subagent conversation directly with back-to-parent header.
+  await needsYouRow.click();
+  await expect(page).toHaveURL(/\/agents\/sub-2\/conversation/);
+  await expect(page.getByRole("link", { name: "Back to parent agent", exact: true })).toBeVisible();
+  await expect(page.locator(".composer textarea")).toBeEnabled();
+
+  // Clearing operator_attention removes Needs You completely.
+  agents.get("sub-2")!.operator_attention = null;
+  agents.get("sub-2")!.posture = "active_turn";
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(page.locator(".needs-you-section")).toHaveCount(0);
+
+  // 4. On-demand folded subagents: still zero requests until clicked.
+  expect(subagentRequests).toEqual([]);
+  await alphaGroup.getByRole("button", { name: "Folded subagents (1)" }).click();
+  await expect.poll(() => subagentRequests.length).toBe(1);
+  expect(subagentRequests[0]).toBe("/api/agents/root-alpha/subagents?filter=folded&limit=20");
+
+  const foldedRow = alphaGroup.locator(".agent-folded-row");
+  await expect(foldedRow).toHaveCount(1);
+  await expect(foldedRow).toContainText("pr/5180:done");
+  await foldedRow.click();
+  await expect(page).toHaveURL(/\/agents\/sub-folded-1\/conversation/);
+
+  // 5. Rename the folded subagent with `/` and `:` and confirm immediate sync across header & sidebar.
+  if (!(await page.locator(".side-panel").isVisible())) {
+    await page.getByRole("button", { name: "Context side panel", exact: true }).click();
+  }
+  await page.getByRole("button", { name: "Rename agent", exact: true }).click();
+  const renameInput = page.getByRole("textbox", { name: "Name", exact: true });
+  await renameInput.fill("pr/5182:folded/check");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+
+  await expect(page.locator(".topbar")).toContainText("pr/5182:folded/check");
+  await expect(alphaGroup.locator(".agent-folded-row")).toContainText("pr/5182:folded/check");
+});

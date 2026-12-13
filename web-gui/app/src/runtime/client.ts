@@ -6,6 +6,7 @@ import type { components } from "./generated/openapi";
 import type {
   AddSkillInput,
   AgentDetail,
+  AgentLifecycleAttachment,
   AgentSummary,
   AgentControlAction,
   AgentDeletionResult,
@@ -22,6 +23,7 @@ import type {
   CodexDeviceLoginResponse,
   DashboardMetric,
   MemorySourceContent,
+  OperatorAttention,
   RuntimeBootstrap,
   RuntimeConfigState,
   RuntimeConfigSurface,
@@ -33,6 +35,8 @@ import type {
   RuntimeModelOption,
   RuntimeSearchOptions,
   SkillCatalogState,
+  SubagentListPageResult,
+  SubagentSummary,
   SkillDetailState,
   SkillScope,
   SkillInstallMode,
@@ -231,6 +235,11 @@ interface AgentListEntryDto {
     workspace_kind?: string | null;
     repo_name?: string | null;
   }>;
+  lifecycle_attachment?: AgentLifecycleAttachment;
+  direct_supervisor_agent_id?: string | null;
+  root_supervisor_agent_id?: string | null;
+  operator_attention?: OperatorAttention | null;
+  folded_subagent_count?: number;
 }
 
 type AgentStateDto = components["schemas"]["AgentStateSnapshotDto"] & {
@@ -1051,6 +1060,42 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         fetchImpl, baseUrl, `/control/agents/${encodeURIComponent(agentId)}/detail`,
         { headers: requestHeaders, timeoutMs: PROJECTION_READ_TIMEOUT_MS, signal, cache: "no-store" },
       );
+    },
+    async listAgentSubagents(
+      agentId: string,
+      options: { filter?: "folded" | "active" | "all"; limit?: number; cursor?: string; signal?: AbortSignal } = {},
+    ): Promise<SubagentListPageResult> {
+      if (!baseUrl) {
+        return { subagents: [], nextCursor: null, limit: options.limit ?? 20 };
+      }
+      const params = new URLSearchParams();
+      if (options.filter) params.set("filter", options.filter);
+      if (options.limit !== undefined) params.set("limit", String(options.limit));
+      if (options.cursor) params.set("cursor", options.cursor);
+      const query = params.toString();
+      const response = await getJson<components["schemas"]["SubagentListPage"]>(
+        fetchImpl,
+        baseUrl,
+        `/agents/${encodeURIComponent(agentId)}/subagents${query ? `?${query}` : ""}`,
+        { headers: requestHeaders, timeoutMs: PROJECTION_READ_TIMEOUT_MS, signal: options.signal, cache: "no-store" },
+      );
+      const subagents: SubagentSummary[] = (response.subagents ?? []).map((item) => ({
+        agentId: item.identity.agent_id,
+        name: item.identity.name ?? undefined,
+        canRename: item.identity.can_rename,
+        incarnation: item.identity.incarnation,
+        directSupervisorAgentId: item.direct_supervisor_agent_id ?? null,
+        status: item.status,
+        posture: item.scheduling_posture.posture,
+        postureReason: item.scheduling_posture.reason,
+        updatedAt: item.updated_at,
+        latestBriefPreview: item.latest_brief?.preview || undefined,
+      }));
+      return {
+        subagents,
+        nextCursor: response.next_cursor ?? null,
+        limit: response.limit,
+      };
     },
     async getAgentWorkItems(agentId: string, options: { limit?: number; status?: "all" | "active" | "terminal"; signal?: AbortSignal; incarnation?: number } = {}): Promise<WorkItemSummary[]> {
       if (!baseUrl) {
@@ -2602,11 +2647,22 @@ function projectAgent(entry: AgentListEntryDto, state?: AgentStateDto, brief?: B
   const lifecycleHint = state?.agent?.lifecycle ?? (typeof entry.lifecycle === "object" ? entry.lifecycle : undefined);
   const currentRunId = state?.session?.current_run_id ?? entry.current_run_id ?? null;
 
+  const lifecycleAttachment = entry.lifecycle_attachment;
+  const directSupervisorAgentId = entry.direct_supervisor_agent_id;
+  const rootSupervisorAgentId = entry.root_supervisor_agent_id;
+  const operatorAttention = entry.operator_attention;
+  const foldedSubagentCount = entry.folded_subagent_count;
+
   return {
     id,
     name,
     canRename,
     incarnation,
+    ...(lifecycleAttachment !== undefined ? { lifecycleAttachment } : {}),
+    ...(directSupervisorAgentId !== undefined ? { directSupervisorAgentId } : {}),
+    ...(rootSupervisorAgentId !== undefined ? { rootSupervisorAgentId } : {}),
+    ...(operatorAttention !== undefined ? { operatorAttention } : {}),
+    ...(foldedSubagentCount !== undefined ? { foldedSubagentCount } : {}),
     badge: badgeFor(id),
     badgeHue: hueFor(id),
     profile,

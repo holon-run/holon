@@ -71,6 +71,7 @@ import { AcpModelOptions, acpModelName } from "./AcpModelOptions";
 interface AgentPageProps {
   agent: AgentSummary;
   parentAgentId?: string;
+  parentAgentName?: string;
   parentTaskId?: string;
   onBackToParent?: () => void;
   sendDisabledReason?: string;
@@ -226,6 +227,7 @@ function ComposerInputNotice({ reason, onStart }: { reason: string; onStart?: ()
 export function AgentPage({
   agent,
   parentAgentId,
+  parentAgentName,
   parentTaskId,
   onBackToParent,
   sendDisabledReason,
@@ -946,7 +948,11 @@ export function AgentPage({
           <div className="conversation-header">
             {parentAgentId ? (
               <div className="conversation-parent-status" role="note">
-                <strong>{t("agentAccess.subagent")}</strong>{" · "}
+                <strong>{t("agentAccess.subagent")}</strong>
+                {parentAgentName && parentAgentName !== parentAgentId ? (
+                  <span title={parentAgentId}> · {parentAgentName}</span>
+                ) : null}
+                {" · "}
                 <a
                   href={pathForRoute("agent", parentAgentId)}
                   onClick={(event) => {
