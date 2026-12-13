@@ -1,9 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import "../../../i18n";
+import { createRuntimeClient } from "../../../runtime/client";
 import type { ConnectorSummary, CredentialStoreState, RuntimeConnection } from "../../../runtime/types";
 import { ConnectorsSettingsSection } from "./ConnectorsSettingsSection";
 
@@ -45,11 +46,261 @@ const credentialStore: CredentialStoreState = {
   ],
 };
 
-afterEach(() => {
-  vi.unstubAllGlobals();
+beforeEach(() => {
+  onTestFinished(() => { vi.unstubAllGlobals(); });
 });
 
+const control = "https://runtime.example/api/control";
+const connectorPath = `${control}/connectors/bridge`;
+
+async function renderSettings() {
+  const fetchMock = vi.fn<typeof fetch>();
+  vi.stubGlobal("fetch", fetchMock);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const client = createRuntimeClient(connection);
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  onTestFinished(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  const refresh = vi.fn(async (): Promise<void> => {});
+  function render(connectors: ConnectorSummary[]) {
+    root.render(
+      <ConnectorsSettingsSection
+        connection={connection}
+        connectors={connectors}
+        connectorsLoading={false}
+        credentialStore={credentialStore}
+        agents={[]}
+        onRefreshConnectors={refresh}
+        onSetCredential={client.setCredential}
+        onOpenCredentials={() => undefined}
+      />,
+    );
+  }
+  await act(async () => render([]));
+  refresh.mockClear();
+
+  async function click(text: string, scope: ParentNode = container) {
+    const buttons = Array.from(scope.querySelectorAll("button")).filter((b) => b.textContent?.trim() === text);
+    expect(buttons, text).toHaveLength(1);
+    await act(async () => buttons[0].click());
+  }
+  async function fill(placeholder: string, value: string) {
+    const input = container.querySelector<HTMLInputElement>(`input[placeholder="${placeholder}"]`)!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+  async function select(value: string) {
+    const field = container.querySelector<HTMLOptionElement>(`option[value="${value}"]`)!.closest("select")!;
+    await act(async () => {
+      field.value = value;
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  }
+  async function startCreate() {
+    await click("Add connector", container.querySelector(".settings-inline-actions")!);
+    await click("Blank custom connector");
+    await fill("github-work", "bridge");
+  }
+  function expectRequest(method: string, url: string, body?: unknown) {
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method && init.method !== "GET"))
+      .toHaveLength(method === "GET" ? 0 : 1);
+    const [input, init] = fetchMock.mock.calls[0];
+    expect([init?.method ?? "GET", String(input)]).toEqual([method, url]);
+    if (body !== undefined) expect(JSON.parse(String(init?.body))).toEqual(body);
+    fetchMock.mockClear();
+  }
+  return { container, fetchMock, refresh, render, click, fill, select, startCreate, expectRequest };
+}
+
 describe("ConnectorsSettingsSection", () => {
+  it.each(["stdio", "streamable_http", "openapi", "graphql", "jsonrpc"] as const)(
+    "creates, inspects, edits, toggles, syncs and deletes a connector (%s)",
+    async (transport) => {
+      const { container, fetchMock, refresh, render, click, fill, select, startCreate, expectRequest } =
+        await renderSettings();
+      const summary = {
+        ...baseConnectors[0], connectorId: "bridge", transport, credentialProfile: null, description: null, envKeys: [],
+      };
+      const instance = { connector_id: "bridge", enabled: true, transport, binding_count: 1 };
+      const stdio = transport === "stdio";
+      const endpoint = stdio ? "bridge-server" : "https://bridge.example/api";
+      const field = stdio ? "npx" : "https://api.example.com/mcp";
+      const definition = { enabled: true, transport, ...(stdio ? { program: endpoint } : { url: endpoint }) };
+      fetchMock.mockImplementation(async () => Response.json({ instance, definition }));
+
+      await startCreate();
+      await select(transport);
+      await fill(field, endpoint);
+      fetchMock.mockResolvedValueOnce(Response.json(instance));
+      refresh.mockImplementationOnce(async () => render([summary]));
+      await click("Save");
+      expectRequest("PUT", connectorPath, definition);
+      expect(container.textContent).toContain("Connector bridge saved.");
+      expect(container.querySelector('[role="dialog"]')).toBeNull();
+
+      await click("Edit");
+      expectRequest("GET", connectorPath);
+      expect(container.querySelector<HTMLInputElement>(`input[placeholder="${field}"]`)?.value).toBe(endpoint);
+      expect(container.querySelector<HTMLOptionElement>(`option[value="${transport}"]`)?.selected).toBe(true);
+      await fill(field, `${endpoint}-v2`);
+      fetchMock.mockResolvedValueOnce(Response.json(instance));
+      await click("Save");
+      expectRequest("PUT", connectorPath, {
+        ...definition,
+        [stdio ? "program" : "url"]: `${endpoint}-v2`,
+      });
+      expect(container.querySelector('[role="dialog"]')).toBeNull();
+
+      for (const enabled of [false, true]) {
+        fetchMock.mockResolvedValueOnce(Response.json({ ...instance, enabled }));
+        refresh.mockImplementationOnce(async () => render([{ ...summary, enabled }]));
+        await click(enabled ? "Enable" : "Disable");
+        expectRequest("PUT", `${connectorPath}/enabled`, { enabled });
+        expect(container.textContent).toContain(enabled ? "Disable" : "Enable");
+      }
+
+      fetchMock.mockResolvedValueOnce(Response.json({
+        instances: [{ connector_id: "bridge", synced: true, skipped_operations: { write: "unsupported" } }],
+      }));
+      await click("Sync");
+      expectRequest("POST", `${control}/connectors`, { connector_id: "bridge" });
+      expect(container.textContent).toContain("Sync complete: 1 succeeded, 0 failed, 1 skipped.");
+
+      await click("Delete");
+      const dialog = container.querySelector('[role="dialog"]')!;
+      expect(dialog.textContent).toContain('Delete connector "bridge"? This will also remove 1 agent binding(s).');
+      expect(fetchMock).not.toHaveBeenCalled();
+      fetchMock.mockResolvedValueOnce(Response.json({ connector_id: "bridge", removed: true, removed_bindings: 1 }));
+      refresh.mockImplementationOnce(async () => render([]));
+      await click("Delete", dialog);
+      expectRequest("DELETE", connectorPath);
+      expect(container.querySelector('[role="dialog"]')).toBeNull();
+      expect(container.textContent).toContain("Deleted connector bridge (1 binding(s) removed).");
+      expect(container.textContent).toContain("No connectors configured");
+    },
+  );
+
+  it("keeps the form open after a failed save and leaves the row intact after rejected actions", async () => {
+    const { container, fetchMock, refresh, render, click, startCreate, fill, expectRequest } = await renderSettings();
+    const reject = (error: string) => fetchMock.mockResolvedValueOnce(Response.json({ error }, { status: 400 }));
+    await startCreate();
+    await fill("npx", "bridge-server");
+    reject("invalid program");
+    await click("Save");
+    expectRequest("PUT", connectorPath, { enabled: true, transport: "stdio", program: "bridge-server" });
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain("invalid program");
+    await click("Cancel");
+
+    fetchMock.mockResolvedValueOnce(Response.json({
+      instance: { connector_id: "bridge", transport: "stdio" },
+      definition: { transport: "stdio", program: "bridge-server" },
+    }));
+    await act(async () => render([{ ...baseConnectors[0], connectorId: "bridge" }]));
+    fetchMock.mockClear();
+    reject("inspect failed");
+    await click("Edit");
+    expectRequest("GET", connectorPath);
+    expect(container.textContent).toContain("inspect failed");
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    reject("still enabled");
+    await click("Disable");
+    expectRequest("PUT", `${connectorPath}/enabled`, { enabled: false });
+    expect(container.textContent).toContain("still enabled");
+    expect(container.textContent).toContain("Disable");
+    reject("sync unavailable");
+    await click("Sync");
+    expectRequest("POST", `${control}/connectors`, { connector_id: "bridge" });
+    expect(container.textContent).toContain("sync unavailable");
+    await click("Delete");
+    const dialog = container.querySelector('[role="dialog"]')!;
+    reject("delete refused");
+    await click("Delete", dialog);
+    expectRequest("DELETE", connectorPath);
+    expect(container.textContent).toContain("delete refused");
+    await click("Cancel", dialog);
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(container.textContent).toContain("bridge");
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it("adds and removes a wildcard binding with specific catalog tool and event grants", async () => {
+    const { container, fetchMock, render, click, select, expectRequest } = await renderSettings();
+    const detail = {
+      instance: { connector_id: "bridge", transport: "stdio", enabled: true },
+      definition: { transport: "stdio", program: "bridge-server" },
+      bindings: [],
+      catalog: { synced: true, tools: [{ name: "list_issues" }], events: [{ name: "issue_opened" }] },
+    };
+    fetchMock.mockImplementation(async () => Response.json(detail));
+    await act(async () => render([{ ...baseConnectors[0], connectorId: "bridge", bindingCount: 0 }]));
+    fetchMock.mockClear();
+    await click("Bindings");
+    expectRequest("GET", connectorPath);
+    expect(container.textContent).toContain("No agents are bound");
+    expect(container.querySelector<HTMLOptionElement>('option[value="*"]')?.selected).toBe(true);
+    await select("selected");
+    await click("Save binding");
+    expect(container.textContent).toContain("Select at least one tool or event scope.");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await act(async () => container.querySelector<HTMLInputElement>('.connector-checklist-box input[type="checkbox"]')!.click());
+    await click("issue_opened");
+    const path = `${control}/agents/*/connectors/bridge/binding`;
+    const grants = { tools: ["list_issues"], events: [{ event_name: "issue_opened" }] };
+    fetchMock.mockResolvedValueOnce(Response.json({ error: "binding denied" }, { status: 400 }));
+    await click("Save binding");
+    expectRequest("PUT", path, grants);
+    expect(container.textContent).toContain("binding denied");
+    expect(container.textContent).toContain("No agents are bound");
+
+    fetchMock.mockResolvedValueOnce(Response.json({ bound: true }))
+      .mockResolvedValueOnce(Response.json({ ...detail, bindings: [{ agent_id: "*", ...grants }] }));
+    await click("Save binding");
+    expectRequest("PUT", path, grants);
+    expect(container.textContent).toContain("Tools: list_issues");
+    expect(container.textContent).toContain("Events: issue_opened");
+    fetchMock.mockResolvedValueOnce(Response.json({ unbound: true }));
+    await click("Unbind");
+    expectRequest("DELETE", path, { tools: [], events: [] });
+    expect(container.textContent).toContain("No agents are bound");
+    expect(container.textContent).not.toContain("Unbind");
+  });
+
+  it("retries inline credential creation and saves only the selected profile on the connector", async () => {
+    const { container, fetchMock, click, fill, startCreate, expectRequest } = await renderSettings();
+    await startCreate();
+    await fill("npx", "bridge-server");
+    await click("Create credential inline");
+    await fill("github-pat", "bridge-key");
+    await fill("Paste token or API key", "test-material");
+    const profile = container.querySelector<HTMLSelectElement>('select[aria-label="Credential profile"]')!;
+    const payload = { kind: "bearer_token", material: "test-material" };
+    fetchMock.mockResolvedValueOnce(Response.json({ error: "store locked" }, { status: 400 }));
+    await click("Save & select credential");
+    expectRequest("PUT", `${control}/runtime/credentials/bridge-key`, payload);
+    expect(container.textContent).toContain("store locked");
+    expect(profile.value).toBe("");
+
+    fetchMock.mockResolvedValueOnce(Response.json({ profile: { profile: "bridge-key", configured: true } }));
+    await click("Save & select credential");
+    expectRequest("PUT", `${control}/runtime/credentials/bridge-key`, payload);
+    expect(profile.value).toBe("bridge-key");
+    expect(container.textContent).not.toContain("New credential profile");
+    fetchMock.mockResolvedValueOnce(Response.json({ connector_id: "bridge", transport: "stdio" }));
+    await click("Save");
+    expectRequest("PUT", connectorPath, {
+      enabled: true, transport: "stdio", program: "bridge-server", credential_profile: "bridge-key",
+    });
+    expect(container.textContent).toContain("Connector bridge saved.");
+  });
+
   it("renders connector status, missing credential warning, and loads verbatim env when editing", async () => {
     const fetchMock = vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
