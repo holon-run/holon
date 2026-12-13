@@ -6177,14 +6177,32 @@ pub async fn external_trigger_reveal_is_target_scoped_and_read_only() -> Result<
         .ensure_control_external_trigger()
         .await?;
     let store = host.runtime_db().external_triggers();
-    let mut record = store
-        .for_agent_and_id("default", &b.external_trigger_id)?
-        .unwrap();
-    let token = record.token.clone().unwrap();
+    let current = store.active_default_for_agent("default")?.unwrap();
+    assert_eq!(current.external_trigger_id, b.external_trigger_id);
+    let mut record = current.clone();
+    let token = "synthetic-non-default";
+    let url = b
+        .trigger_url
+        .replace(current.token.as_deref().unwrap(), token);
+    record.external_trigger_id = "trigger_non_default".into();
+    record.token = Some(token.into());
+    record.token_hash = holon::callbacks::hash_callback_token(token);
+    record.created_at = current.created_at - chrono::Duration::seconds(1);
+    // The active-default uniqueness fence allows one active trigger per agent, so
+    // retire the default record before inserting the synthetic non-default one.
+    let mut retired = current.clone();
+    retired.status = holon::types::ExternalTriggerStatus::Revoked;
+    retired.revoked_at = Some(current.created_at);
+    store.upsert(&retired)?;
+    store.upsert(&record)?;
+    assert!(store.active_default_for_agent("default")?.as_ref() == Some(&record));
     let client = reqwest::Client::new();
     let path = format!("{base}/api/control/agents/default/external-triggers");
     for caller in [None, Some("alpha"), Some("default")] {
-        for (id, expected) in [(&b.external_trigger_id, 200), (&a.external_trigger_id, 404)] {
+        for (id, expected) in [
+            (&record.external_trigger_id, 200),
+            (&a.external_trigger_id, 404),
+        ] {
             let mut request = client.post(format!("{path}/{id}/reveal"));
             if let Some(name) = caller {
                 request = request.header("x-holon-caller-agent-id", name);
@@ -6197,25 +6215,33 @@ pub async fn external_trigger_reveal_is_target_scoped_and_read_only() -> Result<
                     "no-store"
                 );
                 let body: serde_json::Value = response.json().await?;
+                assert_eq!(body["external_trigger_id"], record.external_trigger_id);
                 assert!(body["token"] == token);
-                assert!(body["trigger_url"].as_str().unwrap().ends_with(&token));
+                assert!(body["trigger_url"] == url);
             } else {
                 assert!(!response.text().await?.contains("/api/callbacks/"));
             }
         }
     }
+    assert!(
+        store
+            .for_agent_and_id("default", &record.external_trigger_id)?
+            .as_ref()
+            == Some(&record)
+    );
+    assert!(store.active_default_for_agent("default")?.as_ref() == Some(&record));
     record.token = None;
     store.upsert(&record)?;
     let unavailable = client
-        .post(format!("{path}/{}/reveal", b.external_trigger_id))
+        .post(format!("{path}/{}/reveal", record.external_trigger_id))
         .send()
         .await?;
     assert_eq!(unavailable.status(), 409);
     let body: serde_json::Value = unavailable.json().await?;
     assert_eq!(body["code"], "token_unavailable");
-    assert!(!body.to_string().contains(&token));
+    assert!(!body.to_string().contains(token));
     assert!(store
-        .for_agent_and_id("default", &b.external_trigger_id)?
+        .for_agent_and_id("default", &record.external_trigger_id)?
         .unwrap()
         .token
         .is_none());
