@@ -992,6 +992,37 @@ async fn manual_park_stamp_survives_field_edits_until_unparked() -> Result<()> {
         .await?;
     assert_eq!(unblocked.blocked_by, None);
     assert_eq!(unblocked.parked_at, waiting.parked_at);
+
+    for status in [WorkItemPlanStatus::Ready, WorkItemPlanStatus::NeedsInput] {
+        let noted = runtime
+            .update_work_item_fields(
+                work.id.clone(),
+                None,
+                Some(status),
+                None,
+                None,
+                Some(Some("waiting for CI".into())),
+            )
+            .await?;
+        assert!(noted.parked_at.is_some());
+        let picked = runtime
+            .pick_work_item_with_reason_and_clear_blocker(
+                work.id.clone(),
+                Some("CI passed".into()),
+                true,
+            )
+            .await?;
+        let expected = match status {
+            WorkItemPlanStatus::NeedsInput => noted.parked_at,
+            _ => None,
+        };
+        let (_, reloaded) = runtime.pick_work_item(work.id.clone()).await?;
+        for item in [picked.current_work_item, reloaded] {
+            assert_eq!(item.blocked_by, None);
+            assert_eq!(item.parked_at, expected);
+        }
+    }
+
     let initial = runtime
         .create_work_item(
             "initially parked".into(),
