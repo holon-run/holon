@@ -616,7 +616,7 @@ mod tests {
             let original_domains = child_observer_domains_for_test(&observer, &observed.id)?;
             let original_task_domain = observer.child_task_domain_pointer_for_test()?;
             let deletion=crate::runtime_db::repositories::AgentDeletionRequest{agent_id:child.agent_id.clone(),
-                admission:crate::runtime_db::repositories::AgentDeletionAdmission::TerminalEphemeralChild{parent_agent_id:parent_id.clone(),task_id:task.id.clone()},requested_by:"task_terminal".into(),cascade_private_children:true};
+                admission:crate::runtime_db::repositories::AgentDeletionAdmission::TerminalEphemeralChild{parent_agent_id:parent_id.clone(),task_id:task.id.clone()},requested_by:"task_terminal".into(),cascade_supervised_children:true};
             let mut run = register_child_monitor_for_test(
                 &parent,
                 &task,
@@ -785,7 +785,7 @@ mod tests {
                     task_id: task.id.clone(),
                 },
             requested_by: "task_terminal".into(),
-            cascade_private_children: false,
+            cascade_supervised_children: false,
         };
         let mut run = register_child_monitor_for_test(
             &parent,
@@ -900,7 +900,7 @@ mod tests {
                     task_id: task.id.clone(),
                 },
             requested_by: "task_terminal".into(),
-            cascade_private_children: false,
+            cascade_supervised_children: false,
         };
         let mut run = register_child_monitor_for_test(
             &parent,
@@ -1011,7 +1011,7 @@ mod tests {
                 agent_id:child.agent_id.clone(),
                 admission:crate::runtime_db::repositories::AgentDeletionAdmission::TerminalEphemeralChild {
                     parent_agent_id:parent_id.clone(),task_id:task.id.clone(),
-                },requested_by:"original_child_revision_fixture".into(),cascade_private_children:false,
+                },requested_by:"original_child_revision_fixture".into(),cascade_supervised_children:false,
             };
             let mut run = register_child_monitor_for_test(
                 &parent,
@@ -1210,7 +1210,7 @@ mod tests {
                     task_id: task.id.clone(),
                 },
             requested_by: "original_child_terminal_fixture".into(),
-            cascade_private_children: false,
+            cascade_supervised_children: false,
         };
         let mut run = register_child_monitor_for_test(
             &parent,

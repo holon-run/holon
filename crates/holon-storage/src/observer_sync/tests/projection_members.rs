@@ -3,6 +3,7 @@ use rusqlite::TransactionBehavior;
 
 const SOURCES: &[&str] = &[
     "agent_identities",
+    "agent_lifecycle_attachment_records",
     "agent_states",
     "queue_entries",
     "audit_events",
@@ -36,7 +37,7 @@ fn ordered_borrowed_members_ignore_hidden_corruption_and_retry_in_one_view() -> 
     }
     connection.execute_batch(
         "PRAGMA ignore_check_constraints = ON;
-         UPDATE agent_identities SET visibility = 'private', payload_json = 'null'
+         UPDATE agent_identities SET ownership = 'parent_supervised', payload_json = 'null'
            WHERE agent_id = 'hidden';
          UPDATE agent_identities SET status = 'deleted', payload_json = 'null'
            WHERE agent_id = 'deleted';
@@ -128,7 +129,7 @@ fn empty_members_validate_original_roster_columns_and_retry_after_rollback() -> 
     for (table, columns) in [
         (
             "agent_identities",
-            &["agent_id", "payload_json", "status", "visibility"][..],
+            &["agent_id", "payload_json", "status", "ownership"][..],
         ),
         (
             "runtime_sequences",

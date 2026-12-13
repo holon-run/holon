@@ -84,7 +84,7 @@ enum AgentSlashAction {
     },
     Delete {
         agent_id: Option<String>,
-        cascade_private_children: bool,
+        cascade_supervised_children: bool,
     },
 }
 
@@ -391,21 +391,21 @@ fn parse_agent_slash_action(args: &[String]) -> Result<AgentSlashAction> {
         }
         "delete" => {
             let mut agent_id: Option<String> = None;
-            let mut cascade_private_children = false;
+            let mut cascade_supervised_children = false;
             for arg in &args[1..] {
-                if arg == "--cascade-private-children" {
-                    cascade_private_children = true;
+                if arg == "--cascade-supervised-children" || arg == "--cascade-private-children" {
+                    cascade_supervised_children = true;
                 } else if agent_id.is_none() {
                     agent_id = Some(arg.clone());
                 } else {
                     return Err(anyhow!(
-                        "/agent delete accepts at most one agent id and optionally --cascade-private-children; usage: /agent delete [agent-id] [--cascade-private-children]"
+                        "/agent delete accepts at most one agent id and optionally --cascade-supervised-children; usage: /agent delete [agent-id] [--cascade-supervised-children]"
                     ));
                 }
             }
             Ok(AgentSlashAction::Delete {
                 agent_id,
-                cascade_private_children,
+                cascade_supervised_children,
             })
         }
         "switch" => {
@@ -1004,14 +1004,14 @@ impl TuiApp {
                 }
                 AgentSlashAction::Delete {
                     agent_id,
-                    cascade_private_children,
+                    cascade_supervised_children,
                 } => {
                     let agent_id = agent_id
                         .or_else(|| self.selected_agent_id().map(ToString::to_string))
                         .ok_or_else(|| anyhow!("no agent selected"))?;
                     self.overlay = OverlayState::DeleteConfirm {
                         agent_id,
-                        cascade_private_children,
+                        cascade_supervised_children,
                     };
                 }
             },
@@ -1617,14 +1617,14 @@ impl TuiApp {
             }
             OverlayState::DeleteConfirm {
                 agent_id,
-                cascade_private_children,
+                cascade_supervised_children,
             } => {
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {}
                     KeyCode::Char('y') | KeyCode::Char('Y') => {
                         let response = self
                             .client
-                            .delete_agent(&agent_id, cascade_private_children)
+                            .delete_agent(&agent_id, cascade_supervised_children)
                             .await?;
                         self.overlay = OverlayState::None;
                         self.status_line = match response.identity.status {
@@ -1640,7 +1640,7 @@ impl TuiApp {
                     _ => {
                         self.overlay = OverlayState::DeleteConfirm {
                             agent_id,
-                            cascade_private_children,
+                            cascade_supervised_children,
                         };
                     }
                 }

@@ -3868,7 +3868,8 @@ export interface components {
                 archive_path?: string | null;
                 /** Format: uint32 */
                 attempts: number;
-                cascade_private_children: boolean;
+                /** @default false */
+                cascade_supervised_children: boolean;
                 /** Format: date-time */
                 completed_at?: string | null;
                 /** Format: date-time */
@@ -3969,7 +3970,8 @@ export interface components {
                 archive_path?: string | null;
                 /** Format: uint32 */
                 attempts: number;
-                cascade_private_children: boolean;
+                /** @default false */
+                cascade_supervised_children: boolean;
                 /** Format: date-time */
                 completed_at?: string | null;
                 /** Format: date-time */
@@ -4058,7 +4060,8 @@ export interface components {
                 archive_path?: string | null;
                 /** Format: uint32 */
                 attempts: number;
-                cascade_private_children: boolean;
+                /** @default false */
+                cascade_supervised_children: boolean;
                 /** Format: date-time */
                 completed_at?: string | null;
                 /** Format: date-time */
@@ -4141,7 +4144,8 @@ export interface components {
                 archive_path?: string | null;
                 /** Format: uint32 */
                 attempts: number;
-                cascade_private_children: boolean;
+                /** @default false */
+                cascade_supervised_children: boolean;
                 /** Format: date-time */
                 completed_at?: string | null;
                 /** Format: date-time */
@@ -4369,7 +4373,8 @@ export interface components {
                 archive_path?: string | null;
                 /** Format: uint32 */
                 attempts: number;
-                cascade_private_children: boolean;
+                /** @default false */
+                cascade_supervised_children: boolean;
                 /** Format: date-time */
                 completed_at?: string | null;
                 /** Format: date-time */
@@ -7556,8 +7561,12 @@ export interface components {
         DeleteAgentRequest: {
             /** @default false */
             archive: boolean;
-            /** @default false */
-            cascade_private_children: boolean;
+            /**
+             * @description Also delete actively supervised, supervision-attached direct children.
+             *      Accepts legacy `cascade_private_children` as a serde alias.
+             * @default false
+             */
+            cascade_supervised_children: boolean;
             /**
              * Format: uint64
              * @description Present selects the shared safe cleanup admission (#4770 rule 1):

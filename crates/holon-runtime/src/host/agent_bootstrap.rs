@@ -583,8 +583,7 @@ impl RuntimeHost {
             .filter(|record| record.status == AgentRegistryStatus::Active)
         {
             if identity.kind != AgentKind::Named
-                || identity.visibility != AgentVisibility::Public
-                || identity.ownership() != AgentOwnership::SelfOwned
+                || !self.is_persistent_independent_agent(&identity)?
                 || self
                     .runtime_db()
                     .agent_bootstraps()

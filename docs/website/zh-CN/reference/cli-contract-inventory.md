@@ -156,7 +156,7 @@ CLI 只通过 Unix socket 或回环 HTTP 发送凭据材料。
 | `holon agent start` | 可选 `[AGENT_ID]` | none | JSON 生命周期控制响应 | `stable` 候选 | 已废弃 `control start` 的替代。 |
 | `holon agent stop` | 可选 `[AGENT_ID]` | none | JSON 生命周期控制响应 | `stable` 候选 | 已废弃 `control stop` 的替代。 |
 | `holon agent abort` | 可选 `[AGENT_ID]` | none | 美化 JSON 控制平面响应 | `stable` 候选 | 已废弃 `control abort` 的替代；与 start/stop 共用生命周期 JSON 输出路径。 |
-| `holon agent delete` | `<AGENT_ID>` | `-y`/`--yes`；`--expected-incarnation <N>`；`--cascade-private-children`；`--archive`；`--wait`；`--timeout <SECS>`；`--resolve abandon`；`--json` | 人类摘要或 JSON 删除作业状态 | `stable` 候选 | 调度持久化删除；`--resolve abandon` 可将停在 `needs_attention` 的删除恢复为 `Active`。私有父监管子 Agent 默认走共享代际围栏准入；显式传入 `--expected-incarnation` 时会拒绝过期 incarnation，且不能与 `--cascade-private-children` 或 `--archive` 组合使用。 |
+| `holon agent delete` | `<AGENT_ID>` | `-y`/`--yes`；`--expected-incarnation <N>`；`--cascade-supervised-children`（别名 `--cascade-private-children`）；`--archive`；`--wait`；`--timeout <SECS>`；`--resolve abandon`；`--json` | 人类摘要或 JSON 删除作业状态 | `stable` 候选 | 调度持久化删除；`--resolve abandon` 可将停在 `needs_attention` 的删除恢复为 `Active`。父监管子 Agent 默认走共享代际围栏准入；显式传入 `--expected-incarnation` 时会拒绝过期 incarnation，且不能与 `--cascade-supervised-children` 或 `--archive` 组合使用。 |
 | `holon agent model get` | 可选 `[AGENT_ID]` | none | JSON 模型覆盖/状态片段 | `stable` 候选 | 从 agent 状态读取 `summary.model`。 |
 | `holon agent model set` | `<MODEL> [AGENT_ID]` | none | JSON 模型覆盖响应 | `stable` 候选 | 位置参数 `AGENT_ID` 已测试。 |
 | `holon agent model clear` | 可选 `[AGENT_ID]` | none | JSON 模型覆盖响应 | `stable` 候选 | 应与 set/get 共享契约。 |

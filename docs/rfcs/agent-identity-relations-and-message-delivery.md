@@ -1255,7 +1255,17 @@ agent-facing adapter is required.
 
 After backfill, rollback, and migration evidence requirements are satisfied:
 
-- remove identity use of `AgentVisibility`;
+- remove identity use of `AgentVisibility` as a runtime gate (completed in #5183:
+  runtime routing, operator delete surface, storage roster/unread/notification/report
+  queries, and cascade deletion now rely on canonical `Supervision`,
+  `LifecycleAttachment`, and `Durability`, while retaining the historical SQLite
+  column `agent_identities.visibility` and serde compatibility aliases for
+  unmigrated database and client compatibility);
+- migrate cascade deletion to `cascade_supervised_children` (`--cascade-supervised-children`,
+  keeping `cascade_private_children` / `--cascade-private-children` as
+  compatibility aliases), matching direct `Supervision` (`Active | CleanupRequired`)
+  with `LifecycleAttachment::SupervisionAttached` and never cascading
+  `Independent` agents even when `Lineage` points to the deleted parent;
 - replace bundled `AgentOwnership` inference with lifecycle attachment and
   supervision;
 - remove `AgentProfilePreset::{PrivateChild, PublicNamed}`;

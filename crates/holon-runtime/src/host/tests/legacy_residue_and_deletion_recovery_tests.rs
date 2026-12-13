@@ -843,11 +843,11 @@ async fn deletion_coordinator_resumes_from_persisted_phase() {
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
-async fn deletion_cascade_private_children() {
+async fn deletion_cascade_supervised_children_respects_canonical_supervision_and_attachment() {
     let (_home, host) = test_host();
     let parent_id = "cascade-parent";
 
-    // Create parent agent.
+    // Create parent agent with canonical independent relations.
     let parent = AgentIdentityRecord::new(
         parent_id,
         AgentKind::Default,
@@ -857,39 +857,119 @@ async fn deletion_cascade_private_children() {
         None,
         None,
     );
-    host.append_agent_identity(&parent).unwrap();
     host.runtime_db()
         .agent_identities()
-        .upsert(&parent)
+        .create_with_relations(
+            &parent,
+            &crate::runtime_db::agent_relations::independent_creation_records(
+                &parent,
+                None,
+                crate::types::AgentCanonicalDurability::Persistent,
+            ),
+        )
         .unwrap();
+    host.cache_agent_identity(&parent).unwrap();
 
-    // Create a private child.
-    let child = AgentIdentityRecord::new(
-        "cascade-child",
+    // 1. Canonical active supervised child -> MUST be cascaded.
+    let active_child = AgentIdentityRecord::new(
+        "cascade-active-child",
         AgentKind::Child,
         AgentVisibility::Private,
         AgentOwnership::ParentSupervised,
         AgentProfilePreset::PrivateChild,
         Some(parent_id.to_string()),
-        Some("task-1".to_string()),
+        Some("task-active".to_string()),
     );
-    host.append_agent_identity(&child).unwrap();
-    host.runtime_db().agent_identities().upsert(&child).unwrap();
-    let mut archived_child = AgentIdentityRecord::new(
-        "cascade-archived-child",
-        AgentKind::Child,
-        AgentVisibility::Private,
-        AgentOwnership::ParentSupervised,
-        AgentProfilePreset::PrivateChild,
-        Some(parent_id.to_string()),
-        Some("task-archived".to_string()),
-    );
-    archived_child.status = AgentRegistryStatus::Deleted;
-    archived_child.deleted_at = Some(archived_child.updated_at);
-    host.append_agent_identity(&archived_child).unwrap();
     host.runtime_db()
         .agent_identities()
-        .upsert(&archived_child)
+        .create_with_relations(
+            &active_child,
+            &supervised_creation_records(&active_child, parent_id, "task-active", None),
+        )
+        .unwrap();
+    host.cache_agent_identity(&active_child).unwrap();
+
+    // 2. Canonical CleanupRequired supervised child (already Deleted identity,
+    //    unresolved cleanup) -> MUST be cascaded with CleanupRepair.
+    let mut cleanup_child = AgentIdentityRecord::new(
+        "cascade-cleanup-child",
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some(parent_id.to_string()),
+        Some("task-cleanup".to_string()),
+    );
+    cleanup_child.status = AgentRegistryStatus::Deleted;
+    cleanup_child.deleted_at = Some(cleanup_child.updated_at);
+    let mut cleanup_relations =
+        supervised_creation_records(&cleanup_child, parent_id, "task-cleanup", None);
+    cleanup_relations.supervision.as_mut().unwrap().state = AgentSupervisionState::CleanupRequired;
+    host.runtime_db()
+        .agent_identities()
+        .create_with_relations(&cleanup_child, &cleanup_relations)
+        .unwrap();
+    host.cache_agent_identity(&cleanup_child).unwrap();
+
+    // 3. Canonical Closed supervision child -> MUST NOT be cascaded.
+    let closed_child = AgentIdentityRecord::new(
+        "cascade-closed-child",
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some(parent_id.to_string()),
+        Some("task-closed".to_string()),
+    );
+    let mut closed_relations =
+        supervised_creation_records(&closed_child, parent_id, "task-closed", None);
+    closed_relations.supervision.as_mut().unwrap().state = AgentSupervisionState::Closed;
+    host.runtime_db()
+        .agent_identities()
+        .create_with_relations(&closed_child, &closed_relations)
+        .unwrap();
+    host.cache_agent_identity(&closed_child).unwrap();
+
+    // 4. Independent agent with Lineage to parent (even with legacy Private
+    //    visibility and parent_agent_id set) -> MUST NEVER be cascaded (#5183).
+    let independent_lineage = AgentIdentityRecord::new(
+        "cascade-independent-lineage",
+        AgentKind::Named,
+        AgentVisibility::Private,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        Some(parent_id.to_string()),
+        None,
+    )
+    .with_lineage_parent_agent_id(Some(parent_id.to_string()));
+    host.runtime_db()
+        .agent_identities()
+        .create_with_relations(
+            &independent_lineage,
+            &crate::runtime_db::agent_relations::independent_creation_records(
+                &independent_lineage,
+                Some(parent_id),
+                crate::types::AgentCanonicalDurability::Persistent,
+            ),
+        )
+        .unwrap();
+    host.cache_agent_identity(&independent_lineage).unwrap();
+
+    // 5. Pure pre-migration legacy ParentSupervised child without canonical
+    //    rows or task evidence -> still cascaded safely.
+    let legacy_child = AgentIdentityRecord::new(
+        "cascade-legacy-child",
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some(parent_id.to_string()),
+        Some("task-legacy-missing".to_string()),
+    );
+    host.append_agent_identity(&legacy_child).unwrap();
+    host.runtime_db()
+        .agent_identities()
+        .upsert(&legacy_child)
         .unwrap();
 
     // Begin deletion with cascade.
@@ -897,33 +977,52 @@ async fn deletion_cascade_private_children() {
         .begin_public_agent_deletion(parent_id, true, "operator")
         .await
         .unwrap();
+    assert!(job.cascade_supervised_children);
 
     match host.execute_deletion_job(job).await {
         Ok(_) => {}
         Err(e) => panic!("deletion failed: {e:#}"),
     }
 
-    // Both parent and child should be Deleted.
-    assert_eq!(
-        host.agent_identity_record(parent_id)
-            .unwrap()
-            .unwrap()
-            .status,
-        AgentRegistryStatus::Deleted
-    );
-    assert_eq!(
-        host.agent_identity_record("cascade-child")
-            .unwrap()
-            .unwrap()
-            .status,
-        AgentRegistryStatus::Deleted
-    );
-    let archived_job = host
+    // Parent, active supervised child, and legacy supervised child are Deleted.
+    for deleted_id in [parent_id, "cascade-active-child", "cascade-legacy-child"] {
+        assert_eq!(
+            host.agent_identity_record(deleted_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            AgentRegistryStatus::Deleted,
+            "{deleted_id} should have been cascaded"
+        );
+    }
+
+    // CleanupRequired child received CleanupRepair and completed.
+    let cleanup_job = host
         .runtime_db()
         .agent_deletions()
-        .latest_for_agent("cascade-archived-child")
+        .latest_for_agent("cascade-cleanup-child")
         .unwrap()
-        .expect("archived child repair job");
-    assert_eq!(archived_job.mode, AgentDeletionMode::CleanupRepair);
-    assert_eq!(archived_job.status, AgentDeletionStatus::Completed);
+        .expect("cleanup-required child repair job");
+    assert_eq!(cleanup_job.mode, AgentDeletionMode::CleanupRepair);
+    assert_eq!(cleanup_job.status, AgentDeletionStatus::Completed);
+
+    // Closed supervision child and Independent lineage agent were NOT cascaded.
+    for untouched_id in ["cascade-closed-child", "cascade-independent-lineage"] {
+        assert_eq!(
+            host.agent_identity_record(untouched_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            AgentRegistryStatus::Active,
+            "{untouched_id} must not be cascaded"
+        );
+        assert!(
+            host.runtime_db()
+                .agent_deletions()
+                .latest_for_agent(untouched_id)
+                .unwrap()
+                .is_none(),
+            "{untouched_id} must have no deletion job"
+        );
+    }
 }

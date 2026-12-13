@@ -674,30 +674,12 @@ impl AgentIdentityRecord {
             })
     }
 
-    /// Whether the operator agent-deletion surface covers this identity.
-    ///
-    /// Deletion admission and deletion-status reads must use this single
-    /// predicate: a job admitted here has to stay observable through the same
-    /// operator surface. It intentionally does not cover arbitrary private
-    /// agents, only public self-owned agents and private parent-supervised
-    /// child agents.
-    pub fn has_operator_delete_surface(&self) -> bool {
-        (self.visibility == AgentVisibility::Public
-            && self.ownership() == AgentOwnership::SelfOwned)
-            || (self.kind == AgentKind::Child
-                && self.visibility == AgentVisibility::Private
-                && self.ownership() == AgentOwnership::ParentSupervised)
-    }
-
     pub fn profile_preset(&self) -> AgentProfilePreset {
-        self.profile_preset.unwrap_or_else(|| {
-            match (self.kind, self.visibility, self.ownership()) {
-                (_, AgentVisibility::Public, AgentOwnership::SelfOwned) => {
-                    AgentProfilePreset::PublicNamed
-                }
+        self.profile_preset
+            .unwrap_or_else(|| match (self.kind, self.ownership()) {
+                (_, AgentOwnership::SelfOwned) => AgentProfilePreset::PublicNamed,
                 _ => AgentProfilePreset::PrivateChild,
-            }
-        })
+            })
     }
 }
 
@@ -840,7 +822,8 @@ pub struct AgentDeletionJob {
     pub phase: AgentDeletionPhase,
     pub requested_by: String,
     pub expected_identity_revision: u64,
-    pub cascade_private_children: bool,
+    #[serde(default, alias = "cascade_private_children")]
+    pub cascade_supervised_children: bool,
     /// Explicit user-retained export, outside the deleted AgentHome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_path: Option<PathBuf>,
@@ -1446,5 +1429,46 @@ impl AgentListEntry {
             recent_event_count: 0,
             provider_cooldown_wait: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod deletion_job_compat_tests {
+    use super::*;
+
+    #[test]
+    fn deletion_job_deserializes_legacy_cascade_private_children_alias() {
+        let legacy_json = serde_json::json!({
+            "deletion_id": "del-legacy-1",
+            "agent_id": "parent-a",
+            "status": "pending",
+            "phase": "fence",
+            "requested_by": "operator",
+            "expected_identity_revision": 2,
+            "cascade_private_children": true,
+            "attempts": 0,
+            "created_at": "2026-09-18T00:00:00Z",
+            "updated_at": "2026-09-18T00:00:00Z"
+        });
+        let job: AgentDeletionJob = serde_json::from_value(legacy_json).unwrap();
+        assert!(job.cascade_supervised_children);
+        let reencoded = serde_json::to_value(&job).unwrap();
+        assert_eq!(reencoded["cascade_supervised_children"], true);
+        assert!(reencoded.get("cascade_private_children").is_none());
+
+        let canonical_json = serde_json::json!({
+            "deletion_id": "del-canonical-1",
+            "agent_id": "parent-a",
+            "status": "pending",
+            "phase": "fence",
+            "requested_by": "operator",
+            "expected_identity_revision": 2,
+            "cascade_supervised_children": true,
+            "attempts": 0,
+            "created_at": "2026-09-18T00:00:00Z",
+            "updated_at": "2026-09-18T00:00:00Z"
+        });
+        let canonical_job: AgentDeletionJob = serde_json::from_value(canonical_json).unwrap();
+        assert!(canonical_job.cascade_supervised_children);
     }
 }

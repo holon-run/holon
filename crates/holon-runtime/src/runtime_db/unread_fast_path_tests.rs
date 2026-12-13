@@ -154,11 +154,11 @@ fn mark_and_get_non_public_agent_skip_writer_channel() -> Result<()> {
     let (_root, db) = fixture()?;
     db.agent_identities().upsert(&AgentIdentityRecord::new(
         "agent-private",
-        AgentKind::Named,
+        AgentKind::Child,
         AgentVisibility::Private,
-        AgentOwnership::SelfOwned,
-        AgentProfilePreset::PublicNamed,
-        None,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some("agent-a".into()),
         None,
     ))?;
 

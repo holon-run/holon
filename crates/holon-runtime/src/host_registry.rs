@@ -138,18 +138,21 @@ impl RuntimeRegistry {
             return Ok(None);
         }
 
-        let fallback = self
-            .agent_identity_records()?
-            .into_iter()
-            .filter(|identity| {
-                identity.status == crate::types::AgentRegistryStatus::Active
-                    && identity.visibility == crate::types::AgentVisibility::Public
-            })
-            .min_by(|left, right| {
-                left.created_at
-                    .cmp(&right.created_at)
-                    .then_with(|| left.agent_id.cmp(&right.agent_id))
+        let runtime_db = self.inner.host_storage.runtime_db()?;
+        let mut fallback: Option<crate::types::AgentIdentityRecord> = None;
+        for identity in self.agent_identity_records()? {
+            if identity.status != crate::types::AgentRegistryStatus::Active
+                || !crate::host::is_persistent_independent_identity(runtime_db.as_ref(), &identity)?
+            {
+                continue;
+            }
+            let replace = fallback.as_ref().map_or(true, |best| {
+                (identity.created_at, &identity.agent_id) < (best.created_at, &best.agent_id)
             });
+            if replace {
+                fallback = Some(identity);
+            }
+        }
         let Some(fallback) = fallback else {
             return Ok(None);
         };

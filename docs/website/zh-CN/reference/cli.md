@@ -261,7 +261,7 @@ holon agent delete reviewer --yes
 > [CLI 稳定性策略](/zh-CN/reference/cli-stability-policy.md#deprecated-holon-control)。
 
 `holon agent delete` 会永久删除一个 Agent 及其关联数据。传入
-`--cascade-private-children` 可一并删除它的私有子 Agent，传入 `--archive` 可在
+`--cascade-supervised-children`（兼容别名 `--cascade-private-children`）可一并删除其受监督依附的子 Agent（匹配 `Active` / `CleanupRequired` 监督关系与 `SupervisionAttached` 生命周期，不会误删保留血缘但已独立的 Agent），传入 `--archive` 可在
 清理前导出私有历史与 AgentHome，传入 `--wait` 会阻塞直到删除任务完成。非交互
 模式下需要 `--yes`。如果删除任务停在 `needs_attention`，可执行
 `holon agent delete <AGENT_ID> --resolve abandon` 放弃本次删除并将身份恢复为 `Active`。
@@ -269,11 +269,11 @@ holon agent delete reviewer --yes
 传入 `--expected-incarnation <N>` 会走共享的 incarnation 围栏安全清理路径，其入口、
 持久化删除作业和幂等语义与 `DeleteAgent` 工具一致。若目标当前的 incarnation 与 `N`
 不符（例如 Agent 已被删除并以新的 incarnation 重建），删除会被拒绝，避免误删新的
-incarnation。`--expected-incarnation` 不能与 `--cascade-private-children` 或 `--archive`
-同时使用，组合时 CLI 会在发出任何控制平面请求之前报错。该共享路径只适用于私有父监管
-子 Agent，对公开自属 Agent 或其他不符合条件的 Agent 传入 `--expected-incarnation` 会
-返回 `agent_delete_forbidden`（“safe cleanup only applies to private parent-supervised child agents”）。
-同时省略这三个参数时，CLI 会自动识别私有父监管子 Agent，并按其当前 incarnation 走共享
+incarnation。`--expected-incarnation` 不能与 `--cascade-supervised-children` 或 `--archive`
+同时使用，组合时 CLI 会在发出任何控制平面请求之前报错。该共享路径只适用于父监管
+子 Agent，对独立 Agent 或其他不符合条件的 Agent 传入 `--expected-incarnation` 会
+返回 `agent_delete_forbidden`（“safe cleanup only applies to parent-supervised child agents”）。
+同时省略这三个参数时，CLI 会自动识别父监管子 Agent，并按其当前 incarnation 走共享
 路径；其他 Agent 仍走原有的 operator 删除路径。共享路径的失败会直接作为错误返回，不会
 静默回退到 operator 删除路径。
 

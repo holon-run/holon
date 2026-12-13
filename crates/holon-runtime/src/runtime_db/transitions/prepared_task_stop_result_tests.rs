@@ -233,7 +233,7 @@ fn deleting(f: &Fixture, parent: bool) -> Result<()> {
                     phase: crate::types::AgentDeletionPhase::Fence,
                     requested_by: "original-parent".into(),
                     expected_identity_revision: revision,
-                    cascade_private_children: false,
+                    cascade_supervised_children: false,
                     attempts: 0,
                     last_error: None,
                     failure_kind: None,

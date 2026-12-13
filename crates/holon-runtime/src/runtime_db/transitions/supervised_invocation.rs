@@ -70,7 +70,6 @@ pub(super) fn prepare_admission_tx(
         child.status == AgentRegistryStatus::Active
             && child.deleted_at.is_none()
             && child.kind == AgentKind::Child
-            && child.visibility == AgentVisibility::Private
             && child.ownership() == AgentOwnership::ParentSupervised
             && child.agent_id != current.agent_id
             && child.incarnation == incarnation

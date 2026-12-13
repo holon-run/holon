@@ -463,7 +463,7 @@ bearer 模式下，所有 `/api/control/*` 路由都要求 control token。
 
 **`DELETE /api/control/agents/:id`** — 永久删除 Agent
 
-调度异步删除 Agent 及其关联数据。传入 `?cascade_private_children=true` 可级联删除私有子 Agent。在请求体中传入 `expected_incarnation` 时，会走与 `DeleteAgent` 工具统一的代际围栏安全清理路径，并可能返回提示性的 `caller_supervision_warning`。返回删除作业句柄。
+调度异步删除 Agent 及其关联数据。在请求体中传入 `cascade_supervised_children: true`（兼容旧别名 `cascade_private_children`）可级联删除受监督依附的子 Agent（匹配 `Active | CleanupRequired` 监督关系与 `SupervisionAttached` 生命周期，不会误删保留血缘但已独立的 Agent）。在请求体中传入 `expected_incarnation` 时，会走与 `DeleteAgent` 工具统一的代际围栏安全清理路径，并可能返回提示性的 `caller_supervision_warning`。返回删除作业句柄。
 
 **`GET /api/control/agents/:id/delete-status`** — 查询删除作业状态
 

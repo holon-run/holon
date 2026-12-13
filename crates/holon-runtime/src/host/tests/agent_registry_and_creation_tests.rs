@@ -544,7 +544,7 @@ async fn parked_deletion_needs_attention_enters_roster_without_loading_or_foldin
             phase: AgentDeletionPhase::Home,
             requested_by: "operator".into(),
             expected_identity_revision: 1,
-            cascade_private_children: false,
+            cascade_supervised_children: false,
             archive_path: None,
             attempts: 3,
             last_error: Some("fixture blocker".into()),

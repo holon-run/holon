@@ -324,6 +324,8 @@ pub async fn control_agent_delete_fences_runtime_and_is_idempotent() -> Result<(
     let (base, server) = spawn_server_for_host(host.clone()).await?;
     let client = Client::new();
 
+    // Legacy `cascade_private_children` request field remains accepted as a
+    // serde alias for `cascade_supervised_children` (#5183).
     let first = client
         .delete(format!("{base}/api/control/agents/delete-me"))
         .json(&serde_json::json!({ "cascade_private_children": true }))
@@ -333,7 +335,7 @@ pub async fn control_agent_delete_fences_runtime_and_is_idempotent() -> Result<(
     let first_payload: serde_json::Value = first.json().await?;
     assert_eq!(first_payload["created"], true);
     assert_eq!(first_payload["identity"]["status"], "deleting");
-    assert_eq!(first_payload["job"]["cascade_private_children"], true);
+    assert_eq!(first_payload["job"]["cascade_supervised_children"], true);
     let deletion_id = first_payload["job"]["deletion_id"]
         .as_str()
         .expect("deletion id")

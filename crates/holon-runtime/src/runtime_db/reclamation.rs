@@ -223,9 +223,7 @@ pub(crate) fn retirable_child_tx(tx: &Transaction<'_>, agent_id: &str) -> Result
         return Ok(false);
     };
     let identity: AgentIdentityRecord = serde_json::from_str(&payload)?;
-    if identity.kind != AgentKind::Child
-        || identity.visibility != AgentVisibility::Private
-        || identity.ownership() != AgentOwnership::ParentSupervised
+    if identity.kind != AgentKind::Child || identity.ownership() != AgentOwnership::ParentSupervised
     {
         return Ok(false);
     }

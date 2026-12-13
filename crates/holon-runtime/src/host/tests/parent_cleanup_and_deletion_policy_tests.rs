@@ -1648,7 +1648,7 @@ async fn operator_deletion_accepts_private_parent_supervised_child() {
 #[tokio::test]
 async fn operator_deletion_rejects_other_private_identity_shapes() {
     let (_home, host) = test_host();
-    let private_named = AgentIdentityRecord::new(
+    let mut private_named = AgentIdentityRecord::new(
         "delete-private-named",
         AgentKind::Named,
         AgentVisibility::Private,
@@ -1657,6 +1657,7 @@ async fn operator_deletion_rejects_other_private_identity_shapes() {
         None,
         None,
     );
+    private_named.durability = Some(AgentDurability::Ephemeral);
     host.append_agent_identity(&private_named).unwrap();
     host.runtime_db()
         .agent_identities()

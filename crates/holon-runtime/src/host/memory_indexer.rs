@@ -119,8 +119,20 @@ impl RuntimeHost {
             // in the pending-row enumerations above. Without this union they
             // stay freshness=stale forever (issue #2895).
             let host = self.clone();
-            let identities = match spawn_blocking(move || host.agent_identity_records()).await {
-                Ok(Ok(records)) => records,
+            let mut backfill_candidates: Vec<String> = match spawn_blocking(move || {
+                let mut candidates = Vec::new();
+                for record in host.agent_identity_records()? {
+                    if record.status == AgentRegistryStatus::Active
+                        && host.is_persistent_independent_agent(&record)?
+                    {
+                        candidates.push(record.agent_id);
+                    }
+                }
+                Ok::<_, anyhow::Error>(candidates)
+            })
+            .await
+            {
+                Ok(Ok(ids)) => ids,
                 Ok(Err(error)) => {
                     tracing::warn!(error = %error, "daemon memory indexer: failed to query agent identities");
                     Vec::new()
@@ -131,14 +143,6 @@ impl RuntimeHost {
                     continue;
                 }
             };
-            let mut backfill_candidates: Vec<String> = identities
-                .into_iter()
-                .filter(|record| {
-                    record.status == AgentRegistryStatus::Active
-                        && record.visibility == AgentVisibility::Public
-                })
-                .map(|record| record.agent_id)
-                .collect();
             match self
                 .inner
                 .runtime_db

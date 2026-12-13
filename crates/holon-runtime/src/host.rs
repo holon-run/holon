@@ -9,6 +9,7 @@ pub(crate) mod roster_attention;
 pub use agent_list_queries::{SubagentFilter, SubagentListItemData, SubagentListPageData};
 mod agent_messages;
 mod agent_queries;
+pub(crate) use agent_queries::is_persistent_independent_identity;
 mod bridge;
 mod configuration;
 mod disk_monitor;

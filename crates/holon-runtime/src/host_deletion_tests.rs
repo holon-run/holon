@@ -1579,7 +1579,7 @@ async fn operator_delete_status_keeps_public_self_owned_surface() {
 #[tokio::test]
 async fn operator_delete_status_does_not_cover_unrelated_private_agent() {
     let (_home, host) = test_host();
-    let identity = AgentIdentityRecord::new(
+    let mut identity = AgentIdentityRecord::new(
         "private-standalone",
         AgentKind::Named,
         AgentVisibility::Private,
@@ -1588,7 +1588,12 @@ async fn operator_delete_status_does_not_cover_unrelated_private_agent() {
         None,
         None,
     );
+    identity.durability = Some(AgentDurability::Ephemeral);
     host.append_agent_identity(&identity).unwrap();
+    host.runtime_db()
+        .agent_identities()
+        .upsert(&identity)
+        .unwrap();
     assert!(matches!(
         host.public_agent_deletion_status("private-standalone"),
         Err(PublicAgentError::Private { .. })
@@ -1599,7 +1604,7 @@ async fn operator_delete_status_does_not_cover_unrelated_private_agent() {
 #[tokio::test]
 async fn operator_delete_status_reads_private_agent_job_after_supervision_ends() {
     let (_home, host) = test_host();
-    let identity = AgentIdentityRecord::new(
+    let mut identity = AgentIdentityRecord::new(
         "private-stranded-job",
         AgentKind::Named,
         AgentVisibility::Private,
@@ -1608,6 +1613,7 @@ async fn operator_delete_status_reads_private_agent_job_after_supervision_ends()
         None,
         None,
     );
+    identity.durability = Some(AgentDurability::Ephemeral);
     host.append_agent_identity(&identity).unwrap();
     host.runtime_db()
         .agent_identities()

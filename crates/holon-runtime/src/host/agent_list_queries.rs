@@ -90,11 +90,14 @@ fn roster_latest_brief(
 impl RuntimeHost {
     pub async fn list_agents(&self) -> Result<Vec<crate::runtime::OwnedAgentSummaryRead>> {
         let mut summaries = Vec::new();
-        let identities = self.inner.registry.agent_identity_reads(|record| {
-            record.status == AgentRegistryStatus::Active
-                && record.visibility == AgentVisibility::Public
-        })?;
+        let identities = self
+            .inner
+            .registry
+            .agent_identity_reads(|record| record.status == AgentRegistryStatus::Active)?;
         for identity in identities {
+            if !self.is_persistent_independent_agent(&identity)? {
+                continue;
+            }
             let summary = self
                 .local_agent_summary(&identity.agent_id)
                 .await
@@ -131,21 +134,22 @@ impl RuntimeHost {
         &self,
         parent_agent_id: Option<&str>,
     ) -> Result<Vec<AgentIdentityRecord>> {
-        Ok(self
-            .agent_identity_records()?
-            .into_iter()
-            .filter(|record| {
-                record.status == AgentRegistryStatus::Active
-                    && record.visibility == AgentVisibility::Public
-                    && parent_agent_id.map_or(true, |parent| {
-                        record
-                            .lineage_parent_agent_id
-                            .as_deref()
-                            .or(record.parent_agent_id.as_deref())
-                            == Some(parent)
-                    })
-            })
-            .collect())
+        let mut selected = Vec::new();
+        for record in self.agent_identity_records()? {
+            if record.status == AgentRegistryStatus::Active
+                && self.is_persistent_independent_agent(&record)?
+                && parent_agent_id.map_or(true, |parent| {
+                    record
+                        .lineage_parent_agent_id
+                        .as_deref()
+                        .or(record.parent_agent_id.as_deref())
+                        == Some(parent)
+                })
+            {
+                selected.push(record);
+            }
+        }
+        Ok(selected)
     }
 
     #[cfg(test)]
@@ -679,10 +683,14 @@ impl RuntimeHost {
         &self,
     ) -> Result<Vec<PublicAgentActivitySnapshot>> {
         let mut snapshots = Vec::new();
-        for identity in self.agent_identity_records()?.into_iter().filter(|record| {
-            record.status == AgentRegistryStatus::Active
-                && record.visibility == AgentVisibility::Public
-        }) {
+        for identity in self
+            .agent_identity_records()?
+            .into_iter()
+            .filter(|record| record.status == AgentRegistryStatus::Active)
+        {
+            if !self.is_persistent_independent_agent(&identity)? {
+                continue;
+            }
             if let Some(runtime) = self.try_get_loaded_runtime(&identity.agent_id).await {
                 let observation = runtime.child_agent_summary_observation().await?;
                 snapshots.push(PublicAgentActivitySnapshot {

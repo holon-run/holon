@@ -13,7 +13,7 @@ use crate::{
     runtime_db::{RuntimeDb, RuntimeDbLock, RuntimeDbRetryableError},
     startup::StartupObservation,
     storage::AppStorage,
-    types::{AgentRegistryStatus, AgentVisibility, RuntimeFailureSummary},
+    types::{AgentRegistryStatus, RuntimeFailureSummary},
 };
 
 use super::{RuntimeServiceHandle, RuntimeStatusResponse};
@@ -204,11 +204,11 @@ fn latest_public_runtime_failure(config: &AppConfig) -> Result<Option<RuntimeFai
     for identity in host_storage
         .latest_agent_identities()?
         .into_iter()
-        .filter(|record| {
-            record.status == AgentRegistryStatus::Active
-                && record.visibility == AgentVisibility::Public
-        })
+        .filter(|record| record.status == AgentRegistryStatus::Active)
     {
+        if !crate::host::is_persistent_independent_identity(Some(&runtime_db), &identity)? {
+            continue;
+        }
         let storage = AppStorage::new_for_agent(
             config.agent_root_dir().join(&identity.agent_id),
             identity.agent_id.clone(),

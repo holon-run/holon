@@ -126,7 +126,14 @@ pub fn recent(
          LEFT JOIN work_items w ON w.work_item_id = r.work_item_id AND w.agent_id = r.agent_id
          LEFT JOIN briefs b ON b.evidence_id = r.brief_id AND b.agent_id = r.agent_id
          WHERE r.principal_id = ?1 AND r.created_at >= ?2
-           AND (i.visibility = 'public' OR ?3)
+           AND (COALESCE(
+                    (SELECT a.attachment FROM agent_lifecycle_attachment_records a
+                     WHERE a.agent_id = i.agent_id ORDER BY a.revision DESC LIMIT 1),
+                    CASE WHEN i.ownership = 'parent_supervised'
+                         THEN 'supervision_attached'
+                         ELSE 'independent'
+                    END
+                ) = 'independent' OR ?3)
          ORDER BY r.created_at DESC, r.brief_id LIMIT 100",
     )?;
     let mut rows = stmt.query(params![principal_id, cutoff, local_control])?;
@@ -267,7 +274,14 @@ pub fn pending(
           AND k.state = 'open'
          WHERE w.status = 'active' AND w.kind = 'operator' AND w.source = 'WaitFor'
            AND COALESCE(a.status, '') NOT IN ('stopped', 'paused')
-           AND (i.visibility = 'public' OR ?1)
+           AND (COALESCE(
+                    (SELECT l.attachment FROM agent_lifecycle_attachment_records l
+                     WHERE l.agent_id = i.agent_id ORDER BY l.revision DESC LIMIT 1),
+                    CASE WHEN i.ownership = 'parent_supervised'
+                         THEN 'supervision_attached'
+                         ELSE 'independent'
+                    END
+                ) = 'independent' OR ?1)
            AND (w.work_item_id IS NULL OR k.work_item_id IS NOT NULL)",
     )?;
     let mut rows = stmt.query([local_control])?;

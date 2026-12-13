@@ -78,7 +78,7 @@ fn child_bundle(
             task_id: command.task.id.clone(),
         },
         requested_by: "original-task-settlement".into(),
-        cascade_private_children: false,
+        cascade_supervised_children: false,
     });
     PreparedInputTransition::task(
         f.scope.clone(),

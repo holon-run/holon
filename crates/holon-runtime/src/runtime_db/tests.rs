@@ -7332,7 +7332,7 @@ CREATE TABLE storage_domains (
         assert_eq!(deleting.revision, identity.revision + 1);
         assert_eq!(first_job.mode, AgentDeletionMode::Delete);
         assert_eq!(first_job.phase, AgentDeletionPhase::Fence);
-        assert!(first_job.cascade_private_children);
+        assert!(first_job.cascade_supervised_children);
 
         let (same_identity, same_job, created) = db.agent_deletions().begin(
             "agent-delete",

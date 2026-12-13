@@ -1034,7 +1034,6 @@ fn assert_child_message_wait_receipt_owner_tx(
     ensure!(
         parent.incarnation == parent_scope.identity_incarnation
             && child.kind == AgentKind::Child
-            && child.visibility == AgentVisibility::Private
             && child.ownership() == AgentOwnership::ParentSupervised
             && child.parent_agent_id.as_deref() == Some(parent.agent_id.as_str())
             && child.delegated_from_task_id.is_some()
@@ -1324,8 +1323,7 @@ fn assert_child_receipt_owner_tx(
             super::agent_relations::canonical_relations_from_connection(tx, &child.agent_id)?
                 .context("supervised admission child has no canonical relations")?;
         ensure!(
-            current.visibility == crate::types::AgentVisibility::Private
-                && current.ownership() == crate::types::AgentOwnership::ParentSupervised
+            current.ownership() == crate::types::AgentOwnership::ParentSupervised
                 && relations
                     .lineage
                     .as_ref()

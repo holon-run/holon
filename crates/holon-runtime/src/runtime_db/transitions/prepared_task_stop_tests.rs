@@ -441,7 +441,7 @@ fn prepared_new_stop_rejects_deleting_but_original_receipt_replay_and_signal_sta
                         identity.revision,
                     ),
                     requested_by: "operator".into(),
-                    cascade_private_children: false,
+                    cascade_supervised_children: false,
                 },
                 "operator-stop-test-deletion",
                 f.at + chrono::Duration::seconds(2),

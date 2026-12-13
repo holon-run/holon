@@ -183,11 +183,10 @@ impl RuntimeHost {
                 agent_id: agent_id.to_string(),
             })?;
         if !(identity.kind == AgentKind::Child
-            && identity.visibility == AgentVisibility::Private
             && identity.ownership() == AgentOwnership::ParentSupervised)
         {
             return Err(forbidden(
-                "safe cleanup only applies to private parent-supervised child agents".into(),
+                "safe cleanup only applies to parent-supervised child agents".into(),
             ));
         }
         // Advisory caller-context check (#4770 rule 1): declarations never
@@ -321,15 +320,53 @@ impl RuntimeHost {
         )))
     }
 
+    /// Whether this identity is reachable from the operator delete surface.
+    ///
+    /// Covered iff the agent is supervision-attached or a non-ephemeral
+    /// independent agent (excluding internal ephemeral independent runtimes).
+    /// Uses canonical `LifecycleAttachment` and `Durability`, never
+    /// `AgentVisibility` (#5183).
+    pub(crate) fn has_operator_delete_surface(
+        &self,
+        identity: &AgentIdentityRecord,
+    ) -> Result<bool> {
+        let relations = self
+            .runtime_db()
+            .agent_canonical_relations()
+            .latest(&identity.agent_id)?;
+        let attachment = relations
+            .as_ref()
+            .and_then(|rel| rel.lifecycle_attachment.as_ref())
+            .map(|rec| rec.attachment)
+            .unwrap_or_else(|| match identity.ownership() {
+                AgentOwnership::SelfOwned => crate::types::AgentLifecycleAttachment::Independent,
+                AgentOwnership::ParentSupervised => {
+                    crate::types::AgentLifecycleAttachment::SupervisionAttached
+                }
+            });
+        if attachment == crate::types::AgentLifecycleAttachment::SupervisionAttached {
+            return Ok(true);
+        }
+        let durability = relations
+            .as_ref()
+            .and_then(|rel| rel.durability.as_ref())
+            .map(|rec| rec.durability)
+            .unwrap_or_else(|| match identity.durability {
+                Some(AgentDurability::Ephemeral) => AgentCanonicalDurability::Ephemeral,
+                Some(AgentDurability::Persistent) | None => AgentCanonicalDurability::Persistent,
+            });
+        Ok(durability != AgentCanonicalDurability::Ephemeral)
+    }
+
     pub async fn begin_public_agent_deletion(
         &self,
         agent_id: &str,
-        cascade_private_children: bool,
+        cascade_supervised_children: bool,
         requested_by: &str,
     ) -> std::result::Result<(AgentIdentityRecord, AgentDeletionJob, bool), PublicAgentError> {
         self.begin_public_agent_deletion_with_archive(
             agent_id,
-            cascade_private_children,
+            cascade_supervised_children,
             requested_by,
             false,
         )
@@ -339,7 +376,7 @@ impl RuntimeHost {
     pub async fn begin_public_agent_deletion_with_archive(
         &self,
         agent_id: &str,
-        cascade_private_children: bool,
+        cascade_supervised_children: bool,
         requested_by: &str,
         archive: bool,
     ) -> std::result::Result<(AgentIdentityRecord, AgentDeletionJob, bool), PublicAgentError> {
@@ -350,7 +387,7 @@ impl RuntimeHost {
             Ok(host
                 .begin_public_agent_deletion_owned(
                     &agent_id,
-                    cascade_private_children,
+                    cascade_supervised_children,
                     &requested_by,
                     archive,
                 )
@@ -363,7 +400,7 @@ impl RuntimeHost {
     async fn begin_public_agent_deletion_owned(
         &self,
         agent_id: &str,
-        cascade_private_children: bool,
+        cascade_supervised_children: bool,
         requested_by: &str,
         archive: bool,
     ) -> std::result::Result<(AgentIdentityRecord, AgentDeletionJob, bool), PublicAgentError> {
@@ -387,10 +424,13 @@ impl RuntimeHost {
                 reason: "the configured default agent cannot be deleted".into(),
             });
         }
-        if !identity.has_operator_delete_surface() {
+        if !self
+            .has_operator_delete_surface(&identity)
+            .map_err(PublicAgentError::Runtime)?
+        {
             return Err(PublicAgentError::DeleteForbidden {
                 agent_id: agent_id.to_string(),
-                reason: "only public self-owned agents and private parent-supervised child agents have an operator delete surface".into(),
+                reason: "only persistent independent agents and supervision-attached child agents have an operator delete surface".into(),
             });
         }
         let _home_guard = self.inner.agent_home_cleanup_lock.lock().await;
@@ -405,7 +445,7 @@ impl RuntimeHost {
                     agent_id,
                     identity.revision,
                     requested_by,
-                    cascade_private_children,
+                    cascade_supervised_children,
                     archive.then_some(archive_root.as_path()),
                 )?;
                 for fact in &mut facts {
@@ -456,7 +496,10 @@ impl RuntimeHost {
             .ok_or_else(|| PublicAgentError::NotFound {
                 agent_id: agent_id.to_string(),
             })?;
-        if !identity.has_operator_delete_surface() {
+        if !self
+            .has_operator_delete_surface(&identity)
+            .map_err(PublicAgentError::Runtime)?
+        {
             return Err(PublicAgentError::Private {
                 agent_id: agent_id.to_string(),
             });

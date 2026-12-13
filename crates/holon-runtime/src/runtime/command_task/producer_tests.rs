@@ -398,7 +398,7 @@ fn set_original_command_deleting(
                 phase: crate::types::AgentDeletionPhase::Fence,
                 requested_by: "original-command-fixture".into(),
                 expected_identity_revision: revision,
-                cascade_private_children: false,
+                cascade_supervised_children: false,
                 attempts: 0,
                 last_error: None,
                 failure_kind: None,
