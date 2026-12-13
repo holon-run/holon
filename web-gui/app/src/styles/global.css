@@ -9791,22 +9791,22 @@ code {
 
 .agent-list-entry {
   position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
   min-width: 0;
+  padding-right: 30px;
 }
 
 .agent-list-entry .agent-row {
-  padding-right: 32px;
-}
-
-.agent-list-entry.has-subtree-toggle .agent-row {
-  padding-right: 68px;
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  padding-right: 4px;
 }
 
 .agent-subtree-toggle {
-  position: absolute;
-  right: 30px;
-  top: 50%;
-  transform: translateY(-50%);
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -9819,6 +9819,7 @@ code {
   font-size: 11px;
   font-weight: 650;
   line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
   transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
 }
@@ -9830,107 +9831,16 @@ code {
 }
 
 .app-shell[data-nav-collapsed="true"] .agent-subtree-toggle,
-.app-shell[data-nav-collapsed="true"] .agent-subagent-tree,
-.app-shell[data-nav-collapsed="true"] .needs-you-section {
+.app-shell[data-nav-collapsed="true"] .agent-subagent-tree {
   display: none;
 }
 
-.needs-you-section {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-bottom: 8px;
-  padding: 6px;
-  border: 1px solid color-mix(in srgb, var(--warning, #d97706) 28%, var(--line));
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--warning, #d97706) 6%, var(--surface));
+.agent-row.has-attention.tone-attention {
+  background: color-mix(in srgb, var(--warning, #d97706) 6%, transparent);
 }
 
-.needs-you-heading {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 4px;
-  color: color-mix(in srgb, var(--warning, #b45309) 85%, var(--text));
-  font-size: 11px;
-  font-weight: 720;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
-}
-
-.needs-you-heading strong {
-  margin-left: auto;
-  display: inline-grid;
-  place-items: center;
-  min-width: 18px;
-  height: 16px;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--warning, #d97706) 18%, var(--surface));
-  color: color-mix(in srgb, var(--warning, #b45309) 92%, var(--text));
-  font-size: 10px;
-  font-weight: 760;
-}
-
-.needs-you-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  max-height: 220px;
-  overflow-y: auto;
-}
-
-.needs-you-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  min-width: 0;
-  padding: 6px 8px;
-  border: 0;
-  border-radius: 9px;
-  background: transparent;
-  color: inherit;
-  text-align: left;
-  cursor: pointer;
-  transition: background 140ms ease, box-shadow 140ms ease;
-}
-
-.needs-you-row:hover,
-.needs-you-row.is-selected {
-  background: color-mix(in srgb, var(--surface) 88%, var(--sidebar-soft));
-  box-shadow: 0 1px 2px rgba(24, 34, 48, 0.05);
-}
-
-.needs-you-row .agent-badge {
-  width: 26px;
-  height: 26px;
-  border-radius: 8px;
-}
-
-.needs-you-main {
-  display: grid;
-  flex: 1;
-  min-width: 0;
-  gap: 2px;
-}
-
-.needs-you-title {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.needs-you-title strong {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  color: #182230;
-  font-size: 12.5px;
-  font-weight: 680;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.agent-row.has-attention.tone-danger {
+  background: color-mix(in srgb, var(--danger) 6%, transparent);
 }
 
 .needs-you-badge {
@@ -9953,15 +9863,6 @@ code {
   color: var(--danger);
 }
 
-.needs-you-meta {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--muted);
-  font-size: 11px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .agent-root-group {
   display: flex;
   flex-direction: column;
@@ -9980,7 +9881,7 @@ code {
 
 .agent-list-entry.is-subagent .agent-row {
   min-height: 32px;
-  padding: 5px 30px 5px 6px;
+  padding: 5px 4px 5px 6px;
   gap: 8px;
 }
 
@@ -10146,6 +10047,10 @@ code {
   color: var(--text);
 }
 
+.app-shell[data-nav-collapsed="true"] .agent-list-entry {
+  padding-right: 0;
+}
+
 .app-shell[data-nav-collapsed="true"] .agent-list-entry .agent-row {
   padding-inline: 0;
 }
@@ -10164,6 +10069,10 @@ code {
 @media (max-width: 760px) {
   .agent-id-copy {
     display: none;
+  }
+
+  .agent-list-entry {
+    padding-right: 0;
   }
 
   .agent-list-entry .agent-row {
@@ -10525,8 +10434,12 @@ code {
     display: flex;
   }
 
+  .app-shell .sidebar .agent-list-entry {
+    padding-right: 30px;
+  }
+
   .app-shell .sidebar .agent-row {
-    padding-inline: 8px;
+    padding-inline: 8px 4px;
   }
 
   .app-shell .sidebar .agent-id-copy {

@@ -3052,6 +3052,7 @@ export interface RosterAgentEntry {
   agentId: string;
   entry: AgentListEntryDto;
   latestBriefPreview?: string;
+  latestBriefAt?: string;
   eventWindow: {
     eventHeadSeq: number;
     oldestRetainedSeq: number;
@@ -3068,6 +3069,7 @@ export function rosterAgentEntries(snapshot: AgentRosterSnapshotDto): RosterAgen
       agentId,
       entry,
       latestBriefPreview: generated.latest_brief?.preview || undefined,
+      latestBriefAt: generated.latest_brief?.created_at || undefined,
       eventWindow: {
         eventHeadSeq: generated.event_window.event_head_seq,
         oldestRetainedSeq: generated.event_window.oldest_retained_seq,
@@ -3082,11 +3084,12 @@ export function rosterAgentEntries(snapshot: AgentRosterSnapshotDto): RosterAgen
  * latest-Brief preview used for the roster line.
  */
 export function projectRosterAgents(snapshot: AgentRosterSnapshotDto): AgentSummary[] {
-  return rosterAgentEntries(snapshot).flatMap(({ entry, latestBriefPreview }) => {
+  return rosterAgentEntries(snapshot).flatMap(({ entry, latestBriefPreview, latestBriefAt }) => {
     const projected = projectAgent(entry);
     return [{
       ...projected,
       lastBrief: latestBriefPreview || projected.lastBrief,
+      ...(latestBriefAt ? { latestBriefAt } : {}),
     }];
   });
 }

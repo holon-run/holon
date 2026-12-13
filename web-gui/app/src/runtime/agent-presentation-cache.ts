@@ -16,7 +16,7 @@ const requiredStrings = [
   "model", "footer", "subtitle", "lastBrief", "lastTurnTime", "posture", "postureReason",
 ] as const;
 const optionalStrings = [
-  "name", "inputDisabledReason", "modelSelection", "runtimeDefaultModel",
+  "name", "latestBriefAt", "inputDisabledReason", "modelSelection", "runtimeDefaultModel",
   "modelReasoningEffort", "modelServiceTier", "modelServiceTierOverride", "waitingReason",
 ] as const;
 const counts = ["pending", "activeTaskCount", "waitingCount"] as const;

@@ -2196,6 +2196,8 @@ describe("createRuntimeClient agent naming", () => {
     expect(projected[1]).toMatchObject({
       id: "sub-1",
       name: "pr/5182:ui",
+      lastBrief: "Ready",
+      latestBriefAt: "2026-12-13T09:00:00Z",
       lifecycleAttachment: "supervision_attached",
       directSupervisorAgentId: "root-a",
       rootSupervisorAgentId: "root-a",
