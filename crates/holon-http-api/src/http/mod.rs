@@ -1423,31 +1423,6 @@ fn control_admission(
     }
 }
 
-/// Plain-text secret reveal requires the independent static control token.
-/// Trusted-local admission, shared browser session cookies, bearer session
-/// credentials, and deployments without a configured control token are all
-/// rejected: the callback token must stay bound to an explicitly provisioned
-/// operator credential instead of any default control access branch.
-pub(crate) fn authorize_control_token_credential(
-    headers: &HeaderMap,
-    state: &AppState,
-) -> AuthenticationResult<()> {
-    let config = state.host.config();
-    let expected_token = config
-        .control_token
-        .as_deref()
-        .ok_or(AuthenticationError::Rejected(
-            "reveal requires a configured control token",
-        ))?;
-    let provided = bearer_session_credential(headers).ok_or(AuthenticationError::Rejected(
-        "missing bearer control token",
-    ))?;
-    if provided != expected_token {
-        return Err(AuthenticationError::Rejected("invalid control token"));
-    }
-    Ok(())
-}
-
 pub(crate) fn authorize_remote_access(
     headers: &HeaderMap,
     state: &AppState,

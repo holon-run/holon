@@ -5977,16 +5977,94 @@ pub async fn external_trigger_list_returns_retained_records_fingerprints_and_pag
     Ok(())
 }
 
-pub async fn external_trigger_reveal_requires_independent_control_token() -> Result<()> {
-    let (_host, base, server) = spawn_server().await?;
+async fn check_trigger_admission(
+    client: &reqwest::Client,
+    base: &str,
+    id: &str,
+    expected: u16,
+) -> Result<()> {
+    let path = format!("{base}/api/control/agents/default/external-triggers");
+    for request in [
+        client.get(&path),
+        client.post(format!("{path}/ensure")),
+        client.post(format!("{path}/{id}/reveal")),
+    ] {
+        let response = request.send().await?;
+        assert_eq!(response.status().as_u16(), expected);
+        if expected != 200 {
+            let body = response.text().await?;
+            assert!(!body.contains("/api/callbacks/") && !body.contains("\"token\""));
+        }
+    }
+    Ok(())
+}
+
+pub async fn external_trigger_reveal_uses_control_admission() -> Result<()> {
     let client = reqwest::Client::new();
-    let denied = client
-        .post(format!(
-            "{base}/api/control/agents/default/external-triggers/trigger-1/reveal"
-        ))
-        .send()
+    let (host, base, server) = spawn_server().await?;
+    let (cap, _) = host
+        .default_runtime()
+        .await?
+        .ensure_control_external_trigger()
         .await?;
-    assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
+    check_trigger_admission(&client, &base, &cap.external_trigger_id, 200).await?;
+    server.abort();
+
+    #[cfg(unix)]
+    {
+        let config = TestConfigBuilder::new()
+            .with_control_token("secret")
+            .build_retained();
+        let (host, socket, server) = spawn_unix_server(config).await?;
+        let (cap, _) = host
+            .default_runtime()
+            .await?
+            .ensure_control_external_trigger()
+            .await?;
+        let local = reqwest::Client::builder().unix_socket(socket).build()?;
+        check_trigger_admission(&local, "http://localhost", &cap.external_trigger_id, 200).await?;
+        server.abort();
+    }
+
+    let mut remote = TestConfigBuilder::new()
+        .with_control_token("secret")
+        .build_retained();
+    remote.http_addr = "0.0.0.0:0".into();
+    let (host, base, server) = spawn_server_with_config(remote).await?;
+    let (cap, _) = host
+        .default_runtime()
+        .await?
+        .ensure_control_external_trigger()
+        .await?;
+    let id = &cap.external_trigger_id;
+    check_trigger_admission(&client, &base, id, 401).await?;
+    let exchange = client
+        .post(format!("{base}/api/auth/session/exchange"))
+        .header(reqwest::header::ORIGIN, &base)
+        .json(&serde_json::json!({"credential":"secret"}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let cookie = exchange.headers()[reqwest::header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap();
+    let session = cookie.split_once('=').unwrap().1;
+    for (name, value, status) in [
+        ("authorization", "Bearer invalid".to_owned(), 401),
+        ("authorization", "Bearer secret".to_owned(), 200),
+        ("authorization", format!("Bearer {session}"), 200),
+        ("cookie", cookie.to_owned(), 200),
+    ] {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(name, value.parse()?);
+        headers.insert(reqwest::header::ORIGIN, base.parse()?);
+        let authenticated = reqwest::Client::builder()
+            .default_headers(headers)
+            .build()?;
+        check_trigger_admission(&authenticated, &base, id, status).await?;
+    }
     server.abort();
 
     let config = TestConfigBuilder::new()
@@ -6081,6 +6159,95 @@ pub async fn external_trigger_reveal_requires_independent_control_token() -> Res
         .clone();
     assert_eq!(item["status"], "active");
 
+    server.abort();
+    Ok(())
+}
+
+pub async fn external_trigger_reveal_is_target_scoped_and_read_only() -> Result<()> {
+    let (host, base, server) = spawn_server().await?;
+    host.create_named_agent("alpha", None).await?;
+    let (a, _) = host
+        .get_operator_agent("alpha")
+        .await?
+        .ensure_control_external_trigger()
+        .await?;
+    let (b, _) = host
+        .default_runtime()
+        .await?
+        .ensure_control_external_trigger()
+        .await?;
+    let store = host.runtime_db().external_triggers();
+    let current = store.active_default_for_agent("default")?.unwrap();
+    assert_eq!(current.external_trigger_id, b.external_trigger_id);
+    let mut record = current.clone();
+    let token = "synthetic-non-default";
+    let url = b
+        .trigger_url
+        .replace(current.token.as_deref().unwrap(), token);
+    record.external_trigger_id = "trigger_non_default".into();
+    record.token = Some(token.into());
+    record.token_hash = holon::callbacks::hash_callback_token(token);
+    record.created_at = current.created_at - chrono::Duration::seconds(1);
+    // The active-default uniqueness fence allows one active trigger per agent, so
+    // retire the default record before inserting the synthetic non-default one.
+    let mut retired = current.clone();
+    retired.status = holon::types::ExternalTriggerStatus::Revoked;
+    retired.revoked_at = Some(current.created_at);
+    store.upsert(&retired)?;
+    store.upsert(&record)?;
+    assert!(store.active_default_for_agent("default")?.as_ref() == Some(&record));
+    let client = reqwest::Client::new();
+    let path = format!("{base}/api/control/agents/default/external-triggers");
+    for caller in [None, Some("alpha"), Some("default")] {
+        for (id, expected) in [
+            (&record.external_trigger_id, 200),
+            (&a.external_trigger_id, 404),
+        ] {
+            let mut request = client.post(format!("{path}/{id}/reveal"));
+            if let Some(name) = caller {
+                request = request.header("x-holon-caller-agent-id", name);
+            }
+            let response = request.send().await?;
+            assert_eq!(response.status().as_u16(), expected);
+            if expected == 200 {
+                assert_eq!(
+                    response.headers()[reqwest::header::CACHE_CONTROL],
+                    "no-store"
+                );
+                let body: serde_json::Value = response.json().await?;
+                assert_eq!(body["external_trigger_id"], record.external_trigger_id);
+                assert!(body["token"] == token);
+                assert!(body["trigger_url"] == url);
+            } else {
+                assert!(!response.text().await?.contains("/api/callbacks/"));
+            }
+        }
+    }
+    assert!(
+        store
+            .for_agent_and_id("default", &record.external_trigger_id)?
+            .as_ref()
+            == Some(&record)
+    );
+    assert!(store.active_default_for_agent("default")?.as_ref() == Some(&record));
+    record.token = None;
+    store.upsert(&record)?;
+    let unavailable = client
+        .post(format!("{path}/{}/reveal", record.external_trigger_id))
+        .send()
+        .await?;
+    assert_eq!(unavailable.status(), 409);
+    let body: serde_json::Value = unavailable.json().await?;
+    assert_eq!(body["code"], "token_unavailable");
+    assert!(!body.to_string().contains(token));
+    assert!(store
+        .for_agent_and_id("default", &record.external_trigger_id)?
+        .unwrap()
+        .token
+        .is_none());
+    assert!(store
+        .for_agent_and_id("default", &a.external_trigger_id)?
+        .is_none());
     server.abort();
     Ok(())
 }

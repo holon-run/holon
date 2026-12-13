@@ -849,9 +849,9 @@ route. The target agent must have the `ExternalTrigger` capability.
 **`POST /api/control/agents/:id/external-triggers/:external_trigger_id/reveal`** — Reveal active external trigger token
 
 Reads the stored plain-text callback token and `trigger_url` for one active
-external trigger. Requires the independent static control token credential;
-trusted-local admission, browser sessions, and bearer session credentials are
-rejected. Responses include `Cache-Control: no-store`. Returns `404` when the
+external trigger. Like `ensure`, this uses ordinary control admission, including
+trusted-local access and supported sessions. No additional static control
+token is required. Responses include `Cache-Control: no-store`. Returns `404` when the
 agent or trigger does not exist, `409 trigger_not_active` when revoked, and
 `409 token_unavailable` when no stored token verifies against its hash.
 

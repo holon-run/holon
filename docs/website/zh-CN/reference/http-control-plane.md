@@ -761,8 +761,8 @@ Agent。需要标准控制平面认证。对非 ACP Agent 调用或传入格式�
 
 **`POST /api/control/agents/:id/external-triggers/:external_trigger_id/reveal`** — 查看活跃外部触发器的 Token
 
-读取单个活跃外部触发器存储的明文回调 token 与 `trigger_url`。必须使用独立的静态
-control token 凭据访问，拒绝受信任本地准入、浏览器 session 与 bearer session 凭据。
+读取单个活跃外部触发器存储的明文回调 token 与 `trigger_url`。与 `ensure` 一样，
+允许通过普通控制面准入的受信任本地连接和受支持的会话，无需额外的静态 control token。
 响应带有 `Cache-Control: no-store`；目标 Agent 或触发器不存在时返回 `404`，
 已吊销返回 `409 trigger_not_active`，无可用或无法校验的存储 token 返回 `409 token_unavailable`。
 

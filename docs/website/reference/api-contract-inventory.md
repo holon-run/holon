@@ -354,7 +354,7 @@ Skill management separates library operations from agent enablement:
 | `POST` | `/api/callbacks/enqueue/:callback_token` | Capability token in path; arbitrary body; `Content-Type` guides body decoding. | `{ ok, ...CallbackDeliveryResult }` | Capability | Token must resolve to an active external trigger with enqueue delivery mode. |
 | `POST` | `/api/callbacks/wake/:callback_token` | Capability token in path; arbitrary body; `Content-Type` guides body decoding. | `{ ok, ...CallbackDeliveryResult }` | Capability | Token must resolve to an active external trigger with wake delivery mode. |
 | `GET` | `/api/control/agents/:agent_id/external-triggers` | Path `agent_id`; query `limit?`, `cursor?`, `fingerprint?`; control-plane auth. | `{ items, next_cursor? }` | Experimental | Diagnostic list of retained active and revoked triggers with 16-hex `token_fingerprint`; omits tokens and callback URLs. |
-| `POST` | `/api/control/agents/:agent_id/external-triggers/:external_trigger_id/reveal` | Path `agent_id`, `external_trigger_id`; independent static control token only. | `{ external_trigger_id, delivery_mode, token, trigger_url }` | Experimental | Returns `Cache-Control: no-store`. Rejects session and trusted-local credentials; returns `409 trigger_not_active` or `409 token_unavailable` when unavailable. |
+| `POST` | `/api/control/agents/:agent_id/external-triggers/:external_trigger_id/reveal` | Path `agent_id`, `external_trigger_id`; ordinary control admission as for `ensure`. | `{ external_trigger_id, delivery_mode, token, trigger_url }` | Experimental | Returns `Cache-Control: no-store`. Returns `409 trigger_not_active` or `409 token_unavailable` when unavailable. |
 
 Body decoding rules:
 

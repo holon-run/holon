@@ -340,7 +340,7 @@ Skill 管理把库操作和 agent 启用分开：
 | `POST` | `/api/callbacks/enqueue/:callback_token` | 路径中的能力令牌；任意 body；`Content-Type` 指导 body 解码。 | `{ ok, ...CallbackDeliveryResult }` | 能力 | 令牌必须解析为投递模式为 enqueue 的活跃外部触发器。 |
 | `POST` | `/api/callbacks/wake/:callback_token` | 路径中的能力令牌；任意 body；`Content-Type` 指导 body 解码。 | `{ ok, ...CallbackDeliveryResult }` | 能力 | 令牌必须解析为投递模式为 wake 的活跃外部触发器。 |
 | `GET` | `/api/control/agents/:agent_id/external-triggers` | 路径 `agent_id`；查询 `limit?`、`cursor?`、`fingerprint?`；控制平面认证。 | `{ items, next_cursor? }` | 实验性 | 列出保留的活跃及已吊销触发器，附 16 位十六进制 `token_fingerprint`；不返回 token 与回调 URL。 |
-| `POST` | `/api/control/agents/:agent_id/external-triggers/:external_trigger_id/reveal` | 路径 `agent_id`、`external_trigger_id`；仅限独立静态 control token。 | `{ external_trigger_id, delivery_mode, token, trigger_url }` | 实验性 | 返回 `Cache-Control: no-store`；拒绝 session 与受信任本地凭据，不可用时返回 `409 trigger_not_active` 或 `409 token_unavailable`。 |
+| `POST` | `/api/control/agents/:agent_id/external-triggers/:external_trigger_id/reveal` | 路径 `agent_id`、`external_trigger_id`；与 `ensure` 使用相同的控制面准入规则。 | `{ external_trigger_id, delivery_mode, token, trigger_url }` | 实验性 | 返回 `Cache-Control: no-store`；不可用时返回 `409 trigger_not_active` 或 `409 token_unavailable`。 |
 
 Body 解码规则：
 
