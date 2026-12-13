@@ -81,11 +81,11 @@ export function ConnectorEditorModal({
           || initialDraft.exclusiveKeysText,
       ),
     );
-    setInlineCredOpen(false);
+    setInlineCredOpen(mode === "create" && Boolean(initialCredentialDraft));
     setCredDraft(initialCredentialDraft ?? emptyCredentialDraft());
     setCredError(undefined);
     setFormError(undefined);
-  }, [initialCredentialDraft, initialDraft, open]);
+  }, [initialCredentialDraft, initialDraft, mode, open]);
 
   if (!open) return null;
 

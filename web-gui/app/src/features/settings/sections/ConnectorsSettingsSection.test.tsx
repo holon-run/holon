@@ -257,4 +257,59 @@ describe("ConnectorsSettingsSection", () => {
       container.remove();
     }
   });
+
+  it("opens preset picker on Add connector and pre-fills Feishu MCP editor with inline credential fields", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root.render(
+          <ConnectorsSettingsSection
+            connection={connection}
+            connectors={baseConnectors}
+            connectorsLoading={false}
+            credentialStore={credentialStore}
+            agents={[]}
+            onRefreshConnectors={async () => undefined}
+            onSetCredential={async () => undefined}
+            onOpenCredentials={() => undefined}
+          />,
+        );
+      });
+
+      const addBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+        btn.textContent?.includes("Add connector"),
+      );
+      expect(addBtn).toBeTruthy();
+
+      await act(async () => {
+        addBtn!.click();
+      });
+
+      expect(container.textContent).toContain("Choose a connector preset");
+      expect(container.textContent).toContain("Feishu / Lark MCP");
+
+      const feishuCard = Array.from(container.querySelectorAll<HTMLButtonElement>(".connector-preset-card")).find((btn) =>
+        btn.textContent?.includes("Feishu / Lark MCP"),
+      );
+      expect(feishuCard).toBeTruthy();
+
+      await act(async () => {
+        feishuCard!.click();
+      });
+
+      const inputs = Array.from(container.querySelectorAll("input"));
+      expect(inputs.some((input) => input.value === "feishu")).toBe(true);
+      expect(inputs.some((input) => input.value === "FEISHU_APP_ID")).toBe(true);
+      expect(inputs.some((input) => input.value === "{{app_id}}")).toBe(true);
+      expect(inputs.some((input) => input.value === "app_id")).toBe(true);
+      expect(inputs.some((input) => input.value === "app_secret")).toBe(true);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
 });
