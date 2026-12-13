@@ -52,6 +52,61 @@ const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const PROCESS_GROUP_QUIESCENCE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Resident ACP sessions are retired after a bounded idle period.
 const ACP_IDLE_RETIREMENT: Duration = Duration::from_secs(60);
+const ACP_STDERR_TAIL_MAX_BYTES: usize = 16 * 1024;
+const ACP_STDERR_SETTLE_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Bounded ring buffer retaining the trailing bytes written to a harness process's stderr.
+#[derive(Clone, Default)]
+struct BoundedStderrTail {
+    bytes: Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
+    eof: Arc<std::sync::atomic::AtomicBool>,
+    eof_notify: Arc<tokio::sync::Notify>,
+}
+
+impl BoundedStderrTail {
+    fn push(&self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut buf = self.bytes.lock().unwrap_or_else(|err| err.into_inner());
+        if chunk.len() >= ACP_STDERR_TAIL_MAX_BYTES {
+            buf.clear();
+            buf.extend(&chunk[chunk.len() - ACP_STDERR_TAIL_MAX_BYTES..]);
+            return;
+        }
+        let total = buf.len() + chunk.len();
+        if total > ACP_STDERR_TAIL_MAX_BYTES {
+            buf.drain(..(total - ACP_STDERR_TAIL_MAX_BYTES));
+        }
+        buf.extend(chunk);
+    }
+
+    fn mark_eof(&self) {
+        self.eof.store(true, std::sync::atomic::Ordering::Release);
+        self.eof_notify.notify_waiters();
+    }
+
+    fn snapshot(&self) -> Option<String> {
+        let buf = self.bytes.lock().unwrap_or_else(|err| err.into_inner());
+        if buf.is_empty() {
+            return None;
+        }
+        let bytes: Vec<u8> = buf.iter().copied().collect();
+        let text = String::from_utf8_lossy(&bytes);
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    async fn snapshot_settled(&self) -> Option<String> {
+        if !self.eof.load(std::sync::atomic::Ordering::Acquire) {
+            let notified = self.eof_notify.notified();
+            if !self.eof.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = tokio::time::timeout(ACP_STDERR_SETTLE_TIMEOUT, notified).await;
+            }
+        }
+        self.snapshot()
+    }
+}
 
 /// Harness binding resolved for one ACP-driven agent.
 #[derive(Debug, Clone)]
@@ -1587,9 +1642,15 @@ fn project_updates(updates: &[SessionUpdate]) -> AcpTurnProjection {
             }
             SessionUpdate::AgentThoughtChunk { content } => {
                 if let Some(text) = content.as_text() {
-                    projection.blocks.push(ModelBlock::ReasoningText {
-                        text: text.to_string(),
-                    });
+                    if let Some(ModelBlock::ReasoningText { text: previous }) =
+                        projection.blocks.last_mut()
+                    {
+                        previous.push_str(text);
+                    } else {
+                        projection.blocks.push(ModelBlock::ReasoningText {
+                            text: text.to_string(),
+                        });
+                    }
                 }
             }
             SessionUpdate::ToolCall { tool_call } => {
@@ -1737,6 +1798,8 @@ struct ResolvedProfile {
     interaction_timeout: Duration,
     /// Whether the launch suppresses the harness' own upstream telemetry.
     disable_telemetry: bool,
+    /// Optional harness log file path passed via `LaunchRequest.log_file`.
+    log_file: Option<String>,
     /// Whether the launch may pass the profile's declared permission-bypass
     /// flag. The static gate still rejects any undeclared bypass argument.
     dangerously_skip_permissions: bool,
@@ -1838,6 +1901,15 @@ fn resolve_profile(
             "ACP interaction_timeout_ms must be greater than zero"
         ));
     }
+    if config.idle_retirement().is_zero() {
+        return Err(anyhow!("ACP idle_retirement_ms must be greater than zero"));
+    }
+    let log_file = overrides.and_then(|profile| profile.log_file.clone());
+    ensure!(
+        log_file.as_ref().is_none_or(|path| !path.trim().is_empty()),
+        "runtime.acp.profiles.{}.log_file requires a non-empty log file path",
+        binding.profile
+    );
 
     // Telemetry is suppressed by default for profiles that declare the flag.
     let disable_telemetry = config.disable_telemetry(&binding.profile);
@@ -1864,6 +1936,7 @@ fn resolve_profile(
         permission_mode,
         interaction_timeout,
         disable_telemetry,
+        log_file,
         dangerously_skip_permissions,
         permission_bypass_source,
     })
@@ -2044,7 +2117,7 @@ fn launch_request(
         // `--agent` may only reference a pre-existing named agent. The runtime
         // never materializes a temporary `agent.md` inside a managed worktree.
         agent: None,
-        log_file: None,
+        log_file: profile.log_file.clone(),
         disable_telemetry: profile.disable_telemetry,
         dangerously_skip_permissions: profile.dangerously_skip_permissions,
     };
@@ -2092,19 +2165,34 @@ fn ensure_permission_gate_preserved(
 /// methods the peer advertised, and carries the harness' own recovery hint.
 /// Provider credential wording never applies here.
 fn acp_client_error(harness: &str, operation: &'static str, error: AcpError) -> anyhow::Error {
+    acp_client_error_with_stderr(harness, operation, error, None)
+}
+
+fn acp_client_error_with_stderr(
+    harness: &str,
+    operation: &'static str,
+    error: AcpError,
+    stderr_tail: Option<String>,
+) -> anyhow::Error {
     if error.is_authentication_required() {
         return acp_authentication_error(harness, operation, &error).into();
     }
-    anyhow!(error).context(operation)
+    match stderr_tail {
+        Some(tail) => anyhow!(error).context(format!(
+            "{operation} (ACP harness `{harness}` stderr tail:\n{tail})"
+        )),
+        None => anyhow!(error).context(operation),
+    }
 }
 
 fn acp_session_error(
     profile: &ResolvedProfile,
     operation: &'static str,
     error: AcpError,
+    stderr_tail: Option<String>,
 ) -> anyhow::Error {
     let hint = error.to_string();
-    let error = acp_client_error(&profile.spec.name, operation, error);
+    let error = acp_client_error_with_stderr(&profile.spec.name, operation, error, stderr_tail);
     match &profile.session_options.model {
         Some(model) => error.context(format!(
             "{operation}: ACP harness `{}` could not establish model `{model}`: {hint}",
@@ -2233,17 +2321,22 @@ async fn spawn_harness(
     let stdin = process
         .take_stdin()
         .ok_or_else(|| anyhow!("ACP harness stdin is not available"))?;
+    let stderr_tail = BoundedStderrTail::default();
     if let Some(stderr) = process.take_stderr() {
+        let tail = stderr_tail.clone();
         tokio::spawn(async move {
             let mut stderr = stderr;
             let mut buffer = [0u8; 1024];
             loop {
                 match tokio::io::AsyncReadExt::read(&mut stderr, &mut buffer).await {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => {}
+                    Ok(read) => tail.push(&buffer[..read]),
                 }
             }
+            tail.mark_eof();
         });
+    } else {
+        stderr_tail.mark_eof();
     }
     let process = Arc::new(tokio::sync::Mutex::new(process));
     let client = Arc::new(AcpClient::from_split(
@@ -2255,6 +2348,7 @@ async fn spawn_harness(
         client,
         process,
         group,
+        stderr_tail,
     })
 }
 
@@ -2272,10 +2366,13 @@ pub(crate) struct AcpTestHarness {
 #[cfg(test)]
 impl From<AcpTestHarness> for SpawnedHarness {
     fn from(harness: AcpTestHarness) -> Self {
+        let stderr_tail = BoundedStderrTail::default();
+        stderr_tail.mark_eof();
         Self {
             client: harness.client,
             process: harness.process,
             group: harness.group,
+            stderr_tail,
         }
     }
 }
@@ -2309,6 +2406,8 @@ pub(crate) struct AcpResidentSession {
     bound_mode: Option<String>,
     prompt_capabilities: holon_acp::protocol::PromptCapabilities,
     bound_sandbox: SandboxMode,
+    bound_log_file: Option<String>,
+    stderr_tail: BoundedStderrTail,
     model_info: holon_acp::SessionInfo,
     accepted_model: Option<String>,
     model_attempt: Option<super::acp_model::ModelAttempt>,
@@ -2326,6 +2425,7 @@ struct SpawnedHarness {
     client: Arc<AcpClient>,
     process: Arc<tokio::sync::Mutex<Box<dyn RunningProcess>>>,
     group: Option<Arc<dyn RegisteredProcessGroupProbe>>,
+    stderr_tail: BoundedStderrTail,
 }
 
 struct AcpSessionAcquire {
@@ -2747,6 +2847,7 @@ impl super::RuntimeHandle {
                 && resident.bound_thinking_level == profile.session_options.thinking_level
                 && resident.bound_mode == profile.session_options.mode
                 && resident.bound_sandbox == profile.sandbox
+                && resident.bound_log_file == profile.log_file
                 && acp_resident_is_alive(&resident).await
             {
                 #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -2786,6 +2887,7 @@ impl super::RuntimeHandle {
             client,
             process,
             group,
+            stderr_tail,
         } = spawned;
         #[cfg(all(test, holon_lib_test_shard = "a"))]
         real_agy_smoke::observe_spawn(self, &process, group.as_ref());
@@ -2801,10 +2903,12 @@ impl super::RuntimeHandle {
             Ok(handshake) => handshake,
             Err(error) => {
                 reap_process(&process, group.as_ref()).await;
-                return Err(acp_client_error(
+                let stderr = stderr_tail.snapshot_settled().await;
+                return Err(acp_client_error_with_stderr(
                     &profile.spec.name,
                     "ACP initialize failed",
                     error,
+                    stderr,
                 ));
             }
         };
@@ -2842,12 +2946,22 @@ impl super::RuntimeHandle {
                             "resume_session_not_found",
                         )
                         .await?;
-                        client
+                        match client
                             .new_session(session_new_params(execution, profile, &handshake))
                             .await
-                            .map_err(|error| {
-                                acp_session_error(profile, "ACP session/new failed", error)
-                            })?
+                        {
+                            Ok(session) => session,
+                            Err(error) => {
+                                reap_process(&process, group.as_ref()).await;
+                                let stderr = stderr_tail.snapshot_settled().await;
+                                return Err(acp_session_error(
+                                    profile,
+                                    "ACP session/new failed",
+                                    error,
+                                    stderr,
+                                ));
+                            }
+                        }
                     }
                     Err(AcpError::UnsupportedByPeer { .. }) if handshake.supports_load() => {
                         #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -2882,21 +2996,33 @@ impl super::RuntimeHandle {
                                     "load_session_not_found",
                                 )
                                 .await?;
-                                client
+                                match client
                                     .new_session(session_new_params(execution, profile, &handshake))
                                     .await
-                                    .map_err(|error| {
-                                        acp_session_error(profile, "ACP session/new failed", error)
-                                    })?
+                                {
+                                    Ok(session) => session,
+                                    Err(error) => {
+                                        reap_process(&process, group.as_ref()).await;
+                                        let stderr = stderr_tail.snapshot_settled().await;
+                                        return Err(acp_session_error(
+                                            profile,
+                                            "ACP session/new failed",
+                                            error,
+                                            stderr,
+                                        ));
+                                    }
+                                }
                             }
                             Err(error) => {
                                 #[cfg(all(test, holon_lib_test_shard = "a"))]
                                 observe_session_path(self, SessionPath::LoadFailed);
                                 reap_process(&process, group.as_ref()).await;
+                                let stderr = stderr_tail.snapshot_settled().await;
                                 return Err(acp_session_error(
                                     profile,
                                     "ACP session/load failed",
                                     error,
+                                    stderr,
                                 ));
                             }
                         }
@@ -2905,10 +3031,12 @@ impl super::RuntimeHandle {
                         #[cfg(all(test, holon_lib_test_shard = "a"))]
                         observe_session_path(self, SessionPath::ResumeFailed);
                         reap_process(&process, group.as_ref()).await;
+                        let stderr = stderr_tail.snapshot_settled().await;
                         return Err(acp_session_error(
                             profile,
                             "ACP session/resume failed",
                             error,
+                            stderr,
                         ));
                     }
                 }
@@ -2943,18 +3071,34 @@ impl super::RuntimeHandle {
                             "load_session_not_found",
                         )
                         .await?;
-                        client
+                        match client
                             .new_session(session_new_params(execution, profile, &handshake))
                             .await
-                            .map_err(|error| {
-                                acp_session_error(profile, "ACP session/new failed", error)
-                            })?
+                        {
+                            Ok(session) => session,
+                            Err(error) => {
+                                reap_process(&process, group.as_ref()).await;
+                                let stderr = stderr_tail.snapshot_settled().await;
+                                return Err(acp_session_error(
+                                    profile,
+                                    "ACP session/new failed",
+                                    error,
+                                    stderr,
+                                ));
+                            }
+                        }
                     }
                     Err(error) => {
                         #[cfg(all(test, holon_lib_test_shard = "a"))]
                         observe_session_path(self, SessionPath::LoadFailed);
                         reap_process(&process, group.as_ref()).await;
-                        return Err(acp_session_error(profile, "ACP session/load failed", error));
+                        let stderr = stderr_tail.snapshot_settled().await;
+                        return Err(acp_session_error(
+                            profile,
+                            "ACP session/load failed",
+                            error,
+                            stderr,
+                        ));
                     }
                 }
             } else {
@@ -2968,10 +3112,22 @@ impl super::RuntimeHandle {
                     "peer_session_unsupported",
                 )
                 .await?;
-                client
+                match client
                     .new_session(session_new_params(execution, profile, &handshake))
                     .await
-                    .map_err(|error| acp_session_error(profile, "ACP session/new failed", error))?
+                {
+                    Ok(session) => session,
+                    Err(error) => {
+                        reap_process(&process, group.as_ref()).await;
+                        let stderr = stderr_tail.snapshot_settled().await;
+                        return Err(acp_session_error(
+                            profile,
+                            "ACP session/new failed",
+                            error,
+                            stderr,
+                        ));
+                    }
+                }
             }
         } else {
             #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -2983,10 +3139,22 @@ impl super::RuntimeHandle {
                     SessionPath::NewNoPersistedSession
                 },
             );
-            client
+            match client
                 .new_session(session_new_params(execution, profile, &handshake))
                 .await
-                .map_err(|error| acp_session_error(profile, "ACP session/new failed", error))?
+            {
+                Ok(session) => session,
+                Err(error) => {
+                    reap_process(&process, group.as_ref()).await;
+                    let stderr = stderr_tail.snapshot_settled().await;
+                    return Err(acp_session_error(
+                        profile,
+                        "ACP session/new failed",
+                        error,
+                        stderr,
+                    ));
+                }
+            }
         };
 
         let current_model = session.current_model_id().map(str::to_owned);
@@ -3028,6 +3196,7 @@ impl super::RuntimeHandle {
         let bound_mode = profile.session_options.mode.clone();
         let prompt_capabilities = handshake.agent_capabilities.prompt_capabilities.clone();
         let bound_sandbox = profile.sandbox;
+        let bound_log_file = profile.log_file.clone();
         Ok(AcpSessionAcquire {
             session: AcpResidentSession {
                 client,
@@ -3047,6 +3216,8 @@ impl super::RuntimeHandle {
                 bound_mode,
                 prompt_capabilities,
                 bound_sandbox,
+                bound_log_file,
+                stderr_tail,
                 model_info: session,
                 accepted_model: None,
                 model_attempt: None,
@@ -3140,6 +3311,7 @@ impl super::RuntimeHandle {
                         profile,
                         "ACP model selection failed",
                         error,
+                        session.stderr_tail.snapshot(),
                     )),
                 ),
             }
@@ -3171,10 +3343,20 @@ impl super::RuntimeHandle {
         Ok(())
     }
 
+    fn acp_idle_retirement(&self) -> Duration {
+        let configured = self.inner.config_snapshot.load().acp.idle_retirement();
+        if configured.is_zero() {
+            ACP_IDLE_RETIREMENT
+        } else {
+            configured
+        }
+    }
+
     fn schedule_acp_idle_retirement(&self, session_id: String) {
+        let delay = self.acp_idle_retirement();
         let runtime = Arc::downgrade(&self.inner);
         tokio::spawn(async move {
-            tokio::time::sleep(ACP_IDLE_RETIREMENT).await;
+            tokio::time::sleep(delay).await;
             let Some(inner) = runtime.upgrade() else {
                 return;
             };
@@ -3184,11 +3366,12 @@ impl super::RuntimeHandle {
     }
 
     async fn retire_acp_session_if_idle(&self, expected_session_id: &str) {
+        let idle_retirement = self.acp_idle_retirement();
         let resident = {
             let mut slot = self.inner.acp_session.lock().await;
             let retire = slot.as_ref().is_some_and(|session| {
                 session.session_id == expected_session_id
-                    && session.last_used.elapsed() >= ACP_IDLE_RETIREMENT
+                    && session.last_used.elapsed() >= idle_retirement
             });
             if retire {
                 self.clear_live_acp_model();
@@ -3422,10 +3605,12 @@ impl super::RuntimeHandle {
             }
             Outcome::Settled(Err(error)) => {
                 self.clear_live_acp_model();
-                return Err(acp_client_error(
+                let stderr = session.stderr_tail.snapshot_settled().await;
+                return Err(acp_client_error_with_stderr(
                     &profile.spec.name,
                     "ACP session/prompt failed",
                     error,
+                    stderr,
                 ));
             }
             Outcome::Cancelled => {
@@ -6510,6 +6695,222 @@ mod acp_driver_tests {
             matches!(&blocks[2], ContentBlock::Image { mime_type, .. } if mime_type == "image/png"),
             "subsequent within-budget image must still inline: {:?}",
             blocks[2]
+        );
+    }
+
+    #[test]
+    fn bounded_stderr_tail_caps_at_16kib_keeping_trailing_bytes() {
+        let tail = BoundedStderrTail::default();
+        assert_eq!(tail.snapshot(), None);
+
+        let head = vec![b'a'; 10_000];
+        let mid = vec![b'b'; ACP_STDERR_TAIL_MAX_BYTES];
+        let end = b"FINAL_STDERR_LINE\n";
+        tail.push(&head);
+        tail.push(&mid);
+        tail.push(end);
+
+        let captured = tail.snapshot().expect("stderr tail");
+        assert!(
+            captured.len() <= ACP_STDERR_TAIL_MAX_BYTES,
+            "captured {} > {}",
+            captured.len(),
+            ACP_STDERR_TAIL_MAX_BYTES
+        );
+        assert!(captured.ends_with("FINAL_STDERR_LINE"));
+        assert!(!captured.contains('a'), "oldest bytes must be evicted");
+
+        // Single chunk larger than 16 KiB keeps only the trailing 16 KiB.
+        let mut oversized = vec![b'X'; ACP_STDERR_TAIL_MAX_BYTES + 128];
+        oversized.extend_from_slice(b"TAIL_MARKER");
+        tail.push(&oversized);
+        let captured = tail.snapshot().expect("oversized stderr tail");
+        assert_eq!(captured.len(), ACP_STDERR_TAIL_MAX_BYTES);
+        assert!(captured.ends_with("TAIL_MARKER"));
+
+        // Non-auth errors carry the stderr tail; auth errors preserve structured auth wording.
+        let non_auth = acp_client_error_with_stderr(
+            "antigravity",
+            "ACP initialize failed",
+            AcpError::Closed,
+            Some("boom from stderr".into()),
+        );
+        assert!(non_auth.to_string().contains("boom from stderr"));
+
+        let auth = acp_client_error_with_stderr(
+            "antigravity",
+            "ACP initialize failed",
+            AcpError::AuthenticationRequired {
+                message: "login required".into(),
+                auth_methods: vec!["oauth".into()],
+            },
+            Some("ignored stderr".into()),
+        );
+        assert!(!auth.to_string().contains("ignored stderr"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failing_harness_process_attaches_stderr_tail_to_error() {
+        let (_home, workspace, runtime) = acp_continuity_runtime();
+        let mut config = crate::config::AcpConfigFile::default();
+        config.profiles.insert(
+            "antigravity".into(),
+            crate::config::AcpHarnessProfileConfigFile {
+                program: Some("/bin/sh".into()),
+                args: Some(vec![
+                    "-c".into(),
+                    "echo 'HARNESS_BOOT_DIAGNOSTIC_ERR' >&2; exit 1".into(),
+                    "--".into(),
+                ]),
+                ..Default::default()
+            },
+        );
+        runtime.set_acp_config_for_test(config);
+
+        let exec = execution(workspace.path(), true);
+        let meta = acp_turn_metadata();
+        let error = runtime
+            .run_acp_turn(
+                "default",
+                "hello",
+                &[],
+                &exec,
+                &antigravity_binding(),
+                &meta,
+                CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("failing child process must return error");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("HARNESS_BOOT_DIAGNOSTIC_ERR"),
+            "expected stderr tail in error: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_idle_retirement_ms_retires_resident_session_at_new_threshold() {
+        let (_home, _workspace, runtime) = acp_continuity_runtime();
+        let mut config = crate::config::AcpConfigFile::default();
+        config.idle_retirement_ms = Some(50);
+        runtime.set_acp_config_for_test(config);
+
+        let peer = install_test_peer(
+            &runtime,
+            TestPeerConfig {
+                supports_resume: true,
+                supports_load: false,
+                resume_missing: false,
+                prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
+            },
+        )
+        .await;
+        let root = tempdir().unwrap();
+        let exec = execution(root.path(), true);
+
+        turn(&runtime, &exec, "first").await;
+        assert_eq!(peer.handshakes(), 1);
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            runtime.inner.acp_session.lock().await.is_none(),
+            "resident session should retire after configured idle_retirement_ms"
+        );
+
+        turn(&runtime, &exec, "second").await;
+        assert_eq!(peer.handshakes(), 2);
+        assert_eq!(peer.method_count("session/resume"), 1);
+    }
+
+    #[tokio::test]
+    async fn profile_log_file_is_forwarded_to_launch_request_and_rebuilds_resident_on_reload() {
+        let (_home, _workspace, runtime) = acp_continuity_runtime();
+        let root = tempdir().unwrap();
+        let exec = execution(root.path(), true);
+
+        let mut config = crate::config::AcpConfigFile::default();
+        config.profiles.insert(
+            "antigravity".into(),
+            crate::config::AcpHarnessProfileConfigFile {
+                log_file: Some("/tmp/agy-a.log".into()),
+                ..Default::default()
+            },
+        );
+        let resolved = resolve_profile(&config, &antigravity_binding(), &exec).unwrap();
+        let (request, _) = launch_request(&resolved, &exec).unwrap();
+        assert_eq!(request.log_file.as_deref(), Some("/tmp/agy-a.log"));
+
+        runtime.set_acp_config_for_test(config.clone());
+        let peer = install_test_peer(
+            &runtime,
+            TestPeerConfig {
+                supports_resume: true,
+                supports_load: false,
+                resume_missing: false,
+                prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
+            },
+        )
+        .await;
+
+        turn(&runtime, &exec, "first").await;
+        turn(&runtime, &exec, "second").await;
+        assert_eq!(peer.handshakes(), 1);
+
+        config.profiles.get_mut("antigravity").unwrap().log_file = Some("/tmp/agy-b.log".into());
+        runtime.set_acp_config_for_test(config);
+        turn(&runtime, &exec, "third").await;
+        assert_eq!(
+            peer.handshakes(),
+            2,
+            "hot-reloading log_file must rebuild the resident session"
+        );
+    }
+
+    #[test]
+    fn project_updates_coalesces_consecutive_thought_chunks_and_splits_across_other_blocks() {
+        let updates = vec![
+            SessionUpdate::AgentThoughtChunk {
+                content: ContentBlock::text("step 1; "),
+            },
+            SessionUpdate::AgentThoughtChunk {
+                content: ContentBlock::text("step 2"),
+            },
+            SessionUpdate::ToolCall {
+                tool_call: ToolCall {
+                    tool_call_id: "t1".into(),
+                    title: Some("read".into()),
+                    kind: Some("read".into()),
+                    status: Some(ToolCallStatus::InProgress),
+                    ..Default::default()
+                },
+            },
+            SessionUpdate::AgentThoughtChunk {
+                content: ContentBlock::text("after "),
+            },
+            SessionUpdate::AgentThoughtChunk {
+                content: ContentBlock::text("tool"),
+            },
+        ];
+        let projection = project_updates(&updates);
+        assert_eq!(projection.blocks.len(), 3);
+        assert!(
+            matches!(&projection.blocks[0], ModelBlock::ReasoningText { text } if text == "step 1; step 2"),
+            "unexpected first block: {:?}",
+            projection.blocks[0]
+        );
+        assert!(
+            matches!(&projection.blocks[1], ModelBlock::ProviderToolUse { .. }),
+            "unexpected middle block: {:?}",
+            projection.blocks[1]
+        );
+        assert!(
+            matches!(&projection.blocks[2], ModelBlock::ReasoningText { text } if text == "after tool"),
+            "unexpected third block: {:?}",
+            projection.blocks[2]
         );
     }
 }

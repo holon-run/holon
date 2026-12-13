@@ -744,6 +744,9 @@ pub struct AcpConfigFile {
     /// answer before the driver applies its unattended fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interaction_timeout_ms: Option<u64>,
+    /// How long an idle resident ACP harness process is kept alive before retirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_retirement_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, AcpHarnessProfileConfigFile>,
 }
@@ -752,6 +755,7 @@ impl AcpConfigFile {
     pub fn is_empty(&self) -> bool {
         self.default_harness_profile.is_none()
             && self.interaction_timeout_ms.is_none()
+            && self.idle_retirement_ms.is_none()
             && self.profiles.is_empty()
     }
 
@@ -784,6 +788,11 @@ impl AcpConfigFile {
     pub fn interaction_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.interaction_timeout_ms.unwrap_or(120_000))
     }
+
+    /// Effective resident session idle retirement timeout (defaults to 60s).
+    pub fn idle_retirement(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.idle_retirement_ms.unwrap_or(60_000))
+    }
 }
 
 /// Overrides applied on top of a built-in ACP harness profile.
@@ -813,6 +822,9 @@ pub struct AcpHarnessProfileConfigFile {
     /// Execution mode label owned by the harness for new and continued ACP sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// Optional harness log file path passed through `LaunchRequest.log_file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_file: Option<String>,
     /// `unattended` (default) never waits for an operator. `interactive`
     /// surfaces permission and elicitation prompts through the control plane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -837,6 +849,7 @@ impl AcpHarnessProfileConfigFile {
             && self.model.is_none()
             && self.thinking_level.is_none()
             && self.mode.is_none()
+            && self.log_file.is_none()
             && self.permission_mode.is_none()
             && self.disable_telemetry.is_none()
             && self.dangerously_skip_permissions.is_none()
