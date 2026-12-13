@@ -1289,6 +1289,7 @@ class CaseHarness:
             "POST",
             path,
             body,
+            expected_status=202,
             authenticated=False,
         )
         write_json(self.evidence / f"{label}.json", value)

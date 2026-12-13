@@ -684,10 +684,18 @@ def exercise_reducer_ingress(
     duplicate: bool = False,
     out_of_order: bool = False,
 ) -> dict[str, Any]:
-    webhook_body = {"drill": marker, "surface": "webhook"}
+    webhook_body = {
+        "kind": "webhook_event",
+        "json": {"drill": marker, "surface": "webhook"},
+        "origin": {
+            "kind": "webhook",
+            "source": "scheduler-drill",
+            "event_type": "drill_webhook",
+        },
+    }
     webhook = harness.request(
         "POST",
-        f"/api/webhooks/generic/{harness.agent_id}",
+        harness.agent_path("enqueue"),
         webhook_body,
     )
     write_json(harness.evidence / "reducer-webhook.json", webhook)
@@ -696,7 +704,7 @@ def exercise_reducer_ingress(
             harness.evidence / "reducer-webhook-duplicate.json",
             harness.request(
                 "POST",
-                f"/api/webhooks/generic/{harness.agent_id}",
+                harness.agent_path("enqueue"),
                 webhook_body,
             ),
         )
@@ -901,12 +909,12 @@ def exercise_wait_rearm_race(
         {"drill": marker, "trigger": "duplicate-second"},
     )
     require(
-        first.get("disposition") == "triggered",
-        f"first callback was not a fresh trigger: {first}",
+        first.get("disposition") == "inserted",
+        f"first callback was not committed to inbox: {first}",
     )
     require(
-        duplicate.get("disposition") == "coalesced",
-        f"duplicate callback did not land in the running generation: {duplicate}",
+        duplicate.get("disposition") == "inserted",
+        f"duplicate callback was not committed to inbox: {duplicate}",
     )
     task_waiting = harness.wait_work_item_scheduling_state(
         objective_marker=objective,
@@ -922,12 +930,13 @@ def exercise_wait_rearm_race(
         duplicate_snapshot = harness.runtime_db_snapshot(
             "wait-rearm-duplicate-processed"
         )
+        duplicate_pos = duplicate["position"]
         duplicate_messages = [
             row
             for row in duplicate_snapshot["messages"]
             if row["kind"] == "system_tick"
-            and marker in row.get("payload_json", "")
-            and "duplicate-second" in row.get("payload_json", "")
+            and "inbox_wake_bridge" in row.get("payload_json", "")
+            and f"through position {duplicate_pos}" in row.get("payload_json", "")
         ]
         require(
             len(duplicate_messages) == 1,
@@ -989,8 +998,8 @@ def exercise_wait_rearm_race(
         {"drill": marker, "trigger": "fresh-after-rearm"},
     )
     require(
-        final.get("disposition") == "triggered",
-        f"fresh callback did not trigger the rearmed wait: {final}",
+        final.get("disposition") == "inserted",
+        f"fresh callback was not committed to inbox: {final}",
     )
     harness.wait_work_item(
         objective_marker=objective,
@@ -1112,8 +1121,16 @@ def exercise_wait_triggers(harness: CaseHarness, marker: str) -> None:
     )
     harness.request(
         "POST",
-        f"/api/webhooks/generic/{harness.agent_id}",
-        {"drill": marker, "trigger": "webhook"},
+        harness.agent_path("enqueue"),
+        {
+            "kind": "webhook_event",
+            "json": {"drill": marker, "trigger": "webhook"},
+            "origin": {
+                "kind": "webhook",
+                "source": "scheduler-drill",
+                "event_type": "drill_webhook",
+            },
+        },
     )
     wait_seed_completion(harness, webhook_seed, "webhook")
 

@@ -10,74 +10,11 @@ For setup and verification, use [Connect external events](../guides/connect-exte
 or [Schedule agent work](../guides/schedule-agent-work.md). This page records the
 contracts behind those workflows.
 
-## Callback endpoints
-
-| Method and route | Delivery |
-|---|---|
-| `POST /api/callbacks/wake/:callback_token` | `wake_hint`: wake the agent to inspect external state |
-| `POST /api/callbacks/enqueue/:callback_token` | `enqueue_message`: enqueue external callback content |
-| `POST /api/control/agents/:agent_id/external-triggers/ensure` | Authenticated control operation: return the active default `wake_hint` capability or create one on demand (`created`, `trigger_url`; `Cache-Control: no-store`) |
-| `POST /api/control/agents/:agent_id/external-triggers/revoke` | Authenticated control operation: revoke the active default capability or a specific `external_trigger_id` |
-| `POST /api/control/agents/:agent_id/reset-callback` | Authenticated control operation: revoke the current default capability and issue a replacement (compatibility route for rotation) |
-| `GET /api/control/agents/:agent_id/external-triggers` | Read-only diagnostic list of retained active and revoked triggers plus `callback_base_url_is_loopback` (metadata and `token_fingerprint` only; supports `limit`, `cursor`, and 16-hex `fingerprint`) |
-| `POST /api/control/agents/:agent_id/external-triggers/:external_trigger_id/reveal` | Reveal stored token and `trigger_url` for one active trigger; same control admission as `ensure` (`Cache-Control: no-store`) |
-
-A callback has one delivery mode and one `trigger_url`. The callback token is a
-capability secret resolving to an active trigger and agent. Invalid tokens,
-inactive identities, and delivery-mode mismatches are rejected. A callback's
-accepted delivery does not prove that work completed.
-
-Callbacks accept an optional body. An empty POST is sufficient for a wake.
-For an enqueue notification, JSON can contain a `text` field:
-
-```json
-{ "text": "The recorded CI run changed; inspect its current state." }
-```
-
-Callback payloads remain external evidence. They do not become operator
-instructions because the sender holds the callback URL. The callback routes have
-a 256 KB body limit; use stable source identifiers rather than large log dumps.
-
-`ensure` and `reset-callback` return `ok`, `agent_id`, `external_trigger_id`,
-`trigger_url`, `delivery_mode`, and `status` (`ensure` also includes `created`).
-Treat the returned URL as secret and use it exactly as issued. Do not print it
-into a transcript, paste it into an issue, or store it in source control.
-`revoke` accepts an optional `{"external_trigger_id": "..."}` body and returns
-`ok`, `agent_id`, and `revoked` metadata.
-
-When diagnosing an existing integration, `GET /api/control/agents/:agent_id/external-triggers`
-exposes only trigger metadata and 16-hex token fingerprints. Reading an active
-secret back requires `POST .../reveal` under ordinary control admission; revoked
-triggers return `409 trigger_not_active`, and triggers without a verifiable
-stored token return `409 token_unavailable`.
-
-## Default ingress and revocation
-
-Holon provisions an agent's default `wake_hint` ingress capability on demand
-rather than at agent initialization, and never injects the callback URL into
-model context. Reuse that single agent-scoped capability across ordinary
-integrations rather than creating separate triggers per run or WorkItem.
-
-Manage the default ingress with `holon agent trigger` or the control-plane HTTP
-routes above:
-
-- `holon agent trigger status [--agent ID]`: print redacted metadata (`enabled`, `status`, `external_trigger_id`, `delivery_mode`, `token_fingerprint`, `created_at`, `callback_base_url_is_loopback`) without creating a trigger.
-- `holon agent trigger url [--agent ID]`: retrieve the active default wake URL or create it on demand without rotating it.
-- `holon agent trigger rotate [--agent ID]`: revoke the active default capability and issue a replacement (`holon agent reset-callback` remains available for compatibility).
-- `holon agent trigger revoke [--agent ID] [--id TRIGGER_ID]`: revoke the active default trigger or a specific trigger without issuing a replacement.
-
-`holon agent trigger` defaults to the calling agent in agent subprocess mode.
-Management routes (`ensure`, `revoke`, `reset-callback`, and list) require the
-target agent's `ExternalTrigger` capability even without a caller declaration.
-Stopping an agent revokes its external triggers; do not assume a sender's old
-secret remains valid when the agent is restarted.
-
 ## Inbox webhooks and consumption
 
-Use `ExternalTrigger` callbacks above for stateless `wake_hint` signals with no
-persisted payload buffer. When external senders burst, share a delivery ID, or
-require durable payload storage with quiet-window wake coalescing, use an
-agent's built-in **Inbox webhook** and read/acknowledge entries from its inbox:
+Use an agent's built-in **Inbox webhook** (`POST /api/inbox/webhooks/:webhook_token`)
+for durable external webhook ingestion with deduplication, quiet-window wake
+coalescing, and inbox read/ack consumption:
 
 | Method and route | Contract |
 |---|---|
@@ -91,6 +28,11 @@ agent's built-in **Inbox webhook** and read/acknowledge entries from its inbox:
 | `POST /api/control/agents/:agent_id/inbox/webhooks/rotate` | Rotate the named webhook token and return the new URL (`Cache-Control: no-store`) |
 | `POST /api/control/agents/:agent_id/inbox/webhooks/revoke` | Revoke the named webhook binding |
 
+Manage inbox webhooks with `holon inbox webhook` (`list`, `ensure`, `rotate`,
+`revoke`) or the control-plane HTTP routes above. Returned webhook URLs contain
+capability secrets; never print them into transcripts, paste them into issues,
+or commit them to source control.
+
 Inbox webhook ingress maps standard headers when present:
 
 - **Deduplication ID**: first nonempty value of `Idempotency-Key`, `Webhook-Id`, `X-GitHub-Delivery`, or `X-Request-Id`.
@@ -99,9 +41,32 @@ Inbox webhook ingress maps standard headers when present:
 
 Inbound payloads remain untrusted external evidence and are committed without
 synchronously cold-starting a sleeping agent; the wake bridge schedules wakes
-asynchronously. HTTP ingress enforces a 256 KB body limit (`413
-payload_too_large` on payload overflow) and per-agent unread limits of 10,000
-entries or 64 MiB (`429 inbox_backpressure`).
+asynchronously. HTTP ingress enforces the mounted inbox payload limit (default
+256 KB; `413 payload_too_large` on payload overflow) and per-agent unread limits
+of 10,000 entries or 64 MiB (`429 inbox_backpressure`).
+
+## Deprecated callback compatibility routes
+
+`POST /api/callbacks/wake/:callback_token` is retained as a **deprecated**
+compatibility alias (returns `Deprecation: true` and `202 Accepted`) that routes
+through the Event Inbox ledger and wake bridge. It accepts inbox webhook tokens
+directly and falls back to active legacy `external_triggers` (`wake_hint`) records
+via a compatibility binding. Legacy `POST /api/callbacks/enqueue/:callback_token`
+and `POST /api/webhooks/generic/:agent_id` have been retired.
+
+| Method and route | Status / behavior |
+|---|---|
+| `POST /api/callbacks/wake/:callback_token` | **Deprecated** compatibility alias routed through Event Inbox (`202 Accepted`, `Deprecation: true`); prefer `POST /api/inbox/webhooks/:webhook_token` |
+| `POST /api/control/agents/:agent_id/external-triggers/ensure` | Legacy compatibility control route; prefer `POST /api/control/agents/:agent_id/inbox/webhooks/ensure` |
+| `POST /api/control/agents/:agent_id/external-triggers/revoke` | Legacy compatibility control route; prefer `POST /api/control/agents/:agent_id/inbox/webhooks/revoke` |
+| `POST /api/control/agents/:agent_id/reset-callback` | Legacy compatibility rotation route; prefer `POST /api/control/agents/:agent_id/inbox/webhooks/rotate` |
+| `GET /api/control/agents/:agent_id/external-triggers` | Read-only diagnostic list of retained active and revoked legacy triggers (`token_fingerprint` only; supports `limit`, `cursor`, and 16-hex `fingerprint`) |
+| `POST /api/control/agents/:agent_id/external-triggers/:external_trigger_id/reveal` | Reveal stored token and `trigger_url` for one active legacy trigger (`Cache-Control: no-store`; `409 trigger_not_active` or `409 token_unavailable`) |
+
+The CLI commands `holon agent trigger` (`status`, `url`, `rotate`, `revoke`) and
+`holon agent reset-callback` are **deprecated** and emit a stderr warning; use
+`holon inbox webhook` for all new integrations. Stopping an agent still revokes
+its legacy external triggers.
 
 ### MCP event subscriptions
 

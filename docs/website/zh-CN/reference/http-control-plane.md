@@ -57,10 +57,9 @@ Holon 把认证、消息来源、信任级别、优先级和权威当作彼此�
 | 入口类别 | 路由 | 认证边界 | 来源/信任/权威 | 优先级 | 支持的状态 |
 |---------------|--------|---------------|------------------------|----------|-------------------|
 | 公共 enqueue | `POST /api/enqueue`、`POST /api/agents/:id/enqueue` | bearer 模式下用 Bearer token；local 模式下用本地进程边界。 | 调用方只能提供 channel 或 webhook 来源。调用方提供的 `trust` 会被拒绝。channel 来源成为不可信的外部证据；webhook 来源成为集成信号。`system_tick`、`callback_event` 等运行时自有类型会被拒绝。 | `next`、`normal` 或 `background`；`interject` 会被拒绝。 | 面向非 operator 证据的候选稳定外部入口。 |
-| 回调能力 | `POST /api/callbacks/wake/:callback_token`、`POST /api/callbacks/enqueue/:callback_token` | URL 路径中的 capability token 解析为一个活跃的外部触发器并匹配投递模式。不要记录、重复或发布完整的回调 URL。 | 投递作为外部触发器能力和集成信号被接纳。wake 回调会入队运行时自有的检查 tick；回调 payload 文本是供 agent 检查的不可信证据。 | 由投递模式在运行时选择；调用方不选择队列优先级。 | 面向需要唤醒或通知 agent 的持久外部系统的能力接口。 |
+| 收件箱 Webhook 能力 | `POST /api/inbox/webhooks/:webhook_token`（以及已废弃兼容别名 `POST /api/callbacks/wake/:callback_token`） | URL 路径中的 capability token 解析为活跃的收件箱 Webhook（或兼容别名下的活跃旧版 `wake_hint` 外部触发器）。不要记录、重复或发布完整的 Webhook URL。 | 投递作为集成信号提交至 Agent 的 Event Inbox，并由 `inbox_wake_bridge` 异步调度唤醒；载荷始终属于供 agent 检查的不可信外部证据。 | 调用方不选择队列优先级。 | 面向需要投递 Webhook 事件或唤醒 agent 的持久外部系统的能力接口。 |
 | Operator 传输绑定 | `POST /api/control/agents/:id/operator-bindings` | 控制平面认证。投递凭据存储在绑定上，并从审计事件中脱敏。 | 创建或更新绑定，该绑定随后授权远程 operator 入口。 | 不适用。 | 实验性的 operator 适配器设置接口。 |
 | Operator 传输入口 | `POST /api/control/agents/:id/operator-ingress` | 控制平面认证，外加活跃绑定、匹配的目标 agent、匹配的 operator 参与者，以及（在提供时）匹配的 provider。 | 入队一条 `trusted_operator` 的 `operator_prompt`，带有 `operator_instruction` 权威和远程 operator 传输元数据。 | 始终为 `interject`。 | 实验性的已认证 operator 适配器入口。 |
-| 通用 webhook 兼容 | `POST /api/webhooks/generic/:agent_id` | bearer 模式下用 Bearer token；local 模式下用本地进程边界。 | 把 JSON payload 转换为一个来源为 `generic_webhook` 的可信集成 webhook 事件。调用方无法通过该路由设置来源、信任或优先级。 | 始终为 `normal`。 | 内部/调试兼容路由；新外部集成应优先使用公共 enqueue 或专用的能力回调。 |
 
 ## 端点参考
 
@@ -361,14 +360,6 @@ SSE 流之前，路由返回 `404`，带 `code: cursor_not_found` 以及
 ```
 
 **`POST /api/enqueue`**（路径中无 agent）— 入队到默认 agent。
-
-**`POST /api/webhooks/generic/:agent_id`** — 通用 webhook 兼容
-
-接受一个 JSON payload 并将其转换为来源为 `generic_webhook` 的
-`webhook_event`。该路由保留用于本地/调试兼容和简单的可信集成测试。启用 bearer 模式时
-它要求 bearer token，但与公共 enqueue 不同，它不允许调用方提供显式的
-origin/trust/priority 字段。新集成通常应使用公共 enqueue 承载外部证据，或在集成
-需要密钥 URL 时使用回调能力。
 
 ### 控制平面（已认证）
 
@@ -1216,18 +1207,17 @@ ID，单独传入其他 `providers.<id>.*` 键仍会失败。
 
 ### Webhook 与回调
 
-**`POST /api/webhooks/generic/:agent_id`** — 通用 webhook
+**`POST /api/inbox/webhooks/:webhook_token`** — 收件箱 Webhook 入口
 
-接受任意 JSON payload，并将其作为 `WebhookEvent` 消息入队到指定 agent。
-适用于 GitHub webhook、CI 通知和外部服务集成。
+接受来自已配置收件箱 Webhook 绑定的任意请求载荷，写入目标 Agent 的 Event Inbox
+（`202 Accepted`）并经由 `inbox_wake_bridge` 异步调度唤醒。执行已挂载的收件箱载荷上限（默认 256 KB）。
 
-**`POST /api/callbacks/enqueue/:callback_token`** — 回调 enqueue
+**`POST /api/callbacks/wake/:callback_token`** — 回调 wake（已废弃兼容别名）
 
-接收来自已注册回调 URL 的 enqueue 回调。请求体上限：256 KB。
-
-**`POST /api/callbacks/wake/:callback_token`** — 回调 wake
-
-接收来自已注册回调 URL 的 wake 回调。
+已废弃的兼容别名（返回 `Deprecation: true` 与 `202 Accepted`），统一经由 Event Inbox 投递：
+直接接受收件箱 Webhook token，或回退解析活跃的旧版 `wake_hint` 外部触发器。新集成请改用
+`POST /api/inbox/webhooks/:webhook_token`。旧版 `POST /api/webhooks/generic/:agent_id`
+与 `POST /api/callbacks/enqueue/:callback_token` 已下线移除。
 
 ## 消息结构
 
@@ -1324,8 +1314,8 @@ curl -X POST http://127.0.0.1:7878/api/control/agents/main/prompt \
   -H "Content-Type: application/json" \
   -d '{"text": "Run cargo check"}'
 
-# 通过 webhook 入队（公共）
-curl -X POST http://127.0.0.1:7878/api/webhooks/generic/main \
+# 通过已配置的收件箱 webhook 投递事件
+curl -X POST "http://127.0.0.1:7878/api/inbox/webhooks/$WEBHOOK_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"event": "ci-complete", "status": "success"}'
 

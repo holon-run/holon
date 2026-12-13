@@ -46,17 +46,16 @@ the API long term.
 | Unix socket client fallback | `LocalClient` tries the configured Unix socket first when present, then falls back to HTTP. | Candidate stable for local clients; not documented as a general remote API |
 | Bearer auth | When `require_control_token` is true, read routes and `/api/control/*` routes require `Authorization: Bearer <token>`. | Candidate stable |
 | Local mode | When no control token is required, the server trusts the local process boundary. | Candidate stable, but should be tied to explicit deployment guidance |
-| Callback capability tokens | `/api/callbacks/*/:callback_token` routes authenticate by resolving the token to an external trigger record. | Capability |
+| Webhook / callback capability tokens | `/api/inbox/webhooks/:webhook_token` (and deprecated alias `/api/callbacks/wake/:callback_token`) authenticate by resolving the capability token in `inbox.db` (or legacy `external_triggers` for the alias). | Capability |
 
 ### Ingress trust/auth boundaries
 
 | Ingress class | Routes | Auth boundary | Runtime provenance | Priority policy | Stability |
 |---------------|--------|---------------|--------------------|-----------------|-----------|
 | Public enqueue | `/api/enqueue`, `/api/agents/:agent_id/enqueue` | Bearer token in bearer mode; local process boundary in local mode. | Accepts only channel or webhook origins. Caller-provided `trust` is rejected. Channel origins become untrusted external evidence; webhook origins become integration signals. Runtime-owned message kinds are rejected. | Allows `next`, `normal`, and `background`; rejects `interject`. | Candidate stable |
-| Callback capability | `/api/callbacks/wake/:callback_token`, `/api/callbacks/enqueue/:callback_token` | Capability token in path must resolve to an active external trigger and match the route delivery mode. Full callback URLs are secrets. | Admitted as an external-trigger capability and integration signal. Wake mode emits a runtime-owned inspection tick rather than trusting the payload as an operator instruction. | Caller does not choose queue priority. | Capability |
+| Inbox webhook capability | `/api/inbox/webhooks/:webhook_token` (and deprecated alias `/api/callbacks/wake/:callback_token`) | Capability token in path must resolve to an active inbox webhook (or legacy active `wake_hint` external trigger on the alias). Full webhook URLs are secrets. | Commits to the agent's Event Inbox as an integration signal and schedules wake delivery asynchronously via `inbox_wake_bridge`. Payloads remain untrusted external evidence. | Caller does not choose queue priority. | Capability |
 | Operator transport binding | `/api/control/agents/:agent_id/operator-bindings` | Control auth. Delivery bearer token is validated on input and redacted in audit events. | Records the binding used by remote operator ingress and delivery callbacks. | N/A. | Experimental |
 | Operator transport ingress | `/api/control/agents/:agent_id/operator-ingress` | Control auth plus active binding, matching agent, matching actor, and matching provider when supplied. | Enqueues a trusted operator prompt with `operator_instruction` authority and remote-operator transport metadata. | Always `interject`. | Experimental |
-| Generic webhook compatibility | `/api/webhooks/generic/:agent_id` | Bearer token in bearer mode; local process boundary in local mode. | Converts the JSON payload into a trusted-integration webhook event from `generic_webhook`; route ignores caller-supplied provenance because the whole body is the payload. | Always `normal`. | Internal/debug |
 
 ### Common JSON and response behavior
 
@@ -238,7 +237,6 @@ Breaking migration from the removed projection contract:
 |--------|------|--------|------------------|-----------|-------|
 | `POST` | `/api/enqueue` | `EnqueueRequest`; auth header when bearer mode is active. | `{ ok, agent_id, message_id }` | Candidate stable | Enqueues to the default agent. |
 | `POST` | `/api/agents/:agent_id/enqueue` | Path `agent_id`; `EnqueueRequest`; auth header when bearer mode is active. | `{ ok, agent_id, message_id }` | Candidate stable | Public callers may not set `trust` or `interject` priority. |
-| `POST` | `/api/webhooks/generic/:agent_id` | Path `agent_id`; JSON payload; auth header when bearer mode is active. | `{ ok, agent_id, message_id }` | Internal/debug | Compatibility/debug route that converts the payload into a trusted integration webhook event. Prefer public enqueue or callback capabilities for new integrations. |
 
 `EnqueueRequest` fields:
 
@@ -347,14 +345,14 @@ Skill management separates library operations from agent enablement:
 | `POST` | `/api/control/agents/:agent_id/skills/install` | `{ kind }` | `{ ok, agent_id, skill_name }` | Deprecated | Compatibility alias for add/enable. |
 | `POST` | `/api/control/agents/:agent_id/skills/uninstall` | `{ name }` | `{ ok, agent_id, skill_name }` | Deprecated | Compatibility alias for remove/disable. |
 
-### Callback capability ingress
+### Webhook & deprecated callback capability ingress
 
 | Method | Path | Inputs | Success response | Stability | Notes |
 |--------|------|--------|------------------|-----------|-------|
-| `POST` | `/api/callbacks/enqueue/:callback_token` | Capability token in path; arbitrary body; `Content-Type` guides body decoding. | `{ ok, ...CallbackDeliveryResult }` | Capability | Token must resolve to an active external trigger with enqueue delivery mode. |
-| `POST` | `/api/callbacks/wake/:callback_token` | Capability token in path; arbitrary body; `Content-Type` guides body decoding. | `{ ok, ...CallbackDeliveryResult }` | Capability | Token must resolve to an active external trigger with wake delivery mode. |
-| `GET` | `/api/control/agents/:agent_id/external-triggers` | Path `agent_id`; query `limit?`, `cursor?`, `fingerprint?`; control-plane auth. | `{ items, next_cursor? }` | Experimental | Diagnostic list of retained active and revoked triggers with 16-hex `token_fingerprint`; omits tokens and callback URLs. |
-| `POST` | `/api/control/agents/:agent_id/external-triggers/:external_trigger_id/reveal` | Path `agent_id`, `external_trigger_id`; ordinary control admission as for `ensure`. | `{ external_trigger_id, delivery_mode, token, trigger_url }` | Experimental | Returns `Cache-Control: no-store`. Returns `409 trigger_not_active` or `409 token_unavailable` when unavailable. |
+| `POST` | `/api/inbox/webhooks/:webhook_token` | Capability token in path; arbitrary body; optional standard webhook/dedup headers. | `202 Accepted` `{ ok, binding_id, disposition, entry_id?, position? }` | Capability | Primary webhook ingress backed by Event Inbox (`inbox.db`) and `inbox_wake_bridge`. |
+| `POST` | `/api/callbacks/wake/:callback_token` | Capability token in path; arbitrary body. | `202 Accepted` (`Deprecation: true`) `{ ok, binding_id, disposition, entry_id?, position? }` | Deprecated | Compatibility alias routed through Event Inbox; accepts inbox webhook tokens directly or falls back to active legacy `wake_hint` external triggers. |
+| `GET` | `/api/control/agents/:agent_id/external-triggers` | Path `agent_id`; query `limit?`, `cursor?`, `fingerprint?`; control-plane auth. | `{ items, next_cursor? }` | Deprecated | Diagnostic list of retained active and revoked legacy triggers with 16-hex `token_fingerprint`; omits tokens and callback URLs. Prefer `/api/control/agents/:agent_id/inbox/webhooks`. |
+| `POST` | `/api/control/agents/:agent_id/external-triggers/:external_trigger_id/reveal` | Path `agent_id`, `external_trigger_id`; ordinary control admission as for `ensure`. | `{ external_trigger_id, delivery_mode, token, trigger_url }` | Deprecated | Returns `Cache-Control: no-store`. Returns `409 trigger_not_active` or `409 token_unavailable` when unavailable. |
 
 Body decoding rules:
 
