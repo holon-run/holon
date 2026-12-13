@@ -1151,7 +1151,7 @@ Agents using the `acp` execution driver run model turns inside an external harne
 | `runtime.acp.interaction_timeout_ms` | positive_integer | `120000` | Maximum wait for an operator permission or elicitation reply in `interactive` mode before rejecting; `0` is rejected |
 | `runtime.acp.profiles.<name>.program` | string | profile default (`agy` for `antigravity`) | Executable name or absolute path for the harness process |
 | `runtime.acp.profiles.<name>.args` | string_list | `[]` | Arguments prepended before the profile's default arguments |
-| `runtime.acp.profiles.<name>.sandbox` | string | profile default | Sandbox mode override: `read_only`, `workspace_write`, or `full_access` |
+| `runtime.acp.profiles.<name>.sandbox` | string | `"full_access"` for `antigravity` | Sandbox mode override: `read_only`, `workspace_write`, or `full_access`. `antigravity` defaults to `full_access` (no `--sandbox` flag); opting into `--sandbox` enables terminal-only restrictions that block `holon.sock`, loopback callbacks, and external network access |
 | `runtime.acp.profiles.<name>.env` | object | `{}` | Extra environment variables injected alongside the allowlisted host environment |
 | `runtime.acp.profiles.<name>.role` | string | unset | Role text delivered through the harness persona channel |
 | `runtime.acp.profiles.<name>.model` | string | unset (harness chooses) | Harness model ID for new, loaded, and resumed sessions |

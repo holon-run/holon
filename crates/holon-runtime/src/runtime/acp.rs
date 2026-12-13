@@ -1820,7 +1820,7 @@ fn resolve_profile(
 
     let sandbox = match overrides.and_then(|profile| profile.sandbox.clone()) {
         Some(value) => parse_sandbox_mode(&value)?,
-        None => default_sandbox_mode(execution),
+        None => default_sandbox_mode(&binding.profile, execution),
     };
 
     let mut env = spec.filter_env(&current_process_env());
@@ -1870,7 +1870,15 @@ fn resolve_profile(
 }
 
 /// The sandbox mode implied by the bound execution scope.
-fn default_sandbox_mode(execution: &EffectiveExecution) -> SandboxMode {
+///
+/// Antigravity's `--sandbox` only restricts terminal commands and blocks
+/// Holon's local control socket (`holon.sock`) and loopback callbacks, so
+/// `antigravity` defaults to `FullAccess` and keeps `--sandbox` opt-in via
+/// `runtime.acp.profiles.antigravity.sandbox`.
+fn default_sandbox_mode(profile_name: &str, execution: &EffectiveExecution) -> SandboxMode {
+    if profile_name == holon_acp::antigravity::NAME {
+        return SandboxMode::FullAccess;
+    }
     match execution.workspace.access_mode() {
         Some(crate::system::WorkspaceAccessMode::SharedRead) => SandboxMode::ReadOnly,
         Some(crate::system::WorkspaceAccessMode::ExclusiveWrite) => SandboxMode::WorkspaceWrite,
@@ -2300,6 +2308,7 @@ pub(crate) struct AcpResidentSession {
     bound_thinking_level: Option<holon_acp::harness::ThinkingLevel>,
     bound_mode: Option<String>,
     prompt_capabilities: holon_acp::protocol::PromptCapabilities,
+    bound_sandbox: SandboxMode,
     model_info: holon_acp::SessionInfo,
     accepted_model: Option<String>,
     model_attempt: Option<super::acp_model::ModelAttempt>,
@@ -2737,6 +2746,7 @@ impl super::RuntimeHandle {
                     == profile.dangerously_skip_permissions
                 && resident.bound_thinking_level == profile.session_options.thinking_level
                 && resident.bound_mode == profile.session_options.mode
+                && resident.bound_sandbox == profile.sandbox
                 && acp_resident_is_alive(&resident).await
             {
                 #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -3017,6 +3027,7 @@ impl super::RuntimeHandle {
         let bound_thinking_level = profile.session_options.thinking_level;
         let bound_mode = profile.session_options.mode.clone();
         let prompt_capabilities = handshake.agent_capabilities.prompt_capabilities.clone();
+        let bound_sandbox = profile.sandbox;
         Ok(AcpSessionAcquire {
             session: AcpResidentSession {
                 client,
@@ -3035,6 +3046,7 @@ impl super::RuntimeHandle {
                 bound_thinking_level,
                 bound_mode,
                 prompt_capabilities,
+                bound_sandbox,
                 model_info: session,
                 accepted_model: None,
                 model_attempt: None,
@@ -5003,12 +5015,52 @@ mod acp_driver_tests {
 
         let (request, _env) = launch_request(&profile, &exec).expect("launch request");
         let launch = profile.spec.build_launch(&request);
+        assert_eq!(profile.sandbox, SandboxMode::FullAccess);
+        assert!(!launch.args.iter().any(|arg| arg == "--sandbox"));
         assert!(launch.args.iter().any(|arg| arg == "--disable-telemetry"));
         assert!(launch
             .args
             .iter()
             .any(|arg| arg == "--dangerously-skip-permissions"));
         ensure_permission_gate_preserved(&launch, &profile).expect("declared bypass is admitted");
+    }
+
+    #[test]
+    fn antigravity_sandbox_defaults_to_full_access_and_remains_opt_in() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for writable in [false, true] {
+            let exec = execution(dir.path(), writable);
+            let profile = resolve_profile(
+                &crate::config::AcpConfigFile::default(),
+                &antigravity_binding(),
+                &exec,
+            )
+            .expect("profile");
+            assert_eq!(profile.sandbox, SandboxMode::FullAccess);
+            let (request, _env) = launch_request(&profile, &exec).expect("launch request");
+            let launch = profile.spec.build_launch(&request);
+            assert!(
+                !launch.args.iter().any(|arg| arg == "--sandbox"),
+                "writable={writable} should not pass --sandbox by default"
+            );
+        }
+
+        for mode in ["workspace_write", "read_only"] {
+            let exec = execution(dir.path(), true);
+            let mut overrides = crate::config::AcpHarnessProfileConfigFile::default();
+            overrides.sandbox = Some(mode.into());
+            let mut config = crate::config::AcpConfigFile::default();
+            config
+                .profiles
+                .insert(holon_acp::antigravity::NAME.into(), overrides);
+            let profile = resolve_profile(&config, &antigravity_binding(), &exec).expect("profile");
+            let (request, _env) = launch_request(&profile, &exec).expect("launch request");
+            let launch = profile.spec.build_launch(&request);
+            assert!(
+                launch.args.iter().any(|arg| arg == "--sandbox"),
+                "explicit sandbox={mode} should opt in to --sandbox"
+            );
+        }
     }
 
     #[test]
@@ -5449,6 +5501,49 @@ mod acp_driver_tests {
             peer.handshakes(),
             2,
             "a switched launch decision must not reuse the old process"
+        );
+        assert_eq!(peer.method_count("session/resume"), 1);
+        assert_eq!(peer.prompts()[1].0, persisted.resume_session_id);
+    }
+
+    #[tokio::test]
+    async fn hot_config_reload_switching_sandbox_rebuilds_resident_and_resumes() {
+        let (_home, _workspace, runtime) = acp_continuity_runtime();
+        let peer = install_test_peer(
+            &runtime,
+            TestPeerConfig {
+                supports_resume: true,
+                supports_load: false,
+                resume_missing: false,
+                prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
+            },
+        )
+        .await;
+        let root = tempdir().unwrap();
+        let exec = execution(root.path(), true);
+
+        turn(&runtime, &exec, "first request").await;
+        let persisted = runtime
+            .agent_state()
+            .await
+            .unwrap()
+            .acp_session_state
+            .expect("session state is persisted");
+
+        let mut overrides = crate::config::AcpHarnessProfileConfigFile::default();
+        overrides.sandbox = Some("workspace_write".into());
+        let mut config = crate::config::AcpConfigFile::default();
+        config
+            .profiles
+            .insert(holon_acp::antigravity::NAME.into(), overrides);
+        runtime.set_acp_config_for_test(config);
+        turn(&runtime, &exec, "second request").await;
+
+        assert_eq!(
+            peer.handshakes(),
+            2,
+            "switching sandbox config must rebuild the resident process"
         );
         assert_eq!(peer.method_count("session/resume"), 1);
         assert_eq!(peer.prompts()[1].0, persisted.resume_session_id);
