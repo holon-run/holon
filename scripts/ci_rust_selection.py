@@ -11,14 +11,15 @@ from collections import defaultdict
 from pathlib import Path, PurePosixPath
 
 if __package__:
-    from .ci_test_shards import LIB_COMPILE_GROUPS, LIB_GROUPS, LIB_SHARDS, lib_compile_group
+    from . import ci_test_shards as test_shards
 else:
-    from ci_test_shards import LIB_COMPILE_GROUPS, LIB_GROUPS, LIB_SHARDS, lib_compile_group
+    import ci_test_shards as test_shards
 
 ROOT = Path(__file__).resolve().parent.parent
-# Root Rust jobs check local-onnx through its feature and run the runtime
-# tests through the memory-bounded library shards.
-SKIP_STANDALONE = {"decision-local-onnx", "holon-runtime"}
+SKIP_STANDALONE = test_shards.LIB_TEST_EXCLUDED_CRATES
+LIB_SHARDS = test_shards.LIB_SHARDS
+LIB_COMPILE_GROUPS = test_shards.LIB_COMPILE_GROUPS
+LIB_GROUPS = test_shards.LIB_GROUPS
 RUST_TEST_SHARDS = ("lib-a", "lib-b", "crates", "control", "cli", "misc")
 
 
@@ -182,8 +183,10 @@ def plan_outputs(paths, manifests, dependency_graph):
         shards = sorted({owners[group] for group in runtime_groups})
     else:
         root, crates, tests_only = select(paths, manifests, dependency_graph)
-        runtime_groups = list(LIB_GROUPS)
-        shards = list(RUST_TEST_SHARDS)
+        runtime_groups = list(LIB_GROUPS) if root else []
+        shards = list(RUST_TEST_SHARDS) if root else ["crates"]
+        if root and crates == []:
+            shards.remove("crates")
 
     return {
         "root": root,
@@ -245,7 +248,7 @@ def runtime_tiers(paths, outputs):
             # Nested test files may lack their own cfg. This can only promote
             # an already selected group to full, never drop other groups.
             module = PurePosixPath(relative).with_suffix("")
-            affected.add(runtime_test_group(file) or lib_compile_group("::".join(module.parts)))
+            affected.add(runtime_test_group(file) or test_shards.lib_compile_group("::".join(module.parts)))
         for prefix, owners in RUNTIME_FULL_GROUPS.items():
             if relative.startswith(prefix):
                 affected.update(owners)
@@ -338,17 +341,14 @@ def plan(base):
 
 def crate_command(mode, name, manifest):
     args = ["cargo", mode, "--manifest-path", str(manifest.relative_to(ROOT)), "--locked"]
-    if name == "holon-domain":
-        args.extend(["--features", "error-sanitization"])
+    args.extend(test_shards.CRATE_FEATURES.get(name, ()))
     return args
 
 
 def run_crates(command):
-    manifests = crate_manifests()
-    selected = json.loads(os.environ.get("RUST_CRATE_SELECTION") or "null")
-    names = sorted(set(manifests) - SKIP_STANDALONE) if selected is None else selected
-    for name in names:
-        subprocess.run(crate_command(command, name, manifests[name]), check=True, cwd=ROOT)
+    env = test_shards.lib_environment()
+    for name, manifest in test_shards.selected_crates():
+        subprocess.run(crate_command(command, name, manifest), check=True, cwd=ROOT, env=env)
 
 
 def local_crate_names(manifests, crate_filter):

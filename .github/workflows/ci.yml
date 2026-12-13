@@ -1067,7 +1067,7 @@ jobs:
     # Compile under the 16 GB runner budget; see docs/implementation-decisions/ci-rust-memory-budget.md.
     name: Rust build
     needs: changes
-    if: needs.changes.outputs.full_sweep == 'true' || (needs.changes.outputs.rust == 'true' && needs.changes.outputs.runtime_tests_only != 'true')
+    if: needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true' || (github.event_name == 'push' && needs.changes.outputs.rust == 'true' && needs.changes.outputs.runtime_tests_only != 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -1088,23 +1088,28 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Restore Rust build cache
+        id: rust-cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           prefix-key: v1-rust
           key: ci-rust
           env-vars: RUSTFLAGS
           cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
+
+      - name: Report Rust cache match
+        run: echo "Rust cache exact match = ${{ steps.rust-cache.outputs.cache-hit }}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build all targets, including benchmarks
-        if: needs.changes.outputs.full_sweep == 'true' || (needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.cli_only != 'true')
+        if: needs.changes.outputs.full_sweep == 'true' || (github.event_name == 'push' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.cli_only != 'true')
         run: make build
         env:
-          # The lib-a job compiles and runs c on full PR, scheduled, and manual runs.
+          # Scheduled and manual runs already compile c in lib-a.
           SKIP_RUNTIME_LIBTEST_BUILD: ${{ github.event_name != 'push' && '1' || '0' }}
 
       - name: Build application binaries
-        if: needs.changes.outputs.cli_only == 'true'
+        # PR test jobs already link the test targets. Still type-check all targets below.
+        if: needs.changes.outputs.cli_only == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true')
         run: cargo build --locked --bins
 
       # No CI job runs the default complete test crate; keep that selector
@@ -1127,18 +1132,18 @@ jobs:
         if: needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true'
         run: cargo check --locked --features recovery-acceptance
 
-      - name: Check or test independent Rust crates
+      - name: Check independent Rust crates
+        if: github.event_name == 'push'
         env:
-          CRATE_COMMAND: ${{ github.event_name == 'push' && 'check' || 'test' }}
           RUST_CRATE_SELECTION: ${{ needs.changes.outputs.rust_crates }}
-        run: python3 scripts/ci_rust_selection.py run "$CRATE_COMMAND"
+        run: python3 scripts/ci_rust_selection.py run check
 
   rust-test:
 
     # Compile under the 16 GB runner budget; see docs/implementation-decisions/ci-rust-memory-budget.md.
     name: Rust Test (${{ matrix.shard }})
     needs: changes
-    if: needs.changes.outputs.runtime_tests_only == 'true' || (github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true'))
+    if: needs.changes.outputs.runtime_tests_only == 'true' || (github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true' || (needs.changes.outputs.rust == 'true' && needs.changes.outputs.rust_crates != '[]')))
     runs-on: ubuntu-latest
     # Temporarily allow lib-a to finish the full sweep (see #4944).
     timeout-minutes: ${{ matrix.shard == 'lib-a' && 75 || 60 }}
@@ -1171,13 +1176,20 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Restore test shard build cache
+        id: rust-cache
+        env:
+          # Standalone lockfiles are outside the root Cargo workspace.
+          CI_CRATE_INPUTS: ${{ matrix.shard == 'crates' && hashFiles('crates/*/Cargo.lock', 'crates/*/Cargo.toml') || '' }}
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           prefix-key: v1-rust
-          key: ci-rust
-          env-vars: RUSTFLAGS
+          # The action hashes CARGO_* (including codegen units). Separate
+          # standalone manifests from root targets with a different dependency graph.
+          shared-key: ${{ matrix.shard == 'crates' && 'ci-independent' || 'ci-rust-rust-test' }}
+          env-vars: RUSTFLAGS CI_CRATE_INPUTS
           cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          # One scheduled writer per cache family. lib-b also builds the application.
+          save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' && contains(fromJSON('["lib-b","misc","crates"]'), matrix.shard) }}
 
       - name: Set up Node.js for App SDK tests
         if: matrix.shard == 'misc'
@@ -1190,6 +1202,9 @@ jobs:
         run: make app-sdk
 
       - name: Run test shard
+        env:
+          # Scope selection to this step so the RUST_* cache fingerprint stays stable.
+          RUST_CRATE_SELECTION: ${{ matrix.shard == 'crates' && needs.changes.outputs.rust_crates || '' }}
         run: |
           set -o pipefail
           mkdir -p target/ci-timing
@@ -1203,6 +1218,7 @@ jobs:
           set -euo pipefail
           python3 scripts/ci_timing.py parse-test-log \
             --input target/ci-timing/rust-test.log \
+            --shard "${{ matrix.shard }}" --cache-hit "${{ steps.rust-cache.outputs.cache-hit }}" \
             --output target/ci-timing/rust-test-targets.json
 
       - name: Upload Rust test timing
@@ -1241,13 +1257,18 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Restore concurrent test build cache
+        id: rust-cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           prefix-key: v1-rust
-          key: ci-concurrent
+          shared-key: ci-rust-rust-test
           env-vars: RUSTFLAGS
           cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          # Same profile as misc, which writes the cache on schedule.
+          save-if: false
+
+      - name: Report Rust cache match
+        run: echo "Rust cache exact match = ${{ steps.rust-cache.outputs.cache-hit }}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Test concurrent runtime lifecycles
         run: make test-concurrent
@@ -1595,8 +1616,7 @@ jobs:
             --history-dir target/ci-timing/history \
             --rust-test-targets target/ci-timing/*/rust-test-targets.json \
             --output target/ci-timing/summary.json \
-            --summary "${GITHUB_STEP_SUMMARY}" \
-            --cache-status not-configured
+            --summary "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload CI timing
         if: always()

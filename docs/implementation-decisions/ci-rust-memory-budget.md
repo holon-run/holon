@@ -123,3 +123,23 @@ Source-level candidates:
 
 See the current group assignments and how CI measures them in
 [Compile-time library test groups](lib-test-compile-shards.md).
+
+## Cache reuse and measurement
+
+The test jobs keep the same build job count, debugging assertions and
+codegen budgets. The pinned Rust cache action hashes Cargo profile settings.
+The scheduled main run has one writer per test profile and dependency set.
+
+- `lib-b` populates the 16-unit library cache for both runtime jobs and the
+  read-only Beta runtime checks.
+- `misc` populates the single-unit root test cache for the integration shards
+  and Rust Concurrent.
+- `crates` populates its own dependency cache. Its key also tracks the
+  independent manifests and lockfiles. The per-PR selection is passed only
+  to the test command so it cannot change the cache fingerprint.
+
+PRs only read these caches. Rust build can save on main pushes and scheduled
+main runs. CI Timing displays the exact cache matches reported by test jobs
+and separates Cargo's reported build times from libtest execution. A fallback
+restore is not an exact match. These measurements exclude queueing and
+cannot establish a memory reduction.

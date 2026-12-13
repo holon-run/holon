@@ -43,11 +43,12 @@ The application library and binary unit tests run together after groups `b`
 and `d` in `lib-b`. One Cargo invocation shares their dependency build and
 uses the complete application test targets. CI logs its elapsed time and peak RSS.
 
-The two library test jobs compile and run all five groups. In full PR,
-scheduled, and manual runs, `rust-build` relies on `lib-a` to compile group
-`c`. On main pushes with the all-target build, `rust-build` compiles
-`c` itself. The full build also checks the explicit `all` selector with
+The two library test jobs own all five groups. Root PR builds link the
+application binaries and let test jobs link their own test targets.
+PRs with the full root scope also check the explicit `all` selector with
 `cargo check --locked --all-targets` in both crates under `-D warnings`.
+Main pushes keep the staged all-target build including group `c`. Scheduled
+and manual runs use the same build with `lib-a` covering group `c`.
 
 `make build` first compiles the production library, then the selected libtest
 from `holon-runtime` without running it, and then compiles the application

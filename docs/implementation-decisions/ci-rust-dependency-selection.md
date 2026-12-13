@@ -20,9 +20,10 @@ manual runs also use the full set.
   `lib-a`/`lib-b` compile shards. An isolated crate test change skips the
   root suite, daemon-based Web and automatic scheduler gates, and shared SDK
   job. Explicit E2E labels still work.
-- PRs test selected standalone crates. Pushes check them. Domain still
-  enables `error-sanitization`, and the ONNX crate remains covered by
-  the root feature check.
+- PRs test selected standalone crates once in the [crates shard](ci-crate-lib-test-shard.md).
+  Pushes check them. Both use the shared root target directory. Domain
+  enables `error-sanitization`. The ONNX crate runs its default tests and
+  the root feature check covers the optional integration.
 
 Changes confined to `src/cli.rs`, `src/tail.rs`, and their Rust submodules
 build and check the application. The `lib-b` job runs the application

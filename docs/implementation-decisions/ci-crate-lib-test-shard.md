@@ -1,35 +1,31 @@
-# CI: independent crate lib tests live in the `crates` Rust Test shard
+# Independent Rust tests have one CI owner
 
-## Choice
+The `crates` Rust Test job runs one locked `cargo test` per selected manifest.
+It covers library tests, integration targets and doctests with a shared root
+`target/` directory. Failures are reported after trying the remaining packages.
+`holon-domain` enables `error-sanitization` and `decision-local-onnx` uses its
+default features. The root build separately checks the `local-onnx` feature.
 
-`scripts/ci_test_shards.py` gained a `crates` Rust Test shard that runs
-`cargo test --manifest-path <m> --locked --lib` once per
-`crates/*/Cargo.toml`, enumerated by glob at run time with `CARGO_TARGET_DIR`
-pointed at the shared root `target/` directory. `holon-runtime` is the only
-exclusion because the lib-a/lib-b compile groups already own its library
-tests. `holon-domain` keeps the `error-sanitization` feature flag that
-`ci_rust_selection.crate_command` also applies.
+The [dependency selector](ci-rust-dependency-selection.md) supplies the PR
+selection. A change confined to an independent crate's tests runs the
+`crates` shard alone within the Rust Test matrix. A root-only change can
+omit that shard. Pushes check selected packages in Rust build. Shared inputs,
+missing comparisons, scheduled sweeps and manual sweeps use all independent
+packages. A missing or null selection means all, an empty array means none,
+and an unknown name fails the job.
 
-## Reason
+The shard discovers `crates/*/Cargo.toml` because the packages have their own
+manifests and lockfiles outside a Cargo workspace. Its coverage check still
+requires a library target and excludes only `holon-runtime`, whose tests
+belong to the memory-bounded `lib-a` and `lib-b` jobs. New manifests trigger
+full validation.
 
-Independent crates are standalone packages — path dependencies of the root
-package, not workspace members — so the root-level `cargo metadata` behind
-the shard script's target enumeration cannot see them. Before this shard,
-crate lib unit tests only ran through the path-selection job
-(`ci_rust_selection.py run test`) on non-push events, which meant a
-regression was missed whenever the changed paths did not select that crate,
-and main pushes ran no crate lib tests at all (#4882).
+Previously the `crates` shard ran every independent library while Rust build
+also tested selected packages in separate target directories. That compiled
+common dependencies repeatedly and duplicated library execution. Moving the
+complete package command preserves the selected integration and documentation
+checks without repeating unit tests.
 
-## Preserved boundary
-
-- Coverage is complete by construction: a newly added crate is picked up by
-  the glob without registration. `validation_problems` pins the exclusion
-  set to exactly `holon-runtime`, rejects non-existent exclusions, and
-  rejects manifests without a lib target, so future crates cannot be
-  silently skipped.
-- The selection-based `Check or test independent Rust crates` step is
-  unchanged; it still runs selected crates' full test targets, including
-  their `tests/` integration binaries, on pull requests.
-- The `runtime_tests_only` and `cli_only` selection paths still narrow the
-  Rust Test matrix; neither path can affect independent crate lib tests,
-  because crates never depend on the root package or runtime test files.
+Run the full independent suite locally with `make test-shard SHARD=crates`.
+To reproduce a selected job, set `RUST_CRATE_SELECTION` to a JSON list of
+package directories, for example `'["holon-domain","holon-inbox"]'`.

@@ -12,7 +12,7 @@ Mixed entrypoints must select the appropriate command, not skip the whole job:
 
 | Component | Main push | PR / nightly / manual |
 | --- | --- | --- |
-| Rust | Existing build/check commands; independent crates use `cargo check` | Existing build/check/test commands |
+| Rust | Existing build/check commands; independent crates use `cargo check` | PRs link binaries and check all targets for root changes. Full sweeps also link benchmarks and examples. The crates shard tests selected packages. |
 | Web | `make web` (including API, App and Conversation SDK builds) | `make web-ci` |
 | Conversation SDK | `npm ci && npm run build` | `make conversation-sdk-ci` |
 | Android | Existing APK/AAB tasks, without unit tests | Existing tooling/unit/screenshot/lint and packaging gates |
@@ -22,8 +22,8 @@ Reason:
 
 The main-push safety net detects compilation/build failures without repeating
 PR tests. A successful main-push build is not evidence of logical correctness.
-The independent-crate command is selected from the event so one manifest list
-continues to cover both compilation and testing, including `holon-web-retrieval`.
+The [independent crate selector](ci-crate-lib-test-shard.md) supplies the
+same manifest list for push checks and PR tests, including `holon-web-retrieval`.
 `make build` includes `cargo test --no-run`: compiling test targets is allowed;
 running them is not.
 

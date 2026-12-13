@@ -105,7 +105,7 @@ class CiEventMatrixTests(unittest.TestCase):
         self.assertEqual(selected("pull_request", {"web"}), {"changes", "web"})
         self.assertEqual(
             selected("pull_request", {"rust", "web", "crate_tests_only"}),
-            {"changes", "rust-lint", "rust-build", "timing"},
+            {"changes", "rust-lint", "rust-test", "timing"},
         )
         self.assertEqual(
             selected("push", {"rust", "web", "crate_tests_only"}),
@@ -118,7 +118,7 @@ class CiEventMatrixTests(unittest.TestCase):
         )
         self.assertTrue({"e2e-scheduler", "task-result-controlled-required"} <= opt_in)
         for job, step_name in (
-            ("rust-build", "Build all targets, including benchmarks"),
+            ("rust-build", "Build application binaries"),
             ("rust-build", "Check complete test crate with warnings denied"),
             ("rust-build", "Check with local-onnx feature"),
             ("rust-build", "Check controlled recovery acceptance feature"),
@@ -266,7 +266,17 @@ class CiEventMatrixTests(unittest.TestCase):
                 with self.subTest(event=event):
                     jobs = selected(event, changed)
                     self.assertIn("rust-build", jobs)
+                    if event == "pull_request":
+                        self.assertFalse(condition(field(step, "if", 8), event, changed))
+                        bins = steps("rust-build")["Build application binaries"]
+                        self.assertTrue(condition(field(bins, "if", 8), event, changed))
+                        self.assertEqual(command(bins), "cargo build --locked --bins")
+                        continue
                     self.assertTrue(condition(field(step, "if", 8), event, changed))
+                    self.assertFalse(condition(
+                        field(steps("rust-build")["Build application binaries"], "if", 8),
+                        event, changed,
+                    ))
                     skip = condition(field(step, "SKIP_RUNTIME_LIBTEST_BUILD", 10), event)
                     log.unlink(missing_ok=True)
                     result = self.run_shell(command(step), ROOT, {
@@ -284,56 +294,61 @@ class CiEventMatrixTests(unittest.TestCase):
                     calls = [json.loads(line)[1][1:] for line in log.read_text().splitlines()]
                     self.assertEqual(calls, expected)
 
-    def test_independent_crates_check_on_push_and_test_elsewhere(self):
-        step = steps("rust-build")["Check or test independent Rust crates"]
-        expected_manifests = {
-            f"crates/{name}/Cargo.toml"
-            for name in set(crate_manifests()) - SKIP_STANDALONE
-        }
+    def test_independent_crate_checks_are_push_only(self):
+        step = steps("rust-build")["Check independent Rust crates"]
+        for event in EVENTS:
+            self.assertEqual(condition(field(step, "if", 8), event), event == "push")
+        self.assertIn("RUST_CRATE_SELECTION: ${{ matrix.shard == 'crates' && needs.changes.outputs.rust_crates || '' }}",
+                      steps("rust-test")["Run test shard"])
+        self.assertNotIn("ci_rust_selection.py run test", JOBS["rust-build"])
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             log = root / "commands.jsonl"
             self.stub(root / "cargo", log)
-            for event in EVENTS:
-                mode = condition(field(step, "CRATE_COMMAND", 10), event)
-                log.unlink(missing_ok=True)
-                env = {"PATH": f"{root}:{os.environ['PATH']}", "CRATE_COMMAND": mode,
-                       "RUST_CRATE_SELECTION": ""}
-                result = self.run_shell(command(step), ROOT, env)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                calls = [json.loads(line)[1][1:] for line in log.read_text().splitlines()]
-                manifests = {call[2] for call in calls}
-                self.assertEqual(len(calls), len(expected_manifests))
-                self.assertEqual(manifests, expected_manifests)
-                domain_manifest = "crates/holon-domain/Cargo.toml"
-                self.assertIn(domain_manifest, manifests)
-                self.assertIn("crates/holon-web-retrieval/Cargo.toml", manifests)
-                self.assertIn("crates/holon-server/Cargo.toml", manifests)
-                self.assertIn("crates/holon-http-api/Cargo.toml", manifests)
-                self.assertIn("crates/holon-daemon/Cargo.toml", manifests)
-                for mode, manifest_flag, manifest, *flags in calls:
-                    self.assertEqual(mode, "check" if event == "push" else "test")
-                    self.assertEqual(manifest_flag, "--manifest-path")
-                    expected_flags = ["--locked"]
-                    if manifest == domain_manifest:
-                        expected_flags.extend(["--features", "error-sanitization"])
-                    self.assertEqual(flags, expected_flags)
-                log.unlink()
-                result = self.run_shell(command(step), ROOT, {**env, "STUB_EXIT": "42"})
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(len(log.read_text().splitlines()), 1)
-
-            log.unlink()
-            result = self.run_shell(command(step), ROOT, {
-                **env, "RUST_CRATE_SELECTION": '["holon-tui"]',
-            })
+            env = {"PATH": f"{root}:{os.environ['PATH']}", "RUST_CRATE_SELECTION": ""}
+            result = self.run_shell(command(step), ROOT, env)
             self.assertEqual(result.returncode, 0, result.stderr)
             calls = [json.loads(line)[1][1:] for line in log.read_text().splitlines()]
-            self.assertEqual(calls, [["test", "--manifest-path", "crates/holon-tui/Cargo.toml", "--locked"]])
+            expected = {f"crates/{name}/Cargo.toml" for name in crate_manifests().keys() - SKIP_STANDALONE}
+            self.assertEqual({call[2] for call in calls}, expected)
+            self.assertEqual(len(calls), len(expected))
+            for call in calls:
+                flags = ["--locked"]
+                if call[2] == "crates/holon-domain/Cargo.toml":
+                    flags.extend(["--features", "error-sanitization"])
+                self.assertEqual(call, ["check", "--manifest-path", call[2], *flags])
+            log.unlink()
+            result = self.run_shell(command(step), ROOT, {**env, "STUB_EXIT": "42"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(len(log.read_text().splitlines()), 1)
             log.unlink()
             result = self.run_shell(command(step), ROOT, {**env, "RUST_CRATE_SELECTION": "[]"})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(log.exists())
+
+    def test_only_scheduled_main_writes_test_caches(self):
+        cache = steps("rust-test")["Restore test shard build cache"]
+        writers = field(cache, "save-if", 10)
+        self.assertIn("github.event_name == 'schedule'", writers)
+        self.assertIn("github.ref == 'refs/heads/main'", writers)
+        self.assertIn('["lib-b","misc","crates"]', writers)
+        self.assertNotIn("pull_request", writers)
+        self.assertIn("ci-independent", field(cache, "shared-key", 10))
+        concurrent = steps("rust-concurrent")["Restore concurrent test build cache"]
+        self.assertIn(field(concurrent, "shared-key", 10), field(cache, "shared-key", 10))
+        self.assertEqual(field(concurrent, "save-if", 10), "false")
+
+    def test_beta_reads_the_library_shard_cache_with_the_same_profile(self):
+        release = (ROOT / ".github/workflows/release-e2e.yml").read_text()
+        job = release.split("  beta-runtime-full:\n", 1)[1].split("  task-result-recovery-required:", 1)[0]
+        self.assertIn("shared-key: ci-rust-rust-test", job)
+        self.assertIn("save-if: false", job)
+        for setting in ("RUSTFLAGS", "CARGO_BUILD_JOBS", "CARGO_INCREMENTAL",
+                        "CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG",
+                        "CARGO_PROFILE_DEV_DEBUG_ASSERTIONS", "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS",
+                        "CARGO_PROFILE_RELEASE_CODEGEN_UNITS"):
+            self.assertEqual(field(job, setting, 6), field(JOBS["rust-test"], setting, 6))
+        self.assertEqual(field(job, "CARGO_PROFILE_TEST_CODEGEN_UNITS", 6), '"16"')
 
     def test_android_build_tasks_and_failure_propagation(self):
         step = steps("android")["Test SDK and build APKs"]

@@ -300,7 +300,30 @@ class CiTestShardsTests(unittest.TestCase):
             ["decision-core", "holon-config", "holon-new-crate"],
         )
 
-    def test_crates_commands_run_lib_tests_per_manifest(self):
+    def test_crates_selection_covers_all_targets_once(self):
+        env = {"RUST_CRATE_SELECTION": '["holon-domain","decision-local-onnx","holon-domain"]'}
+        with mock.patch.dict(ci_test_shards.os.environ, env):
+            commands = ci_test_shards.suite_commands("crates", FAKE_TARGETS, None)
+        self.assertEqual(commands, [
+            ["cargo", "test", "--manifest-path", "crates/holon-domain/Cargo.toml",
+             "--locked", "--no-fail-fast", "--features", "error-sanitization",
+             "--", "--test-threads=2"],
+            ["cargo", "test", "--manifest-path", "crates/decision-local-onnx/Cargo.toml",
+             "--locked", "--no-fail-fast", "--", "--test-threads=2"],
+        ])
+
+    def test_crates_empty_full_and_invalid_selection(self):
+        for value in ("", "null"):
+            with mock.patch.dict(ci_test_shards.os.environ, RUST_CRATE_SELECTION=value):
+                self.assertEqual(ci_test_shards.selected_crates(), ci_test_shards.crate_lib_manifests())
+        with mock.patch.dict(ci_test_shards.os.environ, RUST_CRATE_SELECTION="[]"):
+            self.assertEqual(ci_test_shards.selected_crates(), [])
+        for value in ('["holon-runtime"]', '["missing"]', '"holon-domain"', 'malformed'):
+            with mock.patch.dict(ci_test_shards.os.environ, RUST_CRATE_SELECTION=value), \
+                 self.assertRaises(ValueError):
+                ci_test_shards.selected_crates()
+
+    def test_crates_commands_run_all_tests_per_manifest(self):
         root = ci_test_shards.REPO_ROOT
         manifests = [
             ("holon-config", root / "crates/holon-config/Cargo.toml"),
@@ -309,7 +332,7 @@ class CiTestShardsTests(unittest.TestCase):
         with mock.patch.object(
             ci_test_shards, "crate_lib_manifests", return_value=manifests
         ):
-            commands = ci_test_shards.crate_lib_commands(None)
+            commands = ci_test_shards.crate_test_commands(None)
             wired = ci_test_shards.suite_commands("crates", FAKE_TARGETS, None)
         self.assertEqual(
             commands,
@@ -320,7 +343,7 @@ class CiTestShardsTests(unittest.TestCase):
                     "--manifest-path",
                     "crates/holon-config/Cargo.toml",
                     "--locked",
-                    "--lib",
+                    "--no-fail-fast",
                     "--",
                     "--test-threads=2",
                 ],
@@ -330,7 +353,7 @@ class CiTestShardsTests(unittest.TestCase):
                     "--manifest-path",
                     "crates/holon-domain/Cargo.toml",
                     "--locked",
-                    "--lib",
+                    "--no-fail-fast",
                     "--features",
                     "error-sanitization",
                     "--",
@@ -354,7 +377,7 @@ class CiTestShardsTests(unittest.TestCase):
             ci_test_shards, "crate_lib_manifests", return_value=manifests
         ), mock.patch.object(ci_test_shards.subprocess, "run") as run:
             run.return_value.returncode = 0
-            ci_test_shards.run_crate_lib_tests()
+            ci_test_shards.run_crate_tests()
         self.assertEqual(run.call_count, 2)
         self.assertEqual(
             run.call_args.args[0],
@@ -364,7 +387,7 @@ class CiTestShardsTests(unittest.TestCase):
                 "--manifest-path",
                 "crates/holon-storage/Cargo.toml",
                 "--locked",
-                "--lib",
+                "--no-fail-fast",
                 "--",
                 "--test-threads=2",
             ],
@@ -384,7 +407,7 @@ class CiTestShardsTests(unittest.TestCase):
         ), mock.patch.object(ci_test_shards.subprocess, "run") as run:
             run.return_value.returncode = 1
             with self.assertRaises(ci_test_shards.subprocess.CalledProcessError):
-                ci_test_shards.run_crate_lib_tests()
+                ci_test_shards.run_crate_tests()
         self.assertEqual(run.call_count, 2)
 
     def test_validation_pins_crate_lib_exclusions_to_the_runtime(self):

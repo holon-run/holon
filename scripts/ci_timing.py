@@ -36,6 +36,9 @@ DOC_TEST_RE = re.compile(r"^\s*Doc-tests (?P<crate>\S+)\s*$")
 TEST_RESULT_RE = re.compile(
     r"^\s*test result: .+ finished in (?P<seconds>[0-9]+(?:\.[0-9]+)?)s\s*$"
 )
+CARGO_FINISHED_RE = re.compile(
+    r"^\s*Finished .+ profile .*?target\(s\) in (?:(?P<minutes>\d+)m )?(?P<seconds>[\d.]+)s\s*$"
+)
 GITHUB_LOG_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\S+Z$")
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 PRINTED_ANSI_ESCAPE_RE = re.compile(r"\^\[\[[0-9;]*[A-Za-z]")
@@ -76,6 +79,7 @@ def load_jobs(path: Path) -> list[dict[str, Any]]:
 def parse_test_log(text: str) -> dict[str, Any]:
     targets: list[dict[str, Any]] = []
     current_target: str | None = None
+    cargo_seconds = 0.0
 
     for line in text.splitlines():
         fields = line.split("\t", 2)
@@ -87,6 +91,10 @@ def parse_test_log(text: str) -> dict[str, Any]:
                 line = cargo_line
         line = ANSI_ESCAPE_RE.sub("", line)
         line = PRINTED_ANSI_ESCAPE_RE.sub("", line)
+        finished = CARGO_FINISHED_RE.match(line)
+        if finished:
+            cargo_seconds += 60 * int(finished["minutes"] or 0) + float(finished["seconds"])
+            continue
         running = RUNNING_TARGET_RE.match(line)
         if running:
             current_target = running.group("target")
@@ -113,6 +121,7 @@ def parse_test_log(text: str) -> dict[str, Any]:
     ]
     return {
         "schema_version": SCHEMA_VERSION,
+        "cargo_build_seconds": round(cargo_seconds, 3),
         "target_count": len(targets),
         "total_reported_seconds": round(
             sum(target["seconds"] for target in targets), 3
@@ -151,6 +160,8 @@ def merge_test_target_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
         if target["seconds"] > DEFAULT_BUDGETS_SECONDS["test_target"]
     ]
     merged = dict(reports[0])
+    merged["cargo_build_seconds"] = round(sum(r.get("cargo_build_seconds", 0) for r in reports), 3)
+    merged["shards"] = [row for report in reports for row in report.get("shards", [])]
     merged.update(
         {
             "target_count": len(targets),
@@ -351,6 +362,19 @@ def render_summary(report: dict[str, Any]) -> str:
         )
 
     targets = (report.get("rust_test_targets") or {}).get("targets", [])
+    shards = (report.get("rust_test_targets") or {}).get("shards", [])
+    if shards:
+        lines.extend([
+            "", "## Rust test shards", "",
+            "| Shard | Exact cache hit | Cargo build (min) | Test execution (min) |",
+            "|---|---|---:|---:|",
+        ])
+        for row in sorted(shards, key=lambda row: row["name"]):
+            lines.append(
+                f"| {row['name']} | {row['cache_hit']} | "
+                f"{format_minutes(row['cargo_build_seconds'])} | "
+                f"{format_minutes(row['total_reported_seconds'])} |"
+            )
     if targets:
         lines.extend(
             [
@@ -389,6 +413,13 @@ def render_summary(report: dict[str, Any]) -> str:
 
 def command_parse_test_log(args: argparse.Namespace) -> None:
     report = parse_test_log(args.input.read_text(errors="replace"))
+    if args.shard:
+        report["shards"] = [{
+            "name": args.shard,
+            "cache_hit": args.cache_hit or "unknown",
+            "cargo_build_seconds": report["cargo_build_seconds"],
+            "total_reported_seconds": report["total_reported_seconds"],
+        }]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
 
@@ -405,10 +436,13 @@ def command_summarize(args: argparse.Namespace) -> None:
         test_targets = (
             reports[0] if len(reports) == 1 else merge_test_target_reports(reports)
         )
+    hits = [row["cache_hit"] for row in (test_targets or {}).get("shards", [])
+            if row["cache_hit"] in ("true", "false")]
+    cache_status = f"{hits.count('true')}/{len(hits)} test shards hit exactly" if hits else args.cache_status
     report = {
         "schema_version": SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "cache_status": args.cache_status,
+        "cache_status": cache_status,
         "current": current,
         "history": historical_summary(history_paths),
         "rust_test_targets": test_targets,
@@ -429,6 +463,8 @@ def build_parser() -> argparse.ArgumentParser:
     test_log = subparsers.add_parser("parse-test-log")
     test_log.add_argument("--input", type=Path, required=True)
     test_log.add_argument("--output", type=Path, required=True)
+    test_log.add_argument("--shard")
+    test_log.add_argument("--cache-hit", choices=["true", "false", ""])
     test_log.set_defaults(func=command_parse_test_log)
 
     summarize = subparsers.add_parser("summarize")

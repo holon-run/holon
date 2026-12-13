@@ -52,6 +52,19 @@ class RustSelectionTests(unittest.TestCase):
                 self.assertTrue(plan["crate_tests_only"])
                 self.assertEqual(plan["crates"], ["holon-http-api"])
 
+    def test_crate_tests_have_one_shard_even_without_root_jobs(self):
+        for path, name in (
+            ("crates/holon-http-api/tests/contract.rs", "holon-http-api"),
+            ("crates/decision-local-onnx/src/tests.rs", "decision-local-onnx"),
+        ):
+            plan = self.plan(path)
+            self.assertEqual(plan["rust_test_shards"], ["crates"])
+            self.assertEqual(plan["crates"], [name])
+            self.assertEqual(plan["runtime_test_groups"], [])
+            self.assertFalse(plan["root"])
+        self.assertNotIn("crates", self.plan("tests/http_control.rs")["rust_test_shards"])
+        self.assertIn("crates", self.plan("Cargo.lock")["rust_test_shards"])
+
     def test_leaf_and_reverse_dependencies(self):
         self.assertEqual(self.select("crates/holon-daemon/src/lifecycle.rs"),
                          (True, ["holon-daemon", "holon-http-api"], False))
@@ -62,7 +75,7 @@ class RustSelectionTests(unittest.TestCase):
         self.assertEqual(self.select("crates/holon-runtime/src/runtime.rs"),
                          (True, ["holon-http-api"], False))
         self.assertEqual(self.select("crates/decision-local-onnx/src/lib.rs"),
-                         (True, ["holon-http-api"], False))
+                         (True, ["decision-local-onnx", "holon-http-api"], False))
 
     def test_cli_sources_select_application_targets(self):
         plan = self.plan("src/cli.rs", "src/tail/stdout.rs", "docs/rfcs/tui-command-surface.md")
@@ -109,7 +122,10 @@ class RustSelectionTests(unittest.TestCase):
                 self.assertFalse(plan["cli_only"])
                 self.assertFalse(plan["runtime_tests_only"])
                 self.assertEqual(plan["runtime_test_groups"], list("abcde"))
-                self.assertEqual(plan["rust_test_shards"], list(selection.RUST_TEST_SHARDS))
+                expected = list(selection.RUST_TEST_SHARDS)
+                if path in ("src/main.rs", "tests/golden_db_recovery.rs"):
+                    expected.remove("crates")
+                self.assertEqual(plan["rust_test_shards"], expected)
         self.assertFalse(self.plan("src/cli.rs", "crates/holon-runtime/src/runtime/tests/scheduler.rs")["cli_only"])
 
     def tiers(self, *paths):
@@ -209,7 +225,10 @@ class RustSelectionTests(unittest.TestCase):
                 self.assertFalse(plan["cli_only"])
                 self.assertFalse(plan["runtime_tests_only"])
                 self.assertIn("misc", plan["rust_test_shards"])
-                self.assertEqual(plan["rust_test_shards"], list(selection.RUST_TEST_SHARDS))
+                expected = list(selection.RUST_TEST_SHARDS)
+                if path in ("src/main.rs", "tests/golden_db_recovery.rs"):
+                    expected.remove("crates")
+                self.assertEqual(plan["rust_test_shards"], expected)
 
     def test_dev_only_consumer_is_a_terminal_edge(self):
         graph = (
@@ -369,7 +388,7 @@ class CrateRunnerTests(unittest.TestCase):
 
     def test_github_runner_retains_modes_selection_and_default_exceptions(self):
         for mode, value, names in (
-            ("check", "", sorted(set(selection.crate_manifests()) - {"holon-runtime", "decision-local-onnx"})),
+            ("check", "", sorted(set(selection.crate_manifests()) - {"holon-runtime"})),
             ("test", '["holon-inbox", "holon-domain"]', ["holon-inbox", "holon-domain"]),
             ("test", "[]", []),
         ):
