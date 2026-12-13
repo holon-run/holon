@@ -31,6 +31,37 @@ static DELIVERY_REACHED_CHECKPOINT: Notify = Notify::const_new();
 #[cfg(test)]
 static DELIVERY_ALLOW_CONTINUE: Notify = Notify::const_new();
 
+/// One attachment materialized under `<agent_home>/media/inbox/` when an
+/// operator control prompt is admitted.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MaterializedPromptAttachment {
+    /// `"image"` or `"file"`.
+    pub kind: String,
+    /// Relative path under `agent_home` (e.g. `media/inbox/<file>`).
+    pub relative_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Extract structured `materialized_attachments` from message metadata,
+/// skipping malformed entries rather than failing turn execution.
+pub(crate) fn extract_materialized_attachments(
+    metadata: Option<&serde_json::Value>,
+) -> Vec<MaterializedPromptAttachment> {
+    metadata
+        .and_then(|value| value.get("materialized_attachments"))
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub struct AgentMessageDeliveryService<'a> {
     runtime: &'a RuntimeHandle,
 }
@@ -38,6 +69,12 @@ pub struct AgentMessageDeliveryService<'a> {
 pub struct PreparedAgentMessageDelivery {
     pub(crate) message: MessageEnvelope,
     pub(crate) record: AgentMessageDeliveryRecord,
+}
+
+impl PreparedAgentMessageDelivery {
+    pub fn message(&self) -> &MessageEnvelope {
+        &self.message
+    }
 }
 
 impl RuntimeHandle {
@@ -60,6 +97,7 @@ impl AgentMessageDeliveryService<'_> {
         Ok(receipt)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_operator_control_prompt(
         request: AgentMessageSendRequest,
         caller: AgentMessageCallerContext,
@@ -68,17 +106,22 @@ impl AgentMessageDeliveryService<'_> {
         work_item_id: Option<String>,
         client_request_id: Option<String>,
         caption_utf8_bytes: usize,
+        materialized_attachments: Vec<MaterializedPromptAttachment>,
     ) -> Result<PreparedAgentMessageDelivery> {
         let mut prepared = Self::prepare(request, caller)?;
         prepared.message.kind = MessageKind::OperatorPrompt;
         prepared.record.expected_incarnation = expected_incarnation;
         prepared.message.body = MessageBody::Text { text };
         prepared.message.work_item_id = work_item_id;
-        prepared.message.metadata = Some(serde_json::json!({
+        let mut metadata = serde_json::json!({
             "control": true,
             "client_request_id": client_request_id,
             "control_prompt_caption_utf8_bytes": caption_utf8_bytes,
-        }));
+        });
+        if !materialized_attachments.is_empty() {
+            metadata["materialized_attachments"] = serde_json::to_value(materialized_attachments)?;
+        }
+        prepared.message.metadata = Some(metadata);
         Ok(prepared)
     }
 

@@ -3127,6 +3127,7 @@ pub async fn control_prompt(
     .map_err(|err| bad_request(err.to_string()))?;
     let text = materialized.text;
     let created_attachment_paths = materialized.created_paths;
+    let materialized_attachments = materialized.attachments;
     let admission_context = control_admission_context(&state);
 
     // Even without a client key, use canonical operator policy/lifecycle admission.
@@ -3167,6 +3168,7 @@ pub async fn control_prompt(
         work_item_id,
         client_request_id.clone(),
         caption_utf8_bytes,
+        materialized_attachments,
     );
     let prepared = match preparation {
         Ok(prepared) => prepared,
@@ -3262,6 +3264,7 @@ pub async fn control_prompt(
 struct MaterializedControlPrompt {
     text: String,
     created_paths: Vec<std::path::PathBuf>,
+    attachments: Vec<crate::runtime::MaterializedPromptAttachment>,
 }
 
 fn control_prompt_text_with_attachments(
@@ -3273,6 +3276,7 @@ fn control_prompt_text_with_attachments(
         return Ok(MaterializedControlPrompt {
             text: request.text,
             created_paths: Vec::new(),
+            attachments: Vec::new(),
         });
     }
 
@@ -3283,6 +3287,7 @@ fn control_prompt_text_with_attachments(
     let stable_request_id = request.client_request_id.clone();
     let mut text = request.text;
     let mut created_paths = Vec::new();
+    let mut attachments = Vec::new();
     let materialization = (|| -> Result<()> {
         for (index, attachment) in request.attachments.into_iter().enumerate() {
             let position = index + 1;
@@ -3310,6 +3315,19 @@ fn control_prompt_text_with_attachments(
                         stable_request_id.as_deref(),
                     )?;
                     created_paths.extend(written.created_path);
+                    let normalized_media_type = media_type
+                        .split(';')
+                        .next()
+                        .unwrap_or(&media_type)
+                        .trim()
+                        .to_ascii_lowercase();
+                    attachments.push(crate::runtime::MaterializedPromptAttachment {
+                        kind: "image".into(),
+                        relative_path: format!("media/inbox/{}", written.file_name),
+                        media_type: (!normalized_media_type.is_empty())
+                            .then_some(normalized_media_type),
+                        name: name.clone(),
+                    });
                     append_attachment_separator(&mut text);
                     text.push_str(&format!(
                         "\n![{}]({})",
@@ -3340,6 +3358,19 @@ fn control_prompt_text_with_attachments(
                         stable_request_id.as_deref(),
                     )?;
                     created_paths.extend(written.created_path);
+                    let normalized_media_type = media_type
+                        .split(';')
+                        .next()
+                        .unwrap_or(&media_type)
+                        .trim()
+                        .to_ascii_lowercase();
+                    attachments.push(crate::runtime::MaterializedPromptAttachment {
+                        kind: "file".into(),
+                        relative_path: format!("media/inbox/{}", written.file_name),
+                        media_type: (!normalized_media_type.is_empty())
+                            .then_some(normalized_media_type),
+                        name: name.clone(),
+                    });
                     append_attachment_separator(&mut text);
                     text.push_str(&format!(
                         "\n[{}]({})",
@@ -3360,6 +3391,7 @@ fn control_prompt_text_with_attachments(
     Ok(MaterializedControlPrompt {
         text,
         created_paths,
+        attachments,
     })
 }
 
@@ -3832,6 +3864,121 @@ mod tests {
             }
             assert!(!home.path().join("secret[name].md").exists(), "case={case}");
         }
+    }
+
+    #[test]
+    fn control_prompt_records_structured_materialized_attachments_in_message_metadata() {
+        let home = tempfile::tempdir().unwrap();
+        let png_bytes = b"\x89PNG\r\n\x1a\npayload";
+        let materialized = control_prompt_text_with_attachments(
+            home.path(),
+            ControlPromptRequest {
+                text: "look at this screenshot".into(),
+                expected_incarnation: None,
+                work_item_id: None,
+                attachments: vec![
+                    ControlPromptAttachment::Image(ControlPromptImageAttachment {
+                        name: Some("screen.png".into()),
+                        media_type: "image/png".into(),
+                        data_base64: base64::engine::general_purpose::STANDARD.encode(png_bytes),
+                    }),
+                    ControlPromptAttachment::File(ControlPromptFileAttachment {
+                        name: Some("notes.txt".into()),
+                        media_type: "text/plain; charset=utf-8".into(),
+                        data_base64: base64::engine::general_purpose::STANDARD.encode(b"hello"),
+                    }),
+                ],
+                client_request_id: Some("req-att-1".into()),
+            },
+            crate::config::DEFAULT_PROMPT_ATTACHMENT_MAX_BYTES,
+        )
+        .unwrap();
+
+        assert_eq!(materialized.attachments.len(), 2);
+        assert_eq!(materialized.attachments[0].kind, "image");
+        assert!(materialized.attachments[0]
+            .relative_path
+            .starts_with("media/inbox/"));
+        assert!(materialized.attachments[0].relative_path.ends_with(".png"));
+        assert_eq!(
+            materialized.attachments[0].media_type.as_deref(),
+            Some("image/png")
+        );
+        assert_eq!(
+            materialized.attachments[0].name.as_deref(),
+            Some("screen.png")
+        );
+
+        assert_eq!(materialized.attachments[1].kind, "file");
+        assert!(materialized.attachments[1]
+            .relative_path
+            .starts_with("media/inbox/"));
+        assert_eq!(
+            materialized.attachments[1].media_type.as_deref(),
+            Some("text/plain")
+        );
+        assert_eq!(
+            materialized.attachments[1].name.as_deref(),
+            Some("notes.txt")
+        );
+
+        let prepared =
+            crate::runtime::AgentMessageDeliveryService::prepare_operator_control_prompt(
+                crate::types::AgentMessageSendRequest {
+                    target_agent_id: "acp-1".into(),
+                    content: MessageBody::Text {
+                        text: "look at this screenshot".into(),
+                    },
+                    client_idempotency_key: "req-att-1".into(),
+                    correlation_id: None,
+                    causation_id: None,
+                    requested_priority: Some(Priority::Interject),
+                    forward: false,
+                    reply_context_id: None,
+                },
+                crate::types::AgentMessageCallerContext {
+                    caller_principal: "operator".into(),
+                    caller_agent_id: None,
+                    principal_kind: crate::types::AgentMessagePrincipalKind::Operator,
+                    route: "operator_control".into(),
+                    origin: MessageOrigin::Operator {
+                        actor_id: None,
+                        actor_display_name: None,
+                    },
+                    authority_class: AuthorityClass::OperatorInstruction,
+                    delivery_surface: MessageDeliverySurface::HttpControlPrompt,
+                    admission_context: AdmissionContext::LocalProcess,
+                    current_turn_id: None,
+                    current_task_id: None,
+                    current_work_item_id: None,
+                    inherited_routing_context: None,
+                    routing_activation_id: None,
+                },
+                None,
+                materialized.text,
+                None,
+                Some("req-att-1".into()),
+                23,
+                materialized.attachments.clone(),
+            )
+            .unwrap();
+
+        let meta = prepared
+            .message()
+            .metadata
+            .as_ref()
+            .expect("message metadata");
+        let recorded = meta["materialized_attachments"]
+            .as_array()
+            .expect("materialized_attachments array");
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0]["kind"], "image");
+        assert_eq!(
+            recorded[0]["relative_path"],
+            materialized.attachments[0].relative_path
+        );
+        assert_eq!(recorded[0]["media_type"], "image/png");
+        assert_eq!(recorded[0]["name"], "screen.png");
     }
 
     #[test]

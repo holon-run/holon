@@ -2142,6 +2142,7 @@ pub(crate) struct AcpResidentSession {
     bound_dangerously_skip_permissions: bool,
     bound_thinking_level: Option<holon_acp::harness::ThinkingLevel>,
     bound_mode: Option<String>,
+    prompt_capabilities: holon_acp::protocol::PromptCapabilities,
     model_info: holon_acp::SessionInfo,
     accepted_model: Option<String>,
     model_attempt: Option<super::acp_model::ModelAttempt>,
@@ -2263,6 +2264,137 @@ fn bounded_recovery_summary(state: &crate::types::AgentState) -> Option<String> 
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(|text| text.chars().take(2048).collect())
+}
+
+const ACP_INLINE_IMAGE_MAX_BYTES: u64 = 5 * 1024 * 1024;
+const ACP_INLINE_IMAGE_TOTAL_MAX_BYTES: u64 = 15 * 1024 * 1024;
+
+fn allowed_acp_image_mime_type(raw: Option<&str>) -> Option<&'static str> {
+    let media_type = raw?
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match media_type.as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/webp" => Some("image/webp"),
+        "image/gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+/// Resolve an attachment relative path strictly inside `<agent_home>/media/inbox/`.
+///
+/// Rejects absolute paths, `..` traversal, `.` tricks, non-inbox paths, and
+/// symlinks resolving outside `<agent_home>/media/inbox/`.
+fn resolve_confined_inbox_attachment(
+    agent_home: &std::path::Path,
+    relative_path: &str,
+) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+
+    let rel = std::path::Path::new(relative_path);
+    if relative_path.trim().is_empty() || rel.is_absolute() {
+        return None;
+    }
+    let mut components = rel.components();
+    let first = components.next()?;
+    let second = components.next()?;
+    if first != Component::Normal(std::ffi::OsStr::new("media"))
+        || second != Component::Normal(std::ffi::OsStr::new("inbox"))
+    {
+        return None;
+    }
+    let mut has_leaf = false;
+    for component in components {
+        match component {
+            Component::Normal(_) => has_leaf = true,
+            _ => return None,
+        }
+    }
+    if !has_leaf {
+        return None;
+    }
+
+    let inbox_root = std::fs::canonicalize(agent_home.join("media").join("inbox")).ok()?;
+    let candidate = std::fs::canonicalize(agent_home.join(rel)).ok()?;
+    if !candidate.starts_with(&inbox_root) || !candidate.is_file() {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn attachment_file_uri(path: &std::path::Path) -> String {
+    url::Url::from_file_path(path)
+        .map(|url| url.to_string())
+        .unwrap_or_else(|_| format!("file://{}", path.display()))
+}
+
+fn build_acp_prompt_blocks(
+    agent_home: &std::path::Path,
+    handoff: String,
+    attachments: &[super::agent_message_delivery::MaterializedPromptAttachment],
+    prompt_capabilities: &holon_acp::protocol::PromptCapabilities,
+    max_image_bytes: u64,
+    max_total_image_bytes: u64,
+) -> Vec<ContentBlock> {
+    use base64::Engine as _;
+
+    let mut blocks = vec![ContentBlock::text(handoff)];
+    let mut inline_bytes_used: u64 = 0;
+
+    for attachment in attachments {
+        let Some(resolved) =
+            resolve_confined_inbox_attachment(agent_home, &attachment.relative_path)
+        else {
+            continue;
+        };
+
+        if attachment.kind == "image" && prompt_capabilities.image {
+            if let Some(mime_type) = allowed_acp_image_mime_type(attachment.media_type.as_deref()) {
+                let within_metadata_limit = std::fs::metadata(&resolved)
+                    .ok()
+                    .map(|meta| meta.len())
+                    .is_some_and(|len| {
+                        len <= max_image_bytes
+                            && inline_bytes_used.saturating_add(len) <= max_total_image_bytes
+                    });
+                if within_metadata_limit {
+                    if let Ok(bytes) = std::fs::read(&resolved) {
+                        let byte_len = bytes.len() as u64;
+                        if byte_len <= max_image_bytes
+                            && inline_bytes_used.saturating_add(byte_len) <= max_total_image_bytes
+                        {
+                            inline_bytes_used = inline_bytes_used.saturating_add(byte_len);
+                            blocks.push(ContentBlock::Image {
+                                data: base64::engine::general_purpose::STANDARD.encode(bytes),
+                                mime_type: mime_type.to_string(),
+                            });
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        let name = attachment
+            .name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| {
+                resolved
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            });
+        blocks.push(ContentBlock::ResourceLink {
+            uri: attachment_file_uri(&resolved),
+            name,
+        });
+    }
+
+    blocks
 }
 
 fn recovery_handoff_prompt(prompt: &str, role: Option<&str>, summary: Option<&str>) -> String {
@@ -2727,6 +2859,7 @@ impl super::RuntimeHandle {
         let bound_dangerously_skip_permissions = profile.dangerously_skip_permissions;
         let bound_thinking_level = profile.session_options.thinking_level;
         let bound_mode = profile.session_options.mode.clone();
+        let prompt_capabilities = handshake.agent_capabilities.prompt_capabilities.clone();
         Ok(AcpSessionAcquire {
             session: AcpResidentSession {
                 client,
@@ -2744,6 +2877,7 @@ impl super::RuntimeHandle {
                 bound_dangerously_skip_permissions,
                 bound_thinking_level,
                 bound_mode,
+                prompt_capabilities,
                 model_info: session,
                 accepted_model: None,
                 model_attempt: None,
@@ -2914,10 +3048,12 @@ impl super::RuntimeHandle {
     ///
     /// The turn is bounded: the harness answers with a single terminal message
     /// per `session/prompt`, and the driver settles the turn with that text.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_acp_turn(
         &self,
         agent_id: &str,
         prompt: &str,
+        attachments: &[super::agent_message_delivery::MaterializedPromptAttachment],
         execution: &EffectiveExecution,
         binding: &AcpDriverBinding,
         turn: &AcpTurnMetadata,
@@ -2988,8 +3124,19 @@ impl super::RuntimeHandle {
             // waiting for an update or result, not while writing activity.
             let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
             let outcome = {
+                let prompt_blocks = build_acp_prompt_blocks(
+                    &self.agent_home(),
+                    handoff,
+                    attachments,
+                    &session.prompt_capabilities,
+                    ACP_INLINE_IMAGE_MAX_BYTES,
+                    ACP_INLINE_IMAGE_TOTAL_MAX_BYTES,
+                );
                 let prompt_future = session.client.prompt(
-                    PromptParams::text(session_id.clone(), handoff),
+                    PromptParams {
+                        session_id: session_id.clone(),
+                        prompt: prompt_blocks,
+                    },
                     move |update| {
                         let _ = send.send(update.clone());
                     },
@@ -3597,6 +3744,7 @@ mod acp_driver_tests {
         handshakes: usize,
         methods: Vec<String>,
         prompts: Vec<(String, String)>,
+        prompt_blocks: Vec<Vec<Value>>,
         new_sessions: Vec<String>,
         new_session_system_prompts: Vec<Option<String>>,
         resumed_sessions: Vec<String>,
@@ -3628,6 +3776,10 @@ mod acp_driver_tests {
 
         fn prompts(&self) -> Vec<(String, String)> {
             self.state.lock().unwrap().prompts.clone()
+        }
+
+        fn prompt_blocks(&self) -> Vec<Vec<Value>> {
+            self.state.lock().unwrap().prompt_blocks.clone()
         }
 
         fn new_sessions(&self) -> Vec<String> {
@@ -3757,7 +3909,7 @@ mod acp_driver_tests {
         exited_processes: usize,
         gates: Option<Arc<TestPromptGates>>,
     ) -> Arc<TestPeerLog> {
-        install_test_peer_full(runtime, config, exited_processes, gates, None).await
+        install_test_peer_full(runtime, config, exited_processes, gates, None, false).await
     }
 
     async fn install_test_peer_with_system_prompt(
@@ -3765,7 +3917,25 @@ mod acp_driver_tests {
         config: TestPeerConfig,
         system_prompt_capability: Option<Value>,
     ) -> Arc<TestPeerLog> {
-        install_test_peer_full(runtime, config, 0, None, system_prompt_capability).await
+        install_test_peer_full(runtime, config, 0, None, system_prompt_capability, false).await
+    }
+
+    async fn install_test_peer_with_image_cap(
+        runtime: &RuntimeHandle,
+        config: TestPeerConfig,
+        exited_processes: usize,
+        gates: Option<Arc<TestPromptGates>>,
+        prompt_image_cap: bool,
+    ) -> Arc<TestPeerLog> {
+        install_test_peer_full(
+            runtime,
+            config,
+            exited_processes,
+            gates,
+            None,
+            prompt_image_cap,
+        )
+        .await
     }
 
     async fn install_test_peer_full(
@@ -3774,6 +3944,7 @@ mod acp_driver_tests {
         exited_processes: usize,
         gates: Option<Arc<TestPromptGates>>,
         system_prompt_capability: Option<Value>,
+        prompt_image_cap: bool,
     ) -> Arc<TestPeerLog> {
         let log = Arc::new(TestPeerLog::default());
         let factory_log = Arc::clone(&log);
@@ -3788,6 +3959,7 @@ mod acp_driver_tests {
                     Arc::clone(&factory_log),
                     gates.clone(),
                     system_prompt_capability.clone(),
+                    prompt_image_cap,
                 ));
                 let client = AcpClient::new(client_io, handler);
                 let client = if matches!(config.model_behavior, TestPeerModelBehavior::ModelTimeout)
@@ -3851,6 +4023,7 @@ mod acp_driver_tests {
         log: Arc<TestPeerLog>,
         gates: Option<Arc<TestPromptGates>>,
         system_prompt_capability: Option<Value>,
+        prompt_image_cap: bool,
     ) {
         let (read_half, mut write_half) = tokio::io::split(stream);
         let mut lines = BufReader::new(read_half).lines();
@@ -3894,6 +4067,9 @@ mod acp_driver_tests {
                         "protocolVersion": 1,
                         "agentCapabilities": {
                             "loadSession": config.supports_load,
+                            "promptCapabilities": {
+                                "image": prompt_image_cap,
+                            },
                             "sessionCapabilities": session_caps,
                         },
                         "authMethods": [],
@@ -4068,9 +4244,16 @@ mod acp_driver_tests {
                     }
                     let session_id = param_session_id(&params);
                     let text = prompt_text(&params);
+                    let blocks = params
+                        .as_ref()
+                        .and_then(|value| value.get("prompt"))
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
                     let round = {
                         let mut state = log.state.lock().unwrap();
                         state.prompts.push((session_id.clone(), text));
+                        state.prompt_blocks.push(blocks);
                         state.prompts.len()
                     };
                     write_peer_frame(
@@ -4358,6 +4541,7 @@ mod acp_driver_tests {
             .run_acp_turn(
                 "default",
                 prompt,
+                &[],
                 execution,
                 &antigravity_binding(),
                 &turn,
@@ -4568,6 +4752,7 @@ mod acp_driver_tests {
             .run_acp_turn(
                 "default",
                 "authenticate me",
+                &[],
                 &exec,
                 &antigravity_binding(),
                 &turn_metadata,
@@ -5634,5 +5819,198 @@ mod acp_driver_tests {
         assert_eq!(meta[2].0, "session/resume");
         assert_eq!(meta[2].1["_meta.thinkingLevel"], "Medium");
         assert_eq!(meta[2].1["_meta.mode"], "review");
+    }
+
+    #[tokio::test]
+    async fn multimodal_attachments_send_image_blocks_when_supported_and_degrade_safely() {
+        use super::super::agent_message_delivery::MaterializedPromptAttachment;
+        use base64::Engine as _;
+
+        let (_home, workspace, runtime) = acp_continuity_runtime();
+        let inbox = runtime.agent_home().join("media").join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-image-bytes";
+        std::fs::write(inbox.join("shot.png"), png_bytes).unwrap();
+        std::fs::write(inbox.join("doc.txt"), b"plain doc").unwrap();
+
+        let outside_dir = tempdir().unwrap();
+        let outside_secret = outside_dir.path().join("secret.png");
+        std::fs::write(&outside_secret, b"TOP_SECRET").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_secret, inbox.join("escape.png")).unwrap();
+
+        let attachments = vec![
+            MaterializedPromptAttachment {
+                kind: "image".into(),
+                relative_path: "media/inbox/shot.png".into(),
+                media_type: Some("image/png".into()),
+                name: Some("shot.png".into()),
+            },
+            MaterializedPromptAttachment {
+                kind: "file".into(),
+                relative_path: "media/inbox/doc.txt".into(),
+                media_type: Some("text/plain".into()),
+                name: Some("doc.txt".into()),
+            },
+            MaterializedPromptAttachment {
+                kind: "image".into(),
+                relative_path: "media/inbox/../../outside.png".into(),
+                media_type: Some("image/png".into()),
+                name: Some("traversal.png".into()),
+            },
+            MaterializedPromptAttachment {
+                kind: "image".into(),
+                relative_path: outside_secret.to_string_lossy().into_owned(),
+                media_type: Some("image/png".into()),
+                name: Some("abs.png".into()),
+            },
+            MaterializedPromptAttachment {
+                kind: "image".into(),
+                relative_path: "media/inbox/escape.png".into(),
+                media_type: Some("image/png".into()),
+                name: Some("escape.png".into()),
+            },
+        ];
+
+        // 1. Peer advertises promptCapabilities.image = true
+        let peer_with_image = install_test_peer_with_image_cap(
+            &runtime,
+            TestPeerConfig {
+                supports_resume: true,
+                supports_load: false,
+                resume_missing: false,
+                prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
+            },
+            0,
+            None,
+            true,
+        )
+        .await;
+        let exec = execution(workspace.path(), true);
+        let meta = acp_turn_metadata();
+        runtime
+            .run_acp_turn(
+                "default",
+                "inspect image",
+                &attachments,
+                &exec,
+                &antigravity_binding(),
+                &meta,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let blocks = &peer_with_image.prompt_blocks()[0];
+        assert_eq!(
+            blocks.len(),
+            3,
+            "expected text + valid image + valid file link, ignoring all forged paths: {blocks:?}"
+        );
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["mimeType"], "image/png");
+        assert_eq!(
+            blocks[1]["data"],
+            base64::engine::general_purpose::STANDARD.encode(png_bytes)
+        );
+        assert_eq!(blocks[2]["type"], "resource_link");
+        assert_eq!(blocks[2]["name"], "doc.txt");
+        assert!(blocks[2]["uri"].as_str().unwrap().starts_with("file://"));
+
+        // 2. Peer does NOT advertise promptCapabilities.image
+        let (_home2, workspace2, runtime2) = acp_continuity_runtime();
+        let inbox2 = runtime2.agent_home().join("media").join("inbox");
+        std::fs::create_dir_all(&inbox2).unwrap();
+        std::fs::write(inbox2.join("shot.png"), png_bytes).unwrap();
+        let peer_no_image = install_test_peer_with_image_cap(
+            &runtime2,
+            TestPeerConfig {
+                supports_resume: true,
+                supports_load: false,
+                resume_missing: false,
+                prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
+            },
+            0,
+            None,
+            false,
+        )
+        .await;
+        let exec2 = execution(workspace2.path(), true);
+        runtime2
+            .run_acp_turn(
+                "default",
+                "inspect image without cap",
+                &[MaterializedPromptAttachment {
+                    kind: "image".into(),
+                    relative_path: "media/inbox/shot.png".into(),
+                    media_type: Some("image/png".into()),
+                    name: Some("shot.png".into()),
+                }],
+                &exec2,
+                &antigravity_binding(),
+                &meta,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let blocks2 = &peer_no_image.prompt_blocks()[0];
+        assert_eq!(blocks2.len(), 2, "{blocks2:?}");
+        assert_eq!(blocks2[0]["type"], "text");
+        assert_eq!(blocks2[1]["type"], "resource_link");
+        assert_eq!(blocks2[1]["name"], "shot.png");
+    }
+
+    #[test]
+    fn oversized_acp_image_degrades_to_resource_link_without_failing() {
+        use super::super::agent_message_delivery::MaterializedPromptAttachment;
+
+        let home = tempdir().unwrap();
+        let inbox = home.path().join("media").join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(inbox.join("small.png"), b"12345").unwrap();
+        std::fs::write(inbox.join("big.png"), b"0123456789abcdef").unwrap();
+
+        let caps = holon_acp::protocol::PromptCapabilities {
+            image: true,
+            ..Default::default()
+        };
+        let blocks = build_acp_prompt_blocks(
+            home.path(),
+            "check size budget".into(),
+            &[
+                MaterializedPromptAttachment {
+                    kind: "image".into(),
+                    relative_path: "media/inbox/big.png".into(),
+                    media_type: Some("image/png".into()),
+                    name: Some("big.png".into()),
+                },
+                MaterializedPromptAttachment {
+                    kind: "image".into(),
+                    relative_path: "media/inbox/small.png".into(),
+                    media_type: Some("image/png".into()),
+                    name: Some("small.png".into()),
+                },
+            ],
+            &caps,
+            8,
+            10,
+        );
+
+        assert_eq!(blocks.len(), 3);
+        assert!(matches!(&blocks[0], ContentBlock::Text { .. }));
+        assert!(
+            matches!(&blocks[1], ContentBlock::ResourceLink { name: Some(name), .. } if name == "big.png"),
+            "oversized image must degrade to resource_link: {:?}",
+            blocks[1]
+        );
+        assert!(
+            matches!(&blocks[2], ContentBlock::Image { mime_type, .. } if mime_type == "image/png"),
+            "subsequent within-budget image must still inline: {:?}",
+            blocks[2]
+        );
     }
 }
