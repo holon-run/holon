@@ -7805,6 +7805,24 @@
           "instances": {
             "items": {
               "properties": {
+                "binding_count": {
+                  "default": 0,
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "cached_event_count": {
+                  "default": 0,
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "cached_tool_count": {
+                  "default": 0,
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
                 "close_timeout_ms": {
                   "format": "uint64",
                   "minimum": 0,
@@ -7844,6 +7862,10 @@
                     "type": "string"
                   },
                   "type": "array"
+                },
+                "has_cached_catalog": {
+                  "default": false,
+                  "type": "boolean"
                 },
                 "idle_ttl_secs": {
                   "format": "uint64",
@@ -7929,6 +7951,11 @@
                         },
                         "type": "array"
                       },
+                      "allowed_arguments": {
+                        "additionalProperties": true,
+                        "default": {},
+                        "type": "object"
+                      },
                       "allowed_delivery": {
                         "items": {
                           "type": "string"
@@ -7964,8 +7991,301 @@
             },
             "type": "array"
           },
+          "catalog": {
+            "description": "Locally cached tool/event catalog summary from `$HOLON_HOME/connectors/<id>/manifest.json`.",
+            "properties": {
+              "events": {
+                "items": {
+                  "properties": {
+                    "description": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "events_enumerated": {
+                "type": "boolean"
+              },
+              "server_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "server_version": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "synced": {
+                "type": "boolean"
+              },
+              "synced_at": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "tools": {
+                "items": {
+                  "properties": {
+                    "description": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "synced",
+              "tools",
+              "events",
+              "events_enumerated"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "definition": {
+            "description": "Full editable connector definition (including `env` verbatim for\n authenticated control-plane operators).",
+            "oneOf": [
+              {
+                "properties": {
+                  "args": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "program": {
+                    "type": "string"
+                  },
+                  "transport": {
+                    "const": "stdio",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "transport",
+                  "program"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "transport": {
+                    "const": "streamable_http",
+                    "type": "string"
+                  },
+                  "url": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "transport",
+                  "url"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "headers": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "type": "object"
+                  },
+                  "schema_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "transport": {
+                    "const": "openapi",
+                    "type": "string"
+                  },
+                  "url": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "transport",
+                  "url"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "transport": {
+                    "const": "graphql",
+                    "type": "string"
+                  },
+                  "url": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "transport",
+                  "url"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "schema_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "transport": {
+                    "const": "jsonrpc",
+                    "type": "string"
+                  },
+                  "url": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "transport",
+                  "url"
+                ],
+                "type": "object"
+              }
+            ],
+            "properties": {
+              "close_timeout_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "connect_timeout_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "credential_profile": {
+                "description": "Optional Holon credential profile ID in `$HOLON_HOME/credentials.json`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "enabled": {
+                "default": true,
+                "type": "boolean"
+              },
+              "env": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Child environment overrides for `stdio` plugins. Values may reference\n `{{secret}}`, `{{username}}`, `{{password}}`, or `{{field}}` from the\n bound Holon credential profile. Never exposed to agent shells.",
+                "type": "object"
+              },
+              "exclusive_keys": {
+                "description": "Optional exclusive resource conflict keys forwarded to `uxc_mcp::McpSessionPolicy`.\n When another pooled session holds an overlapping key, it is evicted before connecting.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "idle_ttl_secs": {
+                "description": "Optional idle TTL in seconds for pooled MCP tool sessions.\n `None` or `Some(0)` disables pooling and preserves short-lived\n `connect -> call -> close` behavior (default).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min_poll_interval_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "request_timeout_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "session_scope": {
+                "description": "Isolation scope for pooled MCP tool sessions (`per_agent` by default, or `shared`).",
+                "enum": [
+                  "per_agent",
+                  "shared",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
           "instance": {
             "properties": {
+              "binding_count": {
+                "default": 0,
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cached_event_count": {
+                "default": 0,
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cached_tool_count": {
+                "default": 0,
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
               "close_timeout_ms": {
                 "format": "uint64",
                 "minimum": 0,
@@ -8006,6 +8326,10 @@
                 },
                 "type": "array"
               },
+              "has_cached_catalog": {
+                "default": false,
+                "type": "boolean"
+              },
               "idle_ttl_secs": {
                 "format": "uint64",
                 "minimum": 0,
@@ -8045,6 +8369,7 @@
         },
         "required": [
           "instance",
+          "definition",
           "bindings"
         ],
         "title": "ConnectorDefinitionShowResponse",
@@ -8052,6 +8377,24 @@
       },
       "ConnectorDefinitionWriteResponse": {
         "properties": {
+          "binding_count": {
+            "default": 0,
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cached_event_count": {
+            "default": 0,
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cached_tool_count": {
+            "default": 0,
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
           "close_timeout_ms": {
             "format": "uint64",
             "minimum": 0,
@@ -8091,6 +8434,10 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "has_cached_catalog": {
+            "default": false,
+            "type": "boolean"
           },
           "idle_ttl_secs": {
             "format": "uint64",
@@ -37709,7 +38056,7 @@
         ]
       },
       "get": {
-        "description": "Return one registered connector instance with sanitized registration metadata and its bindings, or 404 connector_not_found.",
+        "description": "Return one registered connector instance with its editable definition (including stdio env for authenticated control-plane operators), bindings, and locally cached catalog summary, or 404 connector_not_found.",
         "operationId": "getConnector",
         "parameters": [
           {

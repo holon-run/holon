@@ -90,6 +90,92 @@ pub(crate) fn catalog_dir(home: &Path, id: &str) -> PathBuf {
     home.join(CATALOG_ROOT).join(installation_component(id))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+pub struct CachedCatalogItemSummary {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+pub struct CachedCatalogSummary {
+    pub synced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
+    pub tools: Vec<CachedCatalogItemSummary>,
+    pub events: Vec<CachedCatalogItemSummary>,
+    pub events_enumerated: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CachedCatalogCounts {
+    pub tool_count: usize,
+    pub event_count: usize,
+}
+
+pub fn read_cached_catalog_counts(home: &Path, id: &str) -> Option<CachedCatalogCounts> {
+    let manifest = read_manifest(home, id).ok()??;
+    Some(CachedCatalogCounts {
+        tool_count: manifest.tools.len(),
+        event_count: manifest.visible_events().len(),
+    })
+}
+
+fn read_cached_item_description(dir: &Path, subdir: &str, file: &str) -> Option<String> {
+    let bytes = fs::read(dir.join(subdir).join(file)).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    value
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+pub fn read_cached_catalog_summary(home: &Path, id: &str) -> Result<Option<CachedCatalogSummary>> {
+    let Some(manifest) = read_manifest(home, id)? else {
+        return Ok(None);
+    };
+    let dir = catalog_dir(home, id);
+    let synced_at = fs::metadata(dir.join("manifest.json"))
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .map(|modified| chrono::DateTime::<chrono::Utc>::from(modified).to_rfc3339());
+    let tools = manifest
+        .tools
+        .iter()
+        .map(|entry| CachedCatalogItemSummary {
+            name: entry.name.clone(),
+            description: read_cached_item_description(&dir, "tools", &entry.file),
+        })
+        .collect();
+    let events = manifest
+        .visible_events()
+        .iter()
+        .map(|entry| CachedCatalogItemSummary {
+            name: entry.name.clone(),
+            description: read_cached_item_description(&dir, "events", &entry.file),
+        })
+        .collect();
+    let (server_name, server_version) = match manifest.server_info {
+        Some(info) => (Some(info.name), Some(info.version)),
+        None => (None, None),
+    };
+    Ok(Some(CachedCatalogSummary {
+        synced: true,
+        synced_at,
+        server_name,
+        server_version,
+        tools,
+        events,
+        events_enumerated: manifest.events_state == EventsState::Complete,
+    }))
+}
+
 pub(crate) fn read_manifest(home: &Path, id: &str) -> Result<Option<Manifest>> {
     let bytes = match fs::read(catalog_dir(home, id).join("manifest.json")) {
         Ok(bytes) => bytes,

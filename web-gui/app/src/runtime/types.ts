@@ -668,6 +668,19 @@ export interface CredentialProfileStatus {
   profile: string;
   kind: string;
   configured: boolean;
+  hasMaterial?: boolean;
+  hasUsername?: boolean;
+  hasPassword?: boolean;
+  hasOauth?: boolean;
+  fieldKeys?: string[];
+  headerKeys?: string[];
+}
+
+export interface SetCredentialOptions {
+  username?: string;
+  password?: string;
+  fields?: Record<string, string>;
+  headers?: Record<string, string>;
 }
 
 export interface CredentialMutationResult {
@@ -678,6 +691,168 @@ export interface CredentialMutationResult {
 export interface CredentialStoreState {
   profiles: CredentialProfileStatus[];
   error?: string;
+}
+
+export type ConnectorTransportKind =
+  | "stdio"
+  | "streamable_http"
+  | "openapi"
+  | "graphql"
+  | "jsonrpc";
+
+export type ConnectorSessionScope = "per_agent" | "shared";
+
+export type ConnectorDefinitionConfig = (
+  | {
+      transport: "stdio";
+      program: string;
+      args?: string[];
+    }
+  | {
+      transport: "streamable_http";
+      url: string;
+    }
+  | {
+      transport: "openapi";
+      url: string;
+      schema_url?: string | null;
+      headers?: Record<string, string>;
+    }
+  | {
+      transport: "graphql";
+      url: string;
+    }
+  | {
+      transport: "jsonrpc";
+      url: string;
+      schema_url?: string | null;
+    }
+) & {
+  enabled: boolean;
+  description?: string | null;
+  credential_profile?: string | null;
+  env?: Record<string, string>;
+  min_poll_interval_ms?: number | null;
+  connect_timeout_ms?: number | null;
+  request_timeout_ms?: number | null;
+  close_timeout_ms?: number | null;
+  idle_ttl_secs?: number | null;
+  session_scope?: ConnectorSessionScope | null;
+  exclusive_keys?: string[];
+};
+
+export interface ConnectorSummary {
+  connectorId: string;
+  enabled: boolean;
+  description: string | null;
+  transport: string;
+  credentialProfile: string | null;
+  envKeys: string[];
+  minPollIntervalMs: number | null;
+  connectTimeoutMs: number | null;
+  requestTimeoutMs: number | null;
+  closeTimeoutMs: number | null;
+  idleTtlSecs: number | null;
+  hasCachedCatalog: boolean;
+  cachedToolCount: number;
+  cachedEventCount: number;
+  bindingCount: number;
+}
+
+export interface ConnectorBindingEventScope {
+  eventName: string;
+  allowedArgumentKeys: string[];
+  allowedArguments: Record<string, unknown>;
+  allowedDelivery: string[];
+}
+
+export interface ConnectorBindingSummary {
+  agentId: string;
+  tools: string[];
+  events: ConnectorBindingEventScope[];
+}
+
+export interface ConnectorCachedCatalogItem {
+  name: string;
+  description: string | null;
+}
+
+export interface ConnectorCachedCatalog {
+  synced: boolean;
+  syncedAt: string | null;
+  serverName: string | null;
+  serverVersion: string | null;
+  tools: ConnectorCachedCatalogItem[];
+  events: ConnectorCachedCatalogItem[];
+  eventsEnumerated: boolean;
+}
+
+export interface ConnectorDetail {
+  instance: ConnectorSummary;
+  definition: ConnectorDefinitionConfig;
+  bindings: ConnectorBindingSummary[];
+  catalog: ConnectorCachedCatalog | null;
+}
+
+export interface ConnectorRemoveResult {
+  connectorId: string;
+  removed: boolean;
+  removedBindings: number;
+}
+
+export interface ConnectorSyncRow {
+  connectorId: string;
+  synced: boolean;
+  skippedOperations?: Record<string, string>;
+}
+
+export interface ConnectorBindingEventInput {
+  event_name: string;
+  allowed_arguments?: Record<string, unknown>;
+  allowed_delivery?: string[];
+}
+
+export interface ConnectorBindingUpsertInput {
+  tools: string[];
+  events: ConnectorBindingEventInput[];
+}
+
+export interface ConnectorBindingRemoveInput {
+  tools?: string[];
+  events?: string[];
+}
+
+export interface AgentConnectorSummary {
+  connectorId: string;
+  transport: string;
+  hasCredentialProfile: boolean;
+  grantedTools: string[];
+  grantedEvents: string[];
+}
+
+export interface AgentConnectorToolSummary {
+  name: string;
+  title: string | null;
+  description: string | null;
+  inputSchema?: unknown;
+  outputSchema?: unknown;
+}
+
+export interface AgentInboxSubscriptionSummary {
+  bindingId: string;
+  ownerAgentId: string;
+  connectorId: string;
+  eventName: string;
+  deliveryMode: string;
+  status: "opening" | "active" | "paused" | "revoked" | "degraded";
+  generation: number;
+  notifyPolicy: "coalesced" | "quiet";
+  gapDetected: boolean;
+  lastError: string | null;
+  remoteCheckpoint: string | null;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string | null;
 }
 
 export interface CodexDeviceLoginResponse {

@@ -86,12 +86,22 @@ pub struct ConnectorDefinitionSummary {
     pub request_timeout_ms: Option<u64>,
     pub close_timeout_ms: Option<u64>,
     pub idle_ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub has_cached_catalog: bool,
+    #[serde(default)]
+    pub cached_tool_count: usize,
+    #[serde(default)]
+    pub cached_event_count: usize,
+    #[serde(default)]
+    pub binding_count: usize,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ConnectorBindingEventSummary {
     pub event_name: String,
     pub allowed_argument_keys: Vec<String>,
+    #[serde(default)]
+    pub allowed_arguments: BTreeMap<String, Value>,
     pub allowed_delivery: Vec<String>,
 }
 
@@ -110,7 +120,13 @@ pub struct ConnectorDefinitionListResponse {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ConnectorDefinitionShowResponse {
     pub instance: ConnectorDefinitionSummary,
+    /// Full editable connector definition (including `env` verbatim for
+    /// authenticated control-plane operators).
+    pub definition: ConnectorInstanceConfigFile,
     pub bindings: Vec<ConnectorBindingSummary>,
+    /// Locally cached tool/event catalog summary from `$HOLON_HOME/connectors/<id>/manifest.json`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<schema::CachedCatalogSummary>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -203,9 +219,12 @@ fn validate_agent_selector(agent_id: &str) -> anyhow::Result<()> {
 }
 
 fn installation_summary(
+    home: &std::path::Path,
     connector_id: &str,
     installation: &ConnectorInstanceConfigFile,
+    binding_count: usize,
 ) -> ConnectorDefinitionSummary {
+    let counts = schema::read_cached_catalog_counts(home, connector_id);
     ConnectorDefinitionSummary {
         connector_id: connector_id.to_owned(),
         enabled: installation.enabled,
@@ -218,7 +237,19 @@ fn installation_summary(
         request_timeout_ms: installation.request_timeout_ms,
         close_timeout_ms: installation.close_timeout_ms,
         idle_ttl_secs: installation.idle_ttl_secs,
+        has_cached_catalog: counts.is_some(),
+        cached_tool_count: counts.map_or(0, |c| c.tool_count),
+        cached_event_count: counts.map_or(0, |c| c.event_count),
+        binding_count,
     }
+}
+
+fn binding_count_for(connectors: &ConnectorConfigFile, connector_id: &str) -> usize {
+    connectors
+        .bindings
+        .iter()
+        .filter(|grant| grant.connector_id == connector_id)
+        .count()
 }
 
 fn grant_summary(grant: &ConnectorBindingConfigFile) -> ConnectorBindingSummary {
@@ -231,6 +262,7 @@ fn grant_summary(grant: &ConnectorBindingConfigFile) -> ConnectorBindingSummary 
             .map(|event| ConnectorBindingEventSummary {
                 event_name: event.event_name.clone(),
                 allowed_argument_keys: event.allowed_arguments.keys().cloned().collect(),
+                allowed_arguments: event.allowed_arguments.clone(),
                 allowed_delivery: event.allowed_delivery.clone(),
             })
             .collect(),
@@ -380,11 +412,14 @@ pub(super) async fn definitions_list(
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
     let state_for_read = state.clone();
     let instances = spawn_config_task(move || {
+        let home = &state_for_read.host.config().home_dir;
         let connectors = load_connectors(&state_for_read).map_err(edit_error)?;
         Ok(connectors
             .instances
             .iter()
-            .map(|(id, installation)| installation_summary(id, installation))
+            .map(|(id, installation)| {
+                installation_summary(home, id, installation, binding_count_for(&connectors, id))
+            })
             .collect())
     })
     .await?;
@@ -399,21 +434,31 @@ pub(super) async fn definition_show(
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
     let state_for_read = state.clone();
     let connector_id_for_read = connector_id.clone();
-    let (instance, bindings) = spawn_config_task(move || {
+    let (instance, definition, bindings, catalog) = spawn_config_task(move || {
+        let home = &state_for_read.host.config().home_dir;
         let connectors = load_connectors(&state_for_read).map_err(edit_error)?;
         let installation =
             get_installation(&connectors, &connector_id_for_read).map_err(edit_error)?;
-        let instance = installation_summary(&connector_id_for_read, installation);
-        let bindings = connectors
+        let bindings: Vec<_> = connectors
             .bindings
             .iter()
             .filter(|grant| grant.connector_id == connector_id_for_read)
             .map(grant_summary)
             .collect();
-        Ok((instance, bindings))
+        let instance =
+            installation_summary(home, &connector_id_for_read, installation, bindings.len());
+        let catalog = schema::read_cached_catalog_summary(home, &connector_id_for_read)
+            .ok()
+            .flatten();
+        Ok((instance, installation.clone(), bindings, catalog))
     })
     .await?;
-    Ok(Json(ConnectorDefinitionShowResponse { instance, bindings }))
+    Ok(Json(ConnectorDefinitionShowResponse {
+        instance,
+        definition,
+        bindings,
+        catalog,
+    }))
 }
 
 pub(super) async fn definition_put(
@@ -427,26 +472,26 @@ pub(super) async fn definition_put(
     let gate = state.connector_catalog_gates.lock(&connector_id).await;
     let state_for_write = state.clone();
     let connector_id_for_write = connector_id.clone();
-    let (_gate, definition) = spawn_config_task(move || {
+    let (_gate, definition, binding_count) = spawn_config_task(move || {
         definition_put_blocking(
             &state_for_write,
             &connector_id_for_write,
             definition,
             &source,
         )
-        .map(|definition| (gate, definition))
+        .map(|(definition, binding_count)| (gate, definition, binding_count))
     })
     .await?;
+    let home = &state.host.config().home_dir;
     if definition.enabled && definition.transport.is_mcp() {
         // Best-effort parity with the CLI add path: a saved enabled MCP
         // definition gets its schema refreshed, failures only warn.
-        let home = &state.host.config().home_dir;
         if let Err(error) = schema::sync_installation(home, &connector_id, &definition).await {
             tracing::warn!("connector {connector_id:?} saved; schema sync failed: {error}");
         }
     }
     Ok(Json(ConnectorDefinitionWriteResponse {
-        instance: installation_summary(&connector_id, &definition),
+        instance: installation_summary(home, &connector_id, &definition, binding_count),
     }))
 }
 
@@ -455,7 +500,7 @@ fn definition_put_blocking(
     connector_id: &str,
     mut definition: ConnectorInstanceConfigFile,
     source: &str,
-) -> HttpResult<ConnectorInstanceConfigFile> {
+) -> HttpResult<(ConnectorInstanceConfigFile, usize)> {
     validate_segment(connector_id, "connector ID").map_err(edit_error)?;
     let home = state.host.config().home_dir.clone();
     if let Some(profile) = definition.credential_profile.as_deref() {
@@ -479,8 +524,9 @@ fn definition_put_blocking(
         connectors
             .instances
             .insert(connector_id.to_owned(), definition.clone());
+        let binding_count = binding_count_for(connectors, connector_id);
         Ok((
-            definition,
+            (definition, binding_count),
             json!({
                 "source": source,
                 "agent_id": Value::Null,
@@ -527,17 +573,22 @@ fn definition_set_enabled_blocking(
         "connector_id": connector_id,
         "operation": if enabled { "enable" } else { "disable" },
     });
+    let home = state.host.config().home_dir.clone();
     commit_connector_mutation(state, None, |connectors| {
         let installation = get_installation(connectors, connector_id)?;
         if enabled {
             installation.validate(connector_id)?;
         }
+        let binding_count = binding_count_for(connectors, connector_id);
         let installation = connectors
             .instances
             .get_mut(connector_id)
             .expect("get_installation verified the connector exists");
         installation.enabled = enabled;
-        Ok((installation_summary(connector_id, installation), audit))
+        Ok((
+            installation_summary(&home, connector_id, installation, binding_count),
+            audit,
+        ))
     })
 }
 

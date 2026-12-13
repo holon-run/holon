@@ -9,6 +9,9 @@ import type {
   AgentLifecycleAttachment,
   AgentSummary,
   AgentControlAction,
+  AgentConnectorSummary,
+  AgentConnectorToolSummary,
+  AgentInboxSubscriptionSummary,
   AgentDeletionResult,
   AgentDeletionStatus,
   AgentTemplateCatalogDiagnostic,
@@ -17,9 +20,17 @@ import type {
   AgentTemplateDetail,
   AgentTemplateDetailState,
   AgentTemplateRemoteSource,
+  ConnectorBindingRemoveInput,
+  ConnectorBindingUpsertInput,
+  ConnectorDefinitionConfig,
+  ConnectorDetail,
+  ConnectorRemoveResult,
+  ConnectorSummary,
+  ConnectorSyncRow,
   CredentialProfileStatus,
   CredentialMutationResult,
   CredentialStoreState,
+  SetCredentialOptions,
   CodexDeviceLoginResponse,
   DashboardMetric,
   MemorySourceContent,
@@ -507,6 +518,65 @@ interface CredentialProfileStatusDto {
   profile?: string;
   kind?: string;
   configured?: boolean;
+  has_material?: boolean;
+  has_username?: boolean;
+  has_password?: boolean;
+  has_oauth?: boolean;
+  field_keys?: string[];
+  header_keys?: string[];
+}
+
+function mapCredentialProfileStatus(dto: CredentialProfileStatusDto | undefined, fallbackProfile?: string, fallbackKind?: string): CredentialProfileStatus {
+  return {
+    profile: dto?.profile ?? fallbackProfile ?? "unknown",
+    kind: dto?.kind ?? fallbackKind ?? "unknown",
+    configured: dto?.configured ?? false,
+    hasMaterial: dto?.has_material ?? false,
+    hasUsername: dto?.has_username ?? false,
+    hasPassword: dto?.has_password ?? false,
+    hasOauth: dto?.has_oauth ?? false,
+    fieldKeys: dto?.field_keys ?? [],
+    headerKeys: dto?.header_keys ?? [],
+  };
+}
+
+type ConnectorDefinitionListDto = components["schemas"]["ConnectorDefinitionListResponse"];
+type ConnectorDefinitionShowDto = components["schemas"]["ConnectorDefinitionShowResponse"];
+type ConnectorDefinitionWriteDto = components["schemas"]["ConnectorDefinitionWriteResponse"];
+type ConnectorDefinitionRemoveDto = components["schemas"]["ConnectorDefinitionRemoveResponse"];
+type ConnectorSyncResponseDto = components["schemas"]["ConnectorSyncResponse"];
+type ConnectorBindingWriteDto = components["schemas"]["ConnectorBindingWriteResponse"];
+type ConnectorBindingRemoveDto = components["schemas"]["ConnectorBindingRemoveResponse"];
+type AgentConnectorListDto = components["schemas"]["McpInstallationListResponse"];
+type AgentConnectorToolListDto = components["schemas"]["McpToolListResponse"];
+type InboxSubscriptionListDto = components["schemas"]["InboxMcpSubscriptionListResponse"];
+
+function mapConnectorSummary(dto: ConnectorDefinitionListDto["instances"][number]): ConnectorSummary {
+  return {
+    connectorId: dto.connector_id,
+    enabled: dto.enabled,
+    description: dto.description ?? null,
+    transport: dto.transport,
+    credentialProfile: dto.credential_profile ?? null,
+    envKeys: dto.env_keys ?? [],
+    minPollIntervalMs: dto.min_poll_interval_ms ?? null,
+    connectTimeoutMs: dto.connect_timeout_ms ?? null,
+    requestTimeoutMs: dto.request_timeout_ms ?? null,
+    closeTimeoutMs: dto.close_timeout_ms ?? null,
+    idleTtlSecs: dto.idle_ttl_secs ?? null,
+    hasCachedCatalog: dto.has_cached_catalog ?? false,
+    cachedToolCount: dto.cached_tool_count ?? 0,
+    cachedEventCount: dto.cached_event_count ?? 0,
+    bindingCount: dto.binding_count ?? 0,
+  };
+}
+
+function mapConnectorSyncRows(dto: ConnectorSyncResponseDto): ConnectorSyncRow[] {
+  return (dto.instances ?? []).map((row) => ({
+    connectorId: row.connector_id,
+    synced: row.synced,
+    ...(row.skipped_operations ? { skippedOperations: row.skipped_operations } : {}),
+  }));
 }
 
 interface CredentialListResponseDto {
@@ -1557,34 +1627,36 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
       try {
         const response = await getJson<CredentialListResponseDto>(fetchImpl, baseUrl, "/control/runtime/credentials", { headers: requestHeaders });
         return {
-          profiles: (response.profiles ?? []).map((p) => ({
-            profile: p.profile ?? "unknown",
-            kind: p.kind ?? "unknown",
-            configured: p.configured ?? false,
-          })),
+          profiles: (response.profiles ?? []).map((p) => mapCredentialProfileStatus(p)),
         };
       } catch (error) {
         return { profiles: [], error: error instanceof Error ? error.message : String(error) };
       }
     },
-    async setCredential(profile: string, kind: string, material: string): Promise<CredentialMutationResult> {
+    async setCredential(
+      profile: string,
+      kind: string,
+      material: string,
+      options?: SetCredentialOptions,
+    ): Promise<CredentialMutationResult> {
       if (!baseUrl) {
         throw new Error("Holon API base URL is not configured.");
       }
+      const payload: Record<string, unknown> = { kind, material };
+      if (options?.username !== undefined) payload.username = options.username;
+      if (options?.password !== undefined) payload.password = options.password;
+      if (options?.fields && Object.keys(options.fields).length > 0) payload.fields = options.fields;
+      if (options?.headers && Object.keys(options.headers).length > 0) payload.headers = options.headers;
       const response = await putJson<SetCredentialResponseDto>(
         fetchImpl,
         baseUrl,
         `/control/runtime/credentials/${encodeURIComponent(profile)}`,
-        { kind, material },
+        payload,
         requestHeaders,
         { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
       );
       return {
-        profile: {
-          profile: response.profile?.profile ?? profile,
-          kind: response.profile?.kind ?? kind,
-          configured: response.profile?.configured ?? true,
-        },
+        profile: mapCredentialProfileStatus(response.profile, profile, kind),
         reloadGeneration: response.reload_generation ?? 0,
       };
     },
@@ -1603,6 +1675,250 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
       return {
         reloadGeneration: response.reload_generation ?? 0,
       };
+    },
+    async listConnectors(): Promise<ConnectorSummary[]> {
+      if (!baseUrl) {
+        return [];
+      }
+      const response = await getJson<ConnectorDefinitionListDto>(
+        fetchImpl,
+        baseUrl,
+        "/control/connectors",
+        { headers: requestHeaders, timeoutMs: USER_ACTION_TIMEOUT_MS },
+      );
+      return (response.instances ?? []).map(mapConnectorSummary);
+    },
+    async getConnector(connectorId: string): Promise<ConnectorDetail> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await getJson<ConnectorDefinitionShowDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connectors/${encodeURIComponent(connectorId)}`,
+        { headers: requestHeaders, timeoutMs: USER_ACTION_TIMEOUT_MS },
+      );
+      return {
+        instance: mapConnectorSummary(response.instance),
+        definition: response.definition as unknown as ConnectorDefinitionConfig,
+        bindings: (response.bindings ?? []).map((binding) => ({
+          agentId: binding.agent_id,
+          tools: binding.tools ?? [],
+          events: (binding.events ?? []).map((event) => ({
+            eventName: event.event_name,
+            allowedArgumentKeys: event.allowed_argument_keys ?? [],
+            allowedArguments: event.allowed_arguments ?? {},
+            allowedDelivery: event.allowed_delivery ?? [],
+          })),
+        })),
+        catalog: response.catalog
+          ? {
+              synced: response.catalog.synced,
+              syncedAt: response.catalog.synced_at ?? null,
+              serverName: response.catalog.server_name ?? null,
+              serverVersion: response.catalog.server_version ?? null,
+              tools: (response.catalog.tools ?? []).map((tool) => ({
+                name: tool.name,
+                description: tool.description ?? null,
+              })),
+              events: (response.catalog.events ?? []).map((event) => ({
+                name: event.name,
+                description: event.description ?? null,
+              })),
+              eventsEnumerated: response.catalog.events_enumerated,
+            }
+          : null,
+      };
+    },
+    async putConnector(
+      connectorId: string,
+      definition: ConnectorDefinitionConfig,
+    ): Promise<ConnectorSummary> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await putJson<ConnectorDefinitionWriteDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connectors/${encodeURIComponent(connectorId)}`,
+        definition as unknown as Record<string, unknown>,
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return mapConnectorSummary(response);
+    },
+    async setConnectorEnabled(
+      connectorId: string,
+      enabled: boolean,
+    ): Promise<ConnectorSummary> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await putJson<ConnectorDefinitionWriteDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connectors/${encodeURIComponent(connectorId)}/enabled`,
+        { enabled },
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return mapConnectorSummary(response);
+    },
+    async deleteConnector(connectorId: string): Promise<ConnectorRemoveResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await deleteJson<ConnectorDefinitionRemoveDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connectors/${encodeURIComponent(connectorId)}`,
+        null,
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return {
+        connectorId: response.connector_id,
+        removed: response.removed,
+        removedBindings: response.removed_bindings,
+      };
+    },
+    async syncConnectors(connectorId?: string): Promise<ConnectorSyncRow[]> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<ConnectorSyncResponseDto>(
+        fetchImpl,
+        baseUrl,
+        "/control/connectors",
+        connectorId ? { connector_id: connectorId } : {},
+        requestHeaders,
+        { timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
+      );
+      return mapConnectorSyncRows(response);
+    },
+    async listAgentConnectors(agentId: string): Promise<AgentConnectorSummary[]> {
+      if (!baseUrl) {
+        return [];
+      }
+      const response = await getJson<AgentConnectorListDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/connectors`,
+        { headers: requestHeaders, timeoutMs: USER_ACTION_TIMEOUT_MS },
+      );
+      return (response.items ?? []).map((item) => ({
+        connectorId: item.connector_id,
+        transport: item.transport,
+        hasCredentialProfile: item.has_credential_profile,
+        grantedTools: item.granted_tools ?? [],
+        grantedEvents: item.granted_events ?? [],
+      }));
+    },
+    async upsertAgentConnectorBinding(
+      agentId: string,
+      connectorId: string,
+      input: ConnectorBindingUpsertInput,
+    ): Promise<{ agentId: string; connectorId: string; bound: boolean }> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await putJson<ConnectorBindingWriteDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/connectors/${encodeURIComponent(connectorId)}/binding`,
+        { tools: input.tools, events: input.events },
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return {
+        agentId: response.agent_id,
+        connectorId: response.connector_id,
+        bound: response.bound,
+      };
+    },
+    async removeAgentConnectorBinding(
+      agentId: string,
+      connectorId: string,
+      input: ConnectorBindingRemoveInput = {},
+    ): Promise<{ agentId: string; connectorId: string; unbound: boolean }> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await deleteJson<ConnectorBindingRemoveDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/connectors/${encodeURIComponent(connectorId)}/binding`,
+        { tools: input.tools ?? [], events: input.events ?? [] },
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return {
+        agentId: response.agent_id,
+        connectorId: response.connector_id,
+        unbound: response.unbound,
+      };
+    },
+    async syncAgentConnector(agentId: string, connectorId: string): Promise<ConnectorSyncRow[]> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<ConnectorSyncResponseDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/connectors/${encodeURIComponent(connectorId)}/sync`,
+        {},
+        requestHeaders,
+        { timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
+      );
+      return mapConnectorSyncRows(response);
+    },
+    async listAgentConnectorTools(
+      agentId: string,
+      connectorId: string,
+    ): Promise<AgentConnectorToolSummary[]> {
+      if (!baseUrl) {
+        return [];
+      }
+      const response = await getJson<AgentConnectorToolListDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/connectors/${encodeURIComponent(connectorId)}/tools`,
+        { headers: requestHeaders, timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return (response.tools ?? []).map((tool) => ({
+        name: tool.name,
+        title: tool.title ?? null,
+        description: tool.description ?? null,
+        inputSchema: tool.input_schema,
+        outputSchema: tool.output_schema,
+      }));
+    },
+    async listAgentInboxSubscriptions(agentId: string): Promise<AgentInboxSubscriptionSummary[]> {
+      if (!baseUrl) {
+        return [];
+      }
+      const response = await getJson<InboxSubscriptionListDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/inbox/subscriptions`,
+        { headers: requestHeaders, timeoutMs: USER_ACTION_TIMEOUT_MS },
+      );
+      return (response.items ?? []).map((item) => ({
+        bindingId: item.binding_id,
+        ownerAgentId: item.owner_agent_id,
+        connectorId: item.connector_id,
+        eventName: item.event_name,
+        deliveryMode: item.delivery_mode,
+        status: item.status,
+        generation: item.generation,
+        notifyPolicy: item.notify_policy,
+        gapDetected: item.gap_detected,
+        lastError: item.last_error ?? null,
+        remoteCheckpoint: item.remote_checkpoint ?? null,
+        createdAt: item.created_at,
+        updatedAt: item.updated_at,
+        expiresAt: item.expires_at ?? null,
+      }));
     },
     async startCodexDeviceLogin(providerId = "openai-codex"): Promise<CodexDeviceLoginResponse> {
       if (!baseUrl) {

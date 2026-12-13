@@ -2303,3 +2303,277 @@ describe("same-origin GUI API base", () => {
     }
   });
 });
+
+describe("connector and credential control client methods", () => {
+  it("maps enriched credential metadata and sends structured credential options", async () => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/control/runtime/credentials") && (!init?.method || init.method === "GET")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            profiles: [
+              {
+                profile: "feishu-prod",
+                kind: "api_key",
+                configured: true,
+                has_material: false,
+                has_username: false,
+                has_password: false,
+                has_oauth: false,
+                field_keys: ["app_id", "app_secret"],
+                header_keys: ["x-tenant"],
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/control/runtime/credentials/feishu-prod") && init?.method === "PUT") {
+        expect(JSON.parse(String(init.body))).toEqual({
+          kind: "api_key",
+          material: "",
+          fields: { app_id: "id-1", app_secret: "sec-1" },
+          headers: { "x-tenant": "t-1" },
+        });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            reload_generation: 4,
+            profile: {
+              profile: "feishu-prod",
+              kind: "api_key",
+              configured: true,
+              has_material: false,
+              has_username: false,
+              has_password: false,
+              has_oauth: false,
+              field_keys: ["app_id", "app_secret"],
+              header_keys: ["x-tenant"],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const client = createRuntimeClient({ mode: "remote", baseUrl: "http://example.test:7878", fetchImpl });
+    const listed = await client.listCredentials();
+    expect(listed.profiles).toEqual([
+      {
+        profile: "feishu-prod",
+        kind: "api_key",
+        configured: true,
+        hasMaterial: false,
+        hasUsername: false,
+        hasPassword: false,
+        hasOauth: false,
+        fieldKeys: ["app_id", "app_secret"],
+        headerKeys: ["x-tenant"],
+      },
+    ]);
+
+    const updated = await client.setCredential("feishu-prod", "api_key", "", {
+      fields: { app_id: "id-1", app_secret: "sec-1" },
+      headers: { "x-tenant": "t-1" },
+    });
+    expect(updated.reloadGeneration).toBe(4);
+    expect(updated.profile?.fieldKeys).toEqual(["app_id", "app_secret"]);
+  });
+
+  it("handles connector CRUD, detail catalog, sync, agent bindings, tools, and inbox subscriptions", async () => {
+    const summaryDto = {
+      connector_id: "github",
+      enabled: true,
+      description: "GitHub MCP",
+      transport: "stdio",
+      credential_profile: "gh-token",
+      env_keys: ["GITHUB_TOKEN"],
+      min_poll_interval_ms: null,
+      connect_timeout_ms: null,
+      request_timeout_ms: null,
+      close_timeout_ms: null,
+      idle_ttl_secs: 120,
+      has_cached_catalog: true,
+      cached_tool_count: 2,
+      cached_event_count: 1,
+      binding_count: 1,
+    };
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/control/connectors") && method === "GET") {
+        return new Response(JSON.stringify({ instances: [summaryDto] }), { status: 200 });
+      }
+      if (url.endsWith("/control/connectors/github") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            instance: summaryDto,
+            definition: {
+              transport: "stdio",
+              program: "agentinbox-github-mcp",
+              args: ["--stdio"],
+              enabled: true,
+              env: { GITHUB_TOKEN: "{{secret}}" },
+              credential_profile: "gh-token",
+              idle_ttl_secs: 120,
+            },
+            bindings: [
+              {
+                agent_id: "agent-a",
+                tools: ["list_issues"],
+                events: [
+                  {
+                    event_name: "pr_review",
+                    allowed_argument_keys: ["repo"],
+                    allowed_arguments: { repo: "holon-run/holon" },
+                    allowed_delivery: ["poll"],
+                  },
+                ],
+              },
+            ],
+            catalog: {
+              synced: true,
+              synced_at: "2026-12-13T10:00:00Z",
+              server_name: "agentinbox-github-mcp",
+              server_version: "1.0.0",
+              events_enumerated: true,
+              tools: [{ name: "list_issues", description: "List issues" }],
+              events: [{ name: "pr_review", description: "PR reviews" }],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/control/connectors/github") && method === "PUT") {
+        return new Response(JSON.stringify(summaryDto), { status: 200 });
+      }
+      if (url.endsWith("/control/connectors/github/enabled") && method === "PUT") {
+        return new Response(JSON.stringify({ ...summaryDto, enabled: false }), { status: 200 });
+      }
+      if (url.endsWith("/control/connectors/github") && method === "DELETE") {
+        return new Response(JSON.stringify({ connector_id: "github", removed: true, removed_bindings: 1 }), { status: 200 });
+      }
+      if (url.endsWith("/control/connectors") && method === "POST") {
+        return new Response(
+          JSON.stringify({ instances: [{ connector_id: "github", synced: true }] }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/control/agents/agent-a/connectors") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            agent_id: "agent-a",
+            items: [
+              {
+                connector_id: "github",
+                transport: "stdio",
+                has_credential_profile: true,
+                granted_tools: ["list_issues"],
+                granted_events: ["pr_review"],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/control/agents/agent-a/connectors/github/binding") && method === "PUT") {
+        return new Response(JSON.stringify({ agent_id: "agent-a", connector_id: "github", bound: true }), { status: 200 });
+      }
+      if (url.endsWith("/control/agents/agent-a/connectors/github/binding") && method === "DELETE") {
+        expect(JSON.parse(String(init?.body))).toEqual({ tools: [], events: [] });
+        return new Response(JSON.stringify({ agent_id: "agent-a", connector_id: "github", unbound: true }), { status: 200 });
+      }
+      if (url.endsWith("/control/agents/agent-a/connectors/github/sync") && method === "POST") {
+        return new Response(
+          JSON.stringify({ instances: [{ connector_id: "github", synced: true }] }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/control/agents/agent-a/connectors/github/tools") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            agent_id: "agent-a",
+            connector_id: "github",
+            tools: [{ name: "list_issues", title: "List Issues", description: "List issues" }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/control/agents/agent-a/inbox/subscriptions") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            agent_id: "agent-a",
+            items: [
+              {
+                binding_id: "mcp:abc",
+                owner_agent_id: "agent-a",
+                connector_id: "github",
+                event_name: "pr_review",
+                arguments: {},
+                delivery_mode: "poll",
+                status: "active",
+                generation: 2,
+                notify_policy: "coalesced",
+                quiet_window_ms: 1000,
+                max_hold_ms: 5000,
+                retire_on_terminal: false,
+                gap_detected: false,
+                last_error: null,
+                remote_checkpoint: "cp-1",
+                created_at: "2026-12-13T09:00:00Z",
+                updated_at: "2026-12-13T10:00:00Z",
+                expires_at: null,
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const client = createRuntimeClient({ mode: "remote", baseUrl: "http://example.test:7878", fetchImpl });
+
+    const connectors = await client.listConnectors();
+    expect(connectors).toHaveLength(1);
+    expect(connectors[0]).toMatchObject({
+      connectorId: "github",
+      hasCachedCatalog: true,
+      cachedToolCount: 2,
+      cachedEventCount: 1,
+      bindingCount: 1,
+    });
+
+    const detail = await client.getConnector("github");
+    expect(detail.definition.transport).toBe("stdio");
+    if (detail.definition.transport === "stdio") {
+      expect(detail.definition.program).toBe("agentinbox-github-mcp");
+      expect(detail.definition.env).toEqual({ GITHUB_TOKEN: "{{secret}}" });
+    }
+    expect(detail.catalog?.tools).toEqual([{ name: "list_issues", description: "List issues" }]);
+    expect(detail.bindings[0].events[0].allowedArguments).toEqual({ repo: "holon-run/holon" });
+
+    expect((await client.putConnector("github", detail.definition)).connectorId).toBe("github");
+    expect((await client.setConnectorEnabled("github", false)).enabled).toBe(false);
+    expect((await client.syncConnectors("github"))[0]).toEqual({ connectorId: "github", synced: true });
+    expect(await client.deleteConnector("github")).toEqual({ connectorId: "github", removed: true, removedBindings: 1 });
+
+    expect((await client.listAgentConnectors("agent-a"))[0].grantedTools).toEqual(["list_issues"]);
+    expect((await client.upsertAgentConnectorBinding("agent-a", "github", { tools: ["*"], events: [] })).bound).toBe(true);
+    expect((await client.removeAgentConnectorBinding("agent-a", "github")).unbound).toBe(true);
+    expect((await client.syncAgentConnector("agent-a", "github"))[0].synced).toBe(true);
+    expect((await client.listAgentConnectorTools("agent-a", "github"))[0].name).toBe("list_issues");
+    expect((await client.listAgentInboxSubscriptions("agent-a"))[0]).toMatchObject({
+      bindingId: "mcp:abc",
+      connectorId: "github",
+      eventName: "pr_review",
+      status: "active",
+    });
+  });
+});

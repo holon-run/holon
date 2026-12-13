@@ -8,11 +8,45 @@ pub use holon_provider::config::{
 
 const CREDENTIAL_STORE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct CredentialProfileStatus {
     pub profile: String,
     pub kind: String,
     pub configured: bool,
+    #[serde(default)]
+    pub has_material: bool,
+    #[serde(default)]
+    pub has_username: bool,
+    #[serde(default)]
+    pub has_password: bool,
+    #[serde(default)]
+    pub has_oauth: bool,
+    #[serde(default)]
+    pub field_keys: Vec<String>,
+    #[serde(default)]
+    pub header_keys: Vec<String>,
+}
+
+impl CredentialProfileStatus {
+    fn from_entry(profile: String, entry: &CredentialProfileFile) -> Self {
+        Self {
+            profile,
+            kind: entry.kind.as_str().to_string(),
+            configured: entry.is_configured(),
+            has_material: !entry.material.trim().is_empty(),
+            has_username: entry
+                .username
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty()),
+            has_password: entry
+                .password
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty()),
+            has_oauth: entry.oauth.is_some(),
+            field_keys: entry.fields.keys().cloned().collect(),
+            header_keys: entry.headers.keys().cloned().collect(),
+        }
+    }
 }
 
 pub fn credential_store_path(home_dir: &Path) -> PathBuf {
@@ -54,15 +88,12 @@ pub fn write_credential_profile_at(
             "credential profile must have non-empty material or fields"
         ));
     }
+    let status = CredentialProfileStatus::from_entry(profile.clone(), &entry);
     let _lock = CredentialStoreLock::acquire_blocking(path, CREDENTIAL_STORE_LOCK_TIMEOUT)?;
     let mut store = load_credential_store_at(path)?;
-    store.profiles.insert(profile.clone(), entry);
+    store.profiles.insert(profile, entry);
     save_credential_store_at(path, &store)?;
-    Ok(CredentialProfileStatus {
-        profile,
-        kind: kind.as_str().to_string(),
-        configured: true,
-    })
+    Ok(status)
 }
 
 /// Validate explicit fields and canonicalize header names before storing a
@@ -103,6 +134,12 @@ pub fn remove_credential_profile_at(path: &Path, profile: &str) -> Result<Creden
             .map(|entry| entry.kind.as_str().to_string())
             .unwrap_or_else(|| "unknown".to_string()),
         configured: false,
+        has_material: false,
+        has_username: false,
+        has_password: false,
+        has_oauth: false,
+        field_keys: Vec::new(),
+        header_keys: Vec::new(),
     })
 }
 
@@ -111,11 +148,7 @@ pub fn list_credential_profiles_at(path: &Path) -> Result<Vec<CredentialProfileS
     Ok(store
         .profiles
         .into_iter()
-        .map(|(profile, entry)| CredentialProfileStatus {
-            profile,
-            kind: entry.kind.as_str().to_string(),
-            configured: entry.is_configured(),
-        })
+        .map(|(profile, entry)| CredentialProfileStatus::from_entry(profile, &entry))
         .collect())
 }
 
