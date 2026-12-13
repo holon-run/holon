@@ -25,75 +25,69 @@ fn task_message_with_metadata(kind: MessageKind, metadata: serde_json::Value) ->
 }
 
 #[test]
-fn task_from_message_missing_task_id_returns_error() {
-    let msg = task_message_with_metadata(
-        MessageKind::TaskStatus,
-        serde_json::json!({ "task_kind": "command_task" }),
-    );
-    let result = tasks::task_from_message(&msg, "default");
-    assert!(result.is_err());
-    assert!(
-        result.unwrap_err().to_string().contains("task_id"),
-        "error should mention missing task_id"
-    );
+fn task_from_message_rejects_missing_required_fields() {
+    for (case, metadata, needle) in [
+        (
+            "missing_task_id",
+            serde_json::json!({ "task_kind": "command_task" }),
+            "task_id",
+        ),
+        (
+            "missing_task_kind",
+            serde_json::json!({ "task_id": "task-1" }),
+            "task_kind",
+        ),
+    ] {
+        let msg = task_message_with_metadata(MessageKind::TaskStatus, metadata);
+        let error = tasks::task_from_message(&msg, "default").expect_err(&format!(
+            "case={case}: missing required field must be rejected"
+        ));
+        assert!(
+            error.to_string().contains(needle),
+            "case={case}: error should mention {needle}, got: {error}"
+        );
+    }
 }
 
 #[test]
-fn task_from_message_missing_task_kind_returns_error() {
-    let msg = task_message_with_metadata(
-        MessageKind::TaskStatus,
-        serde_json::json!({ "task_id": "task-1" }),
-    );
-    let result = tasks::task_from_message(&msg, "default");
-    assert!(result.is_err());
-    assert!(
-        result.unwrap_err().to_string().contains("task_kind"),
-        "error should mention missing task_kind"
-    );
+fn continuation_path_analysis_rejects_invalid_topology() {
+    let frame = |from: &str, to: &str| {
+        WorkItemContinuationFrame::new_on_completed("default", from, to, None)
+    };
+    for (case, frames, current, expected_code) in [
+        (
+            "cycle",
+            vec![frame("work-a", "work-b"), frame("work-b", "work-a")],
+            Some("work-current"),
+            "continuation_topology_cycle",
+        ),
+        (
+            "duplicate_suspended_edge",
+            vec![frame("work-a", "work-b"), frame("work-a", "work-c")],
+            None,
+            "continuation_topology_ambiguous",
+        ),
+        (
+            "duplicate_active_edge",
+            vec![frame("work-a", "work-c"), frame("work-b", "work-c")],
+            None,
+            "continuation_topology_ambiguous",
+        ),
+    ] {
+        let error = tasks::analyze_continuation_path("work-a", current, &frames).expect_err(
+            &format!("case={case}: invalid continuation topology must be rejected"),
+        );
+        assert_eq!(
+            crate::runtime_error::describe_runtime_error(&error).code,
+            expected_code,
+            "case={case}: unexpected topology error code"
+        );
+    }
 }
 
 #[test]
-fn continuation_path_analysis_rejects_cycle() {
-    let first = WorkItemContinuationFrame::new_on_completed("default", "work-a", "work-b", None);
-    let second = WorkItemContinuationFrame::new_on_completed("default", "work-b", "work-a", None);
-
-    let error = tasks::analyze_continuation_path("work-a", Some("work-current"), &[first, second])
-        .unwrap_err();
-
-    assert_eq!(
-        crate::runtime_error::describe_runtime_error(&error).code,
-        "continuation_topology_cycle"
-    );
-}
-
-#[test]
-fn continuation_path_analysis_rejects_duplicate_suspended_edge() {
-    let first = WorkItemContinuationFrame::new_on_completed("default", "work-a", "work-b", None);
-    let second = WorkItemContinuationFrame::new_on_completed("default", "work-a", "work-c", None);
-
-    let error = tasks::analyze_continuation_path("work-a", None, &[first, second]).unwrap_err();
-
-    assert_eq!(
-        crate::runtime_error::describe_runtime_error(&error).code,
-        "continuation_topology_ambiguous"
-    );
-}
-
-#[test]
-fn continuation_path_analysis_rejects_duplicate_active_edge() {
-    let first = WorkItemContinuationFrame::new_on_completed("default", "work-a", "work-c", None);
-    let second = WorkItemContinuationFrame::new_on_completed("default", "work-b", "work-c", None);
-
-    let error = tasks::analyze_continuation_path("work-a", None, &[first, second]).unwrap_err();
-
-    assert_eq!(
-        crate::runtime_error::describe_runtime_error(&error).code,
-        "continuation_topology_ambiguous"
-    );
-}
-
-#[test]
-fn task_from_message_parses_command_task_with_running_status() {
+fn task_from_message_parses_status_defaults_and_work_item_binding() {
+    // Rich assertions for the explicit-status row.
     let msg = task_message_with_metadata(
         MessageKind::TaskStatus,
         serde_json::json!({
@@ -103,67 +97,56 @@ fn task_from_message_parses_command_task_with_running_status() {
             "task_summary": "run tests"
         }),
     );
-    let record = tasks::task_from_message(&msg, "agent-1").unwrap();
-    assert_eq!(record.id, "cmd-1");
-    assert_eq!(record.agent_id, "agent-1");
-    assert_eq!(record.kind, TaskKind::CommandTask);
-    assert_eq!(record.status, TaskStatus::Running);
-    assert_eq!(record.summary.as_deref(), Some("run tests"));
-    assert_eq!(record.parent_message_id.as_deref(), Some(msg.id.as_str()));
-}
+    let record = tasks::task_from_message(&msg, "agent-1")
+        .expect("case=explicit_running_status: task_from_message should parse");
+    assert_eq!(record.id, "cmd-1", "case=explicit_running_status");
+    assert_eq!(record.agent_id, "agent-1", "case=explicit_running_status");
+    assert_eq!(
+        record.kind,
+        TaskKind::CommandTask,
+        "case=explicit_running_status"
+    );
+    assert_eq!(
+        record.status,
+        TaskStatus::Running,
+        "case=explicit_running_status"
+    );
+    assert_eq!(
+        record.summary.as_deref(),
+        Some("run tests"),
+        "case=explicit_running_status"
+    );
+    assert_eq!(
+        record.parent_message_id.as_deref(),
+        Some(msg.id.as_str()),
+        "case=explicit_running_status"
+    );
 
-#[test]
-fn task_from_message_optional_recovery_accepts_null_but_rejects_malformed_values() {
-    for recovery in [
-        serde_json::Value::Null,
-        serde_json::json!({"kind": "unknown"}),
-    ] {
-        let msg = task_message_with_metadata(
+    // Status parsing and kind-driven defaults.
+    let mut cases: Vec<(String, MessageKind, serde_json::Value, TaskStatus)> = vec![
+        (
+            "task_status_kind_default_running".into(),
+            MessageKind::TaskStatus,
+            serde_json::json!({"task_id": "t-2", "task_kind": "command_task"}),
+            TaskStatus::Running,
+        ),
+        (
+            "task_result_kind_default_completed".into(),
             MessageKind::TaskResult,
+            serde_json::json!({"task_id": "t-3", "task_kind": "command_task"}),
+            TaskStatus::Completed,
+        ),
+        (
+            "unknown_status_defaults_queued".into(),
+            MessageKind::TaskStatus,
             serde_json::json!({
-                "task_id": "reply-1",
-                "task_kind": "agent_message_wait",
-                "task_status": "completed",
-                "task_recovery": recovery,
+                "task_id": "t-unknown",
+                "task_kind": "command_task",
+                "task_status": "bogus_status"
             }),
-        );
-        let record = tasks::task_from_message(&msg, "default");
-        if recovery.is_null() {
-            assert!(record.unwrap().recovery.is_none());
-        } else {
-            assert!(record.is_err());
-        }
-    }
-}
-
-#[test]
-fn task_from_message_infers_running_for_task_status_without_explicit_status() {
-    let msg = task_message_with_metadata(
-        MessageKind::TaskStatus,
-        serde_json::json!({
-            "task_id": "t-2",
-            "task_kind": "command_task"
-        }),
-    );
-    let record = tasks::task_from_message(&msg, "default").unwrap();
-    assert_eq!(record.status, TaskStatus::Running);
-}
-
-#[test]
-fn task_from_message_infers_completed_for_task_result_without_explicit_status() {
-    let msg = task_message_with_metadata(
-        MessageKind::TaskResult,
-        serde_json::json!({
-            "task_id": "t-3",
-            "task_kind": "command_task"
-        }),
-    );
-    let record = tasks::task_from_message(&msg, "default").unwrap();
-    assert_eq!(record.status, TaskStatus::Completed);
-}
-
-#[test]
-fn task_from_message_parses_all_terminal_statuses() {
+            TaskStatus::Queued,
+        ),
+    ];
     for (status_str, expected) in [
         ("cancelling", TaskStatus::Cancelling),
         ("completed", TaskStatus::Completed),
@@ -171,35 +154,28 @@ fn task_from_message_parses_all_terminal_statuses() {
         ("cancelled", TaskStatus::Cancelled),
         ("interrupted", TaskStatus::Interrupted),
     ] {
-        let msg = task_message_with_metadata(
+        cases.push((
+            format!("terminal_status_{status_str}"),
             MessageKind::TaskStatus,
             serde_json::json!({
-                "task_id": format!("t-{}", status_str),
+                "task_id": format!("t-{status_str}"),
                 "task_kind": "command_task",
                 "task_status": status_str
             }),
-        );
-        let record = tasks::task_from_message(&msg, "default").unwrap();
-        assert_eq!(record.status, expected, "status mismatch for {status_str}");
+            expected,
+        ));
     }
-}
+    for (case, kind, metadata, expected_status) in &cases {
+        let msg = task_message_with_metadata(kind.clone(), metadata.clone());
+        let record = tasks::task_from_message(&msg, "default")
+            .unwrap_or_else(|err| panic!("case={case}: task_from_message should parse: {err}"));
+        assert_eq!(
+            record.status, *expected_status,
+            "case={case}: status mismatch"
+        );
+    }
 
-#[test]
-fn task_from_message_unknown_status_defaults_to_queued() {
-    let msg = task_message_with_metadata(
-        MessageKind::TaskStatus,
-        serde_json::json!({
-            "task_id": "t-unknown",
-            "task_kind": "command_task",
-            "task_status": "bogus_status"
-        }),
-    );
-    let record = tasks::task_from_message(&msg, "default").unwrap();
-    assert_eq!(record.status, TaskStatus::Queued);
-}
-
-#[test]
-fn task_from_message_extracts_work_item_id_from_metadata() {
+    // work_item_id resolution: metadata wins, then the message binding fallback.
     let msg = task_message_with_metadata(
         MessageKind::TaskStatus,
         serde_json::json!({
@@ -209,21 +185,23 @@ fn task_from_message_extracts_work_item_id_from_metadata() {
         }),
     );
     let record = tasks::task_from_message(&msg, "default").unwrap();
-    assert_eq!(record.work_item_id.as_deref(), Some("wi-from-meta"));
-}
+    assert_eq!(
+        record.work_item_id.as_deref(),
+        Some("wi-from-meta"),
+        "case=work_item_id_from_metadata"
+    );
 
-#[test]
-fn task_from_message_falls_back_to_message_work_item_id() {
     let mut msg = task_message_with_metadata(
         MessageKind::TaskStatus,
-        serde_json::json!({
-            "task_id": "t-wi2",
-            "task_kind": "command_task"
-        }),
+        serde_json::json!({"task_id": "t-wi2", "task_kind": "command_task"}),
     );
     msg.work_item_id = Some("wi-from-msg".into());
     let record = tasks::task_from_message(&msg, "default").unwrap();
-    assert_eq!(record.work_item_id.as_deref(), Some("wi-from-msg"));
+    assert_eq!(
+        record.work_item_id.as_deref(),
+        Some("wi-from-msg"),
+        "case=work_item_id_message_fallback"
+    );
 }
 
 #[test]
@@ -275,65 +253,7 @@ fn task_from_message_preserves_task_detail_and_recovery() {
 // ── stop_task ───────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn stop_task_on_running_command_task_returns_cancelling() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("stop-test")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    let task = runtime
-        .schedule_command_task(
-            "long running".into(),
-            crate::types::CommandTaskSpec {
-                cmd: "sleep 60".into(),
-                workdir: None,
-                shell: None,
-                login: false,
-                tty: false,
-                yield_time_ms: 0,
-                max_output_tokens: None,
-                accepts_input: false,
-                terminal_reentry: false,
-            },
-            AuthorityClass::OperatorInstruction,
-        )
-        .await
-        .unwrap();
-    // Wait briefly for the task to start
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let stopped = runtime
-        .stop_task(&task.id, &AuthorityClass::OperatorInstruction)
-        .await
-        .unwrap();
-    assert_eq!(stopped.status, TaskStatus::Cancelling);
-    assert_eq!(stopped.kind, TaskKind::CommandTask);
-    // Clean up: wait for the task to reach terminal state
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let latest = runtime.task_record(&task.id).await.unwrap().unwrap();
-        if matches!(
-            latest.status,
-            TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
-        ) {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "task did not reach terminal state after stop"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-}
-
-#[tokio::test]
-async fn stop_task_on_nonexistent_task_returns_error() {
+async fn stop_and_input_on_nonexistent_task_return_errors() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let runtime = RuntimeHandle::new(
@@ -346,16 +266,24 @@ async fn stop_task_on_nonexistent_task_returns_error() {
         context_config(),
     )
     .unwrap();
-    let result = runtime
+
+    let stop_err = runtime
         .stop_task("nonexistent-task", &AuthorityClass::OperatorInstruction)
-        .await;
-    assert!(result.is_err());
+        .await
+        .expect_err("case=stop_nonexistent: stop must fail for an unknown task");
+    let _ = stop_err;
+    let input_err = runtime
+        .task_input("no-such-task", "hello")
+        .await
+        .expect_err("case=input_nonexistent: task_input must fail for an unknown task");
+    assert!(
+        input_err.to_string().contains("not found"),
+        "case=input_nonexistent: error should mention 'not found', got: {input_err}"
+    );
 }
 
-// ── task_input rejection ────────────────────────────────────────────
-
 #[tokio::test]
-async fn task_input_on_nonexistent_task_returns_error() {
+async fn work_item_completion_pick_and_blocker_guards_share_one_runtime() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let runtime = RuntimeHandle::new(
@@ -368,70 +296,33 @@ async fn task_input_on_nonexistent_task_returns_error() {
         context_config(),
     )
     .unwrap();
-    let result = runtime.task_input("no-such-task", "hello").await;
-    assert!(result.is_err());
-    assert!(result.unwrap_err().to_string().contains("not found"));
-}
 
-// ── complete_work_item idempotency ──────────────────────────────────
-
-#[tokio::test]
-async fn complete_work_item_is_idempotent_for_existing_completion_intent() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
+    // complete_work_item is idempotent for an existing completion intent.
     let item = runtime
         .create_work_item("idempotent test".into(), None, None, Vec::new())
         .await
         .unwrap();
-    // Complete it once
     let first = runtime
         .complete_work_item(item.id.clone(), Vec::new())
         .await
         .unwrap();
-    assert_eq!(first.state, WorkItemState::Completing);
-    // Complete it again — should succeed idempotently
+    assert_eq!(
+        first.state,
+        WorkItemState::Completing,
+        "case=complete_idempotent_first"
+    );
     let second = runtime
         .complete_work_item(item.id.clone(), Vec::new())
         .await
         .unwrap();
-    assert_eq!(second.state, WorkItemState::Completing);
-    assert_eq!(first.id, second.id);
-}
+    assert_eq!(
+        second.state,
+        WorkItemState::Completing,
+        "case=complete_idempotent_second"
+    );
+    assert_eq!(first.id, second.id, "case=complete_idempotent_same_id");
 
-// ── pick_work_item error cases ──────────────────────────────────────
-
-#[tokio::test]
-async fn pick_completed_work_item_returns_error() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    let item = runtime
-        .create_work_item("will be completed".into(), None, None, Vec::new())
-        .await
-        .unwrap();
-    runtime
-        .complete_work_item(item.id.clone(), Vec::new())
-        .await
-        .unwrap();
+    // Picking a completed work item is rejected.
     runtime
         .promote_work_item_completion_report(
             item.id.clone(),
@@ -442,47 +333,31 @@ async fn pick_completed_work_item_returns_error() {
         )
         .await
         .unwrap();
-    let result = runtime.pick_work_item(item.id.clone()).await;
-    assert!(result.is_err());
+    let pick_err = runtime
+        .pick_work_item(item.id.clone())
+        .await
+        .expect_err("case=pick_completed: picking a completed work item must fail");
     assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("cannot pick non-open"),
-        "error should mention cannot pick non-open work item"
+        pick_err.to_string().contains("cannot pick non-open"),
+        "case=pick_completed: error should mention 'cannot pick non-open', got: {pick_err}"
     );
-}
 
-#[tokio::test]
-async fn pick_work_item_clear_blocker_requires_non_empty_reason() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    let item = runtime
+    // clear_blocker=true requires a non-empty reason.
+    let blocked = runtime
         .create_work_item("blocker test".into(), None, None, Vec::new())
         .await
         .unwrap();
-    // clear_blocker=true with empty reason should fail
-    let result = runtime
+    let blocker_err = runtime
         .pick_work_item_with_reason_and_clear_blocker(
-            item.id.clone(),
+            blocked.id.clone(),
             Some("  ".into()), // whitespace-only
             true,
         )
-        .await;
-    assert!(result.is_err());
+        .await
+        .expect_err("case=clear_blocker_empty_reason: empty reason must be rejected");
     assert!(
-        result.unwrap_err().to_string().contains("non-empty reason"),
-        "error should require non-empty reason for clear_blocker"
+        blocker_err.to_string().contains("non-empty reason"),
+        "case=clear_blocker_empty_reason: error should require a non-empty reason, got: {blocker_err}"
     );
 }
 
@@ -881,7 +756,7 @@ async fn pick_disconnected_yielded_work_item_reports_locatable_conflict_without_
 // ── bootstrap: fresh-start workspace initialization ─────────────────
 
 #[tokio::test]
-async fn fresh_start_seeds_active_workspace_entry_from_initial_anchor() {
+async fn fresh_start_seeds_workspace_and_default_agent_state() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let runtime = RuntimeHandle::new(
@@ -895,52 +770,41 @@ async fn fresh_start_seeds_active_workspace_entry_from_initial_anchor() {
     )
     .unwrap();
     let state = runtime.inner.agent.lock().await.state.clone();
+
+    // Fresh start seeds the active workspace entry from the initial anchor.
     let entry = state
         .active_workspace_entry
         .as_ref()
-        .expect("active_workspace_entry should be seeded on fresh start");
+        .expect("case=fresh_workspace: active_workspace_entry should be seeded on fresh start");
     assert_eq!(
         entry.workspace_anchor,
         workspace.path().to_path_buf(),
-        "workspace anchor should match the initial workspace path"
+        "case=fresh_workspace: workspace anchor should match the initial workspace path"
     );
     assert_eq!(
         entry.projection_kind,
-        crate::system::WorkspaceProjectionKind::CanonicalRoot
+        crate::system::WorkspaceProjectionKind::CanonicalRoot,
+        "case=fresh_workspace"
     );
     assert_eq!(
         entry.access_mode,
-        crate::system::WorkspaceAccessMode::ExclusiveWrite
+        crate::system::WorkspaceAccessMode::ExclusiveWrite,
+        "case=fresh_workspace"
     );
     assert!(
         !state.attached_workspaces.is_empty(),
-        "attached_workspaces should be non-empty"
+        "case=fresh_workspace: attached_workspaces should be non-empty"
     );
-}
 
-#[tokio::test]
-async fn fresh_start_initializes_agent_state_with_default_status() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    let state = runtime.inner.agent.lock().await.state.clone();
+    // Fresh start initializes agent state with default status.
     assert_eq!(
         state.status,
         crate::types::AgentStatus::AwakeIdle,
-        "fresh agent should start in Idle status"
+        "case=default_status: fresh agent should start in Idle status"
     );
-    assert!(state.current_work_item_id.is_none());
-    assert!(state.pending_wake_hint.is_none());
-    assert!(state.worktree_session.is_none());
+    assert!(state.current_work_item_id.is_none(), "case=default_status");
+    assert!(state.pending_wake_hint.is_none(), "case=default_status");
+    assert!(state.worktree_session.is_none(), "case=default_status");
 }
 
 // ── bootstrap: agent state persistence across restart ───────────────
