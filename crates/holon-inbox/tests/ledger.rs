@@ -1,9 +1,10 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use holon_inbox::{
     AgentStatus, ArmWait, Backpressure, BatchProgress, BindingKind, BindingScope, BindingSpec,
-    BindingStatus, ContextBoundary, ContextScope, ContextWindow, DueWake, EntryRef, InboxConfig,
-    InboxError, InboxStore, IncomingEvent, IncomingPayload, NotifyPolicy, ReadQuery, Receipt,
-    WaitKey, WaitStatus, WakeClass, MAX_CONTEXT_LIMIT, MCP_GROUP_KEY_MAX_CHARS,
+    BindingStatus, BusinessKey, BusinessKeys, ContextBoundary, ContextScope, ContextWindow,
+    DueWake, EntryRef, InboxConfig, InboxError, InboxStore, IncomingEvent, IncomingPayload,
+    NotifyPolicy, ReadQuery, Receipt, WaitKey, WaitStatus, WakeClass, MAX_CONTEXT_LIMIT,
+    MCP_GROUP_KEY_MAX_CHARS,
 };
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -11,6 +12,394 @@ use std::sync::OnceLock;
 
 fn at(ms: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(1_770_000_000, 0).unwrap() + TimeDelta::milliseconds(ms)
+}
+
+fn bind_filtered(store: &mut InboxStore, config: Value) -> BindingScope<'static> {
+    let binding = store
+        .upsert_binding(
+            &BindingSpec {
+                binding_id: "filtered".into(),
+                owner_agent_id: "alice".into(),
+                kind: BindingKind::McpSubscription,
+                notify_policy: NotifyPolicy::Coalesced,
+                quiet_window_ms: 100,
+                max_hold_ms: 230,
+                status: BindingStatus::Active,
+                config,
+            },
+            at(0),
+        )
+        .unwrap();
+    BindingScope {
+        owner_agent_id: "alice",
+        binding_id: "filtered",
+        generation: binding.generation,
+    }
+}
+
+#[test]
+fn binding_filters_keep_explicit_reads_and_waits_separate_from_active_wakes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox.db");
+    let mut store = InboxStore::open(&path, InboxConfig::default()).unwrap();
+    let scope = bind_filtered(
+        &mut store,
+        json!({"filters": {
+            "receive": {
+                "include": {"group_key": ["keep", "alternate"], "event_name": ["notice", "chat"]},
+                "exclude": {"group_key": ["alternate"], "event_name": ["notice"]}
+            },
+            "wake": {
+                "include": {"group_key": ["keep"], "event_name": ["notice", "chat"]},
+                "exclude": {"event_name": ["chat"]}
+            }
+        }}),
+    );
+    store
+        .arm_wait_claim(wait(scope, "quiet-wait", 0, Some("quiet")), at(1))
+        .unwrap();
+    store
+        .arm_wait_claim(wait(scope, "drop-wait", 0, Some("dropped")), at(1))
+        .unwrap();
+
+    let windowed = IncomingEvent {
+        event_name: "notice",
+        group_key: Some("keep"),
+        wake_class: WakeClass::Windowed,
+        ..event(Some("windowed"), Some(b"windowed"))
+    };
+    let silent = IncomingEvent {
+        event_name: "chat",
+        subject: Some("quiet"),
+        group_key: Some("keep"),
+        ..event(Some("silent"), Some(b"quiet"))
+    };
+    let excluded = IncomingEvent {
+        group_key: Some("alternate"),
+        subject: Some("dropped"),
+        ..windowed
+    };
+    let missing = IncomingEvent {
+        group_key: None,
+        ..windowed
+    };
+    let different_case = IncomingEvent {
+        event_name: "Notice",
+        ..windowed
+    };
+    let mixed = [windowed, silent, excluded, missing, different_case];
+    let receipts = store
+        .ingest_poll_page(scope, &mixed, Some("mixed"), false, at(10))
+        .unwrap();
+    let [accepted, record_only, reject1, reject2, reject3]: [_; 5] = receipts.try_into().unwrap();
+    let accepted = inserted(accepted);
+    let record_only = inserted(record_only);
+    for rejected in [reject1, reject2, reject3] {
+        assert_eq!(rejected, Receipt::Filtered);
+    }
+
+    // Both rows are readable, but even an immediate event that is only
+    // recorded cannot flush an already-open window or join its summary.
+    let read = store
+        .read_entries("alice", ReadQuery::default(), at(11))
+        .unwrap();
+    assert_eq!(read.entries.len(), 2);
+    assert_eq!(read.entries[0].latest.wake_class, WakeClass::Windowed);
+    assert_eq!(read.entries[1].latest.entry, record_only);
+    assert_eq!(read.entries[1].latest.wake_class, WakeClass::Immediate);
+    let claims = store.take_matched_wait_claims("alice", None).unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].matched.as_ref(), Some(&record_only));
+    assert!(store.list_due_agent_wakes(at(109)).unwrap().is_empty());
+
+    // After reopen the persisted decision still excludes silent events from
+    // the count/group and the replay does not add a position or rearm a wake.
+    drop(store);
+    let mut store = InboxStore::open(&path, InboxConfig::default()).unwrap();
+    let replay = store
+        .ingest_poll_page(scope, &mixed, Some("replayed"), false, at(100))
+        .unwrap();
+    assert_eq!(
+        replay,
+        [
+            Receipt::Duplicate(accepted.clone()),
+            Receipt::Duplicate(record_only.clone()),
+            Receipt::Filtered,
+            Receipt::Filtered,
+            Receipt::Filtered,
+        ]
+    );
+    let due = store.list_due_agent_wakes(at(110)).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].eligible_wake_position, accepted.position);
+    let (unread, groups) = store
+        .read_wake_preview("alice", due[0].through_position, 5)
+        .unwrap();
+    assert_eq!(unread, 1);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].count, 1);
+    assert_eq!(groups[0].latest.entry, accepted);
+    store
+        .mark_wake_discharged("alice", due[0].through_position, at(110))
+        .unwrap();
+    assert_eq!(
+        store
+            .ack_ids("alice", &[&record_only.entry_id], at(111))
+            .unwrap(),
+        1
+    );
+    let late_silent = IncomingEvent {
+        external_event_id: Some("only-recorded"),
+        wake_class: WakeClass::Windowed,
+        ..silent
+    };
+    inserted(store.ingest(scope, late_silent, at(120)).unwrap());
+    drop(store);
+    let mut store = InboxStore::open(&path, InboxConfig::default()).unwrap();
+    assert!(store.list_due_agent_wakes(at(1_000)).unwrap().is_empty());
+
+    let immediate = IncomingEvent {
+        // The second allowed group matches the list; the exclude branch
+        // does not match because it requires *both* of its fields.
+        event_name: "chat",
+        group_key: Some("alternate"),
+        ..event(Some("alternate-chat"), Some(b"another group"))
+    };
+    let alternate = inserted(store.ingest(scope, immediate, at(1_001)).unwrap());
+    assert!(store.list_due_agent_wakes(at(1_001)).unwrap().is_empty());
+    let alert = inserted(
+        store
+            .ingest(
+                scope,
+                IncomingEvent {
+                    external_event_id: Some("urgent"),
+                    wake_class: WakeClass::Immediate,
+                    ..windowed
+                },
+                at(1_002),
+            )
+            .unwrap(),
+    );
+    assert!(alert.position > alternate.position);
+    assert_eq!(
+        store.list_due_agent_wakes(at(1_002)).unwrap()[0].eligible_wake_position,
+        alert.position
+    );
+}
+
+#[test]
+fn all_filtered_poll_advances_but_storage_failure_rolls_back_mixed_poll() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox.db");
+    let mut store = InboxStore::open(&path, InboxConfig::default()).unwrap();
+    let scope = bind_filtered(
+        &mut store,
+        json!({"filters": {"receive": {"include": {"event_name": ["delivery"]}}}}),
+    );
+    let dropped = IncomingEvent {
+        event_name: "ignore",
+        ..event(Some("ignored"), Some(b"ignored"))
+    };
+    assert_eq!(
+        store
+            .ingest_poll_page(scope, &[dropped], Some("all-filtered"), false, at(1))
+            .unwrap(),
+        [Receipt::Filtered]
+    );
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_filtered_page_tail BEFORE INSERT ON inbox_entries
+         WHEN NEW.external_event_id = 'cannot-store'
+         BEGIN SELECT RAISE(ABORT, 'fixture storage failure'); END;",
+    )
+    .unwrap();
+    let mixed = [
+        dropped,
+        event(Some("before-error"), Some(b"valid")),
+        event(Some("cannot-store"), Some(b"not stored")),
+        dropped,
+    ];
+    assert!(matches!(
+        store.ingest_poll_page(scope, &mixed, Some("must-not-commit"), true, at(2)),
+        Err(InboxError::Storage(_))
+    ));
+    let binding = store.get_binding("alice", "filtered").unwrap().unwrap();
+    assert_eq!(binding.remote_checkpoint.as_deref(), Some("all-filtered"));
+    assert!(!binding.gap_detected);
+    for table in ["inbox_entries", "inbox_payloads", "inbox_dedup_tombstones"] {
+        assert_eq!(table_count(&db, table), 0, "{table}");
+    }
+    assert!(store.list_due_agent_wakes(at(1_000)).unwrap().is_empty());
+}
+
+#[test]
+fn business_key_lookup_keeps_each_delivery_and_ack_in_its_own_inbox() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let push = bind(&mut store, "alice", "repository");
+    let poll = bind_with(
+        &mut store,
+        "alice",
+        "pull-request",
+        BindingKind::McpSubscription,
+        NotifyPolicy::Coalesced,
+    );
+    let bob = bind(&mut store, "bob", "other-owner");
+    let entity = "v1:github:github.com:42:review_comment:99";
+    let operation = "v1:github:github.com:42:review_comment:99:created:1";
+    let delivery = IncomingEvent {
+        business_keys: BusinessKeys::from_plugin(Some(entity), Some(operation)),
+        source: "mcp:webhook",
+        group_key: Some("review_comment"),
+        ..event(Some("push-id"), Some(b"accepted body"))
+    };
+    let first = inserted(store.ingest(push, delivery, at(1)).unwrap());
+    assert_eq!(
+        store.ingest(push, delivery, at(2)).unwrap(),
+        Receipt::Duplicate(first.clone())
+    );
+    let copy = IncomingEvent {
+        external_event_id: Some("poll-id"),
+        source: "mcp:poll",
+        ..delivery
+    };
+    let second = inserted(
+        store
+            .ingest_poll_page(poll, &[copy], Some("cursor"), false, at(3))
+            .unwrap()
+            .remove(0),
+    );
+    let next = store
+        .bump_or_revoke_binding_generation(push, BindingStatus::Active, at(4))
+        .unwrap();
+    let third = inserted(
+        store
+            .ingest(
+                BindingScope {
+                    generation: next.generation,
+                    ..push
+                },
+                delivery,
+                at(5),
+            )
+            .unwrap(),
+    );
+    // Sharing a grouping hint neither grants a business identity nor causes
+    // unrelated, keyless deliveries from different sources to collide.
+    let invalid = IncomingEvent {
+        business_keys: BusinessKeys::from_plugin(Some("v2:invalid"), Some(operation)),
+        external_event_id: Some("invalid-keys"),
+        ..delivery
+    };
+    let missing = IncomingEvent {
+        business_keys: BusinessKeys::default(),
+        external_event_id: Some("missing-keys"),
+        ..copy
+    };
+    let invalid_ref = inserted(store.ingest(poll, invalid, at(6)).unwrap());
+    let missing_ref = inserted(store.ingest(poll, missing, at(6)).unwrap());
+    assert_ne!(invalid_ref, missing_ref);
+    for (reference, source) in [(invalid_ref, "mcp:webhook"), (missing_ref, "mcp:poll")] {
+        let detail = store
+            .read_entry_detail("alice", &reference.entry_id)
+            .unwrap();
+        assert_eq!(detail.metadata.source, source);
+        assert_eq!(detail.metadata.group_key.as_deref(), Some("review_comment"));
+        assert!(detail.metadata.entity_key.is_none());
+        assert!(detail.metadata.operation_key.is_none());
+    }
+    store.ingest(bob, delivery, at(6)).unwrap();
+    store.ack_ids("alice", &[&first.entry_id], at(7)).unwrap();
+    let before = store.agent_status("alice").unwrap();
+
+    let key = BusinessKey::Operation(operation);
+    let first_page = store
+        .lookup_business_key("alice", key, None, Some(1))
+        .unwrap();
+    assert!(first_page.has_more);
+    let row = &first_page.entries[0];
+    assert_eq!(row.entry, first);
+    assert_eq!(row.entity_key.as_deref(), Some(entity));
+    assert_eq!(row.operation_key.as_deref(), Some(operation));
+    assert_eq!(row.source, "mcp:webhook");
+    assert_eq!(row.acked_at, Some(at(7)));
+    let rest = store
+        .lookup_business_key("alice", key, Some(first_page.next_after_position), Some(2))
+        .unwrap();
+    assert!(!rest.has_more);
+    assert_eq!(rest.entries[0].entry, second);
+    assert_eq!(rest.entries[0].source, "mcp:poll");
+    assert_eq!(rest.entries[1].entry, third);
+    assert_eq!(rest.entries[1].binding_generation, next.generation);
+    assert!(rest.entries.iter().all(|row| row.acked_at.is_none()));
+    assert_eq!(store.agent_status("alice").unwrap(), before);
+    let other = store.lookup_business_key("bob", key, None, None).unwrap();
+    assert_eq!(other.entries.len(), 1);
+    assert_eq!(other.entries[0].binding_id, "other-owner");
+}
+
+#[test]
+fn exact_business_keys_distinguish_edits_reruns_repositories_instances_and_chats() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let scope = bind(&mut store, "alice", "fixtures");
+    let pr = "v1:github:github.com:42:pr:7";
+    let comment = "v1:github:github.com:42:review_comment:99";
+    let run = "v1:github:github.com:42:workflow_run:123";
+    let telegram = "v1:telegram:telegram.org:bot-9%3Achat-100:message:21";
+    let vectors = [
+        (pr, Some("opened:1"), 2),
+        (comment, Some("created:1"), 3),
+        (comment, None, 1),
+        (comment, Some("edited:change-1"), 1),
+        (comment, Some("edited:change-2"), 1),
+        (run, Some("completed:1"), 1),
+        (run, Some("completed:2"), 1),
+        ("v1:github:github.com:43:pr:7", Some("opened:1"), 1),
+        (
+            "v1:github:github.example%3A8443:42:pr:7",
+            Some("opened:1"),
+            1,
+        ),
+        (telegram, Some("created:1"), 1),
+        (
+            "v1:telegram:telegram.org:bot-9%3Achat-200:message:21",
+            Some("created:1"),
+            1,
+        ),
+    ];
+    let mut position = 0;
+    for (entity, suffix, copies) in vectors {
+        let operation = suffix.map(|suffix| format!("{entity}:{suffix}"));
+        for _ in 0..copies {
+            position += 1;
+            let id = position.to_string();
+            let input = IncomingEvent {
+                business_keys: BusinessKeys::from_plugin(Some(entity), operation.as_deref()),
+                ..event(Some(&id), None)
+            };
+            inserted(store.ingest(scope, input, at(position)).unwrap());
+        }
+    }
+    for (entity, suffix, copies) in vectors {
+        if let Some(suffix) = suffix {
+            let key = format!("{entity}:{suffix}");
+            let page = store
+                .lookup_business_key("alice", BusinessKey::Operation(&key), None, None)
+                .unwrap();
+            assert_eq!(page.entries.len(), copies, "{key}");
+        }
+    }
+    let comments = store
+        .lookup_business_key("alice", BusinessKey::Entity(comment), None, None)
+        .unwrap();
+    assert_eq!(comments.entries.len(), 6);
+    assert_eq!(
+        comments
+            .entries
+            .iter()
+            .filter(|entry| entry.operation_key.is_none())
+            .count(),
+        1
+    );
 }
 
 fn bind_with(
@@ -56,6 +445,7 @@ fn event<'a>(id: Option<&'a str>, bytes: Option<&'a [u8]>) -> IncomingEvent<'a> 
     static PROVENANCE: OnceLock<Value> = OnceLock::new();
     IncomingEvent {
         external_event_id: id,
+        business_keys: Default::default(),
         source: "fixture",
         event_name: "delivery",
         subject: Some("subject"),

@@ -3378,28 +3378,19 @@ mod tests {
     #[cfg(holon_lib_test_shard = "d")]
     #[cfg(unix)]
     #[test]
-    fn deletable_home_rejects_symlink_pointing_inside_root() {
+    fn deletable_home_rejects_symlinks_even_when_the_target_is_inside_agents_root() {
         let root = tempfile::tempdir().unwrap();
         let agents = root.path().join("agents");
-        let real = root.path().join("real-alpha");
-        std::fs::create_dir_all(&real).unwrap();
-        std::fs::create_dir_all(&agents).unwrap();
-        std::os::unix::fs::symlink(&real, agents.join("alpha")).unwrap();
-        let err = ensure_deletable_agent_home(&agents.join("alpha"), &agents).unwrap_err();
-        assert!(err.to_string().contains("is a symlink"));
-    }
-
-    #[cfg(holon_lib_test_shard = "d")]
-    #[cfg(unix)]
-    #[test]
-    fn deletable_home_rejects_symlink_pointing_outside_root() {
-        let root = tempfile::tempdir().unwrap();
-        let agents = root.path().join("agents");
-        let outside = root.path().join("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::create_dir_all(&agents).unwrap();
-        std::os::unix::fs::symlink(&outside, agents.join("alpha")).unwrap();
-        let err = ensure_deletable_agent_home(&agents.join("alpha"), &agents).unwrap_err();
-        assert!(err.to_string().contains("is a symlink"));
+        std::fs::create_dir(&agents).unwrap();
+        for (case, target) in [
+            ("inside", agents.join("real-alpha")),
+            ("outside", root.path().join("outside")),
+        ] {
+            std::fs::create_dir(&target).unwrap();
+            let home = agents.join(case);
+            std::os::unix::fs::symlink(target, &home).unwrap();
+            let err = ensure_deletable_agent_home(&home, &agents).unwrap_err();
+            assert!(err.to_string().contains("is a symlink"), "{case}: {err}");
+        }
     }
 }

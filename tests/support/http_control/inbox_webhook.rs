@@ -79,6 +79,10 @@ pub async fn inbox_webhook_contract_roundtrip() -> Result<()> {
     // Custom headers, dedup by delivery ID, and event metadata.
     let ingress = format!("{base}/api/inbox/webhooks/{token}");
     let delivery_id = "delivery-42";
+    let entity = "v1:github:github.com:42:pr:7";
+    let operation = "v1:github:github.com:42:pr:7:opened:1";
+    // A direct webhook is opaque payload, not the plugin's typed event envelope.
+    let payload = json!({"entityKey": entity, "operationKey": operation}).to_string();
     let first = expect_json(
         client
             .post(&ingress)
@@ -87,7 +91,7 @@ pub async fn inbox_webhook_contract_roundtrip() -> Result<()> {
             .header("x-holon-group-key", "ci")
             .header("x-holon-subject", "repo/main")
             .header("x-holon-wake-class", "record_only")
-            .body(r#"{"status":"ok"}"#)
+            .body(payload.clone())
             .send()
             .await?,
         StatusCode::ACCEPTED,
@@ -98,7 +102,7 @@ pub async fn inbox_webhook_contract_roundtrip() -> Result<()> {
         client
             .post(&ingress)
             .header("Idempotency-Key", delivery_id)
-            .body(r#"{"status":"ok"}"#)
+            .body(payload)
             .send()
             .await?,
         StatusCode::ACCEPTED,
@@ -107,6 +111,35 @@ pub async fn inbox_webhook_contract_roundtrip() -> Result<()> {
     assert_eq!(replay["disposition"], "duplicate");
     assert_eq!(replay["entry_id"], first["entry_id"]);
     assert_eq!(replay["position"], first["position"]);
+
+    let inbox = format!("{base}/api/control/agents/default/inbox");
+    let id = first["entry_id"].as_str().expect("entry_id");
+    let detail = expect_json(
+        client
+            .get(format!("{inbox}/entries/{id}"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(detail["metadata"]["entry"]["entry_id"], id);
+    assert_eq!(detail["metadata"]["group_key"], "ci");
+    assert!(detail["metadata"].get("entity_key").is_none());
+    assert!(detail["metadata"].get("operation_key").is_none());
+    for (field, key) in [("entity_key", entity), ("operation_key", operation)] {
+        let matches = expect_json(
+            client
+                .get(format!("{inbox}/lookup"))
+                .bearer_auth(TOKEN)
+                .query(&[(field, key)])
+                .send()
+                .await?,
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(matches["entries"], json!([]));
+    }
 
     let conflict = expect_json(
         client
@@ -436,6 +469,7 @@ pub async fn inbox_webhook_uses_mounted_payload_limit() -> Result<()> {
                     },
                     IncomingEvent {
                         external_event_id: None,
+                        business_keys: Default::default(),
                         source: "webhook",
                         event_name: "direct",
                         subject: None,
@@ -659,6 +693,76 @@ pub async fn inbox_webhook_control_caller_authorization_is_fail_closed() -> Resu
     )
     .await?;
     assert_eq!(cross["code"], "agent_scope_denied");
+
+    let filters = json!({
+        "receive": {"include": {"event_name": ["chat"]}},
+        "wake": {"include": {"group_key": ["priority"]}}
+    });
+    let ensured = expect_json(
+        client
+            .post(format!("{root}/ensure"))
+            .bearer_auth(TOKEN)
+            .json(&json!({"filters": filters}))
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    let listed = expect_json(
+        client.get(&root).bearer_auth(TOKEN).send().await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(listed["items"][0]["filters"], filters);
+    assert_eq!(
+        client
+            .get(&root)
+            .bearer_auth(TOKEN)
+            .header(CALLER, "other")
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let ingress = format!(
+        "{base}/api/inbox/webhooks/{}",
+        ensured["webhook_url"]
+            .as_str()
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+    );
+    let ignored = expect_json(
+        client
+            .post(&ingress)
+            .header("x-holon-event", "other")
+            .body("fixture")
+            .send()
+            .await?,
+        StatusCode::ACCEPTED,
+    )
+    .await?;
+    assert_eq!(ignored["disposition"], "filtered");
+    assert!(ignored.get("entry_id").is_none());
+    assert!(ignored.get("position").is_none());
+    let silent = expect_json(
+        client
+            .post(&ingress)
+            .header("x-holon-event", "chat")
+            .header("x-holon-wake-class", "immediate")
+            .body("fixture")
+            .send()
+            .await?,
+        StatusCode::ACCEPTED,
+    )
+    .await?;
+    assert_eq!(silent["disposition"], "inserted");
+    assert_eq!(silent["position"], 1);
+    let due = host
+        .with_inbox(|store| store.list_due_agent_wakes(Utc::now()))
+        .await?;
+    assert!(due.is_empty());
 
     host.runtime_db()
         .agent_canonical_relations()

@@ -149,6 +149,20 @@ pub enum InboxCommands {
         #[arg(long, value_name = "N")]
         after: Option<u64>,
     },
+    /// Look up retained deliveries by one exact business key (read-only)
+    #[command(group(ArgGroup::new("business_key").required(true).args(["entity_key", "operation_key"])))]
+    Lookup {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long, value_name = "KEY")]
+        entity_key: Option<String>,
+        #[arg(long, value_name = "KEY")]
+        operation_key: Option<String>,
+        #[arg(long = "after", value_name = "POSITION")]
+        after_position: Option<u64>,
+        #[arg(long, value_name = "N")]
+        limit: Option<u64>,
+    },
     /// Acknowledge explicit entry IDs or all entries through a position
     #[command(group(ArgGroup::new("ack_target").required(true).args(["entry_ids", "through"])))]
     Ack {
@@ -221,6 +235,24 @@ pub struct InboxSubscribeArgs {
     pub retire_on_terminal: Option<bool>,
     #[arg(long, value_name = "DURATION")]
     pub ttl: Option<String>,
+    #[command(flatten)]
+    pub filters: InboxFilterArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct InboxFilterArgs {
+    /// Retain only events matching this include/exclude rule
+    #[arg(long, value_name = "JSON", value_parser = parse_inbox_filter_rule)]
+    pub receive_filter: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Allow retained events matching this include/exclude rule to trigger an unsolicited wake
+    #[arg(long, value_name = "JSON", value_parser = parse_inbox_filter_rule)]
+    pub wake_filter: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+fn parse_inbox_filter_rule(
+    value: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    serde_json::from_str(value).map_err(|_| "expected a JSON object".to_owned())
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum, serde::Serialize)]
@@ -272,6 +304,8 @@ pub enum InboxWebhookCommands {
         quiet_window_ms: Option<u64>,
         #[arg(long, value_name = "MS")]
         max_hold_ms: Option<u64>,
+        #[command(flatten)]
+        filters: InboxFilterArgs,
     },
     /// List webhook bindings (sanitized; no tokens)
     List,

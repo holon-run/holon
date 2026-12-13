@@ -205,12 +205,13 @@ replacement. A subsequent ensure can provision a new capability, while
 `POST /api/control/agents/{agent_id}/reset-callback` continues to rotate it
 in one operation.
 
-`holon agent trigger url|status|rotate|revoke` exposes these controls. In
-agent caller mode, the target must be self and the runtime must allow the
-`ExternalTrigger` capability family. Invalid caller context does not fall
-back to operator mode. The caller declaration narrows a request admitted by
-standard control authentication; it is not an authentication credential or
-an isolation boundary for a process that already has operator control access.
+`holon agent trigger url|status|rotate|revoke` follows the
+[peer control-plane contract](./agent-control-plane-model.md#peer-control-plane-access).
+An explicit target B takes precedence over defaulting to the declared agent A.
+Check the target's `ExternalTrigger` capability and scope trigger identifiers
+to that target, regardless of the declaration. Reject malformed context
+without falling back to operator mode. A may manage B's trigger; it cannot
+use B's route to revoke a trigger owned by A.
 
 ### Read-Only Diagnostic Surfaces
 
@@ -238,7 +239,9 @@ never feeds `AgentSummary`.
 
 `POST /api/control/agents/{agent_id}/external-triggers/{external_trigger_id}/reveal`
 returns the stored plain-text token for exactly one trigger. The token is a
-bearer capability, so this surface is stricter than ordinary control access:
+bearer capability. The existing credential requirement below is independent
+of caller declarations. Review it alongside `ensure` under common control
+admission, not as a precedent for per-feature caller checks:
 
 - it accepts only the independent static control token credential presented
   as `Authorization: Bearer`; trusted-local admission without credentials,

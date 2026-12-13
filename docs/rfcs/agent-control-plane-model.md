@@ -85,6 +85,47 @@ The important distinctions are:
 - fresh versus forked context derivation
 - inherited versus isolated workspace projection
 
+## Peer control-plane access
+
+**Decision (#5203).** Within one runtime, agents are peers for CLI and HTTP
+control operations. Holon does not know which agent will coordinate another.
+For example, A may be asked to bind a connector for B today and B to manage
+A's subscriptions tomorrow. Neither needs to supervise the other. The task
+defines what an agent is asked to do; reachability is not delegation.
+
+Separate three questions:
+
+1. **Which target?** An explicit target wins. For a command that defaults to
+   self, use the declared agent when the target is omitted. Without a declaration
+   keep the command's documented default or require a target. See the
+   [CLI invocation contract](./agent-aware-cli-invocation.md).
+2. **Who is declared?** `HOLON_CALLER_*` and corresponding HTTP headers can be
+   changed or cleared. Use them for defaults and tracing only. Record the
+   declared source separately from the target. Reject malformed context as
+   invalid input, not as a fallback to operator mode. Neither absence nor a
+   match with the target proves identity or grants authority.
+3. **Is the operation allowed?** Apply common control-plane admission and
+   enforce the actual resource contract independently of the declaration.
+   Do not add self-only, operator-only, parent/child, or approval gates based
+   on caller context. Decide transport trust (including loopback TCP) at the
+   control-plane level, not independently in feature handlers.
+
+For example, A may select B's inbox, but an ACK addressed to B must not
+change A's entries. A tool call targeting B still needs B's effective grant.
+Peer access neither pools resources nor changes runtime-bound message
+authority, tool execution identity, task ownership, supervision, or deletion
+safety. It does not turn external input into operator instructions.
+
+**Review and acceptance.** Hold credentials, transport, explicit target B,
+operation, and initial state fixed. With no declaration, A declared, or B
+declared, require the same admission decision and business effects, allowing
+different traces. Test both a permitted operation and a real denial (e.g.
+missing grant), plus omitted targets and malformed declarations separately.
+This decision supersedes conflicting caller-based restrictions in feature
+RFCs; existing implementations may still need migration. Before introducing
+isolation, update this RFC with the threat, trusted identity source,
+enforcement point, and impact on delegated workflows.
+
 ## Canonical Runtime Objects
 
 Holon should standardize on four primary control-plane objects.

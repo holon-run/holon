@@ -126,6 +126,12 @@ policy, not an implemented runtime permission gate.
 
 ## Architecture Guardrails
 
+- Follow the [peer control-plane contract](docs/rfcs/agent-control-plane-model.md#peer-control-plane-access)
+  in design, implementation, review, and tests. Declared caller context is for
+  defaults and tracing, not authorization. Defaulting to self does not mean
+  self-only. Test explicit target B with no declaration, caller A, and caller B.
+  Keep real admission, resource, and lifecycle checks; document the threat
+  model and update the RFC before introducing a new isolation rule.
 - Treat `origin`, `trust`, and `priority` as first-class runtime concepts.
 - Keep `brief` or user-facing delivery separate from internal execution traces.
 - Do not mix operator input and external channel input without preserving

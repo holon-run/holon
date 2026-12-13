@@ -683,112 +683,56 @@ mod tests {
     const ROOT_ID: &str = "canonical_root:ws_test";
     const WS_ID: &str = "ws_test";
 
-    // ── SharedRead conflict matrix ──
-
     #[test]
-    fn multiple_shared_read_on_same_root_succeed() {
+    fn workspace_occupancy_conflicts_only_between_exclusive_writers() -> Result<()> {
+        use WorkspaceAccessMode::{ExclusiveWrite, SharedRead};
+
         let (_home, registry) = test_registry();
-
-        let r1 = registry
-            .acquire_workspace_occupancy(WS_ID, ROOT_ID, "agent-a", WorkspaceAccessMode::SharedRead)
-            .unwrap();
-        assert!(r1.is_some());
-
-        let r2 = registry
-            .acquire_workspace_occupancy(WS_ID, ROOT_ID, "agent-b", WorkspaceAccessMode::SharedRead)
-            .unwrap();
-        assert!(r2.is_some());
-
-        // Both should be active.
-        let active = registry
-            .active_workspace_occupancies_for_root(ROOT_ID)
-            .unwrap();
-        assert_eq!(active.len(), 2);
+        for (root, held, requested, allowed) in [
+            ("read-read", SharedRead, SharedRead, true),
+            ("write-read", ExclusiveWrite, SharedRead, true),
+            ("read-write", SharedRead, ExclusiveWrite, true),
+            ("write-write", ExclusiveWrite, ExclusiveWrite, false),
+        ] {
+            let first = registry
+                .acquire_workspace_occupancy(WS_ID, root, "agent-a", held)?
+                .expect(root);
+            let second = registry.acquire_workspace_occupancy(WS_ID, root, "agent-b", requested);
+            if allowed {
+                let other = second?.expect(root);
+                assert_ne!(first.occupancy_id, other.occupancy_id, "{root}");
+            } else {
+                let err = second.unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("already has an exclusive_write holder"),
+                    "{root}: {err}"
+                );
+            }
+            let active = registry.active_workspace_occupancies_for_root(root)?;
+            assert_eq!(active.len(), if allowed { 2 } else { 1 }, "{root}");
+        }
+        Ok(())
     }
 
     #[test]
-    fn same_agent_same_mode_acquiry_is_idempotent() {
+    fn same_agent_reacquires_the_same_occupancy_in_each_mode() -> Result<()> {
         let (_home, registry) = test_registry();
-
-        let r1 = registry
-            .acquire_workspace_occupancy(WS_ID, ROOT_ID, "agent-a", WorkspaceAccessMode::SharedRead)
-            .unwrap()
-            .unwrap();
-
-        let r2 = registry
-            .acquire_workspace_occupancy(WS_ID, ROOT_ID, "agent-a", WorkspaceAccessMode::SharedRead)
-            .unwrap()
-            .unwrap();
-
-        // Should return the same record, not create a new one.
-        assert_eq!(r1.occupancy_id, r2.occupancy_id);
-
-        let active = registry
-            .active_workspace_occupancies_for_root(ROOT_ID)
-            .unwrap();
-        assert_eq!(
-            active.len(),
-            1,
-            "idempotent acquire should not create duplicate"
-        );
-    }
-
-    // ── ExclusiveWrite conflict matrix ──
-
-    #[test]
-    fn exclusive_write_blocks_other_exclusive_write() {
-        let (_home, registry) = test_registry();
-
-        registry
-            .acquire_workspace_occupancy(
-                WS_ID,
-                ROOT_ID,
-                "agent-a",
-                WorkspaceAccessMode::ExclusiveWrite,
-            )
-            .unwrap();
-
-        let err = registry
-            .acquire_workspace_occupancy(
-                WS_ID,
-                ROOT_ID,
-                "agent-b",
-                WorkspaceAccessMode::ExclusiveWrite,
-            )
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("already has an exclusive_write holder"),
-            "second exclusive_write from different agent should fail"
-        );
-    }
-
-    #[test]
-    fn same_agent_exclusive_write_is_idempotent() {
-        let (_home, registry) = test_registry();
-
-        let r1 = registry
-            .acquire_workspace_occupancy(
-                WS_ID,
-                ROOT_ID,
-                "agent-a",
-                WorkspaceAccessMode::ExclusiveWrite,
-            )
-            .unwrap()
-            .unwrap();
-
-        // Same agent + same mode should be idempotent even for ExclusiveWrite.
-        let r2 = registry
-            .acquire_workspace_occupancy(
-                WS_ID,
-                ROOT_ID,
-                "agent-a",
-                WorkspaceAccessMode::ExclusiveWrite,
-            )
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(r1.occupancy_id, r2.occupancy_id);
+        for (root, mode) in [
+            ("read", WorkspaceAccessMode::SharedRead),
+            ("write", WorkspaceAccessMode::ExclusiveWrite),
+        ] {
+            let acquire = || registry.acquire_workspace_occupancy(WS_ID, root, "agent-a", mode);
+            let first = acquire()?.expect(root);
+            let again = acquire()?.expect(root);
+            assert_eq!(again.occupancy_id, first.occupancy_id, "{mode:?}");
+            assert_eq!(
+                registry.active_workspace_occupancies_for_root(root)?.len(),
+                1,
+                "{mode:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -873,76 +817,26 @@ mod tests {
     }
 
     #[test]
-    fn exclusive_write_then_shared_read_from_other_agent_allowed() {
-        // Documents current behavior: ExclusiveWrite does not block SharedRead
-        // from another agent. The conflict check only blocks ExclusiveWrite × ExclusiveWrite.
+    fn release_marks_occupancy_once_and_removes_it_from_active_list() -> Result<()> {
         let (_home, registry) = test_registry();
-
-        registry
+        let record = registry
             .acquire_workspace_occupancy(
                 WS_ID,
                 ROOT_ID,
                 "agent-a",
-                WorkspaceAccessMode::ExclusiveWrite,
-            )
-            .unwrap();
-
-        let r2 = registry
-            .acquire_workspace_occupancy(WS_ID, ROOT_ID, "agent-b", WorkspaceAccessMode::SharedRead)
-            .unwrap();
-        assert!(
-            r2.is_some(),
-            "SharedRead from another agent is allowed alongside ExclusiveWrite"
-        );
-    }
-
-    // ── Release behavior ──
-
-    #[test]
-    fn release_marks_occupancy_as_released() {
-        let (_home, registry) = test_registry();
-
-        let record = registry
-            .acquire_workspace_occupancy(WS_ID, ROOT_ID, "agent-a", WorkspaceAccessMode::SharedRead)
-            .unwrap()
-            .unwrap();
-
-        let released = registry
-            .release_workspace_occupancy(&record.occupancy_id)
-            .unwrap();
-        assert!(released.is_some());
-        assert!(released.unwrap().released_at.is_some());
-
-        let active = registry
-            .active_workspace_occupancies_for_root(ROOT_ID)
-            .unwrap();
-        assert!(
-            active.is_empty(),
-            "released occupancy should not appear in active list"
-        );
-    }
-
-    #[test]
-    fn release_is_idempotent() {
-        let (_home, registry) = test_registry();
-
-        let record = registry
-            .acquire_workspace_occupancy(WS_ID, ROOT_ID, "agent-a", WorkspaceAccessMode::SharedRead)
-            .unwrap()
-            .unwrap();
-
-        // First release.
-        let first = registry
-            .release_workspace_occupancy(&record.occupancy_id)
-            .unwrap();
-        assert!(first.is_some());
-
-        // Second release should also return the record (already released).
-        let second = registry
-            .release_workspace_occupancy(&record.occupancy_id)
-            .unwrap();
-        assert!(second.is_some());
-        assert!(second.unwrap().released_at.is_some());
+                WorkspaceAccessMode::SharedRead,
+            )?
+            .expect("acquired");
+        let release = || registry.release_workspace_occupancy(&record.occupancy_id);
+        let first = release()?.expect("first release");
+        assert!(first.released_at.is_some());
+        assert!(registry
+            .active_workspace_occupancies_for_root(ROOT_ID)?
+            .is_empty());
+        let again = release()?.expect("repeat release");
+        assert_eq!(again.occupancy_id, first.occupancy_id);
+        assert_eq!(again.released_at, first.released_at);
+        Ok(())
     }
 
     #[test]
@@ -1012,30 +906,17 @@ mod tests {
     // ── ensure_workspace_entry ──
 
     #[test]
-    fn ensure_workspace_entry_creates_deterministic_id() {
+    fn ensure_workspace_entry_reuses_the_deterministic_id() -> Result<()> {
         let (_home, registry) = test_registry();
-        let dir = tempdir().unwrap();
-
-        let entry = registry
-            .ensure_workspace_entry(dir.path().to_path_buf())
-            .unwrap();
-        let expected_id = ids::deterministic_workspace_id(dir.path());
-        assert_eq!(entry.workspace_id, expected_id);
-    }
-
-    #[test]
-    fn ensure_workspace_entry_is_idempotent() {
-        let (_home, registry) = test_registry();
-        let dir = tempdir().unwrap();
-
-        let entry1 = registry
-            .ensure_workspace_entry(dir.path().to_path_buf())
-            .unwrap();
-        let entry2 = registry
-            .ensure_workspace_entry(dir.path().to_path_buf())
-            .unwrap();
-
-        assert_eq!(entry1.workspace_id, entry2.workspace_id);
+        let dir = tempdir()?;
+        let first = registry.ensure_workspace_entry(dir.path().to_path_buf())?;
+        let again = registry.ensure_workspace_entry(dir.path().to_path_buf())?;
+        assert_eq!(
+            first.workspace_id,
+            ids::deterministic_workspace_id(dir.path())
+        );
+        assert_eq!(again.workspace_id, first.workspace_id);
+        Ok(())
     }
 
     #[test]

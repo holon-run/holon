@@ -2606,6 +2606,7 @@ async fn inbox_hint_during_wait(final_report: bool, hint_round: usize) {
             },
             &[IncomingEvent {
                 external_event_id: Some("subscription-fixture-1"),
+                business_keys: Default::default(),
                 source: "mcp:fixture",
                 event_name: "fixture.changed",
                 subject: None,

@@ -174,8 +174,9 @@ recovery epoch:
 holon debug scheduler-recovery --agent AGENT_ID --apply --rearm-task-result RESULT_IDENTITY
 ```
 
-This is an operator-only, agent-and-result-targeted repair. Agent-originated CLI
-calls are rejected; it cannot be combined with broad affected-agent or
+This is a separately authorized offline operator repair, not a live
+cross-agent control operation. A missing caller declaration does not prove
+operator authority. It cannot be combined with broad affected-agent or
 message-targeted repair. The daemon must be stopped before apply. A verified
 database backup is required by default; `--no-backup` is an explicit opt-out.
 

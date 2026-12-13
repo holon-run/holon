@@ -69,6 +69,7 @@ fn ingest(
         scope,
         IncomingEvent {
             external_event_id: Some(id),
+            business_keys: Default::default(),
             source: "fixture",
             event_name: "delivery",
             subject: None,
