@@ -682,7 +682,7 @@ holon inbox sub [--agent ID] remove <BINDING_ID>
 `holon inbox` 用于读取 Agent 的持久化收件箱账本，并管理专用收件箱 Webhook 绑定与 MCP 事件订阅。
 省略 `--agent <AGENT>` 时，Agent 子进程模式默认作用于调用方自身（格式异常的
 `HOLON_CALLER_*` 环境变量会按 fail-closed 拒绝），操作者模式默认作用于已配置的默认
-Agent。Agent 子进程只能访问自己的收件箱，且 `webhook` 子命令还要求持有
+Agent。显式目标优先；`webhook` 子命令要求目标 Agent 具备
 `ExternalTrigger` 能力族权限。在 `webhook` 和 `sub` 命令下，请将 `--agent <ID>`
 放在叶子子命令之前（例如 `holon inbox sub --agent reviewer list`）。
 
@@ -724,7 +724,7 @@ holon connector call <CONNECTOR_ID> <TOOL_NAME> [--arg KEY=VALUE]... [--args-jso
 `{ "type": "image", "mime_type": "...", "byte_len": N, "saved_path": "..." }`。
 文本块原样返回。
 
-Agent 子进程只能操作自身；跨 Agent 请求返回 `403 agent_scope_denied`。未绑定的实例或
+仅使用目标 Agent 的绑定，不借用调用方的权限。未绑定的实例或
 不在绑定范围内的工具名会被拒绝并返回 `403 mcp_grant_denied`（实例不存在或已禁用时返回
 `404 source_unavailable`）。`connectors.bindings[].tools` 列表按工具名限制目录暴露与
 调用，并非参数级授权策略。要求 runtime 正在运行。

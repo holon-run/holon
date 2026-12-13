@@ -166,29 +166,31 @@ fn control_plane_post_commands_pretty_print_json_stdout() {
 }
 
 #[test]
-fn timezone_commands_reject_agent_and_malformed_context_before_control_requests() {
+fn timezone_commands_reject_incomplete_context_before_control_requests() {
     let cases: &[&[&str]] = &[
         &["agent", "timezone", "get"],
         &["agent", "timezone", "set", "Asia/Shanghai", "other-agent"],
         &["agent", "timezone", "clear", "other-agent"],
     ];
     for args in cases {
-        for malformed in [false, true] {
+        for (key, value, expected) in [
+            (
+                "HOLON_CALLER_SOURCE_TASK_ID",
+                "task-test",
+                "invalid control caller context",
+            ),
+            (
+                "HOLON_CALLER_AGENT_ID",
+                "agent-test",
+                "missing HOLON_CALLER_AUTHORITY_CLASS",
+            ),
+        ] {
             let (mut command, _home) = isolated_holon_command();
-            if malformed {
-                command.env("HOLON_CALLER_SOURCE_TASK_ID", "task-test");
-            } else {
-                command.env("HOLON_CALLER_AGENT_ID", "agent-test");
-            }
+            command.env(key, value);
             let output = command.args(*args).output().expect("run isolated holon");
             let (stdout, stderr) = output_text(&output);
             assert_eq!(output.status.code(), Some(1), "args: {args:?}, {stderr}");
             assert!(stdout.is_empty(), "args: {args:?}, {stdout}");
-            let expected = if malformed {
-                "HOLON_CALLER_AGENT_ID is required"
-            } else {
-                "agent timezone commands require operator mode"
-            };
             assert!(stderr.contains(expected), "args: {args:?}, {stderr}");
         }
     }

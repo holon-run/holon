@@ -76,9 +76,7 @@ pub struct LocalClient {
     http: reqwest::Client,
     remote: Option<RemoteConnection>,
     network: TuiNetworkPolicy,
-    /// Declared ambient caller agent for control requests. The declaration
-    /// narrows server-side scope to the declared agent; it is not
-    /// authentication material.
+    /// Optional control-request provenance, not authentication material.
     caller_agent_id: Option<String>,
 }
 
@@ -501,7 +499,8 @@ impl LocalClient {
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("parent", parent_agent_id)
             .finish();
-        self.get_control_json(&format!("/agents/list?{query}")).await
+        self.get_control_json(&format!("/agents/list?{query}"))
+            .await
     }
 
     pub async fn operator_agent_tree(&self) -> Result<AgentTreeProjection> {

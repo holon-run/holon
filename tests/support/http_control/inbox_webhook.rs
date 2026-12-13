@@ -712,16 +712,17 @@ pub async fn inbox_webhook_control_caller_authorization_is_fail_closed() -> Resu
     )
     .await?;
     assert_eq!(listed["items"][0]["filters"], filters);
-    assert_eq!(
+    let peer_listed = expect_json(
         client
             .get(&root)
             .bearer_auth(TOKEN)
             .header(CALLER, "other")
             .send()
-            .await?
-            .status(),
-        StatusCode::FORBIDDEN
-    );
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(peer_listed["items"][0]["filters"], filters);
     let ingress = format!(
         "{base}/api/inbox/webhooks/{}",
         ensured["webhook_url"]
@@ -784,6 +785,17 @@ pub async fn inbox_webhook_control_caller_authorization_is_fail_closed() -> Resu
     )
     .await?;
     assert_eq!(denied["code"], "capability_denied");
+    let peer_denied = expect_json(
+        client
+            .get(&root)
+            .bearer_auth(TOKEN)
+            .header(CALLER, "other")
+            .send()
+            .await?,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    assert_eq!(peer_denied["code"], "capability_denied");
 
     server.abort();
     Ok(())

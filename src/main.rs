@@ -7532,13 +7532,11 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
         WorkspaceCommands::Reconcile {
             workspace_id,
             apply,
-        } => {
-            print_json(&serde_json::to_value(
-                client
-                    .reconcile_workspace_roots(&workspace_id, apply)
-                    .await?,
-            )?)
-        }
+        } => print_json(&serde_json::to_value(
+            client
+                .reconcile_workspace_roots(&workspace_id, apply)
+                .await?,
+        )?),
     }
 }
 

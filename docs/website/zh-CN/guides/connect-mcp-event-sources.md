@@ -313,7 +313,7 @@ printf '{"repo":"example/project","include_history":true}\n' | \
 ## 安全边界
 
 - **由操作者掌管的注册表与凭据：** 连接器实例（`connectors.instances`）、绑定（`connectors.bindings`）以及凭据 profile（`$HOLON_HOME/credentials.json`）存放在 `$HOLON_HOME` 下。只有受信管理请求可以注册或修改共享定义，包括可执行路径、HTTP URL 或凭据 profile 名称。Agent 绑定使用通用控制平面准入。
-- **Agent 隔离：** Agent 子进程（`HOLON_CALLER_*`）只能查看或管理自己的订阅，并只能调用绑定给自身的工具。跨 Agent 访问返回 `403 agent_scope_denied`；缺少绑定时 fail-closed 返回 `403 mcp_grant_denied` 或 `404 source_unavailable`。
+- **目标隔离：** 显式目标决定订阅与工具绑定。缺少绑定时不能借用调用方权限，返回 `403 mcp_grant_denied` 或 `404 source_unavailable`。
 - **宿主侧凭据实体化：** 凭据模板展开与 OAuth token 刷新都在 runtime 宿主进程内部完成，刷新后的 OAuth 状态会原子写回 `$HOLON_HOME/credentials.json`。Agent 的 shell 环境始终接触不到原始密钥。
 - **按绑定裁剪的提示词目录与 schema 缓存：** 注入 Agent 提示词的连接器目录会按该 Agent 已启用的绑定裁剪；`$HOLON_HOME/connectors/<connector-id>/` 下的物化文件只包含公开的工具与事件 schema，不会包含凭据或密钥。
 - **不可信的插件元数据：** 事件载荷与 `_meta["io.holon.inbox"]` 中的提示无法修改归属身份、无法将 `authority_class` 提升至 `integration_signal` 之上，也无法绕过 `quiet` 绑定策略或 inbox 配额。

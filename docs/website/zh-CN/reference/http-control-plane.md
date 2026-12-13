@@ -738,28 +738,26 @@ Agent。需要标准控制平面认证。对非 ACP Agent 调用或传入格式�
 
 返回该 Agent 当前活跃的默认 `wake_hint` 能力凭据；若尚无有效默认凭据，则按需创建
 （返回 `ok`、`agent_id`、`external_trigger_id`、`trigger_url`、`delivery_mode`、
-`status` 与 `created`），并带 `Cache-Control: no-store`。从 Agent 子进程调用
-（携带 `x-holon-caller-agent-id`）时，仅允许操作自身 Agent 且要求具备 `ExternalTrigger` 能力。
+`status` 与 `created`），并带 `Cache-Control: no-store`。目标 Agent 必须具备 `ExternalTrigger` 能力。
 
 **`POST /api/control/agents/:id/external-triggers/revoke`** — 吊销外部触发器
 
 吊销当前活跃的默认外部触发器；若传入请求体 `{"external_trigger_id": "..."}`，则吊销指定触发器。
 返回 `ok`、`agent_id` 与 `revoked` 元数据（显式指定的 `external_trigger_id` 不存在时返回 `404`）。
-Agent 子进程调用仅限操作自身 Agent 且要求具备 `ExternalTrigger` 能力。
+目标 Agent 必须具备 `ExternalTrigger` 能力。
 
 **`POST /api/control/agents/:id/reset-callback`** — 轮换默认外部触发器
 
 吊销当前默认凭据并颁发新凭据（返回 `ok`、`agent_id`、`external_trigger_id`、
 `trigger_url`、`delivery_mode` 与 `status`）。
-Agent 子进程调用仅限操作自身 Agent 且要求具备 `ExternalTrigger` 能力。
+目标 Agent 必须具备 `ExternalTrigger` 能力。
 
 **`GET /api/control/agents/:id/external-triggers`** — 列出外部触发器
 
 只读诊断接口，列出目标 Agent 保留的活跃及已吊销外部触发器元数据。支持游标分页
 （`limit` 1–100，默认 20；`cursor`）以及可选的 16 位小写十六进制 `fingerprint`
 精确筛选。响应仅包含元数据、`token_fingerprint` 与 `callback_base_url_is_loopback`，
-不返回明文 token、完整哈希或回调 URL。从 Agent 子进程调用（携带
-`x-holon-caller-agent-id`）时，仅允许查询自身 Agent 且要求具备 `ExternalTrigger` 能力。
+不返回明文 token、完整哈希或回调 URL。目标 Agent 必须具备 `ExternalTrigger` 能力。
 
 **`POST /api/control/agents/:id/external-triggers/:external_trigger_id/reveal`** — 查看活跃外部触发器的 Token
 
@@ -795,8 +793,7 @@ control token 凭据访问，拒绝受信任本地准入、浏览器 session 与
 
 ### 收件箱与收件箱 Webhook
 
-Agent 收件箱控制路由要求标准控制平面认证；Agent 子进程调用方（`x-holon-caller-agent-id`）
-只能访问自己的收件箱，Webhook 管理路由（`webhooks*`）还要求持有 `ExternalTrigger` 能力族权限。
+收件箱控制路由要求标准控制平面认证，路径指定目标，调用方声明不改变归属。Webhook 管理路由还要求目标 Agent 具备 `ExternalTrigger` 能力。
 
 **`GET /api/control/agents/:id/inbox/status`** — 收件箱水位线与健康状态
 
@@ -852,9 +849,7 @@ Agent 同步启动的前提下将事件写入收件箱，并触发异步唤醒�
 `entry_id` 与 `position`。载荷超限时返回 `413 payload_too_large`；达到未读上限
 （`10,000` 条或 `64 MiB`）时返回 `429 inbox_backpressure`。
 
-以下 MCP 订阅与宿主代理的 MCP 工具路由均要求标准控制平面认证。从 Agent 子进程调用
-（携带 `x-holon-caller-agent-id`）时，调用方只能操作自身 Agent ID；指向其他 Agent
-返回 `403 agent_scope_denied`。访问还受 `$HOLON_HOME/config.json` 中的操作者 grant
+以下 MCP 订阅与宿主代理的 MCP 工具路由均要求标准控制平面认证，仅使用目标 Agent 的绑定，不借用调用方的权限。访问还受 `$HOLON_HOME/config.json` 中的操作者 grant
 约束（fail-closed）。
 
 **`GET /api/control/agents/:id/inbox/subscriptions`** — 列出 MCP 收件箱订阅
@@ -902,7 +897,7 @@ worker。返回 `ok`、`binding_id`、`owner_agent_id`、`status` 与 `generatio
 返回 `404 subscription_not_found`。
 
 MCP 订阅端点与连接器工具端点的常见错误响应：`400 mcp_invalid_arguments`（或
-`mcp_configuration_error`）、`403 agent_scope_denied`、`403 mcp_grant_denied`、
+`mcp_configuration_error`）、`403 mcp_grant_denied`、
 `404 source_unavailable`、`404 subscription_not_found`、`409 ambiguous_source`（包含
 `event_name` 与 `candidates`）、`422 mcp_unsupported_capability`、
 `502 mcp_authentication_failed`（或 `mcp_transport_error`）以及 `504 mcp_timeout`。

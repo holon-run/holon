@@ -488,9 +488,8 @@ Use the cleanup command that matches how much access you want to remove:
   trusted management requests can register or modify shared definitions,
   including their executable paths, HTTP URLs, and credential profile names.
   Agent bindings use ordinary control-plane admission.
-- **Agent isolation:** Agent subprocesses (`HOLON_CALLER_*`) can only inspect
-  or manage their own subscriptions and call tools bound to themselves.
-  Cross-agent access fails with `403 agent_scope_denied`; missing bindings fail
+- **Target isolation:** An explicit target selects that agent's subscriptions
+  and tool bindings. A caller cannot lend its grants; missing bindings fail
   closed with `403 mcp_grant_denied` or `404 source_unavailable`.
 - **Host-side credential materialization:** Credential template expansion and
   OAuth token refresh happen inside the runtime host process; refreshed OAuth

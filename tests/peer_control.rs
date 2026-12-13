@@ -226,26 +226,38 @@ async fn u3_inbox_ack_scopes_the_shared_event_to_b() -> Result<()> {
     for caller in CALLERS {
         let f = Fixture::new().await?;
         f.host.mount_inbox().await?;
-        let ids = f
+        let (a_id, b_id) = f
             .host
             .with_inbox(|store| {
                 let now = chrono::Utc::now();
-                let mut ids = Vec::new();
+                let mut first_ids = Vec::new();
                 for id in [A, B] {
+                    let config = if id == B {
+                        json!({"filters": {
+                            "receive": {"include": {"event_name": ["notice", "chat"]}},
+                            "wake": {"include": {"event_name": ["notice"]}}
+                        }})
+                    } else {
+                        json!({})
+                    };
                     let binding = store.upsert_binding(
                         &BindingSpec {
                             binding_id: id.into(),
                             owner_agent_id: id.into(),
                             kind: BindingKind::ExternalTrigger,
-                            notify_policy: NotifyPolicy::Quiet,
+                            notify_policy: if id == A {
+                                NotifyPolicy::Quiet
+                            } else {
+                                NotifyPolicy::Coalesced
+                            },
                             quiet_window_ms: 0,
                             max_hold_ms: 0,
                             status: BindingStatus::Active,
-                            config: json!({}),
+                            config,
                         },
                         now,
                     )?;
-                    for event in ["one", "two"] {
+                    for event in ["notice", "excluded", "chat"] {
                         let receipt = store.ingest(
                             BindingScope {
                                 owner_agent_id: id,
@@ -259,10 +271,10 @@ async fn u3_inbox_ack_scopes_the_shared_event_to_b() -> Result<()> {
                                     None,
                                 ),
                                 source: "fixture",
-                                event_name: "peer",
+                                event_name: event,
                                 subject: None,
                                 group_key: Some("same"),
-                                wake_class: WakeClass::RecordOnly,
+                                wake_class: WakeClass::Immediate,
                                 summary: "shared",
                                 provenance: &json!({}),
                                 occurred_at: now,
@@ -270,36 +282,58 @@ async fn u3_inbox_ack_scopes_the_shared_event_to_b() -> Result<()> {
                             },
                             now,
                         )?;
-                        let Receipt::Inserted(entry) = receipt else {
-                            panic!("fixture insert")
-                        };
-                        ids.push(entry.entry_id);
+                        if id == B && event == "excluded" {
+                            assert_eq!(receipt, Receipt::Filtered);
+                        } else {
+                            let Receipt::Inserted(entry) = receipt else {
+                                panic!("expected {event} for {id}")
+                            };
+                            if event == "notice" {
+                                first_ids.push(entry.entry_id);
+                            }
+                        }
                     }
                 }
-                Ok(ids)
+                // B's chat is readable, but only the notice can trigger a wake.
+                let due = store.list_due_agent_wakes(now)?;
+                assert_eq!(due.len(), 1);
+                assert_eq!(due[0].owner_agent_id, B);
+                assert_eq!(due[0].eligible_wake_position, 1);
+                assert_eq!(due[0].through_position, 2);
+                let [a, b]: [_; 2] = first_ids.try_into().unwrap();
+                Ok((a, b))
             })
             .await?;
         let b = "control/agents/peer-b/inbox";
+        assert_eq!(
+            f.get(caller, &format!("{b}/status")).await?["unread_count"],
+            2
+        );
         for path in [
-            "status",
             "entries",
             "context?position=1",
             "lookup?entity_key=v1:github:github.com:42:pr:7",
         ] {
             let value = f.get(caller, &format!("{b}/{path}")).await?;
-            assert!(!value.to_string().contains(&ids[0]));
+            let entries = value["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), 2, "{path}");
+            for (row, event) in entries.iter().zip(["notice", "chat"]) {
+                let entry = row.get("latest").unwrap_or(row);
+                assert_eq!(entry["owner_agent_id"], B);
+                assert_eq!(entry["event_name"], event);
+            }
         }
         assert_eq!(
-            f.request(caller, Method::GET, &format!("{b}/entries/{}", ids[0]))
+            f.request(caller, Method::GET, &format!("{b}/entries/{a_id}"))
                 .bearer_auth(TOKEN)
                 .send()
                 .await?
                 .status(),
             404
         );
-        f.cli(caller, &["inbox", "read", &ids[2], "--agent", B])
+        f.cli(caller, &["inbox", "read", &b_id, "--agent", B])
             .await?;
-        f.cli(caller, &["inbox", "ack", "--agent", B, "--id", &ids[2]])
+        f.cli(caller, &["inbox", "ack", "--agent", B, "--id", &b_id])
             .await?;
         assert_eq!(
             f.get(None, &format!("{b}/status")).await?["unread_count"],
@@ -316,7 +350,7 @@ async fn u3_inbox_ack_scopes_the_shared_event_to_b() -> Result<()> {
         );
         assert_eq!(
             f.get(None, "control/agents/peer-a/inbox/status").await?["unread_count"],
-            2
+            3
         );
         for path in [
             "control/agents/peer-b/connectors",

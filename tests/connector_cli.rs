@@ -206,32 +206,45 @@ async fn config_connector_diagnostics_name_connectors() -> Result<()> {
 }
 
 #[tokio::test]
-async fn auto_tcp_without_token_rejects_shared_connector_write() -> Result<()> {
-    let config = TestConfigBuilder::new().build();
-    let home = &config.config().home_dir;
-    let path = home.join("config.json");
-    fs::write(&path, b"{}\n")?;
-    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
-    let before = fs::read(&path)?;
-
-    let output = cli(
-        home,
-        &[
-            "config",
-            "connector",
-            "add",
-            "demo",
-            "--openapi",
-            "https://example.test",
-        ],
-        Some(Control::Anonymous(&base)),
-    )
-    .await?;
-    assert!(!output.status.success());
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert!(diagnostic.contains("HTTP 401"));
-    assert!(diagnostic.contains("require trusted management admission"));
-    assert_eq!(fs::read(&path)?, before);
+async fn anonymous_shared_connector_write_follows_control_admission() -> Result<()> {
+    for required in [false, true] {
+        let builder = TestConfigBuilder::new();
+        let config = if required {
+            builder
+                .with_control_auth_mode(ControlAuthMode::Required)
+                .with_control_token(CONTROL_TOKEN)
+        } else {
+            builder
+        }
+        .build();
+        let home = &config.config().home_dir;
+        let path = home.join("config.json");
+        fs::write(&path, b"{}\n")?;
+        let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
+        let before = fs::read(&path)?;
+        let output = cli(
+            home,
+            &[
+                "config",
+                "connector",
+                "add",
+                "demo",
+                "--openapi",
+                "https://example.test",
+            ],
+            Some(Control::Anonymous(&base)),
+        )
+        .await?;
+        if required {
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 401"));
+            assert_eq!(fs::read(&path)?, before);
+        } else {
+            assert_eq!(success(output, "add")?["connector_id"], "demo");
+            let persisted: Value = serde_json::from_slice(&fs::read(&path)?)?;
+            assert!(persisted["connectors"]["instances"]["demo"].is_object());
+        }
+    }
     Ok(())
 }
 

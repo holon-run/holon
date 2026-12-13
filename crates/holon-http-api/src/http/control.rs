@@ -2700,12 +2700,8 @@ pub async fn reset_callback(
     })))
 }
 
-/// Agent-subprocess callers declare their ambient caller agent through
-/// `x-holon-caller-agent-id`. The declaration narrows control scope: the
-/// caller may only manage its own agent and its capability policy must admit
-/// the `ExternalTrigger` family. This is not a credential and never grants
-/// control access. Requests with no declaration retain ordinary control
-/// semantics; malformed declarations fail closed.
+/// Optional provenance and default target, never a credential or scope.
+/// A malformed declaration is an input error, not an absent caller.
 pub(super) fn declared_control_caller(
     headers: &HeaderMap,
 ) -> Result<Option<&str>, (StatusCode, Json<Value>)> {
