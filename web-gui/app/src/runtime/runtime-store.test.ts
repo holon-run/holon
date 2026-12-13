@@ -17,6 +17,7 @@ import {
   resetSessionsForResume,
   resetTransientRuntimeStateForResume,
   readStoredRuntimeConnectionConfig,
+  reconcileFoldedSubagentsOnRosterSnapshot,
   runWithConcurrencyLimit,
   retryPendingReadMarker,
   skillDetailCacheKey,
@@ -2487,6 +2488,131 @@ describe("refreshAgentSkillCatalog bounded retry", () => {
       });
     } finally {
       useRuntimeStore.setState(previous, true);
+    }
+  });
+});
+
+describe("reconcileFoldedSubagentsOnRosterSnapshot", () => {
+  it("marks cached folded subagents stale when folded count changes or active child membership changes", () => {
+    const prevAgents = [
+      agentSummary({ id: "holon-ops", incarnation: 1, foldedSubagentCount: 3 }),
+      agentSummary({
+        id: "sub-active",
+        incarnation: 1,
+        lifecycleAttachment: "supervision_attached",
+        rootSupervisorAgentId: "holon-ops",
+        directSupervisorAgentId: "holon-ops",
+      }),
+      agentSummary({ id: "holon-dev", incarnation: 1, foldedSubagentCount: 2 }),
+      agentSummary({ id: "holon-gone", incarnation: 1, foldedSubagentCount: 1 }),
+    ];
+    const nextAgents = [
+      // Active child finished and folded: count 3 -> 4, active set changed.
+      agentSummary({ id: "holon-ops", incarnation: 1, foldedSubagentCount: 4 }),
+      // Unchanged root.
+      agentSummary({ id: "holon-dev", incarnation: 1, foldedSubagentCount: 2 }),
+      // Count dropped to 0.
+      agentSummary({ id: "holon-empty", incarnation: 1, foldedSubagentCount: 0 }),
+    ];
+    const current = {
+      "holon-ops": { items: [], nextCursor: null, loading: false, loaded: true, stale: false, revision: 0 },
+      "holon-dev": { items: [], nextCursor: null, loading: false, loaded: true, stale: false, revision: 0 },
+      "holon-gone": { items: [], nextCursor: null, loading: false, loaded: true, stale: false, revision: 0 },
+      "holon-empty": { items: [], nextCursor: null, loading: false, loaded: true, stale: false, revision: 0 },
+    };
+
+    const next = reconcileFoldedSubagentsOnRosterSnapshot(current, prevAgents, nextAgents, false);
+    expect(next["holon-ops"]).toMatchObject({ loaded: true, stale: true, revision: 1 });
+    expect(next["holon-dev"]).toBe(current["holon-dev"]);
+    expect(next["holon-gone"]).toBeUndefined();
+    expect(next["holon-empty"]).toBeUndefined();
+  });
+
+  it("marks cached folded subagents stale when active children swap even if foldedSubagentCount stays equal", () => {
+    const prevAgents = [
+      agentSummary({ id: "holon-ops", incarnation: 1, foldedSubagentCount: 3 }),
+      agentSummary({
+        id: "sub-a",
+        incarnation: 1,
+        lifecycleAttachment: "supervision_attached",
+        rootSupervisorAgentId: "holon-ops",
+      }),
+    ];
+    const nextAgents = [
+      agentSummary({ id: "holon-ops", incarnation: 1, foldedSubagentCount: 3 }),
+      agentSummary({
+        id: "sub-b",
+        incarnation: 1,
+        lifecycleAttachment: "supervision_attached",
+        rootSupervisorAgentId: "holon-ops",
+      }),
+    ];
+    const current = {
+      "holon-ops": { items: [], nextCursor: null, loading: false, loaded: true, stale: false, revision: 2 },
+    };
+    const next = reconcileFoldedSubagentsOnRosterSnapshot(current, prevAgents, nextAgents, false);
+    expect(next["holon-ops"]).toMatchObject({ stale: true, revision: 3 });
+  });
+
+  it("keeps stale=true if an in-flight loadFoldedSubagents fetch finishes after a newer snapshot bumped revision", async () => {
+    const previous = useRuntimeStore.getState();
+    let resolveSubagents: ((res: Response) => void) | undefined;
+    const fetchMock = vi.fn((input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/handshake")) return Promise.resolve(jsonResponse({ capabilities: OBSERVER_SYNC_CAPABILITIES }));
+      if (url.includes("/api/agents/holon-ops/subagents")) {
+        return new Promise<Response>((resolve) => {
+          resolveSubagents = resolve;
+        });
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await useRuntimeStore.getState().setRuntimeConnection({ mode: "local" });
+      useRuntimeStore.setState({
+        foldedSubagentsByRootId: {
+          "holon-ops": { items: [], nextCursor: null, loading: false, loaded: false, stale: false, revision: 0 },
+        },
+      });
+      const pending = useRuntimeStore.getState().loadFoldedSubagents("holon-ops");
+      // Simulate a newer roster snapshot invalidating the cache while the fetch is in flight.
+      useRuntimeStore.setState((state) => ({
+        foldedSubagentsByRootId: {
+          ...state.foldedSubagentsByRootId,
+          "holon-ops": {
+            ...state.foldedSubagentsByRootId["holon-ops"],
+            stale: true,
+            revision: 1,
+          },
+        },
+      }));
+      resolveSubagents?.(
+        jsonResponse({
+          limit: 20,
+          next_cursor: null,
+          subagents: [
+            {
+              identity: { agent_id: "old-1", name: "Old", incarnation: 1, can_rename: true },
+              direct_supervisor_agent_id: "holon-ops",
+              status: "asleep",
+              scheduling_posture: { posture: "idle", reason: "idle" },
+              updated_at: "2026-12-13T10:00:00Z",
+              latest_brief: null,
+            },
+          ],
+        }),
+      );
+      await pending;
+      expect(useRuntimeStore.getState().foldedSubagentsByRootId["holon-ops"]).toMatchObject({
+        loading: false,
+        loaded: true,
+        stale: true,
+        revision: 1,
+      });
+    } finally {
+      useRuntimeStore.setState(previous, true);
+      vi.unstubAllGlobals();
     }
   });
 });

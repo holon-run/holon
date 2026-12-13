@@ -99,6 +99,7 @@ export function deriveSidebarSubtreeState(
   const visibleFoldedChildren = group.foldedChildren.slice(0, foldedSlots);
 
   const foldedLoaded = Boolean(group.foldedState?.loaded);
+  const foldedStale = Boolean(group.foldedState?.stale);
   const foldedLoading = Boolean(group.foldedState?.loading);
   const foldedErrored = Boolean(group.foldedState?.error);
   const needsFoldedLoad =
@@ -106,7 +107,7 @@ export function deriveSidebarSubtreeState(
     && !lockedOpenByFilter
     && group.foldedCount > 0
     && foldedSlots > 0
-    && !foldedLoaded
+    && (!foldedLoaded || foldedStale)
     && !foldedLoading
     && !foldedErrored;
 

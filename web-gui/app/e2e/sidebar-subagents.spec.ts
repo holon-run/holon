@@ -441,4 +441,30 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
 
   await expect(page.locator(".topbar")).toContainText("pr/5182:folded/check");
   await expect(alphaGroup.locator(".agent-folded-row")).toContainText("pr/5182:folded/check");
+
+  // 6. Regression: active subagents finishing while the root auto-collapses must invalidate the cached
+  //    folded list so expanding the root refreshes and shows all newly folded subagents (no missing entries).
+  agents.get("sub-1")!.inHotRoster = false;
+  agents.get("sub-1")!.status = "asleep";
+  agents.get("sub-1")!.posture = "idle";
+  agents.get("sub-2")!.inHotRoster = false;
+  agents.get("sub-2")!.status = "asleep";
+  agents.get("sub-2")!.posture = "idle";
+  agents.get("root-alpha")!.folded_subagent_count = 3;
+
+  // Trigger an in-SPA roster refresh via Dashboard Refresh (keeping in-memory foldedSubagentsByRootId alive).
+  await page.getByRole("navigation", { name: "Global navigation" }).getByRole("button", { name: "Dashboard", exact: true }).click();
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+
+  // root-alpha auto-collapses because it now has 0 active children and shows total count 3.
+  await expect(alphaGroup.locator(".agent-subtree-toggle")).toContainText("3");
+  await expect(alphaGroup.locator(".agent-subtree-toggle")).toHaveAttribute("aria-expanded", "false");
+
+  const requestsBeforeExpand = subagentRequests.length;
+  await alphaGroup.locator(".agent-subtree-toggle").click();
+  await expect.poll(() => subagentRequests.length).toBeGreaterThan(requestsBeforeExpand);
+  await expect(alphaGroup.locator(".agent-folded-row")).toHaveCount(3);
+  await expect(alphaGroup.locator(".agent-subagent-tree")).toContainText("pr/5182:lead");
+  await expect(alphaGroup.locator(".agent-subagent-tree")).toContainText("test:runner");
+  await expect(alphaGroup.locator(".agent-subagent-tree")).toContainText("pr/5182:folded/check");
 });

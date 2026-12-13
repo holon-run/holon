@@ -305,6 +305,10 @@ export interface FoldedSubagentsState {
   nextCursor: string | null;
   loading: boolean;
   loaded: boolean;
+  /** True when a newer roster snapshot changed this root's folded count or active subagent membership. */
+  stale?: boolean;
+  /** Monotonic invalidation revision so in-flight fetches started before an invalidation never clear `stale`. */
+  revision?: number;
   error?: string;
 }
 
@@ -1309,6 +1313,90 @@ function filterDismissedDiagnostics(
   };
 }
 
+function activeChildrenByRootMap(agents: readonly AgentSummary[]): Map<string, Set<string>> {
+  const byRoot = new Map<string, Set<string>>();
+  for (const agent of agents) {
+    if (agent.lifecycleAttachment !== "supervision_attached") continue;
+    const rootId = agent.rootSupervisorAgentId ?? agent.directSupervisorAgentId;
+    if (!rootId) continue;
+    let set = byRoot.get(rootId);
+    if (!set) {
+      set = new Set<string>();
+      byRoot.set(rootId, set);
+    }
+    set.add(agent.id);
+  }
+  return byRoot;
+}
+
+function sameStringSet(left: Set<string> | undefined, right: Set<string> | undefined): boolean {
+  const leftSize = left?.size ?? 0;
+  const rightSize = right?.size ?? 0;
+  if (leftSize !== rightSize) return false;
+  if (!left || !right) return true;
+  for (const value of left) {
+    if (!right.has(value)) return false;
+  }
+  return true;
+}
+
+/**
+ * Reconcile cached idle subagent lists against a newly applied authoritative
+ * roster snapshot so active <-> idle transitions never leave a root displaying
+ * a stale subagent list, even if the root was collapsed when the transition happened.
+ */
+export function reconcileFoldedSubagentsOnRosterSnapshot(
+  current: Record<string, FoldedSubagentsState>,
+  previousAgents: readonly AgentSummary[],
+  nextAgents: readonly AgentSummary[],
+  identityReset: boolean,
+): Record<string, FoldedSubagentsState> {
+  if (identityReset) return {};
+  const entries = Object.entries(current);
+  if (entries.length === 0) return current;
+
+  const prevById = new Map(previousAgents.map((agent) => [agent.id, agent]));
+  const nextById = new Map(nextAgents.map((agent) => [agent.id, agent]));
+  const prevActiveByRoot = activeChildrenByRootMap(previousAgents);
+  const nextActiveByRoot = activeChildrenByRootMap(nextAgents);
+
+  let changed = false;
+  const next: Record<string, FoldedSubagentsState> = {};
+
+  for (const [rootId, entry] of entries) {
+    const nextRoot = nextById.get(rootId);
+    const prevRoot = prevById.get(rootId);
+    if (!nextRoot || (prevRoot && prevRoot.incarnation !== nextRoot.incarnation)) {
+      changed = true;
+      continue;
+    }
+    const nextFoldedCount = nextRoot.foldedSubagentCount ?? 0;
+    if (nextFoldedCount === 0 && !entry.loading) {
+      changed = true;
+      continue;
+    }
+    const prevFoldedCount = prevRoot?.foldedSubagentCount;
+    const foldedCountChanged =
+      prevFoldedCount !== undefined && prevFoldedCount !== nextFoldedCount;
+    const activeChildrenChanged = !sameStringSet(
+      prevActiveByRoot.get(rootId),
+      nextActiveByRoot.get(rootId),
+    );
+    if (foldedCountChanged || activeChildrenChanged) {
+      changed = true;
+      next[rootId] = {
+        ...entry,
+        stale: true,
+        revision: (entry.revision ?? 0) + 1,
+      };
+    } else {
+      next[rootId] = entry;
+    }
+  }
+
+  return changed ? next : current;
+}
+
 /**
  * Atomically apply one authoritative roster snapshot (W4 discovery):
  * validate identity against the last applied roster, replace the roster,
@@ -1365,6 +1453,12 @@ async function applyRosterSnapshotToStore(
           Object.entries(state.briefReadStateByAgentId).filter(([id]) => !dropIds.has(id)),
         )
       : state.briefReadStateByAgentId;
+    const foldedSubagentsByRootId = reconcileFoldedSubagentsOnRosterSnapshot(
+      state.foldedSubagentsByRootId,
+      state.bootstrap.agents,
+      rosterAgents,
+      identityReset,
+    );
     const attentionCount = countAgentsNeedingAttention(rosterAgents);
     return {
       bootstrap: sortBootstrapAgents(
@@ -1385,8 +1479,8 @@ async function applyRosterSnapshotToStore(
       ...(identityReset ? {
         agentCreations: {},
         agentCreationContext: state.agentCreationContext + 1,
-        foldedSubagentsByRootId: {},
       } : {}),
+      foldedSubagentsByRootId,
       sessionsByAgentId,
       rosterActivityByAgentId,
       briefReadStateByAgentId,
@@ -3795,20 +3889,26 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     const append = options.append === true;
     const cursor = append ? (existing?.nextCursor ?? undefined) : undefined;
     if (append && !cursor) return;
-    if (!append && !options.refresh && existing?.loaded && !existing.error) return;
+    if (!append && !options.refresh && existing?.loaded && !existing.stale && !existing.error) return;
+    const requestRevision = existing?.revision ?? 0;
     const request = captureClientRequest();
-    set((state) => ({
-      foldedSubagentsByRootId: {
-        ...state.foldedSubagentsByRootId,
-        [rootAgentId]: {
-          items: existing?.items ?? [],
-          nextCursor: existing?.nextCursor ?? null,
-          loaded: existing?.loaded ?? false,
-          loading: true,
-          error: undefined,
+    set((state) => {
+      const current = state.foldedSubagentsByRootId[rootAgentId];
+      return {
+        foldedSubagentsByRootId: {
+          ...state.foldedSubagentsByRootId,
+          [rootAgentId]: {
+            items: current?.items ?? [],
+            nextCursor: current?.nextCursor ?? null,
+            loaded: current?.loaded ?? false,
+            stale: current?.stale ?? false,
+            revision: current?.revision ?? requestRevision,
+            loading: true,
+            error: undefined,
+          },
         },
-      },
-    }));
+      };
+    });
     try {
       const page = await request.client.listAgentSubagents(rootAgentId, {
         filter: "folded",
@@ -3818,6 +3918,8 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
       if (!isCurrentClientRequest(request)) return;
       set((state) => {
         const current = state.foldedSubagentsByRootId[rootAgentId];
+        const currentRevision = current?.revision ?? 0;
+        const invalidatedDuringFlight = currentRevision !== requestRevision;
         const baseItems = append ? (current?.items ?? []) : [];
         const seen = new Set(baseItems.map((item) => item.agentId));
         const mergedItems = [
@@ -3832,6 +3934,8 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
               nextCursor: page.nextCursor,
               loading: false,
               loaded: true,
+              stale: invalidatedDuringFlight,
+              revision: currentRevision,
               error: undefined,
             },
           },
@@ -3850,6 +3954,8 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
               nextCursor: current?.nextCursor ?? null,
               loading: false,
               loaded: current?.loaded ?? false,
+              stale: current?.stale ?? false,
+              revision: current?.revision ?? requestRevision,
               error: message,
             },
           },
