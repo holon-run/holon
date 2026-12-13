@@ -857,6 +857,55 @@ export interface AgentInboxSubscriptionSummary {
   expiresAt: string | null;
 }
 
+export type AgentInboxWebhookStatus = "opening" | "active" | "paused" | "revoked" | "degraded";
+export type AgentInboxWebhookNotifyPolicy = "coalesced" | "quiet";
+
+export interface AgentInboxWebhookSummary {
+  bindingId: string;
+  webhookName: string;
+  status: AgentInboxWebhookStatus;
+  generation: number;
+  notifyPolicy: AgentInboxWebhookNotifyPolicy;
+  quietWindowMs: number;
+  maxHoldMs: number;
+  tokenFingerprint: string;
+  callbackBaseUrlIsLoopback: boolean;
+  gapDetected: boolean;
+  lastError: string | null;
+}
+
+export interface AgentInboxWebhookListResult {
+  agentId: string;
+  callbackBaseUrlIsLoopback: boolean;
+  items: AgentInboxWebhookSummary[];
+}
+
+export interface AgentInboxWebhookEnsureInput {
+  name?: string | null;
+  policy?: AgentInboxWebhookNotifyPolicy | null;
+  quietWindowMs?: number | null;
+  maxHoldMs?: number | null;
+}
+
+export interface AgentInboxWebhookEnsureResult {
+  agentId: string;
+  bindingId: string;
+  webhookName: string;
+  status: AgentInboxWebhookStatus;
+  generation: number;
+  rotated: boolean;
+  tokenFingerprint: string;
+  webhookUrl: string;
+}
+
+export interface AgentInboxWebhookRevokeResult {
+  agentId: string;
+  bindingId: string;
+  webhookName: string;
+  status: AgentInboxWebhookStatus;
+  generation: number;
+}
+
 export interface CodexDeviceLoginResponse {
   ok: boolean;
   loginId: string;

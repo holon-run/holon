@@ -1611,3 +1611,127 @@
   font-size: 11.5px;
 }
 
+/* Per-agent Inbox Webhooks panel */
+.agent-connector-scope-form input[type="number"] {
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+}
+.agent-webhook-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.agent-webhook-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.agent-webhook-notice.is-warning {
+  border: 1px solid color-mix(in srgb, var(--warning, #d97706) 40%, var(--line));
+  background: color-mix(in srgb, var(--warning, #d97706) 10%, var(--surface));
+  color: var(--text);
+}
+.agent-webhook-secret-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+}
+.agent-webhook-secret-warning {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.agent-webhook-url-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.agent-webhook-url {
+  display: block;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 11.5px;
+  word-break: break-all;
+  user-select: all;
+}
+.agent-webhook-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.agent-webhook-dismiss:hover {
+  color: var(--text);
+}
+.agent-webhook-loopback-inline {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--warning, #b45309);
+}
+.agent-webhook-meta {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  font-size: 11.5px;
+}
+.agent-webhook-meta > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.agent-webhook-meta dt {
+  color: var(--muted);
+  font-size: 11px;
+}
+.agent-webhook-meta dd {
+  margin: 0;
+  color: var(--text);
+  word-break: break-all;
+}
+.agent-webhook-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-soft);
+  font-size: 12px;
+}
+.agent-webhook-confirm.is-danger {
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--line));
+  background: color-mix(in srgb, var(--danger) 7%, var(--surface));
+}
+.agent-webhook-confirm p {
+  margin: 0;
+}
+.agent-webhook-danger-btn {
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--line));
+  color: var(--danger);
+}
+.agent-webhook-danger-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+}
+

@@ -2578,4 +2578,121 @@ describe("connector and credential control client methods", () => {
       status: "active",
     });
   });
+
+  it("handles per-agent inbox webhook list, ensure, rotate, and revoke", async () => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/control/agents/agent-a/inbox/webhooks") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            agent_id: "agent-a",
+            callback_base_url_is_loopback: true,
+            items: [
+              {
+                binding_id: "wh:1",
+                webhook_name: "ci-hook",
+                status: "active",
+                generation: 2,
+                notify_policy: "coalesced",
+                quiet_window_ms: 2000,
+                max_hold_ms: 10000,
+                token_fingerprint: "iwh_deadbeef1234",
+                callback_base_url_is_loopback: true,
+                gap_detected: false,
+                last_error: null,
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/control/agents/agent-a/inbox/webhooks/ensure") && method === "POST") {
+        expect(JSON.parse(String(init?.body))).toEqual({
+          name: "ci-hook",
+          policy: "coalesced",
+          quiet_window_ms: 1500,
+          max_hold_ms: 8000,
+        });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            agent_id: "agent-a",
+            binding_id: "wh:1",
+            webhook_name: "ci-hook",
+            webhook_url: "https://runtime.example/api/inbox/webhooks/iwh_secret_created",
+            status: "active",
+            generation: 1,
+            token_fingerprint: "iwh_secret_creat",
+            rotated: false,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/control/agents/agent-a/inbox/webhooks/rotate") && method === "POST") {
+        expect(JSON.parse(String(init?.body))).toEqual({ name: "ci-hook" });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            agent_id: "agent-a",
+            binding_id: "wh:1",
+            webhook_name: "ci-hook",
+            webhook_url: "https://runtime.example/api/inbox/webhooks/iwh_secret_rotated",
+            status: "active",
+            generation: 2,
+            token_fingerprint: "iwh_secret_rotat",
+            rotated: true,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/control/agents/agent-a/inbox/webhooks/revoke") && method === "POST") {
+        expect(JSON.parse(String(init?.body))).toEqual({ name: "ci-hook" });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            agent_id: "agent-a",
+            binding_id: "wh:1",
+            webhook_name: "ci-hook",
+            status: "revoked",
+            generation: 3,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const client = createRuntimeClient({ mode: "remote", baseUrl: "http://example.test:7878", fetchImpl });
+
+    const listed = await client.listAgentInboxWebhooks("agent-a");
+    expect(listed.callbackBaseUrlIsLoopback).toBe(true);
+    expect(listed.items).toHaveLength(1);
+    expect(listed.items[0]).toMatchObject({
+      bindingId: "wh:1",
+      webhookName: "ci-hook",
+      notifyPolicy: "coalesced",
+      quietWindowMs: 2000,
+      maxHoldMs: 10000,
+      tokenFingerprint: "iwh_deadbeef1234",
+    });
+
+    const ensured = await client.ensureAgentInboxWebhook("agent-a", {
+      name: "ci-hook",
+      policy: "coalesced",
+      quietWindowMs: 1500,
+      maxHoldMs: 8000,
+    });
+    expect(ensured.webhookUrl).toBe("https://runtime.example/api/inbox/webhooks/iwh_secret_created");
+    expect(ensured.generation).toBe(1);
+
+    const rotated = await client.rotateAgentInboxWebhook("agent-a", "ci-hook");
+    expect(rotated.rotated).toBe(true);
+    expect(rotated.webhookUrl).toBe("https://runtime.example/api/inbox/webhooks/iwh_secret_rotated");
+
+    const revoked = await client.revokeAgentInboxWebhook("agent-a", "ci-hook");
+    expect(revoked.status).toBe("revoked");
+    expect(revoked.generation).toBe(3);
+  });
 });
