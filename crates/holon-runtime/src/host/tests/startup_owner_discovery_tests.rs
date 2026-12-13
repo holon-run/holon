@@ -2061,7 +2061,7 @@ fn commit_cold_control_run_fixture(
     (key, target)
 }
 
-#[cfg(holon_lib_test_shard = "d")]
+#[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b"))]
 #[tokio::test]
 async fn control_startup_recovery_uses_the_real_exclusive_lease_before_activation() {
     use crate::runtime_db::control_transition::ControlObligationState;

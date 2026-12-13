@@ -228,6 +228,58 @@ class CiTestShardsTests(unittest.TestCase):
                     self.assertEqual(json.loads((output / "lib-test-selected-a.json").read_text()),
                                      full[:1] if expected == "core" else full)
 
+    def test_compact_plan_keeps_expanded_and_full_groups_on_original_binaries(self):
+        env = {"CI_RUNTIME_CORE_GROUPS": '["a","b","c","d","e"]'}
+        cases = [
+            ("lib-a", [], {"core-a": ["a", "c", "e"]}),
+            ("lib-b", [], {"core-b": ["b", "d"]}),
+            ("lib-a", ["runtime::queue"], {"core-a": ["c", "e"], "a": ["a"]}),
+            ("lib-a", ["runtime_db::transitions"], {"core-a": ["a", "c"], "e": ["e"]}),
+            ("lib-a", ["runtime_db"], {"core-a": ["a", "c"], "e": ["e"]}),
+            ("lib-b", ["runtime_db"], {"b": ["b"], "d": ["d"]}),
+            ("lib-b", ["host"], {"b": ["b"], "d": ["d"]}),
+        ]
+        for job, changed, expected in cases:
+            env["CI_RUNTIME_CHANGED_MODULES"] = json.dumps(changed)
+            with self.subTest(job=job, changed=changed), mock.patch.dict(ci_test_shards.os.environ, env):
+                groups = list(ci_test_shards.LIB_COMPILE_GROUPS[job])
+                self.assertEqual(ci_test_shards.lib_build_plan(job, groups), expected)
+        with mock.patch.dict(ci_test_shards.os.environ, CI_RUNTIME_CORE_GROUPS='["a","e"]'):
+            self.assertEqual(ci_test_shards.lib_build_plan("lib-a", ["a", "c", "e"]),
+                             {"core-a": ["a", "e"], "c": ["c"]})
+
+    def test_compact_build_runs_exact_contracts_once_and_preserves_application(self):
+        names = ["host::boot", "runtime_db::open", "host::extra"]
+        contracts = {"b": ("runtime_db::open",), "d": ("host::boot",)}
+        with tempfile.TemporaryDirectory() as target, \
+             mock.patch.dict(ci_test_shards.os.environ, CARGO_TARGET_DIR=target,
+                             CI_RUNTIME_CORE_GROUPS='["b","d"]'), \
+             mock.patch.object(ci_test_shards, "CORE_CONTRACTS", contracts), \
+             mock.patch.object(ci_test_shards, "lib_test_names", return_value=names) as listing, \
+             mock.patch.object(ci_test_shards.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            ci_test_shards.run_lib_shard("lib-b")
+            listing.assert_called_once_with("core-b")
+            runtime, app = run.call_args_list
+            self.assertEqual(runtime.kwargs["env"]["HOLON_LIB_TEST_SHARD"], "core-b")
+            self.assertEqual(runtime.args[0][-3:], ["--exact", *names[:2]])
+            self.assertNotIn("HOLON_LIB_TEST_SHARD", app.kwargs["env"])
+
+    def test_full_ci_detects_partial_core_module_loss(self):
+        contracts = {"b": ("runtime_db::open",), "d": ("host::boot",)}
+        db = ["runtime_db::open::first", "runtime_db::open::second"]
+        host = ["host::boot"]
+        with tempfile.TemporaryDirectory() as target, \
+             mock.patch.dict(ci_test_shards.os.environ, CARGO_TARGET_DIR=target,
+                             CI_RUNTIME_CORE_GROUPS="[]"), \
+             mock.patch.object(ci_test_shards, "CORE_CONTRACTS", contracts), \
+             mock.patch.object(ci_test_shards, "lib_test_names",
+                               side_effect=[db, host, db[:1] + host]), \
+             mock.patch.object(ci_test_shards.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            with self.assertRaisesRegex(ValueError, "missing=.*open::second"):
+                ci_test_shards.run_lib_shard("lib-b")
+
     def test_changed_module_runs_extended_cases_and_propagates_failures(self):
         names = ["runtime::one", "runtime::queue::extended_tests::case", "runtime::queues::other"]
         with tempfile.TemporaryDirectory() as target:

@@ -856,7 +856,7 @@ pub(crate) fn resolve_for_context_with_sources(
 
 // References are consumed only after durable resolution by context assembly.
 
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 mod context_assignment_tests {
     use super::*;

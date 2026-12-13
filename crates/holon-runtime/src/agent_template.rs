@@ -671,7 +671,7 @@ pub fn install_template_from_github(user_home: &Path, github_url: &str) -> Resul
     package::install_template_from_github(TEMPLATES, user_home, github_url)
 }
 
-#[cfg(all(test, holon_lib_test_shard = "c"))]
+#[cfg(all(test, any(holon_lib_test_shard = "c", holon_lib_test_shard = "core-a")))]
 mod tests {
     use super::*;
     use crate::types::AgentTemplateSourceKind;

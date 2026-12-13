@@ -12,7 +12,7 @@ use crate::types::{ExecCommandOutcome, ExecCommandResult};
 mod canonical_not_runnable;
 #[cfg(holon_lib_test_shard = "a")]
 mod queue_disposition;
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 mod recovery_batching;
 #[cfg(holon_lib_test_shard = "a")]
 mod recovery_diagnostics;
@@ -707,7 +707,7 @@ impl AgentProvider for ResultFallbackProvider {
     }
 }
 
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 #[tokio::test(start_paused = true)]
 async fn task_result_provider_fallback_transfers_initial_snapshot_and_converges() {
     assert_task_result_provider_fallback(&[

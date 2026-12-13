@@ -1,6 +1,6 @@
 use super::super::*;
 use super::support::*;
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 use crate::domain::execution_protocol as ep;
 use crate::types::{
     ActiveSkillRecord, AuthorityClass, BriefKind, BriefRecord, CompletionReportState,
@@ -5813,7 +5813,7 @@ async fn late_terminal_task_result_for_completed_work_item_settles_without_model
     }));
 }
 
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 #[tokio::test]
 async fn bootstrap_recovery_interrupts_open_attempt_and_releases_message_for_reentry() {
     let dir = tempdir().unwrap();
@@ -8046,7 +8046,7 @@ async fn bootstrap_recovery_settles_completed_work_item_from_bound_terminal_evid
     );
 }
 
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 #[tokio::test]
 async fn bootstrap_recovery_fault_rolls_back_queue_canonical_and_audit() {
     for terminal_evidence in [false, true] {
@@ -12620,7 +12620,7 @@ async fn task_rejoin_missing_from_execution_partition_is_preserved_without_reent
         }));
 }
 
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 #[tokio::test]
 async fn exact_task_rejoin_claim_is_atomic_and_restart_safe() {
     let dir = tempdir().unwrap();
@@ -19349,7 +19349,7 @@ async fn enqueue_normalizes_operator_admission_fields() {
     assert_eq!(event.data["authority_class"], "operator_instruction");
 }
 
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 #[tokio::test]
 async fn enqueue_normalizes_runtime_followup_without_authority_upgrade() {
     let dir = tempdir().unwrap();

@@ -802,7 +802,7 @@ fn prepare_start_command(
         })
     })
 }
-#[cfg(holon_lib_test_shard = "b")]
+#[cfg(any(holon_lib_test_shard = "b", holon_lib_test_shard = "core-b"))]
 #[path = "dispatch_memory_binding_tests.rs"]
 mod binding_tests;
 

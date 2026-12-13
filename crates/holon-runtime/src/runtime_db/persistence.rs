@@ -8,7 +8,7 @@ pub use holon_storage::persistence::{
     persistence_certainty, PersistenceCertainty, PersistenceFailure, PersistenceFailurePhase,
 };
 
-#[cfg(all(test, holon_lib_test_shard = "b"))]
+#[cfg(all(test, any(holon_lib_test_shard = "b", holon_lib_test_shard = "core-b")))]
 mod tests {
     use super::*;
     use anyhow::anyhow;

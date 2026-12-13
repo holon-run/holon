@@ -2826,7 +2826,7 @@ fn inject_fault(command: &PreparedControl, point: ControlFaultPoint) -> Result<(
     Ok(())
 }
 
-#[cfg(holon_lib_test_shard = "e")]
+#[cfg(any(holon_lib_test_shard = "e", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 mod tests;
 

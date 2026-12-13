@@ -8844,7 +8844,7 @@ async fn observe_startup_phase_inner<T>(
     result
 }
 
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 mod startup_phase_tests {
     use super::observe_startup_phase;

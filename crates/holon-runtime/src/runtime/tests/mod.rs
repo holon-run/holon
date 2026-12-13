@@ -1,13 +1,13 @@
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 mod agent_and_tools;
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 mod contracts;
 #[cfg(holon_lib_test_shard = "a")]
 mod current_run_abort_replay;
 #[cfg(holon_lib_test_shard = "a")]
 mod input_consumption_baseline;
 mod input_consumption_p1;
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 pub(super) use input_consumption_p1::publish_waiting_work_execution;
 #[cfg(holon_lib_test_shard = "a")]
 mod input_consumption_p2;
@@ -15,16 +15,16 @@ mod input_consumption_p2;
 mod input_consumption_shared_reply;
 #[cfg(holon_lib_test_shard = "a")]
 mod issue4800_write_lock_history;
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 mod message_dispatch;
 // Shared startup fixtures stay visible even when their own tests are not built.
 mod runtime_state;
 #[cfg(holon_lib_test_shard = "a")]
 mod runtime_time;
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 mod scheduler;
 pub(crate) mod support;
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 mod task_recovery;
 #[cfg(holon_lib_test_shard = "a")]
 mod tasks;
@@ -34,7 +34,7 @@ mod timers;
 mod tui_pipeline_e2e;
 #[cfg(holon_lib_test_shard = "a")]
 mod turns;
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 mod wake_hints;
 #[cfg(holon_lib_test_shard = "a")]
 mod work_items;
@@ -43,7 +43,7 @@ mod workspace;
 #[cfg(holon_lib_test_shard = "a")]
 mod workspace_control;
 
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 mod round_admission;
 
 #[cfg(holon_lib_test_shard = "a")]
@@ -51,7 +51,7 @@ mod deletion_worktree;
 #[cfg(holon_lib_test_shard = "a")]
 mod prestart_terminal;
 
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 fn register_recovered_agent_fixture(storage: &crate::storage::AppStorage, agent_id: &str) {
     use crate::types::{
         AgentCanonicalRecordSet, AgentIdentityRecord, AgentKind, AgentOwnership,

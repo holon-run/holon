@@ -12,7 +12,7 @@ pub(crate) use audit_event_ack::AuditEventAck;
 mod execution_protocol_fixture_repository;
 pub(crate) mod execution_protocol_repository;
 mod live_input_attachment;
-#[cfg(holon_lib_test_shard = "e")]
+#[cfg(any(holon_lib_test_shard = "e", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 mod provider_queue_tests;
 mod provider_result_handoff;
@@ -612,7 +612,7 @@ use work_item::{
 };
 pub(super) use work_item::{apply_work_item_mutation_tx, validate_work_item_mutation_tx};
 
-#[cfg(holon_lib_test_shard = "e")]
+#[cfg(any(holon_lib_test_shard = "e", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 mod tests;
 

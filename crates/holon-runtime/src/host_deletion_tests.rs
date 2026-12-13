@@ -740,7 +740,7 @@ async fn deleting_a_provider_blocked_turn_leaves_no_working_state_after_recreati
     host.shutdown().await.unwrap();
 }
 
-#[cfg(holon_lib_test_shard = "d")]
+#[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b"))]
 #[tokio::test]
 async fn bootstrap_admission_retry_does_not_duplicate_an_already_enqueued_intro() {
     let fixture = provider_test_config(Some("dummy-token"));

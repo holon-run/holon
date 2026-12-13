@@ -226,7 +226,7 @@ pub(super) fn validate_start_admission_tx(
     Ok(())
 }
 
-#[cfg(holon_lib_test_shard = "b")]
+#[cfg(any(holon_lib_test_shard = "b", holon_lib_test_shard = "core-b"))]
 #[cfg(test)]
 mod tests {
     use super::*;

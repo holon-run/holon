@@ -28,7 +28,7 @@ these two lints are allowed in the partial test crate. Production builds and the
 default complete test crate retain the original lint policy, including
 `-D warnings`. No other lint is relaxed.
 
-The existing `lib-a` CI job runs `a`, `c`, and `e` in sequence. The `lib-b`
+For full sweeps the `lib-a` CI job runs `a`, `c`, and `e` in sequence. The `lib-b`
 job runs `b` and `d` in sequence. Scheduling the smaller transaction build in
 `lib-a` uses time available in the shorter job. Each group is compiled before
 enumeration, and CI logs the listing command's elapsed time and peak RSS.
@@ -39,8 +39,18 @@ It saves the runtime lists as timing artifacts for union and overlap verificatio
 compares all five lists with a baseline runtime libtest enumeration and
 rejects missing, extra, or duplicate names.
 
-The application library and binary unit tests run together after groups `b`
-and `d` in `lib-b`. One Cargo invocation shares their dependency build and
+For core runs, two additional selectors, `core-a` and `core-b`, each compile
+the contract modules and fixtures of one job. This keeps both jobs parallel
+while avoiding repeated compilation of the runtime within a job. A compact
+binary replaces at least two groups. A group needing full coverage or extra
+changed-module tests retains its original binary and is excluded from the
+compact selection. The same contract resolver selects exact names in both
+layouts. Full CI jobs enumerate their compact binary once to check name parity,
+including tests added inside an existing contract module. The default `all`
+selector still enables only the five original groups.
+
+The application library and binary unit tests run together after runtime tests
+in `lib-b`. One Cargo invocation shares their dependency build and
 uses the complete application test targets. CI logs its elapsed time and peak RSS.
 
 The two library test jobs own all five groups. Root PR builds link the

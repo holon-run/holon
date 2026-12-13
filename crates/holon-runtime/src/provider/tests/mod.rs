@@ -15,14 +15,14 @@ mod anthropic_route_cache;
 mod gemini_generate_content;
 #[cfg(holon_lib_test_shard = "c")]
 mod live_go_comparison;
-#[cfg(holon_lib_test_shard = "c")]
+#[cfg(any(holon_lib_test_shard = "c", holon_lib_test_shard = "core-a"))]
 mod openai_chat_completions;
-#[cfg(holon_lib_test_shard = "c")]
+#[cfg(any(holon_lib_test_shard = "c", holon_lib_test_shard = "core-a"))]
 mod openai_responses;
 #[cfg(holon_lib_test_shard = "c")]
 mod request_headers;
-#[cfg(holon_lib_test_shard = "c")]
+#[cfg(any(holon_lib_test_shard = "c", holon_lib_test_shard = "core-a"))]
 mod routing_auth_doctor;
 pub(super) mod support;
-#[cfg(holon_lib_test_shard = "c")]
+#[cfg(any(holon_lib_test_shard = "c", holon_lib_test_shard = "core-a"))]
 mod tool_schema;
