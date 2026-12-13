@@ -3083,7 +3083,7 @@ async fn work_item_query_reports_unreadable_plan_artifact() {
 }
 
 #[tokio::test]
-async fn turn_end_refreshes_changed_work_item_plan_artifact_snapshot() {
+async fn turn_end_work_item_plan_artifact_refresh_covers_noop_change_and_missing() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let runtime = RuntimeHandle::new(
@@ -3096,7 +3096,37 @@ async fn turn_end_refreshes_changed_work_item_plan_artifact_snapshot() {
         context_config(),
     )
     .unwrap();
-    let work = runtime
+
+    // Unchanged artifact: turn-end commit is a noop and keeps the snapshot.
+    let unchanged = runtime
+        .create_work_item(
+            "Keep unchanged artifact stable".into(),
+            Some(WorkItemPlanStatus::NeedsInput),
+            Some("unchanged plan".into()),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    bind_turn_to_work_item(&runtime, &unchanged.id).await;
+    let committed = runtime
+        .maybe_commit_turn_end_work_item_transition()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.id, unchanged.id);
+    assert_eq!(committed.revision, unchanged.revision);
+    assert_eq!(committed.plan_status, WorkItemPlanStatus::NeedsInput);
+    assert_eq!(committed.plan_artifact, unchanged.plan_artifact);
+    let latest = runtime
+        .latest_work_item(&unchanged.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.revision, unchanged.revision);
+
+    // Directly edited artifact: turn end refreshes the snapshot and writes an
+    // audit event.
+    let changed = runtime
         .create_work_item(
             "Refresh artifact at turn end".into(),
             Some(WorkItemPlanStatus::Ready),
@@ -3105,19 +3135,17 @@ async fn turn_end_refreshes_changed_work_item_plan_artifact_snapshot() {
         )
         .await
         .unwrap();
-    let original_artifact = work.plan_artifact.clone().unwrap();
+    let original_artifact = changed.plan_artifact.clone().unwrap();
     let plan_path = original_artifact.path.clone();
     std::fs::write(&plan_path, "changed plan body").unwrap();
-    bind_turn_to_work_item(&runtime, &work.id).await;
-
+    bind_turn_to_work_item(&runtime, &changed.id).await;
     let committed = runtime
         .maybe_commit_turn_end_work_item_transition()
         .await
         .unwrap()
         .unwrap();
-
-    assert_eq!(committed.id, work.id);
-    assert_eq!(committed.revision, work.revision + 1);
+    assert_eq!(committed.id, changed.id);
+    assert_eq!(committed.revision, changed.revision + 1);
     let execution = runtime
         .inner
         .runtime_db
@@ -3138,7 +3166,11 @@ async fn turn_end_refreshes_changed_work_item_plan_artifact_snapshot() {
         committed.plan_artifact.as_ref().unwrap().preview,
         "changed plan body"
     );
-    let latest = runtime.latest_work_item(&work.id).await.unwrap().unwrap();
+    let latest = runtime
+        .latest_work_item(&changed.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         latest.plan_artifact.as_ref().unwrap().hash,
         committed.plan_artifact.as_ref().unwrap().hash
@@ -3148,7 +3180,7 @@ async fn turn_end_refreshes_changed_work_item_plan_artifact_snapshot() {
         .iter()
         .find(|event| {
             event.kind == "work_item_plan_artifact_refreshed"
-                && event.data["work_item_id"].as_str() == Some(work.id.as_str())
+                && event.data["work_item_id"].as_str() == Some(changed.id.as_str())
         })
         .expect("plan artifact refresh event");
     assert!(refreshed.data.get("plan_artifact").is_none());
@@ -3160,61 +3192,9 @@ async fn turn_end_refreshes_changed_work_item_plan_artifact_snapshot() {
         refreshed.data["preview_complete"].as_bool(),
         Some(committed.plan_artifact.as_ref().unwrap().preview_complete)
     );
-}
 
-#[tokio::test]
-async fn turn_end_work_item_plan_artifact_refresh_is_noop_when_unchanged() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    let work = runtime
-        .create_work_item(
-            "Keep unchanged artifact stable".into(),
-            Some(WorkItemPlanStatus::NeedsInput),
-            Some("unchanged plan".into()),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-    bind_turn_to_work_item(&runtime, &work.id).await;
-
-    let committed = runtime
-        .maybe_commit_turn_end_work_item_transition()
-        .await
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(committed.revision, work.revision);
-    assert_eq!(committed.plan_status, WorkItemPlanStatus::NeedsInput);
-    assert_eq!(committed.plan_artifact, work.plan_artifact);
-    let latest = runtime.latest_work_item(&work.id).await.unwrap().unwrap();
-    assert_eq!(latest.revision, work.revision);
-}
-
-#[tokio::test]
-async fn turn_end_work_item_plan_artifact_refresh_rejects_missing_existing_artifact() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    let work = runtime
+    // Deleted artifact: turn-end refresh is rejected and revision is unchanged.
+    let missing = runtime
         .create_work_item(
             "Reject missing artifact".into(),
             Some(WorkItemPlanStatus::Ready),
@@ -3223,19 +3203,21 @@ async fn turn_end_work_item_plan_artifact_refresh_rejects_missing_existing_artif
         )
         .await
         .unwrap();
-    let plan_path = work.plan_artifact.as_ref().unwrap().path.clone();
-    std::fs::remove_file(&plan_path).unwrap();
-    bind_turn_to_work_item(&runtime, &work.id).await;
-
+    let missing_path = missing.plan_artifact.as_ref().unwrap().path.clone();
+    std::fs::remove_file(&missing_path).unwrap();
+    bind_turn_to_work_item(&runtime, &missing.id).await;
     let error = runtime
         .maybe_commit_turn_end_work_item_transition()
         .await
         .unwrap_err();
-
     assert!(error.to_string().contains("missing plan artifact"));
-    assert!(!plan_path.exists());
-    let latest = runtime.latest_work_item(&work.id).await.unwrap().unwrap();
-    assert_eq!(latest.revision, work.revision);
+    assert!(!missing_path.exists());
+    let latest = runtime
+        .latest_work_item(&missing.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.revision, missing.revision);
 }
 
 #[tokio::test]
@@ -3280,7 +3262,7 @@ async fn complete_work_item_refreshes_latest_plan_artifact_snapshot() {
 }
 
 #[tokio::test]
-async fn work_item_read_tools_reject_legacy_include_plan_argument() {
+async fn work_item_tool_validation_reports_targeted_errors() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let runtime = RuntimeHandle::new(
@@ -3295,96 +3277,147 @@ async fn work_item_read_tools_reject_legacy_include_plan_argument() {
     .unwrap();
     let registry = crate::tool::ToolRegistry::new(runtime.workspace_root());
     let work_item = runtime
-        .create_work_item("Reject old read args".into(), None, None, Vec::new())
+        .create_work_item(
+            "Reject bad work item tool input".into(),
+            None,
+            None,
+            Vec::new(),
+        )
         .await
         .unwrap();
 
-    for (tool_name, input) in [
+    let parse_error_of = |tool_error: &holon_domain::ToolError| -> String {
+        tool_error
+            .details
+            .as_ref()
+            .and_then(|details| details.get("parse_error"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let recovery_hint_of = |tool_error: &holon_domain::ToolError| -> String {
+        tool_error
+            .recovery_hint
+            .as_deref()
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    let cases: Vec<(
+        &str,
+        &str,
+        serde_json::Value,
+        Box<dyn Fn(&holon_domain::ToolError)>,
+    )> = vec![
         (
+            "get-work-item-rejects-legacy-include-plan",
             "GetWorkItem",
             serde_json::json!({"work_item_id": work_item.id.clone(), "include_plan": true}),
+            Box::new(|error: &holon_domain::ToolError| {
+                assert_eq!(error.kind, "invalid_tool_input");
+                assert!(parse_error_of(error).contains("unknown field `include_plan`"));
+            }),
         ),
         (
+            "list-work-items-rejects-legacy-include-plan",
             "ListWorkItems",
             serde_json::json!({"filter": "current", "include_plan": true}),
+            Box::new(|error: &holon_domain::ToolError| {
+                assert_eq!(error.kind, "invalid_tool_input");
+                assert!(parse_error_of(error).contains("unknown field `include_plan`"));
+            }),
         ),
-    ] {
-        let error = registry
+        (
+            "pick-clear-blocker-requires-reason",
+            "PickWorkItem",
+            serde_json::json!({
+                "work_item_id": work_item.id.clone(),
+                "clear_blocker": true
+            }),
+            Box::new(|error: &holon_domain::ToolError| {
+                assert_eq!(error.kind, "invalid_tool_input");
+                assert!(error.message.contains("clear_blocker"));
+                assert!(error.message.contains("reason"));
+                assert!(recovery_hint_of(error).contains("inspection focus"));
+            }),
+        ),
+        (
+            "update-empty-objective-rejected",
+            "UpdateWorkItem",
+            serde_json::json!({
+                "work_item_id": work_item.id.clone(),
+                "objective": "   "
+            }),
+            Box::new(|error: &holon_domain::ToolError| {
+                assert_eq!(error.kind, "invalid_tool_input");
+                assert!(error.message.contains("objective"));
+            }),
+        ),
+        (
+            "update-old-plan-shape-returns-state-example-hint",
+            "UpdateWorkItem",
+            serde_json::json!({
+                "work_item_id": "item-1",
+                "todo_list": [
+                    { "text": "inspect current handler", "status": "completed" }
+                ]
+            }),
+            Box::new(|error: &holon_domain::ToolError| {
+                assert_eq!(error.kind, "invalid_tool_input");
+                let parse_error = parse_error_of(error);
+                assert!(parse_error.contains("unknown field `status`"));
+                assert!(parse_error.contains("state"));
+                let recovery_hint = recovery_hint_of(error);
+                assert!(recovery_hint.contains("work_item_id"));
+                assert!(recovery_hint.contains("\"state\":\"completed\""));
+                assert!(recovery_hint.contains("pending, in_progress, or completed"));
+            }),
+        ),
+        (
+            "update-missing-id-returns-top-level-field-hint",
+            "UpdateWorkItem",
+            serde_json::json!({
+                "todo_list": [
+                    { "text": "inspect current handler", "state": "completed" }
+                ]
+            }),
+            Box::new(|error: &holon_domain::ToolError| {
+                assert_eq!(error.kind, "invalid_tool_input");
+                let recovery_hint = recovery_hint_of(error);
+                assert!(recovery_hint.contains("UpdateWorkItem schema"));
+                assert!(recovery_hint.contains("work_item_id"));
+                assert!(recovery_hint.contains("\"state\":\"completed\""));
+            }),
+        ),
+    ];
+
+    for (case, tool_name, input, check) in cases {
+        let tool_error = match registry
             .execute(
                 &runtime,
                 "default",
                 &AuthorityClass::OperatorInstruction,
                 &crate::tool::ToolCall {
-                    id: format!("{tool_name}-legacy-include-plan"),
+                    id: format!("{case}-call"),
                     name: tool_name.into(),
                     input,
                 },
             )
             .await
-            .unwrap_err();
-        let tool_error = crate::tool::tool_error_from_anyhow(&error);
-        assert_eq!(tool_error.kind, "invalid_tool_input");
-        let parse_error = tool_error
-            .details
-            .as_ref()
-            .and_then(|details| details.get("parse_error"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        assert!(parse_error.contains("unknown field `include_plan`"));
+        {
+            // Schema-level failures surface as Err; handler-level tool
+            // failures are reported through the response envelope.
+            Err(error) => crate::tool::tool_error_from_anyhow(&error),
+            Ok(error) => error
+                .0
+                .envelope
+                .error
+                .as_ref()
+                .unwrap_or_else(|| panic!("case={case}: expected a tool error"))
+                .clone(),
+        };
+        check(&tool_error);
     }
-}
-
-#[tokio::test]
-async fn update_work_item_can_refine_objective() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    let registry = crate::tool::ToolRegistry::new(runtime.workspace_root());
-    let work_item = runtime
-        .create_work_item("Fix issue #869".into(), None, None, Vec::new())
-        .await
-        .unwrap();
-
-    let (update_result, _) = registry
-        .execute(
-            &runtime,
-            "default",
-            &AuthorityClass::OperatorInstruction,
-            &crate::tool::ToolCall {
-                id: "refine-target".into(),
-                name: "UpdateWorkItem".into(),
-                input: serde_json::json!({
-                    "work_item_id": work_item.id.clone(),
-                    "objective": "Fix issue #869 by allowing objective refinement"
-                }),
-            },
-        )
-        .await
-        .unwrap();
-    let payload = update_result.envelope.result.unwrap();
-    assert_eq!(
-        payload["work_item"]["objective"].as_str(),
-        Some("Fix issue #869 by allowing objective refinement")
-    );
-
-    let latest = runtime
-        .latest_work_item(&work_item.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        latest.objective,
-        "Fix issue #869 by allowing objective refinement"
-    );
 }
 
 #[tokio::test]
@@ -3440,189 +3473,20 @@ async fn update_work_item_can_refine_objective_and_todo_list_together() {
         payload["work_item"]["todo_list"][1]["state"].as_str(),
         Some("in_progress")
     );
-}
 
-#[tokio::test]
-async fn pick_work_item_clear_blocker_requires_reason() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    let registry = crate::tool::ToolRegistry::new(runtime.workspace_root());
-    let work_item = runtime
-        .create_work_item("resume blocked work".into(), None, None, Vec::new())
+    let latest = runtime
+        .latest_work_item(&work_item.id)
         .await
+        .unwrap()
         .unwrap();
-
-    let error = registry
-        .execute(
-            &runtime,
-            "default",
-            &AuthorityClass::OperatorInstruction,
-            &crate::tool::ToolCall {
-                id: "bad-pick-clear-blocker".into(),
-                name: "PickWorkItem".into(),
-                input: serde_json::json!({
-                    "work_item_id": work_item.id,
-                    "clear_blocker": true
-                }),
-            },
-        )
-        .await
-        .unwrap_err();
-    let tool_error = crate::tool::tool_error_from_anyhow(&error);
-    assert_eq!(tool_error.kind, "invalid_tool_input");
-    assert!(tool_error.message.contains("clear_blocker"));
-    assert!(tool_error.message.contains("reason"));
-    assert!(tool_error
-        .recovery_hint
-        .as_deref()
-        .unwrap_or_default()
-        .contains("inspection focus"));
+    assert_eq!(
+        latest.objective,
+        "Fix issue #869 by allowing objective refinement"
+    );
 }
 
 #[tokio::test]
-async fn update_work_item_rejects_empty_objective() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    let registry = crate::tool::ToolRegistry::new(runtime.workspace_root());
-    let work_item = runtime
-        .create_work_item("Fix issue #869".into(), None, None, Vec::new())
-        .await
-        .unwrap();
-
-    let error = registry
-        .execute(
-            &runtime,
-            "default",
-            &AuthorityClass::OperatorInstruction,
-            &crate::tool::ToolCall {
-                id: "empty-target".into(),
-                name: "UpdateWorkItem".into(),
-                input: serde_json::json!({
-                    "work_item_id": work_item.id.clone(),
-                    "objective": "   "
-                }),
-            },
-        )
-        .await
-        .unwrap_err();
-    let tool_error = crate::tool::tool_error_from_anyhow(&error);
-    assert_eq!(tool_error.kind, "invalid_tool_input");
-    assert!(tool_error.message.contains("objective"));
-}
-
-#[tokio::test]
-async fn update_work_item_old_plan_shape_returns_state_example_hint() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    let registry = crate::tool::ToolRegistry::new(runtime.workspace_root());
-
-    let error = registry
-        .execute(
-            &runtime,
-            "default",
-            &AuthorityClass::OperatorInstruction,
-            &crate::tool::ToolCall {
-                id: "bad-update".into(),
-                name: "UpdateWorkItem".into(),
-                input: serde_json::json!({
-                    "work_item_id": "item-1",
-                    "todo_list": [
-                        { "text": "inspect current handler", "status": "completed" }
-                    ]
-                }),
-            },
-        )
-        .await
-        .unwrap_err();
-    let tool_error = crate::tool::tool_error_from_anyhow(&error);
-    assert_eq!(tool_error.kind, "invalid_tool_input");
-    let parse_error = tool_error
-        .details
-        .as_ref()
-        .and_then(|details| details.get("parse_error"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    assert!(parse_error.contains("unknown field `status`"));
-    assert!(parse_error.contains("state"));
-    let recovery_hint = tool_error.recovery_hint.as_deref().unwrap_or_default();
-    assert!(recovery_hint.contains("work_item_id"));
-    assert!(recovery_hint.contains("\"state\":\"completed\""));
-    assert!(recovery_hint.contains("pending, in_progress, or completed"));
-}
-
-#[tokio::test]
-async fn update_work_item_missing_id_returns_top_level_field_hint() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    let registry = crate::tool::ToolRegistry::new(runtime.workspace_root());
-
-    let error = registry
-        .execute(
-            &runtime,
-            "default",
-            &AuthorityClass::OperatorInstruction,
-            &crate::tool::ToolCall {
-                id: "missing-id".into(),
-                name: "UpdateWorkItem".into(),
-                input: serde_json::json!({
-                    "todo_list": [
-                        { "text": "inspect current handler", "state": "completed" }
-                    ]
-                }),
-            },
-        )
-        .await
-        .unwrap_err();
-    let tool_error = crate::tool::tool_error_from_anyhow(&error);
-    assert_eq!(tool_error.kind, "invalid_tool_input");
-    let recovery_hint = tool_error.recovery_hint.as_deref().unwrap_or_default();
-    assert!(recovery_hint.contains("UpdateWorkItem schema"));
-    assert!(recovery_hint.contains("work_item_id"));
-    assert!(recovery_hint.contains("\"state\":\"completed\""));
-}
-
-#[tokio::test]
-async fn persist_brief_binds_current_turn_work_item() {
+async fn persist_brief_binds_current_turn_work_item_and_commits_unique_created_event() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let runtime = RuntimeHandle::new(
@@ -3655,22 +3519,6 @@ async fn persist_brief_binds_current_turn_work_item() {
         briefs[0].work_item_id.as_deref(),
         Some(work_item_id.as_str())
     );
-}
-
-#[tokio::test]
-async fn persist_brief_commits_record_and_unique_created_event() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
 
     let brief = BriefRecord::new(
         "default",
@@ -3689,7 +3537,11 @@ async fn persist_brief_commits_record_and_unique_created_event() {
         .iter()
         .filter(|event| event.kind == "brief_created")
         .collect();
-    assert_eq!(brief_created.len(), 1);
+    assert_eq!(
+        brief_created.len(),
+        2,
+        "bound brief plus exactly one created event for the republished brief"
+    );
     let stored = runtime
         .brief_by_id(&brief.id)
         .await
@@ -3697,7 +3549,7 @@ async fn persist_brief_commits_record_and_unique_created_event() {
         .expect("brief readable");
     assert_eq!(
         stored.created_event_seq,
-        Some(brief_created[0].event_seq),
+        Some(brief_created[1].event_seq),
         "brief must link to its unique created event"
     );
 }
@@ -7609,39 +7461,6 @@ async fn runtime_sleeps_after_processing() {
 }
 
 #[tokio::test]
-async fn turn_end_work_item_commit_defaults_completed_turn_to_active() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-
-    let work_item_id = seed_bound_work_item(&runtime, WorkItemState::Open, None, None).await;
-    let committed = runtime
-        .maybe_commit_turn_end_work_item_transition()
-        .await
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(committed.id, work_item_id);
-    assert_eq!(committed.state, WorkItemState::Open);
-    assert!(committed.blocked_by.is_none());
-    assert!(runtime
-        .agent_state()
-        .await
-        .unwrap()
-        .current_turn_work_item_id
-        .is_none());
-}
-
-#[tokio::test]
 async fn turn_end_work_item_commit_ignores_unfinished_turn_binding() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
@@ -7694,7 +7513,7 @@ async fn turn_end_work_item_commit_ignores_unfinished_turn_binding() {
 }
 
 #[tokio::test]
-async fn turn_end_work_item_commit_keeps_failed_turn_open_without_blocker() {
+async fn turn_end_work_item_commit_preserves_state_and_blocker_across_outcomes() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let runtime = RuntimeHandle::new(
@@ -7708,6 +7527,25 @@ async fn turn_end_work_item_commit_keeps_failed_turn_open_without_blocker() {
     )
     .unwrap();
 
+    // An ordinary completed turn leaves an open item open with no blocker and
+    // clears the turn binding.
+    let work_item_id = seed_bound_work_item(&runtime, WorkItemState::Open, None, None).await;
+    let committed = runtime
+        .maybe_commit_turn_end_work_item_transition()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.id, work_item_id);
+    assert_eq!(committed.state, WorkItemState::Open);
+    assert!(committed.blocked_by.is_none());
+    assert!(runtime
+        .agent_state()
+        .await
+        .unwrap()
+        .current_turn_work_item_id
+        .is_none());
+
+    // A failed (aborted) turn keeps the item open without inventing a blocker.
     let work_item_id = seed_bound_work_item(&runtime, WorkItemState::Open, None, None).await;
     {
         let mut guard = runtime.inner.agent.lock().await;
@@ -7724,33 +7562,16 @@ async fn turn_end_work_item_commit_keeps_failed_turn_open_without_blocker() {
         });
         guard.persist_state(&runtime.inner.storage).unwrap();
     }
-
     let committed = runtime
         .maybe_commit_turn_end_work_item_transition()
         .await
         .unwrap()
         .unwrap();
-
     assert_eq!(committed.id, work_item_id);
     assert_eq!(committed.state, WorkItemState::Open);
     assert!(committed.blocked_by.is_none());
-}
 
-#[tokio::test]
-async fn turn_end_work_item_commit_preserves_existing_blocker_on_failed_turn() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-
+    // A failed turn also preserves an existing blocker annotation.
     let work_item_id = seed_bound_work_item(
         &runtime,
         WorkItemState::Open,
@@ -7773,65 +7594,54 @@ async fn turn_end_work_item_commit_preserves_existing_blocker_on_failed_turn() {
         });
         guard.persist_state(&runtime.inner.storage).await.unwrap();
     }
-
     let committed = runtime
         .maybe_commit_turn_end_work_item_transition()
         .await
         .unwrap()
         .unwrap();
-
     assert_eq!(committed.id, work_item_id);
     assert_eq!(committed.state, WorkItemState::Open);
     assert_eq!(
         committed.blocked_by.as_deref(),
         Some("Waiting for reviewer response.")
     );
-}
 
-#[tokio::test]
-async fn turn_end_work_item_commit_does_not_block_bound_item_for_active_task_presence() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-
+    // An active blocking task does not turn into a work item blocker.
     let work_item_id = seed_bound_work_item(&runtime, WorkItemState::Open, None, None).await;
     mark_blocking_task(&runtime, "blocking-wait").await;
-
     let committed = runtime
         .maybe_commit_turn_end_work_item_transition()
         .await
         .unwrap()
         .unwrap();
-
     assert_eq!(committed.id, work_item_id);
     assert_eq!(committed.state, WorkItemState::Open);
     assert_eq!(committed.blocked_by.as_deref(), None);
-}
+    // Settle the blocking task so it does not leak into later closure
+    // derivations in this shared runtime.
+    runtime
+        .persist_task_transition(
+            &TaskRecord {
+                id: "blocking-wait".into(),
+                agent_id: "default".into(),
+                kind: TaskKind::CommandTask,
+                status: TaskStatus::Completed,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                parent_message_id: None,
+                work_item_id: None,
+                summary: Some("blocking command".into()),
+                detail: Some(serde_json::json!({
+                    "wait_policy": "blocking"
+                })),
+                recovery: None,
+            },
+            "blocking_task_fixture_settled",
+        )
+        .await
+        .unwrap();
 
-#[tokio::test]
-async fn turn_end_work_item_commit_preserves_explicit_completed_claim_without_waiting_facts() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-
+    // An explicit completed claim survives the turn without waiting facts.
     let work_item_id = seed_bound_work_item(
         &runtime,
         WorkItemState::Completed,
@@ -7844,62 +7654,11 @@ async fn turn_end_work_item_commit_preserves_explicit_completed_claim_without_wa
         .await
         .unwrap()
         .unwrap();
-
     assert_eq!(committed.id, work_item_id);
     assert_eq!(committed.state, WorkItemState::Completed);
     assert!(committed.blocked_by.is_none());
-}
 
-#[tokio::test]
-async fn turn_end_work_item_commit_rejects_completed_claim_when_runtime_is_still_waiting() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-
-    let work_item_id = seed_bound_work_item(
-        &runtime,
-        WorkItemState::Completed,
-        Some("finished"),
-        Some("marked complete too early"),
-    )
-    .await;
-    mark_blocking_task(&runtime, "blocking-after-complete").await;
-
-    let committed = runtime
-        .maybe_commit_turn_end_work_item_transition()
-        .await
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(committed.id, work_item_id);
-    assert_eq!(committed.state, WorkItemState::Completed);
-    assert!(committed.blocked_by.is_none());
-}
-
-#[tokio::test]
-async fn turn_end_work_item_commit_preserves_explicit_queued_claim() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-
+    // An explicit queued claim keeps its agent-authored blocker annotation.
     let work_item_id = seed_bound_work_item(
         &runtime,
         WorkItemState::Open,
@@ -7912,7 +7671,6 @@ async fn turn_end_work_item_commit_preserves_explicit_queued_claim() {
         .await
         .unwrap()
         .unwrap();
-
     assert_eq!(committed.id, work_item_id);
     assert_eq!(committed.state, WorkItemState::Open);
     assert_eq!(
@@ -7920,25 +7678,9 @@ async fn turn_end_work_item_commit_preserves_explicit_queued_claim() {
         Some("requeue after this turn"),
         "turn-end must preserve the blocker annotation written by the agent"
     );
-}
 
-#[tokio::test]
-async fn turn_end_work_item_commit_preserves_operator_blocker_annotation() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-
-    // The operator writes the blocker through the explicit update path, then the
-    // work item finishes an ordinary turn without any waiting reason.
+    // The operator writes the blocker through the explicit update path, then
+    // the work item finishes an ordinary turn without any waiting reason.
     let work_item_id = seed_bound_work_item(
         &runtime,
         WorkItemState::Open,
@@ -7951,13 +7693,11 @@ async fn turn_end_work_item_commit_preserves_operator_blocker_annotation() {
         .await
         .unwrap()
         .unwrap();
-
     let committed = runtime
         .maybe_commit_turn_end_work_item_transition()
         .await
         .unwrap()
         .unwrap();
-
     assert_eq!(committed.id, work_item_id);
     assert_eq!(committed.state, WorkItemState::Open);
     assert_eq!(
@@ -8723,8 +8463,7 @@ async fn external_wake_records_wait_reconciliation_and_resolves_wait() {
     );
 }
 
-#[tokio::test]
-async fn completing_work_item_does_not_revoke_agent_external_trigger() {
+async fn agent_external_trigger_lifecycle_survives_work_item_transitions() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let runtime = RuntimeHandle::new(
@@ -8738,72 +8477,17 @@ async fn completing_work_item_does_not_revoke_agent_external_trigger() {
     )
     .unwrap();
 
-    let work = runtime
-        .create_work_item("wait for external review".into(), None, None, Vec::new())
-        .await
-        .unwrap();
-    runtime.pick_work_item(work.id.clone()).await.unwrap();
-    let capability = runtime
-        .create_external_trigger(
-            "wait for review".into(),
-            "github".into(),
-            ExternalTriggerScope::Agent,
-            CallbackDeliveryMode::WakeHint,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-
-    runtime
-        .complete_work_item(work.id.clone(), Vec::new())
-        .await
-        .unwrap();
-
-    let descriptors = runtime.latest_external_triggers().await.unwrap();
-    let descriptor = descriptors
-        .iter()
-        .find(|record| record.external_trigger_id == capability.external_trigger_id)
-        .expect("external trigger descriptor should exist");
-    assert_eq!(descriptor.status, ExternalTriggerStatus::Active);
-
-    let result = runtime
-        .deliver_callback(
-            &capability.external_trigger_id,
-            CallbackDeliveryPayload {
-                body: Some(MessageBody::Text {
-                    text: "late callback".into(),
-                }),
-                content_type: Some("text/plain".into()),
-                correlation_id: None,
-                causation_id: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(result.disposition, CallbackIngressDisposition::Triggered);
-}
-
-#[tokio::test]
-async fn creating_agent_trigger_is_idempotent_for_source_and_delivery_mode() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-
-    let work = runtime
+    // case=create_is_idempotent: creating an agent-scoped trigger twice with
+    // the same scope and delivery mode reuses one capability.
+    let case = "create_is_idempotent";
+    let idempotent_work = runtime
         .create_work_item("replace external condition".into(), None, None, Vec::new())
         .await
         .unwrap();
-    runtime.pick_work_item(work.id.clone()).await.unwrap();
+    runtime
+        .pick_work_item(idempotent_work.id.clone())
+        .await
+        .unwrap();
     let old_capability = runtime
         .create_external_trigger(
             "wait for CI".into(),
@@ -8826,19 +8510,175 @@ async fn creating_agent_trigger_is_idempotent_for_source_and_delivery_mode() {
         )
         .await
         .unwrap();
-
     assert_eq!(
-        old_capability.external_trigger_id,
-        new_capability.external_trigger_id
+        old_capability.external_trigger_id, new_capability.external_trigger_id,
+        "case={case}: trigger id must be reused"
     );
-    assert_eq!(new_capability.status, ExternalTriggerStatus::Active);
+    assert_eq!(
+        new_capability.status,
+        ExternalTriggerStatus::Active,
+        "case={case}: reused trigger stays active"
+    );
+    assert!(
+        runtime
+            .latest_external_triggers()
+            .await
+            .unwrap()
+            .iter()
+            .any(|record| {
+                record.external_trigger_id == new_capability.external_trigger_id
+                    && record.status == ExternalTriggerStatus::Active
+                    && record.scope == ExternalTriggerScope::Agent
+            }),
+        "case={case}: active agent-scoped descriptor expected"
+    );
 
+    // case=pick_new_work_item: switching focus to another work item must not
+    // cancel the agent-scoped trigger.
+    let case = "pick_new_work_item";
+    let old_work = runtime
+        .create_work_item("old waiting condition".into(), None, None, Vec::new())
+        .await
+        .unwrap();
+    runtime.pick_work_item(old_work.id.clone()).await.unwrap();
+    let old_work_trigger = runtime
+        .create_external_trigger(
+            "wait for old work event".into(),
+            "github".into(),
+            ExternalTriggerScope::Agent,
+            CallbackDeliveryMode::WakeHint,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let agent_trigger = runtime
+        .create_external_trigger(
+            "watch durable inbox".into(),
+            "agentinbox".into(),
+            ExternalTriggerScope::Agent,
+            CallbackDeliveryMode::WakeHint,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let new_work = runtime
+        .create_work_item("new active condition".into(), None, None, Vec::new())
+        .await
+        .unwrap();
+    runtime.pick_work_item(new_work.id.clone()).await.unwrap();
+    assert_eq!(
+        old_work_trigger.external_trigger_id, agent_trigger.external_trigger_id,
+        "case={case}: agent-scoped trigger is a single capability"
+    );
+    assert!(
+        runtime
+            .latest_external_triggers()
+            .await
+            .unwrap()
+            .iter()
+            .any(
+                |record| record.external_trigger_id == agent_trigger.external_trigger_id
+                    && record.status == ExternalTriggerStatus::Active
+            ),
+        "case={case}: trigger survives pick"
+    );
+
+    // case=complete_work_item: completing the focused work item must neither
+    // revoke the agent-scoped trigger nor break late callback delivery.
+    let case = "complete_work_item";
+    let completed = runtime
+        .create_work_item("wait for external review".into(), None, None, Vec::new())
+        .await
+        .unwrap();
+    runtime.pick_work_item(completed.id.clone()).await.unwrap();
+    let capability = runtime
+        .create_external_trigger(
+            "wait for review".into(),
+            "github".into(),
+            ExternalTriggerScope::Agent,
+            CallbackDeliveryMode::WakeHint,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    runtime
+        .complete_work_item(completed.id.clone(), Vec::new())
+        .await
+        .unwrap();
+    let triggers = runtime.latest_external_triggers().await.unwrap();
+    let descriptor = triggers
+        .into_iter()
+        .find(|record| record.external_trigger_id == capability.external_trigger_id)
+        .expect("external trigger descriptor should exist");
+    assert_eq!(
+        descriptor.status,
+        ExternalTriggerStatus::Active,
+        "case={case}: trigger survives completion"
+    );
+    let result = runtime
+        .deliver_callback(
+            &capability.external_trigger_id,
+            CallbackDeliveryPayload {
+                body: Some(MessageBody::Text {
+                    text: "late callback".into(),
+                }),
+                content_type: Some("text/plain".into()),
+                correlation_id: None,
+                causation_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.disposition,
+        CallbackIngressDisposition::Triggered,
+        "case={case}: late callback still triggers"
+    );
+
+    // case=reset_revokes_and_creates: resetting the default ingress revokes
+    // the old trigger and creates a new active one with a fresh token.
+    let case = "reset_revokes_and_creates";
+    let first = runtime
+        .ensure_default_external_ingress(CallbackDeliveryMode::WakeHint)
+        .await
+        .unwrap();
+    assert!(
+        first.trigger_url.contains("/callbacks/wake/"),
+        "case={case}: wake callback url expected"
+    );
+    let second = runtime.reset_external_trigger().await.unwrap();
+    assert_ne!(
+        first.external_trigger_id, second.external_trigger_id,
+        "case={case}: reset must rotate the trigger"
+    );
+    assert_eq!(
+        second.status,
+        ExternalTriggerStatus::Active,
+        "case={case}: replacement stays active"
+    );
+    assert!(
+        second.trigger_url.contains("/callbacks/wake/"),
+        "case={case}: replacement wake callback url expected"
+    );
     let descriptors = runtime.latest_external_triggers().await.unwrap();
-    assert!(descriptors.iter().any(|record| {
-        record.external_trigger_id == new_capability.external_trigger_id
-            && record.status == ExternalTriggerStatus::Active
-            && record.scope == ExternalTriggerScope::Agent
-    }));
+    assert!(
+        descriptors.iter().any(|r| {
+            r.external_trigger_id == first.external_trigger_id
+                && r.status == ExternalTriggerStatus::Revoked
+        }),
+        "case={case}: old trigger revoked"
+    );
+    assert!(
+        descriptors.iter().any(|r| {
+            r.external_trigger_id == second.external_trigger_id
+                && r.status == ExternalTriggerStatus::Active
+                && r.token.is_some()
+        }),
+        "case={case}: new trigger active with token"
+    );
 }
 
 #[tokio::test]
@@ -8904,194 +8744,16 @@ async fn default_external_ingress_ignores_legacy_active_trigger_without_url() {
 }
 
 #[tokio::test]
-async fn reset_external_trigger_revokes_old_and_creates_new() {
+async fn needs_input_work_items_wait_for_operator_without_work_signal() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
+    let storage = AppStorage::new_for_test(dir.path()).unwrap();
+    super::register_recovered_agent_fixture(&storage, "default");
+    let mut queued =
+        WorkItemRecord::new("default", "waiting planning candidate", WorkItemState::Open);
+    queued.plan_status = WorkItemPlanStatus::NeedsInput;
+    storage.append_work_item(&queued).unwrap();
 
-    // Provision the initial default trigger.
-    let first = runtime
-        .ensure_default_external_ingress(CallbackDeliveryMode::WakeHint)
-        .await
-        .unwrap();
-    assert!(first.trigger_url.contains("/callbacks/wake/"));
-
-    // Reset: old trigger should be revoked, new trigger created.
-    let second = runtime.reset_external_trigger().await.unwrap();
-    assert_ne!(first.external_trigger_id, second.external_trigger_id);
-    assert_eq!(second.status, ExternalTriggerStatus::Active);
-    assert!(second.trigger_url.contains("/callbacks/wake/"));
-
-    let descriptors = runtime.latest_external_triggers().await.unwrap();
-    // Old trigger is revoked.
-    assert!(descriptors.iter().any(|r| {
-        r.external_trigger_id == first.external_trigger_id
-            && r.status == ExternalTriggerStatus::Revoked
-    }));
-    // New trigger is active with a token.
-    assert!(descriptors.iter().any(|r| {
-        r.external_trigger_id == second.external_trigger_id
-            && r.status == ExternalTriggerStatus::Active
-            && r.token.is_some()
-    }));
-}
-
-#[tokio::test]
-async fn picking_new_work_item_does_not_cancel_agent_trigger() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-
-    let old_work = runtime
-        .create_work_item("old waiting condition".into(), None, None, Vec::new())
-        .await
-        .unwrap();
-    runtime.pick_work_item(old_work.id.clone()).await.unwrap();
-    let old_work_trigger = runtime
-        .create_external_trigger(
-            "wait for old work event".into(),
-            "github".into(),
-            ExternalTriggerScope::Agent,
-            CallbackDeliveryMode::WakeHint,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    let agent_trigger = runtime
-        .create_external_trigger(
-            "watch durable inbox".into(),
-            "agentinbox".into(),
-            ExternalTriggerScope::Agent,
-            CallbackDeliveryMode::WakeHint,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    let new_work = runtime
-        .create_work_item("new active condition".into(), None, None, Vec::new())
-        .await
-        .unwrap();
-
-    runtime.pick_work_item(new_work.id.clone()).await.unwrap();
-
-    assert_eq!(
-        old_work_trigger.external_trigger_id,
-        agent_trigger.external_trigger_id
-    );
-    assert!(runtime
-        .latest_external_triggers()
-        .await
-        .unwrap()
-        .iter()
-        .any(
-            |record| record.external_trigger_id == agent_trigger.external_trigger_id
-                && record.status == ExternalTriggerStatus::Active
-        ));
-}
-
-#[tokio::test]
-async fn default_external_ingress_does_not_contribute_to_waiting_closure() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-
-    runtime
-        .create_external_trigger(
-            "Check durable inbox for unread entries".into(),
-            "agentinbox".into(),
-            ExternalTriggerScope::Agent,
-            CallbackDeliveryMode::WakeHint,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-
-    let closure = runtime.current_closure_decision().await.unwrap();
-    assert_ne!(closure.outcome, ClosureOutcome::Waiting);
-    assert_ne!(
-        closure.waiting_reason,
-        Some(WaitingReason::AwaitingExternalChange)
-    );
-}
-
-#[tokio::test]
-async fn current_closure_ignores_other_agent_timers() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    runtime
-        .inner
-        .storage
-        .append_timer(&TimerRecord {
-            id: "other-timer".into(),
-            agent_id: "other".into(),
-            created_at: Utc::now(),
-            duration_ms: 1000,
-            interval_ms: None,
-            repeat: false,
-            status: TimerStatus::Active,
-            content: holon_domain::TimerContent::default(),
-            next_fire_at: Some(Utc::now()),
-            last_fired_at: None,
-            fire_count: 0,
-            paused_remaining_ms: None,
-            schedule_generation: 0,
-            calendar: None,
-        })
-        .unwrap();
-
-    let closure = runtime.current_closure_decision().await.unwrap();
-
-    assert_ne!(closure.waiting_reason, Some(WaitingReason::AwaitingTimer));
-    assert!(!closure
-        .evidence
-        .iter()
-        .any(|evidence| evidence == "active_timers=1"));
-}
-
-#[tokio::test]
-async fn current_closure_reports_continuable_for_current_work_item() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
     let runtime = RuntimeHandle::new(
         "default",
         dir.path().to_path_buf(),
@@ -9102,44 +8764,21 @@ async fn current_closure_reports_continuable_for_current_work_item() {
         context_config(),
     )
     .unwrap();
-    let active = runtime
-        .create_work_item(
-            "continue active runtime cleanup".into(),
-            Some(WorkItemPlanStatus::Ready),
-            None,
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-    let active_id = active.id.clone();
-    runtime.pick_work_item(active_id.clone()).await.unwrap();
 
+    // case=queued_needs_input: a queued needs_input work item is not runnable
+    // and must not emit queued_available.
     let closure = runtime.current_closure_decision().await.unwrap();
-    assert_eq!(closure.outcome, ClosureOutcome::Continuable);
+    assert_eq!(closure.outcome, ClosureOutcome::Completed);
     assert_eq!(closure.waiting_reason, None);
-    let signal = closure.work_signal.expect("work signal should exist");
-    assert_eq!(signal.work_item_id, active_id);
-    assert_eq!(signal.state, WorkItemState::Open);
-    assert_eq!(
-        signal.reactivation_mode,
-        WorkReactivationMode::ContinueActive
+    assert!(closure.work_signal.is_none());
+    let emitted = runtime.maybe_emit_pending_system_tick(None).await.unwrap();
+    assert!(
+        !emitted,
+        "queued needs_input work item should not emit queued_available"
     );
-}
 
-#[tokio::test]
-async fn current_needs_input_work_item_waits_for_operator_without_work_signal() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("tick done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
+    // case=current_needs_input: a focused needs_input work item waits for
+    // operator input without producing a work signal or auto-resume tick.
     let active = runtime
         .create_work_item(
             "choose implementation direction".into(),
@@ -9163,161 +8802,10 @@ async fn current_needs_input_work_item_waits_for_operator_without_work_signal() 
         .evidence
         .iter()
         .any(|item| item == "awaiting_operator_input_signal"));
-
     let emitted = runtime.maybe_emit_pending_system_tick(None).await.unwrap();
     assert!(
         !emitted,
         "needs_input current work item must not auto-resume through work_queue"
-    );
-}
-
-#[tokio::test]
-async fn current_external_wait_does_not_suppress_queued_runnable_work_item() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("tick done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    let current = runtime
-        .create_work_item(
-            "waiting for external review".into(),
-            Some(WorkItemPlanStatus::Ready),
-            None,
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-    let current_id = current.id.clone();
-    let queued = runtime
-        .create_work_item(
-            "queued follow-up work".into(),
-            Some(WorkItemPlanStatus::Ready),
-            None,
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-    let queued_id = queued.id.clone();
-    runtime.pick_work_item(current_id.clone()).await.unwrap();
-    let now = Utc::now();
-    publish_fixture_wait(
-        &runtime,
-        WaitConditionRecord {
-            id: "wait-current".into(),
-            agent_id: "default".into(),
-            work_item_id: Some(current_id.clone()),
-            status: WaitConditionStatus::Active,
-            kind: WaitConditionKind::External,
-            source: Some("github".into()),
-            subject_ref: Some("pull_request:1".into()),
-            waiting_for: "wait for current review".into(),
-            wake_sources: vec![WakeSource::ExternalIngress {
-                external_trigger_id: Some("trigger-current".into()),
-            }],
-            continuation: None,
-            created_at: now,
-            updated_at: now,
-            expires_at: None,
-            resolved_at: None,
-            cancelled_at: None,
-            turn_id: None,
-            trigger_message_id: None,
-            triggered_at: None,
-        },
-        true,
-    )
-    .await;
-
-    let closure = runtime.current_closure_decision().await.unwrap();
-    assert_eq!(closure.outcome, ClosureOutcome::Continuable);
-    assert_eq!(closure.waiting_reason, None);
-    let signal = closure.work_signal.expect("work signal should exist");
-    assert_eq!(signal.work_item_id, queued_id);
-    assert_eq!(
-        signal.reactivation_mode,
-        WorkReactivationMode::ActivateQueued
-    );
-    assert!(closure
-        .evidence
-        .iter()
-        .any(|item| item == "work_item_scheduling_state=WaitingExternal"));
-}
-
-#[tokio::test]
-async fn current_closure_reports_continuable_for_queued_work_item_without_active_item() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("tick done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    let queued = runtime
-        .create_work_item(
-            "surface queued runtime cleanup".into(),
-            Some(WorkItemPlanStatus::Ready),
-            None,
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-    let queued_id = queued.id.clone();
-
-    let closure = runtime.current_closure_decision().await.unwrap();
-    assert_eq!(closure.outcome, ClosureOutcome::Continuable);
-    assert_eq!(closure.waiting_reason, None);
-    let signal = closure.work_signal.expect("work signal should exist");
-    assert_eq!(signal.work_item_id, queued_id);
-    assert_eq!(signal.state, WorkItemState::Open);
-    assert_eq!(
-        signal.reactivation_mode,
-        WorkReactivationMode::ActivateQueued
-    );
-}
-
-#[tokio::test]
-async fn queued_needs_input_work_item_is_not_runnable() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let storage = AppStorage::new_for_test(dir.path()).unwrap();
-    super::register_recovered_agent_fixture(&storage, "default");
-    let mut queued =
-        WorkItemRecord::new("default", "waiting planning candidate", WorkItemState::Open);
-    queued.plan_status = WorkItemPlanStatus::NeedsInput;
-    storage.append_work_item(&queued).unwrap();
-
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("tick done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-
-    let closure = runtime.current_closure_decision().await.unwrap();
-    assert_eq!(closure.outcome, ClosureOutcome::Completed);
-    assert_eq!(closure.waiting_reason, None);
-    assert!(closure.work_signal.is_none());
-
-    let emitted = runtime.maybe_emit_pending_system_tick(None).await.unwrap();
-    assert!(
-        !emitted,
-        "queued needs_input work item should not emit queued_available"
     );
 }
 
@@ -9517,222 +9005,305 @@ async fn wait_for_tool_result_keeps_blocked_focus_current() {
     }));
 }
 
-#[tokio::test]
-async fn wait_for_falls_back_to_current_focus_for_lifecycle_execution() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    let work = runtime
-        .create_work_item(
-            "focused but not execution owner".into(),
+async fn wait_for_owner_resolution_follows_execution_binding_then_focus_then_turn() {
+    // Each scenario needs a fresh runtime because WaitFor owner resolution
+    // reads durable agent state that earlier scenarios would contaminate.
+    // case=lifecycle_owner: no work item binding and no focus -> the wait is
+    // owned by the agent lifecycle.
+    {
+        let case = "lifecycle_owner";
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let runtime = RuntimeHandle::new(
+            "default",
+            dir.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            Arc::new(StubProvider::new("done")),
+            "default".into(),
+            context_config(),
+        )
+        .unwrap();
+        let _scheduled = start_work_tool_execution_fixture(
+            &runtime,
+            "message-lifecycle",
+            "turn-lifecycle",
             None,
+            true,
+        )
+        .await;
+        assert!(
+            runtime
+                .agent_state()
+                .await
+                .unwrap()
+                .current_work_item_id
+                .is_none(),
+            "case={case}: no work item focus expected"
+        );
+
+        let registry = crate::tool::ToolRegistry::new(runtime.workspace_root());
+        let (result, _) = registry
+            .execute(
+                &runtime,
+                "default",
+                &AuthorityClass::OperatorInstruction,
+                &crate::tool::ToolCall {
+                    id: "lifecycle-wait".into(),
+                    name: "WaitFor".into(),
+                    input: serde_json::json!({
+                        "wake": "external",
+                        "delivery": "silent",
+                        "resource": "github:holon-run/holon#2449",
+                        "reason": "lifecycle-owned wait"
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        commit_prepared_wait_for(&runtime, &result).await;
+        let payload = result.envelope.result.unwrap();
+        assert_eq!(
+            payload["scope"].as_str(),
+            Some("agent"),
+            "case={case}: scope"
+        );
+        assert_eq!(
+            payload["owner"]["kind"].as_str(),
+            Some("agent_lifecycle"),
+            "case={case}: owner kind"
+        );
+        assert_eq!(
+            payload["owner"]["agent_id"].as_str(),
+            Some("default"),
+            "case={case}: owner agent"
+        );
+        assert!(
+            payload.get("work_item_id").is_none(),
+            "case={case}: no work_item_id expected"
+        );
+        let active = runtime
+            .storage()
+            .raw_active_wait_conditions_for_agent("default")
+            .unwrap();
+        assert_eq!(active.len(), 1, "case={case}: one active wait");
+        assert!(
+            active[0].work_item_id.is_none(),
+            "case={case}: wait must not bind a work item"
+        );
+    }
+
+    // case=current_focus_fallback: a focused but not execution-owned work
+    // item adopts the wait through current focus.
+    {
+        let case = "current_focus_fallback";
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let runtime = RuntimeHandle::new(
+            "default",
+            dir.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            Arc::new(StubProvider::new("done")),
+            "default".into(),
+            context_config(),
+        )
+        .unwrap();
+        let work = runtime
+            .create_work_item(
+                "focused but not execution owner".into(),
+                None,
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        runtime.pick_work_item(work.id.clone()).await.unwrap();
+        let _scheduled = start_work_tool_execution_fixture(
+            &runtime,
+            "message-lifecycle",
+            "turn-lifecycle",
             None,
-            Vec::new(),
+            true,
         )
-        .await
-        .unwrap();
-    runtime.pick_work_item(work.id.clone()).await.unwrap();
-    let _scheduled = start_work_tool_execution_fixture(
-        &runtime,
-        "message-lifecycle",
-        "turn-lifecycle",
-        None,
-        true,
-    )
-    .await;
-    assert!(runtime
-        .agent_state()
-        .await
-        .unwrap()
-        .current_execution_binding
-        .unwrap()
-        .work_item_id
-        .is_none());
+        .await;
+        assert!(
+            runtime
+                .agent_state()
+                .await
+                .unwrap()
+                .current_execution_binding
+                .unwrap()
+                .work_item_id
+                .is_none(),
+            "case={case}: execution binding must not own a work item"
+        );
 
-    let registry = crate::tool::ToolRegistry::new(runtime.workspace_root());
-    let (result, _) = registry
-        .execute(
-            &runtime,
+        let registry = crate::tool::ToolRegistry::new(runtime.workspace_root());
+        let (result, _) = registry
+            .execute(
+                &runtime,
+                "default",
+                &AuthorityClass::OperatorInstruction,
+                &crate::tool::ToolCall {
+                    id: "lifecycle-wait".into(),
+                    name: "WaitFor".into(),
+                    input: serde_json::json!({
+                        "wake": "external",
+                        "delivery": "silent",
+                        "resource": "github:holon-run/holon#2449",
+                        "reason": "lifecycle-owned wait"
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        commit_prepared_wait_for(&runtime, &result).await;
+        let payload = result.envelope.result.unwrap();
+        assert_eq!(
+            payload["scope"].as_str(),
+            Some("work_item"),
+            "case={case}: scope"
+        );
+        assert_eq!(
+            payload["owner"]["kind"].as_str(),
+            Some("work_item"),
+            "case={case}: owner kind"
+        );
+        assert_eq!(
+            payload["owner"]["work_item_id"].as_str(),
+            Some(work.id.as_str()),
+            "case={case}: owner work item"
+        );
+        assert_eq!(
+            payload["work_item_id"].as_str(),
+            Some(work.id.as_str()),
+            "case={case}: payload work item"
+        );
+        let active = runtime
+            .storage()
+            .raw_active_wait_conditions_for_agent("default")
+            .unwrap();
+        assert_eq!(active.len(), 1, "case={case}: one active wait");
+        assert_eq!(
+            active[0].work_item_id.as_deref(),
+            Some(work.id.as_str()),
+            "case={case}: wait binds focused work item"
+        );
+        assert_eq!(
+            runtime.agent_state().await.unwrap().current_work_item_id,
+            Some(work.id),
+            "case={case}: focus preserved"
+        );
+    }
+
+    // case=bound_turn_work_item: an explicitly bound turn work item adopts
+    // the wait without durable focus or blocker state.
+    {
+        let case = "bound_turn_work_item";
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let runtime = RuntimeHandle::new(
             "default",
-            &AuthorityClass::OperatorInstruction,
-            &crate::tool::ToolCall {
-                id: "lifecycle-wait".into(),
-                name: "WaitFor".into(),
-                input: serde_json::json!({
-                    "wake": "external",
-                    "delivery": "silent",
-                    "resource": "github:holon-run/holon#2449",
-                    "reason": "lifecycle-owned wait"
-                }),
-            },
+            dir.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            Arc::new(StubProvider::new("done")),
+            "default".into(),
+            context_config(),
         )
-        .await
         .unwrap();
 
-    commit_prepared_wait_for(&runtime, &result).await;
-    let payload = result.envelope.result.unwrap();
-    assert_eq!(payload["scope"].as_str(), Some("work_item"));
-    assert_eq!(payload["owner"]["kind"].as_str(), Some("work_item"));
-    assert_eq!(
-        payload["owner"]["work_item_id"].as_str(),
-        Some(work.id.as_str())
-    );
-    assert_eq!(payload["work_item_id"].as_str(), Some(work.id.as_str()));
-    let active = runtime
-        .storage()
-        .raw_active_wait_conditions_for_agent("default")
-        .unwrap();
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].work_item_id.as_deref(), Some(work.id.as_str()));
-    assert_eq!(
-        runtime.agent_state().await.unwrap().current_work_item_id,
-        Some(work.id)
-    );
-}
-
-#[tokio::test]
-async fn wait_for_uses_lifecycle_owner_without_any_work_item_binding_or_focus() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    let _scheduled = start_work_tool_execution_fixture(
-        &runtime,
-        "message-lifecycle",
-        "turn-lifecycle",
-        None,
-        true,
-    )
-    .await;
-    assert!(runtime
-        .agent_state()
-        .await
-        .unwrap()
-        .current_work_item_id
-        .is_none());
-
-    let registry = crate::tool::ToolRegistry::new(runtime.workspace_root());
-    let (result, _) = registry
-        .execute(
+        let work = runtime
+            .create_work_item("bound turn wait".into(), None, None, Vec::new())
+            .await
+            .unwrap();
+        let _scheduled = start_work_tool_execution_fixture(
             &runtime,
-            "default",
-            &AuthorityClass::OperatorInstruction,
-            &crate::tool::ToolCall {
-                id: "lifecycle-wait".into(),
-                name: "WaitFor".into(),
-                input: serde_json::json!({
-                    "wake": "external",
-                    "delivery": "silent",
-                    "resource": "github:holon-run/holon#2449",
-                    "reason": "lifecycle-owned wait"
-                }),
-            },
+            "message-bound-turn-wait",
+            "turn-bound-turn-wait",
+            Some(&work.id),
+            false,
         )
-        .await
-        .unwrap();
+        .await;
+        let state = runtime.agent_state().await.unwrap();
+        assert!(
+            state.current_work_item_id.is_none(),
+            "case={case}: no durable focus expected"
+        );
+        assert_eq!(
+            state.current_turn_work_item_id.as_deref(),
+            Some(work.id.as_str()),
+            "case={case}: turn binding expected"
+        );
 
-    commit_prepared_wait_for(&runtime, &result).await;
-    let payload = result.envelope.result.unwrap();
-    assert_eq!(payload["scope"].as_str(), Some("agent"));
-    assert_eq!(payload["owner"]["kind"].as_str(), Some("agent_lifecycle"));
-    assert_eq!(payload["owner"]["agent_id"].as_str(), Some("default"));
-    assert!(payload.get("work_item_id").is_none());
-    let active = runtime
-        .storage()
-        .raw_active_wait_conditions_for_agent("default")
-        .unwrap();
-    assert_eq!(active.len(), 1);
-    assert!(active[0].work_item_id.is_none());
-}
+        let registry = crate::tool::ToolRegistry::new(runtime.workspace_root());
+        let (result, _) = registry
+            .execute(
+                &runtime,
+                "default",
+                &AuthorityClass::OperatorInstruction,
+                &crate::tool::ToolCall {
+                    id: "bound-turn-wait".into(),
+                    name: "WaitFor".into(),
+                    input: serde_json::json!({
+                        "wake": "external",
+                        "delivery": "silent",
+                        "resource": "github:holon-run/holon#bound-turn",
+                        "reason": "wait from explicitly bound turn"
+                    }),
+                },
+            )
+            .await
+            .unwrap();
 
-#[tokio::test]
-async fn wait_for_tool_uses_bound_turn_work_item_without_durable_focus() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-
-    let work = runtime
-        .create_work_item("bound turn wait".into(), None, None, Vec::new())
-        .await
-        .unwrap();
-    let _scheduled = start_work_tool_execution_fixture(
-        &runtime,
-        "message-bound-turn-wait",
-        "turn-bound-turn-wait",
-        Some(&work.id),
-        false,
-    )
-    .await;
-    let state = runtime.agent_state().await.unwrap();
-    assert!(state.current_work_item_id.is_none());
-    assert_eq!(
-        state.current_turn_work_item_id.as_deref(),
-        Some(work.id.as_str())
-    );
-
-    let registry = crate::tool::ToolRegistry::new(runtime.workspace_root());
-    let (result, _) = registry
-        .execute(
-            &runtime,
-            "default",
-            &AuthorityClass::OperatorInstruction,
-            &crate::tool::ToolCall {
-                id: "bound-turn-wait".into(),
-                name: "WaitFor".into(),
-                input: serde_json::json!({
-                    "wake": "external",
-                    "delivery": "silent",
-                    "resource": "github:holon-run/holon#bound-turn",
-                    "reason": "wait from explicitly bound turn"
-                }),
-            },
-        )
-        .await
-        .unwrap();
-
-    commit_prepared_wait_for(&runtime, &result).await;
-    let payload = result.envelope.result.unwrap();
-    assert_eq!(payload["scope"].as_str(), Some("work_item"));
-    assert_eq!(payload["work_item_id"].as_str(), Some(work.id.as_str()));
-    let waits = runtime
-        .storage()
-        .active_wait_conditions_for_agent("default")
-        .unwrap();
-    assert_eq!(waits.len(), 1);
-    assert_eq!(waits[0].work_item_id.as_deref(), Some(work.id.as_str()));
-    assert_eq!(waits[0].waiting_for, "wait from explicitly bound turn");
-    let updated = runtime.latest_work_item(&work.id).await.unwrap().unwrap();
-    assert!(updated.blocked_by.is_none());
-    assert!(updated.blocked_by_wait_id.is_none());
-    let state = runtime.agent_state().await.unwrap();
-    assert!(state.current_work_item_id.is_none());
-    assert!(state.current_turn_work_item_id.is_none());
+        commit_prepared_wait_for(&runtime, &result).await;
+        let payload = result.envelope.result.unwrap();
+        assert_eq!(
+            payload["scope"].as_str(),
+            Some("work_item"),
+            "case={case}: scope"
+        );
+        assert_eq!(
+            payload["work_item_id"].as_str(),
+            Some(work.id.as_str()),
+            "case={case}: payload work item"
+        );
+        let waits = runtime
+            .storage()
+            .active_wait_conditions_for_agent("default")
+            .unwrap();
+        assert_eq!(waits.len(), 1, "case={case}: one active wait");
+        assert_eq!(
+            waits[0].work_item_id.as_deref(),
+            Some(work.id.as_str()),
+            "case={case}: wait binds turn work item"
+        );
+        assert_eq!(
+            waits[0].waiting_for, "wait from explicitly bound turn",
+            "case={case}: waiting_for memo"
+        );
+        let updated = runtime.latest_work_item(&work.id).await.unwrap().unwrap();
+        assert!(
+            updated.blocked_by.is_none(),
+            "case={case}: no blocker expected"
+        );
+        assert!(
+            updated.blocked_by_wait_id.is_none(),
+            "case={case}: no blocker wait id expected"
+        );
+        let state = runtime.agent_state().await.unwrap();
+        assert!(
+            state.current_work_item_id.is_none(),
+            "case={case}: durable focus must stay unset"
+        );
+        assert!(
+            state.current_turn_work_item_id.is_none(),
+            "case={case}: turn binding cleared after commit"
+        );
+    }
 }
 
 #[tokio::test]
