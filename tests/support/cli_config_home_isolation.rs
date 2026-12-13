@@ -238,11 +238,11 @@ async fn cli_offline_commands_and_migration_stay_in_home() {
     );
     let (value, stderr) = success(cli(home.path(), SET, None, None).await);
     assert_eq!(value, json!("openai@default/gpt-4.1"));
-    assert!(stderr.contains("applied_via=offline_store"));
+    assert_eq!(stderr, "applied_via=offline_store\n");
     assert_eq!(success(cli(home.path(), GET, None, None).await).0, value);
     let (value, stderr) = success(cli(home.path(), UNSET, None, None).await);
     assert_eq!(value, json!({"key": "model.default", "status": "unset"}));
-    assert!(stderr.contains("applied_via=offline_store"));
+    assert_eq!(stderr, "applied_via=offline_store\n");
 
     write_config(home.path(), "openai/gpt-4o");
     let before = fs::read(&config).unwrap();
