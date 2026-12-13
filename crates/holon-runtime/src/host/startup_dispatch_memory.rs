@@ -106,7 +106,13 @@ impl RetainedStartupRecoveryReport {
         add!(orphaned_claim_turns);
         add!(daemon_restart_turns);
         add!(interrupted_execution_attempts);
+        add!(interrupted_attempts_finalized);
         add!(work_item_source_revisions_reconciled);
+        self.report
+            .invariant_violations
+            .extend(incoming.invariant_violations);
+        self.report.invariant_violations.sort();
+        self.report.invariant_violations.dedup();
         Ok(())
     }
     fn snapshot(&self) -> ObservedStartupRecoveryReport {

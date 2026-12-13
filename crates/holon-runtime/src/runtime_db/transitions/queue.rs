@@ -1597,6 +1597,41 @@ pub(super) fn queue_mutation_record(mutation: &QueueMutation) -> &QueueEntryReco
     }
 }
 
+pub(super) fn delivery_state_for_terminal_queue_status(
+    status: &QueueEntryStatus,
+) -> Option<AgentMessageDeliveryState> {
+    match status {
+        QueueEntryStatus::Processed => Some(AgentMessageDeliveryState::Consumed),
+        QueueEntryStatus::Aborted | QueueEntryStatus::Dropped | QueueEntryStatus::Quarantined => {
+            Some(AgentMessageDeliveryState::Failed)
+        }
+        _ => None,
+    }
+}
+
+/// Shared queue-claim CAS + delivery progression entrypoint used by startup
+/// recovery paths so terminal queue settlements always stay aligned with
+/// online `QueueOperation::Settle` delivery state transitions.
+pub(super) fn settle_queue_claim_with_delivery_tx(
+    tx: &Transaction<'_>,
+    expected: &QueueEntryRecord,
+    recovered: &QueueEntryRecord,
+    failure_reason: &str,
+) -> Result<bool> {
+    if !compare_and_set_queue_entry_tx(tx, expected, recovered)? {
+        return Ok(false);
+    }
+    if let Some(next) = delivery_state_for_terminal_queue_status(&recovered.status) {
+        advance_delivery_state_for_message_tx(
+            tx,
+            &recovered.message_id,
+            next,
+            (next == AgentMessageDeliveryState::Failed).then_some(failure_reason),
+        )?;
+    }
+    Ok(true)
+}
+
 fn advance_delivery_for_queue_transition_tx(
     tx: &Transaction<'_>,
     command: &QueueTransitionCommand,
@@ -1641,14 +1676,12 @@ fn advance_delivery_for_queue_transition_tx(
         (QueueOperation::Claim, QueueEntryStatus::Dequeued) => {
             Some(AgentMessageDeliveryState::Dispatched)
         }
-        (QueueOperation::Interject, QueueEntryStatus::Interjected)
-        | (QueueOperation::Settle, QueueEntryStatus::Processed) => {
+        (QueueOperation::Interject, QueueEntryStatus::Interjected) => {
             Some(AgentMessageDeliveryState::Consumed)
         }
-        (
-            QueueOperation::Settle | QueueOperation::RepairDrop,
-            QueueEntryStatus::Aborted | QueueEntryStatus::Dropped | QueueEntryStatus::Quarantined,
-        ) => Some(AgentMessageDeliveryState::Failed),
+        (QueueOperation::Settle | QueueOperation::RepairDrop, status) => {
+            delivery_state_for_terminal_queue_status(status)
+        }
         _ => None,
     };
     let advanced = next
