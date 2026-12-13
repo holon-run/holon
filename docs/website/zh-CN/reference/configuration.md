@@ -980,7 +980,7 @@ holon config credentials set --kind bearer_token --stdin team-events
 | `runtime.acp.interaction_timeout_ms` | positive_integer | `120000` | `interactive` 模式下等待操作者权限或表单回复的最长时间（毫秒），超时后自动拒绝；不允许设为 `0` |
 | `runtime.acp.profiles.<name>.program` | string | profile 默认值（`antigravity` 为 `agy`） | 托管进程的可执行文件名或绝对路径 |
 | `runtime.acp.profiles.<name>.args` | string_list | `[]` | 放在 profile 默认参数之前的额外命令行参数 |
-| `runtime.acp.profiles.<name>.sandbox` | string | profile 默认值 | 沙箱模式覆盖项：`read_only`、`workspace_write` 或 `full_access` |
+| `runtime.acp.profiles.<name>.sandbox` | string | `antigravity` 默认 `"full_access"` | 沙箱模式覆盖项：`read_only`、`workspace_write` 或 `full_access`。`antigravity` 默认不传 `--sandbox`；显式开启 `--sandbox` 仅提供终端沙箱，会阻断 `holon.sock`、本机 loopback 回调与外部网络 |
 | `runtime.acp.profiles.<name>.env` | object | `{}` | 与宿主白名单环境变量一同注入托管进程的额外环境变量 |
 | `runtime.acp.profiles.<name>.role` | string | 未设置 | 通过托管进程 persona 通道下发的角色文本 |
 | `runtime.acp.profiles.<name>.model` | string | 未设置（由 Harness 选择） | 新建、加载或恢复 ACP 会话时使用的 Harness 模型 ID |
