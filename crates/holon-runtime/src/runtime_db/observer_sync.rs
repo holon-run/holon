@@ -169,6 +169,10 @@ impl crate::runtime_db::RuntimeDb {
         })
     }
 
+    pub(crate) fn observer_sync(&self) -> &'static ObserverSync {
+        &OBSERVER_SYNC
+    }
+
     pub(crate) fn read_committed_roster<T>(
         &self,
         capture: impl FnOnce(&Transaction<'_>, &ObserverSync) -> Result<T>,

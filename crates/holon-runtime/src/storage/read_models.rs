@@ -1382,6 +1382,22 @@ pub(crate) fn derive_roster_work_posture(
                 && wait.work_item_id == agent.current_work_item_id
         })
         .cloned();
+    let agent_operator_wait = facts
+        .active_wait_conditions
+        .iter()
+        .find(|wait| {
+            wait.status == WaitConditionStatus::Active
+                && wait.work_item_id.is_none()
+                && wait.kind == WaitConditionKind::Operator
+        })
+        .map(|wait| {
+            let text = wait.waiting_for.trim();
+            if text.is_empty() {
+                "waiting for operator input".to_string()
+            } else {
+                text.to_string()
+            }
+        });
     let queue = derive_context_work_queue(
         agent.current_work_item_id.as_deref(),
         latest,
@@ -1389,11 +1405,23 @@ pub(crate) fn derive_roster_work_posture(
         facts.active_wait_conditions,
         facts.active_continuations,
     )?;
-    Ok(derive_agent_posture_from_work_queue(&queue, task_wait.as_slice()).into_owned())
+    let posture = derive_agent_posture_from_work_queue(&queue, task_wait.as_slice()).into_owned();
+    if posture.posture == AgentSchedulingPosture::Idle {
+        if let Some(reason) = agent_operator_wait {
+            return Ok(AgentPostureProjection {
+                posture: AgentSchedulingPosture::WaitingForOperator,
+                reason,
+                work_item_id: None,
+                task_id: None,
+                run_id: None,
+            });
+        }
+    }
+    Ok(posture)
 }
 
 enum PostureReason<'a> {
-    Text(&'static str),
+    Text(&'a str),
     WorkItemFacts(crate::work_item_scheduling::WorkItemPostureReason<'a>),
 }
 
@@ -1455,15 +1483,36 @@ pub(crate) fn derive_agent_posture_from_selected_work<'a>(
                     work_item_id: Some(&work.id),
                     run_id: None,
                 },
-                None => AgentPostureFields {
-                    posture: AgentSchedulingPosture::Idle,
-                    reason: PostureReason::Text(
-                        "no queued input, active turn, runnable work, or active waits",
-                    ),
-                    work_item_id: None,
-                    task_id: None,
-                    run_id: None,
-                },
+                None => {
+                    if let Some(wait) = active_waits.find(|wait| {
+                        wait.status == WaitConditionStatus::Active
+                            && wait.work_item_id.is_none()
+                            && wait.kind == WaitConditionKind::Operator
+                    }) {
+                        let text = wait.waiting_for.trim();
+                        AgentPostureFields {
+                            posture: AgentSchedulingPosture::WaitingForOperator,
+                            reason: PostureReason::Text(if text.is_empty() {
+                                "waiting for operator input"
+                            } else {
+                                text
+                            }),
+                            work_item_id: None,
+                            task_id: None,
+                            run_id: None,
+                        }
+                    } else {
+                        AgentPostureFields {
+                            posture: AgentSchedulingPosture::Idle,
+                            reason: PostureReason::Text(
+                                "no queued input, active turn, runnable work, or active waits",
+                            ),
+                            work_item_id: None,
+                            task_id: None,
+                            run_id: None,
+                        }
+                    }
+                }
             }
         });
     Ok(fields.into_owned())

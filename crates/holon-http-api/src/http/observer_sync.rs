@@ -1241,8 +1241,11 @@ mod tests {
         async fn concurrent_snapshots_share_one_gate_and_queue_admission() {
             let (_home, host) = roster_test_host().await;
             let mut state = AppState::for_tcp(host.clone());
+            // Two permits allow the two distinct snapshot keys to warm/build
+            // concurrently without cross-key 429 rejections while 4 callers
+            // per key still share a single leader and queue admission.
             state.projection_gate =
-                Arc::new(crate::http::ProjectionGate::new(1, Duration::from_secs(60)));
+                Arc::new(crate::http::ProjectionGate::new(2, Duration::from_secs(60)));
             let app = crate::http::router(state.clone());
             let send = |uri: &'static str| {
                 let app = app.clone();

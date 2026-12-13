@@ -221,10 +221,7 @@ async fn list_serves_complete_versioned_observations_during_commit_without_stale
         observed.observation.unwrap().status,
         AgentListObservationStatus::Committing
     );
-    assert_eq!(
-        db.reader_pool_stats_for_tests().checkout_attempts,
-        reads + 1
-    );
+    assert_eq!(db.reader_pool_stats_for_tests().checkout_attempts, reads);
     assert_eq!(
         db.preparation_pool_stats_for_tests().checkout_attempts,
         preparations

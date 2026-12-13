@@ -1,6 +1,8 @@
 //! Public roster products assembled under each Agent's committed identity view.
 use super::*;
-use crate::runtime::agent_list_projection::{uses_legacy_list_publication, AgentListUnavailable};
+use crate::host::agent_list_queries::roster;
+use crate::runtime::agent_list_projection::{is_list_publication_candidate, AgentListUnavailable};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
 
 #[derive(Debug)]
@@ -114,20 +116,30 @@ impl RuntimeHost {
         parent_agent_id: Option<&str>,
         db: &RuntimeDb,
     ) -> Result<OwnedAgentListRead> {
+        use holon_domain::AgentLifecycleAttachment as Attachment;
+
         db.check_read_scope()?;
-        let members = self.committed_agent_list(db, parent_agent_id)?;
-        let mut entries = Vec::with_capacity(members.len());
-        for (identity, committed) in members {
-            db.check_read_scope()?;
-            if !uses_legacy_list_publication(&identity)
-                || committed.roster.lifecycle_attachment
-                    != holon_domain::AgentLifecycleAttachment::Independent
-            {
-                entries.push(OwnedAgentListEntry { entry: committed });
-                continue;
+        let identities = self.inner.registry.agent_identity_reads(|record| {
+            if !is_list_publication_candidate(record) {
+                return false;
             }
-            // Legacy published Independent entries retain their observation
-            // fence; the committed roster owns membership and relationship data.
+            let Some(parent) = parent_agent_id else {
+                return true;
+            };
+            if record.ownership() == AgentOwnership::SelfOwned {
+                return record.agent_id == parent
+                    || record
+                        .lineage_parent_agent_id
+                        .as_deref()
+                        .or(record.parent_agent_id.as_deref())
+                        == Some(parent);
+            }
+            true
+        })?;
+        let live = self.inner.roster_attention.snapshot();
+        let mut observed = Vec::with_capacity(identities.len());
+        for identity in identities {
+            db.check_read_scope()?;
             let ((projection, observation), runtime) =
                 {
                     let registry = db.wait_for_memory_lock(self.inner.runtimes.read()).await?;
@@ -165,6 +177,67 @@ impl RuntimeHost {
                     };
                     (projection, runtime.cloned())
                 };
+            let loaded = runtime.is_some();
+            let hot = projection.is_hot(&identity, loaded, live.get(&identity.agent_id));
+            if identity.status == AgentRegistryStatus::Deleting && !hot {
+                continue;
+            }
+            observed.push((identity, projection, observation, runtime, hot));
+        }
+
+        let graph: BTreeMap<String, (Attachment, Option<&str>)> = observed
+            .iter()
+            .map(|(identity, projection, ..)| {
+                let meta = projection.roster_meta();
+                (
+                    identity.agent_id.clone(),
+                    (
+                        meta.effective_attachment(identity),
+                        meta.direct_supervisor_agent_id.as_deref(),
+                    ),
+                )
+            })
+            .collect();
+        let roots: HashMap<String, Option<String>> = roster::resolve_root_supervisors(&graph)
+            .into_iter()
+            .map(|(id, root)| (id.to_owned(), root.map(str::to_owned)))
+            .collect();
+        let mut folded_counts: HashMap<String, usize> = HashMap::new();
+        for (identity, projection, _, _, hot) in &observed {
+            if identity.status == AgentRegistryStatus::Active
+                && projection.roster_meta().effective_attachment(identity)
+                    == Attachment::SupervisionAttached
+                && !hot
+            {
+                if let Some(root) = roots.get(&identity.agent_id).and_then(|root| root.as_ref()) {
+                    *folded_counts.entry(root.clone()).or_default() += 1;
+                }
+            }
+        }
+
+        let mut entries = Vec::with_capacity(observed.len());
+        for (identity, projection, observation, runtime, hot) in observed {
+            db.check_read_scope()?;
+            if !hot {
+                continue;
+            }
+            let meta = projection.roster_meta();
+            let attachment = meta.effective_attachment(&identity);
+            if let Some(parent) = parent_agent_id {
+                let matches_parent = if attachment == Attachment::Independent {
+                    identity
+                        .lineage_parent_agent_id
+                        .as_deref()
+                        .or(identity.parent_agent_id.as_deref())
+                        == Some(parent)
+                } else {
+                    meta.direct_supervisor_agent_id.as_deref() == Some(parent)
+                };
+                if !matches_parent {
+                    continue;
+                }
+            }
+            let loaded = runtime.is_some();
             let mut entry = if let Some(runtime) = runtime {
                 runtime.agent_list_entry_from_projection(&identity, &projection)?
             } else {
@@ -176,7 +249,17 @@ impl RuntimeHost {
                 )?
             };
             entry.observation = Some(observation);
-            entry.roster = committed.roster;
+            entry.roster.lifecycle_attachment = attachment;
+            entry.roster.direct_supervisor_agent_id = meta.direct_supervisor_agent_id.clone();
+            entry.roster.root_supervisor_agent_id =
+                roots.get(&identity.agent_id).cloned().flatten();
+            entry.roster.operator_attention = projection.effective_attention(
+                identity.status,
+                loaded,
+                live.get(&identity.agent_id),
+            );
+            entry.roster.folded_subagent_count =
+                folded_counts.get(&identity.agent_id).copied().unwrap_or(0);
             db.check_read_scope()?;
             entries.push(OwnedAgentListEntry { entry });
         }

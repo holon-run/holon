@@ -43,12 +43,23 @@ impl RuntimeHost {
 
     pub(super) fn prepare_agent_list_identity(&self, identity: &AgentIdentityRecord) {
         let owners = &self.inner.mutation_owners;
-        if !crate::runtime::agent_list_projection::uses_legacy_list_publication(identity) {
+        if !crate::runtime::agent_list_projection::is_list_publication_candidate(identity) {
             owners.forget_agent_list(&identity.agent_id, identity.incarnation);
             return;
         }
         if let Err(error) = owners.seed_agent_list(std::slice::from_ref(identity), false) {
             warn!(agent_id = %identity.agent_id, %error, "could not seed Agent list publication");
+        }
+    }
+
+    pub(crate) fn refresh_agent_list_identity(&self, identity: &AgentIdentityRecord) {
+        let owners = &self.inner.mutation_owners;
+        if !crate::runtime::agent_list_projection::is_list_publication_candidate(identity) {
+            owners.forget_agent_list(&identity.agent_id, identity.incarnation);
+            return;
+        }
+        if let Err(error) = owners.seed_agent_list(std::slice::from_ref(identity), true) {
+            warn!(agent_id = %identity.agent_id, %error, "could not refresh Agent list publication");
         }
     }
 

@@ -2475,11 +2475,13 @@
         "properties": {
           "event_head_seq": {
             "description": "Greatest committed event_seq visible in the response read view.",
+            "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "oldest_retained_seq": {
             "description": "Durable retention floor. Zero means no retained prefix has ever been deleted; a positive value is the earliest sequence that may still be replayable.",
+            "format": "uint64",
             "minimum": 0,
             "type": "integer"
           }
@@ -2582,6 +2584,7 @@
             "description": "Immutable brief_created event linkage; null when the Brief cannot be linked to a unique retained event. Null-linked Briefs do not participate in exact unread calculation.",
             "oneOf": [
               {
+                "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
               },
@@ -3045,7 +3048,7 @@
         "description": "Authoritative roster snapshot (RFC: observer sync). All-or-nothing membership with per-Agent event windows and latest Brief anchors. Served by GET /api/agents/snapshot only while the agents.roster-snapshot.v1 capability is advertised; route registration alone is never sufficient.",
         "properties": {
           "agents": {
-            "description": "Active public Agents visible to the caller in one committed read view. Private child Agents are never included. A failure to assemble one Agent fails the whole response.",
+            "description": "Independent Agents, active or attention-bearing supervision-attached subagents, and parked NeedsAttention deletions visible in one committed read view. A failure to assemble one Agent fails the whole response.",
             "items": {
               "$ref": "#/components/schemas/AgentRosterEntry"
             },

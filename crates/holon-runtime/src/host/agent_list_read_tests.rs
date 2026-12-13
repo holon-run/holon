@@ -124,8 +124,7 @@ fn register(host: &RuntimeHost, id: &str, parent: &str) -> Result<AgentIdentityR
 }
 
 #[tokio::test]
-async fn fleet_list_observes_committing_members_with_one_read_and_no_writer_admission() -> Result<()>
-{
+async fn fleet_list_observes_committing_members_without_database_admission() -> Result<()> {
     let (_home, host) = host()?;
     // The complete committed roster remains observable during a later mutation.
     let pending = register(&host, "z-pending", "isolation-parent")?;
@@ -167,10 +166,7 @@ async fn fleet_list_observes_committing_members_with_one_read_and_no_writer_admi
         Err(MutationOwnerError::NeedsReconcile(_))
     ));
     drop(entries);
-    assert_eq!(
-        db.reader_pool_stats_for_tests().checkout_attempts,
-        reads + 1
-    );
+    assert_eq!(db.reader_pool_stats_for_tests().checkout_attempts, reads);
     assert_eq!(
         db.preparation_pool_stats_for_tests().checkout_attempts,
         preparations
@@ -255,10 +251,7 @@ async fn fleet_list_keeps_last_committed_observation_until_publication() -> Resu
             Err(MutationOwnerError::NeedsReconcile(_))
         ));
     }
-    assert_eq!(
-        db.reader_pool_stats_for_tests().checkout_attempts,
-        reads + 3
-    );
+    assert_eq!(db.reader_pool_stats_for_tests().checkout_attempts, reads);
     assert_eq!(writer.write_channel_admissions_for_tests()?, writes);
 
     // Cancellation transfers the known ACK; observation never repairs it.
@@ -516,7 +509,7 @@ async fn cold_roster_updates_at_the_external_rename_ack() -> Result<()> {
         host.runtime_db()
             .reader_pool_stats_for_tests()
             .checkout_attempts,
-        reads + 1
+        reads
     );
     assert_eq!(entries.len(), 1);
     assert_eq!(
@@ -549,9 +542,7 @@ async fn fleet_list_retains_same_identity_observation_during_repair_and_owner_ha
     let status = before[0].status.clone();
     drop(before);
     db.transaction(|tx| {
-        tx.execute_batch(
-            "ALTER TABLE work_items RENAME COLUMN payload_json TO unavailable_payload",
-        )?;
+        tx.execute_batch("ALTER TABLE work_items RENAME TO unavailable_list_work")?;
         Ok(())
     })?;
     // Force producer preparation to fail without changing the identity.
@@ -572,9 +563,7 @@ async fn fleet_list_retains_same_identity_observation_during_repair_and_owner_ha
     );
     drop(during);
     db.transaction(|tx| {
-        tx.execute_batch(
-            "ALTER TABLE work_items RENAME COLUMN unavailable_payload TO payload_json",
-        )?;
+        tx.execute_batch("ALTER TABLE unavailable_list_work RENAME TO work_items")?;
         Ok(())
     })?;
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -622,12 +611,10 @@ async fn cold_roster_repairs_a_failed_publication_without_a_new_mutation() -> Re
         .initialize_cold_for_fixture(&state, identity.incarnation)?;
     host.refresh_agent_list()?;
 
-    // Break publication's work-payload query while leaving the roster's
-    // membership probe (agent_id/state) intact.
+    // The rename transaction needs State and Audit. Only list preparation
+    // needs the open Work inventory of this idle Agent.
     db.transaction(|tx| {
-        tx.execute_batch(
-            "ALTER TABLE work_items RENAME COLUMN payload_json TO unavailable_payload",
-        )?;
+        tx.execute_batch("ALTER TABLE work_items RENAME TO unavailable_list_work")?;
         Ok(())
     })?;
     host.rename_agent(&identity.agent_id, "First name", "operator", None)
@@ -650,9 +637,7 @@ async fn cold_roster_repairs_a_failed_publication_without_a_new_mutation() -> Re
     assert_unavailable(&error, AgentListUnavailable::RepairPending);
 
     db.transaction(|tx| {
-        tx.execute_batch(
-            "ALTER TABLE work_items RENAME COLUMN unavailable_payload TO payload_json",
-        )?;
+        tx.execute_batch("ALTER TABLE unavailable_list_work RENAME TO work_items")?;
         Ok(())
     })?;
     let writer = db
@@ -682,10 +667,7 @@ async fn cold_roster_repairs_a_failed_publication_without_a_new_mutation() -> Re
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].identity.name.as_deref(), Some("Latest name"));
     assert_eq!(entries[0].status, AgentStatus::Asleep);
-    assert_eq!(
-        db.reader_pool_stats_for_tests().checkout_attempts,
-        reads + 1
-    );
+    assert_eq!(db.reader_pool_stats_for_tests().checkout_attempts, reads);
     assert_eq!(writer.write_channel_admissions_for_tests()?, writes);
     assert!(host.inner.runtimes.read().await.agents.is_empty());
     host.shutdown().await?;

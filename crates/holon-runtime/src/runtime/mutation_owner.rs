@@ -14,7 +14,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use super::{
     agent_list_projection::{
-        uses_legacy_list_publication, AgentListProjection, AgentListProjectionSource,
+        is_list_publication_candidate, AgentListProjection, AgentListProjectionSource,
         PUBLICATION_OPERATION,
     },
     mutation_witness::{MutationWitness, MutationWitnessKind},
@@ -419,7 +419,7 @@ impl MutationOwnerRegistry {
         let mut pending = Vec::new();
         for identity in identities
             .iter()
-            .filter(|identity| uses_legacy_list_publication(identity))
+            .filter(|identity| is_list_publication_candidate(identity))
         {
             let slot = self.slot(&identity.agent_id, identity.incarnation);
             let publication = slot.publication.lock().expect("publication poisoned");
@@ -2440,9 +2440,24 @@ impl MutationReservation {
         };
         let Some(identity) = identity.filter(|identity| {
             identity.incarnation == self.identity_incarnation()
-                && uses_legacy_list_publication(identity)
+                && is_list_publication_candidate(identity)
         }) else {
             return PreparedAgentList::Unlisted;
+        };
+        let previous_meta = {
+            let publication = self
+                .owner
+                .slot
+                .publication
+                .lock()
+                .expect("publication poisoned");
+            match &publication.roster {
+                PreparedAgentList::Ready(projection) => Some(projection.roster_meta().clone()),
+                _ => publication
+                    .observer_roster
+                    .as_ref()
+                    .map(|published| published.projection.roster_meta().clone()),
+            }
         };
         let prepared = (|| -> anyhow::Result<_> {
             if let KnownCommit::State {
@@ -2465,6 +2480,7 @@ impl MutationReservation {
                     queue,
                     work.as_deref(),
                     scheduling.as_deref(),
+                    previous_meta.as_ref(),
                 )? {
                     return Ok(entry);
                 }

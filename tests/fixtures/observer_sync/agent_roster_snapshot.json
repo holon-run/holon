@@ -6,6 +6,8 @@
   "agents": [
     {
       "agent": {
+        "lifecycle_attachment": "independent",
+        "folded_subagent_count": 0,
         "identity": {
           "agent_id": "worker-a",
           "can_rename": false,
@@ -42,6 +44,8 @@
     },
     {
       "agent": {
+        "lifecycle_attachment": "independent",
+        "folded_subagent_count": 0,
         "identity": {
           "agent_id": "worker-b",
           "can_rename": false,

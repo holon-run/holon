@@ -9,7 +9,7 @@ use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    uses_legacy_list_publication, AgentListProjectionSource, MutationOwnerSlot, PreparedAgentList,
+    is_list_publication_candidate, AgentListProjectionSource, MutationOwnerSlot, PreparedAgentList,
 };
 use crate::runtime_db::RuntimeDbReadScope;
 
@@ -170,7 +170,7 @@ impl AgentListPublisher {
         let identity = match self.source.identity(agent_id) {
             Ok(Some(identity))
                 if identity.incarnation == incarnation
-                    && uses_legacy_list_publication(&identity) =>
+                    && is_list_publication_candidate(&identity) =>
             {
                 identity
             }

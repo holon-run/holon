@@ -17,7 +17,7 @@ public struct AgentRosterSnapshot: Codable, JSONEncodable {
         case _1 = 1
         case unknownDefaultOpenApi = 11184809
     }
-    /** Active public Agents visible to the caller in one committed read view. Private child Agents are never included. A failure to assemble one Agent fails the whole response. */
+    /** Independent Agents, active or attention-bearing supervision-attached subagents, and parked NeedsAttention deletions visible in one committed read view. A failure to assemble one Agent fails the whole response. */
     public var agents: [AgentRosterEntry]
     public var contractVersion: ContractVersion
     /** Current event log epoch; a changed value means historical event continuity is intentionally reset. */

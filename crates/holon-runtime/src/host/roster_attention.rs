@@ -9,7 +9,7 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct LivePrompt {
+pub(crate) struct LivePrompt {
     pub since: DateTime<Utc>,
     pub reason: &'static str,
 }
@@ -34,6 +34,16 @@ impl RosterAttention {
             })
             .collect();
         (rows, oldest)
+    }
+
+    pub(super) fn snapshot(&self) -> BTreeMap<String, LivePrompt> {
+        let live = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        live.iter()
+            .filter_map(|(id, prompts)| {
+                let prompt = prompts.values().min_by_key(|prompt| prompt.since)?;
+                Some((id.clone(), *prompt))
+            })
+            .collect()
     }
 }
 

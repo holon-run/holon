@@ -8,6 +8,7 @@ pub struct AgentRosterCandidate {
     pub state_updated_at: Option<String>,
     pub pending: usize,
     pub attachment: Option<String>,
+    pub has_canonical_supervision: bool,
     pub supervisor: Option<String>,
     pub cleanup_since: Option<String>,
     pub deletion_since: Option<String>,
@@ -20,7 +21,65 @@ pub struct AgentRosterAnchors {
     pub latest_brief: Option<AgentRosterLatestBriefRow>,
 }
 
+/// Per-agent canonical relation & deletion-attention facts for list publication.
+#[derive(Debug, Clone, Default)]
+pub struct AgentListRelationRow {
+    pub attachment: Option<String>,
+    pub has_canonical_supervision: bool,
+    pub supervisor: Option<String>,
+    pub cleanup_since: Option<String>,
+    pub deletion_since: Option<String>,
+}
+
 impl ObserverSync {
+    pub fn collect_single_list_relation_row(
+        &self,
+        connection: &Connection,
+        agent_id: &str,
+        is_deleting: bool,
+    ) -> Result<AgentListRelationRow> {
+        let row = connection.query_row(
+            "SELECT (SELECT a.attachment FROM agent_lifecycle_attachment_records a
+                     WHERE a.agent_id = ?1 ORDER BY a.revision DESC LIMIT 1),
+                    (SELECT p.supervisor_agent_id FROM agent_supervisions p
+                     WHERE p.child_agent_id = ?1
+                     ORDER BY p.revision DESC, p.updated_at DESC, p.supervision_id DESC LIMIT 1),
+                    (SELECT p.state FROM agent_supervisions p
+                     WHERE p.child_agent_id = ?1
+                     ORDER BY p.revision DESC, p.updated_at DESC, p.supervision_id DESC LIMIT 1),
+                    (SELECT p.updated_at FROM agent_supervisions p
+                     WHERE p.child_agent_id = ?1
+                     ORDER BY p.revision DESC, p.updated_at DESC, p.supervision_id DESC LIMIT 1),
+                    CASE WHEN ?2 != 0 THEN
+                        (SELECT d.updated_at FROM agent_deletion_jobs d
+                         WHERE d.agent_id = ?1 AND d.status = 'needs_attention'
+                         ORDER BY d.updated_at DESC, d.deletion_id DESC LIMIT 1)
+                    END",
+            rusqlite::params![agent_id, i64::from(is_deleting)],
+            |row| {
+                let attachment = self.projection_optional_text(row, 0)?;
+                let supervisor_id = self.projection_optional_text(row, 1)?;
+                let supervisor_state = self.projection_optional_text(row, 2)?;
+                let supervisor_updated_at = self.projection_optional_text(row, 3)?;
+                let deletion_since = self.projection_optional_text(row, 4)?;
+                let has_canonical_supervision = supervisor_state.is_some();
+                let (supervisor, cleanup_since) = match supervisor_state.as_deref() {
+                    Some("active") => (supervisor_id, None),
+                    Some("cleanup_required") => (supervisor_id, supervisor_updated_at),
+                    _ => (None, None),
+                };
+                Ok(AgentListRelationRow {
+                    attachment,
+                    has_canonical_supervision,
+                    supervisor,
+                    cleanup_since,
+                    deletion_since,
+                })
+            },
+        )?;
+        Ok(row)
+    }
+
     pub fn collect_roster_candidates(
         &self,
         connection: &Connection,
@@ -31,22 +90,43 @@ impl ObserverSync {
                      WHERE q.agent_id = i.agent_id AND q.status IN ('queued', 'interrupted')),
                     (SELECT a.attachment FROM agent_lifecycle_attachment_records a
                      WHERE a.agent_id = i.agent_id ORDER BY a.revision DESC LIMIT 1),
-                    p.supervisor_agent_id,
-                    CASE WHEN p.state = 'cleanup_required' THEN p.updated_at END,
-                    d.updated_at,
+                    (SELECT p.supervisor_agent_id FROM agent_supervisions p
+                     WHERE p.child_agent_id = i.agent_id
+                     ORDER BY p.revision DESC, p.updated_at DESC, p.supervision_id DESC LIMIT 1),
+                    (SELECT p.state FROM agent_supervisions p
+                     WHERE p.child_agent_id = i.agent_id
+                     ORDER BY p.revision DESC, p.updated_at DESC, p.supervision_id DESC LIMIT 1),
+                    (SELECT p.updated_at FROM agent_supervisions p
+                     WHERE p.child_agent_id = i.agent_id
+                     ORDER BY p.revision DESC, p.updated_at DESC, p.supervision_id DESC LIMIT 1),
+                    CASE WHEN i.status = 'deleting' THEN
+                        (SELECT d.updated_at FROM agent_deletion_jobs d
+                         WHERE d.agent_id = i.agent_id AND d.status = 'needs_attention'
+                         ORDER BY d.updated_at DESC, d.deletion_id DESC LIMIT 1)
+                    END,
                     EXISTS(SELECT 1 FROM work_items w
                            WHERE w.agent_id = i.agent_id AND w.state = 'open')
                     OR EXISTS(SELECT 1 FROM wait_conditions w
                               WHERE w.agent_id = i.agent_id AND w.status = 'active')
              FROM agent_identities i
              LEFT JOIN agent_states s ON s.agent_id = i.agent_id
-             LEFT JOIN agent_supervisions p ON p.child_agent_id = i.agent_id
-                                           AND p.state IN ('active', 'cleanup_required')
-             LEFT JOIN agent_deletion_jobs d ON d.agent_id = i.agent_id
-                                             AND d.status = 'needs_attention'
-             WHERE i.status = 'active' ORDER BY i.agent_id",
+             WHERE i.status = 'active'
+                OR (i.status = 'deleting' AND EXISTS(
+                    SELECT 1 FROM agent_deletion_jobs d
+                    WHERE d.agent_id = i.agent_id AND d.status = 'needs_attention'
+                ))
+             ORDER BY i.agent_id",
         )?;
         let rows = statement.query_map([], |row| {
+            let supervisor_id = self.projection_optional_text(row, 6)?;
+            let supervisor_state = self.projection_optional_text(row, 7)?;
+            let supervisor_updated_at = self.projection_optional_text(row, 8)?;
+            let has_canonical_supervision = supervisor_state.is_some();
+            let (supervisor, cleanup_since) = match supervisor_state.as_deref() {
+                Some("active") => (supervisor_id, None),
+                Some("cleanup_required") => (supervisor_id, supervisor_updated_at),
+                _ => (None, None),
+            };
             Ok(AgentRosterCandidate {
                 agent_id: self.projection_text(row, 0)?,
                 identity_json: self.projection_text(row, 1)?,
@@ -54,10 +134,11 @@ impl ObserverSync {
                 state_updated_at: self.projection_optional_text(row, 3)?,
                 pending: row.get(4)?,
                 attachment: self.projection_optional_text(row, 5)?,
-                supervisor: self.projection_optional_text(row, 6)?,
-                cleanup_since: self.projection_optional_text(row, 7)?,
-                deletion_since: self.projection_optional_text(row, 8)?,
-                has_open_work_or_wait: row.get(9)?,
+                has_canonical_supervision,
+                supervisor,
+                cleanup_since,
+                deletion_since: self.projection_optional_text(row, 9)?,
+                has_open_work_or_wait: row.get(10)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -68,9 +149,6 @@ impl ObserverSync {
         connection: &Connection,
         agent_ids: &[&str],
     ) -> Result<HashMap<String, AgentRosterAnchors>> {
-        if agent_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
         let members = serde_json::to_string(agent_ids)?;
         let _query = self.diagnostics.start(StorageStage::RosterLatestBriefs);
         let mut statement = connection.prepare(

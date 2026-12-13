@@ -4,7 +4,7 @@ mod agent_creation;
 mod agent_deletion;
 mod agent_ingress;
 mod agent_invocation;
-mod agent_list_queries;
+pub(crate) mod agent_list_queries;
 pub(crate) mod roster_attention;
 pub use agent_list_queries::{SubagentFilter, SubagentListItemData, SubagentListPageData};
 mod agent_messages;

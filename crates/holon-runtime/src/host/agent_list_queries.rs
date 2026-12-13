@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-mod roster;
+pub(crate) mod roster;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -80,7 +80,7 @@ fn roster_latest_brief(
             created_at: brief
                 .created_at
                 .parse()
-                .context("invalid roster Brief timestamp")?,
+                .context("unreadable latest brief timestamp")?,
             preview: brief_preview(brief.preview),
         })
     })
@@ -388,64 +388,6 @@ impl RuntimeHost {
         })
     }
 
-    pub(super) fn committed_agent_list(
-        &self,
-        db: &RuntimeDb,
-        parent_agent_id: Option<&str>,
-    ) -> Result<Vec<(AgentIdentityRecord, AgentListEntry)>> {
-        let config = self.config();
-        let catalog = crate::config::ModelListCatalog::from_config(&config);
-        db.read_committed_roster(|tx, observer| {
-            let members = roster::collect_members(db, tx, observer, &self.inner.roster_attention)?
-                .into_values()
-                .filter(|member| member.hot)
-                .filter(|member| {
-                    use holon_domain::AgentLifecycleAttachment::Independent;
-                    parent_agent_id.is_none_or(|parent| {
-                        let parent_id = if member.membership.lifecycle_attachment == Independent {
-                            // Preserve the explicit legacy lineage filter for Independent agents.
-                            member
-                                .identity
-                                .lineage_parent_agent_id
-                                .as_deref()
-                                .or(member.identity.parent_agent_id.as_deref())
-                        } else {
-                            member.membership.direct_supervisor_agent_id.as_deref()
-                        };
-                        parent_id == Some(parent)
-                    })
-                })
-                .collect::<Vec<_>>();
-            let workspace_ids = members
-                .iter()
-                .flat_map(|member| secondary_workspace_ids(&member.state))
-                .collect();
-            let workspaces =
-                holon_storage::workspace_context::workspace_entries_for_ids(tx, &workspace_ids)?;
-            members
-                .into_iter()
-                .map(|member| {
-                    db.check_read_cancellation()?;
-                    let mut seen = BTreeSet::new();
-                    let attached_workspaces = secondary_workspace_ids(&member.state)
-                        .filter(|id| seen.insert(*id))
-                        .filter_map(|id| workspaces.get(id).cloned().map(Into::into))
-                        .collect();
-                    let mut entry = agent_list_entry_from_snapshot_facts(
-                        member.identity.clone(),
-                        member.state,
-                        catalog,
-                        &config.default_agent_id,
-                        member.posture,
-                        attached_workspaces,
-                    )?;
-                    entry.roster = member.membership;
-                    Ok((member.identity, entry))
-                })
-                .collect()
-        })
-    }
-
     pub fn subagent_list_page_scoped(
         &self,
         db: &RuntimeDb,
@@ -458,27 +400,23 @@ impl RuntimeHost {
         db.check_read_scope()?;
         let config = self.config();
         db.read_committed_roster(|tx, observer| {
-            let members = roster::collect_members(db, tx, observer, &self.inner.roster_attention)?;
-            let Some(parent) = members.get(supervisor) else {
+            let Some(children) = roster::collect_subagents_for_supervisor(
+                db,
+                tx,
+                observer,
+                &self.inner.roster_attention,
+                supervisor,
+            )?
+            else {
                 return Ok(None);
             };
-            let is_root = parent.membership.lifecycle_attachment
-                == holon_domain::AgentLifecycleAttachment::Independent;
             let key = |member: &roster::Member| std::cmp::Reverse(member.updated_at);
-            let mut selected = members
-                .into_values()
-                .filter(|member| {
-                    use holon_domain::AgentLifecycleAttachment::SupervisionAttached;
-                    let membership = &member.membership;
-                    membership.lifecycle_attachment == SupervisionAttached
-                        && if is_root {
-                            membership.root_supervisor_agent_id.as_deref() == Some(supervisor)
-                        } else {
-                            membership.direct_supervisor_agent_id.as_deref() == Some(supervisor)
-                        }
-                })
+            let mut selected = children
+                .into_iter()
                 .filter(|member| match filter {
-                    SubagentFilter::Folded => !member.hot,
+                    SubagentFilter::Folded => {
+                        member.identity.status == AgentRegistryStatus::Active && !member.hot
+                    }
                     SubagentFilter::Active => member.hot,
                     SubagentFilter::All => true,
                 })
@@ -589,8 +527,26 @@ impl RuntimeHost {
         }
         let config = self.config();
         let catalog = crate::config::ModelListCatalog::from_config(&config);
-        let agent =
+        let mut agent =
             self.agent_list_entry_from_committed_state_in(identity, agent_state, catalog, db)?;
+        if let Some(attachment) = row.canonical_relations.lifecycle_attachment.as_ref() {
+            agent.roster.lifecycle_attachment = attachment.attachment;
+        }
+        if agent.roster.lifecycle_attachment
+            == holon_domain::AgentLifecycleAttachment::SupervisionAttached
+        {
+            agent.roster.direct_supervisor_agent_id = row
+                .canonical_relations
+                .supervision
+                .as_ref()
+                .filter(|supervision| {
+                    matches!(
+                        supervision.state,
+                        AgentSupervisionState::Active | AgentSupervisionState::CleanupRequired
+                    )
+                })
+                .map(|supervision| supervision.supervisor_agent_id.clone());
+        }
         let current_work_item = row
             .current_work_item
             .map(|work_item| -> Result<AgentWorkItemAnchorData> {

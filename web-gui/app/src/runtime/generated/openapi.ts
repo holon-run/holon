@@ -4440,9 +4440,15 @@ export interface components {
         };
         /** @description Committed event window for one Agent inside one snapshot read view. Values come from a committed database view, never from an in-memory watcher or a sequence allocator. */
         AgentEventWindow: {
-            /** @description Greatest committed event_seq visible in the response read view. */
+            /**
+             * Format: uint64
+             * @description Greatest committed event_seq visible in the response read view.
+             */
             event_head_seq: number;
-            /** @description Durable retention floor. Zero means no retained prefix has ever been deleted; a positive value is the earliest sequence that may still be replayable. */
+            /**
+             * Format: uint64
+             * @description Durable retention floor. Zero means no retained prefix has ever been deleted; a positive value is the earliest sequence that may still be replayable.
+             */
             oldest_retained_seq: number;
         };
         /** @description Identifies one canonical record for hydration termination (tombstone) or batch resolution (reference). */
@@ -4602,7 +4608,7 @@ export interface components {
         };
         /** @description Authoritative roster snapshot (RFC: observer sync). All-or-nothing membership with per-Agent event windows and latest Brief anchors. Served by GET /api/agents/snapshot only while the agents.roster-snapshot.v1 capability is advertised; route registration alone is never sufficient. */
         AgentRosterSnapshot: {
-            /** @description Active public Agents visible to the caller in one committed read view. Private child Agents are never included. A failure to assemble one Agent fails the whole response. */
+            /** @description Independent Agents, active or attention-bearing supervision-attached subagents, and parked NeedsAttention deletions visible in one committed read view. A failure to assemble one Agent fails the whole response. */
             agents: components["schemas"]["AgentRosterEntry"][];
             /** @constant */
             contract_version: 1;

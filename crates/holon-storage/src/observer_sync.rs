@@ -40,7 +40,7 @@ const AGENT_ROSTER_IDENTITIES_SQL: &str = "SELECT i.agent_id,
      WHERE i.status = 'active' AND i.visibility = 'public'
      ORDER BY i.agent_id";
 mod roster;
-pub use roster::{AgentRosterAnchors, AgentRosterCandidate};
+pub use roster::{AgentListRelationRow, AgentRosterAnchors, AgentRosterCandidate};
 
 const AGENT_ROSTER_STATES_SQL: &str = "SELECT s.agent_id, s.payload_json,
        (SELECT COUNT(*) FROM queue_entries q
@@ -1284,7 +1284,9 @@ impl ObserverSync {
                 })?;
             anyhow::ensure!(
                 identity.agent_id == row.agent_id
-                    && identity.status == holon_domain::AgentRegistryStatus::Active,
+                    && (identity.status == holon_domain::AgentRegistryStatus::Active
+                        || (identity.status == holon_domain::AgentRegistryStatus::Deleting
+                            && row.deletion_since.is_some())),
                 "roster identity scope differs for {}",
                 row.agent_id
             );
