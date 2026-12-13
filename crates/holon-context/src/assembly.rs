@@ -173,6 +173,22 @@ pub fn assemble_context(
         None,
         false,
     ));
+    if let Some(notice) = agent.projection_recovery_notice.as_ref().filter(|_| {
+        agent.active_workspace_entry.as_ref().is_some_and(|entry| {
+            entry.workspace_id == holon_domain::agent_home_workspace_id(&agent.id)
+        })
+    }) {
+        let recovery = section(
+            "workspace_recovery",
+            format!(
+                "The previous worktree root {:?} is missing. Execution is now in your AgentHome.\n\
+                 Verify that the task is still valid before acting on the input. \
+                 Use SwitchWorkspace to select a valid workspace before project operations.",
+                notice.old_execution_root,
+            ),
+        );
+        candidates.push(context_candidate(recovery.clone(), Some(recovery), true));
+    }
     let execution_summary = execution_policy_summary_lines(execution).join("\n");
     candidates.push(context_candidate(
         section(
@@ -642,6 +658,7 @@ fn context_candidate_policy(id: &str, pinned: bool) -> ContextCandidatePolicy {
     let (priority, drop_tier, render_order) = match id {
         "agent" => (RetentionPriority::High, DropTier::Last, 10),
         "execution_environment" => (RetentionPriority::High, DropTier::Last, 30),
+        "workspace_recovery" => (RetentionPriority::Critical, DropTier::Last, 35),
         "active_tasks" => (RetentionPriority::High, DropTier::Late, 40),
         "current_work_item" => (RetentionPriority::Critical, DropTier::Last, 50),
         "current_work_refs" => (RetentionPriority::High, DropTier::Late, 60),

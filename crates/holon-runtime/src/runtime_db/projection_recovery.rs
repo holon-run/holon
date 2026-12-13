@@ -1,11 +1,15 @@
 //! Contract 5080/4 DB projection core: one transaction that swings an agent
 //! back to AgentHome after its registered worktree projection is confirmed
 //! absent, releases only that holder's matching occupancy, and records the
-//! durable pause with an audit trail.
+//! durable context notice with an audit trail.
 //!
 //! Re-entry is safe: the expected-state guard rejects a stale or repeated
 //! commit, the root-absence recheck refuses to recover under a reappearing
-//! path, and the durable pause marker prevents a second recovery decision.
+//! path, and the new active root no longer qualifies for fallback.
+
+mod business;
+
+pub(crate) use business::persisted_business_blocker;
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
@@ -23,9 +27,9 @@ pub(crate) struct ProjectionRecoveryCommand {
     /// The state the recovery decision was made against. A concurrent
     /// mutation fails the commit instead of recovering underneath it.
     pub expected_agent_state: Box<AgentState>,
-    /// AgentHome posture with the durable pause marker set.
-    pub next_agent_state: Box<AgentState>,
     pub old_execution_root_id: String,
+    pub expected_occupancies: Vec<(String, String)>,
+    pub data_dir: std::path::PathBuf,
     pub audit_event: AuditEvent,
 }
 
@@ -79,11 +83,7 @@ impl super::RuntimeDb {
                 "active projection is not the expected AgentHome"
             );
             std::fs::read_dir(&home.execution_root).context("AgentHome is not readable")?;
-            anyhow::ensure!(
-                !crate::runtime::workspace_recovery::has_execution_in_flight(&stored)
-                    && !has_persisted_business(tx, agent_id)?,
-                "business became active before AgentHome confirmation"
-            );
+            check_idle(tx, &stored)?;
             // Automatic recovery released the holder's old rows. A new
             // occupancy for this ID might belong to a replacement generation.
             let holds_old_root: bool = tx.query_row(
@@ -138,10 +138,8 @@ impl super::RuntimeDb {
         self.transaction(|tx| {
             let agent_id = command.agent_id.as_str();
             anyhow::ensure!(
-                command.expected_agent_state.id == command.agent_id
-                    && command.next_agent_state.id == command.agent_id
-                    && command.next_agent_state.projection_recovery_pause.is_some(),
-                "projection recovery command identity or pause marker mismatch"
+                command.expected_agent_state.id == command.agent_id,
+                "projection recovery command identity mismatch"
             );
             if let Some(expected) = command.expected_incarnation {
                 let stored: Option<String> = tx
@@ -175,10 +173,10 @@ impl super::RuntimeDb {
             if stored != *command.expected_agent_state {
                 bail!("agent state changed during projection recovery; retry next poll");
             }
+            check_idle(tx, &stored)?;
             anyhow::ensure!(
-                !crate::runtime::workspace_recovery::has_execution_in_flight(&stored)
-                    && !has_persisted_business(tx, agent_id)?,
-                "business became active before projection recovery commit"
+                stored.projection_recovery_pause.is_none(),
+                "existing recovery pause blocks automatic fallback"
             );
             // Re-verify the recovered root is still absent under the write
             // transaction before any state moves.
@@ -192,6 +190,29 @@ impl super::RuntimeDb {
                         == crate::system::WorkspaceProjectionKind::GitWorktreeRoot,
                 "recovery target does not match the active worktree"
             );
+            let root = super::ExecutionRootEntryRepository::get_on(tx, &old.execution_root_id)?
+                .context("active worktree registration vanished before recovery commit")?;
+            anyhow::ensure!(
+                root.workspace_id == old.workspace_id
+                    && root.root_kind == old.projection_kind
+                    && root.filesystem_path == old.execution_root,
+                "active worktree registration changed before recovery commit"
+            );
+            let occupancies = active_root_occupancies(tx, &old.execution_root_id)?;
+            anyhow::ensure!(
+                occupancies == command.expected_occupancies,
+                "worktree occupancy changed before projection recovery commit"
+            );
+            let next = crate::runtime::workspace_recovery::build_agent_home_recovery_state(
+                &stored,
+                &command.data_dir,
+                &crate::runtime::workspace_recovery::RecoveredProjection {
+                    workspace_id: old.workspace_id.clone(),
+                    execution_root_id: old.execution_root_id.clone(),
+                    execution_root: old.execution_root.clone(),
+                    occupancies,
+                },
+            )?;
             anyhow::ensure!(
                 matches!(
                     std::fs::symlink_metadata(&old.execution_root),
@@ -199,7 +220,7 @@ impl super::RuntimeDb {
                 ),
                 "registered root is no longer confirmed absent before projection recovery commit"
             );
-            upsert_agent_state_tx(tx, command.next_agent_state.as_ref())?;
+            upsert_agent_state_tx(tx, &next)?;
             let released =
                 release_holder_occupancy_tx(tx, agent_id, &command.old_execution_root_id)?;
             let mut event = command.audit_event.clone();
@@ -211,7 +232,7 @@ impl super::RuntimeDb {
             };
             commit.effects.agent_state = Some(AgentStateMutation {
                 expected: Some(command.expected_agent_state.clone()),
-                record: command.next_agent_state.clone(),
+                record: Box::new(next),
             });
             commit.effects.audit_events.push(audit);
             Ok(commit)
@@ -219,20 +240,27 @@ impl super::RuntimeDb {
     }
 }
 
-pub(crate) fn has_persisted_business(
+fn check_idle(connection: &rusqlite::Connection, state: &AgentState) -> Result<()> {
+    anyhow::ensure!(
+        !crate::runtime::workspace_recovery::has_execution_in_flight(state),
+        "in_flight_business"
+    );
+    if let Some(reason) = persisted_business_blocker(connection, &state.id)? {
+        bail!("{reason}");
+    }
+    Ok(())
+}
+
+pub(crate) fn active_root_occupancies(
     connection: &rusqlite::Connection,
-    agent_id: &str,
-) -> Result<bool> {
-    Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM execution_protocol_attempts
-                       WHERE agent_id = ?1 AND lifecycle_state = 'open')
-             OR EXISTS(SELECT 1 FROM tasks
-                       WHERE owner_agent_id = ?1 AND status IN ('running', 'cancelling'))
-             OR EXISTS(SELECT 1 FROM queue_entries
-                       WHERE agent_id = ?1 AND status IN ('dequeued', 'interjected'))",
-        [agent_id],
-        |row| row.get(0),
-    )?)
+    execution_root_id: &str,
+) -> Result<Vec<(String, String)>> {
+    let mut statement = connection.prepare(
+        "SELECT occupancy_id, payload_json FROM workspace_occupancies
+         WHERE execution_root_id = ?1 AND released_at IS NULL ORDER BY occupancy_id",
+    )?;
+    let records = statement.query_map([execution_root_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(records.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Release every active occupancy row this holder still holds on the
@@ -337,27 +365,36 @@ mod tests {
     }
 
     fn recovery_command(
-        agent_id: &str,
+        db: &RuntimeDb,
+        data_dir: &Path,
         expected: AgentState,
-        next: AgentState,
-    ) -> ProjectionRecoveryCommand {
-        let old_execution_root_id = expected
-            .active_workspace_entry
-            .as_ref()
-            .unwrap()
-            .execution_root_id
-            .clone();
-        ProjectionRecoveryCommand {
-            agent_id: agent_id.into(),
+    ) -> Result<ProjectionRecoveryCommand> {
+        let old = expected.active_workspace_entry.as_ref().unwrap();
+        let old_execution_root_id = old.execution_root_id.clone();
+        db.execution_root_entries()
+            .upsert(&crate::types::ExecutionRootEntry {
+                execution_root_id: old.execution_root_id.clone(),
+                workspace_id: old.workspace_id.clone(),
+                filesystem_path: old.execution_root.clone(),
+                root_kind: old.projection_kind,
+                worktree: None,
+                created_at: Utc::now(),
+                removed_at: None,
+            })?;
+        let expected_occupancies =
+            db.with_read(|conn| active_root_occupancies(conn, &old_execution_root_id))?;
+        Ok(ProjectionRecoveryCommand {
+            agent_id: expected.id.clone(),
             expected_incarnation: None,
             expected_agent_state: Box::new(expected),
-            next_agent_state: Box::new(next),
             old_execution_root_id,
+            expected_occupancies,
+            data_dir: data_dir.to_path_buf(),
             audit_event: AuditEvent::legacy(
                 "projection_recovered_to_agent_home",
                 serde_json::json!({}),
             ),
-        }
+        })
     }
 
     fn read_state(db: &RuntimeDb, agent_id: &str) -> AgentState {
@@ -389,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_releases_own_occupancy_and_pauses() -> Result<()> {
+    fn commit_releases_own_occupancy_without_pausing() -> Result<()> {
         let (dir, db) = fixture()?;
         // The registered path never exists, so the commit's absence recheck holds.
         let root = dir.path().join("missing-root");
@@ -411,20 +448,17 @@ mod tests {
                 ..occupancy("occupancy-released", "agent-a", root_id)
             })?;
 
-        let mut next = state.clone();
-        next.worktree_session = None;
-        next.active_workspace_entry = None;
-        next.projection_recovery_pause = Some(ProjectionRecoveryPause {
-            old_workspace_id: "ws-1".into(),
-            old_execution_root_id: root_id.clone(),
-            reason: "workspace_projection_missing".into(),
-            paused_at: Utc::now(),
-            agent_home_confirmed_at: None,
-        });
-        db.commit_projection_recovery(&recovery_command("agent-a", state.clone(), next))?;
-
+        db.commit_projection_recovery(&recovery_command(&db, dir.path(), state.clone())?)?;
         let stored = read_state(&db, "agent-a");
-        assert!(stored.projection_recovery_pause.is_some());
+        assert!(stored.projection_recovery_pause.is_none());
+        assert_eq!(
+            stored
+                .projection_recovery_notice
+                .as_ref()
+                .unwrap()
+                .old_execution_root,
+            root
+        );
         assert!(stored.worktree_session.is_none());
         assert!(released(&db, "occupancy-own").is_some());
         // Only this holder's matching active occupancy moved.
@@ -439,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_and_idempotent_confirmation_preserve_queued_project_work() -> Result<()> {
+    fn existing_pause_confirmation_preserves_queued_project_work() -> Result<()> {
         let (dir, db) = fixture()?;
         let home = dir.path().join("home");
         std::fs::create_dir(&home)?;
@@ -457,17 +491,18 @@ mod tests {
         state.pending = 1;
         let active = state.active_workspace_entry.as_ref().unwrap();
         let old_root = active.execution_root_id.clone();
-        let evidence = crate::runtime::workspace_recovery::RecoveredProjection {
-            workspace_id: active.workspace_id.clone(),
-            execution_root_id: old_root.clone(),
-            execution_root: active.execution_root.clone(),
-        };
-        let next = crate::runtime::workspace_recovery::build_agent_home_recovery_state(
-            &state,
-            &home,
-            &evidence,
-            Utc::now(),
-        )?;
+        // A pre-upgrade pause is independent of the new fallback.
+        state.active_workspace_entry = Some(
+            crate::runtime::workspace_recovery::checked_agent_home(&home, &state.id)?,
+        );
+        state.worktree_session = None;
+        state.projection_recovery_pause = Some(ProjectionRecoveryPause {
+            old_workspace_id: "ws-1".into(),
+            old_execution_root_id: old_root.clone(),
+            reason: "workspace_projection_missing".into(),
+            paused_at: now,
+            agent_home_confirmed_at: None,
+        });
         db.transaction(|tx| {
             tx.execute(
                 "INSERT INTO agent_identities
@@ -479,11 +514,6 @@ mod tests {
             upsert_agent_state_tx(tx, &state)?;
             Ok(())
         })?;
-        db.workspace_occupancies()
-            .upsert(&occupancy("occupancy-own", "agent-a", &old_root))?;
-        db.workspace_occupancies()
-            .upsert(&occupancy("occupancy-foreign", "agent-b", &old_root))?;
-        db.commit_projection_recovery(&recovery_command("agent-a", state, next))?;
         let recovered = read_state(&db, "agent-a");
         assert_eq!(recovered.pending, 1);
         let pause = recovered.projection_recovery_pause.as_ref().unwrap();
@@ -512,8 +542,6 @@ mod tests {
                 .0,
             "agent_home_already_confirmed"
         );
-        assert!(released(&db, "occupancy-own").is_some());
-        assert!(released(&db, "occupancy-foreign").is_none());
         let events = db.audit_events().recent(Some("agent-a"), 10)?;
         let confirmations: Vec<_> = events
             .iter()
@@ -535,29 +563,11 @@ mod tests {
         let root = dir.path().join("missing-root");
         let state = worktree_state("agent-b", &root);
         db.transaction(|tx| upsert_agent_state_tx(tx, &state).map(|_| ()))?;
-        let next = {
-            let mut next = state.clone();
-            next.projection_recovery_pause = Some(ProjectionRecoveryPause {
-                old_workspace_id: "ws-1".into(),
-                old_execution_root_id: state
-                    .active_workspace_entry
-                    .as_ref()
-                    .unwrap()
-                    .execution_root_id
-                    .clone(),
-                reason: "workspace_projection_missing".into(),
-                paused_at: Utc::now(),
-                agent_home_confirmed_at: None,
-            });
-            next
-        };
-        // First commit moves the state; replaying the same expected snapshot
-        // must fail instead of double-applying.
-        db.commit_projection_recovery(&recovery_command("agent-b", state.clone(), next.clone()))?;
-        let replay = db.commit_projection_recovery(&recovery_command("agent-b", state, next));
-        assert!(replay.is_err());
+        let command = recovery_command(&db, dir.path(), state)?;
+        db.commit_projection_recovery(&command)?;
+        assert!(db.commit_projection_recovery(&command).is_err());
         let stored = read_state(&db, "agent-b");
-        assert!(stored.projection_recovery_pause.is_some());
+        assert!(stored.projection_recovery_notice.is_some());
         Ok(())
     }
 
@@ -569,29 +579,47 @@ mod tests {
         std::fs::create_dir_all(&root)?;
         let state = worktree_state("agent-c", &root);
         db.transaction(|tx| upsert_agent_state_tx(tx, &state).map(|_| ()))?;
-        let next = {
-            let mut next = state.clone();
-            next.projection_recovery_pause = Some(ProjectionRecoveryPause {
-                old_workspace_id: "ws-1".into(),
-                old_execution_root_id: state
-                    .active_workspace_entry
-                    .as_ref()
-                    .unwrap()
-                    .execution_root_id
-                    .clone(),
-                reason: "workspace_projection_missing".into(),
-                paused_at: Utc::now(),
-                agent_home_confirmed_at: None,
-            });
-            next
-        };
         let result =
-            db.commit_projection_recovery(&recovery_command("agent-c", state.clone(), next));
-        assert!(result.is_err());
-        // State and occupancy are retained untouched.
-        assert!(read_state(&db, "agent-c")
-            .projection_recovery_pause
-            .is_none());
+            db.commit_projection_recovery(&recovery_command(&db, dir.path(), state.clone())?);
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("no longer confirmed absent"));
+        assert_eq!(read_state(&db, "agent-c"), state);
+        Ok(())
+    }
+
+    #[test]
+    fn commit_rechecks_home_and_occupancy_after_preflight() -> Result<()> {
+        let (dir, db) = fixture()?;
+        let home = dir.path().join("home");
+        let state = worktree_state("agent-a", &dir.path().join("gone"));
+        db.transaction(|tx| upsert_agent_state_tx(tx, &state).map(|_| ()))?;
+        let before = recovery_command(&db, &home, state.clone())?;
+        assert!(db
+            .commit_projection_recovery(&before)
+            .unwrap_err()
+            .to_string()
+            .contains("AgentHome is not readable"));
+        assert_eq!(read_state(&db, &state.id), state);
+
+        std::fs::create_dir(&home)?;
+        db.workspace_occupancies().upsert(&occupancy(
+            "new-occupancy",
+            &state.id,
+            &before.old_execution_root_id,
+        ))?;
+        assert!(db
+            .commit_projection_recovery(&before)
+            .unwrap_err()
+            .to_string()
+            .contains("occupancy changed"));
+        assert_eq!(read_state(&db, &state.id), state);
+        assert!(released(&db, "new-occupancy").is_none());
+        db.commit_projection_recovery(&recovery_command(&db, &home, state.clone())?)?;
+        assert!(read_state(&db, &state.id)
+            .projection_recovery_notice
+            .is_some());
         Ok(())
     }
 
@@ -617,18 +645,10 @@ mod tests {
             updated_at: now,
         };
         db.queue_entries().upsert(&queue_entry)?;
-        let mut next = state.clone();
-        next.projection_recovery_pause = Some(ProjectionRecoveryPause {
-            old_workspace_id: "ws-1".into(),
-            old_execution_root_id: root_id.clone(),
-            reason: "workspace_projection_missing".into(),
-            paused_at: now,
-            agent_home_confirmed_at: None,
-        });
         let error = db
-            .commit_projection_recovery(&recovery_command(&state.id, state.clone(), next))
-            .expect_err("claimed work blocks recovery");
-        assert!(error.to_string().contains("business became active"));
+            .commit_projection_recovery(&recovery_command(&db, dir.path(), state.clone())?)
+            .expect_err("unresolved current claim blocks recovery");
+        assert_eq!(error.to_string(), "in_flight_business");
         assert_eq!(read_state(&db, &state.id), state);
         assert!(released(&db, "occupancy-own").is_none());
         assert_eq!(

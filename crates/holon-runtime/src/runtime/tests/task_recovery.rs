@@ -386,7 +386,7 @@ async fn recovered_agent_with_none_workspace_initializes_active_entry() {
 }
 
 #[tokio::test]
-async fn cold_bootstrap_preserves_missing_projection_without_repository_evidence() {
+async fn cold_bootstrap_does_not_invent_missing_worktree_registration() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let storage = AppStorage::new_for_test(dir.path()).unwrap();
@@ -414,7 +414,7 @@ async fn cold_bootstrap_preserves_missing_projection_without_repository_evidence
     });
     storage.write_agent_for_fixture(&agent).unwrap();
 
-    // Cold start waits without discarding an unverified projection.
+    // A missing path without a matching root registration cannot authorize fallback.
     let runtime = RuntimeHandle::new(
         "default",
         dir.path().to_path_buf(),
@@ -427,6 +427,22 @@ async fn cold_bootstrap_preserves_missing_projection_without_repository_evidence
     .unwrap();
 
     use super::super::scheduler_executor::{RunLoopPoll, SchedulerDecisionExecutor};
+    let input = runtime
+        .enqueue(MessageEnvelope::new(
+            "default",
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "pending input on unregistered root".into(),
+            },
+        ))
+        .await
+        .unwrap();
     assert!(matches!(
         SchedulerDecisionExecutor::new(&runtime)
             .poll()
@@ -438,4 +454,26 @@ async fn cold_bootstrap_preserves_missing_projection_without_repository_evidence
     assert_eq!(state.worktree_session, agent.worktree_session);
     assert_eq!(state.active_workspace_entry, agent.active_workspace_entry);
     assert!(state.projection_recovery_pause.is_none());
+    assert_eq!(
+        state.projection_dispatch_block.unwrap().reason,
+        "root_registry_missing"
+    );
+    assert!(runtime
+        .inner
+        .runtime_db
+        .execution_root_entries()
+        .get("test-root")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        runtime
+            .inner
+            .runtime_db
+            .queue_entries()
+            .latest(&input.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        crate::types::QueueEntryStatus::Queued
+    );
 }

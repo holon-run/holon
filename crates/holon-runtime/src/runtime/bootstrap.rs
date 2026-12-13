@@ -3070,7 +3070,16 @@ fn prepare_runtime_storage_owned(
         &mut state,
         scheduler_executor::BootstrapRecoveryFacts { queued_messages },
     );
-    if let Some(active) = state.active_workspace_entry.as_ref() {
+    if let Some(active) = state.active_workspace_entry.as_ref().filter(|active| {
+        // The recovery gate compares a missing worktree against the durable
+        // registration. Do not synthesize that evidence or rewrite it from
+        // the recovered agent state before the gate can check it.
+        !(active.projection_kind == WorkspaceProjectionKind::GitWorktreeRoot
+            && matches!(
+                std::fs::symlink_metadata(&active.execution_root),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            ))
+    }) {
         let existing = runtime_db
             .execution_root_entries()
             .get_for_preparation(&active.execution_root_id)?;

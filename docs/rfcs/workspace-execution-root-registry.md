@@ -139,14 +139,25 @@ If the checkout was removed but final archival failed, retry removal by root
 ID with branch policy `keep`, or use workspace reconciliation. A registry-only
 retry never deletes a branch; verify and handle any leftover branch separately.
 
-After confirmed projection loss, automatic AgentHome recovery pauses dispatch
-without consuming queued inputs. Operator confirmation permits new control
-turns and new AgentHome work. A task reply can reenter only if the queued
-message and a task owned by this agent identify the same AgentHome WorkItem,
-and both the task and WorkItem were created after confirmation. If the
-scheduler grants no reentry and plans only settlement, a reply with the same
-proof can settle without opening a model turn. A reply without that proof
-remains held, as does queued work for the lost project.
+If the active worktree root itself is missing, the scheduler may switch the
+agent to its own AgentHome without requiring repository identity evidence.
+It still requires a matching durable root registration; cold startup does not
+reconstruct or overwrite that evidence for a missing worktree. The scheduler
+rechecks the binding, absence, AgentHome availability, and live execution,
+task, and claim evidence at commit. A historical interjection or a settled
+claim is not live work. A missing cwd beneath an existing worktree, an
+unreadable path, or uncertain claim evidence does not authorize fallback.
+The switch releases only the holder's matching occupancy; it neither archives
+the original root nor changes Git, registry generation, or cleanup rules.
+
+Automatic fallback does not pause dispatch or change queue admission. Original
+inputs keep their priorities and authority. The model context in fallback
+AgentHome identifies the missing directory and asks the agent to revalidate
+the work before acting and use `SwitchWorkspace` before project operations.
+The notice survives restart; it is not an input and does not authorize work.
+Unresolved projection blocks report the reason, first observation, and
+condition for release. Existing independent recovery pauses keep their
+confirmation and queue rules.
 
 ### HTTP File API
 

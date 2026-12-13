@@ -1774,6 +1774,12 @@ impl RuntimeHandle {
             std::fs::read_dir(&entry.cwd).context("project cwd is not readable")?;
             guard.state.projection_recovery_pause = None;
         }
+        if guard.state.active_workspace_entry.as_ref() != Some(entry) {
+            guard.state.projection_dispatch_block = None;
+        }
+        if entry.workspace_id != crate::types::agent_home_workspace_id(&guard.state.id) {
+            guard.state.projection_recovery_notice = None;
+        }
         guard.state.active_workspace_entry = Some(entry.clone());
         guard.state.worktree_session = worktree_session;
         if let Err(error) = guard.persist_state(&self.inner.storage).await {

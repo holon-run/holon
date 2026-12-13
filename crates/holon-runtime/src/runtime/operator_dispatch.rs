@@ -79,6 +79,16 @@ impl RuntimeHandle {
         if scheduled.message.id != persisted_message.id {
             return Err(anyhow!("scheduler claimed an unexpected test message"));
         }
+        self.process_scheduled_interactive_message_for_test(scheduled, loop_control)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn process_scheduled_interactive_message_for_test(
+        &self,
+        scheduled: scheduler_executor::ScheduledMessage,
+        loop_control: LoopControlOptions,
+    ) -> Result<()> {
         let _provider_admission =
             self.activate_provider_admission(scheduled.dispatch_plan.provider_admission.clone())?;
         let original_run_id = scheduled

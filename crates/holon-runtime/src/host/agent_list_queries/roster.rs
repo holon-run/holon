@@ -104,6 +104,13 @@ pub(crate) fn derive_operator_attention<'a>(
             pause.paused_at,
         ));
     }
+    if let Some(block) = &state.projection_dispatch_block {
+        return Some(projection(
+            Attention::Blocked,
+            &format!("{}; {}", block.reason, block.release_condition),
+            block.first_observed_at,
+        ));
+    }
     let kind = match posture.posture {
         Posture::WaitingForOperator => Attention::WaitingForOperator,
         Posture::Blocked => Attention::Blocked,
