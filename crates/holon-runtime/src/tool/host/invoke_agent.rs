@@ -53,17 +53,22 @@ pub(crate) async fn execute(
             template,
             workspace_mode,
             model,
+            name,
             execution_driver,
-        } => (
-            InvokeAgentTarget::NewSubagent {
-                template: normalize_optional_non_empty(template),
-                workspace_mode,
-                model_resolution: Some(runtime.resolve_agent_model_request(NAME, model).await?),
-            },
-            execution_driver
-                .map(execution_driver_from_tool)
-                .transpose()?,
-        ),
+        } => {
+            let name = validate_new_subagent_name(name)?;
+            (
+                InvokeAgentTarget::NewSubagent {
+                    template: normalize_optional_non_empty(template),
+                    name,
+                    workspace_mode,
+                    model_resolution: Some(runtime.resolve_agent_model_request(NAME, model).await?),
+                },
+                execution_driver
+                    .map(execution_driver_from_tool)
+                    .transpose()?,
+            )
+        }
     };
     let result = runtime
         .agent_invocation_service()
@@ -106,6 +111,26 @@ fn execution_driver_from_tool(
     })
 }
 
+/// Normalizes an optional `new_subagent` name: blank input is treated as
+/// omitted, any other value must satisfy the agent name rules.
+fn validate_new_subagent_name(name: Option<String>) -> Result<Option<String>> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let normalized = crate::types::normalize_agent_name(&name).map_err(|error| {
+        invalid_tool_input(
+            NAME,
+            format!("InvokeAgent requires a valid target `name`: {error}"),
+            serde_json::json!({
+                "field": "target.name",
+                "validation_error": error.to_string(),
+            }),
+            "provide a non-empty name of at most 64 characters without control characters",
+        )
+    })?;
+    Ok(Some(normalized))
+}
+
 fn map_invocation_error(error: anyhow::Error) -> anyhow::Error {
     let descriptor = describe_runtime_error(&error);
     if descriptor.code == "agent_target_unavailable" {
@@ -121,4 +146,39 @@ fn map_invocation_error(error: anyhow::Error) -> anyhow::Error {
         );
     }
     error
+}
+
+#[cfg(holon_lib_test_shard = "c")]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_subagent_name_can_be_omitted() {
+        assert_eq!(validate_new_subagent_name(None).unwrap(), None);
+    }
+
+    #[test]
+    fn new_subagent_name_is_trimmed_and_kept() {
+        assert_eq!(
+            validate_new_subagent_name(Some("  feat/research: helper\\notes  ".into())).unwrap(),
+            Some("feat/research: helper\\notes".into())
+        );
+    }
+
+    #[test]
+    fn new_subagent_name_rejects_invalid_values_with_typed_error() {
+        for (case, name) in [
+            ("empty", String::new()),
+            ("whitespace", "   ".to_string()),
+            ("control_character", "research\u{1}helper".to_string()),
+            ("too_long", "x".repeat(65)),
+        ] {
+            let error = validate_new_subagent_name(Some(name)).expect_err(case);
+            let tool_error = error.downcast_ref::<ToolError>().expect("typed tool error");
+            assert_eq!(tool_error.kind, "invalid_tool_input", "case={case}");
+            let details = tool_error.details.clone().unwrap_or_default();
+            assert_eq!(details["field"], "target.name", "case={case}");
+        }
+    }
 }

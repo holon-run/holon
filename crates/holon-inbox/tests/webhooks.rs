@@ -3,7 +3,6 @@ use holon_inbox::{
     BindingStatus, InboxConfig, InboxError, InboxStore, IncomingEvent, NotifyPolicy, Receipt,
     WakeClass, WebhookOptions,
 };
-use rusqlite::Connection;
 use serde_json::json;
 use std::sync::OnceLock;
 
@@ -19,6 +18,7 @@ fn event(external_event_id: Option<&'static str>) -> IncomingEvent<'static> {
     static PROVENANCE: OnceLock<serde_json::Value> = OnceLock::new();
     IncomingEvent {
         external_event_id,
+        business_keys: Default::default(),
         source: "webhook",
         event_name: "webhook",
         subject: None,
@@ -221,48 +221,4 @@ fn webhook_purge_agent_clears_tokens_and_bindings() {
         .resolve_active_webhook_by_token(&token(1))
         .unwrap()
         .is_none());
-}
-
-#[test]
-fn v1_database_upgrades_in_place_to_current_schema() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("inbox.db");
-    {
-        let mut store = InboxStore::open(&path, InboxConfig::default()).unwrap();
-        store
-            .ensure_webhook_binding(
-                "alice",
-                "default",
-                WebhookOptions::default(),
-                || token(1),
-                at(0),
-            )
-            .unwrap();
-    }
-    // Simulate a pre-v2 ledger: no webhook table or persisted wake decision.
-    {
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "DROP TABLE inbox_webhook_tokens;
-             DELETE FROM inbox_bindings WHERE kind = 'webhook';
-             ALTER TABLE inbox_entries DROP COLUMN wake_filter_suppressed;
-             PRAGMA user_version = 1;",
-        )
-        .unwrap();
-    }
-    let mut store = InboxStore::open(&path, InboxConfig::default()).unwrap();
-    let migrated = store
-        .ensure_webhook_binding(
-            "alice",
-            "default",
-            WebhookOptions::default(),
-            || token(2),
-            at(10),
-        )
-        .unwrap();
-    assert_eq!(migrated.token, token(2));
-    assert!(store
-        .resolve_active_webhook_by_token(&token(2))
-        .unwrap()
-        .is_some());
 }

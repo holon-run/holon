@@ -2619,7 +2619,7 @@ mod resource_read_tests {
         tokio::time::timeout(timeout, checkpoint.reached.notified()).await?;
         let rename = tokio::time::timeout(
             timeout,
-            host.rename_public_agent(agent_id, "First name", "context-test"),
+            host.rename_agent(agent_id, "First name", "context-test", None),
         )
         .await;
         checkpoint.release.notify_one();
@@ -2638,7 +2638,7 @@ mod resource_read_tests {
 
         host.fail_next_external_mutation_publication();
         let error = host
-            .rename_public_agent(agent_id, "Recovered name", "context-test")
+            .rename_agent(agent_id, "Recovered name", "context-test", None)
             .await
             .unwrap_err();
         assert!(error
@@ -2703,6 +2703,7 @@ mod resource_read_tests {
                 &before,
                 "Committed name",
                 "context-test",
+                None,
                 &operation,
             )?;
         }

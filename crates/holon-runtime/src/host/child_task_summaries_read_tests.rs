@@ -33,6 +33,7 @@ async fn loaded_child_summary_reads_task_count_state_and_observability_without_b
             &parent_id,
             &parent_task,
             None,
+            None,
             &host.agent_data_dir(&parent_id),
         )
         .await?;

@@ -75,9 +75,11 @@ holon agent timezone clear
 holon agent timezone set America/New_York agent-id
 ```
 
-These commands are operator-only. Agent invocation context is rejected before
-creating a control client, and malformed context must not fall back to operator
-mode. The optional positional agent ID defaults to the configured default agent.
+These commands follow the
+[peer control-plane contract](./agent-control-plane-model.md#peer-control-plane-access).
+An explicit positional agent ID wins. Otherwise use the declared agent in
+agent mode or the configured default agent in operator mode. Malformed
+context must not fall back to operator mode.
 The authenticated control routes are
 `GET/POST /api/control/agents/{agent_id}/timezone` and
 `POST /api/control/agents/{agent_id}/timezone/clear`. Set accepts an IANA

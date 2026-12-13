@@ -96,6 +96,7 @@ async fn canonical_new_subagent_rejects_missing_model_before_task_creation() {
         .invoke(InvokeAgentRequest {
             target: InvokeAgentTarget::NewSubagent {
                 template: None,
+                name: None,
                 workspace_mode: ChildAgentWorkspaceMode::Inherit,
                 model_resolution: None,
             },
@@ -232,6 +233,7 @@ async fn canonical_new_subagent_remains_reusable_after_invocation_and_restart() 
         .invoke(InvokeAgentRequest {
             target: InvokeAgentTarget::NewSubagent {
                 template: None,
+                name: None,
                 workspace_mode: ChildAgentWorkspaceMode::Inherit,
                 model_resolution: Some(inherited_model_resolution("openai", "gpt-5.4")),
             },
@@ -307,6 +309,100 @@ async fn canonical_new_subagent_remains_reusable_after_invocation_and_restart() 
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
+async fn canonical_new_subagent_name_is_persisted_with_subagent_prefix() {
+    let (_home, host) = test_host();
+    let config = host.config().as_ref().clone();
+    let parent = host.default_runtime().await.unwrap();
+
+    let named = parent
+        .agent_invocation_service()
+        .invoke(InvokeAgentRequest {
+            target: InvokeAgentTarget::NewSubagent {
+                template: None,
+                name: Some("  feat/pr-5160: subagent naming  ".into()),
+                workspace_mode: ChildAgentWorkspaceMode::Inherit,
+                model_resolution: Some(inherited_model_resolution("openai", "gpt-5.4")),
+            },
+            message: "named invocation".into(),
+            authority_class: AuthorityClass::OperatorInstruction,
+        })
+        .await
+        .unwrap();
+    assert!(named.created);
+    assert!(
+        named.agent_id.starts_with(SUBAGENT_AGENT_PREFIX),
+        "new subagent ids must use the subagent_ prefix: {}",
+        named.agent_id
+    );
+    let named_identity = host
+        .agent_identity_record(&named.agent_id)
+        .unwrap()
+        .expect("named subagent identity should be recorded");
+    assert_eq!(
+        named_identity.name.as_deref(),
+        Some("feat/pr-5160: subagent naming")
+    );
+    assert_eq!(named_identity.kind, AgentKind::Child);
+
+    let unnamed = parent
+        .agent_invocation_service()
+        .invoke(InvokeAgentRequest {
+            target: InvokeAgentTarget::NewSubagent {
+                template: None,
+                name: None,
+                workspace_mode: ChildAgentWorkspaceMode::Inherit,
+                model_resolution: Some(inherited_model_resolution("openai", "gpt-5.4")),
+            },
+            message: "unnamed invocation".into(),
+            authority_class: AuthorityClass::OperatorInstruction,
+        })
+        .await
+        .unwrap();
+    assert!(unnamed.created);
+    assert!(
+        unnamed.agent_id.starts_with(SUBAGENT_AGENT_PREFIX),
+        "unnamed subagent ids must use the subagent_ prefix: {}",
+        unnamed.agent_id
+    );
+    let unnamed_identity = host
+        .agent_identity_record(&unnamed.agent_id)
+        .unwrap()
+        .expect("unnamed subagent identity should be recorded");
+    assert_eq!(unnamed_identity.name, None);
+
+    // Legacy tmp_child_ ids stay valid: a stored identity with the historical
+    // prefix is still readable and active alongside new subagent_ children.
+    let legacy = retained_cleanup_fixture(&host, "tmp_child_naming_compat");
+    assert_eq!(
+        host.agent_identity_record(&legacy.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Active
+    );
+    assert!(
+        crate::host_registry::validate_agent_id_format(&legacy.agent_id).is_ok(),
+        "legacy tmp_child_ ids must remain valid agent ids"
+    );
+
+    host.shutdown().await.unwrap();
+    drop(host);
+    let restarted =
+        RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
+    let restarted_identity = restarted
+        .agent_identity_record(&named.agent_id)
+        .unwrap()
+        .expect("named subagent identity should survive restart");
+    assert_eq!(
+        restarted_identity.name.as_deref(),
+        Some("feat/pr-5160: subagent naming")
+    );
+    assert_eq!(restarted_identity.status, AgentRegistryStatus::Active);
+    restarted.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
 async fn canonical_new_subagent_completes_after_terminal_transition_busy() {
     use crate::domain::execution_protocol::{
         ExecutionAttemptState, ExecutionOutcome, TurnOutcome, TurnSettlement,
@@ -342,7 +438,7 @@ async fn canonical_new_subagent_completes_after_terminal_transition_busy() {
                 .prompt_frame
                 .cache
                 .as_ref()
-                .is_some_and(|cache| cache.agent_id.starts_with(TEMP_CHILD_AGENT_PREFIX))
+                .is_some_and(|cache| cache.agent_id.starts_with(SUBAGENT_AGENT_PREFIX))
             {
                 return StubProvider::new("other turn").complete_turn(request).await;
             }
@@ -389,6 +485,7 @@ async fn canonical_new_subagent_completes_after_terminal_transition_busy() {
         .invoke(InvokeAgentRequest {
             target: InvokeAgentTarget::NewSubagent {
                 template: None,
+                name: None,
                 workspace_mode: ChildAgentWorkspaceMode::Inherit,
                 model_resolution: Some(inherited_model_resolution("openai", "gpt-5.4")),
             },
@@ -1423,6 +1520,7 @@ async fn recovered_actor_invocation_uses_its_original_terminal_not_later_child_o
             .invoke(InvokeAgentRequest {
                 target: InvokeAgentTarget::NewSubagent {
                     template: None,
+                    name: None,
                     workspace_mode: ChildAgentWorkspaceMode::Inherit,
                     model_resolution: Some(inherited_model_resolution("openai", "gpt-5.4")),
                 },

@@ -277,6 +277,12 @@ unchanged):
     not a `WaitFor` argument.
   - `holon inbox sub list [--agent <id>]`
   - `holon inbox sub status <binding_id> [--agent <id>]`
+  - `holon inbox sub doctor [<binding_id>] [--json] [--agent <id>]`
+    Read-only diagnosis that reuses the existing GET list/detail subscription
+    routes and the same agent/permission admission; it adds no REST route.
+    Without `--json` it prints compact human-readable diagnostics; with
+    `--json` it prints the route JSON unchanged. `list`/`status` CLI output
+    modes are unchanged.
   - `holon inbox sub remove <binding_id> [--agent <id>]`
     Fences `inbox_bindings.generation` **before** stopping the worker or
     calling remote unsubscribe so cleanup retries never re-admit late events.
@@ -285,12 +291,57 @@ unchanged):
     input schemas on the plugin installation.
   - `holon connector call <connector_id> <tool_name> [--arg key=value]... [--args-json <json>] [--args-stdin] [--agent <id>]` —
     executes `McpClient::call_tool` inside `RuntimeHost` using the installation's
-    bound `$HOLON_HOME/credentials.json` profile after verifying the caller's
-    grant.
+    bound `$HOLON_HOME/credentials.json` profile after verifying the target
+    agent's effective grant.
 
-Under `HOLON_CALLER_*` / `x-holon-caller-agent-id`, an agent subprocess may
-manage subscriptions and invoke plugin tools **only** for `self` and only within
-operator-bound connector instances (fail closed).
+Subscription management and tool calls follow the
+[peer control-plane contract](./agent-control-plane-model.md#peer-control-plane-access).
+When A selects B, resolve B's connector binding and grants. Reject a missing
+binding or insufficient grant even if A has its own. `HOLON_CALLER_*` and
+`x-holon-caller-agent-id` neither grant access nor restrict the target to A.
+
+#### Subscription Diagnosis and Manual Rebuild (`holon inbox sub doctor`)
+
+`doctor` is the read-only surface for #5185: when an MCP event subscription
+stops delivering, an operator or agent needs one command that says what broke,
+whether the runtime will recover it by itself, and what a human must verify
+before rebuilding. It reuses the `list`/`status` GET routes and opts into
+the diagnosis view with `?view=diagnosis` on both collection and detail
+requests. Without that query parameter, `list` and `status` retain their
+existing response contracts. No worker state is mutated.
+
+Each diagnosed binding reports `binding_id`, `generation`, `status`,
+`has_checkpoint`, `gap_detected`, and a `diagnosis` object with:
+
+- `reason_code` — `healthy` when the binding is healthy; otherwise one of
+  `opening`, `unknown`, `invalid_configuration`, `missing_reference`,
+  `credentials_unavailable`, `temporary_network_failure`, `upstream_conflict`.
+  `last_error` is not a fallback classifier: old or unclassified failures
+  report `unknown`, not a guessed code.
+- `automatic_recovery` — `not_needed` / `possible` / `not_possible` / `unknown`.
+- `next_step` — a single human-readable sentence.
+- `rebuild_guidance` — optional; when present, a single human-readable string.
+
+The diagnosis view omits `arguments`, `remote_checkpoint`, and `last_error`
+from the GET response, so neither the human-readable nor JSON `doctor` output
+includes them. Subscription arguments are operator-scoped configuration,
+checkpoints are opaque upstream values, and raw error text may carry
+credential material.
+
+Manual rebuild guidance (what `rebuild_guidance` conveys and what an operator
+must do before re-creating a subscription):
+
+- Check configuration and authorization first: the connector instance, the
+  agent binding, and the credential profile. A rebuild over a broken
+  configuration reproduces the same failure.
+- Check whether a new subscription for the same event already exists before
+  creating another one; the degraded binding may already have been replaced.
+- An identity or `generation` change must not assume it inherits the old
+  checkpoint. Provider defaults may replay or skip events across a rebuild.
+- Reconcile manually against verified upstream history or the provider's
+  cursor/resumption mechanism. Do not guess coverage from local state alone.
+- Unknown stays `unknown`: without evidence, a diagnosis must not upgrade
+  itself to `healthy` or promise automatic recovery.
 
 `holon connector` and `holon config connector` are the protocol-neutral
 spellings; the legacy `mcp` spellings remain aliases. Agent discovery requires
@@ -375,14 +426,16 @@ boundaries as the CLI (`/api/control/connectors` shared routes and
   `POST /api/control/agents/:id/mcp/connectors/:connector_id/tools/call` move
   to connector-spelled paths with no compatibility aliases; retired paths fail
   closed with `404` rather than deprecating gradually.
-- **Shared writes require trusted management admission.** Instance
+- **Current shared-write admission.** Instance
   ensure/delete, enable/disable, and shared sync require a trusted Unix
   socket, a valid control token, or an authenticated session. Unauthenticated
   loopback TCP is not sufficient. Reads, per-agent bindings, and per-agent
-  sync retain generic control admission.
-- **Caller identity is audit, not authentication.** The declared caller
+  sync retain generic control admission. This describes the deployed split,
+  not a feature-level rule for new APIs. Changes to loopback trust belong
+  in common control admission.
+- **Caller declaration is audit, not authentication.** The declared caller
   (`x-holon-caller-agent-id` over HTTP) is recorded for audit and never
-  substitutes for admission or widens access.
+  substitutes for admission, widens access, or narrows it.
 - **No deferred writes while the daemon is offline.** Connector configuration
   writes commit synchronously; an unreachable daemon fails the request
   immediately instead of queueing it for replay on the next start.

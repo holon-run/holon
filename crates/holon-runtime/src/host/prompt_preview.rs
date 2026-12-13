@@ -8,7 +8,7 @@ impl RuntimeHost {
         authority_class: AuthorityClass,
         budget_override: Option<usize>,
     ) -> std::result::Result<EffectivePrompt, PublicAgentError> {
-        let identity = self.public_agent_identity(agent_id)?;
+        let identity = self.active_agent_identity(agent_id)?;
         self.preview_agent_prompt_from_storage(&identity, text, authority_class, budget_override)
             .await
             .map_err(PublicAgentError::Runtime)
@@ -62,7 +62,7 @@ impl RuntimeHost {
         &self,
         agent_id: &str,
     ) -> std::result::Result<Value, PublicAgentError> {
-        let identity = self.public_agent_identity(agent_id)?;
+        let identity = self.active_agent_identity(agent_id)?;
         self.agent_boundary_metadata_from_storage(&identity)
             .map_err(PublicAgentError::Runtime)
     }

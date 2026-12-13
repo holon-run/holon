@@ -6606,165 +6606,80 @@ CREATE TABLE storage_domains (
     }
 
     #[test]
-    fn queued_for_agent_reads_current_queue_entries() -> Result<()> {
-        let (_temp_dir, db_path, lock_path) = temp_paths()?;
-        let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
+    fn queued_for_agent_reads_current_queued_and_interrupted_entries() -> Result<()> {
+        use QueueEntryStatus::{Aborted, Dequeued, Interrupted, Processed, Queued};
+
+        let fixture = test_support::TempRuntimeDb::from_template()?;
+        let queue = fixture.db.queue_entries();
         let now = Utc::now();
-        let stale_queued = QueueEntryRecord {
-            message_id: "stale-message".into(),
+        let entry = |id: &str, status, offset| QueueEntryRecord {
+            message_id: id.into(),
             agent_id: "agent-a".into(),
             priority: crate::types::Priority::Normal,
-            status: QueueEntryStatus::Queued,
-            created_at: now,
-            updated_at: now,
+            status,
+            created_at: now + chrono::Duration::seconds(offset),
+            updated_at: now + chrono::Duration::seconds(offset),
         };
-        let mut stale_processed = stale_queued.clone();
-        stale_processed.status = QueueEntryStatus::Processed;
-        stale_processed.updated_at = now + chrono::Duration::seconds(1);
+        let mut stale = entry("stale", Queued, 0);
+        queue.upsert(&stale)?;
+        stale.status = Processed;
+        stale.updated_at = now + chrono::Duration::seconds(1);
+        queue.upsert(&stale)?;
+        queue.upsert(&entry("aborted", Aborted, 2))?;
+        let mut fresh = entry("fresh", Queued, 3);
+        fresh.priority = crate::types::Priority::Interject;
+        queue.upsert(&fresh)?;
 
-        let fresh_queued = QueueEntryRecord {
-            message_id: "fresh-message".into(),
-            agent_id: "agent-a".into(),
-            priority: crate::types::Priority::Interject,
-            status: QueueEntryStatus::Queued,
-            created_at: now + chrono::Duration::seconds(2),
-            updated_at: now + chrono::Duration::seconds(2),
+        let check = |case: &str, expected: &[&str]| -> Result<()> {
+            let entries = queue.queued_for_agent("agent-a")?;
+            let mut ids: Vec<_> = entries.iter().map(|e| e.message_id.as_str()).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, expected, "{case}");
+            assert_eq!(
+                queue.has_queued_for_agent("agent-a")?,
+                !expected.is_empty(),
+                "{case}"
+            );
+            Ok(())
         };
-
-        db.queue_entries().upsert(&stale_queued)?;
-        db.queue_entries().upsert(&stale_processed)?;
-        db.queue_entries().upsert(&fresh_queued)?;
-
-        assert!(db.queue_entries().has_queued_for_agent("agent-a")?);
-        let queued = db.queue_entries().queued_for_agent("agent-a")?;
-        assert_eq!(queued.len(), 1);
-        assert_eq!(queued[0].message_id, "fresh-message");
-
-        let mut fresh_dequeued = fresh_queued.clone();
-        fresh_dequeued.status = QueueEntryStatus::Dequeued;
-        fresh_dequeued.updated_at = now + chrono::Duration::seconds(3);
-        db.queue_entries().upsert(&fresh_dequeued)?;
-
-        assert!(!db.queue_entries().has_queued_for_agent("agent-a")?);
-        assert!(db.queue_entries().queued_for_agent("agent-a")?.is_empty());
-
-        Ok(())
-    }
-
-    #[test]
-    fn queued_for_agent_includes_interrupted_entries() -> Result<()> {
-        let (_temp_dir, db_path, lock_path) = temp_paths()?;
-        let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
-        let now = Utc::now();
-
-        let queued_entry = QueueEntryRecord {
-            message_id: "msg-queued".into(),
-            agent_id: "agent-a".into(),
-            priority: crate::types::Priority::Normal,
-            status: QueueEntryStatus::Queued,
-            created_at: now,
-            updated_at: now,
-        };
-        let interrupted_entry = QueueEntryRecord {
-            message_id: "msg-interrupted".into(),
-            agent_id: "agent-a".into(),
-            priority: crate::types::Priority::Normal,
-            status: QueueEntryStatus::Interrupted,
-            created_at: now + chrono::Duration::seconds(1),
-            updated_at: now + chrono::Duration::seconds(1),
-        };
-        let aborted_entry = QueueEntryRecord {
-            message_id: "msg-aborted".into(),
-            agent_id: "agent-a".into(),
-            priority: crate::types::Priority::Normal,
-            status: QueueEntryStatus::Aborted,
-            created_at: now + chrono::Duration::seconds(2),
-            updated_at: now + chrono::Duration::seconds(2),
-        };
-
-        db.queue_entries().upsert(&queued_entry)?;
-        db.queue_entries().upsert(&interrupted_entry)?;
-        db.queue_entries().upsert(&aborted_entry)?;
-
-        let entries = db.queue_entries().queued_for_agent("agent-a")?;
-        let message_ids: Vec<_> = entries.iter().map(|e| e.message_id.as_str()).collect();
-        assert!(
-            message_ids.contains(&"msg-queued"),
-            "Queued entry should be included"
-        );
-        assert!(
-            message_ids.contains(&"msg-interrupted"),
-            "Interrupted entry should be included for recovery replay"
-        );
-        assert!(
-            !message_ids.contains(&"msg-aborted"),
-            "Aborted entry should NOT be included"
-        );
-
-        Ok(())
+        check("processed and aborted excluded", &["fresh"])?;
+        fresh.status = Dequeued;
+        fresh.updated_at = now + chrono::Duration::seconds(4);
+        queue.upsert(&fresh)?;
+        check("dequeued", &[])?;
+        queue.upsert(&entry("interrupted", Interrupted, 5))?;
+        check("interrupted only", &["interrupted"])?;
+        queue.upsert(&entry("queued", Queued, 6))?;
+        check("queued and interrupted", &["interrupted", "queued"])
     }
 
     #[test]
     fn abort_pending_for_agent_aborts_queued_and_interrupted_entries() -> Result<()> {
-        let (_temp_dir, db_path, lock_path) = temp_paths()?;
-        let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
+        use QueueEntryStatus::{Aborted, Interrupted, Processed, Queued};
+
+        let fixture = test_support::TempRuntimeDb::from_template()?;
+        let queue = fixture.db.queue_entries();
         let now = Utc::now();
+        let cases = [
+            ("queued", Queued, Aborted),
+            ("interrupted", Interrupted, Aborted),
+            ("processed", Processed, Processed),
+        ];
+        for &(id, ref status, _) in &cases {
+            queue.upsert(&QueueEntryRecord {
+                message_id: id.into(),
+                agent_id: "agent-abort".into(),
+                priority: crate::types::Priority::Normal,
+                status: status.clone(),
+                created_at: now,
+                updated_at: now,
+            })?;
+        }
 
-        let queued_entry = QueueEntryRecord {
-            message_id: "msg-queued-abort".into(),
-            agent_id: "agent-abort".into(),
-            priority: crate::types::Priority::Normal,
-            status: QueueEntryStatus::Queued,
-            created_at: now,
-            updated_at: now,
-        };
-        let interrupted_entry = QueueEntryRecord {
-            message_id: "msg-interrupted-abort".into(),
-            agent_id: "agent-abort".into(),
-            priority: crate::types::Priority::Normal,
-            status: QueueEntryStatus::Interrupted,
-            created_at: now,
-            updated_at: now,
-        };
-        let processed_entry = QueueEntryRecord {
-            message_id: "msg-processed-keep".into(),
-            agent_id: "agent-abort".into(),
-            priority: crate::types::Priority::Normal,
-            status: QueueEntryStatus::Processed,
-            created_at: now,
-            updated_at: now,
-        };
-
-        db.queue_entries().upsert(&queued_entry)?;
-        db.queue_entries().upsert(&interrupted_entry)?;
-        db.queue_entries().upsert(&processed_entry)?;
-
-        let count = db.queue_entries().abort_pending_for_agent("agent-abort")?;
-        assert_eq!(count, 2, "should abort queued and interrupted entries");
-
-        assert_eq!(
-            db.queue_entries()
-                .latest("msg-queued-abort")?
-                .unwrap()
-                .status,
-            QueueEntryStatus::Aborted
-        );
-        assert_eq!(
-            db.queue_entries()
-                .latest("msg-interrupted-abort")?
-                .unwrap()
-                .status,
-            QueueEntryStatus::Aborted
-        );
-        // Processed entries should be untouched.
-        assert_eq!(
-            db.queue_entries()
-                .latest("msg-processed-keep")?
-                .unwrap()
-                .status,
-            QueueEntryStatus::Processed
-        );
-
+        assert_eq!(queue.abort_pending_for_agent("agent-abort")?, 2);
+        for (id, _, expected) in cases {
+            assert_eq!(queue.latest(id)?.expect(id).status, expected, "{id}");
+        }
         Ok(())
     }
 
@@ -9234,74 +9149,47 @@ CREATE TABLE storage_domains (
         assert_eq!(second.path(), lock_path.as_path());
         Ok(())
     }
-    #[test]
-    fn execution_root_entry_upsert_and_get() -> Result<()> {
-        let (_temp_dir, db_path, lock_path) = temp_paths()?;
-        std::fs::create_dir_all(db_path.parent().unwrap())?;
-        let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
-        let repo = db.execution_root_entries();
 
-        let entry = ExecutionRootEntry {
-            execution_root_id: "git_worktree_root:ws_abc:/tmp/wt".into(),
-            workspace_id: "ws_abc".into(),
-            filesystem_path: PathBuf::from("/tmp/wt"),
-            root_kind: crate::system::WorkspaceProjectionKind::GitWorktreeRoot,
+    fn execution_root_entry(workspace: &str, path: &str) -> ExecutionRootEntry {
+        ExecutionRootEntry {
+            execution_root_id: format!("git_worktree_root:{workspace}:{path}"),
+            workspace_id: workspace.into(),
+            filesystem_path: PathBuf::from(path),
+            root_kind: WorkspaceProjectionKind::GitWorktreeRoot,
             worktree: None,
             created_at: Utc::now(),
             removed_at: None,
-        };
-        repo.upsert(&entry)?;
-
-        let fetched = repo.get("git_worktree_root:ws_abc:/tmp/wt")?.unwrap();
-        assert_eq!(fetched.workspace_id, "ws_abc");
-        assert_eq!(fetched.filesystem_path, PathBuf::from("/tmp/wt"));
-        assert!(fetched.removed_at.is_none());
-        Ok(())
+        }
     }
 
     #[test]
-    fn execution_root_entry_mark_removed() -> Result<()> {
-        let (_temp_dir, db_path, lock_path) = temp_paths()?;
-        std::fs::create_dir_all(db_path.parent().unwrap())?;
-        let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
-        let repo = db.execution_root_entries();
+    fn execution_root_entry_round_trip_and_idempotent_removal() -> Result<()> {
+        let fixture = test_support::TempRuntimeDb::from_template()?;
+        let repo = fixture.db.execution_root_entries();
+        let entry = execution_root_entry("ws_abc", "/tmp/wt");
+        let id = &entry.execution_root_id;
+        assert!(repo.get(id)?.is_none());
 
-        let entry = ExecutionRootEntry {
-            execution_root_id: "git_worktree_root:ws_xyz:/tmp/wt2".into(),
-            workspace_id: "ws_xyz".into(),
-            filesystem_path: PathBuf::from("/tmp/wt2"),
-            root_kind: crate::system::WorkspaceProjectionKind::GitWorktreeRoot,
-            worktree: None,
-            created_at: Utc::now(),
-            removed_at: None,
-        };
         repo.upsert(&entry)?;
-        assert!(repo.mark_removed("git_worktree_root:ws_xyz:/tmp/wt2")?);
-        let fetched = repo.get("git_worktree_root:ws_xyz:/tmp/wt2")?.unwrap();
-        assert!(fetched.removed_at.is_some());
+        assert_eq!(repo.get(id)?, Some(entry.clone()));
+        assert!(repo.get("nonexistent")?.is_none());
 
-        // Double mark is a no-op.
-        assert!(!repo.mark_removed("git_worktree_root:ws_xyz:/tmp/wt2")?);
+        assert!(repo.mark_removed(id)?);
+        let removed = repo.get(id)?.expect("removed root");
+        assert!(removed.removed_at.is_some());
+        assert!(!repo.mark_removed(id)?);
+        assert_eq!(repo.get(id)?, Some(removed));
         Ok(())
     }
 
     #[test]
     fn execution_root_entry_upsert_preserves_removed_tombstone() -> Result<()> {
-        let (_temp_dir, db_path, lock_path) = temp_paths()?;
-        std::fs::create_dir_all(db_path.parent().unwrap())?;
-        let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
+        let fixture = test_support::TempRuntimeDb::from_template()?;
+        let db = &fixture.db;
         let repo = db.execution_root_entries();
-        let execution_root_id = "git_worktree_root:ws_tombstone:/tmp/wt";
-
-        repo.upsert(&ExecutionRootEntry {
-            execution_root_id: execution_root_id.into(),
-            workspace_id: "ws_tombstone".into(),
-            filesystem_path: PathBuf::from("/tmp/wt"),
-            root_kind: crate::system::WorkspaceProjectionKind::GitWorktreeRoot,
-            worktree: None,
-            created_at: Utc::now(),
-            removed_at: None,
-        })?;
+        let entry = execution_root_entry("ws_tombstone", "/tmp/wt");
+        let execution_root_id = entry.execution_root_id.as_str();
+        repo.upsert(&entry)?;
         assert!(repo.mark_removed(execution_root_id)?);
 
         let removed = repo.get(execution_root_id)?.unwrap();
@@ -9348,56 +9236,18 @@ CREATE TABLE storage_domains (
 
     #[test]
     fn execution_root_entry_active_for_workspace() -> Result<()> {
-        let (_temp_dir, db_path, lock_path) = temp_paths()?;
-        std::fs::create_dir_all(db_path.parent().unwrap())?;
-        let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
-        let repo = db.execution_root_entries();
-
-        // Two roots for the same workspace
-        for path in ["/tmp/wt_a", "/tmp/wt_b"] {
-            repo.upsert(&ExecutionRootEntry {
-                execution_root_id: format!("git_worktree_root:ws_multi:{}", path),
-                workspace_id: "ws_multi".into(),
-                filesystem_path: PathBuf::from(path),
-                root_kind: crate::system::WorkspaceProjectionKind::GitWorktreeRoot,
-                worktree: None,
-                created_at: Utc::now(),
-                removed_at: None,
-            })?;
+        let fixture = test_support::TempRuntimeDb::from_template()?;
+        let repo = fixture.db.execution_root_entries();
+        let removed = execution_root_entry("ws_multi", "/tmp/wt_a");
+        let active = execution_root_entry("ws_multi", "/tmp/wt_b");
+        let other = execution_root_entry("ws_other", "/tmp/wt_c");
+        for entry in [&removed, &active, &other] {
+            repo.upsert(entry)?;
         }
 
-        // One root for a different workspace
-        repo.upsert(&ExecutionRootEntry {
-            execution_root_id: "git_worktree_root:ws_other:/tmp/wt_c".into(),
-            workspace_id: "ws_other".into(),
-            filesystem_path: PathBuf::from("/tmp/wt_c"),
-            root_kind: crate::system::WorkspaceProjectionKind::GitWorktreeRoot,
-            worktree: None,
-            created_at: Utc::now(),
-            removed_at: None,
-        })?;
-
-        // Mark one of ws_multi's roots as removed
-        repo.mark_removed("git_worktree_root:ws_multi:/tmp/wt_a")?;
-
-        let active = repo.active_for_workspace("ws_multi")?;
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].filesystem_path, PathBuf::from("/tmp/wt_b"));
-
-        let other = repo.active_for_workspace("ws_other")?;
-        assert_eq!(other.len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn execution_root_entry_get_not_found() -> Result<()> {
-        let (_temp_dir, db_path, lock_path) = temp_paths()?;
-        std::fs::create_dir_all(db_path.parent().unwrap())?;
-        let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
-        let repo = db.execution_root_entries();
-
-        let result = repo.get("nonexistent")?;
-        assert!(result.is_none());
+        assert!(repo.mark_removed(&removed.execution_root_id)?);
+        assert_eq!(repo.active_for_workspace("ws_multi")?, vec![active]);
+        assert_eq!(repo.active_for_workspace("ws_other")?, vec![other]);
         Ok(())
     }
 
@@ -10266,26 +10116,42 @@ CREATE TABLE storage_domains (
     }
 
     #[test]
-    fn agent_projection_snapshot_rows_absent_for_inaccessible_identities() -> Result<()> {
+    fn agent_projection_snapshot_rows_include_only_active_identities() -> Result<()> {
         let (_temp_dir, db_path, lock_path) = temp_paths()?;
         let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
         db.agent_identities().upsert(&agent_identity("member", 0))?;
-        let mut private = agent_identity("child-private", 0);
-        private.visibility = AgentVisibility::Private;
-        db.agent_identities().upsert(&private)?;
-        let mut deleted = agent_identity("member-deleted", 0);
-        deleted.status = AgentRegistryStatus::Deleted;
-        db.agent_identities().upsert(&deleted)?;
+        db.agent_identities().upsert(&AgentIdentityRecord::new(
+            "child-private",
+            AgentKind::Child,
+            AgentVisibility::Private,
+            AgentOwnership::ParentSupervised,
+            AgentProfilePreset::PrivateChild,
+            Some("member".into()),
+            None,
+        ))?;
+        for (agent_id, status) in [
+            ("member-deleting", AgentRegistryStatus::Deleting),
+            ("member-deleted", AgentRegistryStatus::Deleted),
+        ] {
+            let mut identity = agent_identity(agent_id, 0);
+            identity.status = status;
+            db.agent_identities().upsert(&identity)?;
+        }
 
-        for agent_id in ["child-private", "member-deleted", "never-existed"] {
+        for agent_id in ["member", "child-private"] {
+            let snapshot = db.agent_projection_snapshot_rows(agent_id)?;
+            assert_eq!(
+                snapshot.row.as_ref().map(|row| row.agent_id.as_str()),
+                Some(agent_id)
+            );
+        }
+        for agent_id in ["member-deleting", "member-deleted", "never-existed"] {
             let snapshot = db.agent_projection_snapshot_rows(agent_id)?;
             assert!(
                 snapshot.row.is_none(),
                 "{agent_id} must not assemble projection anchors"
             );
         }
-        // Metadata stays readable only for real members.
-        assert!(db.agent_projection_snapshot_rows("member")?.row.is_some());
         Ok(())
     }
 

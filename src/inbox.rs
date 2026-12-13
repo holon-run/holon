@@ -21,6 +21,8 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
     let explicit_agent = match &command {
         InboxCommands::Status { agent }
         | InboxCommands::Read { agent, .. }
+        | InboxCommands::Context { agent, .. }
+        | InboxCommands::Lookup { agent, .. }
         | InboxCommands::Ack { agent, .. }
         | InboxCommands::Webhook { agent, .. }
         | InboxCommands::Subscribe { agent, .. }
@@ -34,6 +36,16 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
             .ok_or_else(|| anyhow!("no default agent configured; create an agent first"))?,
     };
     validate_agent_id_format(&agent_id)?;
+
+    // Captured before `command` is consumed below: `doctor` without `--json`
+    // renders compact human-readable diagnostics instead of raw JSON.
+    let doctor_human = matches!(
+        &command,
+        InboxCommands::Sub {
+            command: InboxSubCommands::Doctor { json: false, .. },
+            ..
+        }
+    );
 
     // Keep user-supplied path segments and query values separate from the route.
     let mut url = Url::parse("http://localhost")?;
@@ -75,6 +87,54 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
             let query = page_query(&query);
             client
                 .get_control_json(&format!("{}/entries{query}", url.path()))
+                .await?
+        }
+        InboxCommands::Context {
+            position,
+            before,
+            after,
+            ..
+        } => {
+            {
+                let mut query = url.query_pairs_mut();
+                query.append_pair("position", &position.to_string());
+                if let Some(before) = before {
+                    query.append_pair("before", &before.to_string());
+                }
+                if let Some(after) = after {
+                    query.append_pair("after", &after.to_string());
+                }
+            }
+            client
+                .get_control_json(&format!(
+                    "{}/context?{}",
+                    url.path(),
+                    url.query().unwrap_or_default()
+                ))
+                .await?
+        }
+        InboxCommands::Lookup {
+            entity_key,
+            operation_key,
+            after_position,
+            limit,
+            ..
+        } => {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            if let Some(key) = entity_key {
+                query.append_pair("entity_key", &key);
+            }
+            if let Some(key) = operation_key {
+                query.append_pair("operation_key", &key);
+            }
+            if let Some(position) = after_position {
+                query.append_pair("after_position", &position.to_string());
+            }
+            if let Some(limit) = limit {
+                query.append_pair("limit", &limit.to_string());
+            }
+            client
+                .get_control_json(&format!("{}/lookup?{}", url.path(), query.finish()))
                 .await?
         }
         InboxCommands::Ack {
@@ -217,6 +277,25 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
             client.get_control_json(url.path()).await?
         }
         InboxCommands::Sub {
+            command: InboxSubCommands::Doctor { binding_id, .. },
+            ..
+        } => match binding_id {
+            Some(binding_id) => {
+                super::mcp::validate_segment(&binding_id, "subscription binding ID")?;
+                url.path_segments_mut()
+                    .map_err(|_| anyhow!("failed to construct inbox subscription path"))?
+                    .extend(["subscriptions", &binding_id]);
+                client
+                    .get_control_json(&format!("{}?view=diagnosis", url.path()))
+                    .await?
+            }
+            None => {
+                client
+                    .get_control_json(&format!("{}/subscriptions?view=diagnosis", url.path()))
+                    .await?
+            }
+        },
+        InboxCommands::Sub {
             command: InboxSubCommands::Remove { binding_id },
             ..
         } => {
@@ -227,7 +306,80 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
             client.delete_control_json(url.path(), &json!({})).await?
         }
     };
-    super::print_json(&response)
+
+    if doctor_human {
+        print_subscription_diagnostics(&response);
+        Ok(())
+    } else {
+        super::print_json(&response)
+    }
+}
+
+/// Compact human-readable rendering for `holon inbox sub doctor`.
+///
+/// Reads only the diagnosis contract fields. `arguments`, `remote_checkpoint`,
+/// and `last_error` are never printed even if a route response carries them.
+fn print_subscription_diagnostics(response: &Value) {
+    let entries: Vec<&Value> = if let Some(items) = response.get("items").and_then(Value::as_array)
+    {
+        items.iter().collect()
+    } else if let Some(subscription) = response.get("subscription") {
+        vec![subscription]
+    } else {
+        Vec::new()
+    };
+    if entries.is_empty() {
+        println!("no MCP event subscriptions to diagnose");
+        return;
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        if index > 0 {
+            println!();
+        }
+        let binding_id = entry
+            .get("binding_id")
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let status = entry.get("status").and_then(Value::as_str).unwrap_or("-");
+        let generation = match entry.get("generation").and_then(Value::as_u64) {
+            Some(generation) => generation.to_string(),
+            None => "-".to_string(),
+        };
+        println!(
+            "{binding_id}  {status}  generation={generation}  checkpoint={}  gap_detected={}",
+            flag_word(entry.get("has_checkpoint")),
+            flag_word(entry.get("gap_detected")),
+        );
+        let diagnosis = entry.get("diagnosis");
+        let reason_code = diagnosis
+            .and_then(|diagnosis| diagnosis.get("reason_code"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let automatic_recovery = diagnosis
+            .and_then(|diagnosis| diagnosis.get("automatic_recovery"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        println!("  reason: {reason_code}  automatic_recovery: {automatic_recovery}");
+        let next_step = diagnosis
+            .and_then(|diagnosis| diagnosis.get("next_step"))
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        println!("  next: {next_step}");
+        if let Some(rebuild_guidance) = diagnosis
+            .and_then(|diagnosis| diagnosis.get("rebuild_guidance"))
+            .and_then(Value::as_str)
+        {
+            println!("  rebuild: {rebuild_guidance}");
+        }
+    }
+}
+
+fn flag_word(value: Option<&Value>) -> &'static str {
+    match value.and_then(Value::as_bool) {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "-",
+    }
 }
 
 fn add_filters(body: &mut Value, args: InboxFilterArgs) {

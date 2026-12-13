@@ -136,6 +136,33 @@ pub enum InboxCommands {
         #[command(flatten)]
         query: InboxReadOptions,
     },
+    /// Read entries around a position in the same recorded conversation, without acknowledging them
+    Context {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(value_name = "POSITION")]
+        position: u64,
+        /// Maximum entries preceding the anchor (0–50, default 10).
+        #[arg(long, value_name = "N")]
+        before: Option<u64>,
+        /// Maximum entries following the anchor (0–50, default 10).
+        #[arg(long, value_name = "N")]
+        after: Option<u64>,
+    },
+    /// Look up retained deliveries by one exact business key (read-only)
+    #[command(group(ArgGroup::new("business_key").required(true).args(["entity_key", "operation_key"])))]
+    Lookup {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long, value_name = "KEY")]
+        entity_key: Option<String>,
+        #[arg(long, value_name = "KEY")]
+        operation_key: Option<String>,
+        #[arg(long = "after", value_name = "POSITION")]
+        after_position: Option<u64>,
+        #[arg(long, value_name = "N")]
+        limit: Option<u64>,
+    },
     /// Acknowledge explicit entry IDs or all entries through a position
     #[command(group(ArgGroup::new("ack_target").required(true).args(["entry_ids", "through"])))]
     Ack {
@@ -177,6 +204,12 @@ pub enum InboxSubCommands {
     List,
     /// Show status and health for one MCP event subscription
     Status { binding_id: String },
+    /// Diagnose MCP event subscription health (read-only)
+    Doctor {
+        binding_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove an MCP event subscription (fences generation before stopping worker)
     Remove { binding_id: String },
 }
@@ -1770,11 +1803,12 @@ pub enum AgentCommands {
         #[arg(long)]
         template: Option<String>,
     },
-    /// Rename a public self-owned agent (display name only; the agent id is permanent)
+    /// Rename an active agent's display name (the agent id is permanent)
     #[command(name = "rename")]
     Rename {
-        agent_id: String,
-        /// New display name (trimmed, 1-64 chars, no control characters or `/ \ :`)
+        /// Target agent ID; in an Agent shell, omit it or use `self` to rename the current Agent
+        agent_id: Option<String>,
+        /// New display name (trimmed, 1-64 chars, no control characters)
         #[arg(long = "name", value_name = "NAME")]
         name: String,
     },

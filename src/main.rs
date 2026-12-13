@@ -8114,7 +8114,20 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
             print_json(&serde_json::to_value(detail)?)
         }
         Some(AgentCommands::Rename { agent_id, name }) => {
-            let client = LocalClient::new(config.clone())?;
+            // Agent-mode renames carry the ambient caller so the rename audit
+            // keeps a caller trace (#5180); control auth stays the gate.
+            let context = cli_invocation_context()?;
+            let caller_agent_id = context.map(|context| context.caller_agent_id).or_else(|| {
+                std::env::var("HOLON_AGENT_ID")
+                    .ok()
+                    .filter(|id| !id.trim().is_empty())
+            });
+            let agent_id = agent_id.filter(|id| id != "self");
+            if agent_id.is_none() && caller_agent_id.is_none() {
+                anyhow::bail!("agent rename requires an explicit Agent ID outside an Agent shell");
+            }
+            let agent_id = cli_target_agent(config, agent_id.or_else(|| caller_agent_id.clone()))?;
+            let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller_agent_id)?;
             let detail = client.rename_agent(&agent_id, &name).await?;
             print_json(&serde_json::to_value(detail)?)
         }

@@ -287,6 +287,7 @@ impl AgentInvocationService<'_> {
                 }
                 InvokeAgentTarget::NewSubagent {
                     template,
+                    name,
                     workspace_mode,
                     model_resolution,
                 } => {
@@ -340,6 +341,7 @@ impl AgentInvocationService<'_> {
                             request.authority_class.clone(),
                             workspace_mode.is_worktree(),
                             template,
+                            name,
                             model_resolution,
                         )
                         .await

@@ -6,14 +6,16 @@ use holon::types::{
     AgentPolicyEffect,
 };
 use holon_inbox::{
-    AgentStatus, BindingKind, BindingScope, BindingSpec, BindingStatus, IncomingEvent,
-    IncomingPayload, NotifyPolicy, Receipt, WakeClass,
+    AgentStatus, BindingKind, BindingScope, BindingSpec, BindingStatus, BusinessKeys,
+    IncomingEvent, IncomingPayload, NotifyPolicy, Receipt, WakeClass,
 };
 use reqwest::{Client, Response, StatusCode};
 use serde_json::{json, Value};
 
 const TOKEN: &str = "inbox-test-control-token";
 const CALLER: &str = "x-holon-caller-agent-id";
+const ENTITY: &str = "v1:github:github.com:42:pr:7";
+const OPERATION: &str = "v1:github:github.com:42:pr:7:edited:19";
 
 async fn expect_json(response: Response, status: StatusCode) -> Result<Value> {
     let actual = response.status();
@@ -81,6 +83,11 @@ pub async fn inbox_reads_and_acks_owner_scoped_ledger() -> Result<()> {
                             },
                             IncomingEvent {
                                 external_event_id: Some(&i.to_string()),
+                                business_keys: if i < 2 {
+                                    BusinessKeys::from_plugin(Some(ENTITY), Some(OPERATION))
+                                } else {
+                                    BusinessKeys::default()
+                                },
                                 source: "fixture",
                                 event_name: "test",
                                 subject: None,
@@ -135,6 +142,43 @@ pub async fn inbox_reads_and_acks_owner_scoped_ledger() -> Result<()> {
     assert_eq!(first["entries"][0]["latest"]["wake_class"], "record_only");
     assert_eq!(first["next_after_position"], 1);
     assert_eq!(first["has_more"], true);
+    let lookup = |field: &str, value: &str| get("lookup").query(&[(field, value)]);
+    let first_match = expect_json(
+        lookup("entity_key", ENTITY)
+            .query(&[("limit", 1)])
+            .send()
+            .await?,
+        ok,
+    )
+    .await?;
+    assert_eq!(first_match["entries"][0]["entry"]["entry_id"], ids[0]);
+    assert_eq!(first_match["entries"][0]["entry"]["position"], 1);
+    assert_eq!(first_match["entries"][0]["source"], "fixture");
+    assert_eq!(first_match["entries"][0]["entity_key"], ENTITY);
+    assert_eq!(first_match["entries"][0]["operation_key"], OPERATION);
+    assert!(first_match["entries"][0]["acked_at"].is_null());
+    assert!(first_match["entries"][0].get("payload").is_none());
+    assert_eq!(first_match["next_after_position"], 1);
+    assert_eq!(first_match["has_more"], true);
+    let tail = expect_json(
+        lookup("entity_key", ENTITY)
+            .query(&[("after_position", 1)])
+            .send()
+            .await?,
+        ok,
+    )
+    .await?;
+    assert_eq!(tail["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(tail["entries"][0]["entry"]["entry_id"], ids[1]);
+    assert_eq!(tail["next_after_position"], 2);
+    assert_eq!(tail["has_more"], false);
+    for query in [
+        get("lookup"),
+        lookup("entity_key", ENTITY).query(&[("operation_key", OPERATION)]),
+        lookup("operation_key", "invalid"),
+    ] {
+        assert_eq!(query.send().await?.status(), StatusCode::BAD_REQUEST);
+    }
     let grouped = expect_json(
         get("entries?group_by_key=true&group_key=shared&binding_id=self-binding")
             .send()
@@ -145,6 +189,48 @@ pub async fn inbox_reads_and_acks_owner_scoped_ledger() -> Result<()> {
     assert_eq!(grouped["entries"].as_array().unwrap().len(), 1);
     assert_eq!(grouped["entries"][0]["count"], 2);
     assert_eq!(grouped["entries"][0]["last_position"], 2);
+    let response = get("context?position=2&before=1&after=0")
+        .header(CALLER, "default")
+        .send()
+        .await?;
+    assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+    let window = expect_json(response, ok).await?;
+    assert_eq!(window["anchor_position"], 2);
+    assert_eq!(window["scope"], "same_conversation");
+    assert_eq!(window["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(window["entries"][0]["entry"]["entry_id"], ids[0]);
+    assert_eq!(window["entries"][1]["entry"]["entry_id"], ids[1]);
+    assert_eq!(window["before"], "natural_end");
+    assert_eq!(window["after"], "natural_end");
+    assert_eq!(
+        expect_json(get("context?position=2").send().await?, ok).await?,
+        window
+    );
+    for query in [
+        "position=2&before=51",
+        "position=2&after=-1",
+        "position=2&ack_through=2",
+        "before=0",
+    ] {
+        assert_eq!(
+            get(&format!("context?{query}")).send().await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let denied = get("context?position=2")
+        .header(CALLER, "other")
+        .send()
+        .await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let denied_missing = get("context?position=4")
+        .header(CALLER, "other")
+        .send()
+        .await?;
+    assert_eq!(denied_missing.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        denied.json::<Value>().await?,
+        denied_missing.json::<Value>().await?
+    );
     assert_eq!(expect_json(get("status").send().await?, ok).await?, before);
     assert_eq!(
         get("entries?ack_through=3").send().await?.status(),
@@ -192,6 +278,19 @@ pub async fn inbox_reads_and_acks_owner_scoped_ledger() -> Result<()> {
         expect_json(ack(by_id).send().await?, ok).await?["acked_count"],
         0
     );
+    let as_self = expect_json(
+        lookup("operation_key", OPERATION)
+            .header(CALLER, "default")
+            .send()
+            .await?,
+        ok,
+    )
+    .await?;
+    assert_eq!(as_self["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(as_self["entries"][0]["entry"]["entry_id"], ids[0]);
+    assert!(as_self["entries"][0]["acked_at"].is_string());
+    assert_eq!(as_self["entries"][1]["entry"]["entry_id"], ids[1]);
+    assert!(as_self["entries"][1]["acked_at"].is_null());
 
     // The filter applies only to the next page, not to the ACK prefix.
     let atomic = json!({"through_position": 2, "read_next": {"group_key":"last", "limit":1}});
@@ -220,6 +319,22 @@ pub async fn inbox_reads_and_acks_owner_scoped_ledger() -> Result<()> {
     let status = expect_json(get("status").send().await?, ok).await?;
     assert_eq!(status["retained_floor_position"], 2);
     assert_eq!(status["unread_count"], 1);
+    let expired = expect_json(
+        get("context?position=2").send().await?,
+        StatusCode::NOT_FOUND,
+    )
+    .await?;
+    let absent = expect_json(
+        get("context?position=4").send().await?,
+        StatusCode::NOT_FOUND,
+    )
+    .await?;
+    assert_eq!(expired, absent);
+    assert!(expired.get("retained_floor_position").is_none());
+    let retained = expect_json(get("context?position=3").send().await?, ok).await?;
+    assert_eq!(retained["retained_floor_position"], 2);
+    assert_eq!(retained["before"], "retention_truncated");
+    assert_eq!(retained["after"], "natural_end");
     let gap = expect_json(get("entries?after_position=1").send().await?, conflict).await?;
     assert_eq!(gap["code"], "gap_detected");
     assert_eq!(gap["retained_floor_position"], 2);
@@ -263,6 +378,7 @@ pub async fn inbox_requires_control_auth_and_valid_self_declarations() -> Result
     let root = format!("{base}/api/control/agents/default/inbox");
     let status = format!("{root}/status");
     let ack = format!("{root}/ack");
+    let lookup = format!("{root}/lookup?entity_key={ENTITY}");
     host.mount_inbox().await?;
     assert_eq!(
         client
@@ -277,6 +393,7 @@ pub async fn inbox_requires_control_auth_and_valid_self_declarations() -> Result
         (reqwest::Method::GET, status.clone()),
         (reqwest::Method::GET, format!("{root}/entries")),
         (reqwest::Method::GET, format!("{root}/entries/missing")),
+        (reqwest::Method::GET, lookup.clone()),
         (reqwest::Method::POST, ack.clone()),
     ] {
         let cross = expect_json(
@@ -291,6 +408,10 @@ pub async fn inbox_requires_control_auth_and_valid_self_declarations() -> Result
         .await?;
         assert_eq!(cross["code"], "agent_scope_denied");
     }
+    assert_eq!(
+        client.get(lookup).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
     for value in ["", "default,other"] {
         assert_eq!(
             client

@@ -6,7 +6,8 @@ use crate::http::connectors::{
     ConnectorSyncResponse,
 };
 use crate::http::inbox::{
-    InboxAckRequest, InboxAckResponse, InboxAgentStatus, InboxEntryDetail, InboxReadPage,
+    InboxAckRequest, InboxAckResponse, InboxAgentStatus, InboxBusinessKeyPage, InboxContextWindow,
+    InboxEntryDetail, InboxReadPage,
 };
 use crate::http::{
     AgentDeletionListResponse, AgentDeletionResolveResponse, AgentDeletionResponse,
@@ -484,6 +485,14 @@ fn component_schemas() -> Map<String, Value> {
         ),
         ("InboxReadPage".into(), component_schema::<InboxReadPage>()),
         (
+            "InboxBusinessKeyPage".into(),
+            component_schema::<InboxBusinessKeyPage>(),
+        ),
+        (
+            "InboxContextWindow".into(),
+            component_schema::<InboxContextWindow>(),
+        ),
+        (
             "InboxEntryDetail".into(),
             component_schema::<InboxEntryDetail>(),
         ),
@@ -534,6 +543,14 @@ fn component_schemas() -> Map<String, Value> {
         (
             "InboxMcpSubscriptionStatusResponse".into(),
             component_schema::<crate::http::mcp::InboxMcpSubscriptionStatusResponse>(),
+        ),
+        (
+            "InboxMcpSubscriptionDiagnosticListResponse".into(),
+            component_schema::<crate::http::mcp::InboxMcpSubscriptionDiagnosticListResponse>(),
+        ),
+        (
+            "InboxMcpSubscriptionDiagnosticStatusResponse".into(),
+            component_schema::<crate::http::mcp::InboxMcpSubscriptionDiagnosticStatusResponse>(),
         ),
         (
             "InboxMcpSubscriptionRemoveResponse".into(),
@@ -943,7 +960,6 @@ fn component_schemas() -> Map<String, Value> {
         "TaskStopRequest",
         "CreateWorkItemRequest",
         "CreateAgentRequest",
-        "RenameAgentRequest",
         "AttachWorkspaceRequest",
         "DetachWorkspaceRequest",
         "SetAgentModelRequest",
@@ -967,6 +983,10 @@ fn component_schemas() -> Map<String, Value> {
     ] {
         schemas.insert(name.into(), request_schema.clone());
     }
+    schemas.insert(
+        "RenameAgentRequest".into(),
+        component_schema::<holon_client::wire::RenameAgentRequest>(),
+    );
     schemas.insert("ExitWorkspaceRequest".into(), json!({
         "type": "object",
         "properties": {

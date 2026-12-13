@@ -149,7 +149,8 @@ impl InboxStore {
                     || (binding.spec.status == BindingStatus::Degraded && !receipts.is_empty());
                 if should_activate {
                     page.execute(
-                        "UPDATE inbox_bindings SET status='active',last_error=NULL,updated_at=?2
+                        "UPDATE inbox_bindings SET status='active',last_error=NULL,
+                         mcp_failure_kind=NULL,updated_at=?2
                          WHERE binding_id=?1",
                         params![scope.binding_id, stamp(now)],
                     )?;
@@ -164,7 +165,8 @@ impl InboxStore {
                 match &error {
                     InboxError::Backpressure(limit) => {
                         tx.execute(
-                            "UPDATE inbox_bindings SET status='degraded',last_error=?2,updated_at=?3
+                            "UPDATE inbox_bindings SET status='degraded',last_error=?2,
+                             mcp_failure_kind=NULL,updated_at=?3
                              WHERE binding_id=?1",
                             params![scope.binding_id, backpressure_reason(*limit), stamp(now)],
                         )?;
@@ -187,7 +189,7 @@ impl InboxStore {
                         )?;
                         tx.execute(
                             "UPDATE inbox_bindings SET last_error='external_event_id payload conflict',
-                                  updated_at=?2 WHERE binding_id=?1",
+                                  mcp_failure_kind=NULL,updated_at=?2 WHERE binding_id=?1",
                             params![scope.binding_id, stamp(now)],
                         )?;
                         if quarantined == 0 {
@@ -313,8 +315,8 @@ fn ingest_one(
     conn.execute(
         "INSERT INTO inbox_entries (owner_agent_id,position,entry_id,binding_id,binding_generation,
             external_event_id,source,event_name,subject,group_key,wake_class,summary,payload_size,
-            provenance_json,occurred_at,received_at,wake_filter_suppressed)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            provenance_json,occurred_at,received_at,entity_key,operation_key,wake_filter_suppressed)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
         params![
             owner,
             position,
@@ -332,6 +334,8 @@ fn ingest_one(
             event.provenance.to_string(),
             stamp(event.occurred_at),
             received_at,
+            event.business_keys.entity(),
+            event.business_keys.operation(),
             wake_filter_suppressed,
         ],
     )?;

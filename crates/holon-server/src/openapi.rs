@@ -67,7 +67,7 @@ const ROUTES: &[RouteSpec] = &[
     route_with_response("get", "/agents/{agent_id}/brief-read-state", "briefReadState", "agents", "Brief read state", "Return the authoritative Brief read cursor and exact unread count for one visible public Agent.", None, "BriefReadState", AuthKind::RemoteAccess),
     route_with_response("post", "/agents/{agent_id}/brief-read-cursor", "markBriefRead", "agents", "Mark Briefs read", "Advance one Agent's Brief read cursor monotonically. Requested cursors beyond the committed event head are clamped to that head.", Some("MarkBriefReadRequest"), "MarkBriefReadResult", AuthKind::RemoteAccess),
     route_with_response("get", "/agents/snapshot", "agentsSnapshot", "agents", "Agent roster snapshot", "Authoritative roster snapshot (RFC: observer sync): all-or-nothing membership with per-Agent event windows and latest Brief anchors from one committed read view. Served only while the agents.roster-snapshot.v1 capability is advertised; route registration alone is never sufficient.", None, "AgentRosterSnapshot", AuthKind::RemoteAccess),
-    route_with_response("get", "/agents/{agent_id}/projection-snapshot", "agentProjectionSnapshot", "agents", "Agent projection snapshot", "Per-Agent canonical projection snapshot (RFC: observer sync): compact current state plus revision anchors at one committed consistency boundary. snapshot_through_seq equals the committed per-Agent event head of the same view; clients replay only event_seq greater than it. Served only while the agents.projection-snapshot.v1 capability is advertised; route registration alone is never sufficient.", None, "AgentProjectionSnapshot", AuthKind::RemoteAccess),
+    route_with_response("get", "/agents/{agent_id}/projection-snapshot", "agentProjectionSnapshot", "agents", "Agent projection snapshot", "Per-Agent canonical projection snapshot for an active Agent, including subagents (RFC: observer sync): compact current state plus revision anchors at one committed consistency boundary. snapshot_through_seq equals the committed per-Agent event head of the same view; clients replay only event_seq greater than it. Served only while the agents.projection-snapshot.v1 capability is advertised; route registration alone is never sufficient.", None, "AgentProjectionSnapshot", AuthKind::RemoteAccess),
     route_with_response("get", "/agents/{agent_id}/conversation", "agentConversation", "agents", "Conversation summary snapshot", "Bounded conversation turn summaries, active turns, pending inputs, coverage boundary, and event head from one committed read transaction. Query parameters: limit and opaque before cursor. Served only while agents.conversation-read.v1 is advertised.", None, "ConversationSummaryResponse", AuthKind::RemoteAccess),
     route_with_response("post", "/agents/{agent_id}/conversation/locate", "agentConversationLocate", "agents", "Locate a canonical conversation source", "Resolve exact message or Brief ownership and a bounded bidirectional history window without mutating read markers. Non-conversation and pending sources are explicit.", Some("ConversationLocateRequest"), "ConversationLocateResponse", AuthKind::RemoteAccess),
     event_stream_route("get", "/agents/{agent_id}/conversation/stream", "agentConversationStream", "agents", "Conversation change stream", "Return bounded, coalesced conversation projection batches over Server-Sent Events. Resume with the opaque after query parameter or Last-Event-ID. Only checkpoint events carry an SSE id; clients persist it only after consuming the complete batch. Retention, epoch, schema, and query-version mismatches require a fresh snapshot. Served only while agents.conversation-read.v1 is advertised.", None, AuthKind::RemoteAccess),
@@ -145,10 +145,10 @@ const ROUTES: &[RouteSpec] = &[
     route_with_response("post", "/control/agents/{agent_id}/timers/{timer_id}/resume", "resumeTimer", "control", "Resume timer", "Resume from the frozen delay or the next calendar match, without making up missed triggers. Repeated resumes do not reschedule; terminal timers return a conflict.", Some("CancelTimerRequest"), "TimerRecord", AuthKind::Control),
     route("post", "/control/agents/{agent_id}/create", "createAgent", "control", "Create named agent", "Create a public named agent, optionally from a template.", Some("CreateAgentRequest"), AuthKind::Control),
     route_with_response("get", "/control/agents/tree", "agentTree", "control", "Agent tree", "Return the authenticated operator Agent tree built from canonical lineage.", None, "AgentTreeProjection", AuthKind::Control),
-    route_with_response("get", "/control/agents/{agent_id}/detail", "agentDetail", "control", "Agent detail", "Return the canonical Agent identity, lifecycle, profile, and deletion detail.", None, "AgentDetail", AuthKind::Control),
+    route_with_response("get", "/control/agents/{agent_id}/detail", "agentDetail", "control", "Agent detail", "Return the canonical Agent identity, lifecycle, profile, and deletion detail. Active subagents are addressable by ID even when omitted from the roster.", None, "AgentDetail", AuthKind::Control),
     route_with_response("post", "/control/agents/{agent_id}/repair", "repairAgent", "control", "Repair agent bootstrap", "Retry incomplete post-create bootstrap steps without recreating the agent.", None, "AgentDetail", AuthKind::Control),
     route("post", "/control/agents/{agent_id}/quarantine/retry", "retryConstructorQuarantine", "control", "Retry one agent constructor", "Retry the normal constructor and bootstrap gate for an agent isolated by provider recovery evidence. Requires trusted local or authenticated operator control. Does not repair or bypass evidence.", None, AuthKind::Control),
-    route_with_response("patch", "/control/agents/{agent_id}/name", "renameAgent", "control", "Rename agent", "Update the public display name without changing the technical agent identity or lifecycle target.", Some("RenameAgentRequest"), "AgentDetail", AuthKind::Control),
+    route_with_response("patch", "/control/agents/{agent_id}/name", "renameAgent", "control", "Rename agent", "Update the display name of an active Agent, including a subagent, without changing its ID or incarnation. Display names need not be unique. A declared caller is an audit trace, not an authorization grant.", Some("RenameAgentRequest"), "AgentDetail", AuthKind::Control),
     route_with_response("delete", "/control/agents/{agent_id}", "deleteAgent", "control", "Delete agent", "Fence a public self-owned agent and create or return its durable deletion job.", Some("DeleteAgentRequest"), "AgentDeletionResponse", AuthKind::Control),
     route_with_response("get", "/control/agent-deletions", "listAgentDeletions", "control", "List agent deletions needing attention", "List deletion jobs parked in needs_attention with full diagnostics (deletion_id, agent_id, phase, attempts, failure_kind, last_error) for operator triage. The status filter currently accepts only needs_attention; resolving a job stays on the per-agent resolve endpoint.", None, "AgentDeletionListResponse", AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/delete-status", "agentDeleteStatus", "control", "Agent deletion status", "Return the identity tombstone and current or completed deletion job.", None, "AgentDeletionStatusResponse", AuthKind::Control),
@@ -156,7 +156,9 @@ const ROUTES: &[RouteSpec] = &[
     route("post", "/control/agents/{agent_id}/reset-callback", "resetCallback", "control", "Reset external trigger callback", "Revoke the current external trigger and provision a fresh one with a new token.", None, AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/inbox/status", "getInboxStatus", "control", "Get inbox status", "Returns the watermarks, unread counters, wake hold and binding health for the target agent. Does not start the agent or modify its inbox.", None, "InboxAgentStatus", AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/inbox/entries", "listInboxEntries", "control", "Read inbox entries", "Reads a bounded page of entry metadata without acknowledging entries. Grouping applies within the page only.", None, "InboxReadPage", AuthKind::Control),
+    route_with_response("get", "/control/agents/{agent_id}/inbox/context", "getInboxContext", "control", "Read an anchored inbox context window", "Reads the anchor and nearest preceding and following entries in the same recorded conversation, in ascending position order. This does not acknowledge entries. A missing or expired anchor returns 404.", None, "InboxContextWindow", AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/inbox/entries/{entry_id}", "getInboxEntry", "control", "Get inbox entry", "Reads an entry owned by the target agent. If present, the payload has exactly one of payload_json, payload_text or payload_base64. Returns 404 for an unknown or foreign entry ID.", None, "InboxEntryDetail", AuthKind::Control),
+    route_with_response("get", "/control/agents/{agent_id}/inbox/lookup", "lookupInboxBusinessKey", "control", "Look up inbox deliveries by business key", "Requires exactly one of entity_key and operation_key. Returns read-only metadata in ascending position order, including acknowledged deliveries. A miss does not establish that an operation was never processed.", None, "InboxBusinessKeyPage", AuthKind::Control),
     route_with_response("post", "/control/agents/{agent_id}/inbox/ack", "ackInboxEntries", "control", "Acknowledge inbox entries", "Idempotently acknowledges explicit entry IDs or the unfiltered prefix through a position. In prefix mode, read_next optionally reads a page in the same transaction. The page cursor defaults to through_position; its filters never restrict the acknowledgement.", Some("InboxAckRequest"), "InboxAckResponse", AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/inbox/webhooks", "listInboxWebhooks", "control", "List inbox webhooks", "Sanitized listing of the target agent's dedicated inbox webhook bindings: binding IDs, names, status, generation, window policy, token fingerprints, and health. Never returns tokens or webhook URLs.", None, "InboxWebhookListResponse", AuthKind::Control),
     route_with_response("post", "/control/agents/{agent_id}/inbox/webhooks/ensure", "ensureInboxWebhook", "control", "Ensure inbox webhook", "Idempotently create or update a named inbox webhook binding and return its capability webhook_url. A previously revoked binding is reactivated with a generation bump and a fresh token. The response contains the sensitive webhook_url and uses Cache-Control: no-store.", Some("InboxWebhookEnsureRequest"), "InboxWebhookEnsureResponse", AuthKind::Control),
@@ -774,9 +776,22 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
             json!({"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}}),
         ]);
     }
+    if spec.operation_id == "lookupInboxBusinessKey" {
+        parameters.extend([
+            json!({"name": "entity_key", "in": "query", "schema": {"type": "string", "maxLength": 512}}),
+            json!({"name": "operation_key", "in": "query", "schema": {"type": "string", "maxLength": 512}}),
+            json!({"name": "after_position", "in": "query", "description": "Exclusive position. Defaults to the current retained floor.", "schema": {"type": "integer", "minimum": 0}}),
+            json!({"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}}),
+        ]);
+    }
     if matches!(
         spec.operation_id,
-        "getInboxStatus" | "listInboxEntries" | "getInboxEntry" | "ackInboxEntries"
+        "getInboxStatus"
+            | "listInboxEntries"
+            | "getInboxEntry"
+            | "getInboxContext"
+            | "ackInboxEntries"
+            | "lookupInboxBusinessKey"
     ) {
         parameters.push(json!({
             "name": "x-holon-caller-agent-id",
@@ -785,12 +800,32 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
             "schema": {"type": "string", "minLength": 1}
         }));
     }
+    if spec.operation_id == "getInboxContext" {
+        parameters.extend([
+            json!({"name":"position","in":"query","required":true,"description":"Exact delivery position of the anchor in the target inbox.","schema":{"type":"integer","minimum":0}}),
+            json!({"name":"before","in":"query","description":"Maximum number of matching entries preceding the anchor.","schema":{"type":"integer","minimum":0,"maximum":50,"default":10}}),
+            json!({"name":"after","in":"query","description":"Maximum number of matching entries following the anchor.","schema":{"type":"integer","minimum":0,"maximum":50,"default":10}}),
+        ]);
+    }
     if spec.operation_id == "listExternalTriggers" {
         parameters.extend([
             json!({"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}}),
             json!({"name": "cursor", "in": "query", "schema": {"type": "string"}}),
             json!({"name": "fingerprint", "in": "query", "schema": {"type": "string", "pattern": "^[0-9a-f]{16}$"}}),
         ]);
+    }
+    let diagnostic_response = match spec.operation_id {
+        "listInboxSubscriptions" => Some("InboxMcpSubscriptionDiagnosticListResponse"),
+        "getInboxSubscriptionStatus" => Some("InboxMcpSubscriptionDiagnosticStatusResponse"),
+        _ => None,
+    };
+    if diagnostic_response.is_some() {
+        parameters.push(json!({
+            "name": "view",
+            "in": "query",
+            "description": "Use diagnosis for read-only health evidence and recovery guidance without subscription arguments, checkpoint tokens, or worker error messages. Omit for the original subscription representation.",
+            "schema": {"type": "string", "enum": ["diagnosis"]}
+        }));
     }
     let mut op = json!({
         "operationId": spec.operation_id,
@@ -800,6 +835,12 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
         "parameters": parameters,
         "responses": responses(spec.response_kind, spec.response_schema),
     });
+    if let Some(schema) = diagnostic_response {
+        let response = &mut op["responses"]["200"]["content"]["application/json"]["schema"];
+        *response = json!({
+            "anyOf": [response.take(), {"$ref": format!("#/components/schemas/{schema}")}]
+        });
+    }
     if let Some(schema) = spec.request_schema {
         op["requestBody"] = json!({
             "required": spec.operation_id != "revokeExternalTrigger",
@@ -810,12 +851,21 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
             }
         });
     }
-    if matches!(spec.operation_id, "ensureExternalTrigger" | "getInboxEntry") {
+    if matches!(
+        spec.operation_id,
+        "ensureExternalTrigger" | "getInboxEntry" | "getInboxContext"
+    ) {
         op["responses"]["200"]["headers"]["Cache-Control"] =
             json!({"required": true, "schema": {"type": "string", "const": "no-store"}});
     }
+    if spec.operation_id == "getInboxContext" {
+        op["responses"]["404"] = json!({
+            "description": "No retained entry at this position in the authorized inbox.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}}
+        });
+    }
     let inbox_conflict = match spec.operation_id {
-        "listInboxEntries" => Some("gap_detected (includes retained_floor_position): the cursor is below the retained floor."),
+        "listInboxEntries" | "lookupInboxBusinessKey" => Some("gap_detected (includes retained_floor_position): the cursor is below the retained floor."),
         "ackInboxEntries" => Some("position_beyond_head (includes head_position), or gap_detected (includes retained_floor_position) if read_next starts below the retained floor. No entries are acknowledged on conflict."),
         _ => None,
     };

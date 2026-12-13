@@ -89,8 +89,38 @@ impl InboxStore {
         last_error: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<InboxBinding> {
+        self.set_binding_health_with_evidence(scope, status, last_error, None, now)
+    }
+
+    pub fn set_mcp_subscription_failure(
+        &mut self,
+        scope: BindingScope<'_>,
+        last_error: &str,
+        evidence: Option<McpSubscriptionFailureKind>,
+        now: DateTime<Utc>,
+    ) -> Result<InboxBinding> {
+        self.set_binding_health_with_evidence(
+            scope,
+            BindingStatus::Degraded,
+            Some(last_error),
+            evidence,
+            now,
+        )
+    }
+
+    fn set_binding_health_with_evidence(
+        &mut self,
+        scope: BindingScope<'_>,
+        status: BindingStatus,
+        last_error: Option<&str>,
+        evidence: Option<McpSubscriptionFailureKind>,
+        now: DateTime<Utc>,
+    ) -> Result<InboxBinding> {
         let tx = self.write()?;
         let old = scoped_binding(&tx, scope)?;
+        if evidence.is_some() && old.spec.kind != BindingKind::McpSubscription {
+            return Err(InboxError::ScopeMismatch);
+        }
         if old.spec.status != status
             && (old.spec.status == BindingStatus::Revoked || status == BindingStatus::Revoked)
         {
@@ -99,9 +129,15 @@ impl InboxStore {
             ));
         }
         tx.execute(
-            "UPDATE inbox_bindings SET status=?2,last_error=?3,updated_at=?4
+            "UPDATE inbox_bindings SET status=?2,last_error=?3,updated_at=?4,mcp_failure_kind=?5
              WHERE binding_id=?1",
-            params![scope.binding_id, status.sql(), last_error, stamp(now)],
+            params![
+                scope.binding_id,
+                status.sql(),
+                last_error,
+                stamp(now),
+                evidence.map(McpSubscriptionFailureKind::sql)
+            ],
         )?;
         finish_binding(tx, scope.binding_id)
     }
@@ -123,7 +159,9 @@ impl InboxStore {
         }
         tx.execute(
             "UPDATE inbox_bindings SET status=?2,
-             last_error=CASE WHEN ?2='active' THEN NULL ELSE last_error END,updated_at=?3
+             last_error=CASE WHEN ?2='active' THEN NULL ELSE last_error END,
+             mcp_failure_kind=CASE WHEN ?2='degraded' THEN mcp_failure_kind ELSE NULL END,
+             updated_at=?3
              WHERE binding_id=?1",
             params![scope.binding_id, status.sql(), stamp(now)],
         )?;
@@ -146,7 +184,8 @@ impl InboxStore {
         let now = stamp(now);
         tx.execute(
             "UPDATE inbox_bindings SET generation=generation+1,status=?2,
-             remote_checkpoint=NULL,gap_detected=0,last_error=NULL,updated_at=?3 WHERE binding_id=?1",
+             remote_checkpoint=NULL,gap_detected=0,last_error=NULL,mcp_failure_kind=NULL,
+             updated_at=?3 WHERE binding_id=?1",
             params![scope.binding_id, status.sql(), now],
         )?;
         tx.execute(

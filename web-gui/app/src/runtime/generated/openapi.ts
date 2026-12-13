@@ -430,7 +430,7 @@ export interface paths {
         };
         /**
          * Agent projection snapshot
-         * @description Per-Agent canonical projection snapshot (RFC: observer sync): compact current state plus revision anchors at one committed consistency boundary. snapshot_through_seq equals the committed per-Agent event head of the same view; clients replay only event_seq greater than it. Served only while the agents.projection-snapshot.v1 capability is advertised; route registration alone is never sufficient.
+         * @description Per-Agent canonical projection snapshot for an active Agent, including subagents (RFC: observer sync): compact current state plus revision anchors at one committed consistency boundary. snapshot_through_seq equals the committed per-Agent event head of the same view; clients replay only event_seq greater than it. Served only while the agents.projection-snapshot.v1 capability is advertised; route registration alone is never sufficient.
          */
         get: operations["agentProjectionSnapshot"];
         put?: never;
@@ -1474,7 +1474,7 @@ export interface paths {
         };
         /**
          * Agent detail
-         * @description Return the canonical Agent identity, lifecycle, profile, and deletion detail.
+         * @description Return the canonical Agent identity, lifecycle, profile, and deletion detail. Active subagents are addressable by ID even when omitted from the roster.
          */
         get: operations["agentDetail"];
         put?: never;
@@ -1585,6 +1585,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/agents/{agent_id}/inbox/context": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read an anchored inbox context window
+         * @description Reads the anchor and nearest preceding and following entries in the same recorded conversation, in ascending position order. This does not acknowledge entries. A missing or expired anchor returns 404.
+         */
+        get: operations["getInboxContext"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/agents/{agent_id}/inbox/entries": {
         parameters: {
             query?: never;
@@ -1617,6 +1637,26 @@ export interface paths {
          * @description Reads an entry owned by the target agent. If present, the payload has exactly one of payload_json, payload_text or payload_base64. Returns 404 for an unknown or foreign entry ID.
          */
         get: operations["getInboxEntry"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/inbox/lookup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Look up inbox deliveries by business key
+         * @description Requires exactly one of entity_key and operation_key. Returns read-only metadata in ascending position order, including acknowledged deliveries. A miss does not establish that an operation was never processed.
+         */
+        get: operations["lookupInboxBusinessKey"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1828,7 +1868,7 @@ export interface paths {
         head?: never;
         /**
          * Rename agent
-         * @description Update the public display name without changing the technical agent identity or lifecycle target.
+         * @description Update the display name of an active Agent, including a subagent, without changing its ID or incarnation. Display names need not be unique. A declared caller is an audit trace, not an authorization grant.
          */
         patch: operations["renameAgent"];
         trace?: never;
@@ -3865,9 +3905,7 @@ export interface components {
             identity: {
                 agent_id: string;
                 /**
-                 * @description True when this identity satisfies the backend rename guard (public
-                 *      and self-owned). UI surfaces use this to
-                 *      show the rename entry point; the rename endpoint stays authoritative.
+                 * @description True for an active Agent. The rename endpoint still checks control authorization.
                  * @default false
                  */
                 can_rename: boolean;
@@ -3956,9 +3994,7 @@ export interface components {
             identity: {
                 agent_id: string;
                 /**
-                 * @description True when this identity satisfies the backend rename guard (public
-                 *      and self-owned). UI surfaces use this to
-                 *      show the rename entry point; the rename endpoint stays authoritative.
+                 * @description True for an active Agent. The rename endpoint still checks control authorization.
                  * @default false
                  */
                 can_rename: boolean;
@@ -4041,9 +4077,7 @@ export interface components {
             identity: {
                 agent_id: string;
                 /**
-                 * @description True when this identity satisfies the backend rename guard (public
-                 *      and self-owned). UI surfaces use this to
-                 *      show the rename entry point; the rename endpoint stays authoritative.
+                 * @description True for an active Agent. The rename endpoint still checks control authorization.
                  * @default false
                  */
                 can_rename: boolean;
@@ -4370,9 +4404,7 @@ export interface components {
             identity: {
                 agent_id: string;
                 /**
-                 * @description True when this identity satisfies the backend rename guard (public
-                 *      and self-owned). UI surfaces use this to
-                 *      show the rename entry point; the rename endpoint stays authoritative.
+                 * @description True for an active Agent. The rename endpoint still checks control authorization.
                  * @default false
                  */
                 can_rename: boolean;
@@ -4422,9 +4454,7 @@ export interface components {
         AgentIdentityView: {
             agent_id: string;
             /**
-             * @description True when this identity satisfies the backend rename guard (public
-             *      and self-owned). UI surfaces use this to
-             *      show the rename entry point; the rename endpoint stays authoritative.
+             * @description True for an active Agent. The rename endpoint still checks control authorization.
              * @default false
              */
             can_rename: boolean;
@@ -4595,9 +4625,7 @@ export interface components {
                     identity: {
                         agent_id: string;
                         /**
-                         * @description True when this identity satisfies the backend rename guard (public
-                         *      and self-owned). UI surfaces use this to
-                         *      show the rename entry point; the rename endpoint stays authoritative.
+                         * @description True for an active Agent. The rename endpoint still checks control authorization.
                          * @default false
                          */
                         can_rename: boolean;
@@ -4854,9 +4882,7 @@ export interface components {
                 identity: {
                     agent_id: string;
                     /**
-                     * @description True when this identity satisfies the backend rename guard (public
-                     *      and self-owned). UI surfaces use this to
-                     *      show the rename entry point; the rename endpoint stays authoritative.
+                     * @description True for an active Agent. The rename endpoint still checks control authorization.
                      * @default false
                      */
                     can_rename: boolean;
@@ -5196,9 +5222,7 @@ export interface components {
                 identity: {
                     agent_id: string;
                     /**
-                     * @description True when this identity satisfies the backend rename guard (public
-                     *      and self-owned). UI surfaces use this to
-                     *      show the rename entry point; the rename endpoint stays authoritative.
+                     * @description True for an active Agent. The rename endpoint still checks control authorization.
                      * @default false
                      */
                     can_rename: boolean;
@@ -5429,9 +5453,7 @@ export interface components {
                     identity: {
                         agent_id: string;
                         /**
-                         * @description True when this identity satisfies the backend rename guard (public
-                         *      and self-owned). UI surfaces use this to
-                         *      show the rename entry point; the rename endpoint stays authoritative.
+                         * @description True for an active Agent. The rename endpoint still checks control authorization.
                          * @default false
                          */
                         can_rename: boolean;
@@ -7708,6 +7730,7 @@ export interface components {
                         /** Format: uint64 */
                         binding_generation: number;
                         binding_id: string;
+                        entity_key?: string | null;
                         entry: {
                             entry_id: string;
                             /** Format: uint64 */
@@ -7718,6 +7741,7 @@ export interface components {
                         group_key?: string | null;
                         /** Format: date-time */
                         occurred_at: string;
+                        operation_key?: string | null;
                         owner_agent_id: string;
                         /** Format: uint64 */
                         payload_size: number;
@@ -7778,14 +7802,15 @@ export interface components {
             /** Format: date-time */
             wake_window_started_at?: string | null;
         };
-        /** InboxEntryDetail */
-        InboxEntryDetail: {
-            metadata: {
+        /** BusinessKeyPage */
+        InboxBusinessKeyPage: {
+            entries: {
                 /** Format: date-time */
                 acked_at?: string | null;
                 /** Format: uint64 */
                 binding_generation: number;
                 binding_id: string;
+                entity_key?: string | null;
                 entry: {
                     entry_id: string;
                     /** Format: uint64 */
@@ -7796,6 +7821,94 @@ export interface components {
                 group_key?: string | null;
                 /** Format: date-time */
                 occurred_at: string;
+                operation_key?: string | null;
+                owner_agent_id: string;
+                /** Format: uint64 */
+                payload_size: number;
+                provenance: unknown;
+                /** Format: date-time */
+                received_at: string;
+                source: string;
+                subject?: string | null;
+                summary: string;
+                /** @enum {string} */
+                wake_class: "immediate" | "windowed" | "record_only";
+            }[];
+            has_more: boolean;
+            /** Format: uint64 */
+            next_after_position: number;
+            /**
+             * Format: uint64
+             * @description Earlier deliveries can have been pruned; a miss is not durable proof
+             *      that an event was never delivered or processed.
+             */
+            retained_floor_position: number;
+        };
+        /** ContextWindow */
+        InboxContextWindow: {
+            after: "more" | "natural_end" | "retention_truncated" | "uncertain";
+            /** Format: uint64 */
+            anchor_position: number;
+            before: "more" | "natural_end" | "retention_truncated" | "uncertain";
+            /** @description Entry metadata in ascending position order, including the anchor once. */
+            entries: {
+                /** Format: date-time */
+                acked_at?: string | null;
+                /** Format: uint64 */
+                binding_generation: number;
+                binding_id: string;
+                entity_key?: string | null;
+                entry: {
+                    entry_id: string;
+                    /** Format: uint64 */
+                    position: number;
+                };
+                event_name: string;
+                external_event_id?: string | null;
+                group_key?: string | null;
+                /** Format: date-time */
+                occurred_at: string;
+                operation_key?: string | null;
+                owner_agent_id: string;
+                /** Format: uint64 */
+                payload_size: number;
+                provenance: unknown;
+                /** Format: date-time */
+                received_at: string;
+                source: string;
+                subject?: string | null;
+                summary: string;
+                /** @enum {string} */
+                wake_class: "immediate" | "windowed" | "record_only";
+            }[];
+            /**
+             * Format: uint64
+             * @description Highest position pruned for this owner, or zero. Applies even when `before` is `more`.
+             */
+            retained_floor_position: number;
+            /** @enum {string} */
+            scope: "same_conversation" | "anchor_only_no_reliable_key";
+        };
+        /** InboxEntryDetail */
+        InboxEntryDetail: {
+            metadata: {
+                /** Format: date-time */
+                acked_at?: string | null;
+                /** Format: uint64 */
+                binding_generation: number;
+                binding_id: string;
+                entity_key?: string | null;
+                entry: {
+                    entry_id: string;
+                    /** Format: uint64 */
+                    position: number;
+                };
+                event_name: string;
+                external_event_id?: string | null;
+                group_key?: string | null;
+                /** Format: date-time */
+                occurred_at: string;
+                operation_key?: string | null;
                 owner_agent_id: string;
                 /** Format: uint64 */
                 payload_size: number;
@@ -7836,6 +7949,49 @@ export interface components {
             start_position: number;
             /** @enum {string} */
             status: "opening" | "active" | "paused" | "revoked" | "degraded";
+        };
+        /** InboxMcpSubscriptionDiagnosticListResponse */
+        InboxMcpSubscriptionDiagnosticListResponse: {
+            agent_id: string;
+            items: {
+                binding_id: string;
+                diagnosis: {
+                    /** @enum {string} */
+                    automatic_recovery: "not_needed" | "possible" | "not_possible" | "unknown";
+                    next_step: string;
+                    /** @enum {string} */
+                    reason_code: "healthy" | "opening" | "invalid_configuration" | "missing_reference" | "credentials_unavailable" | "temporary_network_failure" | "upstream_conflict" | "unknown";
+                    rebuild_guidance?: string | null;
+                };
+                gap_detected: boolean;
+                /** Format: uint64 */
+                generation: number;
+                has_checkpoint: boolean;
+                /** @enum {string} */
+                status: "opening" | "active" | "paused" | "revoked" | "degraded";
+            }[];
+            ok: boolean;
+        };
+        /** InboxMcpSubscriptionDiagnosticStatusResponse */
+        InboxMcpSubscriptionDiagnosticStatusResponse: {
+            ok: boolean;
+            subscription: {
+                binding_id: string;
+                diagnosis: {
+                    /** @enum {string} */
+                    automatic_recovery: "not_needed" | "possible" | "not_possible" | "unknown";
+                    next_step: string;
+                    /** @enum {string} */
+                    reason_code: "healthy" | "opening" | "invalid_configuration" | "missing_reference" | "credentials_unavailable" | "temporary_network_failure" | "upstream_conflict" | "unknown";
+                    rebuild_guidance?: string | null;
+                };
+                gap_detected: boolean;
+                /** Format: uint64 */
+                generation: number;
+                has_checkpoint: boolean;
+                /** @enum {string} */
+                status: "opening" | "active" | "paused" | "revoked" | "degraded";
+            };
         };
         /** InboxMcpSubscriptionListResponse */
         InboxMcpSubscriptionListResponse: {
@@ -7993,6 +8149,7 @@ export interface components {
                     /** Format: uint64 */
                     binding_generation: number;
                     binding_id: string;
+                    entity_key?: string | null;
                     entry: {
                         entry_id: string;
                         /** Format: uint64 */
@@ -8003,6 +8160,7 @@ export interface components {
                     group_key?: string | null;
                     /** Format: date-time */
                     occurred_at: string;
+                    operation_key?: string | null;
                     owner_agent_id: string;
                     /** Format: uint64 */
                     payload_size: number;
@@ -9552,9 +9710,10 @@ export interface components {
         RemoveTemplateRequest: {
             [key: string]: unknown;
         };
-        /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
+        /** RenameAgentRequest */
         RenameAgentRequest: {
-            [key: string]: unknown;
+            /** @description Display name: after trimming, 1–64 Unicode scalar values and no control characters. */
+            name: string;
         };
         /** RepairWorkspaceRequest */
         RepairWorkspaceRequest: {
@@ -15065,6 +15224,67 @@ export interface operations {
             };
         };
     };
+    getInboxContext: {
+        parameters: {
+            query: {
+                /** @description Exact delivery position of the anchor in the target inbox. */
+                position: number;
+                /** @description Maximum number of matching entries preceding the anchor. */
+                before?: number;
+                /** @description Maximum number of matching entries following the anchor. */
+                after?: number;
+            };
+            header?: {
+                /** @description Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxContextWindow"];
+                };
+            };
+            /** @description No retained entry at this position in the authorized inbox. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     listInboxEntries: {
         parameters: {
             query?: {
@@ -15170,6 +15390,65 @@ export interface operations {
             };
         };
     };
+    lookupInboxBusinessKey: {
+        parameters: {
+            query?: {
+                entity_key?: string;
+                operation_key?: string;
+                /** @description Exclusive position. Defaults to the current retained floor. */
+                after_position?: number;
+                limit?: number;
+            };
+            header?: {
+                /** @description Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxBusinessKeyPage"];
+                };
+            };
+            /** @description gap_detected (includes retained_floor_position): the cursor is below the retained floor. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     getInboxStatus: {
         parameters: {
             query?: never;
@@ -15216,7 +15495,10 @@ export interface operations {
     };
     listInboxSubscriptions: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Use diagnosis for read-only health evidence and recovery guidance without subscription arguments, checkpoint tokens, or worker error messages. Omit for the original subscription representation. */
+                view?: "diagnosis";
+            };
             header?: never;
             path: {
                 /** @description Agent id. */
@@ -15232,7 +15514,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["InboxMcpSubscriptionListResponse"];
+                    "application/json": components["schemas"]["InboxMcpSubscriptionListResponse"] | components["schemas"]["InboxMcpSubscriptionDiagnosticListResponse"];
                 };
             };
             /** @description Client error JSON response. */
@@ -15302,7 +15584,10 @@ export interface operations {
     };
     getInboxSubscriptionStatus: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Use diagnosis for read-only health evidence and recovery guidance without subscription arguments, checkpoint tokens, or worker error messages. Omit for the original subscription representation. */
+                view?: "diagnosis";
+            };
             header?: never;
             path: {
                 /** @description Agent id. */
@@ -15320,7 +15605,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["InboxMcpSubscriptionStatusResponse"];
+                    "application/json": components["schemas"]["InboxMcpSubscriptionStatusResponse"] | components["schemas"]["InboxMcpSubscriptionDiagnosticStatusResponse"];
                 };
             };
             /** @description Client error JSON response. */

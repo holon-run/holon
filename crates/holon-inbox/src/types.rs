@@ -141,6 +141,50 @@ sql_enum!(BindingStatus {
     Degraded => "degraded",
 });
 sql_enum!(NotifyPolicy { Coalesced => "coalesced", Quiet => "quiet" });
+
+/// Typed worker evidence for the current degraded generation. Old or
+/// unclassified failures have no evidence; `last_error` is not a fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpSubscriptionFailureKind {
+    InvalidConfiguration,
+    CredentialsUnavailable,
+    TemporaryNetworkFailure,
+    UpstreamConflict,
+}
+
+impl McpSubscriptionFailureKind {
+    pub(crate) fn sql(self) -> &'static str {
+        match self {
+            Self::InvalidConfiguration => "invalid_configuration",
+            Self::CredentialsUnavailable => "credentials_unavailable",
+            Self::TemporaryNetworkFailure => "temporary_network_failure",
+            Self::UpstreamConflict => "upstream_conflict",
+        }
+    }
+
+    pub(crate) fn from_sql(value: &str) -> Option<Self> {
+        match value {
+            "invalid_configuration" => Some(Self::InvalidConfiguration),
+            "credentials_unavailable" => Some(Self::CredentialsUnavailable),
+            "temporary_network_failure" => Some(Self::TemporaryNetworkFailure),
+            "upstream_conflict" => Some(Self::UpstreamConflict),
+            _ => None,
+        }
+    }
+}
+
+/// Internal owner-scoped read projection. Config parsing is left to the
+/// diagnostic caller so an invalid config cannot abort the rest of the list.
+pub struct McpSubscriptionDiagnosticRow {
+    pub binding_id: String,
+    pub generation: u64,
+    pub status: BindingStatus,
+    pub config_json: Option<String>,
+    pub has_checkpoint: bool,
+    pub gap_detected: bool,
+    pub failure_kind: Option<McpSubscriptionFailureKind>,
+}
+
 sql_enum!(WakeClass {
     Immediate => "immediate",
     Windowed => "windowed",
@@ -260,6 +304,7 @@ pub struct BindingScope<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct IncomingEvent<'a> {
     pub external_event_id: Option<&'a str>,
+    pub business_keys: crate::BusinessKeys<'a>,
     pub source: &'a str,
     pub event_name: &'a str,
     pub subject: Option<&'a str>,
@@ -306,6 +351,10 @@ pub struct InboxEntry {
     pub binding_id: String,
     pub binding_generation: u64,
     pub external_event_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entity_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_key: Option<String>,
     pub source: String,
     pub event_name: String,
     pub subject: Option<String>,
@@ -359,6 +408,54 @@ pub struct ReadPage {
     pub last_position: Option<u64>,
     pub next_after_position: u64,
     pub has_more: bool,
+}
+
+pub const DEFAULT_CONTEXT_LIMIT: u64 = 10;
+pub const MAX_CONTEXT_LIMIT: u64 = 50;
+
+/// MCP ingress historically caps these keys; a key at that cap may be a prefix.
+pub const MCP_GROUP_KEY_MAX_CHARS: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextBoundary {
+    /// There is another matching retained entry beyond this side of the window.
+    More,
+    /// The end of the recorded scope, not necessarily of the upstream conversation.
+    NaturalEnd,
+    /// A pruned owner prefix was reached. It may or may not have contained matches.
+    RetentionTruncated,
+    /// The key or binding history does not support a completeness claim.
+    Uncertain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextScope {
+    SameConversation,
+    AnchorOnlyNoReliableKey,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContextWindow {
+    pub anchor_position: u64,
+    pub scope: ContextScope,
+    /// Entry metadata in ascending position order, including the anchor once.
+    pub entries: Vec<InboxEntry>,
+    pub before: ContextBoundary,
+    pub after: ContextBoundary,
+    /// Highest position pruned for this owner, or zero. Applies even when `before` is `more`.
+    pub retained_floor_position: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BusinessKeyPage {
+    pub entries: Vec<InboxEntry>,
+    pub next_after_position: u64,
+    pub has_more: bool,
+    /// Earlier deliveries can have been pruned; a miss is not durable proof
+    /// that an event was never delivered or processed.
+    pub retained_floor_position: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]

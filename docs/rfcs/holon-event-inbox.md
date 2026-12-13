@@ -499,11 +499,12 @@ wake path. None of these transitions acknowledges the entries.
 
 ### 1. `holon inbox` CLI Surface
 
-These commands return machine-readable JSON and enforce fail-closed
-`HOLON_CALLER_*` validation: an agent subprocess may access
-**only** its own inbox (`owner_agent_id == caller_agent_id`). Reading and
-acknowledging one's own inbox does not require the `ExternalTrigger`
-capability. Operators may pass `--agent <id>` (defaulting to `default_agent_id`).
+These commands return machine-readable JSON and follow the
+[peer control-plane contract](./agent-control-plane-model.md#peer-control-plane-access).
+`--agent <id>` selects the inbox owner. If omitted, use the declared agent
+in agent mode or `default_agent_id` in operator mode. Reject malformed
+`HOLON_CALLER_*` context. Reading and acknowledging the selected inbox
+does not require the `ExternalTrigger` capability.
 
 - `holon inbox status [--agent <id>]`
   Returns `head_position`, `retained_floor_position`, `unread_count`,
@@ -519,6 +520,14 @@ capability. Operators may pass `--agent <id>` (defaulting to `default_agent_id`)
     Unless `--after` is explicit, that page starts after `prev_pos`.
   - Detail mode (`<entry_id>`): loads `inbox_payloads` by primary key and
     returns the full bounded payload and provenance for one owner-scoped entry.
+- `holon inbox context <position> [--agent <id>] [--before <n>] [--after <n>]`
+  - Reads the anchor once and up to the nearest `n` matching deliveries on each
+    side, ordered by position. The independent limits default to 10 and accept
+    0–50. The window contains metadata (including retained ACKed entries), not
+    payloads. It does not ACK, advance a checkpoint, or schedule a wake.
+  - A recorded conversation is scoped to the owner, binding ID and generation,
+    source label, and exact group key. Missing or blank keys and MCP keys that
+    may be truncated yield only the anchor (`anchor_only_no_reliable_key`).
 - `holon inbox ack (--id <entry_id>... | --through <pos>) [--agent <id>]`
   - `--id`: idempotently sets `acked_at` on explicit owner-scoped entry IDs and
     decrements `unread_count` / `unread_bytes`.
@@ -534,13 +543,39 @@ capability. Operators may pass `--agent <id>` (defaulting to `default_agent_id`)
   accept `--receive-filter <JSON>` and `--wake-filter <JSON>`.
 
 B2 serves `GET inbox/status`, `GET inbox/entries`, `GET inbox/entries/{entry_id}`
-and `POST inbox/ack` under `/api/control/agents/{agent_id}/`. A declared
-`x-holon-caller-agent-id` narrows standard control authentication to that
-agent's inbox. GET does not acknowledge entries. The detail payload exposes
+and `POST inbox/ack` under `/api/control/agents/{agent_id}/`. The context window
+uses `GET inbox/context?position=<position>&before=<n>&after=<n>`. The path
+selects the owner for every query and ACK. `x-holon-caller-agent-id` records
+the declared source without changing admission or owner scope.
+GET does not acknowledge entries. The detail payload exposes
 one of `payload_json`, `payload_text`, or `payload_base64`; the ACK endpoint
 can return a page from the same transaction. The ledger lives in the runtime
 state directory as `inbox.db`, independently of the runtime database. Live
 callback intake, wake dispatch, and deletion cleanup remain B3 work.
+
+For example, the following read the same window around delivery 42:
+
+```shell
+holon inbox context 42 --agent demo --before 0 --after 2
+```
+
+```http
+GET /api/control/agents/demo/inbox/context?position=42&before=0&after=2
+```
+
+The HTTP request uses normal control authentication and the caller header in
+agent mode. In a fixture with matching positions 39, 42, 44 and no pruned
+prefix, both return anchor 42 and entries `[42, 44]`. The `before` boundary is
+`more` (39 is retained, even though the limit is zero) and `after` is
+`natural_end` (no later matching recorded delivery in this snapshot). A
+positive `retained_floor_position` proves that the owner inbox lost an older
+prefix; if no additional retained match is found before the window, that side
+is `retention_truncated`. This does **not** prove that the pruned prefix
+contained any matches. No reliable key, a recorded source gap, or an older
+binding generation without current history evidence makes an otherwise
+unproven boundary `uncertain`. No boundary promises upstream completeness or
+rules out future delivery. Expired and unknown anchors both return 404 without
+the floor or a substitute anchor.
 
 ### 2. Dedicated Inbox Webhook Ingress & Legacy Coexistence (`#4779` / `#4772`)
 
@@ -587,8 +622,8 @@ entirely by `inbox.db`:
   - `holon inbox webhook [--agent <id>] revoke [--name default]`
     (`POST /api/control/agents/{agent_id}/inbox/webhooks/revoke`): revokes the
     binding and bumps generation so further deliveries fail immediately.
-  - Ambient `x-holon-caller-agent-id` / `HOLON_CALLER_*` enforces `self`-only
-    scope AND checks `allows_external_trigger_capability()` (fail closed).
+  - Enforce the selected owner's `ExternalTrigger` capability for webhook
+    management independently of any caller declaration.
 
 ### 3. Tier 2 MCP Event Plugin Wire Boundary (`SEP-3415`)
 
@@ -605,6 +640,45 @@ When structured subscriptions are enabled in Phase 2:
   the initial `poll` checkpoint commits, `stream` confirms active, or signed
   `webhook` challenge verification succeeds on a dedicated MCP Events webhook
   route (separate from `/api/callbacks/wake/{token}`).
+
+#### Business identity and delivery identity
+
+The authenticated event plugin can supply optional `entityKey` and
+`operationKey` beside `eventId`. An entity key identifies the object:
+`v1:<provider>:<instance>:<scope>:<kind>:<id>`. An operation key identifies one
+change to that object and appends `:<action>:<revision>` to its exact entity
+key. Each key is at most 512 encoded bytes. Encode UTF-8 bytes outside ASCII
+letters, digits and `-._~` using uppercase `%HH`. Neither key may contain
+credentials. Unknown versions, noncanonical encoding and overlong keys are
+treated as absent. An operation requires a valid, matching entity. Never infer
+a key from the payload text, arrival time, delivery ID or subscription.
+
+The plugin is responsible for a trustworthy source mapping. For example,
+`v1:github:github.com:42:pr:7:opened:1` can identify the initial opening of PR 7
+from either a webhook or a compensating poll. `42` is the immutable repository
+ID. An edit without a reliable revision can carry an entity key only. Neither
+key grants access. The delivery fence `(binding_id, binding_generation,
+external_event_id)` still controls intake deduplication; business keys never
+discard another subscription's copy, change wakes, or link acknowledgments.
+
+The built-in Holon webhook accepts opaque payloads; a matching field in its
+body or a `group_key` never supplies a business key. The currently pinned MCP
+decoder drops the optional top-level fields on both poll and push, so events
+from those live paths still arrive without business keys. Synthetic plugin
+intake fixtures exercise the ledger and lookup contract independently of
+that decoder.
+
+Use `holon inbox lookup --entity-key KEY` or `--operation-key KEY` (HTTP
+`GET /control/agents/{agent_id}/inbox/lookup` with one `entity_key` or
+`operation_key` query parameter) to look up retained deliveries in the
+authorized inbox. This metadata-only read includes source, position and
+`acked_at` and never acknowledges entries. Pages are ordered by position; use
+`next_after_position` as the exclusive cursor. If omitted, the cursor starts
+at the retained floor. An explicit cursor below the floor reports a gap;
+neither an empty result nor an acknowledgment proves that a side effect
+occurred. When the source mapping is trusted, consumers can use the
+[idempotent consumer example](../../examples/inbox-idempotent-consumer/) to
+record a local side effect atomically with the operation key.
 
 ### 4. Per-Binding Receive and Wake Filters
 
@@ -752,5 +826,5 @@ Tracked under `#4772`:
 | **Wake-eligible event arrives during the turn, before `WaitFor(external)` or during `awaiting_final_report`** | Both `silent` and `final` settle normally, with the `Brief` and wait committed atomically in `final`. The retained `pending_wake_hint` triggers the next `WakeHint` turn after `Idle`, even when the Inbox watermark is already discharged. The entry is readable and `acked_at` stays unchanged until explicit acknowledgement. |
 | **Wake-eligible MCP event arrives after `WaitFor(external)`** | The subscription wakes the idle agent even if the event retires the subscription; the committed entry remains readable and the agent can resume the relevant WorkItem. |
 | **Multiple WorkItems are waiting** | The `WakeHint` context shows each waiting WorkItem and its reason. No WorkItem is automatically claimed or unblocked, and `ContinueActive` does not spin. |
-| **Cross-agent isolation & `HOLON_CALLER_*` boundary** | Two bindings observing the same upstream `external_event_id` maintain independent entries and `acked_at` states; foreign-agent `read` / `ack` under `HOLON_CALLER_*` fails closed without leaking payloads. |
+| **Peer access and independent inboxes** | A and B receive the same `external_event_id`. With equivalent admission, A can read and ACK B's entry by targeting B. Only B's `acked_at` changes. An entry belonging to A cannot be read or ACKed through B's route. Repeat with B declared and no declaration. |
 | **Quota exhaustion, retention floor, or capability rotation** | Quota exhaustion backpressures intake and marks binding `degraded` without evicting unread entries; reading below `retained_floor_position` reports `gap_detected`; trigger rotation/revocation fences new receipts immediately. |

@@ -296,6 +296,8 @@ mod tests {
                 event_name: "delivery".into(),
                 subject: None,
                 group_key: Some("shared-key".into()),
+                entity_key: None,
+                operation_key: None,
                 wake_class: WakeClass::Immediate,
                 summary: summary.into(),
                 payload_size: 0,

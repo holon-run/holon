@@ -263,7 +263,7 @@
         "name": "agent_id",
         "value_name": "AGENT_ID",
         "index": null,
-        "required": true
+        "required": false
       }
     ],
     "flags": [
@@ -2838,6 +2838,83 @@
     "aliases": []
   },
   {
+    "path": "inbox.context",
+    "positionals": [
+      {
+        "name": "position",
+        "value_name": "POSITION",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "after",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "before",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.lookup",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "after",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "entity-key",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "limit",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "operation-key",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "inbox.read",
     "positionals": [
       {
@@ -3037,6 +3114,30 @@
         "short": null,
         "default_value": null,
         "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.sub.doctor",
+    "positionals": [
+      {
+        "name": "binding_id",
+        "value_name": "BINDING_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "json",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
         "required": false
       }
     ],
