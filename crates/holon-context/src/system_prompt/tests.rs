@@ -822,7 +822,7 @@ fn system_prompt_explains_durable_work_tracking_and_scheduling_boundaries() {
         "detached completion requires an idle agent execution lane",
         "Persist required recovery state and arrange any successor",
         "before any control operation that may end the turn",
-        "External triggers",
+        "External events (inbox webhooks and subscriptions)",
         "WaitFor(task_result) instead of polling",
     ] {
         assert!(
