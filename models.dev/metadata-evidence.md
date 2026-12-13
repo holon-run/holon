@@ -5,6 +5,44 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-14
+
+Pinned payload: SHA-256 `6f0cd9c7cb8a`, 6,951,624 bytes, sampled
+December 13, 2026 20:31 UTC, against main `1927bc5ee`. Pinned refresh
+(with `--supplement-path`): 13 drafted / 61 retained / 1 removed / 131
+deferred. No route changes were adopted this cycle; the refresh products
+were restored to HEAD after review and the coverage gate re-passed at the
+unchanged 579-route baseline (validate: 1081 models, stale=0).
+
+Declined metadata signals: the thirteen drafted candidates repeat the
+multi-cycle declined classes (macaron, openai healthcare, stepfun step-5,
+volcengine dated internal ids) with no new official listing evidence; the
+`openai/gpt-realtime-2.1` MissingUpstream removal is rejected a seventh
+time (the OpenAI API model index, re-verified this cycle via a parent-side
+fetch and an independent Group B fetch, still lists GPT-Realtime-2.1 and
+2.1 mini). Retained-model field drift written by the pinned refresh
+(kimi entries) was again reverted to HEAD per the standing decline
+decisions.
+
+Re-verified listings (Group A evidence, sampled 2026-12-13 21:21 UTC):
+the Tencent Token Plan page still labels `deepseek/deepseek-v4-pro`
+"scheduled to go offline 2026-12-10" with no executed-offline marker, and
+both Tencent providers in the pinned payload still list the
+deepseek-v4-pro family — retained and rechecked next cycle; the Alibaba
+Model Studio page no longer lists `deepseek-v4-flash-0731` while the
+payload alibaba-cn provider still does (cross-source inconsistency
+recorded for follow-up); hy-mt3 and MiniMax M4 listings unchanged;
+Xiaomi Token Plan 6+1 models unchanged. Group B (re-collected
+21:38–21:40 UTC after the first run settled without evidence): ten
+reachable sources show no model or metadata changes (the only Codex
+page byte diff is a build artifact); the opencode console lists MiniMax
+M2.5 in both its current and deprecated tables, a contradictory upstream
+signal noted for upstream review (Holon's official minimax endpoints
+route M3/M3.1/M4 only, so no in-book change); Mistral and Venice
+remained unreachable (seventh consecutive cycle; today the local DoH
+endpoint was also reset). No metadata change is made without official
+evidence.
+
 ## Incremental review: 2026-12-13
 
 Pinned payload: SHA-256 `fc101841dea5`, 6,948,779 bytes, sampled
