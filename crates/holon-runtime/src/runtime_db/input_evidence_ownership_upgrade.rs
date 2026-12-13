@@ -3,9 +3,11 @@ use anyhow::{ensure, Result};
 use holon_storage::episode_continuity::{bytes_digest, UPGRADE_BOUNDARY_KEY};
 use rusqlite::{params, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[path = "input_evidence_ownership_progress.rs"]
 mod progress;
+use super::{EvidencePass, ScopeChecks};
 use progress::{Phase, Progress};
 
 use crate::{
@@ -50,18 +52,7 @@ struct Counts {
 fn historical<T>(value: Result<T>, skipped: &mut usize) -> Result<Option<T>> {
     match value {
         Ok(value) => Ok(Some(value)),
-        Err(error)
-            if error.downcast_ref::<rusqlite::Error>().is_none_or(|error| {
-                matches!(
-                    error,
-                    rusqlite::Error::QueryReturnedNoRows
-                        | rusqlite::Error::InvalidColumnType(..)
-                        | rusqlite::Error::FromSqlConversionFailure(..)
-                        | rusqlite::Error::IntegralValueOutOfRange(..)
-                        | rusqlite::Error::Utf8Error(..)
-                )
-            }) =>
-        {
+        Err(error) if historical_error(&error) => {
             *skipped += 1;
             tracing::debug!(error = %error, "skipping historical InputEvidence record");
             Ok(None)
@@ -70,7 +61,20 @@ fn historical<T>(value: Result<T>, skipped: &mut usize) -> Result<Option<T>> {
     }
 }
 
-pub(super) fn backfill_tx(tx: &Transaction<'_>) -> Result<()> {
+pub(super) fn historical_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<rusqlite::Error>().is_none_or(|error| {
+        matches!(
+            error,
+            rusqlite::Error::QueryReturnedNoRows
+                | rusqlite::Error::InvalidColumnType(..)
+                | rusqlite::Error::FromSqlConversionFailure(..)
+                | rusqlite::Error::IntegralValueOutOfRange(..)
+                | rusqlite::Error::Utf8Error(..)
+        )
+    })
+}
+
+pub(super) fn backfill_tx(tx: &Transaction<'_>, pass: &mut EvidencePass) -> Result<()> {
     let mut counts = Counts::default();
     Phase::Tombstone.run(|progress| backfill_tombstones(tx, &mut counts, progress))?;
     // Keep the allocation floor even if the last allocated record (or all
@@ -94,7 +98,7 @@ pub(super) fn backfill_tx(tx: &Transaction<'_>) -> Result<()> {
         |r| r.get(0),
     )?;
     if registry {
-        Phase::Scope.run(|progress| backfill_scopes(tx, &mut counts, progress))?;
+        Phase::Scope.run(|progress| backfill_scopes(tx, &mut counts, progress, pass))?;
         Phase::RecoveryOutcome
             .run(|progress| backfill_recovery_outcomes(tx, &mut counts, progress))?;
     }
@@ -167,7 +171,12 @@ struct Scope<'a> {
     incarnation: i64,
 }
 
-fn backfill_scopes(tx: &Transaction<'_>, counts: &mut Counts, progress: &Progress) -> Result<()> {
+fn backfill_scopes(
+    tx: &Transaction<'_>,
+    counts: &mut Counts,
+    progress: &Progress,
+    pass: &mut EvidencePass,
+) -> Result<()> {
     let boundary = historical(
         tx.query_row(
             "SELECT value FROM runtime_metadata WHERE key=?1",
@@ -215,13 +224,18 @@ fn backfill_scopes(tx: &Transaction<'_>, counts: &mut Counts, progress: &Progres
             &mut counts.skipped_seeds,
         )?
         .flatten();
+        let mut checks = ScopeChecks {
+            incarnation: scope.incarnation,
+            seed: bound_seed_id.clone(),
+            ..Default::default()
+        };
         let captures = seed
             .as_ref()
-            .map(|seed| capture_phases(tx, seed, counts))
+            .map(|seed| capture_phases(tx, seed, counts, &mut checks))
             .transpose()?;
         // A committed writer does not depend on seed proofs, even if its
         // generation once adopted a now-damaged fixed seed.
-        backfill_current(
+        checks.current_complete = backfill_current(
             tx,
             &scope,
             bound_seed_id.as_deref(),
@@ -230,8 +244,10 @@ fn backfill_scopes(tx: &Transaction<'_>, counts: &mut Counts, progress: &Progres
             progress,
         )?;
         if let Some((seed, captures)) = seed.as_ref().zip(captures.as_ref()) {
-            backfill_seed_members(tx, &scope, seed, captures, counts, progress)?;
+            checks.cold_complete =
+                backfill_seed_members(tx, &scope, seed, captures, counts, progress)?;
         }
+        pass.remember(scope.agent, checks);
         progress.scope_processed();
     }
     Ok(())
@@ -292,6 +308,7 @@ fn capture_phases(
     tx: &Transaction<'_>,
     seed: &Seed<'_>,
     counts: &mut Counts,
+    checks: &mut ScopeChecks,
 ) -> Result<CapturePhases> {
     let mut statement = tx.prepare_cached(
         "SELECT capture_phase,policy_version,includes_tails,metadata_digest
@@ -316,7 +333,9 @@ fn capture_phases(
             });
             let digest = row.get_ref(3)?.as_str()?;
             ensure!(is_digest(digest));
-            validate_capture_digest(tx, seed.id, phase, digest)?;
+            let valid = capture_digest_matches_tx(tx, seed.id, phase, digest)?;
+            checks.seals.insert(phase.to_owned(), valid);
+            ensure!(valid, "historical capture digest differs");
             Ok(phase.to_owned())
         })();
         if let Some(phase) = historical(checkpoint, &mut counts.skipped_captures)? {
@@ -336,104 +355,87 @@ fn is_digest(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Verify the historical seal, not a reconstruction from current record bytes.
-/// An unknown member kind could not have been written by the capture code.
-/// Leave it for row-level rejection without including it in the manifest.
-fn validate_capture_digest(
+// The historical JSON seal sorts by Rust enum order, not the spelling of
+// the family. Range scans on the eligibility primary key avoid a global sort.
+pub(super) fn capture_digest_matches_tx(
     tx: &Transaction<'_>,
     seed: &str,
     phase: &str,
     expected: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let mut statement = tx.prepare_cached(
-        "SELECT e.family,e.record_id,e.fingerprint_json,a.proof_json
+        "SELECT e.record_id,e.fingerprint_json,a.proof_json
          FROM input_evidence_eligibility e
          LEFT JOIN input_evidence_seed_attempt_turns a ON a.seed_id=e.seed_id
            AND a.capture_phase=e.capture_phase AND e.family='attempt' AND a.attempt_id=e.record_id
-         WHERE e.seed_id=?1 AND e.capture_phase=?2",
+         WHERE e.seed_id=?1 AND e.capture_phase=?2 AND e.family=?3 ORDER BY e.record_id",
     )?;
-    let mut rows = statement.query(params![seed, phase])?;
-    let mut manifest = Vec::new();
-    while let Some(row) = rows.next()? {
-        let Some(family) = row
-            .get_ref(0)?
-            .as_str()
-            .ok()
-            .and_then(|value| Family::from_str(value).ok())
-        else {
-            continue;
-        };
-        manifest.push((
-            Key::new(family, row.get::<_, String>(1)?),
-            row.get::<_, String>(2)?,
-            row.get::<_, Option<String>>(3)?,
-        ));
+    let mut manifest = Sha256::new();
+    manifest.update(b"[[");
+    let mut legacy: Option<Sha256> = None;
+    let mut first = true;
+    for (family, _, _) in TABLES {
+        let mut rows = statement.query(params![seed, phase, family.as_str()])?;
+        while let Some(row) = rows.next()? {
+            let key = Key::new(family, row.get_ref(0)?.as_str()?);
+            let fingerprint = row.get_ref(1)?.as_str()?;
+            let proof: Option<String> = row.get(2)?;
+            if !first {
+                manifest.update(b",");
+                if let Some(hash) = &mut legacy {
+                    hash.update(b",");
+                }
+            }
+            first = false;
+            // Older seals omitted Attempt/Turn proofs. Fork only at the
+            // first difference; neither hash retains any previous records.
+            if proof.is_some() && legacy.is_none() {
+                legacy = Some(manifest.clone());
+            }
+            serde_json::to_writer(&mut manifest, &(&key, fingerprint, &proof))?;
+            if let Some(hash) = &mut legacy {
+                serde_json::to_writer(hash, &(&key, fingerprint, None::<String>))?;
+            }
+        }
     }
-    manifest.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-
-    let source = capture_manifest_pairs(
+    let matches = |source: &str, work: &str| {
+        let suffix = format!("],\"{source}\",\"{work}\"]");
+        std::iter::once(&manifest)
+            .chain(legacy.as_ref())
+            .any(|hash| {
+                format!(
+                    "{:x}",
+                    hash.clone().chain_update(suffix.as_bytes()).finalize()
+                ) == expected
+            })
+    };
+    let source = capture_pairs_digest(
         tx,
         seed,
         phase,
         "SELECT source_message_id,content_digest FROM input_evidence_execution_seed_sources
          WHERE seed_id=?1 AND capture_phase=?2 ORDER BY source_message_id",
     )?;
-    let work = capture_manifest_pairs(
+    let work = capture_pairs_digest(
         tx,
         seed,
         phase,
         "SELECT work_item_id,presence FROM input_evidence_execution_seed_work
          WHERE seed_id=?1 AND capture_phase=?2 ORDER BY work_item_id",
     )?;
-    if matches_capture_digest(expected, &manifest, &source, &work)? {
-        return Ok(());
-    }
-    // first_import reused earlier source/Work observations without inserting
-    // copies for this phase. Reconstruct the selected subset from its roots
-    // and mandatory keys, but still require an exact seal.
-    if phase == "first_import" {
-        let (source, work) = first_import_observations(tx, seed)?;
-        if matches_capture_digest(expected, &manifest, &source, &work)? {
-            return Ok(());
-        }
-    }
-    anyhow::bail!("historical capture digest differs")
-}
-
-type CapturePairs = Vec<(String, String)>;
-
-fn matches_capture_digest(
-    expected: &str,
-    manifest: &[(Key, String, Option<String>)],
-    source: &CapturePairs,
-    work: &CapturePairs,
-) -> Result<bool> {
-    let source = bytes_digest(&serde_json::to_vec(source)?);
-    let work = bytes_digest(&serde_json::to_vec(work)?);
-    let digest = |manifest: &[_]| -> Result<_> {
-        Ok(bytes_digest(&serde_json::to_vec(&(
-            manifest, &source, &work,
-        ))?))
-    };
-    if digest(manifest)? == expected {
+    if matches(&source, &work) {
         return Ok(true);
     }
-    // Attempt/Turn proofs were added after the initial capture format.
-    if manifest.iter().any(|(_, _, proof)| proof.is_some()) {
-        let without_proofs: Vec<_> = manifest
-            .iter()
-            .map(|(key, fingerprint, _)| (key.clone(), fingerprint.clone(), None))
-            .collect();
-        return Ok(digest(&without_proofs)? == expected);
+    // first_import can reuse observations recorded under a previous phase.
+    if phase == "first_import" {
+        let (source, work) = first_import_observations(tx, seed)?;
+        return Ok(matches(&source, &work));
     }
     Ok(false)
 }
 
-fn first_import_observations(
-    tx: &Transaction<'_>,
-    seed: &str,
-) -> Result<(CapturePairs, CapturePairs)> {
-    let source = capture_manifest_pairs(
+fn first_import_observations(tx: &Transaction<'_>, seed: &str) -> Result<(String, String)> {
+    let source = capture_pairs_digest(
         tx,
         seed,
         "first_import",
@@ -452,7 +454,7 @@ fn first_import_observations(
          FROM input_evidence_execution_seed_sources o JOIN selected ON selected.id=o.source_message_id
          WHERE o.seed_id=?1 ORDER BY o.source_message_id",
     )?;
-    let work = capture_manifest_pairs(
+    let work = capture_pairs_digest(
         tx,
         seed,
         "first_import",
@@ -479,16 +481,29 @@ fn first_import_observations(
     Ok((source, work))
 }
 
-fn capture_manifest_pairs(
+fn capture_pairs_digest(
     tx: &Transaction<'_>,
     seed: &str,
     phase: &str,
     sql: &str,
-) -> Result<Vec<(String, String)>> {
-    Ok(tx
-        .prepare_cached(sql)?
-        .query_map(params![seed, phase], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?)
+) -> Result<String> {
+    let mut statement = tx.prepare_cached(sql)?;
+    let mut rows = statement.query(params![seed, phase])?;
+    let mut hash = Sha256::new();
+    hash.update(b"[");
+    let mut first = true;
+    while let Some(row) = rows.next()? {
+        if !first {
+            hash.update(b",");
+        }
+        first = false;
+        serde_json::to_writer(
+            &mut hash,
+            &(row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?),
+        )?;
+    }
+    hash.update(b"]");
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 fn backfill_current(
@@ -498,7 +513,8 @@ fn backfill_current(
     seed: Option<(&Seed<'_>, &CapturePhases)>,
     counts: &mut Counts,
     progress: &Progress,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut complete = true;
     let mut statement = tx.prepare_cached(
         "SELECT family,record_id,revision,content_digest,fingerprint_json,qualification,seed_id
          FROM input_evidence_current
@@ -544,11 +560,15 @@ fn backfill_current(
         let Some((family, id, revision, frozen, digest, qualification)) =
             historical(candidate, &mut counts.skipped_records)?
         else {
+            complete = false;
             progress.row_processed();
             continue;
         };
         if let Err(error) = validate_canonical(tx, scope.agent, family, &id, &frozen, Some(&digest))
         {
+            if !historical_error(&error) {
+                return Err(error);
+            }
             // #4926 made byte equality with the canonical row a binding
             // prerequisite. A committed writer's row may legitimately change
             // after its evidence snapshot was frozen (Turn terminalization,
@@ -592,10 +612,11 @@ fn backfill_current(
             progress.row_validated();
         }
         let updated = bind(tx, scope, family, &id, revision, counts)?;
+        complete &= updated == 1;
         counts.current += updated;
         progress.row_processed();
     }
-    Ok(())
+    Ok(complete)
 }
 
 fn canonical_row_exists(
@@ -675,11 +696,12 @@ fn backfill_recovery_outcomes(
     counts: &mut Counts,
     progress: &Progress,
 ) -> Result<()> {
-    let candidates = {
-        let mut statement = tx.prepare(
-            "SELECT a.agent_id,a.identity_incarnation,o.outcome_id
+    // Drive the cursor from immutable attempts. Each (agent, terminal
+    // outcome) is unique, so binding an outcome cannot affect a later key.
+    let mut statement = tx.prepare(
+        "SELECT a.agent_id,a.identity_incarnation,o.outcome_id
              FROM execution_protocol_attempts a
-             JOIN execution_protocol_outcomes o
+             CROSS JOIN execution_protocol_outcomes o
                ON o.agent_id=a.agent_id AND o.outcome_id=a.terminal_outcome_id
               AND o.attempt_id=a.attempt_id
              WHERE a.identity_incarnation IS NOT NULL
@@ -692,20 +714,13 @@ fn backfill_recovery_outcomes(
                AND NOT EXISTS(SELECT 1 FROM input_evidence_current c
                  WHERE c.agent_id=o.agent_id AND c.family='outcome'
                    AND c.record_id=o.outcome_id)
-             ORDER BY a.agent_id,o.outcome_id",
-        )?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
-    };
-    for (agent, incarnation, outcome_id) in candidates {
+             ORDER BY a.agent_id,a.terminal_outcome_id",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let agent = row.get_ref(0)?.as_str()?;
+        let incarnation = row.get(1)?;
+        let outcome_id = row.get_ref(2)?.as_str()?;
         let updated = tx.execute(
             "UPDATE execution_protocol_outcomes
              SET identity_incarnation=?3,input_evidence_revision=1
@@ -714,15 +729,12 @@ fn backfill_recovery_outcomes(
             params![agent, outcome_id, incarnation],
         )?;
         ensure!(updated == 1, "recovery outcome ownership disappeared");
-        let scope = Scope {
-            agent: &agent,
-            incarnation,
-        };
+        let scope = Scope { agent, incarnation };
         record_ownership_audit(
             tx,
             &scope,
             Family::Outcome,
-            &outcome_id,
+            outcome_id,
             1,
             "recovered",
             "canonical outcome created before v130 installed ownership",
@@ -807,29 +819,15 @@ fn backfill_seed_members(
     captures: &CapturePhases,
     counts: &mut Counts,
     progress: &Progress,
-) -> Result<()> {
+) -> Result<bool> {
     if captures.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
+    let mut complete = true;
     // Both anti-joins run for each seed member. Probe by record key rather
     // than rescanning the agent's rows when the record has no matching evidence.
-    let mut statement = tx.prepare_cached(
-        "SELECT m.family,m.record_id,m.fingerprint_json,m.capture_phase,COALESCE(r.revision,1)
-         FROM input_evidence_seed_membership m
-         LEFT JOIN input_evidence_seed_recovery_current r
-            ON r.seed_id=m.seed_id AND r.family=m.family AND r.record_id=m.record_id
-         WHERE m.seed_id=?1
-           AND NOT EXISTS (
-               SELECT 1 FROM input_evidence_current c INDEXED BY input_native_known_current
-               WHERE c.agent_id=?2 AND c.family=m.family AND c.record_id=m.record_id
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM input_query_birth_members b INDEXED BY input_native_known_birth
-               WHERE b.agent_id=?2 AND b.identity_incarnation<>?3
-                 AND b.family=m.family AND b.record_id=m.record_id
-           )
-         ORDER BY m.family,m.record_id,m.capture_phase",
-    )?;
+    let mut statement =
+        tx.prepare_cached(super::input_evidence_ownership_repair::COLD_RECLAIM_QUERY)?;
     let mut rows = statement.query(params![seed.id, scope.agent, scope.incarnation])?;
     while let Some(row) = rows.next()? {
         let candidate = (|| -> Result<_> {
@@ -853,15 +851,18 @@ fn backfill_seed_members(
             historical(candidate, &mut counts.skipped_records)?
         {
             let updated = bind(tx, scope, family, id, revision, counts)?;
+            complete &= updated == 1;
             if recovered {
                 counts.recovered += updated;
             } else {
                 counts.fixed += updated;
             }
+        } else {
+            complete = false;
         }
         progress.row_processed();
     }
-    Ok(())
+    Ok(complete)
 }
 
 fn has_fixed_member(

@@ -5442,7 +5442,7 @@ fn unexpected_runtime_backfill(_: &Transaction<'_>, backfill: RuntimeBackfill<'_
 pub fn apply_migration(
     connection: &mut Connection,
     migration: &Migration,
-    runtime_backfill: ApplyRuntimeBackfill,
+    runtime_backfill: impl FnOnce(&Transaction<'_>, RuntimeBackfill<'_>) -> Result<()>,
 ) -> Result<()> {
     let existing_name: Option<String> = connection
         .query_row(
@@ -5531,7 +5531,7 @@ pub fn apply_migration(
 fn apply_migration_transaction(
     transaction: &Transaction<'_>,
     migration: &Migration,
-    runtime_backfill: ApplyRuntimeBackfill,
+    runtime_backfill: impl FnOnce(&Transaction<'_>, RuntimeBackfill<'_>) -> Result<()>,
 ) -> Result<()> {
     if migration.name == "retire_work_item_in_flight" {
         // Some historical layouts have no wait table. Treat that as no wait
@@ -10033,7 +10033,10 @@ pub fn timestamp(value: chrono::DateTime<Utc>) -> String {
 }
 
 /// Apply the published schema and reconcile known feature migration histories.
-pub fn migrate(connection: &mut Connection, runtime_backfill: ApplyRuntimeBackfill) -> Result<()> {
+pub fn migrate(
+    connection: &mut Connection,
+    mut runtime_backfill: impl FnMut(&Transaction<'_>, RuntimeBackfill<'_>) -> Result<()>,
+) -> Result<()> {
     ensure_migration_table(connection)?;
     let current_version = current_schema_version(connection)?;
     let max_known_version = max_known_migration_version();
@@ -10052,18 +10055,18 @@ pub fn migrate(connection: &mut Connection, runtime_backfill: ApplyRuntimeBackfi
             .iter()
             .filter(|migration| migration.version <= PUBLISHED_MIGRATION_FLOOR)
         {
-            apply_migration(connection, migration, runtime_backfill)?;
+            apply_migration(connection, migration, &mut runtime_backfill)?;
         }
         apply_release_baseline(connection)?;
         for migration in MIGRATIONS
             .iter()
             .filter(|migration| migration.version > RELEASE_BASELINE_TARGET)
         {
-            apply_migration(connection, migration, runtime_backfill)?;
+            apply_migration(connection, migration, &mut runtime_backfill)?;
         }
     } else {
         for migration in MIGRATIONS {
-            apply_migration(connection, migration, runtime_backfill)?;
+            apply_migration(connection, migration, &mut runtime_backfill)?;
         }
     }
     if current_schema_version(connection)? >= STORAGE_DOMAINS_RETIREMENT_VERSION

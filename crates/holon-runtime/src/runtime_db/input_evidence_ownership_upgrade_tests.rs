@@ -234,6 +234,18 @@ fn v130_keeps_negative_and_current_precedence_and_only_the_matching_birth() -> R
             []
         )
         .is_err());
+    for assignment in [
+        "identity_incarnation=-1",
+        "input_evidence_revision=NULL",
+        "input_evidence_revision=0",
+    ] {
+        assert!(db
+            .execute(
+                &format!("UPDATE messages SET {assignment} WHERE evidence_id='live'"),
+                []
+            )
+            .is_err());
+    }
     assert!(db
         .execute(
             "UPDATE messages SET input_evidence_birth_seq=0 WHERE evidence_id='live'",
@@ -400,9 +412,23 @@ fn v130_verifies_first_import_with_reused_execution_and_work_observations() -> R
         |r| r.get(0),
     )?;
     let (source, work) = first_import_observations(&tx, &seed)?;
-    assert_eq!(source[0].0, "m");
-    assert_eq!(work, [("w".to_owned(), "absent".to_owned())]);
-    validate_capture_digest(&tx, &seed, "first_import", &digest)?;
+    let source_digest: String = tx.query_row(
+        "SELECT content_digest FROM input_evidence_execution_seed_sources
+         WHERE seed_id=?1 AND source_message_id='m' AND capture_phase='upgrade'",
+        [&seed],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        source,
+        bytes_digest(&serde_json::to_vec(&[("m", source_digest)])?)
+    );
+    assert_eq!(work, bytes_digest(br#"[["w","absent"]]"#));
+    assert!(capture_digest_matches_tx(
+        &tx,
+        &seed,
+        "first_import",
+        &digest
+    )?);
     tx.commit()?;
     upgrade(&mut db)?;
     assert_eq!(
@@ -799,5 +825,47 @@ fn v130_degrades_present_evidence_without_canonical_row() -> Result<()> {
     let counts: Value = serde_json::from_str(&raw_counts)?;
     assert_eq!(counts["degraded_records"], 1);
     assert_eq!(counts["skipped_records"], 1);
+    Ok(())
+}
+
+#[test]
+fn streamed_seal_matches_sorted_manifest_with_and_without_attempt_proofs() -> Result<()> {
+    let mut db = v129()?;
+    let tx = db.transaction()?;
+    let seed = legacy_scope(&tx, "agent", 1)?;
+    let mut manifest = Vec::new();
+    for (family, _, _) in TABLES.into_iter().rev() {
+        for i in (0..256).rev() {
+            let id = format!("历史\"{i}\n");
+            let fingerprint = json!({"id":id}).to_string();
+            tx.execute(
+                "INSERT INTO input_evidence_eligibility VALUES (?1,'upgrade',?2,?3,?4,1)",
+                params![seed, family.as_str(), id, fingerprint],
+            )?;
+            let proof = (family == Family::Attempt).then_some(r#"{"turn":"t"}"#);
+            if let Some(value) = proof {
+                tx.execute(
+                    "INSERT INTO input_evidence_seed_attempt_turns VALUES (?1,'upgrade',?2,?3)",
+                    params![seed, id, value],
+                )?;
+            }
+            manifest.push((Key::new(family, id), fingerprint, proof));
+        }
+    }
+    manifest.sort_by(|a, b| a.0.cmp(&b.0));
+    let empty = bytes_digest(b"[]");
+    for _ in 0..2 {
+        let digest = bytes_digest(&serde_json::to_vec(&(&manifest, &empty, &empty))?);
+        assert!(capture_digest_matches_tx(&tx, &seed, "upgrade", &digest)?);
+        for entry in &mut manifest {
+            entry.2 = None;
+        }
+    }
+    tx.execute(
+        "DELETE FROM input_evidence_eligibility WHERE family='brief'",
+        [],
+    )?;
+    let digest = bytes_digest(&serde_json::to_vec(&(&manifest, &empty, &empty))?);
+    assert!(!capture_digest_matches_tx(&tx, &seed, "upgrade", &digest)?);
     Ok(())
 }
