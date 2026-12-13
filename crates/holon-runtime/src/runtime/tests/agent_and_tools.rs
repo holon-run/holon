@@ -338,7 +338,7 @@ async fn detached_agent_home_guidance_is_deduplicated_in_summary_and_preview() {
 }
 
 #[tokio::test]
-async fn preview_prompt_lowers_apply_patch_contract_for_json_tool_providers() {
+async fn preview_prompt_switches_apply_patch_from_json_to_codex_dsl_on_model_override() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let runtime = RuntimeHandle::new(
@@ -352,19 +352,54 @@ async fn preview_prompt_lowers_apply_patch_contract_for_json_tool_providers() {
     )
     .unwrap();
 
-    let preview = runtime
-        .preview_prompt("edit a file".into(), AuthorityClass::OperatorInstruction)
-        .await
-        .unwrap();
+    let prompt = async || {
+        runtime
+            .preview_prompt("edit a file".into(), AuthorityClass::OperatorInstruction)
+            .await
+            .unwrap()
+    };
+    let json = &prompt().await.rendered_system_prompt;
+    assert!(
+        json.contains("Current ApplyPatch surface is a JSON/function tool"),
+        "case=default_json"
+    );
+    assert!(
+        !json.contains("Current ApplyPatch surface is Codex DSL freeform"),
+        "case=default_json"
+    );
+    assert!(!json.contains("*** Begin Patch"), "case=default_json");
+    assert!(!json.contains("*** End Patch"), "case=default_json");
 
-    assert!(preview
-        .rendered_system_prompt
-        .contains("Current ApplyPatch surface is a JSON/function tool"));
-    assert!(!preview
-        .rendered_system_prompt
-        .contains("Current ApplyPatch surface is Codex DSL freeform"));
-    assert!(!preview.rendered_system_prompt.contains("*** Begin Patch"));
-    assert!(!preview.rendered_system_prompt.contains("*** End Patch"));
+    {
+        let mut guard = runtime.begin_mutation().await.unwrap();
+        guard.state.model_override = Some(
+            crate::config::ModelRouteRef::parse_compatible("openai-codex/gpt-5.3-codex-spark")
+                .unwrap(),
+        );
+        guard.persist_state(&runtime.inner.storage).await.unwrap();
+    }
+
+    let codex = &prompt().await.rendered_system_prompt;
+    assert!(
+        codex.contains("Current ApplyPatch surface is Codex DSL freeform"),
+        "case=codex_override"
+    );
+    assert!(
+        codex.contains("send raw `*** Begin Patch` / `*** End Patch` text directly"),
+        "case=codex_override"
+    );
+    assert!(
+        codex.contains("Use Codex DSL file hunks"),
+        "case=codex_override"
+    );
+    assert!(
+        !codex.contains("Current ApplyPatch surface is a JSON/function tool"),
+        "case=codex_override"
+    );
+    assert!(
+        !codex.contains("Do not put old/new prose text"),
+        "case=codex_override"
+    );
 }
 
 #[tokio::test]
@@ -396,53 +431,38 @@ async fn preview_prompt_keeps_json_apply_patch_for_generic_lineage_even_when_pro
         .contains("Current ApplyPatch surface is Codex DSL freeform"));
 }
 
-#[tokio::test]
-async fn preview_prompt_uses_codex_apply_patch_surface_even_when_prompt_tools_are_lowered() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    {
-        let mut guard = runtime.begin_mutation().await.unwrap();
-        guard.state.model_override = Some(
-            crate::config::ModelRouteRef::parse_compatible("openai-codex/gpt-5.3-codex-spark")
-                .unwrap(),
-        );
-        guard.persist_state(&runtime.inner.storage).await.unwrap();
-    }
-
-    let preview = runtime
-        .preview_prompt("edit a file".into(), AuthorityClass::OperatorInstruction)
+async fn assert_tool_visibility(
+    runtime: &RuntimeHandle,
+    case: &str,
+    visible: &[&str],
+    hidden: &[&str],
+) {
+    let tools = runtime
+        .filtered_tool_specs()
         .await
-        .unwrap();
+        .unwrap_or_else(|e| panic!("case={case}: {e}"));
+    for &name in visible {
+        assert!(
+            tools.iter().any(|tool| tool.name == name),
+            "case={case}: missing {name}"
+        );
+    }
+    for &name in hidden {
+        assert!(
+            !tools.iter().any(|tool| tool.name == name),
+            "case={case}: unexpected {name}"
+        );
+    }
+}
 
-    assert!(preview
-        .rendered_system_prompt
-        .contains("Current ApplyPatch surface is Codex DSL freeform"));
-    assert!(preview
-        .rendered_system_prompt
-        .contains("send raw `*** Begin Patch` / `*** End Patch` text directly"));
-    assert!(preview
-        .rendered_system_prompt
-        .contains("Use Codex DSL file hunks"));
-    assert!(!preview
-        .rendered_system_prompt
-        .contains("Current ApplyPatch surface is a JSON/function tool"));
-    assert!(!preview
-        .rendered_system_prompt
-        .contains("Do not put old/new prose text"));
+async fn set_execution_profile(runtime: &RuntimeHandle, profile: ExecutionProfile) {
+    let mut guard = runtime.begin_mutation().await.unwrap();
+    guard.state.execution_profile = profile;
+    guard.persist_state(&runtime.inner.storage).await.unwrap();
 }
 
 #[tokio::test]
-async fn filtered_tool_specs_keep_exec_command_visible_when_process_execution_disabled() {
+async fn filtered_tool_specs_without_host_keep_agent_and_command_tools_but_hide_internal_tools() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let runtime = RuntimeHandle::new(
@@ -455,14 +475,100 @@ async fn filtered_tool_specs_keep_exec_command_visible_when_process_execution_di
         context_config(),
     )
     .unwrap();
-    {
-        let mut guard = runtime.inner.agent.lock().await;
-        guard.state.execution_profile.process_execution_exposed = false;
-        guard.persist_state(&runtime.inner.storage).unwrap();
-    }
-    let tools = runtime.filtered_tool_specs().await.unwrap();
 
-    assert!(tools.iter().any(|tool| tool.name == "ExecCommand"));
+    assert_tool_visibility(
+        &runtime,
+        "no_host",
+        &["CreateAgent", "InvokeAgent", "SendAgentMessage"],
+        &["SpawnAgent", "CreateTask", "NotifyOperator"],
+    )
+    .await;
+    let baseline = runtime.agent_state().await.unwrap().execution_profile;
+    set_execution_profile(
+        &runtime,
+        ExecutionProfile {
+            process_execution_exposed: false,
+            ..baseline.clone()
+        },
+    )
+    .await;
+    assert_tool_visibility(
+        &runtime,
+        "process_execution_disabled",
+        &["ExecCommand"],
+        &[],
+    )
+    .await;
+    set_execution_profile(
+        &runtime,
+        ExecutionProfile {
+            supports_managed_worktrees: false,
+            ..baseline
+        },
+    )
+    .await;
+    assert_tool_visibility(
+        &runtime,
+        "managed_worktrees_disabled",
+        &[],
+        &["WorktreeTaskDiscard"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn filtered_tool_specs_follow_canonical_policy_for_public_named_agent() {
+    use crate::types::{AgentCapabilityFamily, AgentCapabilityPolicyRule, AgentPolicyEffect};
+    let (_home, host, runtime) = host_backed_test_runtime().await;
+    let baseline = runtime.agent_capability_policy().await.unwrap().unwrap();
+    let deny = |family, revision| {
+        let mut policy = baseline.clone();
+        policy.revision += revision;
+        policy.rules.push(AgentCapabilityPolicyRule {
+            family,
+            effect: AgentPolicyEffect::Deny,
+        });
+        host.runtime_db()
+            .agent_canonical_relations()
+            .upsert_capability_policy(&policy)
+            .unwrap();
+    };
+    assert_tool_visibility(
+        &runtime,
+        "public_named",
+        &[
+            "CreateAgent",
+            "InvokeAgent",
+            "SendAgentMessage",
+            "SwitchWorkspace",
+            "AttachWorkspace",
+        ],
+        &[
+            "SpawnAgent",
+            "UseWorkspace",
+            "EnterWorkspace",
+            "ExitWorkspace",
+        ],
+    )
+    .await;
+
+    deny(AgentCapabilityFamily::AgentCreation, 1);
+    assert_tool_visibility(
+        &runtime,
+        "deny_agent_creation",
+        &["SendAgentMessage"],
+        &["CreateAgent", "InvokeAgent", "SpawnAgent"],
+    )
+    .await;
+
+    deny(AgentCapabilityFamily::AuthorityExpanding, 2);
+    assert_tool_visibility(
+        &runtime,
+        "deny_authority_expanding",
+        &["SwitchWorkspace", "CreateWorktree", "RemoveWorktree"],
+        &["UseWorkspace", "EnterWorkspace", "ExitWorkspace"],
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -505,282 +611,121 @@ async fn filtered_tool_specs_expose_x_search_only_after_xai_activation() {
 }
 
 #[tokio::test]
-async fn filtered_tool_specs_do_not_expose_worktree_discard() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    {
-        let mut guard = runtime.inner.agent.lock().await;
-        guard.state.execution_profile.supports_managed_worktrees = false;
-        guard.persist_state(&runtime.inner.storage).unwrap();
-    }
-    let tools = runtime.filtered_tool_specs().await.unwrap();
-
-    assert!(!tools.iter().any(|tool| tool.name == "WorktreeTaskDiscard"));
-}
-
-#[tokio::test]
-async fn filtered_tool_specs_expose_no_public_task_creation_tool() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    let tools = runtime.filtered_tool_specs().await.unwrap();
-
-    assert!(!tools.iter().any(|tool| tool.name == "CreateTask"));
-}
-
-#[tokio::test]
-async fn filtered_tool_specs_hide_notify_operator_for_normal_agents() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    let tools = runtime.filtered_tool_specs().await.unwrap();
-    assert!(!tools.iter().any(|tool| tool.name == "NotifyOperator"));
-}
-
-#[tokio::test]
-async fn filtered_tool_specs_keep_agent_tools_visible_without_host_bridge() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-
-    let tools = runtime.filtered_tool_specs().await.unwrap();
-
-    assert!(tools.iter().any(|tool| tool.name == "CreateAgent"));
-    assert!(tools.iter().any(|tool| tool.name == "InvokeAgent"));
-    assert!(tools.iter().any(|tool| tool.name == "SendAgentMessage"));
-    assert!(!tools.iter().any(|tool| tool.name == "SpawnAgent"));
-}
-
-#[tokio::test]
-async fn filtered_tool_specs_hide_agent_creation_family_when_canonical_policy_denies() {
+async fn web_provider_discovery_shares_visibility_and_admission() {
+    use holon_web_retrieval::{WebProviderConfig, WebProviderKind};
     let (_home, host, runtime) = host_backed_test_runtime().await;
-    let mut policy = runtime.agent_capability_policy().await.unwrap().unwrap();
-    policy.revision += 1;
-    policy.rules.push(crate::types::AgentCapabilityPolicyRule {
-        family: crate::types::AgentCapabilityFamily::AgentCreation,
-        effect: crate::types::AgentPolicyEffect::Deny,
-    });
-    host.runtime_db()
-        .agent_canonical_relations()
-        .upsert_capability_policy(&policy)
-        .unwrap();
-    let tools = runtime.filtered_tool_specs().await.unwrap();
-
-    assert!(!tools.iter().any(|tool| tool.name == "CreateAgent"));
-    assert!(!tools.iter().any(|tool| tool.name == "InvokeAgent"));
-    assert!(tools.iter().any(|tool| tool.name == "SendAgentMessage"));
-    assert!(!tools.iter().any(|tool| tool.name == "SpawnAgent"));
-}
-
-#[tokio::test]
-async fn web_search_provider_discovery_shares_visibility_and_admission() {
-    let (_home, host, runtime) = host_backed_test_runtime().await;
-    let mut policy = runtime.agent_capability_policy().await.unwrap().unwrap();
     let agent_id = runtime.agent_id().await.unwrap();
-    let execute = |name: &str, input| {
+    let execute = async |name: &str, input| {
         let call = crate::tool::ToolCall {
-            id: "web-provider-discovery-test".into(),
+            id: format!("discovery-{name}"),
             name: name.into(),
             input,
         };
-        let runtime = &runtime;
-        let agent_id = &agent_id;
-        async move {
-            runtime
-                .inner
-                .tools
-                .execute(
-                    runtime,
-                    agent_id,
-                    &AuthorityClass::OperatorInstruction,
-                    &call,
-                )
-                .await
-        }
-    };
-
-    for (enabled, expected) in [
-        (
-            true,
-            serde_json::json!({"providers":[
-                {"provider_id":"duckduckgo","source":"builtin"},
-                {"provider_id":"fixture","source":"configured"},
-            ]}),
-        ),
-        (false, serde_json::json!({"providers":[]})),
-    ] {
-        let mut snapshot = (*runtime.inner.config_snapshot.load_full()).clone();
-        snapshot.web_config.search.enabled = enabled;
-        snapshot.web_config.providers.clear();
-        snapshot.web_config.providers.insert(
-            "fixture".into(),
-            holon_web_retrieval::WebProviderConfig {
-                kind: holon_web_retrieval::WebProviderKind::Brave,
-                base_url: Some("http://127.0.0.1:1/non-public-endpoint".into()),
-                engine_id: None,
-                api_key: "fixture-only-key".into(),
-                command: None,
-                output: None,
-                limits: Default::default(),
-                model_route: None,
-            },
-        );
-        runtime.inner.config_snapshot.store(Arc::new(snapshot));
-        let (result, _) = execute("ListWebSearchProviders", serde_json::json!({}))
+        runtime
+            .inner
+            .tools
+            .execute(
+                &runtime,
+                &agent_id,
+                &AuthorityClass::OperatorInstruction,
+                &call,
+            )
             .await
-            .unwrap();
-        let mut payload = result.envelope.result.unwrap();
-        // The runtime adds this receipt field to tool results.
-        payload.as_object_mut().unwrap().remove("output_ref");
-        assert_eq!(payload, expected);
-    }
-    let bad_input = execute(
+    };
+    let baseline = runtime.inner.config_snapshot.load_full();
+    let check_discovery =
+        async |case: &str, kind: WebProviderKind, provider: &str, expected: serde_json::Value| {
+            let mut snapshot = (*baseline).clone();
+            let web = &mut snapshot.web_config;
+            web.providers.clear();
+            web.providers.insert(
+                "fixture".into(),
+                WebProviderConfig {
+                    base_url: matches!(kind, WebProviderKind::Brave)
+                        .then(|| "http://127.0.0.1:1/non-public-endpoint".into()),
+                    kind,
+                    engine_id: None,
+                    api_key: "fixture-only-key".into(),
+                    command: None,
+                    output: None,
+                    limits: Default::default(),
+                    model_route: None,
+                },
+            );
+            for (enabled, payload) in [
+                (true, expected),
+                (false, serde_json::json!({"providers":[]})),
+            ] {
+                if case == "ListWebSearchProviders" {
+                    snapshot.web_config.search.enabled = enabled;
+                } else {
+                    snapshot.web_config.fetch.enabled = enabled;
+                }
+                runtime
+                    .inner
+                    .config_snapshot
+                    .store(Arc::new(snapshot.clone()));
+                let (result, _) = execute(case, serde_json::json!({}))
+                    .await
+                    .unwrap_or_else(|e| panic!("case={case} enabled={enabled}: {e}"));
+                let mut actual = result
+                    .envelope
+                    .result
+                    .unwrap_or_else(|| panic!("case={case} enabled={enabled}: missing result"));
+                if let Some(fields) = actual.as_object_mut() {
+                    fields.remove("output_ref");
+                }
+                assert_eq!(actual, payload, "case={case} enabled={enabled}");
+            }
+            let err = execute(case, serde_json::json!({"provider":provider}))
+                .await
+                .expect_err(&format!("case={case}: unexpected provider argument"));
+            assert_eq!(
+                crate::runtime_error::describe_runtime_error(&err).code,
+                "invalid_tool_input",
+                "case={case}"
+            );
+        };
+    check_discovery(
         "ListWebSearchProviders",
-        serde_json::json!({"provider":"duckduckgo"}),
+        WebProviderKind::Brave,
+        "duckduckgo",
+        serde_json::json!({"providers":[
+            {"provider_id":"duckduckgo","source":"builtin"},
+            {"provider_id":"fixture","source":"configured"},
+        ]}),
     )
-    .await
-    .unwrap_err();
-    assert_eq!(
-        crate::runtime_error::describe_runtime_error(&bad_input).code,
-        "invalid_tool_input"
-    );
-
-    let mut snapshot = (*runtime.inner.config_snapshot.load_full()).clone();
-    snapshot.web_config.search.enabled = true;
-    runtime.inner.config_snapshot.store(Arc::new(snapshot));
-    policy.revision += 1;
-    policy.rules.push(crate::types::AgentCapabilityPolicyRule {
-        family: crate::types::AgentCapabilityFamily::Web,
-        effect: crate::types::AgentPolicyEffect::Deny,
-    });
-    host.runtime_db()
-        .agent_canonical_relations()
-        .upsert_capability_policy(&policy)
-        .unwrap();
-    let tools = runtime.filtered_tool_specs().await.unwrap();
-    for name in ["WebSearch", "ListWebSearchProviders"] {
-        assert!(!tools.iter().any(|tool| tool.name == name));
-        let error = execute(name, serde_json::json!({})).await.unwrap_err();
-        assert_eq!(
-            crate::runtime_error::describe_runtime_error(&error).code,
-            "agent_capability_not_allowed"
-        );
-    }
-}
-
-#[tokio::test]
-async fn web_fetch_provider_discovery_shares_visibility_and_admission() {
-    let (_home, host, runtime) = host_backed_test_runtime().await;
-    let mut policy = runtime.agent_capability_policy().await.unwrap().unwrap();
-    let agent_id = runtime.agent_id().await.unwrap();
-    let execute = |name: &str, input| {
-        let call = crate::tool::ToolCall {
-            id: "web-fetch-provider-discovery-test".into(),
-            name: name.into(),
-            input,
-        };
-        let runtime = &runtime;
-        let agent_id = &agent_id;
-        async move {
-            runtime
-                .inner
-                .tools
-                .execute(
-                    runtime,
-                    agent_id,
-                    &AuthorityClass::OperatorInstruction,
-                    &call,
-                )
-                .await
-        }
-    };
-
-    for (enabled, expected) in [
-        (
-            true,
-            serde_json::json!({"providers":[
-                {"provider_id":null,"kind":"local_http","extract_modes":["auto","text","raw"]},
-                {"provider_id":"fixture","kind":"deepseek","extract_modes":["auto"]},
-            ]}),
-        ),
-        (false, serde_json::json!({"providers":[]})),
-    ] {
-        let mut snapshot = (*runtime.inner.config_snapshot.load_full()).clone();
-        snapshot.web_config.fetch.enabled = enabled;
-        snapshot.web_config.providers.clear();
-        snapshot.web_config.providers.insert(
-            "fixture".into(),
-            holon_web_retrieval::WebProviderConfig {
-                kind: holon_web_retrieval::WebProviderKind::DeepSeek,
-                base_url: None,
-                engine_id: None,
-                api_key: "fixture-only-key".into(),
-                command: None,
-                output: None,
-                limits: Default::default(),
-                model_route: None,
-            },
-        );
-        runtime.inner.config_snapshot.store(Arc::new(snapshot));
-        let (result, _) = execute("ListWebFetchProviders", serde_json::json!({}))
-            .await
-            .unwrap();
-        let mut payload = result.envelope.result.unwrap();
-        // The runtime adds this receipt field to tool results.
-        payload.as_object_mut().unwrap().remove("output_ref");
-        assert_eq!(payload, expected);
-    }
-    let bad_input = execute(
+    .await;
+    check_discovery(
         "ListWebFetchProviders",
-        serde_json::json!({"provider":"fixture"}),
+        WebProviderKind::DeepSeek,
+        "fixture",
+        serde_json::json!({"providers":[
+            {"provider_id":null,"kind":"local_http","extract_modes":["auto","text","raw"]},
+            {"provider_id":"fixture","kind":"deepseek","extract_modes":["auto"]},
+        ]}),
     )
-    .await
-    .unwrap_err();
-    assert_eq!(
-        crate::runtime_error::describe_runtime_error(&bad_input).code,
-        "invalid_tool_input"
-    );
+    .await;
 
-    let mut snapshot = (*runtime.inner.config_snapshot.load_full()).clone();
+    let mut snapshot = (*baseline).clone();
+    snapshot.web_config.search.enabled = true;
     snapshot.web_config.fetch.enabled = true;
     runtime.inner.config_snapshot.store(Arc::new(snapshot));
+    let names = [
+        "WebSearch",
+        "ListWebSearchProviders",
+        "WebFetch",
+        "ListWebFetchProviders",
+    ];
+    // Discovery is callable but not advertised to the model.
+    assert_tool_visibility(
+        &runtime,
+        "web_allowed",
+        &["WebSearch", "WebFetch"],
+        &["ListWebSearchProviders", "ListWebFetchProviders"],
+    )
+    .await;
+    let mut policy = runtime.agent_capability_policy().await.unwrap().unwrap();
     policy.revision += 1;
     policy.rules.push(crate::types::AgentCapabilityPolicyRule {
         family: crate::types::AgentCapabilityFamily::Web,
@@ -790,55 +735,17 @@ async fn web_fetch_provider_discovery_shares_visibility_and_admission() {
         .agent_canonical_relations()
         .upsert_capability_policy(&policy)
         .unwrap();
-    let tools = runtime.filtered_tool_specs().await.unwrap();
-    for name in ["WebFetch", "ListWebFetchProviders"] {
-        assert!(!tools.iter().any(|tool| tool.name == name));
-        let error = execute(name, serde_json::json!({})).await.unwrap_err();
+    assert_tool_visibility(&runtime, "web_denied", &[], &names).await;
+    for case in names {
+        let error = execute(case, serde_json::json!({}))
+            .await
+            .expect_err(&format!("case={case}: web denied"));
         assert_eq!(
             crate::runtime_error::describe_runtime_error(&error).code,
-            "agent_capability_not_allowed"
+            "agent_capability_not_allowed",
+            "case={case}"
         );
     }
-}
-
-#[tokio::test]
-async fn filtered_tool_specs_keep_local_environment_visible_when_authority_expanding_denied() {
-    let (_home, host, runtime) = host_backed_test_runtime().await;
-    let mut policy = runtime.agent_capability_policy().await.unwrap().unwrap();
-    policy.revision += 1;
-    policy.rules.push(crate::types::AgentCapabilityPolicyRule {
-        family: crate::types::AgentCapabilityFamily::AuthorityExpanding,
-        effect: crate::types::AgentPolicyEffect::Deny,
-    });
-    host.runtime_db()
-        .agent_canonical_relations()
-        .upsert_capability_policy(&policy)
-        .unwrap();
-
-    let tools = runtime.filtered_tool_specs().await.unwrap();
-
-    assert!(tools.iter().any(|tool| tool.name == "SwitchWorkspace"));
-    assert!(tools.iter().any(|tool| tool.name == "CreateWorktree"));
-    assert!(tools.iter().any(|tool| tool.name == "RemoveWorktree"));
-    assert!(!tools.iter().any(|tool| tool.name == "UseWorkspace"));
-    assert!(!tools.iter().any(|tool| tool.name == "EnterWorkspace"));
-    assert!(!tools.iter().any(|tool| tool.name == "ExitWorkspace"));
-}
-
-#[tokio::test]
-async fn filtered_tool_specs_keep_agent_creation_family_for_public_named_agent() {
-    let (_home, _host, runtime) = host_backed_test_runtime().await;
-    let tools = runtime.filtered_tool_specs().await.unwrap();
-
-    assert!(tools.iter().any(|tool| tool.name == "CreateAgent"));
-    assert!(tools.iter().any(|tool| tool.name == "InvokeAgent"));
-    assert!(tools.iter().any(|tool| tool.name == "SendAgentMessage"));
-    assert!(!tools.iter().any(|tool| tool.name == "SpawnAgent"));
-    assert!(tools.iter().any(|tool| tool.name == "SwitchWorkspace"));
-    assert!(tools.iter().any(|tool| tool.name == "AttachWorkspace"));
-    assert!(!tools.iter().any(|tool| tool.name == "UseWorkspace"));
-    assert!(!tools.iter().any(|tool| tool.name == "EnterWorkspace"));
-    assert!(!tools.iter().any(|tool| tool.name == "ExitWorkspace"));
 }
 
 #[tokio::test]
@@ -1383,7 +1290,8 @@ async fn send_agent_message_without_round_falls_back_to_the_legacy_key_shape() {
 }
 
 #[tokio::test]
-async fn schedule_command_task_rejects_when_process_execution_disabled() {
+async fn execution_profile_rejects_disabled_commands_children_and_worktrees() {
+    use crate::types::ChildAgentWorkspaceMode::{Inherit, Worktree};
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let runtime = RuntimeHandle::new(
@@ -1396,104 +1304,96 @@ async fn schedule_command_task_rejects_when_process_execution_disabled() {
         context_config(),
     )
     .unwrap();
-    {
-        let mut guard = runtime.inner.agent.lock().await;
-        guard.state.execution_profile.process_execution_exposed = false;
-        guard.persist_state(&runtime.inner.storage).unwrap();
+
+    let baseline = runtime.agent_state().await.unwrap().execution_profile;
+    let no_background = ExecutionProfile {
+        allow_background_tasks: false,
+        ..baseline.clone()
+    };
+    let no_process = ExecutionProfile {
+        process_execution_exposed: false,
+        ..baseline.clone()
+    };
+    for (case, profile, expected) in [
+        (
+            "command_no_process",
+            no_process,
+            "process execution is disabled",
+        ),
+        (
+            "command_no_background",
+            no_background.clone(),
+            "background tasks are disabled",
+        ),
+    ] {
+        set_execution_profile(&runtime, profile).await;
+        let err = runtime
+            .schedule_command_task(
+                "demo".into(),
+                crate::types::CommandTaskSpec {
+                    cmd: "printf test".into(),
+                    workdir: None,
+                    shell: None,
+                    login: true,
+                    tty: false,
+                    yield_time_ms: 100,
+                    max_output_tokens: None,
+                    accepts_input: false,
+                    terminal_reentry: false,
+                },
+                AuthorityClass::OperatorInstruction,
+            )
+            .await
+            .expect_err(&format!("case={case}: command must be rejected"));
+        assert!(err.to_string().contains(expected), "case={case}: {err}");
     }
 
-    let err = runtime
-        .schedule_command_task(
-            "demo".into(),
-            crate::types::CommandTaskSpec {
-                cmd: "printf test".into(),
-                workdir: None,
-                shell: None,
-                login: true,
-                tty: false,
-                yield_time_ms: 100,
-                max_output_tokens: None,
-                accepts_input: false,
-                terminal_reentry: false,
-            },
-            AuthorityClass::OperatorInstruction,
-        )
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("process execution is disabled"));
-}
+    for (case, mode) in [
+        ("inherited_child_no_background", Inherit),
+        ("worktree_child_no_background", Worktree),
+    ] {
+        set_execution_profile(&runtime, no_background.clone()).await;
+        let err = runtime
+            .schedule_child_agent_task(
+                "demo".into(),
+                "prompt".into(),
+                AuthorityClass::OperatorInstruction,
+                mode,
+            )
+            .await
+            .expect_err(&format!("case={case}: child must be rejected"));
+        assert!(
+            err.to_string().contains("background tasks are disabled"),
+            "case={case}: {err}"
+        );
+    }
 
-#[tokio::test]
-async fn schedule_inherited_child_agent_task_rejects_when_background_tasks_disabled() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
+    let case = "managed_worktrees_disabled";
+    set_execution_profile(
+        &runtime,
+        ExecutionProfile {
+            supports_managed_worktrees: false,
+            ..baseline
+        },
     )
-    .unwrap();
-    {
-        let mut guard = runtime.inner.agent.lock().await;
-        guard.state.execution_profile.allow_background_tasks = false;
-        guard.persist_state(&runtime.inner.storage).unwrap();
-    }
+    .await;
+    let workspace_entry = WorkspaceEntry::new("ws-1", workspace.path().to_path_buf(), None);
+    runtime.attach_workspace(&workspace_entry).await.unwrap();
 
     let err = runtime
-        .schedule_child_agent_task(
-            "demo".into(),
-            "prompt".into(),
-            AuthorityClass::OperatorInstruction,
-            crate::types::ChildAgentWorkspaceMode::Inherit,
+        .enter_workspace(
+            &workspace_entry,
+            crate::system::WorkspaceProjectionKind::GitWorktreeRoot,
+            crate::system::WorkspaceAccessMode::ExclusiveWrite,
+            None,
+            Some("feature-1".into()),
         )
         .await
-        .unwrap_err();
-    assert!(err.to_string().contains("background tasks are disabled"));
-}
-
-#[tokio::test]
-async fn schedule_command_task_rejects_when_background_tasks_disabled() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    {
-        let mut guard = runtime.inner.agent.lock().await;
-        guard.state.execution_profile.allow_background_tasks = false;
-        guard.persist_state(&runtime.inner.storage).unwrap();
-    }
-
-    let err = runtime
-        .schedule_command_task(
-            "demo".into(),
-            crate::types::CommandTaskSpec {
-                cmd: "printf test".into(),
-                workdir: None,
-                shell: None,
-                login: true,
-                tty: false,
-                yield_time_ms: 100,
-                max_output_tokens: None,
-                accepts_input: false,
-                terminal_reentry: false,
-            },
-            AuthorityClass::OperatorInstruction,
-        )
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("background tasks are disabled"));
+        .expect_err(&format!("case={case}: worktree must be rejected"));
+    assert!(
+        err.to_string().contains("git_worktree_root is disabled"),
+        "case={case}: {err}"
+    );
 }
 
 #[tokio::test]
@@ -2117,73 +2017,6 @@ async fn list_tasks_tool_returns_bounded_metadata_and_accepts_legacy_alias() {
     assert_eq!(legacy_payload["tasks"].as_array().unwrap().len(), 3);
 }
 
-#[tokio::test]
-async fn enter_git_worktree_root_rejects_when_managed_worktrees_disabled() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    {
-        let mut guard = runtime.begin_mutation().await.unwrap();
-        guard.state.execution_profile.supports_managed_worktrees = false;
-        guard.persist_state(&runtime.inner.storage).await.unwrap();
-    }
-    let workspace_entry = WorkspaceEntry::new("ws-1", workspace.path().to_path_buf(), None);
-    runtime.attach_workspace(&workspace_entry).await.unwrap();
-
-    let err = runtime
-        .enter_workspace(
-            &workspace_entry,
-            crate::system::WorkspaceProjectionKind::GitWorktreeRoot,
-            crate::system::WorkspaceAccessMode::ExclusiveWrite,
-            None,
-            Some("feature-1".into()),
-        )
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("git_worktree_root is disabled"));
-}
-
-#[tokio::test]
-async fn schedule_worktree_child_agent_task_rejects_when_background_tasks_disabled() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    {
-        let mut guard = runtime.inner.agent.lock().await;
-        guard.state.execution_profile.allow_background_tasks = false;
-        guard.persist_state(&runtime.inner.storage).unwrap();
-    }
-
-    let err = runtime
-        .schedule_child_agent_task(
-            "demo".into(),
-            "prompt".into(),
-            AuthorityClass::OperatorInstruction,
-            crate::types::ChildAgentWorkspaceMode::Worktree,
-        )
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("background tasks are disabled"));
-}
-
 #[test]
 fn current_input_summary_extracts_body_from_context_section() {
     let prompt = EffectivePrompt {
@@ -2260,57 +2093,103 @@ fn current_input_summary_extracts_body_from_context_section() {
 }
 
 #[tokio::test]
-async fn get_agent_default_returns_current_agent_summary() {
-    let (_home, _host, runtime) = host_backed_test_runtime().await;
+async fn get_agent_reports_self_unloaded_peer_and_supervised_child() {
+    use crate::types::{
+        AgentIdentityRecord, AgentKind, AgentOwnership, AgentProfilePreset, AgentVisibility,
+    };
+
+    let (_home, host, runtime) = host_backed_test_runtime().await;
+
+    let get = async |case: &str, input| {
+        crate::tool::tools::execute_builtin_tool(
+            &runtime,
+            "default",
+            &AuthorityClass::OperatorInstruction,
+            &crate::tool::ToolCall {
+                id: format!("agent-get-{case}"),
+                name: "GetAgent".into(),
+                input,
+            },
+        )
+        .await
+    };
+    let summary = async |case: &str, input| {
+        let result = get(case, input)
+            .await
+            .unwrap_or_else(|e| panic!("case={case}: {e}"));
+        assert!(!result.is_error(), "case={case}: GetAgent failed");
+        assert!(
+            serde_json::to_string(&result.envelope)
+                .unwrap()
+                .contains(case),
+            "case={case}: missing agent id"
+        );
+        let payload = result
+            .envelope
+            .result
+            .unwrap_or_else(|| panic!("case={case}: missing result"));
+        serde_json::from_value::<crate::types::GetAgentResult>(payload)
+            .unwrap_or_else(|e| panic!("case={case}: {e}"))
+    };
     let current_agent_id = runtime.agent_state().await.unwrap().id;
-
-    let result = crate::tool::tools::execute_builtin_tool(
-        &runtime,
-        "default",
-        &AuthorityClass::OperatorInstruction,
-        &crate::tool::ToolCall {
-            id: "agent-get-default".into(),
-            name: "GetAgent".into(),
-            input: serde_json::json!({}),
-        },
-    )
-    .await
-    .expect("GetAgent with no args should succeed");
+    let compact = summary("default", serde_json::json!({})).await;
+    assert_eq!(compact.agent.agent.id, current_agent_id, "case=default");
+    assert!(compact.agent.active_children.is_empty(), "case=default");
     assert!(
-        !result.is_error(),
-        "GetAgent default should not be an error"
+        get("removed_full", serde_json::json!({"detail":"full"}))
+            .await
+            .is_err(),
+        "case=removed_full: must reject former full mode"
     );
-    let envelope = result.envelope;
-    let envelope_str = serde_json::to_string(&envelope).unwrap();
-    assert!(
-        envelope_str.contains("default"),
-        "GetAgent default should contain 'default' agent id"
-    );
-    let compact = envelope
-        .result
-        .clone()
-        .expect("compact GetAgent result should be present");
-    let compact: crate::types::GetAgentResult =
-        serde_json::from_value(compact).expect("compact GetAgent result should deserialize");
-    assert_eq!(compact.agent.agent.id, current_agent_id);
 
-    assert!(compact.agent.active_children.is_empty());
-
-    let removed_mode = crate::tool::tools::execute_builtin_tool(
-        &runtime,
-        "default",
-        &AuthorityClass::OperatorInstruction,
-        &crate::tool::ToolCall {
-            id: "agent-get-removed-full".into(),
-            name: "GetAgent".into(),
-            input: serde_json::json!({"detail": "full"}),
-        },
-    )
-    .await;
-    assert!(
-        removed_mode.is_err(),
-        "GetAgent must reject the former full mode"
+    let observer = AgentIdentityRecord::new(
+        "observer-bot",
+        AgentKind::Named,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
     );
+    host.append_agent_identity(&observer).unwrap();
+    host.runtime_db()
+        .agent_identities()
+        .upsert(&observer)
+        .unwrap();
+    let observer_storage = host.agent_storage("observer-bot").unwrap();
+    observer_storage
+        .write_agent_for_fixture(&crate::types::AgentState::new("observer-bot"))
+        .unwrap();
+    let case = "observer-bot";
+    assert!(
+        host.try_get_loaded_runtime(case).await.is_none(),
+        "case={case}: must start unloaded"
+    );
+    let peer = summary(case, serde_json::json!({"agent_id":case})).await;
+    assert_eq!(peer.agent.agent.id, case, "case={case}");
+    assert!(
+        host.try_get_loaded_runtime(case).await.is_none(),
+        "case={case}: must stay unloaded"
+    );
+
+    let child = AgentIdentityRecord::new(
+        "child_agentget_test",
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some(host.config().default_agent_id.clone()),
+        Some("task-agentget-test".into()),
+    );
+    host.append_agent_identity(&child).unwrap();
+
+    let child_storage = host.agent_storage("child_agentget_test").unwrap();
+    let mut child_state = crate::types::AgentState::new("child_agentget_test");
+    child_state.status = crate::types::AgentStatus::AwakeRunning;
+    child_storage.write_agent_for_fixture(&child_state).unwrap();
+    let case = "child_agentget_test";
+    let child = summary(case, serde_json::json!({"agent_id":case})).await;
+    assert_eq!(child.agent.agent.id, case, "case={case}");
 }
 
 #[tokio::test]
@@ -2633,106 +2512,6 @@ async fn wait_for_timer_validation_returns_recoverable_tool_errors() {
     assert_eq!(payload["wake_resolution"], "inferred_from_resource");
     assert_eq!(payload["reason_resolution"], "generated");
     assert_eq!(payload["reason"], format!("waiting for timer {}", timer.id));
-}
-
-#[tokio::test]
-async fn get_agent_with_agent_id_returns_requested_agent() {
-    use crate::types::{
-        AgentIdentityRecord, AgentKind, AgentOwnership, AgentProfilePreset, AgentVisibility,
-    };
-
-    let (_home, host, runtime) = host_backed_test_runtime().await;
-
-    let observer = AgentIdentityRecord::new(
-        "observer-bot",
-        AgentKind::Named,
-        AgentVisibility::Public,
-        AgentOwnership::SelfOwned,
-        AgentProfilePreset::PublicNamed,
-        None,
-        None,
-    );
-    host.append_agent_identity(&observer).unwrap();
-    host.runtime_db()
-        .agent_identities()
-        .upsert(&observer)
-        .unwrap();
-    let observer_storage = host.agent_storage("observer-bot").unwrap();
-    observer_storage
-        .write_agent_for_fixture(&crate::types::AgentState::new("observer-bot"))
-        .unwrap();
-    assert!(host.try_get_loaded_runtime("observer-bot").await.is_none());
-
-    let result = crate::tool::tools::execute_builtin_tool(
-        &runtime,
-        "default",
-        &AuthorityClass::OperatorInstruction,
-        &crate::tool::ToolCall {
-            id: "agent-get-target".into(),
-            name: "GetAgent".into(),
-            input: serde_json::json!({ "agent_id": "observer-bot" }),
-        },
-    )
-    .await
-    .expect("GetAgent with agent_id should succeed");
-    assert!(
-        !result.is_error(),
-        "GetAgent with agent_id should not be an error"
-    );
-    let envelope_str = serde_json::to_string(&result.envelope).unwrap();
-    assert!(
-        envelope_str.contains("observer-bot"),
-        "GetAgent result should contain requested agent id"
-    );
-    assert!(
-        host.try_get_loaded_runtime("observer-bot").await.is_none(),
-        "GetAgent must not start an unloaded target runtime"
-    );
-}
-
-#[tokio::test]
-async fn get_agent_with_agent_id_can_access_child() {
-    use crate::types::{AgentKind, AgentOwnership, AgentProfilePreset, AgentVisibility};
-
-    let (_home, host, runtime) = host_backed_test_runtime().await;
-
-    let child = crate::types::AgentIdentityRecord::new(
-        "child_agentget_test",
-        AgentKind::Child,
-        AgentVisibility::Private,
-        AgentOwnership::ParentSupervised,
-        AgentProfilePreset::PrivateChild,
-        Some(host.config().default_agent_id.clone()),
-        Some("task-agentget-test".into()),
-    );
-    host.append_agent_identity(&child).unwrap();
-
-    let child_storage = host.agent_storage("child_agentget_test").unwrap();
-    let mut child_state = crate::types::AgentState::new("child_agentget_test");
-    child_state.status = crate::types::AgentStatus::AwakeRunning;
-    child_storage.write_agent_for_fixture(&child_state).unwrap();
-
-    let result = crate::tool::tools::execute_builtin_tool(
-        &runtime,
-        "default",
-        &AuthorityClass::OperatorInstruction,
-        &crate::tool::ToolCall {
-            id: "agent-get-child".into(),
-            name: "GetAgent".into(),
-            input: serde_json::json!({ "agent_id": "child_agentget_test" }),
-        },
-    )
-    .await
-    .expect("GetAgent with child agent_id should succeed");
-    assert!(
-        !result.is_error(),
-        "GetAgent with child should not be an error"
-    );
-    let envelope_str = serde_json::to_string(&result.envelope).unwrap();
-    assert!(
-        envelope_str.contains("child_agentget_test"),
-        "GetAgent result should contain child agent id"
-    );
 }
 
 #[tokio::test]
