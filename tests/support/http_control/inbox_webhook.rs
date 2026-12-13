@@ -670,8 +670,7 @@ pub async fn inbox_webhook_unread_backpressure_contract() -> Result<()> {
     .await
 }
 
-/// Declared agent callers are narrowed to self and must hold the
-/// ExternalTrigger capability family; both fail closed.
+/// A peer can manage the target's webhook only when the target allows it.
 pub async fn inbox_webhook_control_caller_authorization_is_fail_closed() -> Result<()> {
     let config = TestConfigBuilder::new()
         .with_control_token(TOKEN)
@@ -681,7 +680,6 @@ pub async fn inbox_webhook_control_caller_authorization_is_fail_closed() -> Resu
     let client = Client::new();
     let root = format!("{base}/api/control/agents/default/inbox/webhooks");
 
-    // Cross-agent declaration is rejected even with valid control auth.
     let cross = expect_json(
         client
             .post(format!("{root}/ensure"))
@@ -689,10 +687,10 @@ pub async fn inbox_webhook_control_caller_authorization_is_fail_closed() -> Resu
             .header(CALLER, "other")
             .send()
             .await?,
-        StatusCode::FORBIDDEN,
+        StatusCode::OK,
     )
     .await?;
-    assert_eq!(cross["code"], "agent_scope_denied");
+    assert!(cross["webhook_url"].is_string());
 
     let filters = json!({
         "receive": {"include": {"event_name": ["chat"]}},
@@ -714,16 +712,17 @@ pub async fn inbox_webhook_control_caller_authorization_is_fail_closed() -> Resu
     )
     .await?;
     assert_eq!(listed["items"][0]["filters"], filters);
-    assert_eq!(
+    let peer_listed = expect_json(
         client
             .get(&root)
             .bearer_auth(TOKEN)
             .header(CALLER, "other")
             .send()
-            .await?
-            .status(),
-        StatusCode::FORBIDDEN
-    );
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(peer_listed["items"][0]["filters"], filters);
     let ingress = format!(
         "{base}/api/inbox/webhooks/{}",
         ensured["webhook_url"]
@@ -786,6 +785,17 @@ pub async fn inbox_webhook_control_caller_authorization_is_fail_closed() -> Resu
     )
     .await?;
     assert_eq!(denied["code"], "capability_denied");
+    let peer_denied = expect_json(
+        client
+            .get(&root)
+            .bearer_auth(TOKEN)
+            .header(CALLER, "other")
+            .send()
+            .await?,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    assert_eq!(peer_denied["code"], "capability_denied");
 
     server.abort();
     Ok(())

@@ -560,29 +560,6 @@ async fn resolve_agent_id(client: &LocalClient, agent: Option<String>) -> Result
     }
 }
 
-/// Resolve the target agent for `agent trigger` commands. Agent caller mode
-/// fails closed: malformed ambient context errors before any request, and an
-/// explicit `--agent` other than the caller agent is rejected.
-async fn resolve_trigger_agent(
-    client: &LocalClient,
-    context: Option<AgentInvocationContext>,
-    agent: Option<String>,
-) -> Result<String> {
-    match (context, agent) {
-        (Some(context), Some(agent)) => {
-            if agent != context.caller_agent_id {
-                return Err(anyhow!(
-                    "agent_scope_denied: agent mode may only manage its own external trigger; \
-                     omit --agent to target the caller agent"
-                ));
-            }
-            Ok(agent)
-        }
-        (Some(context), None) => Ok(context.caller_agent_id),
-        (None, agent) => resolve_agent_id(client, agent).await,
-    }
-}
-
 /// Project the sanitized external trigger list response (limit=1) into a
 /// single-resource status object. Never carries token or URL material.
 fn trigger_status_json(response: &serde_json::Value) -> serde_json::Value {
@@ -614,18 +591,11 @@ fn trigger_status_json(response: &serde_json::Value) -> serde_json::Value {
 }
 
 async fn handle_agent_trigger(config: &AppConfig, command: AgentTriggerCommands) -> Result<()> {
-    // Fail closed on malformed or incomplete ambient caller context before
-    // any control request leaves this process.
-    let context = cli_invocation_context()?;
-    let _authority = authority_class_for_cli_context(context.clone())?;
-    let client = LocalClient::new(config.clone())?.with_caller_agent_id(
-        context
-            .as_ref()
-            .map(|context| context.caller_agent_id.clone()),
-    )?;
+    let caller = control_caller()?;
+    let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller.clone())?;
     match command {
         AgentTriggerCommands::Url { agent } => {
-            let agent_id = resolve_trigger_agent(&client, context, agent).await?;
+            let agent_id = control_target(&client, agent.as_deref(), caller.as_deref()).await?;
             let value: serde_json::Value = client
                 .post_control_json(
                     &format!("/control/agents/{agent_id}/external-triggers/ensure"),
@@ -635,7 +605,7 @@ async fn handle_agent_trigger(config: &AppConfig, command: AgentTriggerCommands)
             print_json(&value)
         }
         AgentTriggerCommands::Status { agent } => {
-            let agent_id = resolve_trigger_agent(&client, context, agent).await?;
+            let agent_id = control_target(&client, agent.as_deref(), caller.as_deref()).await?;
             let response: serde_json::Value = client
                 .get_control_json(&format!(
                     "/control/agents/{agent_id}/external-triggers?limit=1"
@@ -644,7 +614,7 @@ async fn handle_agent_trigger(config: &AppConfig, command: AgentTriggerCommands)
             print_json(&trigger_status_json(&response))
         }
         AgentTriggerCommands::Rotate { agent } => {
-            let agent_id = resolve_trigger_agent(&client, context, agent).await?;
+            let agent_id = control_target(&client, agent.as_deref(), caller.as_deref()).await?;
             let value: serde_json::Value = client
                 .post_control_json(
                     &format!("/control/agents/{agent_id}/reset-callback"),
@@ -654,7 +624,7 @@ async fn handle_agent_trigger(config: &AppConfig, command: AgentTriggerCommands)
             print_json(&value)
         }
         AgentTriggerCommands::Revoke { agent, id } => {
-            let agent_id = resolve_trigger_agent(&client, context, agent).await?;
+            let agent_id = control_target(&client, agent.as_deref(), caller.as_deref()).await?;
             let mut payload = serde_json::json!({});
             if let Some(external_trigger_id) = id {
                 payload["external_trigger_id"] = serde_json::json!(external_trigger_id);
@@ -2822,16 +2792,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trigger_agent_scope_rejects_cross_agent_targets() -> anyhow::Result<()> {
+    async fn trigger_agent_scope_prefers_explicit_target() -> anyhow::Result<()> {
         let client = LocalClient::new(test_config())?;
-        let context = Some(trigger_caller_context());
-        let denied = resolve_trigger_agent(&client, context.clone(), Some("agent-b".into())).await;
-        let error = denied.unwrap_err().to_string();
-        assert!(error.contains("agent_scope_denied"), "{error}");
-        let self_default = resolve_trigger_agent(&client, context.clone(), None).await?;
-        assert_eq!(self_default, "agent-a");
-        let explicit_self = resolve_trigger_agent(&client, context, Some("agent-a".into())).await?;
-        assert_eq!(explicit_self, "agent-a");
+        assert_eq!(
+            control_target(&client, Some("agent-b"), Some("agent-a")).await?,
+            "agent-b"
+        );
+        assert_eq!(
+            control_target(&client, None, Some("agent-a")).await?,
+            "agent-a"
+        );
         Ok(())
     }
 
@@ -7364,17 +7334,12 @@ async fn run_daemon_command(
         ),
         DaemonCommands::Quarantine {
             retry: Some(agent_id),
-        } => {
-            anyhow::ensure!(
-                cli_invocation_context()?.is_none(),
-                "quarantine retry is an operator-only operation"
-            );
-            DaemonCommandPayload::Data(
-                LocalClient::new(config.clone())?
-                    .retry_constructor_quarantine(&agent_id)
-                    .await?,
-            )
-        }
+        } => DaemonCommandPayload::Data(
+            LocalClient::new(config.clone())?
+                .with_caller_agent_id(control_caller()?)?
+                .retry_constructor_quarantine(&agent_id)
+                .await?,
+        ),
         DaemonCommands::ValidateStartup { migrate } => {
             use holon::startup_validation::{ReportStatus, StartupValidationMode};
             let mode = if migrate {
@@ -7507,13 +7472,10 @@ fn daemon_status_blocker(
 }
 
 async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands) -> Result<()> {
-    let client = LocalClient::new(config.clone())?;
+    let caller = control_caller()?;
+    let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller.clone())?;
     match command {
         WorkspaceCommands::Repair { path } => {
-            anyhow::ensure!(
-                cli_invocation_context()?.is_none(),
-                "workspace repair is an operator-only operation"
-            );
             anyhow::ensure!(
                 !path.as_os_str().is_empty(),
                 "workspace path must not be empty"
@@ -7536,9 +7498,7 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
             Ok(())
         }
         WorkspaceCommands::List { agent, all } => {
-            let caller = cli_invocation_context()?.map(|context| context.caller_agent_id);
             let view = workspace_list_view(agent.as_deref(), all, caller.as_deref())?;
-            let client = client.with_caller_agent_id(caller)?;
             print_json(&serde_json::to_value(client.list_workspaces(view).await?)?)
         }
         WorkspaceCommands::Attach { agent, path } => {
@@ -7554,12 +7514,6 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
             confirm_agent_home_recovery,
         } => {
             let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
-            if confirm_agent_home_recovery {
-                anyhow::ensure!(
-                    cli_invocation_context()?.is_none(),
-                    "AgentHome recovery confirmation is only available to operators"
-                );
-            }
             print_json(&serde_json::to_value(
                 client
                     .exit_workspace_with_recovery_confirmation(&agent, confirm_agent_home_recovery)
@@ -7578,17 +7532,11 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
         WorkspaceCommands::Reconcile {
             workspace_id,
             apply,
-        } => {
-            anyhow::ensure!(
-                cli_invocation_context()?.is_none(),
-                "workspace reconcile is only available to operators"
-            );
-            print_json(&serde_json::to_value(
-                client
-                    .reconcile_workspace_roots(&workspace_id, apply)
-                    .await?,
-            )?)
-        }
+        } => print_json(&serde_json::to_value(
+            client
+                .reconcile_workspace_roots(&workspace_id, apply)
+                .await?,
+        )?),
     }
 }
 
@@ -7889,21 +7837,13 @@ fn cli_target_agent(config: &AppConfig, explicit: Option<String>) -> Result<Stri
         .unwrap_or_else(|| config.default_agent_id.clone()))
 }
 
-fn cli_agent_list_parent(parent: String) -> Result<String> {
-    let context = cli_invocation_context()?;
+fn cli_agent_list_parent(parent: String, caller: Option<&str>) -> Result<String> {
     if parent == "self" {
-        return context
-            .map(|context| context.caller_agent_id)
-            .ok_or_else(|| anyhow!("agent_scope_denied: --parent self requires agent mode"));
+        return caller
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow!("--parent self requires agent mode"));
     }
-    if let Some(context) = context {
-        if context.caller_agent_id != parent {
-            return Err(anyhow!(
-                "agent_scope_denied: agent mode may only query its own direct children; \
-                 use --parent self"
-            ));
-        }
-    }
+    holon::types::ids::validate_agent_id_format(&parent)?;
     Ok(parent)
 }
 
@@ -7911,11 +7851,7 @@ async fn handle_queue_command(config: &AppConfig, command: QueueCommands) -> Res
     use holon::client::wire::QueueDispositionsQuery;
     use holon::types::QueueDisposition;
 
-    anyhow::ensure!(
-        cli_invocation_context()?.is_none(),
-        "queue dispositions are operator-only"
-    );
-    let client = LocalClient::new(config.clone())?;
+    let client = LocalClient::new(config.clone())?.with_caller_agent_id(control_caller()?)?;
     match command {
         QueueCommands::Dispositions {
             agent,
@@ -7950,6 +7886,65 @@ async fn handle_queue_command(config: &AppConfig, command: QueueCommands) -> Res
             print_json(&serde_json::json!({"acknowledged": true}))
         }
     }
+}
+
+async fn control_target(
+    client: &LocalClient,
+    explicit_agent: Option<&str>,
+    caller: Option<&str>,
+) -> Result<String> {
+    let agent_id = match explicit_agent.or(caller) {
+        Some(agent) => agent.to_owned(),
+        None => client
+            .configured_default_agent_id()
+            .await?
+            .ok_or_else(|| anyhow!("no default agent configured; create an agent first"))?,
+    };
+    holon::types::ids::validate_agent_id_format(&agent_id)?;
+    Ok(agent_id)
+}
+
+fn control_caller() -> Result<Option<String>> {
+    use holon::types::{
+        ids::validate_agent_id_format, HOLON_CALLER_AGENT_ID_ENV, HOLON_CALLER_AUTHORITY_CLASS_ENV,
+        HOLON_CALLER_SOURCE_ACTIVATION_ID_ENV, HOLON_CALLER_SOURCE_TASK_ID_ENV,
+        HOLON_CALLER_SOURCE_TURN_ID_ENV, HOLON_CALLER_SOURCE_WORK_ITEM_ID_ENV,
+    };
+    // The shared context parser treats some present but invalid values as
+    // absent. Control commands must never turn such a declaration into operator
+    // mode (or silently discard malformed optional provenance).
+    for name in [
+        HOLON_CALLER_AGENT_ID_ENV,
+        HOLON_CALLER_AUTHORITY_CLASS_ENV,
+        HOLON_CALLER_SOURCE_TASK_ID_ENV,
+        HOLON_CALLER_SOURCE_TURN_ID_ENV,
+        HOLON_CALLER_SOURCE_WORK_ITEM_ID_ENV,
+        HOLON_CALLER_SOURCE_ACTIVATION_ID_ENV,
+    ] {
+        if let Some(raw) = std::env::var_os(name) {
+            let value = raw
+                .to_str()
+                .filter(|value| {
+                    !value.is_empty()
+                        && *value == value.trim()
+                        && !value.chars().any(char::is_control)
+                })
+                .ok_or_else(|| anyhow!("invalid control caller context: {name}"))?;
+            if name == HOLON_CALLER_AGENT_ID_ENV {
+                validate_agent_id_format(value)
+                    .map_err(|_| anyhow!("invalid control caller context: {name}"))?;
+            }
+        }
+    }
+
+    let context = cli_invocation_context().map_err(|_| {
+        anyhow!(
+            "invalid control caller context: check {HOLON_CALLER_AGENT_ID_ENV} \
+             and {HOLON_CALLER_AUTHORITY_CLASS_ENV}"
+        )
+    })?;
+    authority_class_for_cli_context(context.clone())?;
+    Ok(context.map(|context| context.caller_agent_id))
 }
 
 fn cli_invocation_context() -> Result<Option<AgentInvocationContext>> {
@@ -8006,14 +8001,16 @@ fn read_report_input(report: Option<String>, report_file: Option<PathBuf>) -> Re
 async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>) -> Result<()> {
     match command {
         None | Some(AgentCommands::List { parent: None }) => {
-            let client = LocalClient::new(config.clone())?;
+            let client =
+                LocalClient::new(config.clone())?.with_caller_agent_id(control_caller()?)?;
             print_json(&serde_json::to_value(client.list_agent_entries().await?)?)
         }
         Some(AgentCommands::List {
             parent: Some(parent),
         }) => {
-            let parent = cli_agent_list_parent(parent)?;
-            let client = LocalClient::new(config.clone())?;
+            let caller = control_caller()?;
+            let parent = cli_agent_list_parent(parent, caller.as_deref())?;
+            let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller)?;
             print_json(&serde_json::to_value(
                 client.list_agent_entries_for_parent(&parent).await?,
             )?)
@@ -8151,23 +8148,26 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
             .await
         }
         Some(AgentCommands::Timezone { command }) => {
-            if cli_invocation_context()?.is_some() {
-                return Err(anyhow!(
-                    "agent_scope_denied: agent timezone commands require operator mode"
-                ));
-            }
-            let client = LocalClient::new(config.clone())?;
+            let caller = control_caller()?;
+            let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller.clone())?;
+            let target = |explicit: Option<String>| -> Result<String> {
+                let id = explicit
+                    .or_else(|| caller.clone())
+                    .unwrap_or_else(|| config.default_agent_id.clone());
+                holon::types::ids::validate_agent_id_format(&id)?;
+                Ok(id)
+            };
             match command {
                 holon::cli::AgentTimezoneCommands::Get { agent_id } => {
-                    let agent = agent_id.unwrap_or_else(|| config.default_agent_id.clone());
+                    let agent = target(agent_id)?;
                     print_json(&client.agent_timezone(&agent).await?)
                 }
                 holon::cli::AgentTimezoneCommands::Set { timezone, agent_id } => {
-                    let agent = agent_id.unwrap_or_else(|| config.default_agent_id.clone());
+                    let agent = target(agent_id)?;
                     print_json(&client.set_agent_timezone(&agent, timezone).await?)
                 }
                 holon::cli::AgentTimezoneCommands::Clear { agent_id } => {
-                    let agent = agent_id.unwrap_or_else(|| config.default_agent_id.clone());
+                    let agent = target(agent_id)?;
                     print_json(&client.clear_agent_timezone(&agent).await?)
                 }
             }

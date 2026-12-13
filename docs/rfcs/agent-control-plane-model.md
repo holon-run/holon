@@ -116,6 +116,14 @@ Peer access neither pools resources nor changes runtime-bound message
 authority, tool execution identity, task ownership, supervision, or deletion
 safety. It does not turn external input into operator instructions.
 
+Shared connector writes, quarantine retry, queue dispositions, dead-letter
+acknowledgement and AgentHome recovery confirmation use ordinary control
+admission. Retry and ACK still check incarnation and resource state. Ordinary
+workspace exit does not confirm recovery; explicit confirmation restores
+control in verified AgentHome without resuming pending project work. Offline
+database repair and local credential-file maintenance are not peer HTTP
+operations. Trigger secret reveal retains its independent credential check.
+
 **Review and acceptance.** Hold credentials, transport, explicit target B,
 operation, and initial state fixed. With no declaration, A declared, or B
 declared, require the same admission decision and business effects, allowing

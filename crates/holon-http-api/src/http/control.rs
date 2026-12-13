@@ -2119,15 +2119,8 @@ pub async fn retry_constructor_quarantine(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    if !state.uses_trusted_local_admission()
-        && !state.require_control_token
-        && state.host.config().auth.mode == crate::authentication::AuthenticationMode::Local
-    {
-        return Err(super::forbidden(
-            "quarantine retry requires trusted local control or authenticated operator control",
-        ));
-    }
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
     let incarnation = state
         .host
         .retry_constructor_quarantine(&agent_id)
@@ -2140,28 +2133,14 @@ pub async fn retry_constructor_quarantine(
     })))
 }
 
-fn authorize_queue_disposition_operator(
-    headers: &HeaderMap,
-    state: &AppState,
-) -> Result<(), (StatusCode, Json<Value>)> {
-    if !state.uses_trusted_local_admission()
-        && !state.require_control_token
-        && state.host.config().auth.mode == crate::authentication::AuthenticationMode::Local
-    {
-        return Err(super::forbidden(
-            "queue dispositions require trusted local control or authenticated operator control",
-        ));
-    }
-    authorize_control(headers, state).map_err(authentication_error_response)
-}
-
 pub async fn queue_dispositions(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(query): Query<holon_client::wire::QueueDispositionsQuery>,
 ) -> Result<Json<holon_client::wire::QueueDispositionsPage>, (StatusCode, Json<Value>)> {
-    authorize_queue_disposition_operator(&headers, &state)?;
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
     query.cursor_position().map_err(bad_request)?;
     let result = tokio::task::spawn_blocking(move || {
         state
@@ -2183,7 +2162,8 @@ pub async fn acknowledge_queue_dead_letter(
     headers: HeaderMap,
     Json(request): Json<holon_client::wire::AckDeadLetterRequest>,
 ) -> Result<StatusCode, (StatusCode, Json<Value>)> {
-    authorize_queue_disposition_operator(&headers, &state)?;
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
     let found = tokio::task::spawn_blocking(move || {
         state.host.runtime_db().acknowledge_queue_dead_letter(
             &agent_id,
@@ -2294,18 +2274,7 @@ pub async fn list_workspaces(
     if target.is_some_and(|id| id.trim().is_empty()) {
         return Err(bad_request("--agent requires a non-empty agent ID"));
     }
-    // The target selector cannot elevate a declared caller. Check before
-    // looking up the target so denials reveal neither existence nor paths.
-    if caller.is_some_and(|caller| query.all || target.is_some_and(|id| id != caller)) {
-        return Err(http_error(
-            StatusCode::FORBIDDEN,
-            HttpErrorEnvelope::new(
-                "agent_scope_denied",
-                "agent callers may only list their own workspace bindings",
-            ),
-        ));
-    }
-    let agent_id = target.or(caller);
+    let agent_id = if query.all { None } else { target.or(caller) };
     let (mut entries, active_id) = if query.all {
         (
             state.host.workspace_entries().map_err(error_response)?,
@@ -2343,6 +2312,7 @@ pub async fn repair_workspace(
     ApiJson(request): ApiJson<RepairWorkspaceRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
     if !std::path::Path::new(&request.path).is_absolute() {
         return Err(bad_request("workspace repair requires an absolute path"));
     }
@@ -2409,30 +2379,15 @@ pub async fn exit_workspace(
     headers: HeaderMap,
     ApiJson(request): ApiJson<ExitWorkspaceRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let admission =
+        super::control_admission(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
     if request.confirm_agent_home_recovery {
-        let operator = if state.uses_trusted_local_admission() {
-            "trusted_local_operator".to_owned()
-        } else {
-            // Do not admit same-origin App requests carrying only a browser
-            // cookie. This requires an explicit control credential.
-            let credential = super::bearer_session_credential(&headers)
-                .ok_or(AuthenticationError::Rejected(
-                    "operator bearer credential required",
-                ))
-                .map_err(authentication_error_response)?;
-            match super::authenticate_session_credential(&credential, &state) {
-                Ok(session) => format!("user:{}", session.user_id),
-                Err(AuthenticationError::Rejected(_))
-                    if state.require_control_token
-                        && state.host.config().auth.mode
-                            == crate::authentication::AuthenticationMode::Local =>
-                {
-                    super::authorize_control_token_credential(&headers, &state)
-                        .map_err(authentication_error_response)?;
-                    "static_control_operator".to_owned()
-                }
-                Err(error) => return Err(authentication_error_response(error)),
-            }
+        let operator = match admission {
+            super::ControlAdmission::TrustedLocal => "trusted_local_operator".to_owned(),
+            super::ControlAdmission::Local => "local_control".to_owned(),
+            super::ControlAdmission::StaticToken => "static_control_operator".to_owned(),
+            super::ControlAdmission::Session(id) => format!("user:{id}"),
         };
         let status = state
             .host
@@ -2445,7 +2400,6 @@ pub async fn exit_workspace(
             "recovery_status": status,
         })));
     }
-    authorize_control(&headers, &state).map_err(authentication_error_response)?;
     let admission_context = control_admission_context(&state);
     let provided_trust = request.authority_class;
     let runtime = state
@@ -2523,6 +2477,7 @@ pub async fn get_agent_timezone(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
     let runtime = state
         .host
         .get_operator_agent(&agent_id)
@@ -2544,6 +2499,7 @@ pub async fn set_agent_timezone(
     ApiJson(request): ApiJson<SetAgentTimezoneRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
     let admission_context = control_admission_context(&state);
     let provided_trust = request.authority_class;
     crate::prompt::time::parse_timezone(&request.timezone)
@@ -2586,6 +2542,7 @@ pub async fn clear_agent_timezone(
     ApiJson(request): ApiJson<ClearAgentTimezoneRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
     let admission_context = control_admission_context(&state);
     let provided_trust = request.authority_class;
     let runtime = state
@@ -2723,7 +2680,7 @@ pub async fn reset_callback(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
-    authorize_external_trigger_caller(&headers, &state, &agent_id).await?;
+    authorize_external_trigger_target(&headers, &state, &agent_id).await?;
     let runtime = state
         .host
         .get_operator_agent(&agent_id)
@@ -2743,12 +2700,8 @@ pub async fn reset_callback(
     })))
 }
 
-/// Agent-subprocess callers declare their ambient caller agent through
-/// `x-holon-caller-agent-id`. The declaration narrows control scope: the
-/// caller may only manage its own agent and its capability policy must admit
-/// the `ExternalTrigger` family. This is not a credential and never grants
-/// control access. Requests with no declaration retain ordinary control
-/// semantics; malformed declarations fail closed.
+/// Optional provenance and default target, never a credential or scope.
+/// A malformed declaration is an input error, not an absent caller.
 pub(super) fn declared_control_caller(
     headers: &HeaderMap,
 ) -> Result<Option<&str>, (StatusCode, Json<Value>)> {
@@ -2775,46 +2728,32 @@ pub(super) fn declared_control_caller(
             "{HOLON_CALLER_AGENT_ID_HEADER} header must not be empty"
         )));
     }
+    holon_domain::ids::validate_agent_id_format(caller)
+        .map_err(|_| bad_request("x-holon-caller-agent-id is not a valid agent id"))?;
     Ok(Some(caller))
 }
 
-pub(super) async fn authorize_external_trigger_caller(
+pub(super) async fn authorize_external_trigger_target(
     headers: &HeaderMap,
     state: &AppState,
     target_agent_id: &str,
 ) -> Result<(), (StatusCode, Json<Value>)> {
-    let Some(caller) = declared_control_caller(headers)? else {
-        return Ok(());
-    };
-    if caller != target_agent_id {
-        return Err(http_error(
-            StatusCode::FORBIDDEN,
-            HttpErrorEnvelope::new(
-                "agent_scope_denied",
-                format!("agent caller {caller} may only manage its own external trigger"),
-            )
-            .extension("caller_agent_id", caller),
-        ));
-    }
-    let caller_runtime = state
+    declared_control_caller(headers)?;
+    let allowed = state
         .host
-        .get_operator_agent(caller)
+        .operator_agent_allows_external_trigger(target_agent_id)
         .await
         .map_err(agent_access_error)?;
-    let allowed = caller_runtime
-        .allows_external_trigger_capability()
-        .await
-        .map_err(error_response)?;
     if !allowed {
         return Err(http_error(
             StatusCode::FORBIDDEN,
             HttpErrorEnvelope::new(
                 "capability_denied",
                 format!(
-                    "agent {caller} capability policy does not allow the ExternalTrigger family"
+                    "agent {target_agent_id} capability policy does not allow the ExternalTrigger family"
                 ),
             )
-            .extension("caller_agent_id", caller),
+            .extension("target_agent_id", target_agent_id),
         ));
     }
     Ok(())
@@ -2826,7 +2765,7 @@ pub async fn ensure_external_trigger(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
-    authorize_external_trigger_caller(&headers, &state, &agent_id).await?;
+    authorize_external_trigger_target(&headers, &state, &agent_id).await?;
     let runtime = state
         .host
         .get_operator_agent(&agent_id)
@@ -2880,7 +2819,7 @@ pub async fn revoke_external_trigger(
     request: AxumRequest<Body>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(request.headers(), &state).map_err(authentication_error_response)?;
-    authorize_external_trigger_caller(request.headers(), &state, &agent_id).await?;
+    authorize_external_trigger_target(request.headers(), &state, &agent_id).await?;
     let (parts, body) = request.into_parts();
     let body = axum::body::to_bytes(body, 16 * 1024)
         .await
@@ -3014,7 +2953,7 @@ pub async fn list_external_triggers(
     Query(query): Query<ExternalTriggerListQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
-    authorize_external_trigger_caller(&headers, &state, &agent_id).await?;
+    authorize_external_trigger_target(&headers, &state, &agent_id).await?;
     state
         .host
         .get_operator_agent(&agent_id)

@@ -6293,7 +6293,7 @@ pub async fn external_trigger_agent_caller_scope_and_capability_fail_closed() ->
         .await?;
     assert_eq!(unauthenticated.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-    // A declared caller may manage only its own agent.
+    // The explicit target is independent of the declaration.
     let foreign = client
         .post(&ensure_path)
         .bearer_auth("secret")
@@ -6301,9 +6301,9 @@ pub async fn external_trigger_agent_caller_scope_and_capability_fail_closed() ->
         .json(&serde_json::json!({}))
         .send()
         .await?;
-    assert_eq!(foreign.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(foreign.status(), reqwest::StatusCode::OK);
     let foreign_body: serde_json::Value = foreign.json().await?;
-    assert_eq!(foreign_body["code"], "agent_scope_denied");
+    assert_eq!(foreign_body["ok"], true);
 
     let foreign_list = client
         .get(&list_path)
@@ -6311,7 +6311,7 @@ pub async fn external_trigger_agent_caller_scope_and_capability_fail_closed() ->
         .header("x-holon-caller-agent-id", "other-agent")
         .send()
         .await?;
-    assert_eq!(foreign_list.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(foreign_list.status(), reqwest::StatusCode::OK);
 
     // An empty declaration fails closed instead of falling back to operator.
     let empty = client
@@ -6332,7 +6332,7 @@ pub async fn external_trigger_agent_caller_scope_and_capability_fail_closed() ->
         .await?;
     assert_eq!(repeated.status(), reqwest::StatusCode::BAD_REQUEST);
 
-    // A caller whose policy denies the ExternalTrigger family is rejected.
+    // A target whose policy denies the ExternalTrigger family is rejected.
     let policy = |revision: u64, effect: AgentPolicyEffect| AgentCapabilityPolicyRecord {
         agent_id: "default".into(),
         revision,
@@ -6355,7 +6355,7 @@ pub async fn external_trigger_agent_caller_scope_and_capability_fail_closed() ->
     assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
     let denied_body: serde_json::Value = denied.json().await?;
     assert_eq!(denied_body["code"], "capability_denied");
-    assert_eq!(denied_body["caller_agent_id"], "default");
+    assert_eq!(denied_body["target_agent_id"], "default");
 
     // A policy-permitted agent caller manages its own trigger end to end.
     host.runtime_db()

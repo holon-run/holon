@@ -1,6 +1,6 @@
 use super::{
     agent_access_error, authentication_error_response, authorize_control, bad_request,
-    control::{authorize_external_trigger_caller, declared_control_caller},
+    control::{authorize_external_trigger_target, declared_control_caller},
     error_response, forbidden, http_error, not_found, ApiJson, AppState, HttpErrorEnvelope,
     PublicAgentError,
 };
@@ -12,10 +12,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::Utc;
-use holon_domain::{
-    ids::{capability_id, validate_agent_id_format},
-    AgentRegistryStatus,
-};
+use holon_domain::{ids::capability_id, AgentRegistryStatus};
 pub use holon_inbox::{
     AgentStatus as InboxAgentStatus, BusinessKeyPage as InboxBusinessKeyPage,
     ContextWindow as InboxContextWindow, ReadPage as InboxReadPage,
@@ -163,20 +160,7 @@ pub(super) fn authorize_inbox_target(
 
 fn authorize(headers: &HeaderMap, state: &AppState, target: &str) -> HttpResult<()> {
     authorize_control(headers, state).map_err(authentication_error_response)?;
-    if let Some(caller) = declared_control_caller(headers)? {
-        validate_agent_id_format(caller)
-            .map_err(|_| bad_request("x-holon-caller-agent-id is not a valid agent id"))?;
-        if caller != target {
-            return Err(http_error(
-                StatusCode::FORBIDDEN,
-                HttpErrorEnvelope::new(
-                    "agent_scope_denied",
-                    "agent callers may only access their own inbox",
-                )
-                .extension("caller_agent_id", caller),
-            ));
-        }
-    }
+    declared_control_caller(headers)?;
     // Consult the identity cache only; inbox access must not start an agent or
     // borrow its mutation owner. Incarnation cleanup precedes live intake in B3.
     let access_error = match state
@@ -619,7 +603,7 @@ async fn authorize_webhook_control(
     target: &str,
 ) -> HttpResult<()> {
     authorize(headers, state, target)?;
-    authorize_external_trigger_caller(headers, state, target).await
+    authorize_external_trigger_target(headers, state, target).await
 }
 
 fn webhook_url(callback_base_url: &str, token: &str) -> String {

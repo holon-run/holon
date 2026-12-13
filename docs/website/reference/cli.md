@@ -810,9 +810,9 @@ holon inbox sub [--agent ID] remove <BINDING_ID>
 `holon inbox` reads an agent's persisted inbox ledger and manages dedicated
 inbox webhook bindings and MCP event subscriptions. Omit `--agent <AGENT>` to
 target the calling agent in agent subprocess mode (malformed `HOLON_CALLER_*`
-variables fail closed) or the configured default agent in operator mode. Agent
-subprocesses may access only their own inbox, and `webhook` subcommands require
-the `ExternalTrigger` capability family. On `webhook` and `sub`, pass
+variables fail closed) or the configured default agent in operator mode. An
+explicit target takes precedence. Webhook management requires the target's
+`ExternalTrigger` capability. On `webhook` and `sub`, pass
 `--agent <ID>` before the leaf subcommand (for example
 `holon inbox sub --agent reviewer list`).
 
@@ -861,8 +861,8 @@ types use `.bin`), then replaced in the tool result with
 `{ "type": "image", "mime_type": "...", "byte_len": N, "saved_path": "..." }`.
 Text blocks are returned unchanged.
 
-Agent subprocesses may target only themselves; cross-agent requests fail with
-`403 agent_scope_denied`. An unbound instance or a tool name outside the
+Only the selected agent's bindings apply, regardless of caller.
+An unbound instance or a tool name outside the
 binding is rejected with `403 mcp_grant_denied` (or `404 source_unavailable`
 when the instance is missing or disabled).
 The `connectors.bindings[].tools` list limits catalog exposure and invocation

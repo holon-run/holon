@@ -1,24 +1,16 @@
 //! Daemon-only connector management over the control plane (#5140).
 //!
-//! Shared connector definitions decide which local programs the daemon
-//! launches and where existing credentials are sent, so definition-level
-//! writes (`add`/overwrite, `remove`, enable/disable) require trusted
-//! management admission: the Unix control socket, a valid control token, or
-//! an authenticated session. Loopback TCP without a token never writes
-//! shared definitions (#5140 requirement 2). Online reads and per-agent
-//! `bind`/`sync`/`unbind` keep the generic `authorize_control` admission used
-//! by the rest of the control plane; caller declarations are audit
-//! provenance only and never gate these operations.
+//! Definitions and bindings use ordinary control admission. Caller declarations
+//! identify audit provenance, not permission to change configuration.
 //!
 //! Mutations require a prepared audit event before committing the config and
 //! record a correlated outcome afterward. Sync requires its own audit event
 //! before discovery starts.
 
 use super::{
-    authenticate_session, authentication_error_response, authorize_control,
-    authorize_control_token_credential, bad_request, control::declared_control_caller,
-    error_response, http_error, ApiJson, AppState, AuditEvent, AuthenticationError,
-    AuthenticationResult, HttpErrorEnvelope,
+    authentication_error_response, authorize_control, bad_request,
+    control::declared_control_caller, error_response, http_error, ApiJson, AppState, AuditEvent,
+    HttpErrorEnvelope,
 };
 use crate::config::{
     credential_store_path, load_credential_store_at, load_persisted_config_at,
@@ -71,36 +63,6 @@ impl ConnectorCatalogGates {
         };
         gate.lock_owned().await
     }
-}
-
-/// Shared-definition writes require trusted management admission: trusted
-/// local (Unix control socket), an authenticated session, or the independent
-/// static control token where the control plane admits it. This excludes the
-/// generic Local-mode fallback for loopback TCP with no credential.
-pub(crate) fn authorize_trusted_management(
-    headers: &HeaderMap,
-    state: &AppState,
-) -> AuthenticationResult<()> {
-    if state.uses_trusted_local_admission() {
-        return Ok(());
-    }
-    if state.host.config().auth.mode == crate::authentication::AuthenticationMode::Oidc {
-        return authorize_control(headers, state);
-    }
-    let session_error = match authenticate_session(headers, state) {
-        Ok(_) => return Ok(()),
-        Err(error @ AuthenticationError::Infrastructure(_)) => Some(error),
-        Err(AuthenticationError::Rejected(_)) => None,
-    };
-    let token_result = if state.host.config().control_token.is_some() {
-        authorize_control_token_credential(headers, state)
-    } else {
-        Err(AuthenticationError::Rejected(
-            "shared connector definition writes require trusted management admission: \
-             use the unix control socket, a control token, or an authenticated session",
-        ))
-    };
-    token_result.map_err(|rejection| session_error.unwrap_or(rejection))
 }
 
 /// Audit provenance for connector management: the declared caller agent when
@@ -460,7 +422,7 @@ pub(super) async fn definition_put(
     headers: HeaderMap,
     ApiJson(definition): ApiJson<ConnectorInstanceConfigFile>,
 ) -> HttpResult<Json<ConnectorDefinitionWriteResponse>> {
-    authorize_trusted_management(&headers, &state).map_err(authentication_error_response)?;
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
     let source = audit_source(&headers)?;
     let gate = state.connector_catalog_gates.lock(&connector_id).await;
     let state_for_write = state.clone();
@@ -535,7 +497,7 @@ pub(super) async fn definition_set_enabled(
     headers: HeaderMap,
     ApiJson(request): ApiJson<ConnectorEnabledRequest>,
 ) -> HttpResult<Json<ConnectorDefinitionWriteResponse>> {
-    authorize_trusted_management(&headers, &state).map_err(authentication_error_response)?;
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
     let source = audit_source(&headers)?;
     let gate = state.connector_catalog_gates.lock(&connector_id).await;
     let state_for_write = state.clone();
@@ -584,7 +546,7 @@ pub(super) async fn definition_remove(
     Path(connector_id): Path<String>,
     headers: HeaderMap,
 ) -> HttpResult<Json<ConnectorDefinitionRemoveResponse>> {
-    authorize_trusted_management(&headers, &state).map_err(authentication_error_response)?;
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
     let source = audit_source(&headers)?;
     let gate = state.connector_catalog_gates.lock(&connector_id).await;
     let state_for_write = state.clone();
@@ -805,7 +767,7 @@ pub(super) async fn sync_shared(
     headers: HeaderMap,
     ApiJson(request): ApiJson<ConnectorSyncRequest>,
 ) -> HttpResult<Json<ConnectorSyncResponse>> {
-    authorize_trusted_management(&headers, &state).map_err(authentication_error_response)?;
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
     let source = audit_source(&headers)?;
     let explicit = request.connector_id.is_some();
     let targets = match request.connector_id {

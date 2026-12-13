@@ -66,9 +66,9 @@ routes above:
 - `holon agent trigger rotate [--agent ID]`: revoke the active default capability and issue a replacement (`holon agent reset-callback` remains available for compatibility).
 - `holon agent trigger revoke [--agent ID] [--id TRIGGER_ID]`: revoke the active default trigger or a specific trigger without issuing a replacement.
 
-In agent subprocess mode, `holon agent trigger` and the corresponding control
-routes (`ensure`, `revoke`, `reset-callback`, and list) are restricted to the
-calling agent's own ID and require the `ExternalTrigger` capability family.
+`holon agent trigger` defaults to the calling agent in agent subprocess mode.
+Management routes (`ensure`, `revoke`, `reset-callback`, and list) require the
+target agent's `ExternalTrigger` capability even without a caller declaration.
 Stopping an agent revokes its external triggers; do not assume a sender's old
 secret remains valid when the agent is restarted.
 
@@ -174,10 +174,8 @@ Operate an agent's inbox from the CLI with `holon inbox`:
 - `holon inbox webhook [--agent ID] url|list|rotate|revoke [--name NAME]`
 - `holon inbox sub [--agent ID] add|list|status|remove ...`
 
-In agent subprocess mode, `holon inbox` targets the calling agent and rejects
-access to other agents (`403 agent_scope_denied`); `holon inbox webhook`
-subcommands and the `/inbox/webhooks*` control routes also require the
-`ExternalTrigger` capability family.
+`holon inbox --help` describes the target selector. An explicit target overrides
+the caller default. Webhook management requires `ExternalTrigger` on the target.
 
 ## Timer operations
 

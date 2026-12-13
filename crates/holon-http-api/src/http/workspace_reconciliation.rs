@@ -20,6 +20,7 @@ pub(super) async fn reconcile(
     ApiJson(request): ApiJson<WorkspaceReconcileRequest>,
 ) -> Result<Json<WorkspaceReconcileReport>, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    super::control::declared_control_caller(&headers)?;
     let actor = control_actor(&headers, &state).map_err(authentication_error_response)?;
     state
         .host

@@ -822,23 +822,20 @@ Response:
 
 Returns the agent's active default `wake_hint` capability or creates one on
 demand (`ok`, `agent_id`, `external_trigger_id`, `trigger_url`, `delivery_mode`,
-`status`, and `created`) with `Cache-Control: no-store`. When called from an
-agent subprocess (`x-holon-caller-agent-id`), the caller may only target its own
-agent and must hold the `ExternalTrigger` capability.
+`status`, and `created`) with `Cache-Control: no-store`. The target agent must have the `ExternalTrigger` capability.
 
 **`POST /api/control/agents/:id/external-triggers/revoke`** — Revoke external trigger
 
 Revokes the active default external trigger, or a specific trigger when
 `{"external_trigger_id": "..."}` is provided. Returns `ok`, `agent_id`, and
 `revoked` metadata (or `404` when an explicit `external_trigger_id` does not
-exist). Agent subprocess callers are scoped to their own agent and require the
-`ExternalTrigger` capability.
+exist). The target agent must have the `ExternalTrigger` capability.
 
 **`POST /api/control/agents/:id/reset-callback`** — Rotate default external trigger
 
 Revokes the current default capability and issues a replacement (`ok`,
 `agent_id`, `external_trigger_id`, `trigger_url`, `delivery_mode`, and `status`).
-Agent subprocess callers are scoped to their own agent and require the `ExternalTrigger` capability.
+The target agent must have the `ExternalTrigger` capability.
 
 **`GET /api/control/agents/:id/external-triggers`** — List external triggers
 
@@ -847,9 +844,7 @@ the agent. Supports cursor pagination (`limit` 1–100, default 20; `cursor`) an
 an optional exact 16-lowercase-hex `fingerprint` filter. Returns trigger
 metadata, `token_fingerprint`, and `callback_base_url_is_loopback` only;
 plain-text tokens, full hashes, and callback URLs are never returned by this
-route. When called from an agent subprocess (`x-holon-caller-agent-id`), the
-caller may only list its own agent and must hold the `ExternalTrigger`
-capability.
+route. The target agent must have the `ExternalTrigger` capability.
 
 **`POST /api/control/agents/:id/external-triggers/:external_trigger_id/reveal`** — Reveal active external trigger token
 
@@ -891,10 +886,9 @@ after a timeout fallback.
 
 ### Inbox and inbox webhooks
 
-Agent inbox control routes require standard control-plane authentication; agent
-subprocess callers (`x-holon-caller-agent-id`) may access only their own inbox,
-and webhook management routes (`webhooks*`) additionally require the
-`ExternalTrigger` capability family.
+Agent inbox control routes require standard control-plane authentication.
+The path selects the inbox, regardless of `x-holon-caller-agent-id`.
+Webhook management (`webhooks*`) requires the target's `ExternalTrigger` capability.
 
 **`GET /api/control/agents/:id/inbox/status`** — Inbox watermarks and health
 
@@ -957,9 +951,8 @@ Returns `413 payload_too_large` when payload limits are exceeded and
 reached.
 
 The MCP subscription and host-proxied MCP tool routes below require standard
-control-plane authentication. When called from an agent subprocess
-(`x-holon-caller-agent-id`), the caller may only target its own agent ID;
-targeting another agent returns `403 agent_scope_denied`. Access is further
+control-plane authentication. Only the target agent's bindings apply; the
+caller declaration does not transfer permissions. Access is further
 restricted by operator grants in `$HOLON_HOME/config.json` (fail closed).
 
 **`GET /api/control/agents/:id/inbox/subscriptions`** — List MCP inbox subscriptions
@@ -1013,7 +1006,7 @@ Bumps the binding `generation`, cancels armed wait claims, marks the binding
 Common error responses across the MCP subscription endpoints and the connector
 tool endpoints:
 `400 mcp_invalid_arguments` (or `mcp_configuration_error`),
-`403 agent_scope_denied`, `403 mcp_grant_denied`, `404 source_unavailable`,
+`403 mcp_grant_denied`, `404 source_unavailable`,
 `404 subscription_not_found`, `409 ambiguous_source` (includes `event_name` and
 `candidates`), `422 mcp_unsupported_capability`,
 `502 mcp_authentication_failed` (or `mcp_transport_error`), and

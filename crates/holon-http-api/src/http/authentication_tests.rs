@@ -208,6 +208,72 @@ impl Drop for HeldReaders {
     }
 }
 
+#[tokio::test]
+async fn peer_management_matches_ordinary_control_admission() {
+    let (_home, host) = tests::control_token_test_host();
+    let session = issue_session(&host);
+    let (_oidc_home, oidc, oidc_secret) = tests::oidc_test_host_with_session();
+    let mut local = AppState::for_tcp(host.clone());
+    local.require_control_token = false;
+    for (state, credential, admitted) in [
+        (AppState::for_unix(host.clone()), None, true),
+        (local, None, true),
+        (AppState::for_tcp(host.clone()), None, false),
+        (AppState::for_tcp(host.clone()), Some("invalid"), false),
+        (AppState::for_tcp(host.clone()), Some("secret"), true),
+        (AppState::for_tcp(host), Some(session.as_str()), true),
+        (AppState::for_tcp(oidc.clone()), Some("invalid"), false),
+        (AppState::for_tcp(oidc), Some(oidc_secret.as_str()), true),
+    ] {
+        let app = router(state);
+        // A missing target makes the business result deterministic without
+        // executing a recovery or modifying any existing agent.
+        for caller in [None, Some("peer-a"), Some("peer-b")] {
+            for (method, path, body) in [
+                ("GET", "timezone", ""),
+                ("GET", "queue/dispositions", ""),
+                (
+                    "POST",
+                    "queue/dead-letters/missing/ack",
+                    r#"{"identity_incarnation":1}"#,
+                ),
+                ("POST", "quarantine/retry", "{}"),
+                ("POST", "workspace/exit", "{}"),
+                (
+                    "POST",
+                    "workspace/exit",
+                    r#"{"confirm_agent_home_recovery":true}"#,
+                ),
+            ] {
+                let mut req = Request::builder()
+                    .method(method)
+                    .uri(format!("/api/control/agents/peer-b/{path}"))
+                    .header(CONTENT_TYPE, "application/json");
+                if let Some(id) = caller {
+                    req = req.header("x-holon-caller-agent-id", id);
+                }
+                if let Some(token) = credential {
+                    req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+                }
+                let response = app
+                    .clone()
+                    .oneshot(req.body(axum::body::Body::from(body)).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                if admitted {
+                    assert!(
+                        !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+                        "{path}: {status}"
+                    );
+                } else {
+                    assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+                }
+            }
+        }
+    }
+}
+
 fn issue_session(host: &RuntimeHost) -> String {
     let now = Utc::now();
     let authentication = host.runtime_db().authentication();

@@ -184,9 +184,13 @@ pub async fn workspace_list_reads_only_the_authorized_registry_view() -> Result<
                 .contains(&*workspace.workspace_anchor.to_string_lossy()));
         }
     };
-    for view in [WorkspaceListView::Agent(B), WorkspaceListView::All] {
-        assert_status(as_a.list_workspaces(view).await.unwrap_err(), 403);
-    }
+    let peer = as_a.list_workspaces(WorkspaceListView::Agent(B)).await?;
+    assert_eq!(peer.agent_id.as_deref(), Some(B));
+    assert_eq!(active(&peer), [only_b.workspace_id.clone()]);
+    assert!(!ids(&peer).contains(&only_a.workspace_id));
+    let peer_all = as_a.list_workspaces(WorkspaceListView::All).await?;
+    assert!(peer_all.agent_id.is_none());
+    assert_eq!(ids(&peer_all), before_registry);
     assert_status(
         operator
             .list_workspaces(WorkspaceListView::Agent("workspace-missing"))

@@ -814,6 +814,9 @@ pub async fn list_agent_entries(
     if let Err(error) = authorize_remote_access(&headers, &state) {
         return authentication_error_response(error).into_response();
     }
+    if let Err(error) = super::control::declared_control_caller(&headers) {
+        return error.into_response();
+    }
     let budget = super::projection_gate::DEFAULT_BUILD_BUDGET;
     let deadline = tokio::time::Instant::now() + budget;
     // The projection cache key must distinguish parent filters; otherwise a

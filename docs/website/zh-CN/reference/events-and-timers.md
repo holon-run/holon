@@ -45,7 +45,7 @@ Holon 按需为 Agent 创建默认的 `wake_hint` 接入凭据，不在初始化
 - `holon agent trigger rotate [--agent ID]`：吊销当前默认凭据并颁发新凭据（`holon agent reset-callback` 仍作为兼容命令保留）。
 - `holon agent trigger revoke [--agent ID] [--id TRIGGER_ID]`：吊销当前默认触发器或指定触发器，不生成新凭据。
 
-在 Agent 子进程模式下，`holon agent trigger` 及对应控制路由（`ensure`、`revoke`、`reset-callback` 与列表查询）仅限操作当前调用方自身的 Agent，且要求具备 `ExternalTrigger` 能力族权限。停止 Agent 会自动吊销其所有外部触发器；当 Agent 重新启动时，不要假定外部发送方保存的历史密钥依然有效。
+`holon agent trigger` 默认选择调用方，显式目标优先。控制路由（`ensure`、`revoke`、`reset-callback` 与列表查询）始终要求目标 Agent 具备 `ExternalTrigger` 能力。停止 Agent 会自动吊销其所有外部触发器；重新启动后不要假定历史密钥仍然有效。
 
 ## 收件箱 Webhook 与消费契约
 
@@ -130,8 +130,7 @@ CLI 可通过 `holon inbox` 操作收件箱：
 - `holon inbox webhook [--agent ID] url|list|rotate|revoke [--name NAME]`
 - `holon inbox sub [--agent ID] add|list|status|remove ...`
 
-在 Agent 子进程模式下，`holon inbox` 仅作用于调用方自身，跨 Agent 访问会返回
-`403 agent_scope_denied`；`holon inbox webhook` 子命令与 `/inbox/webhooks*` 控制路由同样要求持有 `ExternalTrigger` 能力族权限。
+`holon inbox` 显式目标优先于调用方默认值。`holon inbox webhook` 和对应的管理路由要求目标 Agent 具备 `ExternalTrigger` 能力。
 
 ## 定时器操作
 

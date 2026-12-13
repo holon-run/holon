@@ -610,7 +610,7 @@ pub enum Commands {
         #[command(subcommand)]
         command: EventsCommands,
     },
-    #[command(about = "Inspect current-incarnation queue dispositions (operator only)")]
+    #[command(about = "Inspect current-incarnation queue dispositions for the target agent")]
     Queue {
         #[command(subcommand)]
         command: QueueCommands,
@@ -1871,7 +1871,7 @@ pub enum AgentCommands {
         #[command(subcommand)]
         command: AgentModelCommands,
     },
-    /// Manage an agent's timezone override (operator mode only)
+    /// Manage an agent's timezone override (defaults to caller, then configured agent)
     Timezone {
         #[command(subcommand)]
         command: AgentTimezoneCommands,

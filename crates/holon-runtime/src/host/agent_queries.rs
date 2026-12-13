@@ -627,6 +627,25 @@ impl RuntimeHost {
         Ok(runtime)
     }
 
+    /// Check the active identity's canonical policy without bootstrapping a cold target.
+    pub async fn operator_agent_allows_external_trigger(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<bool, PublicAgentError> {
+        let identity = self.active_agent_identity(agent_id)?;
+        let db = self.runtime_db().clone();
+        let policy = spawn_blocking(move || {
+            db.agent_canonical_relations()
+                .prepare_capability_policy(&identity)
+        })
+        .await
+        .map_err(|error| PublicAgentError::Runtime(error.into()))?
+        .map_err(PublicAgentError::Runtime)?;
+        Ok(policy.is_none_or(|policy| {
+            policy.allows(crate::types::AgentCapabilityFamily::ExternalTrigger)
+        }))
+    }
+
     pub async fn get_operator_agent(
         &self,
         agent_id: &str,

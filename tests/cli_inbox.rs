@@ -406,18 +406,18 @@ async fn caller_ack_and_atomic_read_use_one_post_and_print_the_envelope() {
 }
 
 #[tokio::test]
-async fn explicit_other_agent_keeps_caller_scope_and_surfaces_http_403() {
+async fn explicit_other_agent_preserves_provenance_and_surfaces_http_403() {
     let fixture = Fixture::new().await;
     fixture.respond(
         StatusCode::FORBIDDEN,
-        json!({"code": "agent_scope_denied", "error": "agent may only access its own inbox"}),
+        json!({"code": "forbidden", "error": "access denied"}),
     );
     let output = run(fixture.caller_command(&["status", "--agent", "fixture-other"])).await;
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(
-        error.contains("HTTP 403") && error.contains("agent_scope_denied"),
+        error.contains("HTTP 403") && error.contains("forbidden"),
         "{error}"
     );
     let requests = fixture.requests();

@@ -1,28 +1,18 @@
 use anyhow::{anyhow, bail, Result};
-use holon::{
-    cli::ConnectorCommands, client::LocalClient, config::AppConfig,
-    types::ids::validate_agent_id_format,
-};
+use holon::{cli::ConnectorCommands, client::LocalClient, config::AppConfig};
 use serde_json::{json, Map, Value};
 use std::io::{self, Read};
 use url::Url;
 
 pub(super) async fn handle(config: AppConfig, command: ConnectorCommands) -> Result<()> {
-    let caller = super::inbox::caller_agent_id()?;
+    let caller = super::control_caller()?;
     let client = LocalClient::new(config)?.with_caller_agent_id(caller.clone())?;
     let explicit_agent = match &command {
         ConnectorCommands::List { agent }
         | ConnectorCommands::Tools { agent, .. }
         | ConnectorCommands::Call { agent, .. } => agent.as_deref(),
     };
-    let agent_id = match explicit_agent.or(caller.as_deref()) {
-        Some(agent) => agent.to_owned(),
-        None => client
-            .configured_default_agent_id()
-            .await?
-            .ok_or_else(|| anyhow!("no default agent configured; create an agent first"))?,
-    };
-    validate_agent_id_format(&agent_id)?;
+    let agent_id = super::control_target(&client, explicit_agent, caller.as_deref()).await?;
 
     let mut url = Url::parse("http://localhost")?;
     url.path_segments_mut()

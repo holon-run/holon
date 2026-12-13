@@ -76,9 +76,7 @@ pub struct LocalClient {
     http: reqwest::Client,
     remote: Option<RemoteConnection>,
     network: TuiNetworkPolicy,
-    /// Declared ambient caller agent for control requests. The declaration
-    /// narrows server-side scope to the declared agent; it is not
-    /// authentication material.
+    /// Optional control-request provenance, not authentication material.
     caller_agent_id: Option<String>,
 }
 
@@ -423,12 +421,12 @@ impl LocalClient {
     }
 
     /// Declare the ambient agent caller for subsequent control requests.
-    /// The server narrows the request scope to the declared agent and
-    /// validates that agent's ExternalTrigger capability; the declaration
-    /// itself is not authentication material.
+    /// This is provenance and a possible default, not authentication or
+    /// a replacement for the explicit target.
     pub fn with_caller_agent_id(mut self, caller_agent_id: Option<String>) -> Result<Self> {
         if let Some(caller) = caller_agent_id.as_deref() {
             validate_header_value(HOLON_CALLER_AGENT_ID_HEADER, caller)?;
+            holon_domain::ids::validate_agent_id_format(caller)?;
         }
         self.caller_agent_id = caller_agent_id;
         Ok(self)
@@ -477,7 +475,7 @@ impl LocalClient {
     }
 
     pub async fn list_agent_entries(&self) -> Result<Vec<AgentListEntry>> {
-        self.get_json("/agents/list").await
+        self.get_control_json("/agents/list").await
     }
 
     pub async fn public_agent_roster(&self) -> Result<Vec<AgentListEntry>> {
@@ -501,7 +499,8 @@ impl LocalClient {
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("parent", parent_agent_id)
             .finish();
-        self.get_json(&format!("/agents/list?{query}")).await
+        self.get_control_json(&format!("/agents/list?{query}"))
+            .await
     }
 
     pub async fn operator_agent_tree(&self) -> Result<AgentTreeProjection> {

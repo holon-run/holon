@@ -1,0 +1,654 @@
+//! Peer control contract: real CLI + client and direct HTTP against the same isolated router.
+mod support;
+
+use anyhow::Result;
+use holon::{
+    host::RuntimeHost,
+    types::{
+        HOLON_CALLER_AGENT_ID_ENV, HOLON_CALLER_AGENT_ID_HEADER, HOLON_CALLER_AUTHORITY_CLASS_ENV,
+    },
+};
+use reqwest::{Client, Method, RequestBuilder, StatusCode};
+use serde_json::Value;
+use support::{spawn_server_with_config, TestConfigBuilder, TestServerHandle};
+use tokio::process::Command;
+
+const A: &str = "peer-a";
+const B: &str = "peer-b";
+const CALLERS: [Option<&str>; 3] = [None, Some(A), Some(B)];
+const TOKEN: &str = "peer-test-token";
+
+struct Fixture {
+    host: RuntimeHost,
+    base: String,
+    _server: TestServerHandle,
+    home: tempfile::TempDir,
+    http: Client,
+}
+
+impl Fixture {
+    async fn new() -> Result<Self> {
+        let config = TestConfigBuilder::new()
+            .with_control_token(TOKEN)
+            .build_retained();
+        let (host, base, server) = spawn_server_with_config(config).await?;
+        for id in [A, B] {
+            host.create_named_agent(id, None).await?;
+        }
+        Ok(Self {
+            host,
+            base,
+            _server: server,
+            home: tempfile::tempdir()?,
+            http: Client::new(),
+        })
+    }
+
+    fn command(&self, caller: Option<&str>, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_holon"));
+        cmd.env_clear()
+            .env("HOME", self.home.path())
+            .env("HOLON_HOME", self.home.path())
+            .env("HOLON_HTTP_ADDR", self.base.trim_start_matches("http://"))
+            .env("HOLON_CONTROL_TOKEN", TOKEN)
+            .env("HOLON_AGENT_ID", "default")
+            .env("HOLON_MODEL", "openai/gpt-5.4")
+            .current_dir(self.home.path())
+            .kill_on_drop(true)
+            .args(args);
+        if let Some(id) = caller {
+            cmd.env(HOLON_CALLER_AGENT_ID_ENV, id)
+                .env(HOLON_CALLER_AUTHORITY_CLASS_ENV, "runtime_instruction");
+        }
+        cmd
+    }
+
+    async fn cli(&self, caller: Option<&str>, args: &[&str]) -> Result<Value> {
+        let out = self.command(caller, args).output().await?;
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(serde_json::from_slice(&out.stdout)?)
+    }
+
+    fn request(&self, caller: Option<&str>, method: Method, path: &str) -> RequestBuilder {
+        let mut request = self
+            .http
+            .request(method, format!("{}/api/{path}", self.base));
+        if let Some(id) = caller {
+            request = request.header(HOLON_CALLER_AGENT_ID_HEADER, id);
+        }
+        request
+    }
+
+    async fn get(&self, caller: Option<&str>, path: &str) -> Result<Value> {
+        Ok(self
+            .request(caller, Method::GET, path)
+            .bearer_auth(TOKEN)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+}
+
+#[tokio::test]
+async fn malformed_declaration_is_not_an_absent_caller() -> Result<()> {
+    let f = Fixture::new().await?;
+    let out = f
+        .command(Some("bad/id"), &["inbox", "status", "--agent", B])
+        .output()
+        .await?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains(HOLON_CALLER_AGENT_ID_ENV));
+    let path = "control/agents/peer-b/inbox/status";
+    for req in [
+        f.request(Some("bad/id"), Method::GET, path),
+        f.request(Some(A), Method::GET, path)
+            .header(HOLON_CALLER_AGENT_ID_HEADER, B),
+    ] {
+        assert_eq!(
+            req.bearer_auth(TOKEN).send().await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for caller in CALLERS {
+        assert_eq!(
+            f.request(caller, Method::GET, path).send().await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn u1_explicit_views_and_defaults() -> Result<()> {
+    let f = Fixture::new().await?;
+    for (child, parent) in [("child-a", A), ("child-b", B), ("grandchild-b", "child-b")] {
+        f.host
+            .create_public_named_agent(child, None, Some(parent), None)
+            .await?;
+    }
+    let before = f.host.workspace_entries()?.len();
+    for caller in CALLERS {
+        let parent = f.cli(caller, &["agent", "list", "--parent", B]).await?;
+        for entries in [parent, f.get(caller, "agents/list?parent=peer-b").await?] {
+            let entries = entries.as_array().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["identity"]["agent_id"], "child-b");
+        }
+        let scoped = f.cli(caller, &["workspace", "list", "--agent", B]).await?;
+        assert_eq!(scoped["agent_id"], B);
+        assert_eq!(
+            scoped,
+            f.get(caller, "control/workspaces?agent=peer-b").await?
+        );
+        let all = f.cli(caller, &["workspace", "list", "--all"]).await?;
+        assert!(all["agent_id"].is_null());
+        assert_eq!(all, f.get(caller, "control/workspaces?all=true").await?);
+        for (path, status) in [
+            ("control/workspaces?agent=", 400),
+            ("control/workspaces?agent=missing", 404),
+            ("control/workspaces?all=true&agent=peer-b", 400),
+        ] {
+            let response = f
+                .request(caller, Method::GET, path)
+                .bearer_auth(TOKEN)
+                .send()
+                .await?;
+            assert_eq!(response.status(), status);
+            assert!(!response.text().await?.contains("workspace_anchor"));
+        }
+        assert_eq!(
+            f.request(caller, Method::GET, "control/workspaces?all=true")
+                .bearer_auth("invalid")
+                .send()
+                .await?
+                .status(),
+            401
+        );
+    }
+    assert_eq!(f.cli(Some(A), &["workspace", "list"]).await?["agent_id"], A);
+    for (caller, child) in [(A, "child-a"), (B, "child-b")] {
+        let entries = f
+            .cli(Some(caller), &["agent", "list", "--parent", "self"])
+            .await?;
+        assert_eq!(entries.as_array().unwrap().len(), 1);
+        assert_eq!(entries[0]["identity"]["agent_id"], child);
+    }
+    for args in [
+        &["workspace", "list"][..],
+        &["agent", "list", "--parent", "self"],
+    ] {
+        assert!(!f.command(None, args).output().await?.status.success());
+    }
+    assert_eq!(f.host.workspace_entries()?.len(), before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn u2_timezone_targets_only_b() -> Result<()> {
+    let f = Fixture::new().await?;
+    let a = "control/agents/peer-a/timezone";
+    let b = "control/agents/peer-b/timezone";
+    let before = f.get(None, a).await?;
+    let original = f.get(None, b).await?;
+    for caller in CALLERS {
+        assert_eq!(
+            f.cli(caller, &["agent", "timezone", "get"]).await?["agent_id"],
+            caller.unwrap_or("default")
+        );
+        assert_eq!(
+            f.cli(caller, &["agent", "timezone", "get", B]).await?,
+            original
+        );
+        f.cli(caller, &["agent", "timezone", "set", "Asia/Tokyo", B])
+            .await?;
+        let changed = f.get(caller, b).await?;
+        assert_eq!(changed["effective_timezone"], "Asia/Tokyo");
+        for (token, zone, status) in [(TOKEN, "not/a_zone", 400), ("invalid", "UTC", 401)] {
+            let response = f
+                .request(caller, Method::POST, b)
+                .bearer_auth(token)
+                .json(&serde_json::json!({"timezone":zone}))
+                .send()
+                .await?;
+            assert_eq!(response.status(), status);
+            assert_eq!(f.get(None, b).await?, changed);
+        }
+        f.cli(caller, &["agent", "timezone", "clear", B]).await?;
+        assert_eq!(f.get(None, b).await?, original);
+        assert_eq!(f.get(None, a).await?, before);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn u3_inbox_ack_scopes_the_shared_event_to_b() -> Result<()> {
+    use holon_inbox::{
+        BindingKind, BindingScope, BindingSpec, BindingStatus, BusinessKeys, IncomingEvent,
+        NotifyPolicy, Receipt, WakeClass,
+    };
+    use serde_json::json;
+    for caller in CALLERS {
+        let f = Fixture::new().await?;
+        f.host.mount_inbox().await?;
+        let (a_id, b_id) = f
+            .host
+            .with_inbox(|store| {
+                let now = chrono::Utc::now();
+                let mut first_ids = Vec::new();
+                for id in [A, B] {
+                    let config = if id == B {
+                        json!({"filters": {
+                            "receive": {"include": {"event_name": ["notice", "chat"]}},
+                            "wake": {"include": {"event_name": ["notice"]}}
+                        }})
+                    } else {
+                        json!({})
+                    };
+                    let binding = store.upsert_binding(
+                        &BindingSpec {
+                            binding_id: id.into(),
+                            owner_agent_id: id.into(),
+                            kind: BindingKind::ExternalTrigger,
+                            notify_policy: if id == A {
+                                NotifyPolicy::Quiet
+                            } else {
+                                NotifyPolicy::Coalesced
+                            },
+                            quiet_window_ms: 0,
+                            max_hold_ms: 0,
+                            status: BindingStatus::Active,
+                            config,
+                        },
+                        now,
+                    )?;
+                    for event in ["notice", "excluded", "chat"] {
+                        let receipt = store.ingest(
+                            BindingScope {
+                                owner_agent_id: id,
+                                binding_id: id,
+                                generation: binding.generation,
+                            },
+                            IncomingEvent {
+                                external_event_id: Some(event),
+                                business_keys: BusinessKeys::from_plugin(
+                                    Some("v1:github:github.com:42:pr:7"),
+                                    None,
+                                ),
+                                source: "fixture",
+                                event_name: event,
+                                subject: None,
+                                group_key: Some("same"),
+                                wake_class: WakeClass::Immediate,
+                                summary: "shared",
+                                provenance: &json!({}),
+                                occurred_at: now,
+                                payload: None,
+                            },
+                            now,
+                        )?;
+                        if id == B && event == "excluded" {
+                            assert_eq!(receipt, Receipt::Filtered);
+                        } else {
+                            let Receipt::Inserted(entry) = receipt else {
+                                panic!("expected {event} for {id}")
+                            };
+                            if event == "notice" {
+                                first_ids.push(entry.entry_id);
+                            }
+                        }
+                    }
+                }
+                // B's chat is readable, but only the notice can trigger a wake.
+                let due = store.list_due_agent_wakes(now)?;
+                assert_eq!(due.len(), 1);
+                assert_eq!(due[0].owner_agent_id, B);
+                assert_eq!(due[0].eligible_wake_position, 1);
+                assert_eq!(due[0].through_position, 2);
+                let [a, b]: [_; 2] = first_ids.try_into().unwrap();
+                Ok((a, b))
+            })
+            .await?;
+        let b = "control/agents/peer-b/inbox";
+        assert_eq!(
+            f.get(caller, &format!("{b}/status")).await?["unread_count"],
+            2
+        );
+        for path in [
+            "entries",
+            "context?position=1",
+            "lookup?entity_key=v1:github:github.com:42:pr:7",
+        ] {
+            let value = f.get(caller, &format!("{b}/{path}")).await?;
+            let entries = value["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), 2, "{path}");
+            for (row, event) in entries.iter().zip(["notice", "chat"]) {
+                let entry = row.get("latest").unwrap_or(row);
+                assert_eq!(entry["owner_agent_id"], B);
+                assert_eq!(entry["event_name"], event);
+            }
+        }
+        assert_eq!(
+            f.request(caller, Method::GET, &format!("{b}/entries/{a_id}"))
+                .bearer_auth(TOKEN)
+                .send()
+                .await?
+                .status(),
+            404
+        );
+        f.cli(caller, &["inbox", "read", &b_id, "--agent", B])
+            .await?;
+        f.cli(caller, &["inbox", "ack", "--agent", B, "--id", &b_id])
+            .await?;
+        assert_eq!(
+            f.get(None, &format!("{b}/status")).await?["unread_count"],
+            1
+        );
+        f.cli(
+            caller,
+            &["inbox", "read", "--ack-through", "2", "--agent", B],
+        )
+        .await?;
+        assert_eq!(
+            f.get(None, &format!("{b}/status")).await?["unread_count"],
+            0
+        );
+        assert_eq!(
+            f.get(None, "control/agents/peer-a/inbox/status").await?["unread_count"],
+            3
+        );
+        for path in [
+            "control/agents/peer-b/connectors",
+            "control/agents/peer-b/inbox/subscriptions",
+        ] {
+            assert_eq!(f.get(caller, path).await?, f.get(None, path).await?);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn u4_trigger_and_webhook_require_target_policy() -> Result<()> {
+    use holon::types::{
+        AgentCapabilityFamily, AgentCapabilityPolicyRecord, AgentCapabilityPolicyRule,
+        AgentPolicyEffect,
+    };
+    let f = Fixture::new().await?;
+    f.host.mount_inbox().await?;
+    let policy = |id: &str, revision, effect| {
+        f.host
+            .runtime_db()
+            .agent_canonical_relations()
+            .upsert_capability_policy(&AgentCapabilityPolicyRecord {
+                agent_id: id.into(),
+                revision,
+                rules: vec![AgentCapabilityPolicyRule {
+                    family: AgentCapabilityFamily::ExternalTrigger,
+                    effect,
+                }],
+                created_at: chrono::Utc::now(),
+            })
+    };
+    policy(A, 1, AgentPolicyEffect::Deny)?;
+    policy(B, 1, AgentPolicyEffect::Allow)?;
+    f.host.unload_runtime(B).await;
+    let hooks = "control/agents/peer-b/inbox/webhooks";
+    f.get(Some(A), hooks).await?;
+    assert!(f.host.try_get_loaded_runtime(B).await.is_none());
+    let paths = [
+        (Method::POST, "reset-callback"),
+        (Method::POST, "external-triggers/ensure"),
+        (Method::GET, "external-triggers"),
+        (Method::POST, "external-triggers/revoke"),
+        (Method::POST, "inbox/webhooks/ensure"),
+        (Method::GET, "inbox/webhooks"),
+        (Method::POST, "inbox/webhooks/rotate"),
+        (Method::POST, "inbox/webhooks/revoke"),
+    ];
+    for allowed in [true, false] {
+        if !allowed {
+            policy(A, 2, AgentPolicyEffect::Allow)?;
+            policy(B, 2, AgentPolicyEffect::Deny)?;
+            f.host.unload_runtime(B).await;
+            assert!(f.host.try_get_loaded_runtime(B).await.is_none());
+        }
+        for caller in CALLERS {
+            let out = f
+                .command(caller, &["agent", "trigger", "status", "--agent", B])
+                .output()
+                .await?;
+            assert_eq!(
+                out.status.success(),
+                allowed,
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            for (method, path) in &paths {
+                let mut req = f
+                    .request(
+                        caller,
+                        method.clone(),
+                        &format!("control/agents/peer-b/{path}"),
+                    )
+                    .bearer_auth(TOKEN);
+                if *method == Method::POST {
+                    req = req.json(&serde_json::json!({}));
+                }
+                let response = req.send().await?;
+                if allowed {
+                    assert_eq!(response.status(), 200, "{path}");
+                    if path.ends_with("ensure") {
+                        assert_eq!(response.headers()["cache-control"], "no-store");
+                    }
+                    if *method == Method::GET {
+                        assert!(!response.text().await?.contains("_url\":"));
+                    }
+                } else {
+                    assert_eq!(response.status(), 403, "{path}");
+                    assert_eq!(response.json::<Value>().await?["code"], "capability_denied");
+                    assert!(f.host.try_get_loaded_runtime(B).await.is_none(), "{path}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn u5_paused_target_requires_explicit_authenticated_recovery() -> Result<()> {
+    use holon::{
+        system::{WorkspaceAccessMode, WorkspaceProjectionKind},
+        types::ProjectionRecoveryPause,
+    };
+
+    for caller in CALLERS {
+        let f = Fixture::new().await?;
+        let db = f.host.runtime_db();
+        let runtime = f.host.get_operator_agent(B).await?;
+        let project = f
+            .host
+            .ensure_workspace_entry(f.host.config().workspace_dir.clone())?;
+        runtime.attach_workspace(&project).await?;
+        runtime
+            .enter_workspace(
+                &project,
+                WorkspaceProjectionKind::CanonicalRoot,
+                WorkspaceAccessMode::SharedRead,
+                Some(f.host.config().workspace_dir.clone()),
+                None,
+            )
+            .await?;
+        let old_work = runtime
+            .create_work_item("old project".into(), None, None, vec![])
+            .await?;
+        assert_eq!(old_work.workspace_id, project.workspace_id);
+        runtime.exit_workspace().await?;
+        drop(runtime);
+        f.host.unload_runtime(B).await;
+
+        // Seed the durable AgentHome fallback after losing the project projection.
+        let mut state = db.agent_states().latest(B)?.unwrap();
+        state.projection_recovery_pause = Some(ProjectionRecoveryPause {
+            old_workspace_id: project.workspace_id,
+            old_execution_root_id: "missing-worktree".into(),
+            reason: "workspace_projection_missing".into(),
+            paused_at: chrono::Utc::now(),
+            agent_home_confirmed_at: None,
+        });
+        db.agent_states().upsert_for_fixture(&state)?;
+
+        let exit = |confirm: bool| {
+            f.request(caller, Method::POST, "control/agents/peer-b/workspace/exit")
+                .json(&serde_json::json!({"confirm_agent_home_recovery":confirm}))
+        };
+        assert_eq!(
+            exit(true).bearer_auth("invalid").send().await?.status(),
+            401
+        );
+        assert_eq!(
+            db.agent_states()
+                .latest(B)?
+                .unwrap()
+                .projection_recovery_pause,
+            state.projection_recovery_pause
+        );
+        exit(false)
+            .bearer_auth(TOKEN)
+            .send()
+            .await?
+            .error_for_status()?;
+        let paused = db.agent_states().latest(B)?.unwrap();
+        assert_eq!(
+            paused.projection_recovery_pause,
+            state.projection_recovery_pause
+        );
+        let confirmed = exit(true)
+            .bearer_auth(TOKEN)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(confirmed["recovery_status"], "agent_home_confirmed");
+        let after = db.agent_states().latest(B)?.unwrap();
+        assert!(after
+            .projection_recovery_pause
+            .unwrap()
+            .agent_home_confirmed_at
+            .is_some());
+        assert_eq!(after.active_workspace_entry, state.active_workspace_entry);
+        assert_eq!(after.turn_index, state.turn_index);
+        assert!(after.current_run_id.is_none());
+        assert_eq!(db.work_items().latest(&old_work.id)?.unwrap(), old_work);
+        let events = db.audit_events().range(Some(B), None, None, true, 50)?;
+        let mut confirmations = events
+            .iter()
+            .filter(|e| e.kind == "projection_recovery_agent_home_confirmed");
+        assert_eq!(
+            confirmations.next().unwrap().data["operator"],
+            "static_control_operator"
+        );
+        assert!(confirmations.next().is_none());
+        f.get(caller, "control/agents/peer-b/timezone").await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn u5_queue_and_recovery_do_not_bypass_admission_or_resource_state() -> Result<()> {
+    let f = Fixture::new().await?;
+    let path = "control/agents/peer-b/queue/dispositions";
+    let before = f.get(None, path).await?;
+    for caller in CALLERS {
+        assert_eq!(
+            f.cli(caller, &["queue", "dispositions", "--agent", B])
+                .await?,
+            before
+        );
+        for (resource, body) in [
+            (
+                "queue/dead-letters/missing/ack",
+                serde_json::json!({"identity_incarnation":1}),
+            ),
+            ("quarantine/retry", serde_json::json!({})),
+            (
+                "workspace/exit",
+                serde_json::json!({"confirm_agent_home_recovery":true}),
+            ),
+        ] {
+            let url = format!("control/agents/peer-b/{resource}");
+            let request = || f.request(caller, Method::POST, &url).json(&body);
+            assert_eq!(request().bearer_auth("invalid").send().await?.status(), 401);
+            let result = request().bearer_auth(TOKEN).send().await?;
+            match resource {
+                "quarantine/retry" => assert_eq!(
+                    result.json::<Value>().await?["code"],
+                    "agent_not_constructor_quarantined"
+                ),
+                "workspace/exit" => assert_eq!(
+                    result.error_for_status()?.json::<Value>().await?["recovery_status"],
+                    "projection_recovery_not_paused"
+                ),
+                _ => assert_eq!(result.status(), StatusCode::NOT_FOUND),
+            }
+        }
+        assert_eq!(f.get(None, path).await?, before);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn u5_workspace_management_preserves_offline_boundaries() -> Result<()> {
+    let f = Fixture::new().await?;
+    let dir = tempfile::tempdir()?;
+    let ws = f.host.ensure_workspace_entry(dir.path().into())?;
+    for caller in CALLERS {
+        let repair = f
+            .cli(
+                caller,
+                &["workspace", "repair", dir.path().to_str().unwrap()],
+            )
+            .await?;
+        assert_eq!(repair["status"], "unchanged");
+        for apply in [false, true] {
+            let mut args = vec!["workspace", "reconcile", &ws.workspace_id];
+            if apply {
+                args.push("--apply");
+            }
+            let report = f.cli(caller, &args).await?;
+            assert_eq!(report["applied"], apply);
+            assert_eq!(report["workspace_id"], ws.workspace_id);
+        }
+        if caller.is_some() {
+            for (args, reason) in [
+                (
+                    &["config", "credentials", "list"][..],
+                    "local operator-only",
+                ),
+                (
+                    &[
+                        "debug",
+                        "scheduler-recovery",
+                        "--agent",
+                        B,
+                        "--apply",
+                        "--rearm-task-result",
+                        "synthetic",
+                    ][..],
+                    "requires operator mode",
+                ),
+            ] {
+                let output = f.command(caller, args).output().await?;
+                assert!(!output.status.success());
+                assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
+                assert!(output.stdout.is_empty());
+            }
+        }
+    }
+    Ok(())
+}

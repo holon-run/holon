@@ -23,7 +23,7 @@ use url::Url;
 pub(super) async fn handle(command: ConfigConnectorCommands) -> Result<()> {
     // Fail closed on a malformed ambient caller context before any request
     // leaves this process; the declaration itself never authorizes.
-    let caller = super::cli_invocation_context()?.map(|context| context.caller_agent_id);
+    let caller = super::control_caller()?;
     let client = LocalClient::new(AppConfig::load()?)?.with_caller_agent_id(caller)?;
     let response = forward(&client, command).await?;
     super::print_json(&response)

@@ -1357,15 +1357,32 @@ pub(crate) fn authentication_error_response(
 }
 
 pub(crate) fn authorize_control(headers: &HeaderMap, state: &AppState) -> AuthenticationResult<()> {
+    control_admission(headers, state).map(|_| ())
+}
+
+/// Record the actual admission path for recovery audit without re-authenticating
+/// under a second, potentially different session or credential policy.
+enum ControlAdmission {
+    TrustedLocal,
+    Local,
+    Session(String),
+    StaticToken,
+}
+
+fn control_admission(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> AuthenticationResult<ControlAdmission> {
     if state.uses_trusted_local_admission() {
-        return Ok(());
+        return Ok(ControlAdmission::TrustedLocal);
     }
     if state.host.config().auth.mode == crate::authentication::AuthenticationMode::Oidc {
-        return authenticate_session(headers, state).map(|_| ());
+        return authenticate_session(headers, state)
+            .map(|session| ControlAdmission::Session(session.user_id));
     }
     let infrastructure_error = if session_credential(headers).is_some() {
         match authenticate_session(headers, state) {
-            Ok(_) => return Ok(()),
+            Ok(session) => return Ok(ControlAdmission::Session(session.user_id)),
             Err(AuthenticationError::Rejected(_)) => None,
             Err(error @ AuthenticationError::Infrastructure(_)) => Some(error),
         }
@@ -1373,7 +1390,7 @@ pub(crate) fn authorize_control(headers: &HeaderMap, state: &AppState) -> Authen
         None
     };
     if !state.require_control_token {
-        return Ok(());
+        return Ok(ControlAdmission::Local);
     }
     let static_result = (|| {
         let config = state.host.config();
@@ -1401,7 +1418,7 @@ pub(crate) fn authorize_control(headers: &HeaderMap, state: &AppState) -> Authen
         Ok(())
     })();
     match static_result {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(ControlAdmission::StaticToken),
         Err(rejection) => Err(infrastructure_error.unwrap_or(rejection)),
     }
 }
