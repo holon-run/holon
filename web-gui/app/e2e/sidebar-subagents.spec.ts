@@ -84,7 +84,7 @@ function toAgentState(agent: MutableAgent) {
   };
 }
 
-test("sidebar activity ordering, inline attention, 1-level active subagents, 1-click folded list, and folded subagent rename", async ({
+test("sidebar activity ordering, inline attention, unified 1-level subagent list with 5-row cap, and subagent rename", async ({
   page,
   context,
 }, info) => {
@@ -128,15 +128,15 @@ test("sidebar activity ordering, inline attention, 1-level active subagents, 1-c
         direct_supervisor_agent_id: null,
         root_supervisor_agent_id: null,
         operator_attention: null,
-        folded_subagent_count: 1,
+        folded_subagent_count: 6,
         inHotRoster: true,
       },
     ],
-    [
-      "sub-beta-folded-1",
+    ...Array.from({ length: 6 }, (_, index): [string, MutableAgent] => [
+      `sub-beta-folded-${index + 1}`,
       {
-        id: "sub-beta-folded-1",
-        name: "beta/archived",
+        id: `sub-beta-folded-${index + 1}`,
+        name: `beta/archived-${index + 1}`,
         incarnation: 1,
         can_rename: true,
         status: "asleep",
@@ -149,7 +149,7 @@ test("sidebar activity ordering, inline attention, 1-level active subagents, 1-c
         folded_subagent_count: 0,
         inHotRoster: false,
       },
-    ],
+    ]),
     [
       "sub-1",
       {
@@ -336,15 +336,19 @@ test("sidebar activity ordering, inline attention, 1-level active subagents, 1-c
   const alphaGroup = page.locator('.agent-root-group[data-root-agent-id="root-alpha"]');
   await expect(alphaGroup).toBeVisible();
 
-  // 1. No duplicated Needs You section exists and no folded request fires until clicked.
+  // 1. No duplicated Needs You section or secondary Folded toggle exists.
+  //    Active root (root-alpha) auto-expands and loads its 1 idle subagent into the same unified list,
+  //    while collapsed idle-only root (root-beta) makes zero subagent requests until clicked.
   await expect(page.locator(".needs-you-section")).toHaveCount(0);
-  expect(subagentRequests).toEqual([]);
+  await expect(page.locator(".agent-folded-toggle")).toHaveCount(0);
+  await expect.poll(() => subagentRequests).toEqual(["/api/agents/root-alpha/subagents?filter=folded&limit=20"]);
 
-  // 2. Running subagents bubble root-alpha ahead of root-beta while staying strictly 1 level deep.
+  // 2. Running subagents bubble root-alpha ahead of root-beta; total counts show on root toggles.
   const rootIds = await page.locator(".agent-root-group").evaluateAll((els) =>
     els.map((el) => el.getAttribute("data-root-agent-id")),
   );
   expect(rootIds).toEqual(["root-alpha", "root-beta"]);
+  await expect(alphaGroup.locator(".agent-subtree-toggle")).toContainText("3");
 
   const alphaTree = alphaGroup.locator(".agent-subagent-tree");
   await expect(alphaTree).toHaveCount(1);
@@ -354,6 +358,10 @@ test("sidebar activity ordering, inline attention, 1-level active subagents, 1-c
   await expect(activeSubEntries.nth(0)).toContainText("pr/5182:lead");
   await expect(activeSubEntries.nth(1)).toContainText("test:runner");
   await expect(activeSubEntries.nth(1)).toContainText("via pr/5182:lead");
+  // Idle subagent sits directly beneath active subagents in the same single list.
+  const alphaIdleRow = alphaTree.locator(".agent-folded-row");
+  await expect(alphaIdleRow).toHaveCount(1);
+  await expect(alphaIdleRow).toContainText("pr/5180:done");
 
   // Status dot and subtree count pill never overlap in the root row.
   const statusToggleGap = await alphaGroup.evaluate((group) => {
@@ -364,8 +372,8 @@ test("sidebar activity ordering, inline attention, 1-level active subagents, 1-c
   expect(statusToggleGap).toBeGreaterThanOrEqual(0);
 
   // 3. Surface operator_attention on sub-2:
-  //    - When root-alpha is collapsed, root-alpha displays an aggregated attention badge (`1 waiting`) so attention is never hidden.
-  //    - When root-alpha is expanded, the badge surfaces directly on sub-2 at Level 1 (no duplicated floating Needs You section).
+  //    - When root-alpha is collapsed, root-alpha displays an aggregated attention badge (`1 waiting`).
+  //    - When root-alpha is expanded, the badge surfaces directly on sub-2 at Level 1.
   agents.get("sub-2")!.operator_attention = {
     kind: "waiting_for_operator",
     reason: "Approve deploy",
@@ -375,13 +383,11 @@ test("sidebar activity ordering, inline attention, 1-level active subagents, 1-c
   await page.reload({ waitUntil: "domcontentloaded" });
 
   await expect(page.locator(".needs-you-section")).toHaveCount(0);
-  // Collapse root-alpha while sub-2 needs attention: root row must still surface the aggregated badge.
   await alphaGroup.locator(".agent-subtree-toggle").click();
   await expect(alphaGroup.locator(".agent-subagent-tree")).toHaveCount(0);
   const alphaRootEntry = alphaGroup.locator('> .agent-list-entry[data-subagent-depth="0"]');
   await expect(alphaRootEntry.locator(".needs-you-badge")).toHaveText("1 waiting");
 
-  // Re-expand root-alpha: aggregated root badge clears and sub-2 shows its inline attention badge at Level 1.
   await alphaGroup.locator(".agent-subtree-toggle").click();
   await expect(alphaRootEntry.locator(".needs-you-badge")).toHaveCount(0);
   const sub2Entry = alphaGroup.locator('.agent-subagent-tree .agent-list-entry[data-subagent-depth="1"]').filter({
@@ -403,30 +409,28 @@ test("sidebar activity ordering, inline attention, 1-level active subagents, 1-c
   await page.reload({ waitUntil: "domcontentloaded" });
   await expect(alphaGroup.locator(".needs-you-badge")).toHaveCount(0);
 
-  // 4. On-demand folded subagents: still zero requests until clicked.
-  //    - Folded-only root (root-beta) starts collapsed with no redundant inner button and expands in 1 click.
-  //    - Active+folded root (root-alpha) expands folded entries via its secondary folded toggle.
-  expect(subagentRequests).toEqual([]);
+  // 4. Idle-only root (root-beta, 6 subagents) stays collapsed until clicked, caps at 5 rows + `Show more (1)`.
   const betaGroup = page.locator('.agent-root-group[data-root-agent-id="root-beta"]');
-  await expect(betaGroup.locator(".agent-folded-toggle")).toHaveCount(0);
   await expect(betaGroup.locator(".agent-subtree-toggle")).toHaveAttribute("aria-expanded", "false");
+  await expect(betaGroup.locator(".agent-subtree-toggle")).toContainText("6");
+  expect(subagentRequests.some((req) => req.includes("/root-beta/"))).toBe(false);
+
   await betaGroup.locator(".agent-subtree-toggle").click();
-  await expect.poll(() => subagentRequests.length).toBe(1);
-  expect(subagentRequests[0]).toBe("/api/agents/root-beta/subagents?filter=folded&limit=20");
-  await expect(betaGroup.locator(".agent-folded-toggle")).toHaveCount(0);
-  await expect(betaGroup.locator(".agent-folded-row")).toContainText("beta/archived");
+  await expect.poll(() => subagentRequests.some((req) => req === "/api/agents/root-beta/subagents?filter=folded&limit=20")).toBe(true);
+  await expect(betaGroup.locator(".agent-folded-row")).toHaveCount(5);
+  const showMoreBtn = betaGroup.getByRole("button", { name: "Show more (1)" });
+  await expect(showMoreBtn).toBeVisible();
+  await showMoreBtn.click();
+  await expect(betaGroup.locator(".agent-folded-row")).toHaveCount(6);
+  await expect(betaGroup.locator(".agent-folded-more")).toHaveCount(0);
 
-  await alphaGroup.getByRole("button", { name: "Folded subagents (1)" }).click();
-  await expect.poll(() => subagentRequests.length).toBe(2);
-  expect(subagentRequests[1]).toBe("/api/agents/root-alpha/subagents?filter=folded&limit=20");
-
+  // 5. Open root-alpha's idle subagent directly from its unified list and rename it with `/` and `:`.
   const foldedRow = alphaGroup.locator(".agent-folded-row");
   await expect(foldedRow).toHaveCount(1);
   await expect(foldedRow).toContainText("pr/5180:done");
   await foldedRow.click();
   await expect(page).toHaveURL(/\/agents\/sub-folded-1\/conversation/);
 
-  // 5. Rename the folded subagent with `/` and `:` and confirm immediate sync across header & sidebar.
   if (!(await page.locator(".side-panel").isVisible())) {
     await page.getByRole("button", { name: "Context side panel", exact: true }).click();
   }

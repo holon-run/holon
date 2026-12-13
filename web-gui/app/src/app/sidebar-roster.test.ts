@@ -266,47 +266,94 @@ describe("buildSidebarRosterModel", () => {
 });
 
 describe("deriveSidebarSubtreeState", () => {
-  it("collapses folded-only roots by default and expands directly in one click without a nested toggle", () => {
-    const model = buildSidebarRosterModel([
+  it("collapses idle-only roots by default with zero eager load, then caps expanded display at 5 with Show more", () => {
+    const items = Array.from({ length: 20 }, (_, i) => makeFolded(`sub-${i + 1}`, { name: `sub-${i + 1}` }));
+    const unloadedGroup = buildSidebarRosterModel([
       makeAgent("holon-dev", { foldedSubagentCount: 52 }),
-    ]);
-    const group = model.roots[0];
+    ]).roots[0];
 
-    const closed = deriveSidebarSubtreeState(group, { foldedExpanded: false });
+    const closed = deriveSidebarSubtreeState(unloadedGroup);
     expect(closed.hasSubtree).toBe(true);
-    expect(closed.foldedOnly).toBe(true);
     expect(closed.subtreeCollapsed).toBe(true);
     expect(closed.showSubtree).toBe(false);
-    expect(closed.showFoldedSectionToggle).toBe(false);
+    expect(closed.needsFoldedLoad).toBe(false);
     expect(closed.badgeCount).toBe(52);
 
-    const opened = deriveSidebarSubtreeState(group, { foldedExpanded: true });
-    expect(opened.foldedOnly).toBe(true);
-    expect(opened.subtreeCollapsed).toBe(false);
-    expect(opened.showSubtree).toBe(true);
-    expect(opened.foldedExpanded).toBe(true);
-    expect(opened.showFoldedSectionToggle).toBe(false);
+    const openedUnloaded = deriveSidebarSubtreeState(unloadedGroup, { openOverride: true });
+    expect(openedUnloaded.subtreeCollapsed).toBe(false);
+    expect(openedUnloaded.showSubtree).toBe(true);
+    expect(openedUnloaded.needsFoldedLoad).toBe(true);
+
+    const loadedGroup = buildSidebarRosterModel([makeAgent("holon-dev", { foldedSubagentCount: 52 })], {
+      foldedByRootId: {
+        "holon-dev": { loaded: true, loading: false, nextCursor: "cursor-2", items },
+      },
+    }).roots[0];
+
+    const pageOneCapped = deriveSidebarSubtreeState(loadedGroup, { openOverride: true });
+    expect(pageOneCapped.visibleFoldedChildren).toHaveLength(5);
+    expect(pageOneCapped.hasMore).toBe(true);
+    expect(pageOneCapped.remainingCount).toBe(47);
+    expect(pageOneCapped.shouldFetchNextPageOnMore).toBe(false);
+
+    const expandedTo20 = deriveSidebarSubtreeState(loadedGroup, { openOverride: true, visibleLimit: 20 });
+    expect(expandedTo20.visibleFoldedChildren).toHaveLength(20);
+    expect(expandedTo20.hasMore).toBe(true);
+    expect(expandedTo20.remainingCount).toBe(32);
+    expect(expandedTo20.shouldFetchNextPageOnMore).toBe(true);
   });
 
-  it("shows active children immediately and keeps a secondary folded toggle when both active and folded subagents exist", () => {
-    const root = makeAgent("holon-dev", { foldedSubagentCount: 10 });
+  it("auto-expands active roots, displays total count, and merges idle subagents into the same single list up to the cap", () => {
+    const root = makeAgent("holon-ops", { foldedSubagentCount: 2 });
     const active = makeAgent("sub-1", {
       lifecycleAttachment: "supervision_attached",
-      directSupervisorAgentId: "holon-dev",
-      rootSupervisorAgentId: "holon-dev",
+      directSupervisorAgentId: "holon-ops",
+      rootSupervisorAgentId: "holon-ops",
       lifecycle: "awake-running",
       posture: "active-turn",
     });
-    const group = buildSidebarRosterModel([root, active]).roots[0];
+    const unloadedGroup = buildSidebarRosterModel([root, active]).roots[0];
 
-    const state = deriveSidebarSubtreeState(group, { collapsed: false, foldedExpanded: false });
-    expect(state.foldedOnly).toBe(false);
-    expect(state.subtreeCollapsed).toBe(false);
-    expect(state.showSubtree).toBe(true);
-    expect(state.showFoldedSectionToggle).toBe(true);
-    expect(state.foldedExpanded).toBe(false);
-    expect(state.badgeCount).toBe(1);
-    expect(state.collapsedChildAttention).toBeUndefined();
+    const beforeLoad = deriveSidebarSubtreeState(unloadedGroup);
+    expect(beforeLoad.subtreeCollapsed).toBe(false);
+    expect(beforeLoad.showSubtree).toBe(true);
+    expect(beforeLoad.badgeCount).toBe(3);
+    expect(beforeLoad.needsFoldedLoad).toBe(true);
+    expect(beforeLoad.collapsedChildAttention).toBeUndefined();
+
+    const loadedGroup = buildSidebarRosterModel([root, active], {
+      foldedByRootId: {
+        "holon-ops": {
+          loaded: true,
+          loading: false,
+          nextCursor: null,
+          items: [makeFolded("idle-1"), makeFolded("idle-2")],
+        },
+      },
+    }).roots[0];
+    const afterLoad = deriveSidebarSubtreeState(loadedGroup);
+    expect(afterLoad.visibleFoldedChildren.map((c) => c.item.agentId)).toEqual(["idle-1", "idle-2"]);
+    expect(afterLoad.hasMore).toBe(false);
+    expect(afterLoad.remainingCount).toBe(0);
+  });
+
+  it("skips eager idle fetch when active children already fill the initial limit and exposes Show more", () => {
+    const root = makeAgent("busy-root", { foldedSubagentCount: 4 });
+    const actives = Array.from({ length: 6 }, (_, i) =>
+      makeAgent(`sub-active-${i + 1}`, {
+        lifecycleAttachment: "supervision_attached",
+        directSupervisorAgentId: "busy-root",
+        rootSupervisorAgentId: "busy-root",
+        lifecycle: "awake-running",
+        posture: "active-turn",
+      }),
+    );
+    const group = buildSidebarRosterModel([root, ...actives]).roots[0];
+    const state = deriveSidebarSubtreeState(group);
+    expect(state.badgeCount).toBe(10);
+    expect(state.needsFoldedLoad).toBe(false);
+    expect(state.hasMore).toBe(true);
+    expect(state.remainingCount).toBe(4);
   });
 
   it("surfaces aggregated child attention on the root only while collapsed, elevating danger tone", () => {
@@ -333,15 +380,15 @@ describe("deriveSidebarSubtreeState", () => {
     });
     const group = buildSidebarRosterModel([root, waitingChild, blockedChild]).roots[0];
 
-    const expanded = deriveSidebarSubtreeState(group, { collapsed: false });
+    const expanded = deriveSidebarSubtreeState(group, { openOverride: true });
     expect(expanded.collapsedChildAttention).toBeUndefined();
 
-    const collapsed = deriveSidebarSubtreeState(group, { collapsed: true });
+    const collapsed = deriveSidebarSubtreeState(group, { openOverride: false });
     expect(collapsed.subtreeCollapsed).toBe(true);
     expect(collapsed.collapsedChildAttention).toEqual({ count: 2, tone: "danger" });
   });
 
-  it("locks subtree toggles when a search filter matches only via folded children", () => {
+  it("locks subtree toggles open without capping when a search filter matches via idle children", () => {
     const root = makeAgent("root-a", { name: "Alpha", foldedSubagentCount: 1 });
     const foldedByRootId: Record<string, FoldedSubagentsState> = {
       "root-a": {
@@ -356,10 +403,10 @@ describe("deriveSidebarSubtreeState", () => {
       foldedByRootId,
     }).roots[0];
 
-    const state = deriveSidebarSubtreeState(group, { foldedExpanded: false });
+    const state = deriveSidebarSubtreeState(group, { openOverride: false });
     expect(state.lockedOpenByFilter).toBe(true);
-    expect(state.foldedExpanded).toBe(true);
     expect(state.showSubtree).toBe(true);
-    expect(state.showFoldedSectionToggle).toBe(false);
+    expect(state.visibleFoldedChildren).toHaveLength(1);
+    expect(state.hasMore).toBe(false);
   });
 });

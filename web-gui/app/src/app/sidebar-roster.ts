@@ -42,48 +42,88 @@ export interface SidebarRosterOptions {
   extraAgents?: ReadonlyArray<AgentSummary | undefined>;
 }
 
+export const SIDEBAR_SUBAGENT_INITIAL_LIMIT = 5;
+export const SIDEBAR_SUBAGENT_LOAD_STEP = 15;
+
 export interface SidebarSubtreeViewState {
   hasActiveChildren: boolean;
   hasFolded: boolean;
   hasSubtree: boolean;
-  /** True when the root only has folded (idle) subagents so the root toggle directly expands/loads them in one click. */
-  foldedOnly: boolean;
-  foldedExpanded: boolean;
   subtreeCollapsed: boolean;
   showSubtree: boolean;
   /** True when an active search filter forces this subtree open so collapsing it is disabled. */
   lockedOpenByFilter: boolean;
-  /** Secondary "idle subagents" toggle only appears when active children are also present and folded isn't filter-locked. */
-  showFoldedSectionToggle: boolean;
+  /** True when the expanded list has room for idle subagents that have not been fetched yet. */
+  needsFoldedLoad: boolean;
+  /** Idle subagents visible within the current limit cap (after all active children). */
+  visibleFoldedChildren: SidebarFoldedSubagentEntry[];
+  /** Number of remaining subagents hidden behind the "Show more" control. */
+  remainingCount: number;
+  /** True when clicking "Show more" can reveal more loaded items or fetch another page. */
+  hasMore: boolean;
+  /** True when clicking "Show more" should fetch the next server page (`append: true`). */
+  shouldFetchNextPageOnMore: boolean;
   /** Aggregated attention indicator surfaced on the root row while its active subagents are collapsed. */
   collapsedChildAttention?: {
     count: number;
     tone: "attention" | "danger";
   };
+  /** Total subagents under this root (active + idle). */
   badgeCount: number;
 }
 
 export function deriveSidebarSubtreeState(
   group: SidebarRootGroup,
   options: {
-    collapsed?: boolean;
-    foldedExpanded?: boolean;
+    openOverride?: boolean;
+    visibleLimit?: number;
     navCompact?: boolean;
   } = {},
 ): SidebarSubtreeViewState {
   const hasActiveChildren = group.activeChildren.length > 0;
+  const idleCount = Math.max(group.foldedCount, group.foldedChildren.length);
   const hasFolded =
-    group.foldedCount > 0
-    || group.foldedChildren.length > 0
+    idleCount > 0
     || Boolean(group.foldedState?.loading || group.foldedState?.error);
   const hasSubtree = hasActiveChildren || hasFolded;
-  const foldedOnly = !hasActiveChildren && hasFolded;
-  const foldedLockedOpen = group.matchedByChild && group.foldedChildren.length > 0;
-  const foldedExpanded = Boolean(options.foldedExpanded) || foldedLockedOpen;
-  const subtreeCollapsed = foldedOnly
-    ? !foldedExpanded
-    : !group.matchedByChild && Boolean(options.collapsed);
-  const showSubtree = hasSubtree && !subtreeCollapsed && !options.navCompact;
+  const badgeCount = group.activeChildren.length + idleCount;
+  const lockedOpenByFilter = group.matchedByChild;
+  const isExpanded = lockedOpenByFilter ? true : (options.openOverride ?? hasActiveChildren);
+  const subtreeCollapsed = !isExpanded;
+  const showSubtree = hasSubtree && isExpanded && !options.navCompact;
+
+  const baseLimit = Math.max(1, options.visibleLimit ?? SIDEBAR_SUBAGENT_INITIAL_LIMIT);
+  const foldedSlots = lockedOpenByFilter
+    ? group.foldedChildren.length
+    : Math.max(0, baseLimit - group.activeChildren.length);
+  const visibleFoldedChildren = group.foldedChildren.slice(0, foldedSlots);
+
+  const foldedLoaded = Boolean(group.foldedState?.loaded);
+  const foldedLoading = Boolean(group.foldedState?.loading);
+  const foldedErrored = Boolean(group.foldedState?.error);
+  const needsFoldedLoad =
+    showSubtree
+    && !lockedOpenByFilter
+    && group.foldedCount > 0
+    && foldedSlots > 0
+    && !foldedLoaded
+    && !foldedLoading
+    && !foldedErrored;
+
+  const unshownLoadedFolded = Math.max(0, group.foldedChildren.length - visibleFoldedChildren.length);
+  const hasUnloadedFolded =
+    (!foldedLoaded && group.foldedCount > 0)
+    || Boolean(group.foldedState?.nextCursor);
+  const hasMore = showSubtree && !lockedOpenByFilter && (unshownLoadedFolded > 0 || hasUnloadedFolded);
+  const shownCount = group.activeChildren.length + visibleFoldedChildren.length;
+  const remainingCount = hasMore ? Math.max(0, badgeCount - shownCount) : 0;
+
+  const nextLimitAfterMore = Math.max(baseLimit, group.activeChildren.length) + SIDEBAR_SUBAGENT_LOAD_STEP;
+  const nextFoldedSlots = Math.max(0, nextLimitAfterMore - group.activeChildren.length);
+  const shouldFetchNextPageOnMore =
+    foldedLoaded
+    && Boolean(group.foldedState?.nextCursor)
+    && nextFoldedSlots > group.foldedChildren.length;
 
   let collapsedChildAttention: SidebarSubtreeViewState["collapsedChildAttention"];
   if (subtreeCollapsed && hasActiveChildren) {
@@ -106,14 +146,16 @@ export function deriveSidebarSubtreeState(
     hasActiveChildren,
     hasFolded,
     hasSubtree,
-    foldedOnly,
-    foldedExpanded,
     subtreeCollapsed,
     showSubtree,
-    lockedOpenByFilter: group.matchedByChild,
-    showFoldedSectionToggle: hasActiveChildren && hasFolded && !foldedLockedOpen,
+    lockedOpenByFilter,
+    needsFoldedLoad,
+    visibleFoldedChildren,
+    remainingCount,
+    hasMore,
+    shouldFetchNextPageOnMore,
     collapsedChildAttention,
-    badgeCount: hasActiveChildren ? group.activeChildren.length : group.foldedCount,
+    badgeCount,
   };
 }
 
