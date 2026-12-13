@@ -2209,61 +2209,65 @@ mod tests {
 
     #[test]
     fn pending_wake_hint_takes_precedence_over_current_work_item() {
-        let test_runtime = test_runtime();
-        set_agent_idle(&test_runtime);
+        for status in [AgentStatus::AwakeIdle, AgentStatus::Asleep] {
+            let test_runtime = test_runtime();
+            set_agent_status(&test_runtime, status.clone());
 
-        // Add both a wake hint and an current work item
-        set_wake_hint(&test_runtime, "wake-test");
-        add_current_work_item(&test_runtime, "wi-active", "active-target");
+            // Add both a wake hint and an current work item
+            set_wake_hint(&test_runtime, "wake-test");
+            add_current_work_item(&test_runtime, "wi-active", "active-target");
 
-        // Emit system tick
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let emitted = rt
-            .block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
-            .unwrap();
+            // Emit system tick
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let emitted = rt
+                .block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
+                .unwrap();
 
-        assert!(emitted, "System tick should be emitted");
+            assert!(emitted, "System tick should be emitted");
 
-        let ticks = get_emitted_system_ticks(&test_runtime);
-        assert_eq!(ticks.len(), 1);
-        assert_eq!(ticks[0].0, "wake_hint", "Wake hint should take precedence");
+            let ticks = get_emitted_system_ticks(&test_runtime);
+            assert_eq!(ticks.len(), 1);
+            assert_eq!(ticks[0].0, "wake_hint", "Wake hint should take precedence");
 
-        // Verify wake hint was cleared
-        let guard = test_runtime.runtime.inner.agent.blocking_lock();
-        assert!(
-            guard.state.pending_wake_hint.is_none(),
-            "Wake hint should be cleared after emission"
-        );
+            // Verify wake hint was cleared
+            let guard = test_runtime.runtime.inner.agent.blocking_lock();
+            assert!(
+                guard.state.pending_wake_hint.is_none(),
+                "Wake hint should be cleared after emission"
+            );
+        }
     }
 
     #[test]
     fn current_work_item_takes_precedence_over_queued_notification() {
-        let test_runtime = test_runtime();
-        set_agent_idle(&test_runtime);
+        for status in [AgentStatus::AwakeIdle, AgentStatus::Asleep] {
+            let test_runtime = test_runtime();
+            set_agent_status(&test_runtime, status.clone());
 
-        // Add both active and queued work items
-        add_current_work_item(&test_runtime, "wi-active", "active-target");
-        add_queued_work_item(&test_runtime, "wi-queued", "queued-target");
+            // Add both active and queued work items
+            add_current_work_item(&test_runtime, "wi-active", "active-target");
+            add_queued_work_item(&test_runtime, "wi-queued", "queued-target");
 
-        // Emit system tick
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let emitted = rt
-            .block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
-            .unwrap();
+            // Emit system tick
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let emitted = rt
+                .block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
+                .unwrap();
 
-        assert!(emitted, "System tick should be emitted");
+            assert!(emitted, "System tick should be emitted");
 
-        let ticks = get_emitted_system_ticks(&test_runtime);
-        assert_eq!(ticks.len(), 1);
-        assert_eq!(ticks[0].0, "work_queue");
+            let ticks = get_emitted_system_ticks(&test_runtime);
+            assert_eq!(ticks.len(), 1);
+            assert_eq!(ticks[0].0, "work_queue");
 
-        // Verify it was for continuing the active item, not activating queued
-        let metadata = &ticks[0].1;
-        assert_eq!(
-            metadata["reason"].as_str().unwrap(),
-            "continue_active",
-            "Active item should be continued, not queued item activated"
-        );
+            // Verify it was for continuing the active item, not activating queued
+            let metadata = &ticks[0].1;
+            assert_eq!(
+                metadata["reason"].as_str().unwrap(),
+                "continue_active",
+                "Active item should be continued, not queued item activated"
+            );
+        }
     }
 
     #[test]
@@ -2354,42 +2358,47 @@ mod tests {
 
     #[test]
     fn queued_system_tick_does_not_mutate_current_work_item_id() {
-        let test_runtime = test_runtime();
-        set_agent_idle(&test_runtime);
+        for status in [AgentStatus::AwakeIdle, AgentStatus::Asleep] {
+            let test_runtime = test_runtime();
+            set_agent_status(&test_runtime, status.clone());
 
-        let queued_id = "wi-queued";
-        add_queued_work_item(&test_runtime, queued_id, "queued-target");
+            let queued_id = "wi-queued";
+            add_queued_work_item(&test_runtime, queued_id, "queued-target");
 
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let emitted = rt
-            .block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
-            .unwrap();
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let emitted = rt
+                .block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
+                .unwrap();
 
-        assert!(emitted, "queued work should emit a visible system tick");
+            assert!(emitted, "queued work should emit a visible system tick");
 
-        let ticks = get_emitted_system_ticks(&test_runtime);
-        assert_eq!(ticks.len(), 1);
-        assert_eq!(ticks[0].1["reason"].as_str(), Some("queued_available"));
-        assert_eq!(ticks[0].1["work_item_id"].as_str(), Some(queued_id));
-        let messages = test_runtime
-            .runtime
-            .inner
-            .storage
-            .read_recent_messages(10)
-            .unwrap();
-        let tick_message = messages
-            .iter()
-            .find(|message| {
-                matches!(
-                    message.origin,
-                    MessageOrigin::System { ref subsystem } if subsystem == "work_queue"
-                )
-            })
-            .expect("work queue tick message should be recorded");
-        assert_eq!(tick_message.work_item_id.as_deref(), Some(queued_id));
+            let ticks = get_emitted_system_ticks(&test_runtime);
+            assert_eq!(ticks.len(), 1);
+            assert_eq!(ticks[0].1["reason"].as_str(), Some("queued_available"));
+            assert_eq!(ticks[0].1["work_item_id"].as_str(), Some(queued_id));
+            assert!(!ticks[0].1["runtime_switched_current_item"]
+                .as_bool()
+                .unwrap());
+            let messages = test_runtime
+                .runtime
+                .inner
+                .storage
+                .read_recent_messages(10)
+                .unwrap();
+            let tick_message = messages
+                .iter()
+                .find(|message| {
+                    matches!(
+                        message.origin,
+                        MessageOrigin::System { ref subsystem } if subsystem == "work_queue"
+                    )
+                })
+                .expect("work queue tick message should be recorded");
+            assert_eq!(tick_message.work_item_id.as_deref(), Some(queued_id));
 
-        let guard = test_runtime.runtime.inner.agent.blocking_lock();
-        assert!(guard.state.current_work_item_id.is_none());
+            let guard = test_runtime.runtime.inner.agent.blocking_lock();
+            assert!(guard.state.current_work_item_id.is_none());
+        }
     }
 
     #[test]
@@ -3215,52 +3224,6 @@ mod tests {
     }
 
     #[test]
-    fn restart_ordering_deterministic_with_wake_hint() {
-        let test_runtime = test_runtime();
-        set_agent_status(&test_runtime, AgentStatus::Asleep);
-
-        // Wake hint should be processed before work items
-        set_wake_hint(&test_runtime, "wake-first");
-        add_current_work_item(&test_runtime, "wi-active", "active-target");
-        add_queued_work_item(&test_runtime, "wi-queued", "queued-target");
-
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let emitted = rt
-            .block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
-            .unwrap();
-
-        assert!(emitted);
-
-        let ticks = get_emitted_system_ticks(&test_runtime);
-        assert_eq!(ticks.len(), 1);
-        assert_eq!(ticks[0].0, "wake_hint", "Wake hint should be prioritized");
-    }
-
-    #[test]
-    fn restart_ordering_deterministic_without_wake_hint() {
-        let test_runtime = test_runtime();
-        set_agent_status(&test_runtime, AgentStatus::Asleep);
-
-        // Without wake hint, current work item should be prioritized
-        add_current_work_item(&test_runtime, "wi-active", "active-target");
-        add_queued_work_item(&test_runtime, "wi-queued", "queued-target");
-
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let emitted = rt
-            .block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
-            .unwrap();
-
-        assert!(emitted);
-
-        let ticks = get_emitted_system_ticks(&test_runtime);
-        assert_eq!(ticks.len(), 1);
-        assert_eq!(ticks[0].0, "work_queue");
-
-        let metadata = &ticks[0].1;
-        assert_eq!(metadata["reason"].as_str().unwrap(), "continue_active");
-    }
-
-    #[test]
     fn duplicate_continue_active_suppressed_after_result_without_new_signal() {
         let test_runtime = test_runtime();
         set_agent_idle(&test_runtime);
@@ -3424,34 +3387,6 @@ mod tests {
             emitted,
             "an unfinished todo list should keep continue_active eligible"
         );
-    }
-
-    #[test]
-    fn restart_ordering_notifies_queued_when_no_active() {
-        let test_runtime = test_runtime();
-        set_agent_status(&test_runtime, AgentStatus::Asleep);
-
-        // Without wake hint or active item, queued item should be surfaced
-        // without mutating current_work_item_id.
-        add_queued_work_item(&test_runtime, "wi-queued", "queued-target");
-
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let emitted = rt
-            .block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
-            .unwrap();
-
-        assert!(emitted);
-
-        let ticks = get_emitted_system_ticks(&test_runtime);
-        assert_eq!(ticks.len(), 1);
-        assert_eq!(ticks[0].0, "work_queue");
-
-        let metadata = &ticks[0].1;
-        assert_eq!(metadata["reason"].as_str().unwrap(), "queued_available");
-        assert!(!metadata["runtime_switched_current_item"].as_bool().unwrap());
-
-        let guard = test_runtime.runtime.inner.agent.blocking_lock();
-        assert!(guard.state.current_work_item_id.is_none());
     }
 
     #[test]
