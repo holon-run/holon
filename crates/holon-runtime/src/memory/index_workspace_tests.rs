@@ -204,7 +204,6 @@ async fn fresh_workspace_activation_does_not_enqueue_self_heal() {
     check_workspace_activation(8).await;
 }
 
-#[cfg(not(holon_core_tests_only))]
 mod extended_tests {
     #[tokio::test]
     async fn repeated_workspace_activation_keeps_the_same_watermark() {

@@ -202,7 +202,10 @@ class CiEventMatrixTests(unittest.TestCase):
         self.assertEqual(field(JOBS["rust-test"], "CI_RUNTIME_CORE_GROUPS", 6),
                          "${{ github.event_name == 'pull_request' && "
                          "needs.changes.outputs.runtime_core_groups || '[]' }}")
+        self.assertEqual(field(JOBS["rust-test"], "CI_RUNTIME_CHANGED_MODULES", 6),
+                         "${{ needs.changes.outputs.runtime_changed_modules }}")
         self.assertNotIn("CI_RUNTIME_CORE_GROUPS", JOBS["rust-build"])
+        self.assertIn("lib-test-selected-*.json", JOBS["rust-test"])
 
     def test_beta_waits_for_both_full_runtime_jobs_on_candidate(self):
         release = (ROOT / ".github/workflows/release-e2e.yml").read_text()

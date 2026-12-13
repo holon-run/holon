@@ -152,6 +152,17 @@ class RustSelectionTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.tiers(reviewed, path), full)
 
+    def test_changed_modules_include_inline_and_sibling_test_owners(self):
+        src = "crates/holon-runtime/src/"
+        modules = selection.runtime_changed_modules([
+            src + "runtime_db/task_snapshot/reads.rs", src + "runtime_db/task_snapshot/mod.rs",
+            src + "host.rs", src + "host/agent_creation.rs", "tests/cli.rs", "README.md",
+        ])
+        self.assertEqual(modules, [
+            "host", "runtime_db::task_snapshot", "runtime_db::task_snapshot_tests",
+            "runtime_db::tests::task_snapshot",
+        ])
+
     def test_only_pr_plan_exports_core_groups(self):
         paths = ["crates/holon-runtime/src/runtime/agent_summary_read.rs"]
         for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
@@ -167,6 +178,10 @@ class RustSelectionTests(unittest.TestCase):
                 actual = dict(line.split("=", 1) for line in output.read_text().splitlines())
                 if event == "pull_request":
                     self.assertEqual(json.loads(actual.pop("runtime_core_groups")), list("abcde"))
+                    self.assertEqual(json.loads(actual.pop("runtime_changed_modules")), [
+                        "runtime::agent_summary_read", "runtime::agent_summary_read_tests",
+                        "runtime::tests::agent_summary_read",
+                    ])
                 self.assertEqual({key: json.loads(value) for key, value in actual.items()},
                                  self.plan(*paths))
                 if event == "pull_request":

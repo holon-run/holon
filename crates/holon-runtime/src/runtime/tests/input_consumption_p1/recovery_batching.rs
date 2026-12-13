@@ -29,7 +29,6 @@ async fn p1_direct_batching_9_preserves_delivery_identities() {
     }
 }
 
-#[cfg(not(holon_core_tests_only))]
 mod extended_tests {
     use super::*;
 

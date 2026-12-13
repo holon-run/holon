@@ -48,10 +48,11 @@ Record non-obvious decisions in the PR; no per-test form is required.
 
 ## Runtime test tiers
 
-New tests run in core by default. PRs run core for selected runtime groups
-unless the change calls for full coverage. Local Cargo tests, nightly sweeps,
-manual sweeps and Beta candidate checks default to full. See the [selection
-rules and local commands](core-test-tiers.md) before splitting a test matrix.
+Runtime PR checks run the core contracts and tests in changed modules.
+Sensitive changes and edits to tests can promote groups to full. Local Cargo
+tests, nightly and manual sweeps, and Beta candidate checks use full coverage.
+See [contract ownership and local commands](core-test-tiers.md) when adding
+a startup, delivery, authorization or recovery contract.
 
 ## Existing fixtures and acceptance procedures
 

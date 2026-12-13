@@ -1714,7 +1714,6 @@ async fn p1_shared_reply_waiter_matrix_drains_by_identity_with_restart() {
     check_shared_reply_counts(&[1, 2, 8, 9]).await;
 }
 
-#[cfg(not(holon_core_tests_only))]
 mod extended_tests {
     #[tokio::test(start_paused = true)]
     async fn shared_reply_waiters_cross_second_batch_after_restart() {

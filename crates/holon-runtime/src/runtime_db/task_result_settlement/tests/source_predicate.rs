@@ -1032,7 +1032,6 @@ fn non_reply_projection_shares_independent_command_and_child_metadata() -> Resul
     check_non_reply_projection(4)
 }
 
-#[cfg(not(holon_core_tests_only))]
 mod extended_tests {
     #[test]
     fn non_reply_projection_handles_64_independent_tasks_without_full_materialization(

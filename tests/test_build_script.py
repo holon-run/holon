@@ -145,38 +145,6 @@ class BuildScriptTests(unittest.TestCase):
             self.git(worktree, "checkout", "--detach")
             self.assert_cached(worktree, has_git=True)
 
-    def test_test_tier_is_opt_in_and_independent_of_compile_group(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary)
-            self.fixture(directory)
-            (directory / "src/lib.rs").write_text("""
-#[test] fn core_case() {}
-#[cfg(not(holon_core_tests_only))]
-#[test] fn extended_case() {}
-#[cfg(holon_lib_test_shard = "b")]
-#[test] fn other_group() {}
-""")
-            env = dict(os.environ, CARGO_TARGET_DIR=str(directory / "target"),
-                       HOLON_LIB_TEST_SHARD="a", RUSTFLAGS="-D warnings")
-            env.pop("HOLON_TEST_TIER", None)
-            command = ["cargo", "test", "--offline", "--lib", "--", "--list"]
-
-            def listed():
-                output = self.command(directory, *command, env=env)
-                return {line.split(":")[0] for line in output.splitlines() if line.endswith(": test")}
-
-            self.assertEqual(listed(), {"core_case", "extended_case"})
-            env["HOLON_TEST_TIER"] = "core"
-            self.assertEqual(listed(), {"core_case"})
-            env["HOLON_LIB_TEST_SHARD"] = "b"
-            self.assertEqual(listed(), {"core_case", "other_group"})
-            env["HOLON_TEST_TIER"] = "full"
-            self.assertEqual(listed(), {"core_case", "extended_case", "other_group"})
-            env["HOLON_TEST_TIER"] = "unknown"
-            with self.assertRaises(subprocess.CalledProcessError) as error:
-                self.command(directory, *command, env=env)
-            self.assertIn("HOLON_TEST_TIER must be core or full", error.exception.stdout)
-
     def test_source_archive_without_git_is_cached(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)

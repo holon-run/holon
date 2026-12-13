@@ -267,7 +267,6 @@ fn migration_data_matrix_preserves_task_input_status_and_scheduling_across_linea
     check_migration_lineages(false)
 }
 
-#[cfg(not(holon_core_tests_only))]
 mod extended_tests {
     #[test]
     fn intermediate_migration_prefixes_match_the_original_seed() -> anyhow::Result<()> {

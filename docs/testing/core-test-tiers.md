@@ -1,46 +1,56 @@
-# Rust 核心测试分层
+# Runtime 核心契约测试
 
-五个编译组控制 `holon-runtime` 的编译内存。每组的 core 包含所有常规测试，full 额外编译大规模用例。两个层级都用 Cargo 和 libtest，每组两个测试线程。新测试默认进 core。独立 crate、应用、集成测试和 E2E 保留各自的选择规则。
+Core 要回答两个问题。新节点能否启动、接收输入并交付结果？遇到故障时，任务、权限和持久化状态能否保持正确？每个编译组选取与这两件事直接相关的契约。Full 继续执行整个组，包括协议变体、性能边界、历史兼容和故障组合。
 
-## PR 如何选择
+## 启动与端到端验收
 
-[选择器](../../scripts/ci_rust_selection.py) 先根据变更和依赖确定包、任务和编译组。PR 默认对选中的 runtime 组跑 core。以下规则只会把已选组提升到 full，多个变更取并集。每组只编译和执行一个层级。Detect changes 摘要列出计划，Rust Test 日志记录实际层级和用例数。
+核心单元测试覆盖内部约束。进程和端到端测试保留在原有任务中，不受 runtime 单元测试筛选影响。
 
-- 仅修改可精确归属的测试文件时，沿用已有窄选择，所属组跑 full。混合改动中，修改测试文件也会让相应组跑 full。
-- 批量投递、任务结算、事件读取、记忆索引、存储和工作区等路径按 `RUNTIME_FULL_GROUPS` 提升对应组。该表记录大规模测试的直接依赖，不能替代跨模块回归验证。
-- 无法取得变更、共享构建输入、CI 工作流、共享测试支持、数据库迁移、`holon-storage`、删除 runtime 文件等情况保留 full。输出缺失时默认 full，非法组名直接报错。
-- push 沿用已有选择。每日定时和手动触发的 [CI](../../.github/workflows/ci.yml) 运行全量。Beta Train 打新标签前要求 [Release E2E](../../.github/workflows/release-e2e.yml) 成功。两个 Beta runtime 任务在同一次工作流中检出候选镜像对应的 SHA，独立于 E2E 的 harness_ref，运行五组 full。
+- `misc` 中的 `daemon_validate_startup_cli` 和 `daemon_listen_first_startup` 检查启动预检、真实监听器、健康探针和恢复中的状态。`daemon_provider_recovery` 使用隔离目录启动真实服务，通过本地模拟模型验证请求、回退和结果交付。
+- `cli` 中的 `run_once` 验证单次执行、终止和交付错误。
+- 触发 [Scheduler E2E Required](../../.github/workflows/ci.yml) 的 PR 仍需通过调度、生命周期和任务结果恢复的 Docker 验收。单元测试通过不能代替这些检查。
 
-## 测试归属
+## 哪些测试每次必跑
 
-| 任务和组 | core 保留的检查 | full 追加的检查 |
-| --- | --- | --- |
-| lib-a · a | 命令、子任务和回复等待的 1、2、8、9 条边界，跨批次身份、恢复、共享回复、失败和取消 | 恢复与直接投递 64 条，16、17 条预积压及共享回复，17 条 provider 回退 |
-| lib-b · b | 1,000 条事件的过滤、排序、解码和 SQLite 指令数。迁移对照 v80、功能边界前后与末版，覆盖所有旧分支的首末版本，检查重开和历史 | 10,000 和 50,000 条历史，所有中间迁移前缀分别与 v80 比对 |
-| lib-a · c | 索引排空前后各 8 次工作区激活，走完目录、工作树、回退和退出的完整周期 | 排空前后各 16 次，重复验证水位不变 |
-| lib-b · d | 4 个并发写入者各写 2 条 16 KiB 任务，检查全部落库 | 8 个写入者各写 40 条 |
-| lib-a · e | 4 个独立命令和子任务结果共享元数据，验证未物化全部记录 | 同一断言覆盖 64 个任务 |
+[CORE_CONTRACTS](../../scripts/ci_test_shards.py) 使用模块路径或单个测试的完整名称。编译组决定内存边界，测试层级只决定执行范围。两个层级共用同一组二进制和两个测试线程。
 
-只有具备相同风险代表用例的扩展矩阵才放入 `#[cfg(not(holon_core_tests_only))] mod extended_tests`，保留原分片条件。共享断言放在父模块。保留唯一保护某项风险的回归测试，即使它运行很慢。不要用 `#[ignore]` 模拟分层。已有显式忽略项仍需按各自说明运行。
+| 任务和组 | 契约 |
+| --- | --- |
+| lib-a · a | 引导、调度、消息分发、队列重放、唤醒、任务与等待、执行授权和工具权限 |
+| lib-b · b | 数据库迁移首末边界、重开、身份、持久化队列、消息和任务恢复 |
+| lib-a · c | 守护进程、模板、策略、认证、模型路由和工具协议 |
+| lib-b · d | 配置、监听优先、启动隔离、默认 Agent、单次执行 |
+| lib-a · e | 原子提交、回滚、启动重放、任务结算和停止凭据 |
+
+编译后先用 libtest 枚举完整清单，核对归属、重复项和空组。模块按 `::` 边界匹配，包含子模块，跳过 `extended_tests`。CI 中任何契约路径没有匹配项都会失败，即使本次选择 full。Core 将解析后的名字通过 `--exact` 交给 libtest。Full 不传用例过滤器。原有 `#[ignore]` 规则不变。CI 产物 `lib-test-names-*.json` 和 `lib-test-selected-*.json` 分别记录完整和选中清单。
+
+新增用例如果属于核心契约模块，会自动随该模块运行。其他用例进入 full。为新增的关键行为选择一个能观察失败的稳定契约模块或单个测试，在清单中明确归属。大规模变体应与核心用例共享断言并放在 `extended_tests` 子模块。
+
+## PR 如何补充覆盖
+
+[选择器](../../scripts/ci_rust_selection.py) 保留已有包、作业和编译组选择。对每个已选 runtime 组，以下规则取并集，full 优先。
+
+- 普通 PR 运行核心契约，再加上变更模块的测试，包括该模块下的扩展用例。对 `runtime` 和 `runtime_db`，匹配下一层子模块及同名测试模块。例如修改 `runtime_db/task_snapshot/reads.rs` 会覆盖 `runtime_db::task_snapshot`、`runtime_db::task_snapshot_tests`、`runtime_db::tests::task_snapshot`。其余按顶层模块匹配。这是按路径补充覆盖，无法推断全部间接调用。
+- 修改测试文件会让所属组跑 full。仅修改可精确归属的测试文件时保留原来的窄选择。涉及批量投递、任务结算、事件读取、索引、存储和工作区的路径按 `RUNTIME_FULL_GROUPS` 提升相关组。
+- 不可用的 diff、共享构建输入、CI 工作流、共享测试支持、数据库迁移、`holon-storage`、删除 runtime 文件等情况保留 full。未提供核心组时默认 full，非法组名报错。
+- push 沿用已有选择。每日定时和手动触发的 CI 运行全量。Beta Train 打新标签前要求 [Release E2E](../../.github/workflows/release-e2e.yml) 成功。两个 Beta runtime 任务检出候选镜像对应的 SHA，独立于 E2E 的 harness_ref，运行五组 full。
 
 ## 本地验证
 
-在仓库根目录执行。直接调用 Cargo 默认 full。macOS 上涉及路径安全或工作树的测试需要临时目录不含符号链接，可设置 `TMPDIR=/private/tmp`。
+直接调用 Cargo 不做层级筛选。`HOLON_TEST_TIER` 由分片脚本读取。macOS 上涉及路径安全的测试需要临时目录不含符号链接，可设置 `TMPDIR=/private/tmp`。
 
 ```sh
-# 比较已提交变更，查看各组计划
+# 查看已提交变更的选择计划
 python3 scripts/ci_rust_selection.py plan origin/main
 
-# 分别跑 a 组核心和全量
-HOLON_TEST_TIER=core HOLON_LIB_TEST_SHARD=a cargo test --locked --manifest-path crates/holon-runtime/Cargo.toml --lib -- --test-threads=2
-HOLON_LIB_TEST_SHARD=a cargo test --locked --manifest-path crates/holon-runtime/Cargo.toml --lib -- --test-threads=2
-
-# 跑五组 full，不重复执行应用测试
-CI_RUNTIME_TESTS_ONLY=true HOLON_TEST_TIER=full make test-shard SHARD=lib-a
-CI_RUNTIME_TESTS_ONLY=true HOLON_TEST_TIER=full make test-shard SHARD=lib-b
-
-# 逐组编译并对照真实清单，不执行测试
+# 枚举各组，核对核心契约是否存在
 python3 scripts/ci_test_shards.py verify-tiers a b c d e
-```
 
-[分片脚本](../../scripts/ci_test_shards.py) 在枚举和执行时使用同一层级。核对时 core 必须非空且恰好等于 full 去掉 `extended_tests` 中的测试。该检查无法识别两边同时丢失的测试，分层时还需对照变更前的清单、重命名和忽略状态。
+# 跑五组核心契约。改为 full 可跑全量
+CI_RUNTIME_TESTS_ONLY=true HOLON_TEST_TIER=core make test-shard SHARD=lib-a
+CI_RUNTIME_TESTS_ONLY=true HOLON_TEST_TIER=core make test-shard SHARD=lib-b
+
+# 真实节点启动与本地模型交互
+cargo test --locked --test daemon_listen_first_startup --test daemon_validate_startup_cli --test run_once -- --test-threads=1
+cargo test --locked --test daemon_provider_recovery cooling_primary_uses_healthy_fallback_and_never_parks -- --exact
+```

@@ -509,7 +509,6 @@ async fn child_terminal_result_preaccumulation_baseline() {
     assert!(passed, "child matrix violated result consumption");
 }
 
-#[cfg(not(holon_core_tests_only))]
 mod extended_tests {
     use super::*;
 

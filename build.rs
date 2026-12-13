@@ -16,7 +16,6 @@ fn main() {
 
 pub(crate) fn configure_build(pkg_version: &str) {
     configure_lib_test_shard();
-    configure_test_tier();
     configure_git_tracking();
 
     let sha = Command::new("git")
@@ -89,17 +88,6 @@ fn git_path(name: &str) -> Option<std::path::PathBuf> {
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .map(|path| std::path::PathBuf::from(path.trim()))
-}
-
-// Independent of the compile group. Only test modules may use this cfg.
-fn configure_test_tier() {
-    println!("cargo:rerun-if-env-changed=HOLON_TEST_TIER");
-    println!("cargo:rustc-check-cfg=cfg(holon_core_tests_only)");
-    match std::env::var("HOLON_TEST_TIER").as_deref() {
-        Ok("full") | Err(std::env::VarError::NotPresent) => {}
-        Ok("core") => println!("cargo:rustc-cfg=holon_core_tests_only"),
-        _ => panic!("HOLON_TEST_TIER must be core or full"),
-    }
 }
 
 fn configure_lib_test_shard() {

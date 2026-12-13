@@ -108,6 +108,98 @@ LIB_TEST_EXCLUDED_CRATES = frozenset({Path(RUNTIME_MANIFEST).parent.name})
 CRATE_LIB_FEATURES = {"holon-domain": ("--features", "error-sanitization")}
 LIB_COMPILE_GROUPS = {"lib-a": ("a", "c", "e"), "lib-b": ("b", "d")}
 LIB_GROUPS = tuple(sorted(group for groups in LIB_COMPILE_GROUPS.values() for group in groups))
+# Module paths include descendants. Individual names pin contracts in large
+# mixed suites. Each entry must match a real test in its owning compile group.
+CORE_CONTRACTS = {
+    # Bootstrap, authority, scheduling, recovery and delivery.
+    "a": (
+        "runtime::bootstrap",
+        "runtime::startup_phase_tests",
+        "runtime::operator_dispatch",
+        "runtime::execution_admission",
+        "runtime::delivery",
+        "runtime::input_recovery",
+        "runtime::control_recovery",
+        "runtime::provider_recovery",
+        "runtime::tests::contracts",
+        "runtime::tests::scheduler",
+        "runtime::tests::message_dispatch",
+        "runtime::tests::task_recovery",
+        "runtime::tests::round_admission",
+        "runtime::tests::wake_hints",
+        "runtime::tests::agent_and_tools",
+        "runtime::tests::input_consumption_p1::recovery_batching",
+        "runtime::tests::input_consumption_p1::task_result_provider_fallback_transfers_initial_snapshot_and_converges",
+        "runtime::tests::runtime_state::bootstrap_recovery_fault_rolls_back_queue_canonical_and_audit",
+        "runtime::tests::runtime_state::bootstrap_recovery_interrupts_open_attempt_and_releases_message_for_reentry",
+        "runtime::tests::runtime_state::enqueue_normalizes_runtime_followup_without_authority_upgrade",
+        "runtime::tests::runtime_state::exact_task_rejoin_claim_is_atomic_and_restart_safe",
+    ),
+    # Open, migrate, validate identities, recover durable inputs and tasks.
+    "b": (
+        "runtime_db::migration_data_tests",
+        "runtime_db::upgrade_backup_tests",
+        "runtime_db::persistence",
+        "runtime_db::write_queue",
+        "runtime_db::authentication",
+        "runtime_db::bootstrap_inputs",
+        "runtime_db::input_recovery_install",
+        "runtime_db::startup_ended_memory",
+        "runtime_db::task_recovery",
+        "runtime_db::task_result_queue",
+        "runtime_db::queue_source",
+        "runtime_db::turn_start",
+        "runtime_db::agent_message_delivery",
+        "runtime_db::dispatch_memory::tests::binding_tests",
+        "runtime_db::provider_admission::recovery::tests::auth_contract",
+        "runtime_db::tests::tests::agent_bootstrap_repository_round_trips_across_reopen",
+        "runtime_db::tests::tests::queue_and_wait_terminal_state_survive_restart_and_second_db_handle",
+        "runtime_db::tests::tests::queue_head_no_progress_budget_is_atomic_and_survives_restart",
+    ),
+    # Provider wiring, authentication, template loading and capability policy.
+    "c": (
+        "daemon",
+        "agent_template",
+        "policy",
+        "oidc",
+        "provider::tests::routing_auth_doctor",
+        "provider::tests::openai_chat_completions",
+        "provider::tests::openai_responses",
+        "provider::tests::tool_schema",
+        "tool::tools::invoke_agent",
+        "tool::tools::send_agent_message",
+    ),
+    # Listen-first, readiness, bootstrap failures and default agent identity.
+    "d": (
+        "startup_validation",
+        "authentication",
+        "ingress",
+        "config",
+        "queue",
+        "run_once",
+        "host::tests::listen_first_tests",
+        "host::tests::startup_dispatch_tests",
+        "host::tests::quarantine_tests",
+        "host::tests::default_runtime_materializes_default_agent_template",
+        "host::tests::default_runtime_does_not_overwrite_existing_default_agents_md",
+        "host::tests::first_public_named_agent_becomes_default_after_restart",
+        "host::tests::bootstrap_admission_retry_does_not_duplicate_an_already_enqueued_intro",
+        "host::tests::control_startup_recovery_uses_the_real_exclusive_lease_before_activation",
+    ),
+    # Atomic transitions, replay and settlement fences.
+    "e": (
+        "runtime_db::transitions::tests",
+        "runtime_db::transitions::provider_queue_tests",
+        "runtime_db::task_result_settlement::writes_tests",
+        "runtime_db::task_result_settlement::tests::recovery_admission",
+        "runtime_db::task_result_settlement::tests::recovery_budget",
+        "runtime_db::control_transition::tests::complete_stop_commits_all_segments_and_exact_original_obligations",
+        "runtime_db::control_transition::tests::each_intermediate_write_rolls_back_the_whole_stop",
+        "runtime_db::control_transition::tests::lost_ack_and_later_start_replay_keep_the_original_stop_outcome",
+    ),
+}
+
+
 DB_TRANSACTION_TEST_MODULES = {
     "transitions", "control_transition", "task_result_settlement", "test_support",
 }
@@ -356,11 +448,9 @@ def timed_lib_command(command: list[str], label: str) -> list[str]:
     return command
 
 
-def lib_test_names(group: str, *, tier: str | None = None) -> list[str]:
+def lib_test_names(group: str) -> list[str]:
     """Enumerate tests in one runtime libtest group."""
     env = lib_group_environment(group)
-    if tier is not None:
-        env["HOLON_TEST_TIER"] = tier
     completed = subprocess.run(
         timed_lib_command([*RUNTIME_LIB, "--", "--list"], f"libtest listing {group} (runtime)"),
         cwd=REPO_ROOT,
@@ -377,25 +467,31 @@ def lib_test_names(group: str, *, tier: str | None = None) -> list[str]:
     return names
 
 
-def verify_tier_lists(group: str, full: list[str], core: list[str]) -> None:
-    """Only tests in an explicitly extended module may disappear from core."""
-    validate_lib_group(full, group)
+def core_test_names(group: str, names: list[str], changed=()) -> list[str]:
+    """Resolve contract modules against the compiled inventory, without substring matches."""
+    validate_lib_group(names, group)
+    selected = set()
+    for path in CORE_CONTRACTS[group]:
+        matches = {name for name in names
+                   if (name == path or name.startswith(path + "::"))
+                   and "extended_tests" not in name.split("::")[:-1]}
+        if not matches:
+            raise ValueError(f"group {group}: missing core contract {path}")
+        selected.update(matches)
+    # Changed modules also run their extended cases. Paths come from the diff,
+    # but only exact names from the binary can enter the libtest command.
+    prefixes = tuple(module + "::" for module in changed)
+    selected.update(name for name in names if name.startswith(prefixes))
+    core = sorted(selected)
     validate_lib_group(core, group)
-    expected = {name for name in full if "extended_tests" not in name.split("::")[:-1]}
-    missing = sorted(expected.difference(core))
-    extra = sorted(set(core) - expected)
-    if missing or extra:
-        raise ValueError(f"group {group} core mismatch: missing={missing[:10]}, extra={extra[:10]}")
+    return core
 
 
 def command_verify_tiers(args: argparse.Namespace) -> None:
     for group in args.groups:
-        full = lib_test_names(group, tier="full")
-        core = lib_test_names(group, tier="core")
-        verify_tier_lists(group, full, core)
+        full = lib_test_names(group)
+        core = core_test_names(group, full)
         print(f"group {group}: full={len(full)}, core={len(core)}")
-        for name in sorted(set(full) - set(core)):
-            print(f"  extended: {name}")
 
 
 def run_lib_shard(shard: str, test_threads: str | None = None) -> None:
@@ -407,7 +503,21 @@ def run_lib_shard(shard: str, test_threads: str | None = None) -> None:
     for group in groups:
         names = lib_test_names(group)
         validate_lib_group(names, group)
-        # Keep the real enumerations for cross-job union/overlap auditing.
+        env = lib_group_environment(group)
+        tier = env.get("HOLON_TEST_TIER", "full")
+        if tier not in ("core", "full"):
+            raise ValueError("HOLON_TEST_TIER must be core or full")
+        # Also validate the contract set on full CI runs so a renamed module
+        # fails on the PR that changes it, before the next core-only run.
+        selected = names
+        if tier == "core":
+            changed = json.loads(env.get("CI_RUNTIME_CHANGED_MODULES") or "[]")
+            if not isinstance(changed, list) or not all(isinstance(m, str) for m in changed):
+                raise ValueError("CI_RUNTIME_CHANGED_MODULES must be a list of module paths")
+            selected = core_test_names(group, names, changed)
+        elif "CI_RUNTIME_CORE_GROUPS" in env:
+            core_test_names(group, names)
+        # Always retain the complete inventory for union/overlap audits.
         output = Path(os.environ.get("CARGO_TARGET_DIR", REPO_ROOT / "target"))
         if not output.is_absolute():
             output = REPO_ROOT / output
@@ -416,11 +526,14 @@ def run_lib_shard(shard: str, test_threads: str | None = None) -> None:
         (output / f"lib-test-names-{group}.json").write_text(
             json.dumps(sorted(names), indent=2) + "\n"
         )
-        env = lib_group_environment(group)
-        tier = env.get("HOLON_TEST_TIER", "full")
-        print(f"lib compile group {group}: {len(names)} tests ({tier})", file=sys.stderr)
+        (output / f"lib-test-selected-{group}.json").write_text(
+            json.dumps(sorted(selected), indent=2) + "\n"
+        )
+        print(f"lib compile group {group}: {len(selected)}/{len(names)} tests ({tier})",
+              file=sys.stderr)
+        filters = ["--exact", *selected] if tier == "core" else []
         completed = subprocess.run(
-            [*RUNTIME_LIB, "--", f"--test-threads={threads}"],
+            [*RUNTIME_LIB, "--", f"--test-threads={threads}", *filters],
             cwd=REPO_ROOT,
             env=env,
         )
@@ -539,6 +652,11 @@ def command_args(args: argparse.Namespace) -> None:
         threads = args.test_threads or THREAD_DEFAULTS.get("lib", SERIAL_TEST_THREADS)
         groups, application = lib_shard_scope(args.suite)
         for group in groups:
+            if lib_group_environment(group).get("HOLON_TEST_TIER") == "core":
+                print(f"HOLON_TEST_TIER=core CI_RUNTIME_TEST_GROUPS='[\"{group}\"]' "
+                      f"CI_RUNTIME_TESTS_ONLY=true python3 scripts/ci_test_shards.py "
+                      f"run {args.suite} --test-threads={threads}")
+                continue
             print(
                 f"HOLON_LIB_TEST_SHARD={group} "
                 f"{' '.join(RUNTIME_LIB)} -- --test-threads={threads}"

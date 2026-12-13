@@ -25,7 +25,6 @@ fn finite_event_page_cost_evidence() -> Result<()> {
     check_event_page_costs(&[1_000])
 }
 
-#[cfg(not(holon_core_tests_only))]
 mod extended_tests {
     #[test]
     fn finite_event_page_cost_evidence_with_long_history() -> anyhow::Result<()> {

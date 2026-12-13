@@ -3177,7 +3177,6 @@ mod tests {
         check_concurrent_task_appends(4, 2);
     }
 
-    #[cfg(not(holon_core_tests_only))]
     mod extended_tests {
         #[test]
         fn cloned_storage_serializes_concurrent_large_task_appends() {

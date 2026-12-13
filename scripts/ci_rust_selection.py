@@ -197,7 +197,7 @@ def plan_outputs(paths, manifests, dependency_graph):
 
 
 # Retain the large matrices when their implementation or fixtures change.
-# New tests outside extended_tests are always part of core.
+# Core is a positive contract list, so changed test files require full coverage.
 RUNTIME_FULL_GROUPS = {
     "runtime/input_consumption": "a",
     "runtime/task_result": "ae",
@@ -256,6 +256,29 @@ def runtime_tiers(paths, outputs):
     }
 
 
+def runtime_changed_modules(paths):
+    """Expand core with matching module families, including sibling test modules."""
+    modules = set()
+    for path in paths:
+        prefix = "crates/holon-runtime/src/"
+        if not path.startswith(prefix) or not path.endswith(".rs"):
+            continue
+        parts = PurePosixPath(path.removeprefix(prefix)).with_suffix("").parts
+        if parts[-1] == "mod":
+            parts = parts[:-1]
+        if not parts:
+            continue
+        # The runtime and database namespaces are split into many subsystems.
+        # Other owners (host, config, provider, etc.) are small enough to run whole.
+        if parts[0] in ("runtime", "runtime_db") and len(parts) > 1:
+            owner, module = parts[:2]
+            modules.update((f"{owner}::{module}", f"{owner}::{module}_tests",
+                            f"{owner}::tests::{module}"))
+        else:
+            modules.add(parts[0])
+    return sorted(modules)
+
+
 def tier_summary(tiers):
     lines = [
         "### Runtime test tiers",
@@ -295,6 +318,8 @@ def plan(base):
         outputs["runtime_core_groups"] = [
             group for group, (tier, _) in tiers.items() if tier == "core"
         ]
+        if outputs["runtime_core_groups"]:
+            outputs["runtime_changed_modules"] = runtime_changed_modules(paths)
         summary = tier_summary(tiers)
         print(summary, file=sys.stderr)
         if dest := os.environ.get("GITHUB_STEP_SUMMARY"):

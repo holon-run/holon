@@ -721,7 +721,7 @@ async fn task_result_provider_fallback_transfers_initial_snapshot_and_converges(
     .await;
 }
 
-#[cfg(all(holon_lib_test_shard = "a", not(holon_core_tests_only)))]
+#[cfg(holon_lib_test_shard = "a")]
 mod extended_tests {
     #[tokio::test(start_paused = true)]
     async fn provider_fallback_across_three_batches() {
