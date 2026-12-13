@@ -243,6 +243,6 @@ pub(super) fn prepare(
     result.map_err(crate::runtime_db::persistence::mark_original_input_recovery_failure)
 }
 
-#[cfg(all(test, holon_lib_test_shard = "a"))]
+#[cfg(all(test, any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a")))]
 #[path = "task_current_tests.rs"]
 mod tests;

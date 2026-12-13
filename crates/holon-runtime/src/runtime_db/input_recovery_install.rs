@@ -336,7 +336,7 @@ fn current_payload_tx(
     Ok(Some(payload))
 }
 
-#[cfg(holon_lib_test_shard = "b")]
+#[cfg(any(holon_lib_test_shard = "b", holon_lib_test_shard = "core-b"))]
 #[cfg(test)]
 #[path = "input_recovery_install_tests.rs"]
 mod tests;

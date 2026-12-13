@@ -2,7 +2,7 @@ mod runtime;
 mod service;
 pub use holon_daemon::logging;
 
-#[cfg(holon_lib_test_shard = "c")]
+#[cfg(any(holon_lib_test_shard = "c", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 mod tests;
 

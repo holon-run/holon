@@ -666,7 +666,7 @@ impl RuntimeDb {
         };
         let context =
             RuntimeDbWriteContext::sync("quarantine_rejected_pending_source", "queue_source");
-        #[cfg(all(test, holon_lib_test_shard = "a"))]
+        #[cfg(all(test, any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a")))]
         if let Some(fault) = super::rejected_source_fault_fixture::take(self.path(), message_id) {
             return super::rejected_source_fault_fixture::run(
                 self, context, write, fault, message_id,
@@ -915,7 +915,7 @@ fn read_selected_source_tx(
     }))
 }
 
-#[cfg(all(test, holon_lib_test_shard = "b"))]
+#[cfg(all(test, any(holon_lib_test_shard = "b", holon_lib_test_shard = "core-b")))]
 mod tests {
     use super::*;
 

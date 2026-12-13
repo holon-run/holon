@@ -19,12 +19,12 @@ mod command_source_tests;
 #[cfg(holon_lib_test_shard = "d")]
 #[path = "golden_db_fixture_tests.rs"]
 mod golden_db_fixture_tests;
-#[cfg(holon_lib_test_shard = "d")]
+#[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b"))]
 #[path = "listen_first_tests.rs"]
 mod listen_first_tests;
-#[cfg(holon_lib_test_shard = "d")]
+#[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b"))]
 mod quarantine_tests;
-#[cfg(holon_lib_test_shard = "d")]
+#[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b"))]
 #[path = "startup_dispatch_tests.rs"]
 mod startup_dispatch_tests;
 #[cfg(holon_lib_test_shard = "d")]

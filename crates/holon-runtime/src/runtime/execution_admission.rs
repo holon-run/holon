@@ -245,7 +245,7 @@ impl super::RuntimeHandle {
     }
 }
 
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 mod tests {
     use super::*;

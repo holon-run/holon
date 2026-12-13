@@ -70,7 +70,7 @@ async fn public_named_agents_require_explicit_creation() {
     assert!(listed.contains(&"release-bot".to_string()));
 }
 
-#[cfg(holon_lib_test_shard = "d")]
+#[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b"))]
 #[tokio::test]
 async fn first_public_named_agent_becomes_default_after_restart() {
     let (home, host) = empty_test_host();
@@ -1581,7 +1581,7 @@ async fn external_ingress_stopped_gate_reads_agent_state_from_db_without_agent_j
     assert!(matches!(error, PublicAgentError::Stopped { .. }));
 }
 
-#[cfg(holon_lib_test_shard = "d")]
+#[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b"))]
 #[tokio::test]
 async fn default_runtime_materializes_default_agent_template() {
     let (_home, host) = test_host();
@@ -1659,7 +1659,7 @@ async fn apply_template_bootstrap_accepts_legacy_default_provenance_for_blank_de
         .expect("legacy holon-default provenance must not conflict with a blank bootstrap");
 }
 
-#[cfg(holon_lib_test_shard = "d")]
+#[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b"))]
 #[tokio::test]
 async fn default_runtime_does_not_overwrite_existing_default_agents_md() {
     let (_home, host) = test_host();

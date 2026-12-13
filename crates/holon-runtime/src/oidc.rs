@@ -525,7 +525,7 @@ async fn read_limited_body(
     Ok(body)
 }
 
-#[cfg(holon_lib_test_shard = "c")]
+#[cfg(any(holon_lib_test_shard = "c", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,7 +593,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(holon_lib_test_shard = "c")]
+    #[cfg(any(holon_lib_test_shard = "c", holon_lib_test_shard = "core-a"))]
     #[tokio::test]
     async fn complete_login_classifies_client_caused_failures() -> Result<()> {
         let temp = tempfile::tempdir()?;

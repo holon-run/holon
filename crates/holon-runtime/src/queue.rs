@@ -290,7 +290,7 @@ fn into_owned_message(item: Arc<QueuedInput>) -> Option<MessageEnvelope> {
     Some(Arc::try_unwrap(envelope).unwrap_or_else(|message| message.as_ref().clone()))
 }
 
-#[cfg(holon_lib_test_shard = "d")]
+#[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b"))]
 #[cfg(test)]
 mod tests {
     use crate::types::{AuthorityClass, MessageBody, MessageEnvelope, MessageKind, MessageOrigin};

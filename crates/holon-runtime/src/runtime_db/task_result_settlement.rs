@@ -49,10 +49,10 @@ pub(in crate::runtime_db) use recovery_observation::paused_replay_root_is_charge
 
 mod writes;
 pub(crate) use writes::*;
-#[cfg(holon_lib_test_shard = "e")]
+#[cfg(any(holon_lib_test_shard = "e", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 mod tests;
-#[cfg(holon_lib_test_shard = "e")]
+#[cfg(any(holon_lib_test_shard = "e", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 mod writes_tests;
 

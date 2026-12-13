@@ -21,6 +21,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from collections import Counter
@@ -107,6 +108,7 @@ LIB_TEST_EXCLUDED_CRATES = frozenset({Path(RUNTIME_MANIFEST).parent.name})
 # part of holon-domain's tested surface.
 CRATE_FEATURES = {"holon-domain": ("--features", "error-sanitization")}
 LIB_COMPILE_GROUPS = {"lib-a": ("a", "c", "e"), "lib-b": ("b", "d")}
+CORE_BUILDS = {"lib-a": "core-a", "lib-b": "core-b"}
 LIB_GROUPS = tuple(sorted(group for groups in LIB_COMPILE_GROUPS.values() for group in groups))
 # Module paths include descendants. Individual names pin contracts in large
 # mixed suites. Each entry must match a real test in its owning compile group.
@@ -235,7 +237,7 @@ def lib_compile_group(name: str) -> str:
 
 
 def lib_group_environment(group: str) -> dict[str, str]:
-    if group not in LIB_GROUPS:
+    if group not in LIB_GROUPS and group not in CORE_BUILDS.values():
         raise ValueError(f"unknown lib compile group: {group}")
     env = {**lib_environment(), "HOLON_LIB_TEST_SHARD": group}
     if "CI_RUNTIME_CORE_GROUPS" in env:
@@ -243,6 +245,8 @@ def lib_group_environment(group: str) -> dict[str, str]:
         if not isinstance(core, list) or any(g not in LIB_GROUPS for g in core):
             raise ValueError("CI_RUNTIME_CORE_GROUPS must be a list of compile group names")
         env["HOLON_TEST_TIER"] = "core" if group in core else "full"
+    if group in CORE_BUILDS.values():
+        env["HOLON_TEST_TIER"] = "core"
     return env
 
 
@@ -499,11 +503,56 @@ def core_test_names(group: str, names: list[str], changed=()) -> list[str]:
     return core
 
 
+def changed_modules() -> list[str]:
+    changed = json.loads(os.environ.get("CI_RUNTIME_CHANGED_MODULES") or "[]")
+    if not isinstance(changed, list) or not all(isinstance(m, str) and m for m in changed):
+        raise ValueError("CI_RUNTIME_CHANGED_MODULES must be a list of module paths")
+    return changed
+
+
+def lib_build_plan(shard: str, groups: list[str]) -> dict[str, list[str]]:
+    # Keep an expanded module on its original binary, including extended cases.
+    expanded = set()
+    for module in changed_modules():
+        expanded.add(lib_compile_group(module + "::test"))
+        if module == "runtime_db":
+            expanded.add("e")
+    compact = [g for g in groups if g not in expanded
+               and lib_group_environment(g).get("HOLON_TEST_TIER") == "core"]
+    if len(compact) < 2:
+        return {g: [g] for g in groups}
+    return {CORE_BUILDS[shard]: compact, **{g: [g] for g in groups if g not in compact}}
+
+
+def compact_selection(names: list[str], groups: list[str]) -> list[str]:
+    selected = []
+    for group in groups:
+        owned = [name for name in names if lib_compile_group(name) == group]
+        selected.extend(core_test_names(group, owned))
+    return sorted(selected)
+
+
+def verify_compact(shard: str, expected: dict[str, list[str]]) -> None:
+    build = CORE_BUILDS[shard]
+    names = lib_test_names(build)
+    actual = set(compact_selection(names, list(expected)))
+    baseline = {name for tests in expected.values() for name in tests}
+    if actual != baseline:
+        raise ValueError(f"{build} contract mismatch: missing={sorted(baseline - actual)}, "
+                         f"extra={sorted(actual - baseline)}")
+    print(f"{build}: {len(actual)} contracts match full inventories", file=sys.stderr)
+
+
 def command_verify_tiers(args: argparse.Namespace) -> None:
-    for group in args.groups:
-        full = lib_test_names(group)
-        core = core_test_names(group, full)
-        print(f"group {group}: full={len(full)}, core={len(core)}")
+    for shard, groups in LIB_COMPILE_GROUPS.items():
+        expected = {}
+        for group in groups:
+            if group in args.groups:
+                full = lib_test_names(group)
+                expected[group] = core_test_names(group, full)
+                print(f"group {group}: full={len(full)}, core={len(expected[group])}")
+        if expected:
+            verify_compact(shard, expected)
 
 
 def run_lib_shard(shard: str, test_threads: str | None = None) -> None:
@@ -512,23 +561,22 @@ def run_lib_shard(shard: str, test_threads: str | None = None) -> None:
     if not groups and not application:
         raise ValueError(f"no library or binary targets selected for {shard}")
     failures = []
-    for group in groups:
+    expected = {}
+    for group, owners in lib_build_plan(shard, groups).items():
         names = lib_test_names(group)
-        validate_lib_group(names, group)
         env = lib_group_environment(group)
         tier = env.get("HOLON_TEST_TIER", "full")
         if tier not in ("core", "full"):
             raise ValueError("HOLON_TEST_TIER must be core or full")
-        # Also validate the contract set on full CI runs so a renamed module
-        # fails on the PR that changes it, before the next core-only run.
-        selected = names
-        if tier == "core":
-            changed = json.loads(env.get("CI_RUNTIME_CHANGED_MODULES") or "[]")
-            if not isinstance(changed, list) or not all(isinstance(m, str) for m in changed):
-                raise ValueError("CI_RUNTIME_CHANGED_MODULES must be a list of module paths")
-            selected = core_test_names(group, names, changed)
-        elif "CI_RUNTIME_CORE_GROUPS" in env:
-            core_test_names(group, names)
+        if group in CORE_BUILDS.values():
+            selected = compact_selection(names, owners)
+        elif tier == "core":
+            selected = core_test_names(group, names, changed_modules())
+        else:
+            validate_lib_group(names, group)
+            selected = names
+            if "CI_RUNTIME_CORE_GROUPS" in env:
+                expected[group] = core_test_names(group, names)
         # Always retain the complete inventory for union/overlap audits.
         output = Path(os.environ.get("CARGO_TARGET_DIR", REPO_ROOT / "target"))
         if not output.is_absolute():
@@ -551,6 +599,9 @@ def run_lib_shard(shard: str, test_threads: str | None = None) -> None:
         )
         if completed.returncode:
             failures.append(completed)
+    # Full CI already built every owner. Check exact parity without rerunning tests.
+    if set(expected) == set(LIB_COMPILE_GROUPS[shard]):
+        verify_compact(shard, expected)
     if application:
         env = lib_environment()
         env.pop("HOLON_LIB_TEST_SHARD", None)
@@ -663,9 +714,11 @@ def command_args(args: argparse.Namespace) -> None:
     if args.suite in LIB_SHARDS:
         threads = args.test_threads or THREAD_DEFAULTS.get("lib", SERIAL_TEST_THREADS)
         groups, application = lib_shard_scope(args.suite)
-        for group in groups:
+        for group, owners in lib_build_plan(args.suite, groups).items():
             if lib_group_environment(group).get("HOLON_TEST_TIER") == "core":
-                print(f"HOLON_TEST_TIER=core CI_RUNTIME_TEST_GROUPS='[\"{group}\"]' "
+                changed = shlex.quote(json.dumps(changed_modules()))
+                print(f"CI_RUNTIME_CHANGED_MODULES={changed} "
+                      f"HOLON_TEST_TIER=core CI_RUNTIME_TEST_GROUPS='{json.dumps(owners)}' "
                       f"CI_RUNTIME_TESTS_ONLY=true python3 scripts/ci_test_shards.py "
                       f"run {args.suite} --test-threads={threads}")
                 continue

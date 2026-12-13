@@ -456,7 +456,10 @@ pub(crate) struct HostInner {
     clock_recovery_dispatch_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Semaphore>>>,
     #[cfg(test)]
     startup_recovery_agent_timeout_override: Mutex<Option<std::time::Duration>>,
-    #[cfg(any(all(test, holon_lib_test_shard = "d"), feature = "http-test-support"))]
+    #[cfg(any(
+        all(test, any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b")),
+        feature = "http-test-support"
+    ))]
     test_constructor_outcomes: Mutex<BTreeMap<String, anyhow::Error>>,
     bootstrap_provider_active: AtomicBool,
     bootstrap_ready_notify: Notify,
@@ -1292,7 +1295,10 @@ pub(crate) mod http_fixture {
         &host.inner.input_evidence_budget
     }
 
-    #[cfg(any(all(test, holon_lib_test_shard = "d"), feature = "http-test-support"))]
+    #[cfg(any(
+        all(test, any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b")),
+        feature = "http-test-support"
+    ))]
     pub fn inject_constructor_error(host: &RuntimeHost, agent_id: &str, error: anyhow::Error) {
         host.inner
             .test_constructor_outcomes

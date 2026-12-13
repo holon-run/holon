@@ -1231,7 +1231,7 @@ fn inspect_eligibility(
     Ok(())
 }
 
-#[cfg(all(test, holon_lib_test_shard = "d"))]
+#[cfg(all(test, any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b")))]
 mod tests {
     use super::*;
 

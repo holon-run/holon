@@ -136,6 +136,8 @@ def runtime_test_group(path):
         return None
 
     group = rf'holon_lib_test_shard = "([{"".join(LIB_GROUPS)}])"'
+    # A compact build adds a second selector without changing full ownership.
+    group = rf'(?:{group}|any\({group}, holon_lib_test_shard = "core-[ab]"\))'
     gates = [
         rf'#\[cfg\(all\(test, {group}\)\)\]',
         rf'#\[cfg\({group}\)\]\s*#\[cfg\(test\)\]',

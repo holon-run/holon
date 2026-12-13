@@ -783,7 +783,7 @@ impl WorkspaceEntryRepository<'_> {
             .with_read(|connection| workspace_entries_on(&connection))
     }
 
-    #[cfg(all(test, holon_lib_test_shard = "b"))]
+    #[cfg(all(test, any(holon_lib_test_shard = "b", holon_lib_test_shard = "core-b")))]
     pub(crate) fn latest_all_for_preparation(&self) -> Result<Vec<WorkspaceEntry>> {
         self.db.read_for_preparation(|tx| workspace_entries_on(tx))
     }
@@ -6168,7 +6168,7 @@ impl MessageRepository<'_> {
             .with_read(|connection| Self::count_on(&connection, agent_id))
     }
 
-    #[cfg(all(test, holon_lib_test_shard = "b"))]
+    #[cfg(all(test, any(holon_lib_test_shard = "b", holon_lib_test_shard = "core-b")))]
     pub(crate) fn count_for_preparation(&self, agent_id: Option<&str>) -> Result<usize> {
         self.db
             .read_for_preparation(|tx| Self::count_on(tx, agent_id))

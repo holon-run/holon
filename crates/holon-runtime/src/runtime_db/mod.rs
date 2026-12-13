@@ -41,11 +41,11 @@ pub(crate) mod input_preparation;
 pub(crate) mod input_recovery_install;
 pub mod input_withdrawal;
 mod legacy_scheduler_wire;
-#[cfg(all(test, holon_lib_test_shard = "b"))]
+#[cfg(all(test, any(holon_lib_test_shard = "b", holon_lib_test_shard = "core-b")))]
 mod migration_data_tests;
 pub mod migrations;
 pub(crate) mod notifications;
-#[cfg(all(test, holon_lib_test_shard = "b"))]
+#[cfg(all(test, any(holon_lib_test_shard = "b", holon_lib_test_shard = "core-b")))]
 mod upgrade_backup_tests;
 pub use notifications::{InboxNotificationList, NotificationRecipient};
 #[cfg(all(test, holon_lib_test_shard = "b"))]
@@ -61,7 +61,7 @@ pub(crate) mod queue_source;
 mod reader_pool_tests;
 pub(crate) mod reclamation;
 pub(crate) mod reclamation_reminders;
-#[cfg(all(test, holon_lib_test_shard = "a"))]
+#[cfg(all(test, any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a")))]
 pub(crate) mod rejected_source_fault_fixture;
 pub mod repositories;
 pub mod retention;
@@ -174,11 +174,11 @@ mod brief_latest_tests;
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]
 mod current_run_abort_tests;
-#[cfg(all(test, holon_lib_test_shard = "e"))]
+#[cfg(all(test, any(holon_lib_test_shard = "e", holon_lib_test_shard = "core-a")))]
 pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
-#[cfg(all(test, holon_lib_test_shard = "b"))]
+#[cfg(all(test, any(holon_lib_test_shard = "b", holon_lib_test_shard = "core-b")))]
 mod tracing_test_support;
 #[cfg(test)]
 pub(crate) mod write_log_probe;

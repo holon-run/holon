@@ -711,7 +711,7 @@ fn interrupted_outcome_matches(
     )
 }
 
-#[cfg(holon_lib_test_shard = "b")]
+#[cfg(any(holon_lib_test_shard = "b", holon_lib_test_shard = "core-b"))]
 #[cfg(test)]
 #[path = "startup_ended_memory_tests.rs"]
 mod tests;

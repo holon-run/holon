@@ -20,7 +20,7 @@ pub fn digest_secret(secret: &str) -> String {
     format!("{:x}", digest.finalize())
 }
 
-#[cfg(holon_lib_test_shard = "d")]
+#[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b"))]
 #[cfg(test)]
 mod tests {
     use super::*;

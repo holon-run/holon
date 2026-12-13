@@ -3440,7 +3440,7 @@ fn image_generation_tool_error(
     .with_recovery_hint("inspect the selected route's provider error; no alternate model was tried")
 }
 
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 mod image_generation_error_tests {
     use super::*;
@@ -3518,7 +3518,7 @@ mod image_generation_error_tests {
     }
 }
 
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 mod view_image_route_tests {
     use super::*;
@@ -4396,7 +4396,7 @@ mod view_image_route_tests {
     }
 }
 
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 mod view_image_candidate_health_tests {
     use super::*;
@@ -4731,7 +4731,7 @@ mod view_image_candidate_health_tests {
     }
 }
 
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 mod derived_bootstrap_snapshot_tests {
     use super::*;
@@ -5086,7 +5086,7 @@ mod derived_bootstrap_snapshot_tests {
     }
 }
 
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 mod mutation_bootstrap_tests {
     use super::*;
@@ -5589,12 +5589,12 @@ mod mutation_bootstrap_tests {
     }
 }
 
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 #[path = "bootstrap_task_recovery_tests.rs"]
 mod task_recovery_tests;
 
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 #[path = "bootstrap_audit_tests.rs"]
 mod audit_tests;

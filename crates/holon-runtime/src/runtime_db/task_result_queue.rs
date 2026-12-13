@@ -43,6 +43,6 @@ pub(crate) fn addresses(tx: &Transaction<'_>, agent: &str) -> Result<Vec<String>
     Ok(ids)
 }
 
-#[cfg(all(test, holon_lib_test_shard = "b"))]
+#[cfg(all(test, any(holon_lib_test_shard = "b", holon_lib_test_shard = "core-b")))]
 #[path = "task_result_queue_tests.rs"]
 mod tests;

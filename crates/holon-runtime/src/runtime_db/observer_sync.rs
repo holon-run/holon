@@ -10,7 +10,7 @@ pub use holon_storage::observer_sync::{
     ObserverSyncFoundationVerification, PUBLIC_SCOPE_ENTITLEMENT, PUBLIC_SCOPE_PRINCIPAL,
 };
 
-#[cfg(all(test, holon_lib_test_shard = "b"))]
+#[cfg(all(test, any(holon_lib_test_shard = "b", holon_lib_test_shard = "core-b")))]
 pub(super) use holon_storage::observer_sync::{
     AGENT_IDENTITY_RESERVED, AGENT_LATEST_BRIEF_SQL, AGENT_ROSTER_LATEST_BRIEFS_SQL,
     EVENT_PROJECTION_EFFECT_VERIFIER_VERSION,

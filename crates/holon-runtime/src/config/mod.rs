@@ -798,11 +798,11 @@ fn resolve_otlp_exporter_config(
     Ok(Some(config))
 }
 
-#[cfg(holon_lib_test_shard = "d")]
+#[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b"))]
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, holon_lib_test_shard = "d"))]
+#[cfg(all(test, any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b")))]
 mod models {
     use super::*;
     use crate::model_catalog::BuiltInModelCatalog;
@@ -810,7 +810,7 @@ mod models {
     mod route_cache_tests;
 }
 
-#[cfg(all(test, holon_lib_test_shard = "d"))]
+#[cfg(all(test, any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b")))]
 mod provider_headers {
     use super::*;
     mod tests;

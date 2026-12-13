@@ -104,7 +104,7 @@ pub(crate) fn wait_decision_for_projection(
     holon_scheduler::decision::wait_decision_for_projection(&projection.decision_facts())
 }
 
-#[cfg(all(test, holon_lib_test_shard = "a"))]
+#[cfg(all(test, any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a")))]
 pub(crate) fn idle_boundary_decision(
     projection: &SchedulerProjection,
     boundary: impl Into<String>,

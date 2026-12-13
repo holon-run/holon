@@ -66,7 +66,7 @@ pub struct WakeHint {
     pub causation_id: Option<String>,
 }
 
-#[cfg(holon_lib_test_shard = "d")]
+#[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b"))]
 #[cfg(test)]
 mod tests {
     use super::*;

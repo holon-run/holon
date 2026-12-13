@@ -393,7 +393,10 @@ impl RuntimeHost {
                             }
                         });
                     #[cfg(any(
-                        all(test, holon_lib_test_shard = "d"),
+                        all(
+                            test,
+                            any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b")
+                        ),
                         feature = "http-test-support"
                     ))]
                     let local_reason = local_reason.or_else(|| {
@@ -546,7 +549,10 @@ impl RuntimeHost {
         let runtime_agent_id = agent_id.to_string();
         let constructor_observation = observation.clone();
         let runtime = spawn_blocking(move || {
-            #[cfg(any(all(test, holon_lib_test_shard = "d"), feature = "http-test-support"))]
+            #[cfg(any(
+                all(test, any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b")),
+                feature = "http-test-support"
+            ))]
             if let Some(error) = host
                 .inner
                 .test_constructor_outcomes

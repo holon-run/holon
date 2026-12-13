@@ -247,7 +247,10 @@ impl RuntimeHost {
                 clock_recovery_dispatch_gates: Mutex::new(BTreeMap::new()),
                 #[cfg(test)]
                 startup_recovery_agent_timeout_override: Mutex::new(None),
-                #[cfg(any(all(test, holon_lib_test_shard = "d"), feature = "http-test-support"))]
+                #[cfg(any(
+                    all(test, any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b")),
+                    feature = "http-test-support"
+                ))]
                 test_constructor_outcomes: Mutex::new(BTreeMap::new()),
                 bootstrap_provider_active: AtomicBool::new(bootstrap_provider_active),
                 bootstrap_ready_notify: Notify::new(),
