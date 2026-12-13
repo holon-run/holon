@@ -818,6 +818,8 @@ export function App() {
       subagentCount?: number;
       hasSubtree?: boolean;
       subtreeCollapsed?: boolean;
+      subtreeToggleDisabled?: boolean;
+      collapsedChildAttention?: { count: number; tone: "attention" | "danger" };
       onToggleSubtree?: () => void;
     },
   ) => {
@@ -826,6 +828,14 @@ export function App() {
     const attention = agent.operatorAttention ?? undefined;
     const attentionTone = attention ? attentionKindTone(attention.kind) : undefined;
     const attentionText = attention ? attentionKindLabel(attention.kind) : undefined;
+    const childAttention = entryOptions?.collapsedChildAttention;
+    const childAttentionText = childAttention
+      ? t("app.subagentAttentionCount", { count: childAttention.count })
+      : undefined;
+    const rowAttentionTone =
+      attentionTone === "danger" || childAttention?.tone === "danger"
+        ? "danger"
+        : (attentionTone ?? childAttention?.tone);
     const isSubagent = entryOptions?.isSubagent === true;
     const viaLabel = entryOptions?.viaLabel;
     const viaText = viaLabel ? t("app.viaAgent", { name: viaLabel }) : undefined;
@@ -847,8 +857,8 @@ export function App() {
         key={agent.id}
       >
         <button
-          className={`agent-row${isSubagent ? " is-subagent" : ""}${attentionTone ? ` has-attention tone-${attentionTone}` : ""} ${isSelected ? "is-selected" : ""} ${agent.lifecycle}`}
-          title={`${agent.name ? `${agent.name} (${agent.id})` : agent.id}${viaText ? ` · ${viaText}` : ""}${attentionText ? ` · ${attentionText}${attention?.reason ? `: ${attention.reason}` : ""}` : ""} · ${agent.focusSummary} · ${status.title}${workSummary ? ` · ${workSummary}` : ""}`}
+          className={`agent-row${isSubagent ? " is-subagent" : ""}${rowAttentionTone ? ` has-attention tone-${rowAttentionTone}` : ""} ${isSelected ? "is-selected" : ""} ${agent.lifecycle}`}
+          title={`${agent.name ? `${agent.name} (${agent.id})` : agent.id}${viaText ? ` · ${viaText}` : ""}${attentionText ? ` · ${attentionText}${attention?.reason ? `: ${attention.reason}` : ""}` : ""}${childAttentionText ? ` · ${childAttentionText}` : ""} · ${agent.focusSummary} · ${status.title}${workSummary ? ` · ${workSummary}` : ""}`}
           type="button"
           onClick={() =>
             navigateAgent(
@@ -869,6 +879,9 @@ export function App() {
               <strong>{agent.name ?? agent.id}</strong>
               {attentionText && attentionTone ? (
                 <span className={`needs-you-badge tone-${attentionTone}`}>{attentionText}</span>
+              ) : null}
+              {childAttention && childAttentionText ? (
+                <span className={`needs-you-badge tone-${childAttention.tone}`}>{childAttentionText}</span>
               ) : null}
             </span>
             {secondaryText ? (
@@ -894,6 +907,7 @@ export function App() {
           <button
             className="agent-subtree-toggle"
             type="button"
+            disabled={entryOptions?.subtreeToggleDisabled}
             aria-expanded={!entryOptions?.subtreeCollapsed}
             aria-label={
               entryOptions?.subtreeCollapsed
@@ -1084,6 +1098,8 @@ export function App() {
                         hasSubtree: subtree.hasSubtree,
                         subagentCount: subtree.badgeCount,
                         subtreeCollapsed: subtree.subtreeCollapsed,
+                        subtreeToggleDisabled: subtree.lockedOpenByFilter,
+                        collapsedChildAttention: subtree.collapsedChildAttention,
                         onToggleSubtree: subtree.foldedOnly
                           ? toggleFolded
                           : () => setCollapsedRootIds((current) => ({ ...current, [rootId]: !current[rootId] })),

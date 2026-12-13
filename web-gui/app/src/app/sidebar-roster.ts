@@ -51,8 +51,15 @@ export interface SidebarSubtreeViewState {
   foldedExpanded: boolean;
   subtreeCollapsed: boolean;
   showSubtree: boolean;
-  /** Secondary "idle subagents" toggle only appears when active children are also present. */
+  /** True when an active search filter forces this subtree open so collapsing it is disabled. */
+  lockedOpenByFilter: boolean;
+  /** Secondary "idle subagents" toggle only appears when active children are also present and folded isn't filter-locked. */
   showFoldedSectionToggle: boolean;
+  /** Aggregated attention indicator surfaced on the root row while its active subagents are collapsed. */
+  collapsedChildAttention?: {
+    count: number;
+    tone: "attention" | "danger";
+  };
   badgeCount: number;
 }
 
@@ -71,13 +78,30 @@ export function deriveSidebarSubtreeState(
     || Boolean(group.foldedState?.loading || group.foldedState?.error);
   const hasSubtree = hasActiveChildren || hasFolded;
   const foldedOnly = !hasActiveChildren && hasFolded;
-  const foldedExpanded =
-    Boolean(options.foldedExpanded)
-    || (foldedOnly && group.matchedByChild && group.foldedChildren.length > 0);
+  const foldedLockedOpen = group.matchedByChild && group.foldedChildren.length > 0;
+  const foldedExpanded = Boolean(options.foldedExpanded) || foldedLockedOpen;
   const subtreeCollapsed = foldedOnly
     ? !foldedExpanded
     : !group.matchedByChild && Boolean(options.collapsed);
   const showSubtree = hasSubtree && !subtreeCollapsed && !options.navCompact;
+
+  let collapsedChildAttention: SidebarSubtreeViewState["collapsedChildAttention"];
+  if (subtreeCollapsed && hasActiveChildren) {
+    let count = 0;
+    let tone: "attention" | "danger" = "attention";
+    for (const child of group.activeChildren) {
+      const attention = child.agent.operatorAttention;
+      if (!attention) continue;
+      count += 1;
+      if (attention.kind === "blocked" || attention.kind === "deletion_needs_attention") {
+        tone = "danger";
+      }
+    }
+    if (count > 0) {
+      collapsedChildAttention = { count, tone };
+    }
+  }
+
   return {
     hasActiveChildren,
     hasFolded,
@@ -86,7 +110,9 @@ export function deriveSidebarSubtreeState(
     foldedExpanded,
     subtreeCollapsed,
     showSubtree,
-    showFoldedSectionToggle: hasActiveChildren && hasFolded,
+    lockedOpenByFilter: group.matchedByChild,
+    showFoldedSectionToggle: hasActiveChildren && hasFolded && !foldedLockedOpen,
+    collapsedChildAttention,
     badgeCount: hasActiveChildren ? group.activeChildren.length : group.foldedCount,
   };
 }

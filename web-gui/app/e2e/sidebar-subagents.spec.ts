@@ -363,10 +363,9 @@ test("sidebar activity ordering, inline attention, 1-level active subagents, 1-c
   });
   expect(statusToggleGap).toBeGreaterThanOrEqual(0);
 
-  // 3. Surface operator_attention on sub-2: rendered inline at Level 1 with badge (no floating Needs You duplicate).
-  await alphaGroup.locator(".agent-subtree-toggle").click();
-  await expect(alphaTree).toHaveCount(0);
-
+  // 3. Surface operator_attention on sub-2:
+  //    - When root-alpha is collapsed, root-alpha displays an aggregated attention badge (`1 waiting`) so attention is never hidden.
+  //    - When root-alpha is expanded, the badge surfaces directly on sub-2 at Level 1 (no duplicated floating Needs You section).
   agents.get("sub-2")!.operator_attention = {
     kind: "waiting_for_operator",
     reason: "Approve deploy",
@@ -376,6 +375,15 @@ test("sidebar activity ordering, inline attention, 1-level active subagents, 1-c
   await page.reload({ waitUntil: "domcontentloaded" });
 
   await expect(page.locator(".needs-you-section")).toHaveCount(0);
+  // Collapse root-alpha while sub-2 needs attention: root row must still surface the aggregated badge.
+  await alphaGroup.locator(".agent-subtree-toggle").click();
+  await expect(alphaGroup.locator(".agent-subagent-tree")).toHaveCount(0);
+  const alphaRootEntry = alphaGroup.locator('> .agent-list-entry[data-subagent-depth="0"]');
+  await expect(alphaRootEntry.locator(".needs-you-badge")).toHaveText("1 waiting");
+
+  // Re-expand root-alpha: aggregated root badge clears and sub-2 shows its inline attention badge at Level 1.
+  await alphaGroup.locator(".agent-subtree-toggle").click();
+  await expect(alphaRootEntry.locator(".needs-you-badge")).toHaveCount(0);
   const sub2Entry = alphaGroup.locator('.agent-subagent-tree .agent-list-entry[data-subagent-depth="1"]').filter({
     hasText: "test:runner",
   });

@@ -4575,7 +4575,7 @@ function mergeAgentStateIntoState(state: RuntimeStoreState, agentId: string, fre
   const mergedAgent = patchAgentWorkItems({
     ...freshAgent,
     lastBrief: cachedAgent?.lastBrief || freshAgent.lastBrief,
-    latestBriefAt: freshAgent.latestBriefAt ?? rosterOwner?.latestBriefAt,
+    latestBriefAt: freshAgent.latestBriefAt ?? cachedAgent?.latestBriefAt ?? rosterOwner?.latestBriefAt,
     lifecycleAttachment: freshAgent.lifecycleAttachment ?? rosterOwner?.lifecycleAttachment,
     directSupervisorAgentId:
       freshAgent.directSupervisorAgentId !== undefined

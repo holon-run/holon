@@ -306,5 +306,60 @@ describe("deriveSidebarSubtreeState", () => {
     expect(state.showFoldedSectionToggle).toBe(true);
     expect(state.foldedExpanded).toBe(false);
     expect(state.badgeCount).toBe(1);
+    expect(state.collapsedChildAttention).toBeUndefined();
+  });
+
+  it("surfaces aggregated child attention on the root only while collapsed, elevating danger tone", () => {
+    const root = makeAgent("holon-ops");
+    const waitingChild = makeAgent("sub-wait", {
+      lifecycleAttachment: "supervision_attached",
+      directSupervisorAgentId: "holon-ops",
+      rootSupervisorAgentId: "holon-ops",
+      operatorAttention: {
+        kind: "waiting_for_operator",
+        reason: "Need approval",
+        since: "2026-12-13T10:00:00Z",
+      },
+    });
+    const blockedChild = makeAgent("sub-blocked", {
+      lifecycleAttachment: "supervision_attached",
+      directSupervisorAgentId: "holon-ops",
+      rootSupervisorAgentId: "holon-ops",
+      operatorAttention: {
+        kind: "blocked",
+        reason: "Missing secret",
+        since: "2026-12-13T10:01:00Z",
+      },
+    });
+    const group = buildSidebarRosterModel([root, waitingChild, blockedChild]).roots[0];
+
+    const expanded = deriveSidebarSubtreeState(group, { collapsed: false });
+    expect(expanded.collapsedChildAttention).toBeUndefined();
+
+    const collapsed = deriveSidebarSubtreeState(group, { collapsed: true });
+    expect(collapsed.subtreeCollapsed).toBe(true);
+    expect(collapsed.collapsedChildAttention).toEqual({ count: 2, tone: "danger" });
+  });
+
+  it("locks subtree toggles when a search filter matches only via folded children", () => {
+    const root = makeAgent("root-a", { name: "Alpha", foldedSubagentCount: 1 });
+    const foldedByRootId: Record<string, FoldedSubagentsState> = {
+      "root-a": {
+        loaded: true,
+        loading: false,
+        nextCursor: null,
+        items: [makeFolded("sub-old", { name: "needle-task" })],
+      },
+    };
+    const group = buildSidebarRosterModel([root], {
+      filterText: "needle",
+      foldedByRootId,
+    }).roots[0];
+
+    const state = deriveSidebarSubtreeState(group, { foldedExpanded: false });
+    expect(state.lockedOpenByFilter).toBe(true);
+    expect(state.foldedExpanded).toBe(true);
+    expect(state.showSubtree).toBe(true);
+    expect(state.showFoldedSectionToggle).toBe(false);
   });
 });

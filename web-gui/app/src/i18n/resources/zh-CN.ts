@@ -313,7 +313,7 @@ const zh: Record<string, any> = {
     filterByWorkspace: "按工作区筛选",
     systemNav: "管理与设置",
     needsYou: "待你介入",
-    needsYouAria: "需要你介入的智能体",
+    subagentAttentionCount: "{{count}} 待介入",
     viaAgent: "来自 {{name}}",
     attentionWaitingForOperator: "等待回复",
     attentionBlocked: "已阻塞",
