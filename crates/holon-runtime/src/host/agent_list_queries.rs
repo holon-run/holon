@@ -94,8 +94,16 @@ impl RuntimeHost {
             .inner
             .registry
             .agent_identity_reads(|record| record.status == AgentRegistryStatus::Active)?;
+        let axes = self
+            .runtime_db()
+            .agent_canonical_relations()
+            .active_attachment_and_durability_map()?;
         for identity in identities {
-            if !self.is_persistent_independent_agent(&identity)? {
+            let (attachment, durability) = axes
+                .get(&identity.agent_id)
+                .copied()
+                .unwrap_or((None, None));
+            if !is_persistent_independent_from_axes(&identity, attachment, durability) {
                 continue;
             }
             let summary = self
@@ -134,10 +142,16 @@ impl RuntimeHost {
         &self,
         parent_agent_id: Option<&str>,
     ) -> Result<Vec<AgentIdentityRecord>> {
+        let axes = self
+            .runtime_db()
+            .agent_canonical_relations()
+            .active_attachment_and_durability_map()?;
         let mut selected = Vec::new();
         for record in self.agent_identity_records()? {
+            let (attachment, durability) =
+                axes.get(&record.agent_id).copied().unwrap_or((None, None));
             if record.status == AgentRegistryStatus::Active
-                && self.is_persistent_independent_agent(&record)?
+                && is_persistent_independent_from_axes(&record, attachment, durability)
                 && parent_agent_id.map_or(true, |parent| {
                     record
                         .lineage_parent_agent_id
@@ -683,12 +697,20 @@ impl RuntimeHost {
         &self,
     ) -> Result<Vec<PublicAgentActivitySnapshot>> {
         let mut snapshots = Vec::new();
+        let axes = self
+            .runtime_db()
+            .agent_canonical_relations()
+            .active_attachment_and_durability_map()?;
         for identity in self
             .agent_identity_records()?
             .into_iter()
             .filter(|record| record.status == AgentRegistryStatus::Active)
         {
-            if !self.is_persistent_independent_agent(&identity)? {
+            let (attachment, durability) = axes
+                .get(&identity.agent_id)
+                .copied()
+                .unwrap_or((None, None));
+            if !is_persistent_independent_from_axes(&identity, attachment, durability) {
                 continue;
             }
             if let Some(runtime) = self.try_get_loaded_runtime(&identity.agent_id).await {

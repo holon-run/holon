@@ -113,18 +113,14 @@ pub fn create_tx(tx: &Transaction<'_>, report: &NewContentReport) -> Result<Cont
 
     let visible = tx
         .query_row(
-            "SELECT 1
-             FROM agent_identities i
-             WHERE i.agent_id = ?1
-               AND i.status = 'active'
-               AND COALESCE(
-                   (SELECT a.attachment FROM agent_lifecycle_attachment_records a
-                    WHERE a.agent_id = i.agent_id ORDER BY a.revision DESC LIMIT 1),
-                   CASE WHEN i.ownership = 'parent_supervised'
-                        THEN 'supervision_attached'
-                        ELSE 'independent'
-                   END
-               ) = 'independent'",
+            concat!(
+                "SELECT 1
+                 FROM agent_identities i
+                 WHERE i.agent_id = ?1
+                   AND i.status = 'active'
+                   AND ",
+                crate::persistent_independent_agent_sql!()
+            ),
             [&report.agent_id],
             |_| Ok(()),
         )

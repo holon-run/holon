@@ -1,37 +1,44 @@
 use super::*;
 use crate::types::AgentLifecycleAttachment;
 
+/// Pure evaluation of persistent-independent eligibility from pre-fetched
+/// canonical `LifecycleAttachment` and `Durability` axes (falling back to
+/// legacy `ownership()` / `durability` when canonical rows are absent).
+pub(crate) fn is_persistent_independent_from_axes(
+    identity: &AgentIdentityRecord,
+    attachment: Option<AgentLifecycleAttachment>,
+    durability: Option<AgentCanonicalDurability>,
+) -> bool {
+    let attachment = attachment.unwrap_or_else(|| match identity.ownership() {
+        AgentOwnership::SelfOwned => AgentLifecycleAttachment::Independent,
+        AgentOwnership::ParentSupervised => AgentLifecycleAttachment::SupervisionAttached,
+    });
+    if attachment != AgentLifecycleAttachment::Independent {
+        return false;
+    }
+    let durability = durability.unwrap_or_else(|| match identity.durability {
+        Some(AgentDurability::Ephemeral) => AgentCanonicalDurability::Ephemeral,
+        Some(AgentDurability::Persistent) | None => AgentCanonicalDurability::Persistent,
+    });
+    durability != AgentCanonicalDurability::Ephemeral
+}
+
 /// Shared canonical check for persistent independent agents (#5183):
-/// `LifecycleAttachment::Independent` and `Durability != Ephemeral`, with
-/// legacy `ownership` / `durability` fallback when canonical rows are absent.
+/// fetches only `LifecycleAttachment` and `Durability` in one SQLite query,
+/// with legacy `ownership()` / `durability` fallback when canonical rows are absent.
 pub(crate) fn is_persistent_independent_identity(
     runtime_db: Option<&crate::runtime_db::RuntimeDb>,
     identity: &AgentIdentityRecord,
 ) -> Result<bool> {
-    let relations = runtime_db
-        .map(|db| db.agent_canonical_relations().latest(&identity.agent_id))
-        .transpose()?
-        .flatten();
-    let attachment = relations
-        .as_ref()
-        .and_then(|rel| rel.lifecycle_attachment.as_ref())
-        .map(|rec| rec.attachment)
-        .unwrap_or_else(|| match identity.ownership() {
-            AgentOwnership::SelfOwned => AgentLifecycleAttachment::Independent,
-            AgentOwnership::ParentSupervised => AgentLifecycleAttachment::SupervisionAttached,
-        });
-    if attachment != AgentLifecycleAttachment::Independent {
-        return Ok(false);
-    }
-    let durability = relations
-        .as_ref()
-        .and_then(|rel| rel.durability.as_ref())
-        .map(|rec| rec.durability)
-        .unwrap_or_else(|| match identity.durability {
-            Some(AgentDurability::Ephemeral) => AgentCanonicalDurability::Ephemeral,
-            Some(AgentDurability::Persistent) | None => AgentCanonicalDurability::Persistent,
-        });
-    Ok(durability != AgentCanonicalDurability::Ephemeral)
+    let (attachment, durability) = match runtime_db {
+        Some(db) => db
+            .agent_canonical_relations()
+            .latest_attachment_and_durability(&identity.agent_id)?,
+        None => (None, None),
+    };
+    Ok(is_persistent_independent_from_axes(
+        identity, attachment, durability,
+    ))
 }
 
 impl RuntimeHost {

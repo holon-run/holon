@@ -179,16 +179,12 @@ fn state_for_connection(
 fn agent_is_independent_active(connection: &Connection, agent_id: &str) -> Result<bool> {
     let independent: Option<i64> = connection
         .query_row(
-            "SELECT 1 FROM agent_identities i
-             WHERE i.agent_id = ?1 AND i.status = 'active'
-               AND COALESCE(
-                   (SELECT a.attachment FROM agent_lifecycle_attachment_records a
-                    WHERE a.agent_id = i.agent_id ORDER BY a.revision DESC LIMIT 1),
-                   CASE WHEN i.ownership = 'parent_supervised'
-                        THEN 'supervision_attached'
-                        ELSE 'independent'
-                   END
-               ) = 'independent'",
+            concat!(
+                "SELECT 1 FROM agent_identities i
+                 WHERE i.agent_id = ?1 AND i.status = 'active'
+                   AND ",
+                crate::persistent_independent_agent_sql!()
+            ),
             [agent_id],
             |row| row.get(0),
         )
@@ -372,19 +368,14 @@ pub fn brief_read_states(
     principal_id: &str,
     visibility_scope_id: &str,
 ) -> Result<Vec<BriefReadState>> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare(concat!(
         "SELECT i.agent_id FROM agent_identities i
          WHERE i.status = 'active'
-           AND COALESCE(
-               (SELECT a.attachment FROM agent_lifecycle_attachment_records a
-                WHERE a.agent_id = i.agent_id ORDER BY a.revision DESC LIMIT 1),
-               CASE WHEN i.ownership = 'parent_supervised'
-                    THEN 'supervision_attached'
-                    ELSE 'independent'
-               END
-           ) = 'independent'
-         ORDER BY i.agent_id",
-    )?;
+           AND ",
+        crate::persistent_independent_agent_sql!(),
+        "
+         ORDER BY i.agent_id"
+    ))?;
     let agent_ids: Vec<String> = statement
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

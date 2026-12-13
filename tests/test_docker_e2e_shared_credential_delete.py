@@ -124,7 +124,7 @@ class FakeHarness:
             self.deletion = {
                 "deletion_id": "one-job", "agent_id": data["agent_id"],
                 "status": "completed",
-                "requested_by": "agent:parent", "cascade_private_children": False,
+                "requested_by": "agent:parent", "cascade_supervised_children": False,
             }
             self.identities[data["agent_id"]]["status"] = "deleted"
             names, values = ["DeleteAgent"], [{"deletion": self.deletion}]

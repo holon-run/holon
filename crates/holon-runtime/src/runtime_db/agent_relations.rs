@@ -5,11 +5,11 @@ use rusqlite::{Connection, Transaction};
 
 use crate::runtime_db::types::AgentCanonicalRelationRepository;
 use crate::types::{
-    AgentCanonicalRecordSet, AgentCanonicalRelationsProjection, AgentCapabilityPolicyRecord,
-    AgentDurabilityRecord, AgentIdentityRecord, AgentLifecycleAttachmentRecord,
-    AgentLineageChildrenSnapshot, AgentLineageRecord, AgentMessagePolicyRecord,
-    AgentRelationBackfillDiagnostic, AgentRelationBackfillReport, AgentSupervisionRecord,
-    AgentSupervisionState,
+    AgentCanonicalDurability, AgentCanonicalRecordSet, AgentCanonicalRelationsProjection,
+    AgentCapabilityPolicyRecord, AgentDurabilityRecord, AgentIdentityRecord,
+    AgentLifecycleAttachment, AgentLifecycleAttachmentRecord, AgentLineageChildrenSnapshot,
+    AgentLineageRecord, AgentMessagePolicyRecord, AgentRelationBackfillDiagnostic,
+    AgentRelationBackfillReport, AgentSupervisionRecord, AgentSupervisionState,
 };
 pub(crate) use holon_storage::agent_registry::relations::{
     independent_creation_records, supervised_creation_records,
@@ -17,12 +17,11 @@ pub(crate) use holon_storage::agent_registry::relations::{
 
 #[cfg(all(test, holon_lib_test_shard = "b"))]
 use crate::types::{
-    AgentCanonicalDurability, AgentCanonicalProjectionIssue, AgentCanonicalRelationAxis,
-    AgentCanonicalResolution, AgentCanonicalValueSource, AgentCapabilityFamily,
-    AgentCapabilityPolicyRule, AgentIdentityLifecycle, AgentKind, AgentLifecycleAttachment,
-    AgentLifecycleFenceState, AgentLineageCreationCause, AgentMessagePolicyRule,
-    AgentMessagePrincipalKind, AgentOwnership, AgentPolicyEffect, AgentProfilePreset,
-    AgentRegistryStatus, AgentRelationBackfillOutcome, TaskKind, TaskRecord,
+    AgentCanonicalProjectionIssue, AgentCanonicalRelationAxis, AgentCanonicalResolution,
+    AgentCanonicalValueSource, AgentCapabilityFamily, AgentCapabilityPolicyRule,
+    AgentIdentityLifecycle, AgentKind, AgentLifecycleFenceState, AgentLineageCreationCause,
+    AgentMessagePolicyRule, AgentMessagePrincipalKind, AgentOwnership, AgentPolicyEffect,
+    AgentProfilePreset, AgentRegistryStatus, AgentRelationBackfillOutcome, TaskKind, TaskRecord,
 };
 #[cfg(all(test, holon_lib_test_shard = "b"))]
 use holon_storage::agent_registry::relations::{decode_enum, LegacySupervisionTaskEvidence};
@@ -84,6 +83,33 @@ impl AgentCanonicalRelationRepository<'_> {
     pub fn latest(&self, agent_id: &str) -> Result<Option<AgentCanonicalRelationsProjection>> {
         self.db
             .with_read(|connection| canonical_relations_from_connection(connection, agent_id))
+    }
+
+    pub fn latest_attachment_and_durability(
+        &self,
+        agent_id: &str,
+    ) -> Result<(
+        Option<AgentLifecycleAttachment>,
+        Option<AgentCanonicalDurability>,
+    )> {
+        self.db.with_read(|connection| {
+            RELATIONS.latest_attachment_and_durability(connection, agent_id)
+        })
+    }
+
+    pub fn active_attachment_and_durability_map(
+        &self,
+    ) -> Result<
+        std::collections::HashMap<
+            String,
+            (
+                Option<AgentLifecycleAttachment>,
+                Option<AgentCanonicalDurability>,
+            ),
+        >,
+    > {
+        self.db
+            .with_read(|connection| RELATIONS.active_attachment_and_durability_map(connection))
     }
 
     pub(crate) fn prepare_capability_policy(

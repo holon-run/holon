@@ -4,6 +4,7 @@ use rusqlite::TransactionBehavior;
 const SOURCES: &[&str] = &[
     "agent_identities",
     "agent_lifecycle_attachment_records",
+    "agent_durability_records",
     "agent_states",
     "queue_entries",
     "audit_events",
@@ -129,7 +130,15 @@ fn empty_members_validate_original_roster_columns_and_retry_after_rollback() -> 
     for (table, columns) in [
         (
             "agent_identities",
-            &["agent_id", "payload_json", "status", "ownership"][..],
+            &[
+                "agent_id",
+                "payload_json",
+                "status",
+                "ownership",
+                "kind",
+                "parent_agent_id",
+                "delegated_from_task_id",
+            ][..],
         ),
         (
             "runtime_sequences",
@@ -180,5 +189,80 @@ fn empty_members_validate_original_roster_columns_and_retry_after_rollback() -> 
             assert!(SYNC.verify_projection_snapshot_view(&connection)?);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn persistent_independent_sql_excludes_null_ownership_children_and_ephemeral_independents(
+) -> Result<()> {
+    let mut connection = migrated_connection()?;
+    let tx = connection.transaction()?;
+
+    // 1. Standard persistent independent agent -> included.
+    let persistent = AgentIdentityRecord::new(
+        "independent-persistent",
+        AgentKind::Named,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    write_identity(&tx, &persistent)?;
+
+    // 2. Internal ephemeral independent runtime (legacy durability field) -> excluded.
+    let mut legacy_ephemeral = AgentIdentityRecord::new(
+        "independent-legacy-ephemeral",
+        AgentKind::Named,
+        AgentVisibility::Private,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    legacy_ephemeral.durability = Some(holon_domain::AgentDurability::Ephemeral);
+    write_identity(&tx, &legacy_ephemeral)?;
+
+    // 3. Canonical ephemeral independent runtime -> excluded.
+    let canonical_ephemeral = AgentIdentityRecord::new(
+        "independent-canonical-ephemeral",
+        AgentKind::Named,
+        AgentVisibility::Private,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    write_identity(&tx, &canonical_ephemeral)?;
+    tx.execute(
+        "INSERT INTO agent_durability_records (agent_id, revision, durability, created_at, payload_json)
+         VALUES ('independent-canonical-ephemeral', 1, 'ephemeral', '2026-01-01T00:00:00Z', '{}')",
+        [],
+    )?;
+
+    // 4. Legacy child with NULL ownership -> excluded (mirrors AgentIdentityRecord::ownership()).
+    let mut legacy_null_child = AgentIdentityRecord::new(
+        "legacy-null-ownership-child",
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some("independent-persistent".into()),
+        Some("task-1".into()),
+    );
+    legacy_null_child.ownership = None;
+    write_identity(&tx, &legacy_null_child)?;
+    tx.execute(
+        "UPDATE agent_identities SET ownership = NULL WHERE agent_id = 'legacy-null-ownership-child'",
+        [],
+    )?;
+
+    tx.commit()?;
+
+    let mut stmt = connection.prepare(AGENT_ROSTER_IDENTITIES_SQL)?;
+    let selected: Vec<String> = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(selected, vec!["independent-persistent".to_string()]);
     Ok(())
 }

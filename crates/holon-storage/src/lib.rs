@@ -1,5 +1,43 @@
 //! SQLite infrastructure for Holon's runtime storage.
 
+/// SQL predicate (against `agent_identities` aliased as `i`) matching the
+/// host's persistent-independent eligibility rule (#5183):
+/// - canonical `LifecycleAttachment::Independent` (when absent, mirrors
+///   `AgentIdentityRecord::ownership()` including legacy `NULL` ownership rows);
+/// - canonical `Durability != Ephemeral` (when absent, mirrors legacy
+///   `payload_json.durability`, defaulting to `'persistent'`).
+macro_rules! persistent_independent_agent_sql {
+    () => {
+        "(COALESCE(
+             (SELECT _ala.attachment FROM agent_lifecycle_attachment_records _ala
+              WHERE _ala.agent_id = i.agent_id ORDER BY _ala.revision DESC LIMIT 1),
+             CASE
+                 WHEN i.ownership = 'parent_supervised' THEN 'supervision_attached'
+                 WHEN i.ownership = 'self_owned' THEN 'independent'
+                 WHEN CASE WHEN json_valid(i.payload_json)
+                           THEN json_extract(i.payload_json, '$.durability') END = 'ephemeral'
+                      THEN 'supervision_attached'
+                 WHEN CASE WHEN json_valid(i.payload_json)
+                           THEN json_extract(i.payload_json, '$.durability') END = 'persistent'
+                      THEN 'independent'
+                 WHEN i.kind = 'child'
+                      OR i.parent_agent_id IS NOT NULL
+                      OR i.delegated_from_task_id IS NOT NULL
+                      THEN 'supervision_attached'
+                 ELSE 'independent'
+             END
+         ) = 'independent'
+         AND COALESCE(
+             (SELECT _adr.durability FROM agent_durability_records _adr
+              WHERE _adr.agent_id = i.agent_id ORDER BY _adr.revision DESC LIMIT 1),
+             CASE WHEN json_valid(i.payload_json)
+                  THEN json_extract(i.payload_json, '$.durability') END,
+             'persistent'
+         ) != 'ephemeral')"
+    };
+}
+pub(crate) use persistent_independent_agent_sql;
+
 pub mod agent_message_delivery;
 pub mod agent_registry;
 pub mod agent_state;

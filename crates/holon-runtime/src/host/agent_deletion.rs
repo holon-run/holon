@@ -330,31 +330,23 @@ impl RuntimeHost {
         &self,
         identity: &AgentIdentityRecord,
     ) -> Result<bool> {
-        let relations = self
+        let (attachment, durability) = self
             .runtime_db()
             .agent_canonical_relations()
-            .latest(&identity.agent_id)?;
-        let attachment = relations
-            .as_ref()
-            .and_then(|rel| rel.lifecycle_attachment.as_ref())
-            .map(|rec| rec.attachment)
-            .unwrap_or_else(|| match identity.ownership() {
-                AgentOwnership::SelfOwned => crate::types::AgentLifecycleAttachment::Independent,
-                AgentOwnership::ParentSupervised => {
-                    crate::types::AgentLifecycleAttachment::SupervisionAttached
-                }
-            });
+            .latest_attachment_and_durability(&identity.agent_id)?;
+        let attachment = attachment.unwrap_or_else(|| match identity.ownership() {
+            AgentOwnership::SelfOwned => crate::types::AgentLifecycleAttachment::Independent,
+            AgentOwnership::ParentSupervised => {
+                crate::types::AgentLifecycleAttachment::SupervisionAttached
+            }
+        });
         if attachment == crate::types::AgentLifecycleAttachment::SupervisionAttached {
             return Ok(true);
         }
-        let durability = relations
-            .as_ref()
-            .and_then(|rel| rel.durability.as_ref())
-            .map(|rec| rec.durability)
-            .unwrap_or_else(|| match identity.durability {
-                Some(AgentDurability::Ephemeral) => AgentCanonicalDurability::Ephemeral,
-                Some(AgentDurability::Persistent) | None => AgentCanonicalDurability::Persistent,
-            });
+        let durability = durability.unwrap_or_else(|| match identity.durability {
+            Some(AgentDurability::Ephemeral) => AgentCanonicalDurability::Ephemeral,
+            Some(AgentDurability::Persistent) | None => AgentCanonicalDurability::Persistent,
+        });
         Ok(durability != AgentCanonicalDurability::Ephemeral)
     }
 

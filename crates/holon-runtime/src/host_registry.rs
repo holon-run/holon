@@ -138,11 +138,22 @@ impl RuntimeRegistry {
             return Ok(None);
         }
 
-        let runtime_db = self.inner.host_storage.runtime_db()?;
+        let axes = match self.inner.host_storage.runtime_db()? {
+            Some(db) => db
+                .agent_canonical_relations()
+                .active_attachment_and_durability_map()?,
+            None => std::collections::HashMap::new(),
+        };
         let mut fallback: Option<crate::types::AgentIdentityRecord> = None;
         for identity in self.agent_identity_records()? {
+            let (attachment, durability) = axes
+                .get(&identity.agent_id)
+                .copied()
+                .unwrap_or((None, None));
             if identity.status != crate::types::AgentRegistryStatus::Active
-                || !crate::host::is_persistent_independent_identity(runtime_db.as_ref(), &identity)?
+                || !crate::host::is_persistent_independent_from_axes(
+                    &identity, attachment, durability,
+                )
             {
                 continue;
             }

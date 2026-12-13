@@ -120,10 +120,18 @@ impl RuntimeHost {
             // stay freshness=stale forever (issue #2895).
             let host = self.clone();
             let mut backfill_candidates: Vec<String> = match spawn_blocking(move || {
+                let axes = host
+                    .runtime_db()
+                    .agent_canonical_relations()
+                    .active_attachment_and_durability_map()?;
                 let mut candidates = Vec::new();
                 for record in host.agent_identity_records()? {
+                    let (attachment, durability) =
+                        axes.get(&record.agent_id).copied().unwrap_or((None, None));
                     if record.status == AgentRegistryStatus::Active
-                        && host.is_persistent_independent_agent(&record)?
+                        && crate::host::is_persistent_independent_from_axes(
+                            &record, attachment, durability,
+                        )
                     {
                         candidates.push(record.agent_id);
                     }

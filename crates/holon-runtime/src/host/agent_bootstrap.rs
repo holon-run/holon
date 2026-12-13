@@ -575,6 +575,10 @@ impl RuntimeHost {
         // Non-Active identities must not regain legacy bootstrap rows:
         // deletion purges `agent_bootstraps` as private history, and
         // restoring a row for a Deleting/Deleted identity recreates residue.
+        let axes = self
+            .runtime_db()
+            .agent_canonical_relations()
+            .active_attachment_and_durability_map()?;
         for identity in self
             .inner
             .registry
@@ -582,8 +586,12 @@ impl RuntimeHost {
             .into_iter()
             .filter(|record| record.status == AgentRegistryStatus::Active)
         {
+            let (attachment, durability) = axes
+                .get(&identity.agent_id)
+                .copied()
+                .unwrap_or((None, None));
             if identity.kind != AgentKind::Named
-                || !self.is_persistent_independent_agent(&identity)?
+                || !is_persistent_independent_from_axes(&identity, attachment, durability)
                 || self
                     .runtime_db()
                     .agent_bootstraps()

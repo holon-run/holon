@@ -9786,7 +9786,10 @@ CREATE TABLE storage_domains (
         db.agent_identities()
             .upsert(&agent_identity("member-public", 0))?;
         let mut private = agent_identity("child-private", 0);
+        private.kind = AgentKind::Child;
         private.visibility = AgentVisibility::Private;
+        private.ownership = Some(AgentOwnership::ParentSupervised);
+        private.parent_agent_id = Some("member-public".into());
         db.agent_identities().upsert(&private)?;
         let mut deleted = agent_identity("member-deleted", 0);
         deleted.status = AgentRegistryStatus::Deleted;
