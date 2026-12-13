@@ -139,6 +139,18 @@ The Dashboard provides a runtime overview:
 - **Timer overview** — View active and paused relative and calendar timers (with
   cron rules and timezones), check upcoming fire times, and pause, resume, or
   edit titles/instructions, or cancel timers in the agent detail panel.
+- **Agent sidebar** — the left sidebar lists root agents with a flattened
+  one-level list of their child agents. Root agents are ordered by running
+  state, then recent activity or attention, then name. A root group ranks by
+  its highest-priority child, so it moves up when a child starts running or
+  needs your attention. A chevron beside each root row shows the total child
+  count; groups with active children start expanded, while idle-only groups
+  start collapsed and load their children when you first expand them. If a
+  child's direct supervisor is not the root, its row shows `via <name>`. The
+  expanded list starts with all active children and fills up to five rows with
+  idle children; **Show more** adds 15 rows at a time. When a group is
+  collapsed, a count badge on the root row shows how many children need your
+  attention.
 
 ### Agent Conversation
 
@@ -286,7 +298,8 @@ Configure Holon from the browser:
 
 Settings are grouped into **System & Access** (General, Access & Pairing),
 **Models & Capabilities** (Model Providers, Language Models, Image & Vision,
-Web Search, Decision), and **Advanced** (execution limits and diagnostics):
+Web Search, Decision, Connectors, Credentials), and **Advanced** (execution
+limits and diagnostics):
 
 - **Model Providers** — filter your configured model services, or click
   **Connect a service** to open a searchable catalog of built-in services with
@@ -332,6 +345,28 @@ Web Search, Decision), and **Advanced** (execution limits and diagnostics):
 - **Runtime configuration** — view the current execution environment,
   attached workspaces, and policy snapshot.
 - **Decision settings** — configure decision routes and providers directly from the browser. Switch between remote endpoints (such as TypeSafe Jev or OpenAI-compatible models) and zero-egress local ONNX presets, view decision telemetry, and toggle advisory tool access.
+- **Connectors** — create and edit host connectors (`stdio`, `streamable_http`,
+  `openapi`, `graphql`, and `jsonrpc`) from the browser, including environment
+  variables, connect, request, and close timeouts, idle TTL, session scope, and
+  inline write-only credentials. **Add connector** offers presets for the
+  official AgentInbox MCP plugins (GitHub, Telegram Bot, Feishu/Lark, and
+  Email), generic templates (MCP Stdio, MCP Streamable HTTP, OpenAPI, GraphQL,
+  and JSON-RPC), or a blank connector. Preset fields stay editable before
+  saving, and a preset's default ID is made unique when it is already taken
+  (for example, `github` becomes `github-2`). Each list row shows the transport,
+  enabled state, cached tool and event counts, binding count, and a warning when
+  a referenced credential profile is missing. You can sync one connector or all
+  of them, enable or disable a connector, manage `*` or agent-specific bindings
+  with tool and inbox event scopes, and delete a connector after confirming how
+  many bindings will be removed. See
+  [Connect MCP event sources and tools](connect-mcp-event-sources.md) and
+  [Connect HTTP APIs as agent tools](connect-http-connectors.md) for transport
+  and event semantics.
+- **Credentials** — create write-only credential profiles for API keys and
+  tokens, basic auth, custom HTTP headers, or named fields. The list shows each
+  profile's kind, non-secret metadata, and the connectors that reference it.
+  Secret values are never returned to the browser, and deleting a profile that
+  a connector still uses shows a warning.
 - **Device pairing** — generate short-lived, single-use pairing QR codes and links directly from the Settings page. Scan with the Holon Android client or open in another browser to establish an authenticated session without exposing your long-lived control token.
 - **Tailscale Serve** — inspect status and toggle Tailscale Serve from the browser. When enabled, your Holon instance is securely shared across your private tailnet with automatic HTTPS certificates, requiring no manual firewall or reverse proxy setup.
 
@@ -367,6 +402,13 @@ When viewing an agent or the Dashboard, the right panel shows:
 - **Current work** — active work item, plan status, and todo list.
 - **Token usage** — cumulative and per-turn token consumption.
 - **Active children** — spawned child agents and their status.
+- **Agent connectors** — view the **Connectors** overview card and open the full
+  manager for this agent. The manager shows direct and inherited (`*`)
+  bindings, and lets you edit tool and event scopes, sync a connector, unbind
+  it, add a direct override for an inherited binding, bind a host connector,
+  and preview tool schemas on demand. Inbox subscription diagnostics show the
+  event name, delivery mode, status, gaps, and the last error; a link opens
+  **Settings → Connectors** for host-level management.
 - **Tool latency** — per-tool call count and total duration.
 
 The inspector refreshes while it is open and stops background reads when the

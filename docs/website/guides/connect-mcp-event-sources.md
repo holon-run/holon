@@ -10,6 +10,12 @@ This guide shows how an operator registers an MCP server as a connector
 instance in Holon, binds an agent with scoped access, subscribes to inbound
 events into the agent's inbox, and calls bound tools through the runtime host.
 
+You can also create connectors, start from AgentInbox presets, sync catalogs,
+and manage bindings in the Web GUI under **Settings → Models & Capabilities →
+Connectors** (see [Web GUI Settings](use-web-gui.md#settings)). The CLI steps
+below remain useful for headless or scripted environments and for OAuth
+credential setup.
+
 ## When to use this
 
 Use Holon's built-in MCP host when you want one operator-managed configuration

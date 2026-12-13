@@ -10,6 +10,11 @@ This guide shows how an operator registers an OpenAPI, GraphQL, or JSON-RPC
 service in Holon, syncs its schema, binds operations to an agent, and calls
 them through the runtime host.
 
+You can also create OpenAPI, GraphQL, and JSON-RPC connectors and manage their
+bindings in the Web GUI under **Settings → Models & Capabilities → Connectors**
+(see [Web GUI Settings](use-web-gui.md#settings)). The CLI steps below remain
+useful for headless or scripted environments.
+
 ## When to use this
 
 Use a schema-based HTTP connector when an external API already provides an
