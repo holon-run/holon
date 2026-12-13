@@ -418,13 +418,19 @@ pub struct ClearAgentTimezoneRequest {
     pub authority_class: Option<AuthorityClass>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateAgentRequest {
     pub authority_class: Option<AuthorityClass>,
     pub template: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
+    /// Overrides the template's driver. Without either selection, the agent is native.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_driver: Option<holon_domain::AgentExecutionDriver>,
+    /// Initial harness model ID, valid only when the resolved driver is ACP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_model: Option<String>,
     /// One-time hint for the language of the new agent's first default
     /// bootstrap reply. It only shapes that single runtime-owned bootstrap
     /// instruction: it never becomes an agent preference, and it does not
@@ -626,6 +632,30 @@ pub struct ModelConfigMigrationReport {
     pub runtime_db_path: PathBuf,
     pub config: ModelConfigMigrationStoreReport,
     pub agent_state: ModelConfigMigrationStoreReport,
+}
+
+#[cfg(test)]
+mod create_request_tests {
+    use super::CreateAgentRequest;
+    use serde_json::json;
+
+    #[test]
+    fn create_agent_request_preserves_driver_selection_and_legacy_omission() {
+        let legacy: CreateAgentRequest =
+            serde_json::from_value(json!({"template": "helper"})).unwrap();
+        let encoded = serde_json::to_value(legacy).unwrap();
+        assert!(encoded.get("execution_driver").is_none());
+        assert!(encoded.get("acp_model").is_none());
+
+        let driver = json!({"kind": "acp", "harness_profile": "custom", "role": "reviewer"});
+        let request: CreateAgentRequest = serde_json::from_value(json!({
+            "execution_driver": driver, "acp_model": "model-a"
+        }))
+        .unwrap();
+        let encoded = serde_json::to_value(request).unwrap();
+        assert_eq!(encoded["execution_driver"], driver);
+        assert_eq!(encoded["acp_model"], "model-a");
+    }
 }
 
 #[cfg(test)]

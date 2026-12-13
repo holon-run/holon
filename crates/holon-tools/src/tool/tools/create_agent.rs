@@ -19,6 +19,21 @@ pub struct CreateAgentArgs {
     pub initial_message: Option<String>,
     pub template: Option<String>,
     pub model: Option<AgentModelRequest>,
+    #[serde(default)]
+    pub execution_driver: Option<AgentExecutionDriverInput>,
+}
+
+/// Shared by independent agents and supervised children.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentExecutionDriverInput {
+    pub kind: String,
+    #[serde(default)]
+    pub harness_profile: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 pub fn definition() -> Result<BuiltinToolDefinition> {

@@ -81,13 +81,14 @@ use tracing::warn;
 use tracing_subscriber::EnvFilter;
 
 use holon::cli::{
-    AgentCommands, AgentDetailArg, AgentModelCommands, AgentTriggerCommands, Cli, Commands,
-    ConfigCommands, ConfigModelCommands, ConfigModelProviderCommands, ConfigProviderCommands,
-    ConfigProviderHeaderCommands, ControlCommandAction, DaemonCommands, DeadLetterCommands,
-    DebugCommands, DeletionResolveDecision, DeletionStatusFilter, EventsCommands,
-    MemoryIndexCommands, ModelOperationArg, ModelsDevCommands, QueueCommands,
-    QueueDispositionFilter, ServeAccess, ServeOptions, SkillsCommands, TaskCommands,
-    TemplateCommands, TimerCommands, TimerCreateArgs, WorkItemCommands, WorkspaceCommands,
+    AgentCommands, AgentCreateOptions, AgentDetailArg, AgentDriverArg, AgentModelCommands,
+    AgentTriggerCommands, Cli, Commands, ConfigCommands, ConfigModelCommands,
+    ConfigModelProviderCommands, ConfigProviderCommands, ConfigProviderHeaderCommands,
+    ControlCommandAction, DaemonCommands, DeadLetterCommands, DebugCommands,
+    DeletionResolveDecision, DeletionStatusFilter, EventsCommands, MemoryIndexCommands,
+    ModelOperationArg, ModelsDevCommands, QueueCommands, QueueDispositionFilter, ServeAccess,
+    ServeOptions, SkillsCommands, TaskCommands, TemplateCommands, TimerCommands, TimerCreateArgs,
+    WorkItemCommands, WorkspaceCommands,
 };
 
 // Linux daemons swap in jemalloc so freed pages are purged back to the OS
@@ -2997,6 +2998,51 @@ mod tests {
             assert_eq!(candidates.len(), 1);
             assert_eq!(candidates[0].0, "official");
         });
+    }
+
+    fn parse_agent_create_request(flags: &[&str]) -> Result<http::CreateAgentRequest> {
+        let args = ["holon", "agent", "create", "worker"];
+        let cli = Cli::try_parse_from(args.into_iter().chain(flags.iter().copied()))?;
+        let Commands::Agent {
+            command: Some(AgentCommands::Create { options, .. }),
+        } = cli.command
+        else {
+            panic!("expected agent create command");
+        };
+        agent_create_request(options)
+    }
+
+    #[test]
+    fn agent_create_requires_explicit_acp_driver_for_harness_options() {
+        for flag in ["--harness-profile", "--acp-role", "--acp-model"] {
+            for flags in [
+                vec![flag, "value"],
+                vec!["--driver", "native", flag, "value"],
+            ] {
+                let err = parse_agent_create_request(&flags).unwrap_err();
+                let usage = err.downcast_ref::<clap::Error>().unwrap();
+                assert_eq!(usage.exit_code(), 2);
+                assert!(usage.to_string().contains("--driver acp"));
+            }
+        }
+        assert!(parse_agent_create_request(&["--driver", "unknown"]).is_err());
+    }
+
+    #[test]
+    fn agent_create_preserves_default_and_explicit_driver_selections() {
+        let default = parse_agent_create_request(&["--template", "worker-template"]).unwrap();
+        assert_eq!(default.template.as_deref(), Some("worker-template"));
+        assert!(default.execution_driver.is_none());
+        assert!(default.acp_model.is_none());
+
+        for driver in ["native", "acp"] {
+            let request = parse_agent_create_request(&["--driver", driver]).unwrap();
+            let selection = request.execution_driver.unwrap();
+            assert_eq!(selection.kind.as_str(), driver);
+            assert!(selection.harness_profile.is_none());
+            assert!(selection.role.is_none());
+            assert!(request.acp_model.is_none());
+        }
     }
 
     #[test]
@@ -7427,6 +7473,40 @@ fn read_report_input(report: Option<String>, report_file: Option<PathBuf>) -> Re
         .with_context(|| format!("failed to read completion report {}", path.display()))
 }
 
+fn agent_create_request(options: AgentCreateOptions) -> Result<http::CreateAgentRequest> {
+    use holon::types::{AgentExecutionDriver, AgentExecutionDriverKind};
+
+    if options.driver != Some(AgentDriverArg::Acp)
+        && (options.harness_profile.is_some()
+            || options.acp_role.is_some()
+            || options.acp_model.is_some())
+    {
+        return Err(clap::Error::raw(
+            clap::error::ErrorKind::ArgumentConflict,
+            "--harness-profile, --acp-role and --acp-model require --driver acp",
+        )
+        .into());
+    }
+
+    Ok(http::CreateAgentRequest {
+        authority_class: Some(AuthorityClass::OperatorInstruction),
+        name: None,
+        template: options.template,
+        execution_driver: options.driver.map(|driver| AgentExecutionDriver {
+            kind: match driver {
+                AgentDriverArg::Native => AgentExecutionDriverKind::Native,
+                AgentDriverArg::Acp => AgentExecutionDriverKind::Acp,
+            },
+            harness_profile: options.harness_profile,
+            role: options.acp_role,
+        }),
+        acp_model: options.acp_model,
+        // One-time hint so the new agent's first default reply
+        // follows the creator's locale.
+        initial_response_language: holon::agent_locale::detect_response_language(),
+    })
+}
+
 async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>) -> Result<()> {
     match command {
         None | Some(AgentCommands::List { parent: None }) => {
@@ -7512,18 +7592,11 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
         Some(AgentCommands::Deletions { status, json }) => {
             handle_agent_deletions(config, status, json).await
         }
-        Some(AgentCommands::Create { agent_id, template }) => {
+        Some(AgentCommands::Create { agent_id, options }) => {
             post_control_json(
                 config,
                 &format!("/control/agents/{agent_id}/create"),
-                &http::CreateAgentRequest {
-                    authority_class: Some(AuthorityClass::OperatorInstruction),
-                    name: None,
-                    template,
-                    // One-time hint so the new agent's first default reply
-                    // follows the creator's locale.
-                    initial_response_language: holon::agent_locale::detect_response_language(),
-                },
+                &agent_create_request(options)?,
             )
             .await
         }

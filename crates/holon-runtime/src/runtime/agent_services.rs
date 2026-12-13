@@ -27,6 +27,18 @@ pub struct AgentMessagingService<'a> {
 }
 
 impl RuntimeHandle {
+    pub(crate) async fn template_execution_driver(
+        &self,
+        template: &str,
+    ) -> Result<Option<crate::types::AgentExecutionDriver>> {
+        crate::agent_template::execution_driver_for_template(
+            self.user_home().as_deref(),
+            &self.agent_home(),
+            template,
+        )
+        .await
+    }
+
     pub(crate) async fn list_subagents(
         &self,
         limit: Option<usize>,
@@ -183,13 +195,14 @@ impl AgentInvocationService<'_> {
         &'a self,
         request: InvokeAgentRequest,
     ) -> Pin<Box<dyn Future<Output = Result<AgentInvocationReceipt>> + Send + 'a>> {
-        self.invoke_with_execution_driver(request, None)
+        self.invoke_with_execution_driver(request, None, None)
     }
 
     pub fn invoke_with_execution_driver<'a>(
         &'a self,
         request: InvokeAgentRequest,
         execution_driver: Option<crate::types::AgentExecutionDriver>,
+        acp_model: Option<String>,
     ) -> Pin<Box<dyn Future<Output = Result<AgentInvocationReceipt>> + Send + 'a>> {
         Box::pin(async move {
             let _admission = self.runtime.execution_admission_lease()?;
@@ -307,14 +320,7 @@ impl AgentInvocationService<'_> {
                         Some(driver) => Ok(Some(driver)),
                         None => match template.as_deref() {
                             Some(template) => {
-                                let home = self.runtime.user_home();
-                                let catalog = self.runtime.agent_home();
-                                crate::agent_template::execution_driver_for_template(
-                                    home.as_deref(),
-                                    &catalog,
-                                    template,
-                                )
-                                .await
+                                self.runtime.template_execution_driver(template).await
                             }
                             None => Ok(None),
                         },
@@ -331,6 +337,9 @@ impl AgentInvocationService<'_> {
                         let mut detail =
                             task.detail.clone().unwrap_or_else(|| serde_json::json!({}));
                         detail["execution_driver"] = serde_json::to_value(&driver)?;
+                        if let Some(model) = acp_model {
+                            detail["acp_model"] = serde_json::Value::String(model);
+                        }
                         task.detail = Some(detail);
                     }
                     let mut admitted = match bridge

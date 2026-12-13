@@ -309,6 +309,8 @@ async fn runtime_creation_waits_for_bootstrap_handoff_during_reload() {
         NamedAgentExistingBehavior::Reuse,
         None,
         AgentBootstrapDesiredState {
+            execution_driver: None,
+            acp_model: None,
             template: None,
             catalog_agent_home: None,
             workspace: None,

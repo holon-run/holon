@@ -4,6 +4,12 @@ created it, and a `TaskHandle`. `target` is a strict discriminated union: use
 `template`, `name`, `workspace_mode`, and `model`. `initial_message` is
 required.
 
+For `new_subagent`, optional `target.execution_driver` replaces the template's
+`[execution]` (default: native). Use `{"kind":"native"}` or `{"kind":"acp"}`
+with optional ACP-only `harness_profile`, `role`, and `model` strings. For ACP,
+including via a template, omit the provider `target.model`; use
+`target.execution_driver.model` or `/acp-model`.
+
 For `existing_agent`, the handle waits for the first later durable message from
 that agent, or a runtime-derived final brief strictly bound to this request.
 Explicit messages remain preferred; concurrent waits may observe the same

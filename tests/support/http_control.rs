@@ -242,6 +242,96 @@ pub async fn control_agent_create_forwards_one_time_response_language_hint() -> 
     Ok(())
 }
 
+pub async fn control_agent_create_rejects_invalid_execution_drivers() -> Result<()> {
+    let (host, base, server) = spawn_server().await?;
+    let client = Client::new();
+    for body in [
+        serde_json::json!({"execution_driver": {"kind": "unknown"}}),
+        serde_json::json!({"execution_driver": {"kind": "native", "harness_profile": "custom"}}),
+        serde_json::json!({"execution_driver": {"kind": "native", "role": "reviewer"}}),
+        serde_json::json!({"execution_driver": {"kind": "native"}, "acp_model": "model-a"}),
+        serde_json::json!({"acp_model": "model-a"}),
+    ] {
+        let response = client
+            .post(format!("{base}/api/control/agents/invalid-driver/create"))
+            .json(&body)
+            .send()
+            .await?;
+        let status = response.status();
+        let error: serde_json::Value = response.json().await?;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}: {error}");
+        assert!(error["code"].is_string(), "{error}");
+    }
+    assert!(host
+        .runtime_db()
+        .agent_bootstraps()
+        .latest("invalid-driver")?
+        .is_none());
+    server.abort();
+    Ok(())
+}
+
+pub async fn control_agent_create_forwards_explicit_and_template_acp_settings() -> Result<()> {
+    let host = RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("ok")))?;
+    let template_dir = host
+        .config()
+        .home_dir
+        .join(".agents/agent_templates/acp-helper");
+    std::fs::create_dir_all(&template_dir)?;
+    std::fs::write(template_dir.join("AGENTS.md"), "# ACP helper\n")?;
+    std::fs::write(
+        template_dir.join("template.toml"),
+        r#"schema = "holon.agent_template.v1"
+id = "acp-helper"
+name = "ACP helper"
+[execution]
+driver = "acp"
+harness_profile = "http-fixture"
+role = "reviewer"
+"#,
+    )?;
+    let (base, server) = spawn_server_for_host(host).await?;
+    let client = Client::new();
+    let driver = serde_json::json!({
+        "kind": "acp", "harness_profile": "http-fixture", "role": "reviewer"
+    });
+    for (id, body) in [
+        (
+            "explicit-driver",
+            serde_json::json!({"execution_driver": driver, "acp_model": "model-a"}),
+        ),
+        (
+            "template-driver",
+            serde_json::json!({"template": "acp-helper", "acp_model": "model-a"}),
+        ),
+    ] {
+        let response = client
+            .post(format!("{base}/api/control/agents/{id}/create"))
+            .json(&body)
+            .send()
+            .await?;
+        let status = response.status();
+        let created: serde_json::Value = response.json().await?;
+        assert_eq!(status, reqwest::StatusCode::ACCEPTED, "{created}");
+        assert_creation_bootstrap_ready(&client, &base, &created).await?;
+        let snapshot: serde_json::Value = client
+            .get(format!("{base}/api/agents/{id}/state"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let agent = &snapshot["agent"];
+        assert_eq!(agent["execution_driver"], driver, "{id}");
+        assert_eq!(
+            agent["agent"]["acp_model"]["requested_model"], "model-a",
+            "{id}"
+        );
+    }
+    server.abort();
+    Ok(())
+}
+
 pub async fn control_agent_create_returns_degraded_receipt_and_repairs() -> Result<()> {
     let host = RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("ok")))?;
     let (base, server) = spawn_server_for_host(host.clone()).await?;

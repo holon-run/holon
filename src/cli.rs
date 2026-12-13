@@ -1780,6 +1780,30 @@ pub enum RuntimeDbAuditCheckArg {
     All,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AgentDriverArg {
+    Native,
+    Acp,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentCreateOptions {
+    #[arg(long)]
+    pub template: Option<String>,
+    /// Select the agent's execution driver.
+    #[arg(long, value_enum)]
+    pub driver: Option<AgentDriverArg>,
+    /// ACP harness profile (requires --driver acp).
+    #[arg(long, value_name = "PROFILE")]
+    pub harness_profile: Option<String>,
+    /// Role text for the ACP harness (requires --driver acp).
+    #[arg(long, value_name = "ROLE")]
+    pub acp_role: Option<String>,
+    /// Model for the ACP harness (requires --driver acp).
+    #[arg(long, value_name = "MODEL")]
+    pub acp_model: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum AgentCommands {
     List {
@@ -1800,8 +1824,8 @@ pub enum AgentCommands {
     },
     Create {
         agent_id: String,
-        #[arg(long)]
-        template: Option<String>,
+        #[command(flatten)]
+        options: AgentCreateOptions,
     },
     /// Rename an active agent's display name (the agent id is permanent)
     #[command(name = "rename")]

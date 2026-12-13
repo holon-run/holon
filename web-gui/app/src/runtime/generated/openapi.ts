@@ -7621,9 +7621,39 @@ export interface components {
             }[];
             visibility_scope_id: string;
         };
-        /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
+        /** CreateAgentRequest */
         CreateAgentRequest: {
-            [key: string]: unknown;
+            /** @description Initial harness model ID, valid only when the resolved driver is ACP. */
+            acp_model?: string | null;
+            /** @enum {string|null} */
+            authority_class?: "operator_instruction" | "runtime_instruction" | "integration_signal" | "external_evidence" | null;
+            /** @description Overrides the template's driver. Without either selection, the agent is native. */
+            execution_driver?: {
+                /** @description ACP harness profile name; falls back to the runtime default profile. */
+                harness_profile?: string | null;
+                /**
+                 * @description Which execution engine owns an agent's inner turn loop.
+                 *
+                 *      `native` keeps Holon's own provider turn. `acp` hands the inner loop to an
+                 *      external ACP harness process that the runtime supervises.
+                 * @default native
+                 * @enum {string}
+                 */
+                kind: "native" | "acp";
+                /** @description Role text delivered through the negotiated persona channel. */
+                role?: string | null;
+            } | null;
+            /**
+             * @description One-time hint for the language of the new agent's first default
+             *      bootstrap reply. It only shapes that single runtime-owned bootstrap
+             *      instruction: it never becomes an agent preference, and it does not
+             *      affect later turns, existing agents, or explicit initial messages.
+             * @default null
+             */
+            initial_response_language: string | null;
+            /** @default null */
+            name: string | null;
+            template?: string | null;
         };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         CreateCommandTaskRequest: {

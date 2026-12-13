@@ -1549,7 +1549,7 @@
       "stability": "stable"
     },
     {
-      "description": "Create an independent, persistent, self-owned agent identity. `agent_id` is required and must be stable. `name`, `template`, `initial_message`, and `model` are optional. The initial message is bootstrap input only: it is delivered only when a new identity is created, does not create a result-bearing task, and is never sent by a duplicate create. Caller provenance, authority, lineage, supervision, durability, and lifecycle attachment are bound by the runtime and are not request fields.\n",
+      "description": "Create an independent, persistent, self-owned agent identity. `agent_id` is required and must be stable. `name`, `template`, `initial_message`, and `model` are optional. The initial message is bootstrap input only: it is delivered only when a new identity is created, does not create a result-bearing task, and is never sent by a duplicate create. Caller provenance, authority, lineage, supervision, durability, and lifecycle attachment are bound by the runtime and are not request fields.\n\nOptional `execution_driver` overrides the template's `[execution]` (default: native).\nUse `{\"kind\":\"native\"}` or `{\"kind\":\"acp\",\"harness_profile\":\"antigravity\",\"role\":\"reviewer\",\"model\":\"harness-model-x\"}`.\nOnly `kind` is required. The other driver fields are ACP-only. For ACP, including\nvia a template, omit the top-level provider `model`; use `execution_driver.model`\nor `/acp-model`. Duplicate creation does not change the driver or model.\n",
       "family": "agent_creation",
       "freeform_grammar": null,
       "input_schema": {
@@ -1557,6 +1557,44 @@
         "properties": {
           "agent_id": {
             "type": "string"
+          },
+          "execution_driver": {
+            "additionalProperties": false,
+            "default": null,
+            "description": "Shared by independent agents and supervised children.",
+            "properties": {
+              "harness_profile": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "type": "string"
+              },
+              "model": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "role": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "initial_message": {
             "type": [
@@ -2228,7 +2266,7 @@
       "stability": "stable"
     },
     {
-      "description": "Invoke an agent asynchronously and return its `agent_id`, whether this request\ncreated it, and a `TaskHandle`. `target` is a strict discriminated union: use\n`kind=existing_agent` with `agent_id` and optional `reply_timeout_ms`, or `kind=new_subagent` with optional\n`template`, `name`, `workspace_mode`, and `model`. `initial_message` is\nrequired.\n\nFor `existing_agent`, the handle waits for the first later durable message from\nthat agent, or a runtime-derived final brief strictly bound to this request.\nExplicit messages remain preferred; concurrent waits may observe the same\nexplicit message. Neither channel proves business completion. The target is\nnever reconfigured or reparented. `target.reply_timeout_ms` defaults to 1800000\n(30 minutes); 0 means unlimited. The deadline survives restart. Expiry fails\nonly the wait with `reply_timeout`, without stopping the agent or resending work.\n\nFor `new_subagent`, the handle remains a result-bearing supervised child task.\nCaller provenance and authority are bound by the current runtime context and\ncannot be supplied in the request.\n`target.name` is an optional display label. Use a short, descriptive name\nfor a child that will be reused, such as `PR #5160 · wait-fence`. After\ntrimming, the name must contain 1–64 characters and no control characters.\nOmitting it keeps the generated `agent_id` as the display fallback.\n\nA newly invoked reusable subagent is retained after its invocation completes.\nThe current supervising parent owns cleanup: reuse it while needed, then call\n`DeleteAgent` with the current identity incarnation. Creation requires no TTL.\n",
+      "description": "Invoke an agent asynchronously and return its `agent_id`, whether this request\ncreated it, and a `TaskHandle`. `target` is a strict discriminated union: use\n`kind=existing_agent` with `agent_id` and optional `reply_timeout_ms`, or `kind=new_subagent` with optional\n`template`, `name`, `workspace_mode`, and `model`. `initial_message` is\nrequired.\n\nFor `new_subagent`, optional `target.execution_driver` replaces the template's\n`[execution]` (default: native). Use `{\"kind\":\"native\"}` or `{\"kind\":\"acp\"}`\nwith optional ACP-only `harness_profile`, `role`, and `model` strings. For ACP,\nincluding via a template, omit the provider `target.model`; use\n`target.execution_driver.model` or `/acp-model`.\n\nFor `existing_agent`, the handle waits for the first later durable message from\nthat agent, or a runtime-derived final brief strictly bound to this request.\nExplicit messages remain preferred; concurrent waits may observe the same\nexplicit message. Neither channel proves business completion. The target is\nnever reconfigured or reparented. `target.reply_timeout_ms` defaults to 1800000\n(30 minutes); 0 means unlimited. The deadline survives restart. Expiry fails\nonly the wait with `reply_timeout`, without stopping the agent or resending work.\n\nFor `new_subagent`, the handle remains a result-bearing supervised child task.\nCaller provenance and authority are bound by the current runtime context and\ncannot be supplied in the request.\n`target.name` is an optional display label. Use a short, descriptive name\nfor a child that will be reused, such as `PR #5160 · wait-fence`. After\ntrimming, the name must contain 1–64 characters and no control characters.\nOmitting it keeps the generated `agent_id` as the display fallback.\n\nA newly invoked reusable subagent is retained after its invocation completes.\nThe current supervising parent owns cleanup: reuse it while needed, then call\n`DeleteAgent` with the current identity incarnation. Creation requires no TTL.\n",
       "family": "agent_creation",
       "freeform_grammar": null,
       "input_schema": {
@@ -2269,6 +2307,7 @@
                 "additionalProperties": false,
                 "properties": {
                   "execution_driver": {
+                    "additionalProperties": false,
                     "default": null,
                     "description": "Selects the child's inner turn loop. Absent keeps the native driver.",
                     "properties": {
@@ -2281,6 +2320,13 @@
                       },
                       "kind": {
                         "type": "string"
+                      },
+                      "model": {
+                        "default": null,
+                        "type": [
+                          "string",
+                          "null"
+                        ]
                       },
                       "role": {
                         "default": null,

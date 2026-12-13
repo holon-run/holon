@@ -849,6 +849,8 @@ mod tests {
         sender
             .agent_creation_service()
             .create(CreateAgentRequest {
+                execution_driver: None,
+                acp_model: None,
                 agent_id: "reply-peer".into(),
                 name: None,
                 template: None,

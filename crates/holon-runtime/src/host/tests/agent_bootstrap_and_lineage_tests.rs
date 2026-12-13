@@ -956,6 +956,8 @@ async fn default_bootstrap_message_follows_the_creation_time_language_hint() {
         Some("Language Hint Agent"),
         AgentBootstrapExecution::Inline,
         Some("zh-CN"),
+        None,
+        None,
     )
     .await
     .unwrap();
@@ -992,6 +994,8 @@ async fn unmapped_creation_time_language_hint_keeps_the_default_guidance() {
         Some("Language Hint Invalid"),
         AgentBootstrapExecution::Inline,
         Some("not a language tag"),
+        None,
+        None,
     )
     .await
     .unwrap();
@@ -1023,6 +1027,8 @@ async fn creation_time_language_hint_stays_bootstrap_local() {
         Some("Language Hint Guard"),
         AgentBootstrapExecution::Inline,
         Some("zh-CN"),
+        None,
+        None,
     )
     .await
     .unwrap();
@@ -1061,6 +1067,8 @@ async fn response_language_hint_survives_bootstrap_repair() {
         Some("Language Hint Repair"),
         AgentBootstrapExecution::Inline,
         Some("zh-CN"),
+        None,
+        None,
     )
     .await
     .unwrap();
@@ -1513,6 +1521,8 @@ async fn create_reincarnates_deleted_temporary_child_without_old_supervision() {
     let parent = host.default_runtime().await.unwrap();
     let child = retained_cleanup_fixture(&host, "tmp_child_reincarnation");
     let request = || CreateAgentRequest {
+        execution_driver: None,
+        acp_model: None,
         agent_id: child.agent_id.clone(),
         name: None,
         template: None,

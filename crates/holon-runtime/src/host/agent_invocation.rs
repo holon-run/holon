@@ -94,7 +94,18 @@ impl RuntimeHost {
                 .inherit_from_parent_state(&parent_state)
                 .await?;
             if let Some(driver) = execution_driver_from_task_detail(task) {
+                let acp = !driver.is_native();
                 child_runtime.apply_execution_driver(driver).await?;
+                if let Some(model) = task
+                    .detail
+                    .as_ref()
+                    .filter(|_| acp)
+                    .and_then(|d| d["acp_model"].as_str())
+                {
+                    self.runtime_db()
+                        .set_acp_model_request(child_identity.clone(), Some(model.to_owned()))
+                        .await?;
+                }
             }
             apply_spawn_model_resolution(&child_runtime, &model_resolution).await?;
             let child_turn_baseline = child_runtime.agent_state().await?.turn_index;
@@ -360,6 +371,8 @@ impl RuntimeHost {
         let lineage_parent_agent_id = parent_state.id.clone();
         let default_initial_message = initial_message.is_none();
         let desired = AgentBootstrapDesiredState {
+            execution_driver: None,
+            acp_model: None,
             template,
             catalog_agent_home: Some(parent_agent_home),
             workspace: Some(AgentBootstrapWorkspaceState {

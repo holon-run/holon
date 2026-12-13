@@ -35,14 +35,7 @@ pub enum InvokeAgentToolTarget {
 }
 
 /// Execution-driver selection for a newly created subagent.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct InvokeAgentExecutionDriver {
-    pub kind: String,
-    #[serde(default)]
-    pub harness_profile: Option<String>,
-    #[serde(default)]
-    pub role: Option<String>,
-}
+pub type InvokeAgentExecutionDriver = super::create_agent::AgentExecutionDriverInput;
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

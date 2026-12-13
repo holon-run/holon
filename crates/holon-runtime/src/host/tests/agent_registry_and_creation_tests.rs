@@ -1848,6 +1848,8 @@ async fn apply_template_bootstrap_accepts_legacy_default_provenance_for_blank_de
     let bootstrap = AgentBootstrapRecord::new(
         agent_id,
         AgentBootstrapDesiredState {
+            execution_driver: None,
+            acp_model: None,
             template: None,
             catalog_agent_home: None,
             workspace: None,
@@ -2170,6 +2172,8 @@ async fn agent_face_create_reincarnates_fully_deleted_agent_id() {
     let created = parent
         .agent_creation_service()
         .create(CreateAgentRequest {
+            execution_driver: None,
+            acp_model: None,
             agent_id: "reborn-tool".into(),
             name: Some("First Incarnation".into()),
             template: None,
@@ -2218,6 +2222,8 @@ async fn agent_face_create_reincarnates_fully_deleted_agent_id() {
     let pending_error = parent
         .agent_creation_service()
         .create(CreateAgentRequest {
+            execution_driver: None,
+            acp_model: None,
             agent_id: "reborn-pending".into(),
             name: None,
             template: None,
@@ -2238,6 +2244,8 @@ async fn agent_face_create_reincarnates_fully_deleted_agent_id() {
     let recreated = parent
         .agent_creation_service()
         .create(CreateAgentRequest {
+            execution_driver: None,
+            acp_model: None,
             agent_id: "reborn-tool".into(),
             name: Some("Second Incarnation".into()),
             template: None,

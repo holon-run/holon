@@ -412,6 +412,8 @@ async fn agent_message_wait_returns_request_bound_final_without_explicit_reply()
     parent
         .agent_creation_service()
         .create(CreateAgentRequest {
+            execution_driver: None,
+            acp_model: None,
             agent_id: "brief-reply-peer".into(),
             name: None,
             template: None,

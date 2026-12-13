@@ -192,7 +192,25 @@ impl RuntimeHost {
                 let runtime = self
                     .activate_agent(agent_id, RuntimeActivationReason::AgentLifecycle)
                     .await?;
-                runtime.wait_for_bootstrap().await
+                runtime.wait_for_bootstrap().await?;
+                let driver = self
+                    .bootstrap_execution_driver(agent_id, &bootstrap.desired)
+                    .await?;
+                if let Some(driver) = driver.filter(|driver| !driver.is_native()) {
+                    runtime.apply_execution_driver(driver).await?;
+                    if let Some(model) = bootstrap
+                        .desired
+                        .acp_model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.runtime_db()
+                            .set_acp_model_request(identity.clone(), Some(model.to_owned()))
+                            .await?;
+                    }
+                }
+                Ok(())
             }
             .await;
             self.record_agent_bootstrap_result(
@@ -358,6 +376,24 @@ impl RuntimeHost {
                 .await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn bootstrap_execution_driver(
+        &self,
+        agent_id: &str,
+        desired: &AgentBootstrapDesiredState,
+    ) -> Result<Option<crate::types::AgentExecutionDriver>> {
+        if let Some(driver) = &desired.execution_driver {
+            return Ok(Some(driver.clone()));
+        }
+        let Some(template) = desired.template.as_deref() else {
+            return Ok(None);
+        };
+        let config = self.config();
+        let home = config.user_home_dir.as_deref().unwrap_or(&config.home_dir);
+        let agent_home = self.agent_data_dir(agent_id);
+        let catalog = desired.catalog_agent_home.as_deref().unwrap_or(&agent_home);
+        crate::agent_template::execution_driver_for_template(Some(home), catalog, template).await
     }
 
     async fn apply_agent_workspace_bootstrap(

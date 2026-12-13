@@ -24,7 +24,7 @@ pub(crate) async fn execute(
     reject_legacy_agent_invocation_input(input)?;
     let args: InvokeAgentArgs = parse_tool_args(NAME, input)?;
     let initial_message = validate_non_empty(args.initial_message, NAME, "initial_message")?;
-    let (target, execution_driver) = match args.target {
+    let (target, execution_driver, acp_model) = match args.target {
         InvokeAgentToolTarget::ExistingAgent {
             agent_id,
             reply_timeout_ms,
@@ -47,6 +47,7 @@ pub(crate) async fn execute(
                     reply_timeout_ms,
                 },
                 None,
+                None,
             )
         }
         InvokeAgentToolTarget::NewSubagent {
@@ -57,16 +58,24 @@ pub(crate) async fn execute(
             execution_driver,
         } => {
             let name = validate_new_subagent_name(name)?;
+            let template = normalize_optional_non_empty(template);
+            let (driver, acp_model) = super::create_agent::creation_driver(
+                runtime,
+                NAME,
+                template.as_deref(),
+                execution_driver,
+                model.is_some(),
+            )
+            .await?;
             (
                 InvokeAgentTarget::NewSubagent {
-                    template: normalize_optional_non_empty(template),
+                    template,
                     name,
                     workspace_mode,
                     model_resolution: Some(runtime.resolve_agent_model_request(NAME, model).await?),
                 },
-                execution_driver
-                    .map(execution_driver_from_tool)
-                    .transpose()?,
+                driver,
+                acp_model,
             )
         }
     };
@@ -79,6 +88,7 @@ pub(crate) async fn execute(
                 authority_class: authority_class.clone(),
             },
             execution_driver,
+            acp_model,
         )
         .await
         .map_err(map_invocation_error)?;
@@ -88,27 +98,6 @@ pub(crate) async fn execute(
         result.agent_id, result.task_handle.task_id
     ));
     Ok(success_from_value(NAME, value))
-}
-
-fn execution_driver_from_tool(
-    driver: InvokeAgentExecutionDriver,
-) -> Result<crate::types::AgentExecutionDriver> {
-    let kind = crate::types::AgentExecutionDriverKind::from_id(&driver.kind).ok_or_else(|| {
-        invalid_tool_input(
-            NAME,
-            format!(
-                "InvokeAgent execution driver `{}` is not supported",
-                driver.kind
-            ),
-            serde_json::json!({ "field": "target.execution_driver.kind" }),
-            "use kind=native or kind=acp",
-        )
-    })?;
-    Ok(crate::types::AgentExecutionDriver {
-        kind,
-        harness_profile: normalize_optional_non_empty(driver.harness_profile),
-        role: normalize_optional_non_empty(driver.role),
-    })
 }
 
 /// Normalizes an optional `new_subagent` name: blank input is treated as

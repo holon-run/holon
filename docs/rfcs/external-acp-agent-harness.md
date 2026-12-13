@@ -121,7 +121,18 @@ The harness is reached exclusively through existing runtime operations. A new
 
 Driver selection is configuration, not protocol. An agent template or runtime
 profile selects `driver = acp` and a harness profile name; callers never address
-a session or a process directly.
+a session or a process directly. On creation an explicit driver replaces the
+template's `[execution]` binding; absent both, the driver is `native`. The
+runtime applies this choice and any ACP model request before the first
+message. Repeating `CreateAgent` does not reconfigure a live identity.
+
+`CreateAgent` and `InvokeAgent` (`target.kind = new_subagent`) accept
+`execution_driver: { kind: "acp", harness_profile?, role?, model? }` or
+`{ kind: "native" }`. The separate provider `model` object is native-only,
+including when a template selects ACP. HTTP agent creation uses the same
+driver selection with the harness model in a sibling `acp_model` field.
+For example: `holon agent create helper --driver acp --harness-profile
+antigravity --acp-model harness-model-x`.
 
 ## 2. Object And Lifecycle Mapping
 

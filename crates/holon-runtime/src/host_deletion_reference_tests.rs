@@ -387,6 +387,8 @@ mod deletion_reference_tests {
                     let bootstrap = crate::types::AgentBootstrapRecord::new(
                         SOURCE_CHILD,
                         crate::types::AgentBootstrapDesiredState {
+                            execution_driver: None,
+                            acp_model: None,
                             template: None,
                             catalog_agent_home: None,
                             workspace: None,

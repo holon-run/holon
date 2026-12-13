@@ -1097,6 +1097,8 @@ impl LocalClient {
                 authority_class: Some(AuthorityClass::OperatorInstruction),
                 name: None,
                 template,
+                execution_driver: None,
+                acp_model: None,
                 initial_response_language: None,
             },
         )

@@ -14167,8 +14167,83 @@
         "type": "object"
       },
       "CreateAgentRequest": {
-        "additionalProperties": true,
-        "description": "Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize.",
+        "additionalProperties": false,
+        "properties": {
+          "acp_model": {
+            "description": "Initial harness model ID, valid only when the resolved driver is ACP.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "authority_class": {
+            "enum": [
+              "operator_instruction",
+              "runtime_instruction",
+              "integration_signal",
+              "external_evidence",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "execution_driver": {
+            "description": "Overrides the template's driver. Without either selection, the agent is native.",
+            "properties": {
+              "harness_profile": {
+                "description": "ACP harness profile name; falls back to the runtime default profile.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "default": "native",
+                "description": "Which execution engine owns an agent's inner turn loop.\n\n `native` keeps Holon's own provider turn. `acp` hands the inner loop to an\n external ACP harness process that the runtime supervises.",
+                "enum": [
+                  "native",
+                  "acp"
+                ],
+                "type": "string"
+              },
+              "role": {
+                "description": "Role text delivered through the negotiated persona channel.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "initial_response_language": {
+            "default": null,
+            "description": "One-time hint for the language of the new agent's first default\n bootstrap reply. It only shapes that single runtime-owned bootstrap\n instruction: it never becomes an agent preference, and it does not\n affect later turns, existing agents, or explicit initial messages.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "template": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "CreateAgentRequest",
         "type": "object"
       },
       "CreateCommandTaskRequest": {

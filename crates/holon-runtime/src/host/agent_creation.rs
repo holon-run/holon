@@ -91,6 +91,8 @@ impl RuntimeHost {
         template: Option<&str>,
     ) -> Result<AgentIdentityRecord> {
         let desired = AgentBootstrapDesiredState {
+            execution_driver: None,
+            acp_model: None,
             template: template.map(ToString::to_string),
             catalog_agent_home: None,
             workspace: None,
@@ -147,6 +149,8 @@ impl RuntimeHost {
         default_initial_message: bool,
     ) -> Result<AgentCreateResult> {
         let desired = AgentBootstrapDesiredState {
+            execution_driver: None,
+            acp_model: None,
             template: template.map(ToString::to_string),
             catalog_agent_home: catalog_agent_home.map(Path::to_path_buf),
             workspace: None,
@@ -173,6 +177,7 @@ impl RuntimeHost {
     /// as runtime-owned bootstrap metadata so a background bootstrap or a
     /// repair retry reproduces the same instruction. It never becomes an
     /// agent preference, identity field, or communication guidance.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_public_named_agent_for_user(
         &self,
         agent_id: &str,
@@ -180,8 +185,12 @@ impl RuntimeHost {
         requested_name: Option<&str>,
         execution: AgentBootstrapExecution,
         initial_response_language: Option<&str>,
+        execution_driver: Option<crate::types::AgentExecutionDriver>,
+        acp_model: Option<String>,
     ) -> Result<AgentCreateResult> {
         let desired = AgentBootstrapDesiredState {
+            execution_driver,
+            acp_model,
             template: template.map(ToString::to_string),
             catalog_agent_home: None,
             workspace: None,
@@ -209,6 +218,28 @@ impl RuntimeHost {
         desired: AgentBootstrapDesiredState,
         execution: AgentBootstrapExecution,
     ) -> Result<AgentCreateResult> {
+        // A model-only HTTP request needs the template binding before admission.
+        // Otherwise keep template failures in the repairable bootstrap step.
+        let mut desired = desired;
+        if desired.acp_model.is_some() && desired.execution_driver.is_none() {
+            desired.execution_driver = self.bootstrap_execution_driver(agent_id, &desired).await?;
+        }
+        if desired
+            .execution_driver
+            .as_ref()
+            .is_none_or(|driver| driver.is_native())
+            && (desired.acp_model.is_some()
+                || desired.execution_driver.as_ref().is_some_and(|driver| {
+                    driver.harness_profile.is_some() || driver.role.is_some()
+                }))
+        {
+            return Err(ToolError::new(
+                "invalid_execution_driver",
+                "acp_model, harness_profile and role require an ACP execution driver",
+            )
+            .with_domain(crate::runtime_error::RuntimeErrorDomain::Validation)
+            .into());
+        }
         // Default initialization needs a usable model provider.
         let desired = if desired.default_initial_message && !self.config().default_provider_ready()
         {
@@ -439,6 +470,8 @@ impl RuntimeHost {
         // drops the intent when no model provider is ready yet.
         let default_initial_message = initial_message.is_none();
         let desired = AgentBootstrapDesiredState {
+            execution_driver: request.execution_driver,
+            acp_model: request.acp_model,
             template: request.template,
             catalog_agent_home,
             workspace,

@@ -30,6 +30,37 @@
     ],
     "flags": [
       {
+        "long": "acp-model",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "acp-role",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "driver",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "native",
+          "acp"
+        ],
+        "required": false
+      },
+      {
+        "long": "harness-profile",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "template",
         "short": null,
         "default_value": null,
