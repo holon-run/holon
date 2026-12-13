@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   Compass,
@@ -6,7 +6,9 @@ import {
   Globe,
   Image as ImageIcon,
   KeyRound,
+  Plug,
   QrCode,
+  Shield,
   SlidersHorizontal,
   type LucideIcon,
 } from "lucide-react";
@@ -14,14 +16,18 @@ import { useTranslation } from "react-i18next";
 
 import { rememberModel } from "../../lib/model-preferences";
 import { isBuiltinProviderId, providerIsConnected } from "../../lib/model-presentation";
+import { createRuntimeClient } from "../../runtime/client";
 import type {
+  AgentSummary,
   CodexDeviceLoginState,
+  ConnectorSummary,
   CredentialMutationResult,
   CredentialStoreState,
   RuntimeConfigState,
   RuntimeConnection,
   RuntimeLocalOnnxPresetStatus,
   RuntimeModelCatalog,
+  SetCredentialOptions,
 } from "../../runtime/types";
 import { SetupStatusCard, setupIsReady } from "../onboarding/SetupStatusCard";
 import {
@@ -51,6 +57,8 @@ import {
 import { readSettingsTab, rememberSettingsTab, type SettingsTabKey } from "./settings-preferences";
 import { AccessSettingsSection } from "./sections/AccessSettingsSection";
 import { AdvancedSettingsSection } from "./sections/AdvancedSettingsSection";
+import { ConnectorsSettingsSection } from "./sections/ConnectorsSettingsSection";
+import { CredentialsSettingsSection } from "./sections/CredentialsSettingsSection";
 import { DecisionSettingsSection } from "./sections/DecisionSettingsSection";
 import { GeneralSettingsSection } from "./sections/GeneralSettingsSection";
 import { LanguageModelSettingsSection } from "./sections/LanguageModelSettingsSection";
@@ -80,8 +88,14 @@ interface SettingsPageProps {
   credentialStore: CredentialStoreState;
   credentialStoreLoading: boolean;
   onRefreshCredentialStore: () => Promise<void>;
-  onSetCredential: (profile: string, kind: string, material: string) => Promise<CredentialMutationResult | undefined>;
+  onSetCredential: (
+    profile: string,
+    kind: string,
+    material: string,
+    options?: SetCredentialOptions,
+  ) => Promise<CredentialMutationResult | undefined>;
   onDeleteCredential: (profile: string) => Promise<void>;
+  agents?: AgentSummary[];
   codexDeviceLogin: CodexDeviceLoginState;
   onStartCodexDeviceLogin: (providerId?: string) => Promise<void>;
   onClearCodexDeviceLogin: () => void;
@@ -104,6 +118,8 @@ const settingsNavItems: SettingsNavItem[] = [
   { key: "vision", labelKey: "settings.tabVision", descriptionKey: "settings.tabVisionDesc", icon: ImageIcon, group: "capabilities" },
   { key: "search", labelKey: "settings.tabSearch", descriptionKey: "settings.tabSearchDesc", icon: Globe, group: "capabilities" },
   { key: "decision", labelKey: "settings.tabDecision", descriptionKey: "settings.tabDecisionDesc", icon: Compass, group: "capabilities" },
+  { key: "connectors", labelKey: "settings.tabConnectors", descriptionKey: "settings.tabConnectorsDesc", icon: Plug, group: "capabilities" },
+  { key: "credentials", labelKey: "settings.tabCredentials", descriptionKey: "settings.tabCredentialsDesc", icon: Shield, group: "capabilities" },
   { key: "advanced", labelKey: "settings.tabAdvanced", descriptionKey: "settings.tabAdvancedDesc", icon: Activity, group: "advanced" },
 ];
 
@@ -134,6 +150,7 @@ export function SettingsPage({
   onRefreshCredentialStore,
   onSetCredential,
   onDeleteCredential,
+  agents = [],
   codexDeviceLogin,
   onStartCodexDeviceLogin,
   onClearCodexDeviceLogin,
@@ -195,6 +212,29 @@ export function SettingsPage({
   const [credentialMessages, setCredentialMessages] = useState<Record<string, string>>({});
   const [searchCredentialMessages, setSearchCredentialMessages] = useState<Record<string, string>>({});
   const [deviceLoginProviderId, setDeviceLoginProviderId] = useState<string | null>(null);
+  const [connectors, setConnectors] = useState<ConnectorSummary[]>([]);
+  const [connectorsLoading, setConnectorsLoading] = useState(false);
+  const [connectorsError, setConnectorsError] = useState<string | undefined>();
+  const [connectorsLoaded, setConnectorsLoaded] = useState(false);
+
+  const refreshConnectors = useCallback(async () => {
+    setConnectorsLoading(true);
+    setConnectorsError(undefined);
+    try {
+      const client = createRuntimeClient(connection);
+      const list = await client.listConnectors();
+      setConnectors(list);
+      setConnectorsLoaded(true);
+    } catch (error) {
+      setConnectorsError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setConnectorsLoading(false);
+    }
+  }, [connection]);
+
+  useEffect(() => {
+    void refreshConnectors();
+  }, [refreshConnectors]);
 
   const [activeTab, updateActiveTab] = useState<SettingsTabKey>(() => readSettingsTab(window.location.search));
 
@@ -807,6 +847,12 @@ export function SettingsPage({
         </span>
       );
     }
+    if (key === "connectors" && connectorsLoaded) {
+      return <span className="settings-nav-badge">{connectors.length}</span>;
+    }
+    if (key === "credentials" && credentialStore.profiles.length > 0) {
+      return <span className="settings-nav-badge">{credentialStore.profiles.length}</span>;
+    }
     return null;
   }
 
@@ -1075,6 +1121,31 @@ export function SettingsPage({
                 onUpdateRuntimeConfig={onUpdateRuntimeConfig}
                 onDownloadLocalOnnxPreset={onDownloadLocalOnnxPreset}
                 onCancelLocalOnnxPreset={onCancelLocalOnnxPreset}
+              />
+            ) : null}
+
+            {activeTab === "connectors" ? (
+              <ConnectorsSettingsSection
+                connection={connection}
+                connectors={connectors}
+                connectorsLoading={connectorsLoading}
+                connectorsError={connectorsError}
+                credentialStore={credentialStore}
+                agents={agents}
+                onRefreshConnectors={refreshConnectors}
+                onSetCredential={onSetCredential}
+                onOpenCredentials={() => setActiveTab("credentials")}
+              />
+            ) : null}
+
+            {activeTab === "credentials" ? (
+              <CredentialsSettingsSection
+                credentialStore={credentialStore}
+                credentialStoreLoading={credentialStoreLoading}
+                connectors={connectors}
+                onRefreshCredentialStore={onRefreshCredentialStore}
+                onSetCredential={onSetCredential}
+                onDeleteCredential={onDeleteCredential}
               />
             ) : null}
 

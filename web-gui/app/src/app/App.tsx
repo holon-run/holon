@@ -1627,6 +1627,7 @@ export function App() {
             onRefreshCredentialStore={refreshCredentialStore}
             onSetCredential={setCredential}
             onDeleteCredential={deleteCredential}
+            agents={bootstrap.agents}
             codexDeviceLogin={codexDeviceLogin}
             onStartCodexDeviceLogin={startCodexDeviceLogin}
             onClearCodexDeviceLogin={clearCodexDeviceLogin}

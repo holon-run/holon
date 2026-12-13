@@ -1,0 +1,462 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { KeyRound, Link2, Pencil, Plug, Plus, RefreshCw, ShieldAlert, Trash2, X } from "lucide-react";
+import { useTranslation } from "react-i18next";
+
+import { Badge } from "../../../components/ui/Badge";
+import { Button } from "../../../components/ui/Button";
+import { Card } from "../../../components/ui/Card";
+import { EmptyState } from "../../../components/ui/EmptyState";
+import { createRuntimeClient } from "../../../runtime/client";
+import type {
+  AgentSummary,
+  ConnectorBindingUpsertInput,
+  ConnectorDefinitionConfig,
+  ConnectorDetail,
+  ConnectorSummary,
+  CredentialMutationResult,
+  CredentialStoreState,
+  RuntimeConnection,
+  SetCredentialOptions,
+} from "../../../runtime/types";
+import { ConnectorBindingsModal } from "./ConnectorBindingsModal";
+import { ConnectorEditorModal } from "./ConnectorEditorModal";
+import {
+  draftFromConnectorDefinition,
+  emptyConnectorDraft,
+  type ConnectorFormDraft,
+  type CredentialFormDraft,
+} from "./connector-form-helpers";
+
+interface ConnectorsSettingsSectionProps {
+  connection: RuntimeConnection;
+  agents: AgentSummary[];
+  credentialStore: CredentialStoreState;
+  connectors: ConnectorSummary[];
+  connectorsLoading: boolean;
+  connectorsError?: string;
+  onRefreshConnectors: () => Promise<void>;
+  onSetCredential: (
+    profile: string,
+    kind: string,
+    material: string,
+    options?: SetCredentialOptions,
+  ) => Promise<CredentialMutationResult | undefined>;
+  onOpenCredentials: () => void;
+  /** Optional custom launcher for Add Connector (used by Phase 3 preset picker). */
+  renderAddLauncher?: (openEditor: (draft: ConnectorFormDraft, credDraft?: CredentialFormDraft) => void) => React.ReactNode;
+}
+
+export function ConnectorsSettingsSection({
+  connection,
+  agents,
+  credentialStore,
+  connectors,
+  connectorsLoading,
+  connectorsError,
+  onRefreshConnectors,
+  onSetCredential,
+  onOpenCredentials,
+  renderAddLauncher,
+}: ConnectorsSettingsSectionProps) {
+  const { t } = useTranslation();
+  const client = useMemo(() => createRuntimeClient(connection), [connection]);
+
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [syncingAll, setSyncingAll] = useState(false);
+  const [actionError, setActionError] = useState<string | undefined>();
+  const [statusMessage, setStatusMessage] = useState<string | undefined>();
+  const [recentlySavedId, setRecentlySavedId] = useState<string | null>(null);
+
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editorMode, setEditorMode] = useState<"create" | "edit">("create");
+  const [editorDraft, setEditorDraft] = useState<ConnectorFormDraft>(() => emptyConnectorDraft());
+  const [editorCredDraft, setEditorCredDraft] = useState<CredentialFormDraft | undefined>();
+  const [editorSaving, setEditorSaving] = useState(false);
+
+  const [bindingsOpen, setBindingsOpen] = useState(false);
+  const [bindingsDetail, setBindingsDetail] = useState<ConnectorDetail | null>(null);
+  const [bindingsSaving, setBindingsSaving] = useState(false);
+
+  const [deleteTarget, setDeleteTarget] = useState<ConnectorSummary | null>(null);
+
+  const configuredProfiles = useMemo(
+    () => new Set(credentialStore.profiles.filter((p) => p.configured).map((p) => p.profile)),
+    [credentialStore.profiles],
+  );
+
+  useEffect(() => {
+    void onRefreshConnectors();
+  }, [onRefreshConnectors]);
+
+  const openCreateEditor = useCallback((draft?: ConnectorFormDraft, credDraft?: CredentialFormDraft) => {
+    setEditorMode("create");
+    setEditorDraft(draft ?? emptyConnectorDraft());
+    setEditorCredDraft(credDraft);
+    setEditorOpen(true);
+  }, []);
+
+  async function openEditEditor(connectorId: string) {
+    setBusyId(connectorId);
+    setActionError(undefined);
+    try {
+      const detail = await client.getConnector(connectorId);
+      setEditorMode("edit");
+      setEditorDraft(draftFromConnectorDefinition(connectorId, detail.definition));
+      setEditorCredDraft(undefined);
+      setEditorOpen(true);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function openBindings(connectorId: string) {
+    setBusyId(connectorId);
+    setActionError(undefined);
+    try {
+      const detail = await client.getConnector(connectorId);
+      setBindingsDetail(detail);
+      setBindingsOpen(true);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleSaveConnector(connectorId: string, definition: ConnectorDefinitionConfig) {
+    setEditorSaving(true);
+    setActionError(undefined);
+    try {
+      await client.putConnector(connectorId, definition);
+      setEditorOpen(false);
+      setRecentlySavedId(connectorId);
+      setStatusMessage(t("settings.connectors.saved", { connectorId }));
+      await onRefreshConnectors();
+    } finally {
+      setEditorSaving(false);
+    }
+  }
+
+  async function handleToggleEnabled(connector: ConnectorSummary) {
+    setBusyId(connector.connectorId);
+    setActionError(undefined);
+    try {
+      await client.setConnectorEnabled(connector.connectorId, !connector.enabled);
+      await onRefreshConnectors();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleSync(connectorId?: string) {
+    setActionError(undefined);
+    if (connectorId) setBusyId(connectorId);
+    else setSyncingAll(true);
+    try {
+      const rows = await client.syncConnectors(connectorId);
+      const okCount = rows.filter((r) => r.synced).length;
+      const failedCount = rows.length - okCount;
+      const skippedCount = rows.reduce(
+        (acc, row) => acc + Object.keys(row.skippedOperations ?? {}).length,
+        0,
+      );
+      setStatusMessage(
+        t("settings.connectors.syncResult", {
+          ok: okCount,
+          failed: failedCount,
+          skipped: skippedCount,
+        }),
+      );
+      await onRefreshConnectors();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusyId(null);
+      setSyncingAll(false);
+    }
+  }
+
+  async function handleConfirmDelete() {
+    if (!deleteTarget) return;
+    setBusyId(deleteTarget.connectorId);
+    setActionError(undefined);
+    try {
+      const result = await client.deleteConnector(deleteTarget.connectorId);
+      setStatusMessage(
+        t("settings.connectors.deleted", {
+          connectorId: result.connectorId,
+          removedBindings: result.removedBindings,
+        }),
+      );
+      setDeleteTarget(null);
+      await onRefreshConnectors();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleUpsertBinding(
+    agentId: string,
+    connectorId: string,
+    input: ConnectorBindingUpsertInput,
+  ) {
+    setBindingsSaving(true);
+    try {
+      await client.upsertAgentConnectorBinding(agentId, connectorId, input);
+      const refreshed = await client.getConnector(connectorId);
+      setBindingsDetail(refreshed);
+      await onRefreshConnectors();
+    } finally {
+      setBindingsSaving(false);
+    }
+  }
+
+  async function handleRemoveBinding(agentId: string, connectorId: string) {
+    setBindingsSaving(true);
+    try {
+      await client.removeAgentConnectorBinding(agentId, connectorId);
+      const refreshed = await client.getConnector(connectorId);
+      setBindingsDetail(refreshed);
+      await onRefreshConnectors();
+    } finally {
+      setBindingsSaving(false);
+    }
+  }
+
+  return (
+    <div className="settings-section-stack">
+      <Card className="settings-card settings-primary-card">
+        <div className="settings-card-head">
+          <div>
+            <span className="eyebrow">{t("settings.tabConnectors")}</span>
+            <h2>{t("settings.connectors.heading")}</h2>
+          </div>
+          <div className="settings-inline-actions">
+            <Button type="button" variant="ghost" onClick={onOpenCredentials}>
+              <KeyRound size={14} aria-hidden="true" />
+              {t("settings.tabCredentials")}
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={syncingAll || connectors.length === 0}
+              onClick={() => void handleSync()}
+            >
+              <RefreshCw size={14} aria-hidden="true" />
+              {syncingAll ? t("settings.connectors.syncing") : t("settings.connectors.syncAll")}
+            </Button>
+            {renderAddLauncher ? (
+              renderAddLauncher(openCreateEditor)
+            ) : (
+              <Button type="button" variant="accent" onClick={() => openCreateEditor()}>
+                <Plus size={14} aria-hidden="true" />
+                {t("settings.connectors.addAction")}
+              </Button>
+            )}
+          </div>
+        </div>
+
+        <p className="settings-muted">{t("settings.connectors.description")}</p>
+
+        {connectorsError ? <div className="settings-error-banner">{connectorsError}</div> : null}
+        {actionError ? <div className="settings-error-banner">{actionError}</div> : null}
+        {statusMessage ? (
+          <div className="settings-callout" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+            <span>{statusMessage}</span>
+            {recentlySavedId ? (
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={() => {
+                  const id = recentlySavedId;
+                  setRecentlySavedId(null);
+                  void openBindings(id);
+                }}
+              >
+                <Link2 size={14} aria-hidden="true" />
+                {t("settings.connectors.bindNowAction")}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {connectorsLoading && connectors.length === 0 ? (
+          <p className="settings-muted">{t("common.loading")}</p>
+        ) : connectors.length === 0 ? (
+          <EmptyState
+            title={t("settings.connectors.emptyTitle")}
+            description={t("settings.connectors.emptyDescription")}
+            action={
+              renderAddLauncher ? (
+                renderAddLauncher(openCreateEditor)
+              ) : (
+                <Button type="button" variant="accent" onClick={() => openCreateEditor()}>
+                  {t("settings.connectors.addAction")}
+                </Button>
+              )
+            }
+          />
+        ) : (
+          <div className="settings-provider-list">
+            {connectors.map((connector) => {
+              const isBusy = busyId === connector.connectorId;
+              const missingCredential = Boolean(
+                connector.credentialProfile && !configuredProfiles.has(connector.credentialProfile),
+              );
+              return (
+                <div key={connector.connectorId} className="settings-provider-row">
+                  <div className="settings-provider-meta">
+                    <div className="settings-provider-title">
+                      <Plug size={15} aria-hidden="true" />
+                      <code>{connector.connectorId}</code>
+                      <Badge tone="neutral">{connector.transport}</Badge>
+                      <Badge tone={connector.enabled ? "success" : "warning"}>
+                        {connector.enabled ? t("common.enabled") : t("common.disabled")}
+                      </Badge>
+                      {connector.credentialProfile ? (
+                        <Badge tone={missingCredential ? "danger" : "accent"}>
+                          {missingCredential ? <ShieldAlert size={12} aria-hidden="true" /> : null}
+                          {connector.credentialProfile}
+                        </Badge>
+                      ) : null}
+                    </div>
+                    {connector.description ? <p className="settings-muted">{connector.description}</p> : null}
+                    <p className="settings-muted">
+                      {connector.hasCachedCatalog
+                        ? t("settings.connectors.catalogCounts", {
+                            tools: connector.cachedToolCount,
+                            events: connector.cachedEventCount,
+                          })
+                        : t("settings.connectors.notSyncedYet")}
+                      {" · "}
+                      {t("settings.connectors.bindingCount", { count: connector.bindingCount })}
+                    </p>
+                  </div>
+
+                  <div className="settings-inline-actions">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      disabled={isBusy}
+                      onClick={() => void handleToggleEnabled(connector)}
+                    >
+                      {connector.enabled ? t("common.disable") : t("common.enable")}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      disabled={isBusy || !connector.enabled}
+                      onClick={() => void handleSync(connector.connectorId)}
+                    >
+                      <RefreshCw size={14} aria-hidden="true" />
+                      {t("settings.connectors.syncAction")}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      disabled={isBusy}
+                      onClick={() => void openBindings(connector.connectorId)}
+                    >
+                      <Link2 size={14} aria-hidden="true" />
+                      {t("settings.connectors.bindingsAction")}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      disabled={isBusy}
+                      onClick={() => void openEditEditor(connector.connectorId)}
+                    >
+                      <Pencil size={14} aria-hidden="true" />
+                      {t("common.edit")}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="btn-danger-outline"
+                      disabled={isBusy}
+                      onClick={() => setDeleteTarget(connector)}
+                    >
+                      <Trash2 size={14} aria-hidden="true" />
+                      {t("common.delete")}
+                    </Button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Card>
+
+      <ConnectorEditorModal
+        open={editorOpen}
+        mode={editorMode}
+        initialDraft={editorDraft}
+        initialCredentialDraft={editorCredDraft}
+        credentialProfiles={credentialStore.profiles}
+        saving={editorSaving}
+        onSave={handleSaveConnector}
+        onCreateCredential={onSetCredential}
+        onClose={() => setEditorOpen(false)}
+      />
+
+      <ConnectorBindingsModal
+        open={bindingsOpen}
+        detail={bindingsDetail}
+        agents={agents}
+        saving={bindingsSaving}
+        onUpsertBinding={handleUpsertBinding}
+        onRemoveBinding={handleRemoveBinding}
+        onClose={() => setBindingsOpen(false)}
+      />
+
+      {deleteTarget ? (
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("settings.connectors.deleteTitle")}
+          onClick={(event) => {
+            if (event.target === event.currentTarget && !busyId) setDeleteTarget(null);
+          }}
+        >
+          <div className="modal-card">
+            <div className="modal-head">
+              <strong>{t("settings.connectors.deleteTitle")}</strong>
+              <button
+                type="button"
+                className="modal-close"
+                aria-label={t("common.close")}
+                disabled={Boolean(busyId)}
+                onClick={() => setDeleteTarget(null)}
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            </div>
+            <div className="modal-body settings-section-stack">
+              <p>
+                {t("settings.connectors.deleteConfirm", {
+                  connectorId: deleteTarget.connectorId,
+                  bindingCount: deleteTarget.bindingCount,
+                })}
+              </p>
+              <div className="modal-actions">
+                <Button type="button" variant="secondary" disabled={Boolean(busyId)} onClick={() => setDeleteTarget(null)}>
+                  {t("common.cancel")}
+                </Button>
+                <Button type="button" variant="outline" className="btn-danger-outline" disabled={Boolean(busyId)} onClick={() => void handleConfirmDelete()}>
+                  {busyId ? t("common.deleting") : t("common.delete")}
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
