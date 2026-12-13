@@ -1047,7 +1047,13 @@ fn config_credentials_json_contract_is_stable_and_redacted() {
             "credential": {
                 "configured": true,
                 "kind": "api_key",
-                "profile": "demo"
+                "profile": "demo",
+                "has_material": true,
+                "has_username": false,
+                "has_password": false,
+                "has_oauth": false,
+                "field_keys": [],
+                "header_keys": []
             }
         })
     );
@@ -1059,7 +1065,13 @@ fn config_credentials_json_contract_is_stable_and_redacted() {
             {
                 "configured": true,
                 "kind": "api_key",
-                "profile": "demo"
+                "profile": "demo",
+                "has_material": true,
+                "has_username": false,
+                "has_password": false,
+                "has_oauth": false,
+                "field_keys": [],
+                "header_keys": []
             }
         ])
     );
@@ -1076,7 +1088,13 @@ fn config_credentials_json_contract_is_stable_and_redacted() {
             "credential": {
                 "configured": false,
                 "kind": "api_key",
-                "profile": "demo"
+                "profile": "demo",
+                "has_material": false,
+                "has_username": false,
+                "has_password": false,
+                "has_oauth": false,
+                "field_keys": [],
+                "header_keys": []
             }
         })
     );
@@ -1594,7 +1612,17 @@ fn dedicated_credential_writes_reload_without_exposing_material() {
     );
     assert_eq!(
         set["credential"],
-        json!({"profile": profile, "kind": "api_key", "configured": true})
+        json!({
+            "profile": profile,
+            "kind": "api_key",
+            "configured": true,
+            "has_material": true,
+            "has_username": false,
+            "has_password": false,
+            "has_oauth": false,
+            "field_keys": ["extra"],
+            "header_keys": []
+        })
     );
     assert!(!set.to_string().contains(secret));
     assert!(!set.to_string().contains("synthetic-field-fixture"));
