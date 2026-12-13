@@ -239,14 +239,13 @@ never feeds `AgentSummary`.
 
 `POST /api/control/agents/{agent_id}/external-triggers/{external_trigger_id}/reveal`
 returns the stored plain-text token for exactly one trigger. The token is a
-bearer capability. The existing credential requirement below is independent
-of caller declarations. Review it alongside `ensure` under common control
-admission, not as a precedent for per-feature caller checks:
+bearer capability. Like `ensure`, `reveal` uses ordinary control admission
+(#5205), with no separate static token requirement:
 
-- it accepts only the independent static control token credential presented
-  as `Authorization: Bearer`; trusted-local admission without credentials,
-  shared browser sessions, bearer session credentials, and deployments
-  without a configured control token are all rejected (fail closed)
+- trusted local connections and supported sessions admitted by that policy
+  can read even non-default triggers by ID under the explicit target;
+  caller declarations do not authorize access
+- it never creates, rotates, or restores a trigger
 - it returns `200` with `external_trigger_id`, `delivery_mode`, `token`, and
   `trigger_url` (constructed by the same callback URL rule as issuance) only
   when the record is still active and the stored token verifies against its
@@ -257,10 +256,6 @@ admission, not as a precedent for per-feature caller checks:
   revoked identifier is never silently replaced by the current active one
 - logs, errors, and OpenAPI examples for this surface carry metadata or
   placeholders only, never response secrets
-
-Until the operator UI and App surfaces can be isolated per origin, the
-plain-text reveal deliberately stays restricted to non-browser clients that
-hold the independent control token; it is not wired into the Web UI.
 
 ### `CancelExternalTrigger`
 

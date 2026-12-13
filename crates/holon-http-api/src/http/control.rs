@@ -3027,7 +3027,7 @@ pub async fn reveal_external_trigger(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    authorize_control_token_credential(&headers, &state).map_err(authentication_error_response)?;
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
     state
         .host
         .get_operator_agent(&agent_id)

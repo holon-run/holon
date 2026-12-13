@@ -122,7 +122,11 @@ admission. Retry and ACK still check incarnation and resource state. Ordinary
 workspace exit does not confirm recovery; explicit confirmation restores
 control in verified AgentHome without resuming pending project work. Offline
 database repair and local credential-file maintenance are not peer HTTP
-operations. Trigger secret reveal retains its independent credential check.
+operations. Trigger `reveal` and `ensure` use ordinary control admission
+(#5205). Trusted-local access and supported sessions can therefore also read
+eligible non-default triggers by ID under the explicit target. Caller labels
+neither grant nor restrict access. Public callbacks still require their own
+capability.
 
 **Review and acceptance.** Hold credentials, transport, explicit target B,
 operation, and initial state fixed. With no declaration, A declared, or B

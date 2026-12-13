@@ -20,7 +20,7 @@ contracts behind those workflows.
 | `POST /api/control/agents/:agent_id/external-triggers/revoke` | Authenticated control operation: revoke the active default capability or a specific `external_trigger_id` |
 | `POST /api/control/agents/:agent_id/reset-callback` | Authenticated control operation: revoke the current default capability and issue a replacement (compatibility route for rotation) |
 | `GET /api/control/agents/:agent_id/external-triggers` | Read-only diagnostic list of retained active and revoked triggers plus `callback_base_url_is_loopback` (metadata and `token_fingerprint` only; supports `limit`, `cursor`, and 16-hex `fingerprint`) |
-| `POST /api/control/agents/:agent_id/external-triggers/:external_trigger_id/reveal` | Reveal stored token and `trigger_url` for one active trigger; requires the independent static control token (`Cache-Control: no-store`) |
+| `POST /api/control/agents/:agent_id/external-triggers/:external_trigger_id/reveal` | Reveal stored token and `trigger_url` for one active trigger; same control admission as `ensure` (`Cache-Control: no-store`) |
 
 A callback has one delivery mode and one `trigger_url`. The callback token is a
 capability secret resolving to an active trigger and agent. Invalid tokens,
@@ -47,7 +47,7 @@ into a transcript, paste it into an issue, or store it in source control.
 
 When diagnosing an existing integration, `GET /api/control/agents/:agent_id/external-triggers`
 exposes only trigger metadata and 16-hex token fingerprints. Reading an active
-secret back requires `POST .../reveal` with the static control token; revoked
+secret back requires `POST .../reveal` under ordinary control admission; revoked
 triggers return `409 trigger_not_active`, and triggers without a verifiable
 stored token return `409 token_unavailable`.
 

@@ -18,7 +18,7 @@ order: 39
 | `POST /api/control/agents/:agent_id/external-triggers/revoke` | 认证控制操作：吊销活跃的默认凭据或指定的 `external_trigger_id` |
 | `POST /api/control/agents/:agent_id/reset-callback` | 认证控制操作：吊销当前默认凭据并颁发新凭据（作为轮换的兼容路由保留） |
 | `GET /api/control/agents/:agent_id/external-triggers` | 只读诊断接口：列出保留的活跃及已吊销触发器及 `callback_base_url_is_loopback`（仅返回元数据与 `token_fingerprint`；支持 `limit`、`cursor` 与 16 位十六进制 `fingerprint`） |
-| `POST /api/control/agents/:agent_id/external-triggers/:external_trigger_id/reveal` | 读取单个活跃触发器存储的 token 与 `trigger_url`；仅限独立静态 control token（带 `Cache-Control: no-store`） |
+| `POST /api/control/agents/:agent_id/external-triggers/:external_trigger_id/reveal` | 读取单个活跃触发器存储的 token 与 `trigger_url`；与 `ensure` 使用相同的控制面准入规则（带 `Cache-Control: no-store`） |
 
 每个回调对应一种交付模式和一个 `trigger_url`。回调 Token 是解析到有效触发器与目标 Agent 的能力凭据（Capability secret）。无效的 Token、未处于活跃状态的身份以及不匹配的交付模式均会被系统拒绝。回调被成功接收并不能证明底层业务已顺利完成。
 
@@ -32,7 +32,7 @@ order: 39
 
 `ensure` 和 `reset-callback` 返回 `ok`、`agent_id`、`external_trigger_id`、`trigger_url`、`delivery_mode` 和 `status`（`ensure` 还会附带 `created`）。应将返回的 URL 视同机密并直接使用，切勿打印到对话记录、粘贴到 Issue 或提交进版本控制。`revoke` 接受可选请求体 `{"external_trigger_id": "..."}`，返回 `ok`、`agent_id` 和 `revoked` 元数据。
 
-排查已有集成时，`GET /api/control/agents/:agent_id/external-triggers` 仅暴露触发器元数据与 16 位十六进制 token 指纹。若需回读活跃触发器的明文凭据，须使用静态 control token 调用 `POST .../reveal`；已吊销的触发器返回 `409 trigger_not_active`，无可用可校验 token 时返回 `409 token_unavailable`。
+排查已有集成时，`GET /api/control/agents/:agent_id/external-triggers` 仅暴露触发器元数据与 16 位十六进制 token 指纹。若需回读活跃触发器的明文凭据，通过普通控制面准入后调用 `POST .../reveal`；已吊销的触发器返回 `409 trigger_not_active`，无可用可校验 token 时返回 `409 token_unavailable`。
 
 ## 默认接入凭据与吊销
 
