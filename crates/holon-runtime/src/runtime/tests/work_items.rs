@@ -7606,6 +7606,33 @@ async fn turn_end_work_item_commit_preserves_state_and_blocker_across_outcomes()
         Some("Waiting for reviewer response.")
     );
 
+    // A turn-end commit that refreshes plan artifact metadata still preserves
+    // the explicit blocker annotation.
+    let work_item_id = seed_bound_work_item(
+        &runtime,
+        WorkItemState::Open,
+        None,
+        Some("Waiting for CI result."),
+    )
+    .await;
+    std::fs::write(
+        crate::work_item_plan::plan_path(runtime.agent_home().as_path(), &work_item_id),
+        "1. Track CI\n2. Report result\n",
+    )
+    .unwrap();
+    let committed = runtime
+        .maybe_commit_turn_end_work_item_transition()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.id, work_item_id);
+    assert_eq!(committed.state, WorkItemState::Open);
+    assert_eq!(
+        committed.blocked_by.as_deref(),
+        Some("Waiting for CI result.")
+    );
+    assert!(committed.plan_artifact.is_some());
+
     // An active blocking task does not turn into a work item blocker.
     let work_item_id = seed_bound_work_item(&runtime, WorkItemState::Open, None, None).await;
     mark_blocking_task(&runtime, "blocking-wait").await;
