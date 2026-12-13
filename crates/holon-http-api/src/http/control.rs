@@ -2739,15 +2739,11 @@ pub(super) async fn authorize_external_trigger_target(
     target_agent_id: &str,
 ) -> Result<(), (StatusCode, Json<Value>)> {
     declared_control_caller(headers)?;
-    let target = state
+    let allowed = state
         .host
-        .get_operator_agent(target_agent_id)
+        .operator_agent_allows_external_trigger(target_agent_id)
         .await
         .map_err(agent_access_error)?;
-    let allowed = target
-        .allows_external_trigger_capability()
-        .await
-        .map_err(error_response)?;
     if !allowed {
         return Err(http_error(
             StatusCode::FORBIDDEN,

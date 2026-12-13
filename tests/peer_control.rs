@@ -127,11 +127,19 @@ async fn malformed_declaration_is_not_an_absent_caller() -> Result<()> {
 #[tokio::test]
 async fn u1_explicit_views_and_defaults() -> Result<()> {
     let f = Fixture::new().await?;
+    for (child, parent) in [("child-a", A), ("child-b", B), ("grandchild-b", "child-b")] {
+        f.host
+            .create_public_named_agent(child, None, Some(parent), None)
+            .await?;
+    }
     let before = f.host.workspace_entries()?.len();
     for caller in CALLERS {
         let parent = f.cli(caller, &["agent", "list", "--parent", B]).await?;
-        assert_eq!(parent, serde_json::json!([]));
-        assert_eq!(parent, f.get(caller, "agents/list?parent=peer-b").await?);
+        for entries in [parent, f.get(caller, "agents/list?parent=peer-b").await?] {
+            let entries = entries.as_array().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["identity"]["agent_id"], "child-b");
+        }
         let scoped = f.cli(caller, &["workspace", "list", "--agent", B]).await?;
         assert_eq!(scoped["agent_id"], B);
         assert_eq!(
@@ -164,11 +172,13 @@ async fn u1_explicit_views_and_defaults() -> Result<()> {
         );
     }
     assert_eq!(f.cli(Some(A), &["workspace", "list"]).await?["agent_id"], A);
-    assert_eq!(
-        f.cli(Some(B), &["agent", "list", "--parent", "self"])
-            .await?,
-        serde_json::json!([])
-    );
+    for (caller, child) in [(A, "child-a"), (B, "child-b")] {
+        let entries = f
+            .cli(Some(caller), &["agent", "list", "--parent", "self"])
+            .await?;
+        assert_eq!(entries.as_array().unwrap().len(), 1);
+        assert_eq!(entries[0]["identity"]["agent_id"], child);
+    }
     for args in [
         &["workspace", "list"][..],
         &["agent", "list", "--parent", "self"],
@@ -386,6 +396,10 @@ async fn u4_trigger_and_webhook_require_target_policy() -> Result<()> {
     };
     policy(A, 1, AgentPolicyEffect::Deny)?;
     policy(B, 1, AgentPolicyEffect::Allow)?;
+    f.host.unload_runtime(B).await;
+    let hooks = "control/agents/peer-b/inbox/webhooks";
+    f.get(Some(A), hooks).await?;
+    assert!(f.host.try_get_loaded_runtime(B).await.is_none());
     let paths = [
         (Method::POST, "reset-callback"),
         (Method::POST, "external-triggers/ensure"),
@@ -400,6 +414,8 @@ async fn u4_trigger_and_webhook_require_target_policy() -> Result<()> {
         if !allowed {
             policy(A, 2, AgentPolicyEffect::Allow)?;
             policy(B, 2, AgentPolicyEffect::Deny)?;
+            f.host.unload_runtime(B).await;
+            assert!(f.host.try_get_loaded_runtime(B).await.is_none());
         }
         for caller in CALLERS {
             let out = f
@@ -435,9 +451,110 @@ async fn u4_trigger_and_webhook_require_target_policy() -> Result<()> {
                 } else {
                     assert_eq!(response.status(), 403, "{path}");
                     assert_eq!(response.json::<Value>().await?["code"], "capability_denied");
+                    assert!(f.host.try_get_loaded_runtime(B).await.is_none(), "{path}");
                 }
             }
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn u5_paused_target_requires_explicit_authenticated_recovery() -> Result<()> {
+    use holon::{
+        system::{WorkspaceAccessMode, WorkspaceProjectionKind},
+        types::ProjectionRecoveryPause,
+    };
+
+    for caller in CALLERS {
+        let f = Fixture::new().await?;
+        let db = f.host.runtime_db();
+        let runtime = f.host.get_operator_agent(B).await?;
+        let project = f
+            .host
+            .ensure_workspace_entry(f.host.config().workspace_dir.clone())?;
+        runtime.attach_workspace(&project).await?;
+        runtime
+            .enter_workspace(
+                &project,
+                WorkspaceProjectionKind::CanonicalRoot,
+                WorkspaceAccessMode::SharedRead,
+                Some(f.host.config().workspace_dir.clone()),
+                None,
+            )
+            .await?;
+        let old_work = runtime
+            .create_work_item("old project".into(), None, None, vec![])
+            .await?;
+        assert_eq!(old_work.workspace_id, project.workspace_id);
+        runtime.exit_workspace().await?;
+        drop(runtime);
+        f.host.unload_runtime(B).await;
+
+        // Seed the durable AgentHome fallback after losing the project projection.
+        let mut state = db.agent_states().latest(B)?.unwrap();
+        state.projection_recovery_pause = Some(ProjectionRecoveryPause {
+            old_workspace_id: project.workspace_id,
+            old_execution_root_id: "missing-worktree".into(),
+            reason: "workspace_projection_missing".into(),
+            paused_at: chrono::Utc::now(),
+            agent_home_confirmed_at: None,
+        });
+        db.agent_states().upsert_for_fixture(&state)?;
+
+        let exit = |confirm: bool| {
+            f.request(caller, Method::POST, "control/agents/peer-b/workspace/exit")
+                .json(&serde_json::json!({"confirm_agent_home_recovery":confirm}))
+        };
+        assert_eq!(
+            exit(true).bearer_auth("invalid").send().await?.status(),
+            401
+        );
+        assert_eq!(
+            db.agent_states()
+                .latest(B)?
+                .unwrap()
+                .projection_recovery_pause,
+            state.projection_recovery_pause
+        );
+        exit(false)
+            .bearer_auth(TOKEN)
+            .send()
+            .await?
+            .error_for_status()?;
+        let paused = db.agent_states().latest(B)?.unwrap();
+        assert_eq!(
+            paused.projection_recovery_pause,
+            state.projection_recovery_pause
+        );
+        let confirmed = exit(true)
+            .bearer_auth(TOKEN)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(confirmed["recovery_status"], "agent_home_confirmed");
+        let after = db.agent_states().latest(B)?.unwrap();
+        assert!(after
+            .projection_recovery_pause
+            .unwrap()
+            .agent_home_confirmed_at
+            .is_some());
+        assert_eq!(after.active_workspace_entry, state.active_workspace_entry);
+        assert_eq!(after.turn_index, state.turn_index);
+        assert!(after.current_run_id.is_none());
+        assert_eq!(db.work_items().latest(&old_work.id)?.unwrap(), old_work);
+        let events = db.audit_events().range(Some(B), None, None, true, 50)?;
+        let mut confirmations = events
+            .iter()
+            .filter(|e| e.kind == "projection_recovery_agent_home_confirmed");
+        assert_eq!(
+            confirmations.next().unwrap().data["operator"],
+            "static_control_operator"
+        );
+        assert!(confirmations.next().is_none());
+        f.get(caller, "control/agents/peer-b/timezone").await?;
     }
     Ok(())
 }
