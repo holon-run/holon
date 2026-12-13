@@ -126,7 +126,7 @@ pub(crate) fn capture_generation(
     })
 }
 
-fn registered_repository<'a>(
+fn registered_layout<'a>(
     workspace: &WorkspaceEntry,
     root: &'a ExecutionRootEntry,
 ) -> Result<(&'a WorktreeArtifactMetadata, &'a Path, &'a Path)> {
@@ -157,6 +157,14 @@ fn registered_repository<'a>(
             && git_path(&workspace.workspace_anchor, "--git-common-dir")? == common,
         "registered repository is unavailable or changed"
     );
+    Ok((worktree, common, admin))
+}
+
+fn registered_repository<'a>(
+    workspace: &WorkspaceEntry,
+    root: &'a ExecutionRootEntry,
+) -> Result<(&'a WorktreeArtifactMetadata, &'a Path, &'a Path)> {
+    let (worktree, common, admin) = registered_layout(workspace, root)?;
     if let Some(generation) = &worktree.generation {
         ensure!(
             birth(common)? == generation.repository_birth,
@@ -164,6 +172,75 @@ fn registered_repository<'a>(
         );
     }
     Ok((worktree, common, admin))
+}
+
+/// Pin directory identities across the projection switch and cleanup lease.
+/// A durable intent cannot reconstruct these handles after interruption.
+#[derive(PartialEq)]
+pub(super) struct CurrentCheckout {
+    repository: same_file::Handle,
+    checkout: same_file::Handle,
+    admin: same_file::Handle,
+}
+
+impl CurrentCheckout {
+    pub(super) fn inspect(workspace: &WorkspaceEntry, root: &ExecutionRootEntry) -> Result<Self> {
+        let (_, common, admin) = registered_layout(workspace, root)?;
+        let path = &root.filesystem_path;
+        ensure!(ordinary_directory(path)?.is_some() && ordinary_directory(admin)?.is_some());
+        let current = Self {
+            repository: same_file::Handle::from_path(common)?,
+            checkout: same_file::Handle::from_path(path)?,
+            admin: same_file::Handle::from_path(admin)?,
+        };
+        let backlink = admin.join("gitdir");
+        ensure!(
+            fs::symlink_metadata(path.join(".git"))?.is_file()
+                && fs::symlink_metadata(&backlink)?.is_file()
+                && git_path(path, "--show-toplevel")? == *path
+                && git_path(path, "--git-dir")? == admin
+                && git_path(path, "--git-common-dir")? == common
+                && inventory_contains(workspace, path, admin)?,
+            "linked checkout identity changed"
+        );
+        let mut target = String::new();
+        File::open(backlink)?
+            .take(65536)
+            .read_to_string(&mut target)?;
+        let target = admin.join(
+            target
+                .strip_suffix('\n')
+                .context("incomplete Git backlink")?,
+        );
+        ensure!(
+            target.canonicalize()? == path.join(".git"),
+            "invalid Git backlink"
+        );
+        Ok(current)
+    }
+
+    /// Only after successful Git removal during this invocation. Never
+    /// substitute this for double absence on a previously missing path.
+    pub(super) fn archive_removed(
+        self,
+        db: &crate::runtime_db::RuntimeDb,
+        workspace: &WorkspaceEntry,
+        intent: &ExecutionRootEntry,
+    ) -> Result<()> {
+        let (tree, common, admin) = registered_layout(workspace, intent)?;
+        ensure!(
+            tree.removal_intent
+                .as_deref()
+                .is_some_and(|id| id.starts_with("explicit:"))
+                && self.repository == same_file::Handle::from_path(common)?
+                && !inventory_contains(workspace, &intent.filesystem_path, admin)?
+                && ordinary_directory(admin)?.is_none()
+                && path_is_absent(intent)?,
+            "explicit removal could not be confirmed"
+        );
+        db.execution_root_entries()
+            .archive_worktree_if_current_with_task(intent, None)
+    }
 }
 
 fn inventory_contains(workspace: &WorkspaceEntry, path: &Path, admin: &Path) -> Result<bool> {

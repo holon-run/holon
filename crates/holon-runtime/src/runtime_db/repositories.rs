@@ -874,6 +874,30 @@ impl ExecutionRootEntryRepository<'_> {
         })
     }
 
+    /// A fresh explicit request supersedes any interrupted attempt. Its
+    /// nonce cannot satisfy the generation check for historical cleanup.
+    pub(crate) fn begin_explicit_worktree_removal(
+        &self,
+        expected: &ExecutionRootEntry,
+    ) -> Result<ExecutionRootEntry> {
+        self.db.write_workspace_context(|tx, ready| {
+            Self::require_retirable_on(tx, expected, None)?;
+            let mut record = expected.clone();
+            record
+                .worktree
+                .as_mut()
+                .context("missing worktree metadata")?
+                .removal_intent = Some(format!("explicit:{}", uuid::Uuid::new_v4()));
+            let previous = upsert_execution_root_entry_tx(tx, &record)?;
+            let change = ready
+                .then(|| {
+                    WorkspaceContextChange::roots(tx, &record.workspace_id, previous.as_deref())
+                })
+                .transpose()?;
+            Ok((record, change))
+        })
+    }
+
     /// Begin removal only for the exact registration that was inspected.
     /// The deletion job may bypass its own admission fence, but not the
     /// expected registration or live-reference checks.
