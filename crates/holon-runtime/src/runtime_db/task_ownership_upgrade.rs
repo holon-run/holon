@@ -13,7 +13,6 @@ use sha2::{Digest, Sha256};
 use crate::types::{AgentIdentityRecord, AgentRegistryStatus, TaskStatus};
 
 const AUDIT_KEY: &str = "canonical_task_ownership";
-const FAMILIES: [Family; 2] = [Family::Task, Family::Result];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Family {
@@ -443,11 +442,11 @@ fn backfill_bound_scopes(
         // right. Damage to a seed must not suppress a later committed write.
         backfill_current(tx, &scope, counts)?;
         if let Some(seed) = &scope.seed {
-            if let Some((fixed, inventory)) = historical(
-                fixed_candidates(tx, &scope, seed, boundary.as_deref()),
+            if let Some(fixed) = historical(
+                validate_fixed_seed(tx, &scope, seed, boundary.as_deref()),
                 &mut counts.skipped_seeds,
             )? {
-                if let Some(inventory) = &inventory {
+                if let Some(inventory) = &fixed.inventory {
                     counts.transcript_prune_relations += backfill_fixed_transcript_prunes(
                         tx,
                         &scope,
@@ -455,20 +454,7 @@ fn backfill_bound_scopes(
                         has_scoped_transcript_relations,
                     )?;
                 }
-                for ((family, id), pair) in fixed {
-                    if blocked(tx, &scope, family, &id, true)? {
-                        counts.blocked += 1;
-                        continue;
-                    }
-                    let proof =
-                        recovery_proof(tx, seed, family, &id, pair).and_then(|(revision, pair)| {
-                            validate_canonical(tx, &scope, family, &id, &pair)?;
-                            Ok(revision)
-                        });
-                    if let Some(revision) = historical(proof, &mut counts.skipped_records)? {
-                        counts.fixed += bind(tx, &scope, family, &id, revision)?;
-                    }
-                }
+                backfill_fixed_members(tx, &scope, seed, fixed, counts)?;
             }
         }
     }
@@ -476,7 +462,11 @@ fn backfill_bound_scopes(
 }
 
 type Pair = (String, String);
-type Members = BTreeMap<(Family, String), Pair>;
+struct FixedSeed {
+    phase: &'static str,
+    import: Option<&'static str>,
+    inventory: Option<Inventory>,
+}
 
 fn backfill_current(tx: &Transaction<'_>, scope: &Scope, counts: &mut Counts) -> Result<()> {
     let mut query = tx.prepare_cached(
@@ -629,12 +619,12 @@ struct Inventory {
     metadata_digest: String,
 }
 
-fn fixed_candidates(
+fn validate_fixed_seed(
     tx: &Transaction<'_>,
     scope: &Scope,
     seed: &str,
     boundary: Option<&str>,
-) -> Result<(Members, Option<Inventory>)> {
+) -> Result<FixedSeed> {
     let mut query = tx.prepare_cached(
         "SELECT agent_id,identity_incarnation,source_kind,boundary_id,import_required,roots_json
          FROM episode_continuity_seeds WHERE seed_id=?1 AND policy_version=1",
@@ -662,7 +652,7 @@ fn fixed_candidates(
         }
         _ => anyhow::bail!("unknown historical Task seed source"),
     };
-    let initial: String = row.get(5)?;
+    let initial = row.get_ref(5)?.as_str()?;
     let imported: Option<(String, String)> = tx
         .prepare_cached(
             "SELECT roots_json,checkpoint_digest FROM episode_continuity_imports WHERE seed_id=?1",
@@ -670,7 +660,7 @@ fn fixed_candidates(
         .query_row([seed], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     ensure!(!row.get::<_, bool>(4)? || imported.is_some());
-    let mut phases = vec![(phase, initial.as_str())];
+    let mut phases = vec![(phase, initial)];
     if let Some((roots, digest)) = &imported {
         ensure!(is_digest(digest), "historical import digest is malformed");
         phases.push(("first_import", roots));
@@ -683,7 +673,7 @@ fn fixed_candidates(
         "historical Task capture count differs"
     );
 
-    let mut current = Members::new();
+    let mut valid_inventory_keys = true;
     let mut inventory = None;
     for (phase, roots) in phases {
         let Roots {
@@ -692,35 +682,41 @@ fn fixed_candidates(
         let expected: Option<String> = tx.prepare_cached(
             "SELECT metadata_digest FROM task_domain_captures WHERE seed_id=?1 AND capture_phase=?2",
         )?.query_row(params![seed, phase], |r| r.get(0)).optional()?;
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, &checkpoint)?;
         ensure!(
             checkpoint.policy_version == 1
-                && expected.as_deref()
-                    == Some(bytes_digest(&serde_json::to_vec(&checkpoint)?).as_str()),
+                && expected.as_deref() == Some(format!("{:x}", hash.finalize()).as_str()),
             "historical Task checkpoint digest differs"
         );
-        current.extend(eligible_members(tx, seed, phase, &checkpoint)?);
+        validate_eligible_members(tx, seed, phase, &checkpoint)?;
         if let Some(fixed) = checkpoint.query_inventory {
             ensure!(
                 fixed.agent_id == scope.agent,
                 "foreign historical Task inventory"
             );
-            validate_inventory(tx, &fixed)?;
+            valid_inventory_keys = validate_inventory(tx, &fixed)?;
             inventory = Some(fixed);
         }
     }
-    if let Some(inventory) = &inventory {
-        add_inventory_members(tx, &inventory.id, &mut current)?;
-    }
-    Ok((current, inventory))
+    ensure!(
+        valid_inventory_keys,
+        "invalid historical Task inventory key or digest"
+    );
+    Ok(FixedSeed {
+        phase,
+        import: imported.is_some().then_some("first_import"),
+        inventory,
+    })
 }
 
-fn eligible_members(
+fn validate_eligible_members(
     tx: &Transaction<'_>,
     seed: &str,
     phase: &str,
     checkpoint: &Checkpoint,
-) -> Result<Members> {
-    let mut members = Members::new();
+) -> Result<()> {
+    let mut present = 0;
     let mut query = tx.prepare_cached(
         "SELECT family,record_id,availability,content_digest,projection_digest
          FROM task_domain_eligibility WHERE seed_id=?1 AND capture_phase=?2",
@@ -749,7 +745,7 @@ fn eligible_members(
                         && checkpoint.projection_digests.get(&key) == Some(&pair.1),
                     "historical Task eligibility digest differs"
                 );
-                members.insert((family, id), pair);
+                present += 1;
             }
             "unavailable" => {
                 ensure!(checkpoint.unavailable_refs.contains(&key));
@@ -759,15 +755,17 @@ fn eligible_members(
         }
     }
     ensure!(
-        members.len() == checkpoint.record_digests.len()
-            && members.len() == checkpoint.projection_digests.len()
+        present == checkpoint.record_digests.len()
+            && present == checkpoint.projection_digests.len()
             && unavailable == checkpoint.unavailable_refs.len(),
         "historical Task eligibility count differs"
     );
-    Ok(members)
+    Ok(())
 }
 
-fn validate_inventory(tx: &Transaction<'_>, inventory: &Inventory) -> Result<()> {
+// All manifests must match their seals. Only the last inventory supplies
+// candidates, so report its key validity separately while hashing the rows.
+fn validate_inventory(tx: &Transaction<'_>, inventory: &Inventory) -> Result<bool> {
     ensure!(
         !inventory.id.is_empty()
             && inventory.id.len() <= 128
@@ -800,11 +798,12 @@ fn validate_inventory(tx: &Transaction<'_>, inventory: &Inventory) -> Result<()>
     );
 
     let mut hash = Sha256::new();
-    for (sql, expected) in [
-        ("SELECT json_array(result_identity,task_id,content_digest,projection_digest) FROM task_query_fixed_results WHERE inventory_id=?1 ORDER BY result_identity", Some(inventory.result_count)),
-        ("SELECT json_array(task_id,content_digest,projection_digest,reply_message_id,created_at,generation_created_at,generation_digest,parent_turn_id,task_status,header_digest) FROM task_query_fixed_tasks WHERE inventory_id=?1 ORDER BY task_id", Some(inventory.task_count)),
-        ("SELECT json_array(evidence_id,message_id,message_seq,created_at,source_task_id,is_result,content_digest,fingerprint_json,message_status,running_created_at,running_generation_digest) FROM task_query_fixed_messages WHERE inventory_id=?1 ORDER BY evidence_id", Some(inventory.message_count)),
-        ("SELECT json_array(family,record_id,related_turn_id,fingerprint_json) FROM task_query_fixed_input_members WHERE inventory_id=?1 ORDER BY family,record_id", None),
+    let mut valid_keys = true;
+    for (sql, expected, supplies_keys) in [
+        ("SELECT json_array(result_identity,task_id,content_digest,projection_digest),result_identity,content_digest,projection_digest FROM task_query_fixed_results WHERE inventory_id=?1 ORDER BY result_identity", Some(inventory.result_count), true),
+        ("SELECT json_array(task_id,content_digest,projection_digest,reply_message_id,created_at,generation_created_at,generation_digest,parent_turn_id,task_status,header_digest),task_id,content_digest,projection_digest FROM task_query_fixed_tasks WHERE inventory_id=?1 ORDER BY task_id", Some(inventory.task_count), true),
+        ("SELECT json_array(evidence_id,message_id,message_seq,created_at,source_task_id,is_result,content_digest,fingerprint_json,message_status,running_created_at,running_generation_digest) FROM task_query_fixed_messages WHERE inventory_id=?1 ORDER BY evidence_id", Some(inventory.message_count), false),
+        ("SELECT json_array(family,record_id,related_turn_id,fingerprint_json) FROM task_query_fixed_input_members WHERE inventory_id=?1 ORDER BY family,record_id", None, false),
     ] {
         let mut query = tx.prepare_cached(sql)?;
         let mut rows = query.query([&inventory.id])?;
@@ -813,6 +812,11 @@ fn validate_inventory(tx: &Transaction<'_>, inventory: &Inventory) -> Result<()>
             let value = row.get_ref(0)?.as_str()?;
             hash.update(u64::try_from(value.len())?.to_le_bytes());
             hash.update(value.as_bytes());
+            if supplies_keys {
+                valid_keys &= row.get_ref(1)?.as_str().is_ok_and(|id| !id.is_empty())
+                    && row.get_ref(2)?.as_str().is_ok_and(is_digest)
+                    && row.get_ref(3)?.as_str().is_ok_and(is_digest);
+            }
             count += 1;
         }
         ensure!(expected.is_none_or(|expected| count == expected), "historical Task inventory member count differs");
@@ -821,23 +825,79 @@ fn validate_inventory(tx: &Transaction<'_>, inventory: &Inventory) -> Result<()>
         format!("{:x}", hash.finalize()) == inventory.metadata_digest,
         "historical Task inventory member digest differs"
     );
-    Ok(())
+    Ok(valid_keys)
 }
 
-fn add_inventory_members(tx: &Transaction<'_>, id: &str, members: &mut Members) -> Result<()> {
-    for (family, sql) in FAMILIES.into_iter().zip([
-        "SELECT task_id,content_digest,projection_digest FROM task_query_fixed_tasks WHERE inventory_id=?1",
-        "SELECT result_identity,content_digest,projection_digest FROM task_query_fixed_results WHERE inventory_id=?1",
-    ]) {
-        let mut query = tx.prepare_cached(sql)?;
-        let mut rows = query.query([id])?;
+// Validate the entire seed before the first write. Scan immutable rows in
+// precedence order, using the eligibility primary key to suppress duplicates.
+fn backfill_fixed_members(
+    tx: &Transaction<'_>,
+    scope: &Scope,
+    seed: &str,
+    fixed: FixedSeed,
+    counts: &mut Counts,
+) -> Result<()> {
+    let mut apply = |family: Family, id: &str, pair: Pair| -> Result<()> {
+        if blocked(tx, scope, family, id, true)? {
+            counts.blocked += 1;
+            return Ok(());
+        }
+        let proof = recovery_proof(tx, seed, family, id, pair).and_then(|(revision, pair)| {
+            validate_canonical(tx, scope, family, id, &pair)?;
+            Ok(revision)
+        });
+        if let Some(revision) = historical(proof, &mut counts.skipped_records)? {
+            counts.fixed += bind(tx, scope, family, id, revision)?;
+        }
+        Ok(())
+    };
+    let mut query = tx.prepare_cached(
+        "SELECT family,record_id,content_digest,projection_digest
+         FROM task_domain_eligibility e WHERE seed_id=?1 AND capture_phase IN (?2,?3)
+           AND availability='present' AND (capture_phase=?3 OR NOT EXISTS (
+             SELECT 1 FROM task_domain_eligibility i
+             WHERE i.seed_id=?1 AND i.capture_phase=?3 AND i.family=e.family
+               AND i.record_id=e.record_id AND i.availability='present'))",
+    )?;
+    let mut rows = query.query(params![seed, fixed.phase, fixed.import])?;
+    while let Some(row) = rows.next()? {
+        apply(
+            Family::parse(row.get_ref(0)?.as_str()?)?,
+            row.get_ref(1)?.as_str()?,
+            (row.get(2)?, row.get(3)?),
+        )?;
+    }
+    let Some(inventory) = fixed.inventory else {
+        return Ok(());
+    };
+    for (family, table, key) in [
+        (Family::Task, "task_query_fixed_tasks", "task_id"),
+        (
+            Family::Result,
+            "task_query_fixed_results",
+            "result_identity",
+        ),
+    ] {
+        let mut query = tx.prepare_cached(&format!(
+            "SELECT {key},content_digest,projection_digest FROM {table} f
+             WHERE inventory_id=?1 AND NOT EXISTS (
+               SELECT 1 FROM task_domain_eligibility e
+               WHERE e.seed_id=?2 AND e.capture_phase IN (?3,?4)
+                 AND e.family=?5 AND e.record_id=f.{key} AND e.availability='present')"
+        ))?;
+        let mut rows = query.query(params![
+            inventory.id,
+            seed,
+            fixed.phase,
+            fixed.import,
+            family.name()
+        ])?;
         while let Some(row) = rows.next()? {
-            let key: String = row.get(0)?;
-            let pair: Pair = (row.get(1)?, row.get(2)?);
-            ensure!(!key.is_empty() && is_digest(&pair.0) && is_digest(&pair.1));
-            // The latest explicit fixed eligibility takes precedence over
-            // the complete inventory, which originally supplied the tail.
-            members.entry((family, key)).or_insert(pair);
+            apply(
+                family,
+                row.get_ref(0)?.as_str()?,
+                (row.get(1)?, row.get(2)?),
+            )?;
         }
     }
     Ok(())
@@ -883,13 +943,13 @@ pub(in crate::runtime_db) fn capture_task_domain_upgrade_tx(tx: &Transaction<'_>
     super::input_evidence_snapshot::initialize_output_input_relations_tx(tx)?;
     let mut query =
         tx.prepare("SELECT seed_id,source_kind FROM episode_continuity_seeds ORDER BY seed_id")?;
-    let rows = query
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (seed, kind) in rows {
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let seed = row.get_ref(0)?.as_str()?;
+        let kind = row.get_ref(1)?.as_str()?;
         capture_historical_task_seed_tx(
             tx,
-            &seed,
+            seed,
             if kind.starts_with("upgrade_") {
                 "upgrade"
             } else {
@@ -898,11 +958,11 @@ pub(in crate::runtime_db) fn capture_task_domain_upgrade_tx(tx: &Transaction<'_>
         )?;
         let imported: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM episode_continuity_imports WHERE seed_id=?1)",
-            [&seed],
+            [seed],
             |r| r.get(0),
         )?;
         if imported {
-            capture_historical_task_seed_tx(tx, &seed, "first_import")?;
+            capture_historical_task_seed_tx(tx, seed, "first_import")?;
         }
     }
     Ok(())
