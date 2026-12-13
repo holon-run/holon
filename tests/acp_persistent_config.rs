@@ -485,6 +485,8 @@ async fn acp_launch_in_isolated_process() -> Result<()> {
                 harness_profile: None,
                 role: None,
             }),
+            // The ACP model comes from the reloaded persistent config in this test.
+            None,
         )
         .await?;
     let launched = tokio::time::timeout(Duration::from_secs(30), async {

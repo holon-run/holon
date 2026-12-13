@@ -152,6 +152,8 @@ async fn reply_gate_host(
     parent
         .agent_creation_service()
         .create(CreateAgentRequest {
+            execution_driver: None,
+            acp_model: None,
             agent_id: "reply-gate-peer".into(),
             name: None,
             template: None,

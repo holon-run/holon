@@ -1,5 +1,78 @@
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
+async fn creation_tools_select_acp_before_delivery_and_reject_mixed_models() {
+    use crate::tool::tools::{create_agent, invoke_agent};
+    use crate::types::AgentExecutionDriverKind;
+
+    let (_home, host) = test_host();
+    let parent = default_runtime_settled(&host).await;
+    let caller = parent.agent_state().await.unwrap().id;
+    let auth = AuthorityClass::OperatorInstruction;
+    let template = parent.agent_home().join("agent_templates/acp-worker");
+    fs::create_dir_all(&template).unwrap();
+    fs::write(template.join("AGENTS.md"), "# ACP worker\n").unwrap();
+    fs::write(template.join("template.toml"), r#"schema = "holon.agent_template.v1"
+id = "acp-worker"
+name = "ACP worker"
+[execution]
+driver = "acp"
+harness_profile = "antigravity"
+"#).unwrap();
+    let driver = json!({"kind":"acp","harness_profile":"antigravity","role":"reviewer","model":"harness-model-x"});
+    let native_model = json!({"provider":"anthropic","model":"claude-sonnet-4-6"});
+    for fields in [
+        json!({"execution_driver":{"kind":"unknown"}}),
+        json!({"execution_driver":{"kind":"native","model":"x"}}),
+        json!({"execution_driver":{"kind":"native","role":"x"}}),
+        json!({"execution_driver":{"kind":"native","harness_profile":"x"}}),
+        json!({"execution_driver": driver, "model":native_model}),
+        json!({"template":"acp-worker","model":native_model}),
+    ] {
+        let mut create = fields.clone();
+        create["agent_id"] = json!("invalid-combination");
+        let mut target = fields.clone();
+        target["kind"] = json!("new_subagent");
+        let invoke = json!({"target":target,"initial_message":"review"});
+        for error in [
+            create_agent::execute(&parent,&caller,&auth,&create).await.unwrap_err(),
+            invoke_agent::execute(&parent,&caller,&auth,&invoke).await.unwrap_err(),
+        ] {
+            let error = error.downcast_ref::<ToolError>().unwrap();
+            assert_eq!(error.kind,"invalid_tool_input");
+            if fields.get("model").is_some() {
+                assert!(error.recovery_hint.as_deref().unwrap().contains("execution_driver.model"));
+            }
+        }
+    }
+    assert!(host.agent_identity_record("invalid-combination").unwrap().is_none());
+    for (id,explicit) in [("template-acp",None), ("override-native",Some(json!({"kind":"native"})))] {
+        create_agent::execute(&parent,&caller,&auth,&json!({
+            "agent_id":id,"template":"acp-worker","execution_driver":explicit
+        })).await.unwrap();
+        let state = host.get_public_agent(id).await.unwrap().agent_state().await.unwrap();
+        assert_eq!(state.execution_driver.is_native(),explicit.is_some());
+        if explicit.is_none() {
+            assert_eq!(state.execution_driver.harness_profile.as_deref(),Some("antigravity"));
+        }
+    }
+    create_agent::execute(&parent,&caller,&auth,&json!({"agent_id":"direct-acp","execution_driver":driver})).await.unwrap();
+    create_agent::execute(&parent,&caller,&auth,&json!({"agent_id":"direct-acp","execution_driver":{"kind":"native"}})).await.unwrap();
+    let invocation = invoke_agent::execute(&parent,&caller,&auth,&json!({
+        "target":{"kind":"new_subagent","execution_driver":driver},"initial_message":"review"
+    })).await.unwrap().envelope.result.unwrap();
+    for id in ["direct-acp",invocation["agent_id"].as_str().unwrap()] {
+        let runtime = host.get_or_create_agent(id).await.unwrap();
+        let mut state = runtime.agent_state().await.unwrap();
+        assert_eq!(state.execution_driver.kind,AgentExecutionDriverKind::Acp);
+        assert_eq!(state.execution_driver.harness_profile.as_deref(),Some("antigravity"));
+        assert_eq!(state.execution_driver.role.as_deref(),Some("reviewer"));
+        runtime.project_acp_model(&mut state).await.unwrap();
+        assert_eq!(state.acp_model.unwrap().requested_model.as_deref(),Some("harness-model-x"));
+    }
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
 async fn canonical_create_reuses_committed_agent_without_supervision_or_reconfiguration() {
     let (_home, host) = test_host();
     let parent = default_runtime_settled(&host).await;
@@ -12,6 +85,8 @@ async fn canonical_create_reuses_committed_agent_without_supervision_or_reconfig
     let created = parent
         .agent_creation_service()
         .create(CreateAgentRequest {
+            execution_driver: None,
+            acp_model: None,
             agent_id: "canonical-create".into(),
             name: Some("Canonical Create".into()),
             template: None,
@@ -42,6 +117,8 @@ async fn canonical_create_reuses_committed_agent_without_supervision_or_reconfig
     let duplicate = parent
         .agent_creation_service()
         .create(CreateAgentRequest {
+            execution_driver: None,
+            acp_model: None,
             agent_id: "canonical-create".into(),
             name: Some("Ignored Rename".into()),
             template: Some("ignored-template".into()),
@@ -132,6 +209,8 @@ async fn canonical_existing_invocation_preserves_target_configuration_and_relati
     parent
         .agent_creation_service()
         .create(CreateAgentRequest {
+            execution_driver: None,
+            acp_model: None,
             agent_id: "canonical-existing".into(),
             name: None,
             template: None,

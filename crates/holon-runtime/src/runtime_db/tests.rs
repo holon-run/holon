@@ -2861,6 +2861,8 @@ INSERT INTO storage_domains (
             let bootstrap = AgentBootstrapRecord::new(
                 "bootstrap-agent",
                 AgentBootstrapDesiredState {
+                    execution_driver: None,
+                    acp_model: None,
                     template: Some("worker".into()),
                     catalog_agent_home: None,
                     workspace: None,
@@ -8081,6 +8083,8 @@ CREATE TABLE storage_domains (
                     let bootstrap = AgentBootstrapRecord::new(
                         "reborn",
                         AgentBootstrapDesiredState {
+                            execution_driver: None,
+                            acp_model: None,
                             template: None,
                             catalog_agent_home: None,
                             workspace: None,
@@ -8219,6 +8223,8 @@ CREATE TABLE storage_domains (
         let bootstrap = AgentBootstrapRecord::new(
             &tombstone.agent_id,
             AgentBootstrapDesiredState {
+                execution_driver: None,
+                acp_model: None,
                 template: None,
                 catalog_agent_home: None,
                 workspace: None,
@@ -8440,6 +8446,8 @@ CREATE TABLE storage_domains (
                         AgentBootstrapRecord::new(
                             "missing",
                             AgentBootstrapDesiredState {
+                                execution_driver: None,
+                                acp_model: None,
                                 template: None,
                                 catalog_agent_home: None,
                                 workspace: None,
@@ -8477,6 +8485,8 @@ CREATE TABLE storage_domains (
                         AgentBootstrapRecord::new(
                             "still-active",
                             AgentBootstrapDesiredState {
+                                execution_driver: None,
+                                acp_model: None,
                                 template: None,
                                 catalog_agent_home: None,
                                 workspace: None,
@@ -8520,6 +8530,8 @@ CREATE TABLE storage_domains (
                         AgentBootstrapRecord::new(
                             "mid-delete",
                             AgentBootstrapDesiredState {
+                                execution_driver: None,
+                                acp_model: None,
                                 template: None,
                                 catalog_agent_home: None,
                                 workspace: None,
@@ -8576,6 +8588,8 @@ CREATE TABLE storage_domains (
                         AgentBootstrapRecord::new(
                             "reborn-guard",
                             AgentBootstrapDesiredState {
+                                execution_driver: None,
+                                acp_model: None,
                                 template: None,
                                 catalog_agent_home: None,
                                 workspace: None,

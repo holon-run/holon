@@ -159,7 +159,7 @@ fn control_plane_post_commands_pretty_print_json_stdout() {
     ];
 
     for (args, expected_path) in cases {
-        let (output, actual_path) = run_with_mock_control_plane(args);
+        let (output, actual_path, _) = run_with_mock_control_plane(args);
         assert_eq!(actual_path, *expected_path, "args: {args:?}");
         assert_pretty_json_stdout(output, expected_path);
     }
@@ -612,7 +612,42 @@ fn events_tail_rejects_malformed_context_even_with_explicit_target() {
     }
 }
 
-fn run_with_mock_control_plane(args: &[&str]) -> (Output, String) {
+#[test]
+fn agent_create_sends_acp_driver_and_model_to_control_plane() {
+    let (output, path, request) = run_with_mock_control_plane(&[
+        "agent",
+        "create",
+        "worker",
+        "--template",
+        "worker-template",
+        "--driver",
+        "acp",
+        "--harness-profile",
+        "coding",
+        "--acp-role",
+        "Review changes",
+        "--acp-model",
+        "fast",
+    ]);
+    assert_eq!(path, "/api/control/agents/worker/create");
+    assert_pretty_json_stdout(output, &path);
+    assert!(request.starts_with("POST "));
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body["authority_class"], "operator_instruction");
+    assert_eq!(body["template"], "worker-template");
+    assert_eq!(
+        body["execution_driver"],
+        serde_json::json!({
+            "kind": "acp",
+            "harness_profile": "coding",
+            "role": "Review changes",
+        })
+    );
+    assert_eq!(body["acp_model"], "fast");
+}
+
+fn run_with_mock_control_plane(args: &[&str]) -> (Output, String, String) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock control plane");
     let addr = listener.local_addr().expect("mock control plane address");
     let handle = thread::spawn(move || {
@@ -651,7 +686,7 @@ fn run_with_mock_control_plane(args: &[&str]) -> (Output, String) {
             body
         )
         .expect("write mock response");
-        path
+        (path, request)
     });
 
     let (mut command, _home) = isolated_holon_command();
@@ -660,8 +695,8 @@ fn run_with_mock_control_plane(args: &[&str]) -> (Output, String) {
         .args(args)
         .output()
         .expect("run holon");
-    let path = handle.join().expect("mock control plane thread");
-    (output, path)
+    let (path, request) = handle.join().expect("mock control plane thread");
+    (output, path, request)
 }
 
 fn read_http_request(stream: &mut TcpStream) -> String {
@@ -675,8 +710,8 @@ fn read_http_request(stream: &mut TcpStream) -> String {
             let headers = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
             let content_length = headers
                 .lines()
-                .find_map(|line| line.split_once(':'))
-                .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
                 .and_then(|(_, value)| value.trim().parse::<usize>().ok())
                 .unwrap_or(0);
             while bytes.len().saturating_sub(header_end + 4) < content_length {

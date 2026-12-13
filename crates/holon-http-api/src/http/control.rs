@@ -1762,9 +1762,15 @@ pub async fn create_agent(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    ApiJson(request): ApiJson<CreateAgentRequest>,
+    body: Result<ApiJson<CreateAgentRequest>, (StatusCode, Json<Value>)>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    // Unknown driver kinds are rejected by serde before host validation.
+    // Give both kinds of invalid create requests the same 400 status.
+    let ApiJson(request) = body.map_err(|(status, error)| match status {
+        StatusCode::UNPROCESSABLE_ENTITY => (StatusCode::BAD_REQUEST, error),
+        _ => (status, error),
+    })?;
     let admission_context = control_admission_context(&state);
     let provided_trust = request.authority_class;
     let mut created = state
@@ -1778,6 +1784,8 @@ pub async fn create_agent(
             crate::host::AgentBootstrapExecution::Background,
             // One-time hint for the language of that first default reply.
             request.initial_response_language.as_deref(),
+            request.execution_driver,
+            request.acp_model,
         )
         .await
         .map_err(error_response)?;

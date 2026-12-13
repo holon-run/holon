@@ -4,8 +4,8 @@ use super::model::{AgentModelResolution, AgentModelSource, AgentModelState};
 use super::operator::OperatorNotificationRecord;
 use super::skills::SkillsRuntimeView;
 use super::state::{
-    AgentState, AgentTokenUsageSummary, ClosureDecision, ClosureOutcome, ProviderCooldownWait,
-    RuntimePosture, TokenUsage, WaitingReason,
+    AgentExecutionDriver, AgentState, AgentTokenUsageSummary, ClosureDecision, ClosureOutcome,
+    ProviderCooldownWait, RuntimePosture, TokenUsage, WaitingReason,
 };
 use super::task::{ChildAgentWorkspaceMode, TaskHandle};
 use super::wake::{ExternalTriggerSummary, WaitConditionSummary};
@@ -272,6 +272,10 @@ pub struct AgentBootstrapWorkspaceState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AgentBootstrapDesiredState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_driver: Option<AgentExecutionDriver>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_agent_home: Option<PathBuf>,
@@ -443,6 +447,8 @@ impl AgentBootstrapRecord {
             agent_id: agent_id.into(),
             incarnation: None,
             desired: AgentBootstrapDesiredState {
+                execution_driver: None,
+                acp_model: None,
                 template: None,
                 catalog_agent_home: None,
                 workspace: None,
@@ -490,6 +496,10 @@ pub struct AgentCreateResult {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct CreateAgentRequest {
     pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_driver: Option<AgentExecutionDriver>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
