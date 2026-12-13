@@ -16,7 +16,7 @@ use holon_config::{
 use holon_inbox::{
     mcp_subscription_binding_id, BatchProgress, BindingKind, BindingScope, BindingStatus,
     InboxBinding, InboxError, IncomingEvent, IncomingPayload, McpSubscriptionFailureKind,
-    McpSubscriptionOptions, NotifyPolicy, Receipt, WakeClass,
+    McpSubscriptionOptions, NotifyPolicy, Receipt, WakeClass, MCP_GROUP_KEY_MAX_CHARS,
 };
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeMap, time::Duration};
@@ -1383,7 +1383,7 @@ fn normalize_event_item(
     let group_key = inbox_meta
         .and_then(|m| m.get("groupKey"))
         .and_then(Value::as_str)
-        .map(|s| truncate_chars(s.trim(), MAX_LABEL_CHARS))
+        .map(|s| truncate_chars(s.trim(), MCP_GROUP_KEY_MAX_CHARS))
         .filter(|s| !s.is_empty());
 
     let wake_class = match inbox_meta

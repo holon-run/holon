@@ -400,6 +400,44 @@ pub struct ReadPage {
     pub has_more: bool,
 }
 
+pub const DEFAULT_CONTEXT_LIMIT: u64 = 10;
+pub const MAX_CONTEXT_LIMIT: u64 = 50;
+
+/// MCP ingress historically caps these keys; a key at that cap may be a prefix.
+pub const MCP_GROUP_KEY_MAX_CHARS: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextBoundary {
+    /// There is another matching retained entry beyond this side of the window.
+    More,
+    /// The end of the recorded scope, not necessarily of the upstream conversation.
+    NaturalEnd,
+    /// A pruned owner prefix was reached. It may or may not have contained matches.
+    RetentionTruncated,
+    /// The key or binding history does not support a completeness claim.
+    Uncertain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextScope {
+    SameConversation,
+    AnchorOnlyNoReliableKey,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContextWindow {
+    pub anchor_position: u64,
+    pub scope: ContextScope,
+    /// Entry metadata in ascending position order, including the anchor once.
+    pub entries: Vec<InboxEntry>,
+    pub before: ContextBoundary,
+    pub after: ContextBoundary,
+    /// Highest position pruned for this owner, or zero. Applies even when `before` is `more`.
+    pub retained_floor_position: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentStatus {
     pub head_position: u64,

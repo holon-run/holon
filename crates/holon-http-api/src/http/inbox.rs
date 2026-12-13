@@ -16,10 +16,12 @@ use holon_domain::{
     ids::{capability_id, validate_agent_id_format},
     AgentRegistryStatus,
 };
-pub use holon_inbox::{AgentStatus as InboxAgentStatus, ReadPage as InboxReadPage};
+pub use holon_inbox::{
+    AgentStatus as InboxAgentStatus, ContextWindow as InboxContextWindow, ReadPage as InboxReadPage,
+};
 use holon_inbox::{
     BindingScope, EntryDetail, InboxEntry, InboxError, IncomingEvent, IncomingPayload, ReadQuery,
-    Receipt, WakeClass,
+    Receipt, WakeClass, DEFAULT_CONTEXT_LIMIT,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -53,6 +55,14 @@ impl InboxReadQuery {
             ack_through,
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InboxContextQuery {
+    position: u64,
+    before: Option<u64>,
+    after: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -191,7 +201,12 @@ fn authorize(headers: &HeaderMap, state: &AppState, target: &str) -> HttpResult<
 fn ledger_error(error: anyhow::Error) -> (StatusCode, Json<Value>) {
     match error.downcast_ref::<InboxError>() {
         Some(InboxError::EntryNotFound) => not_found("inbox entry not found"),
-        Some(InboxError::Invalid(reason)) if *reason == "inbox page limit out of range" => {
+        Some(InboxError::Invalid(reason))
+            if matches!(
+                *reason,
+                "inbox page limit out of range" | "inbox context limit out of range"
+            ) =>
+        {
             bad_request(*reason)
         }
         Some(InboxError::GapDetected {
@@ -243,6 +258,32 @@ pub(super) async fn entries(
         .await
         .map(Json)
         .map_err(ledger_error)
+}
+
+pub(super) async fn context(
+    State(state): State<Arc<AppState>>,
+    Path(agent_id): Path<String>,
+    headers: HeaderMap,
+    query: Result<Query<InboxContextQuery>, QueryRejection>,
+) -> HttpResult<(
+    [(header::HeaderName, &'static str); 1],
+    Json<InboxContextWindow>,
+)> {
+    authorize(&headers, &state, &agent_id)?;
+    let Query(query) = query.map_err(|_| bad_request("invalid inbox context query"))?;
+    let window = state
+        .host
+        .with_inbox(move |store| {
+            store.read_context(
+                &agent_id,
+                query.position,
+                query.before.unwrap_or(DEFAULT_CONTEXT_LIMIT),
+                query.after.unwrap_or(DEFAULT_CONTEXT_LIMIT),
+            )
+        })
+        .await
+        .map_err(ledger_error)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(window)))
 }
 
 pub(super) async fn entry_detail(

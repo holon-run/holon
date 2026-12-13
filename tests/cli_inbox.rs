@@ -315,6 +315,31 @@ async fn caller_read_get_encodes_query_and_detail_without_acknowledging() {
 }
 
 #[tokio::test]
+async fn caller_context_uses_one_read_only_request_with_independent_limits() {
+    let fixture = Fixture::new().await;
+    let window = json!({
+        "anchor_position": 6,
+        "scope": "same_conversation",
+        "entries": [{"entry": {"position": 6}}, {"entry": {"position": 8}}],
+        "before": "more",
+        "after": "natural_end",
+        "retained_floor_position": 0
+    });
+    fixture.respond(StatusCode::OK, window.clone());
+    let context = fixture.caller_command(&["context", "6", "--before", "0", "--after", "2"]);
+    assert_json_output(run(context).await, &window);
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 1);
+    assert_request(
+        &requests[0],
+        Method::GET,
+        &format!("{BASE}/context?position=6&before=0&after=2"),
+        Some(CALLER),
+        None,
+    );
+}
+
+#[tokio::test]
 async fn caller_ack_and_atomic_read_use_one_post_and_print_the_envelope() {
     let fixture = Fixture::new().await;
     let page = json!({

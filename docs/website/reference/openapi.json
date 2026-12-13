@@ -14940,6 +14940,193 @@
         "title": "AgentStatus",
         "type": "object"
       },
+      "InboxContextWindow": {
+        "properties": {
+          "after": {
+            "oneOf": [
+              {
+                "const": "more",
+                "description": "There is another matching retained entry beyond this side of the window.",
+                "type": "string"
+              },
+              {
+                "const": "natural_end",
+                "description": "The end of the recorded scope, not necessarily of the upstream conversation.",
+                "type": "string"
+              },
+              {
+                "const": "retention_truncated",
+                "description": "A pruned owner prefix was reached. It may or may not have contained matches.",
+                "type": "string"
+              },
+              {
+                "const": "uncertain",
+                "description": "The key or binding history does not support a completeness claim.",
+                "type": "string"
+              }
+            ]
+          },
+          "anchor_position": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "before": {
+            "oneOf": [
+              {
+                "const": "more",
+                "description": "There is another matching retained entry beyond this side of the window.",
+                "type": "string"
+              },
+              {
+                "const": "natural_end",
+                "description": "The end of the recorded scope, not necessarily of the upstream conversation.",
+                "type": "string"
+              },
+              {
+                "const": "retention_truncated",
+                "description": "A pruned owner prefix was reached. It may or may not have contained matches.",
+                "type": "string"
+              },
+              {
+                "const": "uncertain",
+                "description": "The key or binding history does not support a completeness claim.",
+                "type": "string"
+              }
+            ]
+          },
+          "entries": {
+            "description": "Entry metadata in ascending position order, including the anchor once.",
+            "items": {
+              "properties": {
+                "acked_at": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "binding_generation": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "binding_id": {
+                  "type": "string"
+                },
+                "entry": {
+                  "properties": {
+                    "entry_id": {
+                      "type": "string"
+                    },
+                    "position": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "entry_id",
+                    "position"
+                  ],
+                  "type": "object"
+                },
+                "event_name": {
+                  "type": "string"
+                },
+                "external_event_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "group_key": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "occurred_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "owner_agent_id": {
+                  "type": "string"
+                },
+                "payload_size": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provenance": true,
+                "received_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "subject": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "summary": {
+                  "type": "string"
+                },
+                "wake_class": {
+                  "enum": [
+                    "immediate",
+                    "windowed",
+                    "record_only"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "owner_agent_id",
+                "entry",
+                "binding_id",
+                "binding_generation",
+                "source",
+                "event_name",
+                "wake_class",
+                "summary",
+                "payload_size",
+                "provenance",
+                "occurred_at",
+                "received_at"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "retained_floor_position": {
+            "description": "Highest position pruned for this owner, or zero. Applies even when `before` is `more`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scope": {
+            "enum": [
+              "same_conversation",
+              "anchor_only_no_reliable_key"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "anchor_position",
+          "scope",
+          "entries",
+          "before",
+          "after",
+          "retained_floor_position"
+        ],
+        "title": "ContextWindow",
+        "type": "object"
+      },
       "InboxEntryDetail": {
         "properties": {
           "metadata": {
@@ -32561,6 +32748,124 @@
           }
         ],
         "summary": "Acknowledge inbox entries",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/inbox/context": {
+      "get": {
+        "description": "Reads the anchor and nearest preceding and following entries in the same recorded conversation, in ascending position order. This does not acknowledge entries. A missing or expired anchor returns 404.",
+        "operationId": "getInboxContext",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required.",
+            "in": "header",
+            "name": "x-holon-caller-agent-id",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exact delivery position of the anchor in the target inbox.",
+            "in": "query",
+            "name": "position",
+            "required": true,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Maximum number of matching entries preceding the anchor.",
+            "in": "query",
+            "name": "before",
+            "schema": {
+              "default": 10,
+              "maximum": 50,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Maximum number of matching entries following the anchor.",
+            "in": "query",
+            "name": "after",
+            "schema": {
+              "default": 10,
+              "maximum": 50,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxContextWindow"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No retained entry at this position in the authorized inbox."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Read an anchored inbox context window",
         "tags": [
           "control"
         ]

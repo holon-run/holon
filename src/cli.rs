@@ -136,6 +136,19 @@ pub enum InboxCommands {
         #[command(flatten)]
         query: InboxReadOptions,
     },
+    /// Read entries around a position in the same recorded conversation, without acknowledging them
+    Context {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(value_name = "POSITION")]
+        position: u64,
+        /// Maximum entries preceding the anchor (0–50, default 10).
+        #[arg(long, value_name = "N")]
+        before: Option<u64>,
+        /// Maximum entries following the anchor (0–50, default 10).
+        #[arg(long, value_name = "N")]
+        after: Option<u64>,
+    },
     /// Acknowledge explicit entry IDs or all entries through a position
     #[command(group(ArgGroup::new("ack_target").required(true).args(["entry_ids", "through"])))]
     Ack {

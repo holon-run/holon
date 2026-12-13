@@ -21,6 +21,7 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
     let explicit_agent = match &command {
         InboxCommands::Status { agent }
         | InboxCommands::Read { agent, .. }
+        | InboxCommands::Context { agent, .. }
         | InboxCommands::Ack { agent, .. }
         | InboxCommands::Webhook { agent, .. }
         | InboxCommands::Subscribe { agent, .. }
@@ -85,6 +86,30 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
             let query = page_query(&query);
             client
                 .get_control_json(&format!("{}/entries{query}", url.path()))
+                .await?
+        }
+        InboxCommands::Context {
+            position,
+            before,
+            after,
+            ..
+        } => {
+            {
+                let mut query = url.query_pairs_mut();
+                query.append_pair("position", &position.to_string());
+                if let Some(before) = before {
+                    query.append_pair("before", &before.to_string());
+                }
+                if let Some(after) = after {
+                    query.append_pair("after", &after.to_string());
+                }
+            }
+            client
+                .get_control_json(&format!(
+                    "{}/context?{}",
+                    url.path(),
+                    url.query().unwrap_or_default()
+                ))
                 .await?
         }
         InboxCommands::Ack {

@@ -1338,6 +1338,48 @@
   },
   {
     "method": "get",
+    "path": "/api/control/agents/{agent_id}/inbox/context",
+    "handler": "context",
+    "operation_id": "getInboxContext",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "after",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "before",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "position",
+        "location": "query",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/agents/{agent_id}/inbox/entries",
     "handler": "entries",
     "operation_id": "listInboxEntries",

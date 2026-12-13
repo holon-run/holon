@@ -2838,6 +2838,41 @@
     "aliases": []
   },
   {
+    "path": "inbox.context",
+    "positionals": [
+      {
+        "name": "position",
+        "value_name": "POSITION",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "after",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "before",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "inbox.read",
     "positionals": [
       {

@@ -145,6 +145,48 @@ pub async fn inbox_reads_and_acks_owner_scoped_ledger() -> Result<()> {
     assert_eq!(grouped["entries"].as_array().unwrap().len(), 1);
     assert_eq!(grouped["entries"][0]["count"], 2);
     assert_eq!(grouped["entries"][0]["last_position"], 2);
+    let response = get("context?position=2&before=1&after=0")
+        .header(CALLER, "default")
+        .send()
+        .await?;
+    assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+    let window = expect_json(response, ok).await?;
+    assert_eq!(window["anchor_position"], 2);
+    assert_eq!(window["scope"], "same_conversation");
+    assert_eq!(window["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(window["entries"][0]["entry"]["entry_id"], ids[0]);
+    assert_eq!(window["entries"][1]["entry"]["entry_id"], ids[1]);
+    assert_eq!(window["before"], "natural_end");
+    assert_eq!(window["after"], "natural_end");
+    assert_eq!(
+        expect_json(get("context?position=2").send().await?, ok).await?,
+        window
+    );
+    for query in [
+        "position=2&before=51",
+        "position=2&after=-1",
+        "position=2&ack_through=2",
+        "before=0",
+    ] {
+        assert_eq!(
+            get(&format!("context?{query}")).send().await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let denied = get("context?position=2")
+        .header(CALLER, "other")
+        .send()
+        .await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let denied_missing = get("context?position=4")
+        .header(CALLER, "other")
+        .send()
+        .await?;
+    assert_eq!(denied_missing.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        denied.json::<Value>().await?,
+        denied_missing.json::<Value>().await?
+    );
     assert_eq!(expect_json(get("status").send().await?, ok).await?, before);
     assert_eq!(
         get("entries?ack_through=3").send().await?.status(),
@@ -220,6 +262,22 @@ pub async fn inbox_reads_and_acks_owner_scoped_ledger() -> Result<()> {
     let status = expect_json(get("status").send().await?, ok).await?;
     assert_eq!(status["retained_floor_position"], 2);
     assert_eq!(status["unread_count"], 1);
+    let expired = expect_json(
+        get("context?position=2").send().await?,
+        StatusCode::NOT_FOUND,
+    )
+    .await?;
+    let absent = expect_json(
+        get("context?position=4").send().await?,
+        StatusCode::NOT_FOUND,
+    )
+    .await?;
+    assert_eq!(expired, absent);
+    assert!(expired.get("retained_floor_position").is_none());
+    let retained = expect_json(get("context?position=3").send().await?, ok).await?;
+    assert_eq!(retained["retained_floor_position"], 2);
+    assert_eq!(retained["before"], "retention_truncated");
+    assert_eq!(retained["after"], "natural_end");
     let gap = expect_json(get("entries?after_position=1").send().await?, conflict).await?;
     assert_eq!(gap["code"], "gap_detected");
     assert_eq!(gap["retained_floor_position"], 2);
