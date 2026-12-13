@@ -542,7 +542,12 @@ starting a runtime. The page cursor is a continuation over `(updated_at DESC,
 agent_id ASC)` for that supervisor and filter, not a pinned roster snapshot.
 
 Operator attention uses the timestamp of the underlying wait, recovery pause,
-or lifecycle transition. Live ACP permission and elicitation prompts contribute
+or lifecycle transition. Without a matching wait, a WorkItem in `NeedsInput`
+uses `parked_at`, stamped on entry and preserved across objective, todo and
+note edits. A `blocked_by` note alone does not request operator attention;
+entering `NeedsInput` supersedes any earlier note timestamp. Legacy records
+without a transition timestamp use WorkItem creation as a stable lower bound.
+Live ACP permission and elicitation prompts contribute
 only their kind-specific reason and creation time, not their payload. The host
 captures that live metadata as the first SQLite read pins its committed view;
 answering, timing out or dropping a prompt removes it rather than relying on

@@ -836,6 +836,178 @@ async fn agent_scoped_operator_wait_without_work_item_enters_needs_you() -> Resu
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
+async fn manually_parked_work_item_attention_since_prefers_parked_at() -> Result<()> {
+    use holon_domain::{AgentSchedulingPosture, OperatorAttentionKind, WorkItemPlanStatus};
+
+    for legacy in [false, true] {
+        let (_home, host) = test_host();
+        let db = host.runtime_db();
+        let root = append_public_identity(&host, "block-root");
+        let mut work = WorkItemRecord::new(
+            "block-root",
+            "rollout awaiting operator choice",
+            WorkItemState::Open,
+        );
+        work.plan_status = WorkItemPlanStatus::NeedsInput;
+        let parked_at = chrono::DateTime::from_timestamp_millis(
+            (root.updated_at + chrono::Duration::seconds(20)).timestamp_millis(),
+        )
+        .expect("valid millisecond parked_at");
+        work.created_at = parked_at - chrono::Duration::seconds(10);
+        work.parked_at = (!legacy).then_some(parked_at);
+        // Objective/todo edits keep moving `updated_at` while the item stays
+        // parked; attention `since` must stay on the entry timestamp (#5181 §2).
+        work.updated_at = parked_at + chrono::Duration::seconds(40);
+        db.work_items().insert_new(&work)?;
+        let mut state = AgentState::new("block-root");
+        state.status = AgentStatus::Asleep;
+        state.current_work_item_id = Some(work.id.clone());
+        db.agent_states().upsert_for_fixture(&state)?;
+        host.refresh_agent_list()?;
+
+        let snap = host
+            .agent_roster_snapshot()?
+            .agents
+            .into_iter()
+            .find(|entry| entry.agent.identity.agent_id == "block-root")
+            .expect("manually parked agent must surface in roster snapshot")
+            .agent;
+        assert_eq!(
+            snap.scheduling_posture.posture,
+            AgentSchedulingPosture::WaitingForOperator
+        );
+        let attention = snap
+            .roster
+            .operator_attention
+            .expect("manual park must project operator_attention");
+        assert_eq!(attention.kind, OperatorAttentionKind::WaitingForOperator);
+        assert_eq!(
+            attention.since,
+            if legacy { work.created_at } else { parked_at }
+        );
+
+        let list_entry = host
+            .list_agent_entries()
+            .await?
+            .into_iter()
+            .find(|entry| entry.identity.agent_id == "block-root")
+            .expect("manually parked agent must surface in /agents/list");
+        assert_eq!(list_entry.roster.operator_attention, Some(attention));
+        host.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn manual_park_stamp_survives_field_edits_until_unparked() -> Result<()> {
+    use holon_domain::WorkItemPlanStatus;
+
+    let (_home, host) = test_host();
+    let owner = host.config().default_agent_id.clone();
+    let runtime = host
+        .activate_agent(&owner, RuntimeActivationReason::AgentLifecycle)
+        .await?;
+    let work = runtime
+        .create_work_item("rollout objective".into(), None, None, Vec::new())
+        .await?;
+    assert_eq!(work.parked_at, None);
+
+    let parked = runtime
+        .update_work_item_fields(
+            work.id.clone(),
+            None,
+            Some(WorkItemPlanStatus::NeedsInput),
+            None,
+            None,
+            None,
+        )
+        .await?;
+    let plan_stamp = parked
+        .parked_at
+        .expect("entering NeedsInput must stamp the park entry timestamp");
+    let edited = runtime
+        .update_work_item_fields(
+            work.id.clone(),
+            Some("rollout objective after edit".into()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+    assert_eq!(
+        edited.parked_at,
+        Some(plan_stamp),
+        "objective edits must not move the park entry timestamp"
+    );
+    assert_eq!(plan_stamp, parked.updated_at);
+    let resumed = runtime
+        .update_work_item_fields(
+            work.id.clone(),
+            None,
+            Some(WorkItemPlanStatus::Ready),
+            None,
+            None,
+            None,
+        )
+        .await?;
+    assert_eq!(resumed.parked_at, None);
+
+    let blocked = runtime
+        .update_work_item_fields(
+            work.id.clone(),
+            None,
+            None,
+            None,
+            None,
+            Some(Some("waiting for CI".into())),
+        )
+        .await?;
+    let block_stamp = blocked
+        .parked_at
+        .expect("setting blocked_by must stamp the park entry timestamp");
+    assert_eq!(block_stamp, blocked.updated_at);
+    let edited_blocked = runtime
+        .update_work_item_fields(work.id.clone(), None, None, None, Some(Vec::new()), None)
+        .await?;
+    assert_eq!(
+        edited_blocked.parked_at,
+        Some(block_stamp),
+        "todo edits must not move the park entry timestamp"
+    );
+    let waiting = runtime
+        .update_work_item_fields(
+            work.id.clone(),
+            None,
+            Some(WorkItemPlanStatus::NeedsInput),
+            None,
+            None,
+            None,
+        )
+        .await?;
+    assert_eq!(waiting.parked_at, Some(waiting.updated_at));
+    let unblocked = runtime
+        .update_work_item_fields(work.id.clone(), None, None, None, None, Some(None))
+        .await?;
+    assert_eq!(unblocked.blocked_by, None);
+    assert_eq!(unblocked.parked_at, waiting.parked_at);
+    let initial = runtime
+        .create_work_item(
+            "initially parked".into(),
+            Some(WorkItemPlanStatus::NeedsInput),
+            None,
+            Vec::new(),
+        )
+        .await?;
+    assert_eq!(initial.parked_at, Some(initial.created_at));
+    drop(runtime);
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
 async fn legacy_supervised_child_resolves_supervisor_and_preserves_canonical_closed() -> Result<()> {
     use holon_domain::{
         AgentLifecycleAttachment, AgentSupervisionRecord, AgentSupervisionState, TaskKind,

@@ -120,7 +120,9 @@ pub(crate) fn derive_operator_attention<'a>(
                 open_work_items
                     .into_iter()
                     .find(|item| item.id == work_id)
-                    .map(|item| item.updated_at)
+                    // Legacy rows lack the transition time. Use a stable lower
+                    // bound rather than reordering attention on every edit.
+                    .map(|item| item.parked_at.unwrap_or(item.created_at))
             })
         })
         .unwrap_or(identity.created_at);

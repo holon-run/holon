@@ -1426,6 +1426,7 @@ fn tui_work_item_from_dto(item: SlimWorkItemDto) -> WorkItemSchedulingProjection
             todo_list: Vec::new(),
             work_refs: Vec::new(),
             blocked_by: item.blocked_by,
+            parked_at: None,
             blocked_by_wait_id: None,
             recheck_at: item.recheck_at,
             recheck_consumed_at: None,

@@ -1334,6 +1334,7 @@ impl RuntimeHost {
                 completing.revision = existing.revision.saturating_add(1);
                 completing.state = WorkItemState::Completing;
                 completing.blocked_by = None;
+                completing.parked_at = None;
                 completing.recheck_at = None;
                 completing.recheck_consumed_at = None;
                 completing.completion_intent = Some(WorkItemCompletionIntent {
@@ -1399,6 +1400,7 @@ impl RuntimeHost {
             completed.revision = completing.revision.saturating_add(1);
             completed.state = WorkItemState::Completed;
             completed.blocked_by = None;
+            completed.parked_at = None;
             completed.recheck_at = None;
             completed.recheck_consumed_at = None;
             completed.result_brief_id = Some(brief.id.clone());
