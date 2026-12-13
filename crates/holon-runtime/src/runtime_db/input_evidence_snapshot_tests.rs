@@ -516,6 +516,54 @@ fn recent_transcript_canonical_window_excludes_other_generations_and_bounds_work
     Ok(())
 }
 
+#[test]
+fn trusted_operator_window_stops_after_visible_head_and_lookahead() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_dir, db) = fresh()?;
+    let mut connection = db.connection()?;
+    connection.execute_batch(
+        r#"WITH RECURSIVE history(seq) AS (
+             VALUES(1) UNION ALL SELECT seq+1 FROM history WHERE seq<10000
+           )
+           INSERT INTO messages(evidence_id,agent_id,message_id,message_seq,created_at,kind,
+                                payload_json,identity_incarnation,input_evidence_revision)
+           SELECT printf('m-%05d',seq),'agent-a',printf('m-%05d',seq),seq,'2026-10-01',
+                  'operator_prompt','{"authority_class":"operator_instruction","origin":{"kind":"operator"}}',
+                  CASE WHEN seq=9999 THEN 2 ELSE 1 END,1 FROM history;
+           INSERT INTO input_evidence_prune_tombstones
+             (agent_id,identity_incarnation,family,record_id,prune_revision)
+           VALUES ('agent-a',1,'message','m-10000',2);"#,
+    )?;
+    let ticks = Arc::new(AtomicUsize::new(0));
+    connection.progress_handler(
+        1_000,
+        Some({
+            let ticks = ticks.clone();
+            move || {
+                ticks.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }),
+    );
+    let tx = connection.transaction()?;
+    let keys = qualified_window_keys(
+        &tx,
+        &scope(),
+        &Binding { seed_id: None },
+        &InputWindowSelector::TrustedOperator,
+        2,
+    )?;
+    assert_eq!(keys[0].id, "m-09998");
+    assert_eq!(keys[1].id, "m-09997");
+    let steps = ticks.load(Ordering::Relaxed) * 1_000;
+    assert!(
+        steps < 10_000,
+        "operator head used at least {steps} VM steps"
+    );
+    Ok(())
+}
+
 fn identity() -> AgentIdentityRecord {
     AgentIdentityRecord::new(
         "agent-a",

@@ -264,8 +264,15 @@ unconsumed and return the last consumed candidate's continuation. At most one
 unconsumed lookahead is used to establish continuation; it is not hashed or
 decoded and never advances the watermark. This also applies to empty pages.
 The fixed input budget is not a total-memory or wall-clock bound; existing
-qualification, material accounting, cancellation, and owner reservation remain
-in force.
+qualification, material accounting and cancellation remain in force.
+
+Finite pages bind the admitted incarnation before queuing. Each page validates
+that exact active identity, recovery window, bounds and rows in one committed
+SQLite snapshot. A stable, clean owner publication across snapshot acquisition
+allows the page to proceed during input preparation. Otherwise the reader is
+released before reserving and reconciling as usual, before any candidate scan.
+Later commits are visible only to subsequent requests. Stream bootstrap retains
+its owner reservation.
 
 If the first candidate itself exceeds 8 MiB, fail the entire request with the
 existing error envelope: `code=event_page_resource_exhausted`, `domain=runtime`,

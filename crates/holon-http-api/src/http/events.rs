@@ -16,12 +16,11 @@ pub async fn events(
     authorize_remote_access(&headers, &state).map_err(authentication_error_response)?;
     let emit_projection_effect = projection_effect_emission_enabled(&state);
     let event_kind = query.event_kind;
-    let storage = state
+    let (storage, target) = state
         .host
-        .operator_agent_read_storage(&agent_id)
+        .admit_event_page(&agent_id)
         .map_err(agent_access_error)?;
     let read_state = Arc::clone(&state);
-    let read_agent_id = agent_id.clone();
     let handle = tokio::runtime::Handle::current();
     let before_seq = query.before_seq;
     let after_seq = query.after_seq;
@@ -33,8 +32,8 @@ pub async fn events(
                 .runtime_db()?
                 .ok_or_else(|| anyhow::anyhow!("Event read requires runtime database"))?
                 .with_read_scope(scope);
-            Ok(read_state.host.operator_event_page_scoped(
-                &read_agent_id,
+            Ok(read_state.host.operator_finite_event_page_scoped(
+                target,
                 before_seq,
                 after_seq,
                 limit,
@@ -42,12 +41,12 @@ pub async fn events(
                     EventPageOrder::Asc => EventLogPageOrder::Asc,
                     EventPageOrder::Desc => EventLogPageOrder::Desc,
                 },
-                Some(crate::runtime_db::current_query::EventPageScan {
+                crate::runtime_db::current_query::EventPageScan {
                     kind: event_kind.as_deref(),
-                }),
+                },
                 &db,
                 &handle,
-                |_| Ok(|_: &AuditEvent| true),
+                |_: &AuditEvent| true,
             ))
         })
         .await
