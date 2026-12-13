@@ -602,10 +602,14 @@ impl RuntimeHandle {
             .as_ref()
             .map(|snapshot| snapshot.token.clone())
             .unwrap_or_else(tokio_util::sync::CancellationToken::new);
+        let attachments = super::agent_message_delivery::extract_materialized_attachments(
+            message.metadata.as_ref(),
+        );
         let text = self
             .run_acp_turn(
                 &message.agent_id,
                 &prompt,
+                &attachments,
                 &execution,
                 binding,
                 &turn_metadata,

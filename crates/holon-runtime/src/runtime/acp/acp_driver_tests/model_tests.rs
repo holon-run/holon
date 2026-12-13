@@ -257,6 +257,7 @@ async fn rejected_or_unsupported_model_never_prompts_the_harness() {
             .run_acp_turn(
                 "default",
                 "must not prompt",
+                &[],
                 &execution(workspace.path(), true),
                 &antigravity_binding(),
                 &metadata,

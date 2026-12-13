@@ -190,7 +190,9 @@ pub(crate) use agent_message_delivery::legacy_cross_agent_caller_bindings_match;
 pub(crate) use agent_message_delivery::{
     enable_delivery_checkpoint, release_delivery_checkpoint, wait_for_delivery_checkpoint,
 };
-pub use agent_message_delivery::{AgentMessageDeliveryService, PreparedAgentMessageDelivery};
+pub use agent_message_delivery::{
+    AgentMessageDeliveryService, MaterializedPromptAttachment, PreparedAgentMessageDelivery,
+};
 pub(crate) use closure::runtime_error_active;
 pub(crate) use lifecycle::build_child_agent_observability_with_active_tasks;
 pub(crate) use lifecycle::LightweightAgentStateProjection;
