@@ -334,13 +334,19 @@ def suite_command(suite: str, all_targets: list[str], test_threads: str | None) 
         if missing:
             raise ValueError(f"unknown application integration targets: {sorted(missing)}")
         members += APP_CLI_TARGETS
-    command = ["cargo", "test"]
+    nextest = suite == "control" and os.environ.get("CI_CONTROL_NEXTEST") == "true"
+    command = (
+        ["cargo", "nextest", "run", "--locked", "--profile", "control", "--no-fail-fast"]
+        if nextest else ["cargo", "test"]
+    )
     if members is None:
         command += ["--lib", "--bins"]
     else:
         for name in members:
             command += ["--test", name]
     threads = test_threads or THREAD_DEFAULTS.get(suite, SERIAL_TEST_THREADS)
+    if nextest:
+        return command + [f"--test-threads={threads}"]
     return command + ["--", f"--test-threads={threads}"]
 
 
@@ -537,7 +543,7 @@ def command_run(args: argparse.Namespace) -> None:
     commands = suite_commands(args.suite, all_targets, args.test_threads)
     for command in commands:
         printable = " ".join(command)
-        if len(printable) > 200:
+        if len(printable) > 200 and command[:2] == ["cargo", "test"]:
             printable = f"{' '.join(command[:6])} <{len(command) - 7} test names>"
         print(f"$ {printable}", file=sys.stderr)
         completed = subprocess.run(

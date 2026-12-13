@@ -54,3 +54,30 @@ Record non-obvious decisions in the PR; no per-test form is required.
 - [Docker release acceptance](docker-acceptance.md)
 - [OIDC authentication](oidc-authentication-case.md)
 - [Live LLM baseline](live-llm-baseline.md)
+
+## HTTP control runner pilot
+
+The Linux CI `control` shard uses cargo-nextest 0.9.152. Run the same
+integration targets locally from the repository root with Git on PATH.
+
+```sh
+cargo install --locked cargo-nextest --version 0.9.152
+CI_CONTROL_NEXTEST=true make test-shard SHARD=control
+```
+
+For a Cargo comparison, run `make test-shard SHARD=control` without the
+environment variable. Both commands select the existing control binaries,
+including the real daemon cases. To isolate those cases for diagnosis, use
+`cargo nextest run --locked --profile control --test http_control -E 'test(/^real_daemon_/)'`.
+The other HTTP cases can also use Git through shared fixtures. On macOS,
+if the worktree summary test times out, compare both runners with the
+physical temporary directory path (`export TMPDIR="$(cd "$TMPDIR" && pwd -P)/"`).
+
+The control profile runs one case per process, serially, with no retries.
+It reports slow cases every minute and starts termination after three minutes.
+Other tests continue after a failure. Inspect `target/nextest/control/junit.xml`
+for case timings and failures. CI sums the case times for each target,
+excluding runner overhead. The job timeout still bounds the whole shard.
+
+The pilot leaves runtime libtest groups and ignored tests unchanged. Run
+documentation tests separately with `cargo test --locked --doc`.

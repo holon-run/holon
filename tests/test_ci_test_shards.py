@@ -100,12 +100,27 @@ class CiTestShardsTests(unittest.TestCase):
         )
         self.assertEqual(ci_test_shards.validation_problems(targets), [])
 
+    def test_nextest_pilot_keeps_all_control_binaries_and_serial_execution(self):
+        command = ci_test_shards.suite_command
+        with mock.patch.dict("os.environ", {"CI_CONTROL_NEXTEST": "false"}):
+            baseline = command("control", FAKE_TARGETS, None)
+            cli = command("cli", FAKE_TARGETS, None)
+        with mock.patch.dict("os.environ", {"CI_CONTROL_NEXTEST": "true"}):
+            pilot = command("control", FAKE_TARGETS, None)
+            self.assertEqual(pilot[:3], ["cargo", "nextest", "run"])
+            self.assertEqual(pilot[pilot.index("--test"):-1], baseline[2:-2])
+            self.assertEqual(pilot[-1], "--test-threads=1")
+            self.assertIn("--no-fail-fast", pilot)
+            self.assertNotIn("--", pilot)
+            self.assertEqual(command("cli", FAKE_TARGETS, None), cli)
+
     def test_lib_suite_uses_two_threads_and_integration_shards_stay_serial(self):
         with mock.patch.object(
             ci_test_shards, "cargo_test_targets", return_value=FAKE_TARGETS
         ):
             lib = ci_test_shards.suite_command("lib", FAKE_TARGETS, None)
-            control = ci_test_shards.suite_command("control", FAKE_TARGETS, None)
+            with mock.patch.dict("os.environ", {"CI_CONTROL_NEXTEST": "false"}):
+                control = ci_test_shards.suite_command("control", FAKE_TARGETS, None)
             serial = ci_test_shards.suite_command("serial", FAKE_TARGETS, None)
         self.assertEqual(
             lib, ["cargo", "test", "--lib", "--bins", "--", "--test-threads=2"]

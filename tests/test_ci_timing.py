@@ -8,6 +8,7 @@ from scripts.ci_timing import (
     historical_summary,
     merge_test_target_reports,
     parse_test_log,
+    parse_nextest_junit,
     render_summary,
     workflow_metrics,
 )
@@ -25,6 +26,17 @@ def job(name, started, completed, conclusion="success", steps=None):
 
 
 class CiTimingTests(unittest.TestCase):
+    def test_nextest_control_target_time_includes_timed_out_cases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "junit.xml"
+            path.write_text(
+                '<testsuites><testsuite name="holon::http_control">'
+                '<testcase time="1.25"/><testcase time="3"><failure type="test timeout"/>'
+                '</testcase></testsuite></testsuites>'
+            )
+            report = parse_nextest_junit(path)
+        self.assertEqual(report["targets"], [{"name": "tests/http_control.rs", "seconds": 4.25}])
+
     def test_parse_test_log_collects_targets_and_slow_targets(self):
         report = parse_test_log(
             """

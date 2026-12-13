@@ -7,6 +7,7 @@ import argparse
 import json
 import math
 import re
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -105,6 +106,26 @@ def parse_test_log(text: str) -> dict[str, Any]:
             )
             current_target = None
 
+    return test_target_report(targets)
+
+
+def parse_nextest_junit(path: Path) -> dict[str, Any]:
+    # The control profile is serial. Nextest reports time on cases, not suites.
+    targets = []
+    for suite in ET.parse(path).findall("testsuite"):
+        name = suite.attrib["name"].split("::")[-1]
+        seconds = sum(float(case.attrib["time"]) for case in suite.findall("testcase"))
+        targets.append({"name": f"tests/{name}.rs", "seconds": round(seconds, 3)})
+    report = test_target_report(targets)
+    report["individual_test_timing"] = {
+        "status": "available",
+        "budget_seconds": DEFAULT_BUDGETS_SECONDS["individual_test"],
+        "source": "control JUnit artifact",
+    }
+    return report
+
+
+def test_target_report(targets: list[dict[str, Any]]) -> dict[str, Any]:
     targets.sort(key=lambda target: (-target["seconds"], target["name"]))
     slow_targets = [
         target
@@ -388,7 +409,10 @@ def render_summary(report: dict[str, Any]) -> str:
 
 
 def command_parse_test_log(args: argparse.Namespace) -> None:
-    report = parse_test_log(args.input.read_text(errors="replace"))
+    if args.nextest_junit:
+        report = parse_nextest_junit(args.nextest_junit)
+    else:
+        report = parse_test_log(args.input.read_text(errors="replace"))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
 
@@ -427,7 +451,9 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     test_log = subparsers.add_parser("parse-test-log")
-    test_log.add_argument("--input", type=Path, required=True)
+    source = test_log.add_mutually_exclusive_group(required=True)
+    source.add_argument("--input", type=Path)
+    source.add_argument("--nextest-junit", type=Path)
     test_log.add_argument("--output", type=Path, required=True)
     test_log.set_defaults(func=command_parse_test_log)
 

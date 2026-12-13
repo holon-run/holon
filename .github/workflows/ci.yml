@@ -55,6 +55,7 @@ on:
       - "scripts/ci_timing.py"
       - "scripts/ci_rust_selection.py"
       - "scripts/ci_test_shards.py"
+      - ".config/nextest.toml"
       - "scripts/validate-agent-templates*.py"
       - "scripts/beta-real-lib-*.sh"
       - "scripts/test-beta-real-lib-smoke-*.sh"
@@ -114,6 +115,7 @@ on:
       - "scripts/ci_timing.py"
       - "scripts/ci_rust_selection.py"
       - "scripts/ci_test_shards.py"
+      - ".config/nextest.toml"
       - "scripts/validate-agent-templates*.py"
       - "scripts/beta-real-lib-*.sh"
       - "scripts/test-beta-real-lib-smoke-*.sh"
@@ -199,6 +201,7 @@ jobs:
               - 'packages/api-sdk/**'
               - 'packages/app-sdk/**'
               - 'scripts/ci_test_shards.py'
+              - '.config/nextest.toml'
               - 'scripts/ci_rust_selection.py'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -1149,6 +1152,7 @@ jobs:
       CI_RUNTIME_TESTS_ONLY: ${{ needs.changes.outputs.runtime_tests_only }}
       CI_RUNTIME_TEST_GROUPS: ${{ needs.changes.outputs.runtime_test_groups }}
       CI_LIB_COMPILE_TIMING: "true"
+      CI_CONTROL_NEXTEST: ${{ matrix.shard == 'control' }}
       RUSTFLAGS: -D warnings
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
@@ -1185,6 +1189,19 @@ jobs:
         if: matrix.shard == 'misc'
         run: make app-sdk
 
+      - name: Install pinned nextest for HTTP control
+        if: matrix.shard == 'control'
+        run: |
+          set -euo pipefail
+          version=0.9.152
+          archive="cargo-nextest-${version}-x86_64-unknown-linux-gnu.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${version}/$archive"
+          echo "d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a  $archive" | sha256sum --check
+          mkdir nextest-bin
+          tar -xzf "$archive" -C nextest-bin cargo-nextest
+          echo "$RUNNER_TEMP/nextest-bin" >> "$GITHUB_PATH"
+
       - name: Run test shard
         run: |
           set -o pipefail
@@ -1197,8 +1214,12 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
-          python3 scripts/ci_timing.py parse-test-log \
-            --input target/ci-timing/rust-test.log \
+          source=(--input target/ci-timing/rust-test.log)
+          if [[ "$CI_CONTROL_NEXTEST" == true ]]; then
+            cp target/nextest/control/junit.xml target/ci-timing/control-junit.xml
+            source=(--nextest-junit target/ci-timing/control-junit.xml)
+          fi
+          python3 scripts/ci_timing.py parse-test-log "${source[@]}" \
             --output target/ci-timing/rust-test-targets.json
 
       - name: Upload Rust test timing
@@ -1209,6 +1230,7 @@ jobs:
           path: |
             target/ci-timing/rust-test-targets.json
             target/ci-timing/lib-test-names-*.json
+            target/ci-timing/control-junit.xml
           if-no-files-found: warn
 
   rust-concurrent:
