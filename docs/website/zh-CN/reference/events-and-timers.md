@@ -25,7 +25,7 @@ order: 39
 | `POST /api/control/agents/:agent_id/inbox/webhooks/rotate` | 轮换命名 Webhook token 并返回新 URL（`Cache-Control: no-store`） |
 | `POST /api/control/agents/:agent_id/inbox/webhooks/revoke` | 吊销命名 Webhook 绑定 |
 
-使用 `holon inbox webhook`（`list`、`ensure`、`rotate`、`revoke`）或上述控制面 HTTP 路由管理收件箱 Webhook。返回的 Webhook URL 包含能力凭据机密，切勿打印到对话记录、粘贴到 Issue 或提交进版本控制。
+使用 `holon inbox webhook`（`list`、`url`、`rotate`、`revoke`）或上述控制面 HTTP 路由管理收件箱 Webhook。返回的 Webhook URL 包含能力凭据机密，切勿打印到对话记录、粘贴到 Issue 或提交进版本控制。
 
 收件箱 Webhook 入口会按以下规则映射常见请求头：
 

@@ -28,7 +28,7 @@ coalescing, and inbox read/ack consumption:
 | `POST /api/control/agents/:agent_id/inbox/webhooks/rotate` | Rotate the named webhook token and return the new URL (`Cache-Control: no-store`) |
 | `POST /api/control/agents/:agent_id/inbox/webhooks/revoke` | Revoke the named webhook binding |
 
-Manage inbox webhooks with `holon inbox webhook` (`list`, `ensure`, `rotate`,
+Manage inbox webhooks with `holon inbox webhook` (`list`, `url`, `rotate`,
 `revoke`) or the control-plane HTTP routes above. Returned webhook URLs contain
 capability secrets; never print them into transcripts, paste them into issues,
 or commit them to source control.
