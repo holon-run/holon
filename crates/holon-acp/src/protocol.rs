@@ -212,6 +212,26 @@ impl SessionCapabilities {
     pub fn supports_list(&self) -> bool {
         declares(&self.list)
     }
+
+    /// Whether the agent explicitly advertises append-mode `systemPrompt` support.
+    ///
+    /// Per RFC §3.3, bare `true` or `{}` without explicit append semantics is
+    /// treated as unsupported so Holon never risks replacing the harness base
+    /// system prompt.
+    pub fn supports_system_prompt_append(&self) -> bool {
+        match &self.system_prompt {
+            Some(Value::Object(obj)) => {
+                if obj.get("append").and_then(Value::as_bool) == Some(false)
+                    || obj.get("mode").and_then(Value::as_str) == Some("replace")
+                {
+                    return false;
+                }
+                obj.get("append").and_then(Value::as_bool) == Some(true)
+                    || obj.get("mode").and_then(Value::as_str) == Some("append")
+            }
+            _ => false,
+        }
+    }
 }
 
 /// ACP v1 presence semantics: an object declaration (typically `{}`) or `true`
@@ -1048,5 +1068,24 @@ mod tests {
         let unknown: PromptResult =
             serde_json::from_value(json!({"stopReason": "future"})).unwrap();
         assert_eq!(unknown.stop_reason, StopReason::Unknown);
+    }
+
+    #[test]
+    fn system_prompt_capability_requires_explicit_append_semantics() {
+        let caps_with = |val: Option<Value>| SessionCapabilities {
+            system_prompt: val,
+            ..Default::default()
+        };
+        assert!(!caps_with(None).supports_system_prompt_append());
+        assert!(!caps_with(Some(Value::Null)).supports_system_prompt_append());
+        assert!(!caps_with(Some(json!(false))).supports_system_prompt_append());
+        assert!(!caps_with(Some(json!(true))).supports_system_prompt_append());
+        assert!(!caps_with(Some(json!({}))).supports_system_prompt_append());
+        assert!(!caps_with(Some(json!({"append": false}))).supports_system_prompt_append());
+        assert!(!caps_with(Some(json!({"mode": "replace"}))).supports_system_prompt_append());
+        assert!(!caps_with(Some(json!({"append": false, "mode": "append"})))
+            .supports_system_prompt_append());
+        assert!(caps_with(Some(json!({"append": true}))).supports_system_prompt_append());
+        assert!(caps_with(Some(json!({"mode": "append"}))).supports_system_prompt_append());
     }
 }

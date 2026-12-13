@@ -1684,9 +1684,20 @@ fn resolve_profile(
         .role
         .clone()
         .or_else(|| overrides.and_then(|profile| profile.role.clone()));
+    let thinking_level = overrides
+        .and_then(|profile| profile.thinking_level.as_deref())
+        .map(parse_thinking_level)
+        .transpose()?;
+    let mode = overrides.and_then(|profile| profile.mode.clone());
+    ensure!(
+        mode.as_ref().is_none_or(|mode| !mode.trim().is_empty()),
+        "runtime.acp.profiles.{}.mode requires a non-empty harness mode",
+        binding.profile
+    );
     let session_options = holon_acp::harness::SessionOptions {
         model: overrides.and_then(|profile| profile.model.clone()),
-        ..Default::default()
+        thinking_level,
+        mode,
     };
     ensure!(
         session_options
@@ -1763,6 +1774,17 @@ fn parse_sandbox_mode(value: &str) -> Result<SandboxMode> {
         "workspace_write" => Ok(SandboxMode::WorkspaceWrite),
         "full_access" => Ok(SandboxMode::FullAccess),
         other => Err(anyhow!("unknown ACP sandbox mode `{other}`")),
+    }
+}
+
+fn parse_thinking_level(value: &str) -> Result<holon_acp::harness::ThinkingLevel> {
+    match value {
+        "low" => Ok(holon_acp::harness::ThinkingLevel::Low),
+        "medium" => Ok(holon_acp::harness::ThinkingLevel::Medium),
+        "high" => Ok(holon_acp::harness::ThinkingLevel::High),
+        "extra" => Ok(holon_acp::harness::ThinkingLevel::Extra),
+        "max" => Ok(holon_acp::harness::ThinkingLevel::Max),
+        other => Err(anyhow!("unknown ACP thinking_level `{other}`")),
     }
 }
 
@@ -1974,13 +1996,12 @@ fn session_meta(profile: &ResolvedProfile) -> Map<String, Value> {
     profile.spec.session_meta(&profile.session_options)
 }
 
-/// Whether the peer declared the negotiated system-prompt channel.
+/// Whether the peer declared append-safe system-prompt support.
 fn supports_system_prompt(handshake: &holon_acp::Handshake) -> bool {
     handshake
         .agent_capabilities
         .session_capabilities
-        .system_prompt
-        .is_some()
+        .supports_system_prompt_append()
 }
 
 /// The role text delivered through the negotiated persona channel.
@@ -2119,6 +2140,8 @@ pub(crate) struct AcpResidentSession {
     /// them instead of trusting a launch decision the process no longer has.
     bound_disable_telemetry: bool,
     bound_dangerously_skip_permissions: bool,
+    bound_thinking_level: Option<holon_acp::harness::ThinkingLevel>,
+    bound_mode: Option<String>,
     model_info: holon_acp::SessionInfo,
     accepted_model: Option<String>,
     model_attempt: Option<super::acp_model::ModelAttempt>,
@@ -2423,6 +2446,8 @@ impl super::RuntimeHandle {
                 && resident.bound_disable_telemetry == profile.disable_telemetry
                 && resident.bound_dangerously_skip_permissions
                     == profile.dangerously_skip_permissions
+                && resident.bound_thinking_level == profile.session_options.thinking_level
+                && resident.bound_mode == profile.session_options.mode
                 && acp_resident_is_alive(&resident).await
             {
                 #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -2700,6 +2725,8 @@ impl super::RuntimeHandle {
         let bound_interactive = gate.mode.is_interactive();
         let bound_disable_telemetry = profile.disable_telemetry;
         let bound_dangerously_skip_permissions = profile.dangerously_skip_permissions;
+        let bound_thinking_level = profile.session_options.thinking_level;
+        let bound_mode = profile.session_options.mode.clone();
         Ok(AcpSessionAcquire {
             session: AcpResidentSession {
                 client,
@@ -2715,6 +2742,8 @@ impl super::RuntimeHandle {
                 bound_interactive,
                 bound_disable_telemetry,
                 bound_dangerously_skip_permissions,
+                bound_thinking_level,
+                bound_mode,
                 model_info: session,
                 accepted_model: None,
                 model_attempt: None,
@@ -3569,6 +3598,7 @@ mod acp_driver_tests {
         methods: Vec<String>,
         prompts: Vec<(String, String)>,
         new_sessions: Vec<String>,
+        new_session_system_prompts: Vec<Option<String>>,
         resumed_sessions: Vec<String>,
         session_meta: Vec<(String, Value)>,
     }
@@ -3610,6 +3640,14 @@ mod acp_driver_tests {
 
         fn session_meta(&self) -> Vec<(String, Value)> {
             self.state.lock().unwrap().session_meta.clone()
+        }
+
+        fn new_session_system_prompts(&self) -> Vec<Option<String>> {
+            self.state
+                .lock()
+                .unwrap()
+                .new_session_system_prompts
+                .clone()
         }
     }
 
@@ -3719,6 +3757,24 @@ mod acp_driver_tests {
         exited_processes: usize,
         gates: Option<Arc<TestPromptGates>>,
     ) -> Arc<TestPeerLog> {
+        install_test_peer_full(runtime, config, exited_processes, gates, None).await
+    }
+
+    async fn install_test_peer_with_system_prompt(
+        runtime: &RuntimeHandle,
+        config: TestPeerConfig,
+        system_prompt_capability: Option<Value>,
+    ) -> Arc<TestPeerLog> {
+        install_test_peer_full(runtime, config, 0, None, system_prompt_capability).await
+    }
+
+    async fn install_test_peer_full(
+        runtime: &RuntimeHandle,
+        config: TestPeerConfig,
+        exited_processes: usize,
+        gates: Option<Arc<TestPromptGates>>,
+        system_prompt_capability: Option<Value>,
+    ) -> Arc<TestPeerLog> {
         let log = Arc::new(TestPeerLog::default());
         let factory_log = Arc::clone(&log);
         let config = Arc::new(config);
@@ -3731,6 +3787,7 @@ mod acp_driver_tests {
                     Arc::clone(&config),
                     Arc::clone(&factory_log),
                     gates.clone(),
+                    system_prompt_capability.clone(),
                 ));
                 let client = AcpClient::new(client_io, handler);
                 let client = if matches!(config.model_behavior, TestPeerModelBehavior::ModelTimeout)
@@ -3793,6 +3850,7 @@ mod acp_driver_tests {
         config: Arc<TestPeerConfig>,
         log: Arc<TestPeerLog>,
         gates: Option<Arc<TestPromptGates>>,
+        system_prompt_capability: Option<Value>,
     ) {
         let (read_half, mut write_half) = tokio::io::split(stream);
         let mut lines = BufReader::new(read_half).lines();
@@ -3824,15 +3882,19 @@ mod acp_driver_tests {
             match method.as_str() {
                 "initialize" => {
                     log.state.lock().unwrap().handshakes += 1;
+                    let mut session_caps = if config.supports_resume {
+                        json!({ "resume": {} })
+                    } else {
+                        json!({})
+                    };
+                    if let Some(system_prompt) = &system_prompt_capability {
+                        session_caps["systemPrompt"] = system_prompt.clone();
+                    }
                     let capabilities = json!({
                         "protocolVersion": 1,
                         "agentCapabilities": {
                             "loadSession": config.supports_load,
-                            "sessionCapabilities": if config.supports_resume {
-                                json!({ "resume": {} })
-                            } else {
-                                json!({})
-                            },
+                            "sessionCapabilities": session_caps,
                         },
                         "authMethods": [],
                     });
@@ -3846,11 +3908,17 @@ mod acp_driver_tests {
                     .await;
                 }
                 "session/new" => {
+                    let system_prompt = params
+                        .as_ref()
+                        .and_then(|value| value.get("systemPrompt"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
                     let session_id = {
                         let mut state = log.state.lock().unwrap();
                         let next = TEST_PEER_SESSION_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
                         let session_id = format!("s{next}");
                         state.new_sessions.push(session_id.clone());
+                        state.new_session_system_prompts.push(system_prompt);
                         session_id
                     };
                     write_peer_frame(
@@ -5445,5 +5513,126 @@ mod acp_driver_tests {
         );
         assert_eq!(resolve(None, None, Some("agent")).as_deref(), Some("agent"));
         assert_eq!(resolve(None, None, None), None);
+    }
+
+    #[tokio::test]
+    async fn system_prompt_negotiation_uses_handoff_unless_append_capability_declared() {
+        let mut config = crate::config::AcpConfigFile::default();
+        config.profiles.insert(
+            "antigravity".into(),
+            crate::config::AcpHarnessProfileConfigFile {
+                role: Some("Be concise".into()),
+                ..Default::default()
+            },
+        );
+
+        for (capability, expect_system_prompt) in [
+            (Some(json!(false)), false),
+            (Some(json!({})), false),
+            (Some(json!({"append": false})), false),
+            (Some(json!({"append": true})), true),
+            (Some(json!({"mode": "append"})), true),
+        ] {
+            let (_home, _workspace, runtime) = acp_continuity_runtime();
+            runtime.set_acp_config_for_test(config.clone());
+            let peer = install_test_peer_with_system_prompt(
+                &runtime,
+                TestPeerConfig {
+                    supports_resume: true,
+                    supports_load: false,
+                    resume_missing: false,
+                    prompt_error: None,
+                    model_behavior: TestPeerModelBehavior::Unsupported,
+                },
+                capability.clone(),
+            )
+            .await;
+            let root = tempdir().unwrap();
+            let exec = execution(root.path(), true);
+            turn(&runtime, &exec, "hello").await;
+
+            let expected_sp = expect_system_prompt.then(|| "Be concise".to_string());
+            assert_eq!(
+                peer.new_session_system_prompts(),
+                vec![expected_sp],
+                "capability={capability:?}"
+            );
+            let prompt = &peer.prompts()[0].1;
+            assert_eq!(
+                prompt.contains("Role expectations:\nBe concise"),
+                !expect_system_prompt,
+                "capability={capability:?} prompt={prompt:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn thinking_level_and_mode_flow_into_session_meta_and_rebuild_resident_on_reload() {
+        let (_home, _workspace, runtime) = acp_continuity_runtime();
+        let make_config = |thinking_level: Option<&str>, mode: Option<&str>| {
+            let mut config = crate::config::AcpConfigFile::default();
+            config.profiles.insert(
+                "antigravity".into(),
+                crate::config::AcpHarnessProfileConfigFile {
+                    thinking_level: thinking_level.map(str::to_owned),
+                    mode: mode.map(str::to_owned),
+                    ..Default::default()
+                },
+            );
+            config
+        };
+        runtime.set_acp_config_for_test(make_config(Some("high"), Some("plan")));
+        let peer = install_test_peer(
+            &runtime,
+            TestPeerConfig {
+                supports_resume: true,
+                supports_load: false,
+                resume_missing: false,
+                prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
+            },
+        )
+        .await;
+        let root = tempdir().unwrap();
+        let exec = execution(root.path(), true);
+
+        turn(&runtime, &exec, "first").await;
+        turn(&runtime, &exec, "second").await;
+        assert_eq!(
+            peer.handshakes(),
+            1,
+            "unchanged thinking_level and mode should reuse the resident session"
+        );
+        let meta = peer.session_meta();
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].0, "session/new");
+        assert_eq!(meta[0].1["_meta.thinkingLevel"], "High");
+        assert_eq!(meta[0].1["_meta.mode"], "plan");
+
+        runtime.set_acp_config_for_test(make_config(Some("medium"), Some("plan")));
+        turn(&runtime, &exec, "third").await;
+        assert_eq!(
+            peer.handshakes(),
+            2,
+            "hot-reloaded thinking_level must rebuild the resident session"
+        );
+        let meta = peer.session_meta();
+        assert_eq!(meta.len(), 2);
+        assert_eq!(meta[1].0, "session/resume");
+        assert_eq!(meta[1].1["_meta.thinkingLevel"], "Medium");
+        assert_eq!(meta[1].1["_meta.mode"], "plan");
+
+        runtime.set_acp_config_for_test(make_config(Some("medium"), Some("review")));
+        turn(&runtime, &exec, "fourth").await;
+        assert_eq!(
+            peer.handshakes(),
+            3,
+            "hot-reloaded mode must rebuild the resident session"
+        );
+        let meta = peer.session_meta();
+        assert_eq!(meta.len(), 3);
+        assert_eq!(meta[2].0, "session/resume");
+        assert_eq!(meta[2].1["_meta.thinkingLevel"], "Medium");
+        assert_eq!(meta[2].1["_meta.mode"], "review");
     }
 }

@@ -4,6 +4,7 @@ use holon_acp::harness::AcpHarnessRegistry;
 
 const SANDBOX_MODES: &[&str] = &["read_only", "workspace_write", "full_access"];
 const PERMISSION_MODES: &[&str] = &["unattended", "interactive"];
+const THINKING_LEVELS: &[&str] = &["low", "medium", "high", "extra", "max"];
 
 macro_rules! profile_fields {
     ($($field:ident => ($kind:literal, $description:literal, $allowed:expr)),+ $(,)?) => {
@@ -55,6 +56,8 @@ profile_fields! {
     env => ("json_object", "Replace the environment overrides with an object of string values.", []),
     role => ("string", "Harness session role override.", []),
     model => ("string", "Harness model ID for new and continued ACP sessions.", []),
+    thinking_level => ("string", "Harness thinking level for new and continued ACP sessions.", THINKING_LEVELS),
+    mode => ("string", "Harness execution mode for new and continued ACP sessions.", []),
     permission_mode => ("string", "How the driver handles permission and elicitation prompts.", PERMISSION_MODES),
     disable_telemetry => ("boolean", "Suppress upstream harness telemetry.", []),
     dangerously_skip_permissions => ("boolean", "Override the harness permission bypass flag.", []),
@@ -82,6 +85,66 @@ fn profile_model_is_an_optional_schema_leaf() {
     assert!(super::set_config_key(&mut config, leaf, " ").is_err());
     super::unset_config_key(&mut config, leaf).unwrap();
     assert_eq!(super::get_config_key(&config, leaf).unwrap(), Value::Null);
+}
+
+#[cfg(test)]
+#[test]
+fn profile_thinking_level_and_mode_are_validated_optional_leaves() {
+    let schema = super::config_schema();
+    let thinking_entry = schema
+        .iter()
+        .find(|entry| entry.key == "runtime.acp.profiles.<name>.thinking_level")
+        .unwrap();
+    assert_eq!(thinking_entry.kind, "string");
+    assert!(thinking_entry.default.is_null());
+    assert_eq!(thinking_entry.allowed_values, THINKING_LEVELS);
+
+    let mode_entry = schema
+        .iter()
+        .find(|entry| entry.key == "runtime.acp.profiles.<name>.mode")
+        .unwrap();
+    assert_eq!(mode_entry.kind, "string");
+    assert!(mode_entry.default.is_null());
+
+    let thinking_leaf = "runtime.acp.profiles.antigravity.thinking_level";
+    let mode_leaf = "runtime.acp.profiles.antigravity.mode";
+    let mut config = HolonConfigFile::default();
+    assert_eq!(
+        super::get_config_key(&config, thinking_leaf).unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        super::get_config_key(&config, mode_leaf).unwrap(),
+        Value::Null
+    );
+
+    super::set_config_key(&mut config, thinking_leaf, "high").unwrap();
+    assert_eq!(
+        super::get_config_key(&config, thinking_leaf).unwrap(),
+        "high"
+    );
+    assert!(super::set_config_key(&mut config, thinking_leaf, "ultra").is_err());
+    assert_eq!(
+        super::get_config_key(&config, thinking_leaf).unwrap(),
+        "high"
+    );
+
+    super::set_config_key(&mut config, mode_leaf, "plan").unwrap();
+    assert_eq!(super::get_config_key(&config, mode_leaf).unwrap(), "plan");
+    assert!(super::set_config_key(&mut config, mode_leaf, "   ").is_err());
+    assert_eq!(super::get_config_key(&config, mode_leaf).unwrap(), "plan");
+
+    super::unset_config_key(&mut config, thinking_leaf).unwrap();
+    super::unset_config_key(&mut config, mode_leaf).unwrap();
+    assert_eq!(
+        super::get_config_key(&config, thinking_leaf).unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        super::get_config_key(&config, mode_leaf).unwrap(),
+        Value::Null
+    );
+    assert!(config.runtime.acp.profiles.is_empty());
 }
 
 pub(super) fn schema_entries() -> impl Iterator<Item = ConfigSchemaEntry> {
@@ -258,6 +321,16 @@ impl Key<'_> {
                             bail!("{key} requires a non-empty harness model ID");
                         }
                         candidate.model = Some(value);
+                    }
+                    ProfileField::thinking_level => {
+                        candidate.thinking_level = Some(enum_string(value, key, THINKING_LEVELS)?);
+                    }
+                    ProfileField::mode => {
+                        let value = string(value, key)?;
+                        if value.trim().is_empty() {
+                            bail!("{key} requires a non-empty harness mode");
+                        }
+                        candidate.mode = Some(value);
                     }
                     ProfileField::permission_mode => {
                         candidate.permission_mode =
