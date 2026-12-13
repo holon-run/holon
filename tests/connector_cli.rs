@@ -116,10 +116,18 @@ async fn config_connector_json_uses_connector_id() -> Result<()> {
         bound,
         json!({ "agent_id": "demo-agent", "connector_id": connector_id, "bound": true })
     );
+    let mut bound_instance = added.clone();
+    bound_instance["binding_count"] = json!(1);
     assert_eq!(
         edit(home, &base, &["show", connector_id]).await?,
         json!({
-            "instance": added,
+            "instance": bound_instance,
+            "definition": {
+                "enabled": true,
+                "transport": "openapi",
+                "url": "https://example.test",
+                "schema_url": schema_path,
+            },
             "bindings": [{ "agent_id": "demo-agent", "tools": ["*"], "events": [] }],
         })
     );
@@ -127,13 +135,14 @@ async fn config_connector_json_uses_connector_id() -> Result<()> {
     let disabled = edit(home, &base, &["disable", connector_id]).await?;
     assert_eq!(disabled["connector_id"], connector_id);
     assert_eq!(disabled["enabled"], false);
+    assert_eq!(disabled["binding_count"], 1);
     assert!(disabled.get("installation_id").is_none());
     assert_eq!(
         edit(home, &base, &["sync"]).await?,
         json!({ "instances": [] })
     );
     let enabled = edit(home, &base, &["enable", connector_id]).await?;
-    assert_eq!(enabled, added);
+    assert_eq!(enabled, bound_instance);
 
     // Both sync outcomes identify the connector, without contacting any server.
     assert_eq!(

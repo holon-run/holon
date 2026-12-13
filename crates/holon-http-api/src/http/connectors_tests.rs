@@ -564,3 +564,149 @@ async fn credential_header_templates_are_rejected_without_echoing_secrets() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["connector_id"], "service");
 }
+
+#[tokio::test]
+async fn definition_show_returns_editable_config_env_bindings_and_cached_catalog() {
+    let home = tempdir().unwrap();
+    let state = connector_test_state(&home, AppState::for_unix, None);
+    let app = router(state.clone());
+
+    let stdio_def = r#"{
+        "transport": "stdio",
+        "program": "agentinbox-github-mcp",
+        "args": ["--mode", "stdio"],
+        "description": "GitHub event plugin",
+        "env": {"GITHUB_TOKEN": "{{secret}}", "GITHUB_ORG": "holon-run"},
+        "session_scope": "shared",
+        "idle_ttl_secs": 300,
+        "exclusive_keys": ["gh:org"],
+        "enabled": false
+    }"#;
+    assert_eq!(
+        put_definition(&app, "github", None, stdio_def).await.0,
+        StatusCode::OK
+    );
+
+    // Bind one agent with an event argument filter.
+    let (status, _) = request_json(
+        &app,
+        "PUT",
+        "/api/control/agents/agent-a/connectors/github/binding",
+        Some(r#"{"tools":["list_issues"],"events":[{"event_name":"pr_review","allowed_arguments":{"repo":"holon-run/holon"},"allowed_delivery":["poll"]}]}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Seed a local cached catalog under $HOLON_HOME/connectors/github/.
+    let catalog_dir = home.path().join("connectors").join("github");
+    fs::create_dir_all(catalog_dir.join("tools")).unwrap();
+    fs::create_dir_all(catalog_dir.join("events")).unwrap();
+    fs::write(
+        catalog_dir.join("tools").join("list_issues.json"),
+        r#"{"name":"list_issues","description":"List repository issues"}"#,
+    )
+    .unwrap();
+    fs::write(
+        catalog_dir.join("events").join("pr_review.json"),
+        r#"{"name":"pr_review","description":"Pull request review submitted"}"#,
+    )
+    .unwrap();
+    fs::write(
+        catalog_dir.join("manifest.json"),
+        r#"{
+            "connector_id": "github",
+            "transport": "stdio",
+            "server_info": {"name": "agentinbox-github-mcp", "version": "1.2.3"},
+            "tools": [{"name": "list_issues", "file": "list_issues.json"}],
+            "events": [{"name": "pr_review", "file": "pr_review.json"}],
+            "events_state": "complete",
+            "tools_digest": "abc"
+        }"#,
+    )
+    .unwrap();
+
+    // List endpoint includes lightweight counts without dumping full catalog.
+    let (status, list_body) = request_json(&app, "GET", "/api/control/connectors", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = &list_body["instances"][0];
+    assert_eq!(listed["connector_id"], "github");
+    assert_eq!(listed["has_cached_catalog"], true);
+    assert_eq!(listed["cached_tool_count"], 1);
+    assert_eq!(listed["cached_event_count"], 1);
+    assert_eq!(listed["binding_count"], 1);
+
+    // Detail endpoint returns editable definition (with env verbatim), bindings, and cached catalog.
+    let (status, show_body) =
+        request_json(&app, "GET", "/api/control/connectors/github", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(show_body["definition"]["transport"], "stdio");
+    assert_eq!(show_body["definition"]["program"], "agentinbox-github-mcp");
+    assert_eq!(
+        show_body["definition"]["args"],
+        serde_json::json!(["--mode", "stdio"])
+    );
+    assert_eq!(
+        show_body["definition"]["env"],
+        serde_json::json!({"GITHUB_TOKEN": "{{secret}}", "GITHUB_ORG": "holon-run"})
+    );
+    assert_eq!(show_body["definition"]["session_scope"], "shared");
+    assert_eq!(show_body["definition"]["idle_ttl_secs"], 300);
+    assert_eq!(
+        show_body["definition"]["exclusive_keys"],
+        serde_json::json!(["gh:org"])
+    );
+    assert_eq!(
+        show_body["bindings"][0]["events"][0]["allowed_arguments"],
+        serde_json::json!({"repo": "holon-run/holon"})
+    );
+    assert_eq!(show_body["catalog"]["synced"], true);
+    assert_eq!(show_body["catalog"]["server_name"], "agentinbox-github-mcp");
+    assert_eq!(show_body["catalog"]["server_version"], "1.2.3");
+    assert_eq!(show_body["catalog"]["events_enumerated"], true);
+    assert_eq!(
+        show_body["catalog"]["tools"],
+        serde_json::json!([{"name": "list_issues", "description": "List repository issues"}])
+    );
+    assert_eq!(
+        show_body["catalog"]["events"],
+        serde_json::json!([{"name": "pr_review", "description": "Pull request review submitted"}])
+    );
+}
+
+#[tokio::test]
+async fn runtime_credentials_list_exposes_non_secret_metadata_only() {
+    let home = tempdir().unwrap();
+    let state = connector_test_state(&home, AppState::for_unix, None);
+    let app = router(state);
+
+    let (status, _) = request_json(
+        &app,
+        "PUT",
+        "/api/control/runtime/credentials/feishu-prod",
+        Some(r#"{"kind":"api_key","fields":{"app_id":"cli_secret_id","app_secret":"very-secret-val"},"headers":{"x-tenant":"tenant-secret"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, list_body) =
+        request_json(&app, "GET", "/api/control/runtime/credentials", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let raw = list_body.to_string();
+    assert!(!raw.contains("cli_secret_id"));
+    assert!(!raw.contains("very-secret-val"));
+    assert!(!raw.contains("tenant-secret"));
+
+    let profile = &list_body["profiles"][0];
+    assert_eq!(profile["profile"], "feishu-prod");
+    assert_eq!(profile["kind"], "api_key");
+    assert_eq!(profile["configured"], true);
+    assert_eq!(profile["has_material"], false);
+    assert_eq!(profile["has_username"], false);
+    assert_eq!(profile["has_password"], false);
+    assert_eq!(profile["has_oauth"], false);
+    assert_eq!(
+        profile["field_keys"],
+        serde_json::json!(["app_id", "app_secret"])
+    );
+    assert_eq!(profile["header_keys"], serde_json::json!(["x-tenant"]));
+}

@@ -2554,7 +2554,7 @@ export interface paths {
         };
         /**
          * Get connector instance
-         * @description Return one registered connector instance with sanitized registration metadata and its bindings, or 404 connector_not_found.
+         * @description Return one registered connector instance with its editable definition (including stdio env for authenticated control-plane operators), bindings, and locally cached catalog summary, or 404 connector_not_found.
          */
         get: operations["getConnector"];
         /**
@@ -5955,6 +5955,21 @@ export interface components {
         /** ConnectorDefinitionListResponse */
         ConnectorDefinitionListResponse: {
             instances: {
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                binding_count: number;
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                cached_event_count: number;
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                cached_tool_count: number;
                 /** Format: uint64 */
                 close_timeout_ms?: number | null;
                 /** Format: uint64 */
@@ -5964,6 +5979,8 @@ export interface components {
                 description?: string | null;
                 enabled: boolean;
                 env_keys: string[];
+                /** @default false */
+                has_cached_catalog: boolean;
                 /** Format: uint64 */
                 idle_ttl_secs?: number | null;
                 /** Format: uint64 */
@@ -5986,12 +6003,117 @@ export interface components {
                 agent_id: string;
                 events: {
                     allowed_argument_keys: string[];
+                    /** @default {} */
+                    allowed_arguments: {
+                        [key: string]: unknown;
+                    };
                     allowed_delivery: string[];
                     event_name: string;
                 }[];
                 tools: string[];
             }[];
+            /** @description Locally cached tool/event catalog summary from `$HOLON_HOME/connectors/<id>/manifest.json`. */
+            catalog?: {
+                events: {
+                    description?: string | null;
+                    name: string;
+                }[];
+                events_enumerated: boolean;
+                server_name?: string | null;
+                server_version?: string | null;
+                synced: boolean;
+                synced_at?: string | null;
+                tools: {
+                    description?: string | null;
+                    name: string;
+                }[];
+            } | null;
+            /**
+             * @description Full editable connector definition (including `env` verbatim for
+             *      authenticated control-plane operators).
+             */
+            definition: {
+                /** Format: uint64 */
+                close_timeout_ms?: number | null;
+                /** Format: uint64 */
+                connect_timeout_ms?: number | null;
+                /** @description Optional Holon credential profile ID in `$HOLON_HOME/credentials.json`. */
+                credential_profile?: string | null;
+                description?: string | null;
+                /** @default true */
+                enabled: boolean;
+                /**
+                 * @description Child environment overrides for `stdio` plugins. Values may reference
+                 *      `{{secret}}`, `{{username}}`, `{{password}}`, or `{{field}}` from the
+                 *      bound Holon credential profile. Never exposed to agent shells.
+                 */
+                env?: {
+                    [key: string]: string;
+                };
+                /**
+                 * @description Optional exclusive resource conflict keys forwarded to `uxc_mcp::McpSessionPolicy`.
+                 *      When another pooled session holds an overlapping key, it is evicted before connecting.
+                 */
+                exclusive_keys?: string[];
+                /**
+                 * Format: uint64
+                 * @description Optional idle TTL in seconds for pooled MCP tool sessions.
+                 *      `None` or `Some(0)` disables pooling and preserves short-lived
+                 *      `connect -> call -> close` behavior (default).
+                 */
+                idle_ttl_secs?: number | null;
+                /** Format: uint64 */
+                min_poll_interval_ms?: number | null;
+                /** Format: uint64 */
+                request_timeout_ms?: number | null;
+                /**
+                 * @description Isolation scope for pooled MCP tool sessions (`per_agent` by default, or `shared`).
+                 * @enum {string|null}
+                 */
+                session_scope?: "per_agent" | "shared" | null;
+            } & ({
+                args?: string[];
+                program: string;
+                /** @constant */
+                transport: "stdio";
+            } | {
+                /** @constant */
+                transport: "streamable_http";
+                url: string;
+            } | {
+                headers?: {
+                    [key: string]: string;
+                };
+                schema_url?: string | null;
+                /** @constant */
+                transport: "openapi";
+                url: string;
+            } | {
+                /** @constant */
+                transport: "graphql";
+                url: string;
+            } | {
+                schema_url?: string | null;
+                /** @constant */
+                transport: "jsonrpc";
+                url: string;
+            });
             instance: {
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                binding_count: number;
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                cached_event_count: number;
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                cached_tool_count: number;
                 /** Format: uint64 */
                 close_timeout_ms?: number | null;
                 /** Format: uint64 */
@@ -6001,6 +6123,8 @@ export interface components {
                 description?: string | null;
                 enabled: boolean;
                 env_keys: string[];
+                /** @default false */
+                has_cached_catalog: boolean;
                 /** Format: uint64 */
                 idle_ttl_secs?: number | null;
                 /** Format: uint64 */
@@ -6012,6 +6136,21 @@ export interface components {
         };
         /** ConnectorDefinitionWriteResponse */
         ConnectorDefinitionWriteResponse: {
+            /**
+             * Format: uint
+             * @default 0
+             */
+            binding_count: number;
+            /**
+             * Format: uint
+             * @default 0
+             */
+            cached_event_count: number;
+            /**
+             * Format: uint
+             * @default 0
+             */
+            cached_tool_count: number;
             /** Format: uint64 */
             close_timeout_ms?: number | null;
             /** Format: uint64 */
@@ -6021,6 +6160,8 @@ export interface components {
             description?: string | null;
             enabled: boolean;
             env_keys: string[];
+            /** @default false */
+            has_cached_catalog: boolean;
             /** Format: uint64 */
             idle_ttl_secs?: number | null;
             /** Format: uint64 */

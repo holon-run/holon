@@ -1987,7 +1987,13 @@ fn credential_store_lists_profiles_without_raw_material() {
         json!([{
             "profile": "openai:default",
             "kind": "api_key",
-            "configured": true
+            "configured": true,
+            "has_material": true,
+            "has_username": false,
+            "has_password": false,
+            "has_oauth": false,
+            "field_keys": [],
+            "header_keys": []
         }])
     );
     let raw = fs::read_to_string(&path).unwrap();
