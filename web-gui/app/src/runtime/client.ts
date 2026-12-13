@@ -4,6 +4,7 @@ import { AGENT_AVATAR_VERSION, type AgentAvatarExpression } from "../lib/agent-a
 import type { ConversationSummaryResponse } from "@holon/conversation-sdk";
 import type { components } from "./generated/openapi";
 import type {
+  AcpModelView,
   AddSkillInput,
   AgentDetail,
   AgentLifecycleAttachment,
@@ -199,6 +200,22 @@ async function fetchAgentState(
   return projectAgent({ identity: state.agent?.identity ?? { agent_id: agentId } }, state);
 }
 
+interface AgentListModelDto {
+  source?: "runtime_default" | "agent_override";
+  effective_model?: string;
+  runtime_default_model?: string;
+  active_model?: string | null;
+  override_reasoning_effort?: string | null;
+  override_service_tier?: string | null;
+  effective_service_tier?: string | null;
+}
+
+interface AgentRuntimeModelDto {
+  kind: string;
+  native?: AgentListModelDto | null;
+  acp?: AcpModelView | null;
+}
+
 interface AgentListEntryDto {
   identity?: {
     agent_id?: string;
@@ -216,15 +233,13 @@ interface AgentListEntryDto {
   pending?: number;
   current_run_id?: string | null;
   waiting_reason?: unknown;
-  model?: {
-    source?: "runtime_default" | "agent_override";
-    effective_model?: string;
-    runtime_default_model?: string;
-    active_model?: string | null;
-    override_reasoning_effort?: string | null;
-    override_service_tier?: string | null;
-    effective_service_tier?: string | null;
-  };
+  model?: AgentListModelDto;
+  execution_driver?: {
+    kind: "native" | "acp";
+    harness_profile?: string | null;
+    role?: string | null;
+  } | null;
+  runtime_model?: AgentRuntimeModelDto | null;
   active_workspace_entry?: {
     workspace_id?: string;
     workspace_alias?: string | null;
@@ -2952,13 +2967,19 @@ function projectAgent(entry: AgentListEntryDto, state?: AgentStateDto, brief?: B
   const modelSource = state?.agent?.model?.source ?? entry.model?.source;
   const serviceTierModel = state?.agent?.model ?? entry.model;
   const modelReasoningEffort = state?.agent?.model?.override_reasoning_effort ?? entry.model?.override_reasoning_effort ?? undefined;
-  const executionDriver = state?.agent?.execution_driver
+  const rawExecutionDriver = state?.agent?.execution_driver ?? entry.execution_driver ?? undefined;
+  const executionDriver = rawExecutionDriver
     ? {
-      kind: state.agent.execution_driver.kind,
-      harnessProfile: state.agent.execution_driver.harness_profile ?? undefined,
-      role: state.agent.execution_driver.role ?? undefined,
+      kind: rawExecutionDriver.kind,
+      harnessProfile: rawExecutionDriver.harness_profile ?? undefined,
+      role: rawExecutionDriver.role ?? undefined,
     }
     : undefined;
+  const runtimeModel = state?.agent?.runtime_model ?? entry.runtime_model ?? undefined;
+  const acpModel =
+    (runtimeModel?.kind === "acp" ? runtimeModel.acp : undefined)
+    ?? state?.agent?.agent?.acp_model
+    ?? undefined;
   const lifecycle = stringifyLifecycle(state?.agent?.lifecycle ?? entry.lifecycle ?? status);
   const lifecycleHint = state?.agent?.lifecycle ?? (typeof entry.lifecycle === "object" ? entry.lifecycle : undefined);
   const currentRunId = state?.session?.current_run_id ?? entry.current_run_id ?? null;
@@ -2994,7 +3015,7 @@ function projectAgent(entry: AgentListEntryDto, state?: AgentStateDto, brief?: B
     modelServiceTier: serviceTierModel?.effective_service_tier ?? undefined,
     modelServiceTierOverride: serviceTierModel?.override_service_tier ?? undefined,
     executionDriver,
-    acpModel: state?.agent?.agent?.acp_model ?? undefined,
+    acpModel,
     footer: `${lifecycle} · ${posture}`,
     acceptsInput: lifecycleHint?.accepts_external_messages !== false,
     inputDisabledReason: typeof lifecycleHint?.operator_hint === "string" ? lifecycleHint.operator_hint : undefined,

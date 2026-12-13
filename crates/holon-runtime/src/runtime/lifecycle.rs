@@ -957,6 +957,25 @@ impl RuntimeHandle {
             }
         };
         let model = self.model_state_for(&agent);
+        let list_model: crate::types::AgentListModelSummary = (&model).into();
+        let acp_model = if !agent.execution_driver.is_native() {
+            let request = self
+                .runtime_db()
+                .acp_model_request(&agent.id, self.instance_incarnation())
+                .await?;
+            let last_confirmed = agent
+                .acp_session_state
+                .as_ref()
+                .and_then(|session| session.current_model.clone());
+            Some(self.live_acp_model_view(&agent.execution_driver, last_confirmed, request))
+        } else {
+            None
+        };
+        let runtime_model = holon_domain::RuntimeModelView::for_driver(
+            &agent.execution_driver,
+            &holon_domain::SlimAgentModelDto::from(&list_model),
+            acp_model.as_ref(),
+        );
         let identity = self.agent_identity_view().await?;
         let waiting_reason = super::lightweight_agent_list_waiting_reason(&agent);
         let attached_workspaces = self
@@ -976,7 +995,9 @@ impl RuntimeHandle {
             pending: agent.pending,
             current_run_id: agent.current_run_id,
             waiting_reason,
-            model: (&model).into(),
+            model: list_model,
+            execution_driver: Some(agent.execution_driver),
+            runtime_model: Some(runtime_model),
             active_workspace_entry: agent
                 .active_workspace_entry
                 .map(crate::types::ActiveWorkspaceEntry::without_projection_metadata),

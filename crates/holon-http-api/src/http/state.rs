@@ -475,7 +475,13 @@ fn build_agent_state_projection(
         let work_items_started = std::time::Instant::now();
         let work_items = slim_state_work_items(&work_queue.items)?;
         crate::diagnostics::record_projection_state_work_items(work_items_started.elapsed());
-        let execution_driver = Some(projection.agent.execution_driver.clone());
+        let execution_driver = projection.agent.execution_driver.clone();
+        let model: crate::http_dto::SlimAgentModelDto = projection.model.into();
+        let runtime_model = Some(holon_domain::RuntimeModelView::for_driver(
+            &execution_driver,
+            &model,
+            projection.agent.acp_model.as_deref(),
+        ));
         let (agent, session) = slim_state_agent_runtime_dto(projection.agent)?;
         let agent_dto = crate::http_dto::SlimAgentDto {
             identity: projection.identity,
@@ -483,9 +489,10 @@ fn build_agent_state_projection(
             scheduling_posture: projection.scheduling_posture,
             active_task_count: projection.active_task_count,
             lifecycle: projection.lifecycle,
-            model: projection.model.into(),
+            model,
             closure: (&projection.closure).into(),
-            execution_driver,
+            execution_driver: Some(execution_driver),
+            runtime_model,
             active_children: Vec::new(),
         };
         tracing::debug!(

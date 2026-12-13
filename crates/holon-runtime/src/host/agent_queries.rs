@@ -826,11 +826,51 @@ impl RuntimeHost {
             .runtime_db()
             .agent_canonical_relations()
             .lineage_children(&identity.agent_id)?;
-        let execution_driver = self
+        let agent_state = self
             .runtime_db()
             .agent_states()
-            .latest(&identity.agent_id)?
-            .map(|state| state.execution_driver);
+            .latest(&identity.agent_id)?;
+        let execution_driver = agent_state
+            .as_ref()
+            .map(|state| state.execution_driver.clone());
+        let runtime_model = match agent_state.as_ref() {
+            Some(state) if !state.execution_driver.is_native() => {
+                let request = self
+                    .runtime_db()
+                    .acp_model_request_scoped(&identity.agent_id, identity.incarnation)?;
+                let last_confirmed = state
+                    .acp_session_state
+                    .as_ref()
+                    .and_then(|session| session.current_model.clone());
+                let loaded_runtime = self.inner.runtimes.try_read().ok().and_then(|registry| {
+                    registry
+                        .agents
+                        .get(&identity.agent_id)
+                        .filter(|entry| entry.accepts_host_access())
+                        .map(|entry| entry.runtime.clone())
+                });
+                let acp_model = if let Some(runtime) = loaded_runtime {
+                    runtime.live_acp_model_view(&state.execution_driver, last_confirmed, request)
+                } else {
+                    crate::runtime::acp_model::build_model_view(
+                        &state.execution_driver,
+                        last_confirmed,
+                        &self.config().stored_config.runtime.acp,
+                        request,
+                        None,
+                    )
+                };
+                Some(holon_domain::RuntimeModelView::acp(acp_model))
+            }
+            Some(state) => {
+                let model = crate::runtime::try_agent_model_list_summary_for_catalog(
+                    self.inner.registry.model_catalog().as_ref(),
+                    state,
+                )?;
+                Some(holon_domain::RuntimeModelView::native((&model).into()))
+            }
+            None => None,
+        };
         Ok(AgentDetail {
             display_name: identity.display_name(),
             name: identity.name.clone(),
@@ -845,6 +885,7 @@ impl RuntimeHost {
             bootstrap,
             deletion,
             execution_driver,
+            runtime_model,
         })
     }
 

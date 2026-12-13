@@ -21,6 +21,90 @@
         "title": "AckDeadLetterRequest",
         "type": "object"
       },
+      "AcpModelAttempt": {
+        "enum": [
+          "pending",
+          "accepted",
+          "confirmed",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "AcpModelChoice": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "type": "object"
+      },
+      "AcpModelSource": {
+        "enum": [
+          "agent",
+          "profile",
+          "harness"
+        ],
+        "type": "string"
+      },
+      "AcpModelView": {
+        "properties": {
+          "attempt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AcpModelAttempt"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "choices": {
+            "items": {
+              "$ref": "#/components/schemas/AcpModelChoice"
+            },
+            "type": "array"
+          },
+          "current_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failure": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_confirmed_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requested_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/AcpModelSource"
+          }
+        },
+        "required": [
+          "source",
+          "choices"
+        ],
+        "type": "object"
+      },
       "ActiveWorkspaceEntry": {
         "properties": {
           "access_mode": {
@@ -2454,6 +2538,182 @@
               "null"
             ]
           },
+          "runtime_model": {
+            "description": "Unified driver-aware runtime model view; omitted for older payloads.",
+            "properties": {
+              "acp": {
+                "properties": {
+                  "attempt": {
+                    "enum": [
+                      "pending",
+                      "accepted",
+                      "confirmed",
+                      "failed",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "choices": {
+                    "items": {
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "name": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "name"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "current_model": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "failure": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "last_confirmed_model": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requested_model": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "source": {
+                    "enum": [
+                      "agent",
+                      "profile",
+                      "harness"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "source",
+                  "choices"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "kind": {
+                "type": "string"
+              },
+              "native": {
+                "properties": {
+                  "active_model": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "effective_fallback_models": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "effective_model": {
+                    "type": "string"
+                  },
+                  "effective_service_tier": {
+                    "description": "User preference; adapters own wire values such as Codex's `priority`.",
+                    "enum": [
+                      "default",
+                      "fast",
+                      "ultrafast",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "fallback_active": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "override_model": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "override_reasoning_effort": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "override_service_tier": {
+                    "description": "User preference; adapters own wire values such as Codex's `priority`.",
+                    "enum": [
+                      "default",
+                      "fast",
+                      "ultrafast",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requested_model": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "runtime_default_model": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "runtime_default",
+                      "agent_override"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "source",
+                  "runtime_default_model",
+                  "effective_model"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "updated_at": {
             "format": "date-time",
             "type": "string"
@@ -2491,6 +2751,42 @@
           "oldest_retained_seq"
         ],
         "type": "object"
+      },
+      "AgentExecutionDriver": {
+        "description": "Driver selection and its ACP harness binding.\n\n Driver selection is configuration, not protocol: callers never address a\n harness session or process directly.",
+        "properties": {
+          "harness_profile": {
+            "description": "ACP harness profile name; falls back to the runtime default profile.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AgentExecutionDriverKind"
+              }
+            ],
+            "default": "native"
+          },
+          "role": {
+            "description": "Role text delivered through the negotiated persona channel.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "AgentExecutionDriverKind": {
+        "description": "Which execution engine owns an agent's inner turn loop.\n\n `native` keeps Holon's own provider turn. `acp` hands the inner loop to an\n external ACP harness process that the runtime supervises.",
+        "enum": [
+          "native",
+          "acp"
+        ],
+        "type": "string"
       },
       "AgentHydrationKey": {
         "additionalProperties": false,
@@ -2668,6 +2964,17 @@
               "null"
             ]
           },
+          "execution_driver": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentExecutionDriver"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Configuration-level execution driver; omitted for older payloads."
+          },
           "folded_subagent_count": {
             "default": 0,
             "format": "uint",
@@ -2729,6 +3036,17 @@
               "string",
               "null"
             ]
+          },
+          "runtime_model": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeModelView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Unified driver-aware runtime model view; omitted for older payloads."
           },
           "scheduling_posture": {
             "allOf": [
@@ -4242,6 +4560,182 @@
                 ],
                 "type": "object"
               },
+              "runtime_model": {
+                "description": "Unified driver-aware runtime model view; omitted for older payloads.",
+                "properties": {
+                  "acp": {
+                    "properties": {
+                      "attempt": {
+                        "enum": [
+                          "pending",
+                          "accepted",
+                          "confirmed",
+                          "failed",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "choices": {
+                        "items": {
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "name": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "name"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "current_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "failure": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "last_confirmed_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "requested_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "source": {
+                        "enum": [
+                          "agent",
+                          "profile",
+                          "harness"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "source",
+                      "choices"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "type": "string"
+                  },
+                  "native": {
+                    "properties": {
+                      "active_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "effective_fallback_models": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "effective_model": {
+                        "type": "string"
+                      },
+                      "effective_service_tier": {
+                        "description": "User preference; adapters own wire values such as Codex's `priority`.",
+                        "enum": [
+                          "default",
+                          "fast",
+                          "ultrafast",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "fallback_active": {
+                        "default": false,
+                        "type": "boolean"
+                      },
+                      "override_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "override_reasoning_effort": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "override_service_tier": {
+                        "description": "User preference; adapters own wire values such as Codex's `priority`.",
+                        "enum": [
+                          "default",
+                          "fast",
+                          "ultrafast",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "requested_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "runtime_default_model": {
+                        "type": "string"
+                      },
+                      "source": {
+                        "enum": [
+                          "runtime_default",
+                          "agent_override"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "source",
+                      "runtime_default_model",
+                      "effective_model"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
               "scheduling_posture": {
                 "default": {
                   "posture": "unknown",
@@ -5364,6 +5858,38 @@
                   "null"
                 ]
               },
+              "execution_driver": {
+                "description": "Configuration-level execution driver; omitted for older payloads.",
+                "properties": {
+                  "harness_profile": {
+                    "description": "ACP harness profile name; falls back to the runtime default profile.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "default": "native",
+                    "description": "Which execution engine owns an agent's inner turn loop.\n\n `native` keeps Holon's own provider turn. `acp` hands the inner loop to an\n external ACP harness process that the runtime supervises.",
+                    "enum": [
+                      "native",
+                      "acp"
+                    ],
+                    "type": "string"
+                  },
+                  "role": {
+                    "description": "Role text delivered through the negotiated persona channel.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
               "folded_subagent_count": {
                 "default": 0,
                 "format": "uint",
@@ -5619,6 +6145,182 @@
               "root_supervisor_agent_id": {
                 "type": [
                   "string",
+                  "null"
+                ]
+              },
+              "runtime_model": {
+                "description": "Unified driver-aware runtime model view; omitted for older payloads.",
+                "properties": {
+                  "acp": {
+                    "properties": {
+                      "attempt": {
+                        "enum": [
+                          "pending",
+                          "accepted",
+                          "confirmed",
+                          "failed",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "choices": {
+                        "items": {
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "name": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "name"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "current_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "failure": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "last_confirmed_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "requested_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "source": {
+                        "enum": [
+                          "agent",
+                          "profile",
+                          "harness"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "source",
+                      "choices"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "type": "string"
+                  },
+                  "native": {
+                    "properties": {
+                      "active_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "effective_fallback_models": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "effective_model": {
+                        "type": "string"
+                      },
+                      "effective_service_tier": {
+                        "description": "User preference; adapters own wire values such as Codex's `priority`.",
+                        "enum": [
+                          "default",
+                          "fast",
+                          "ultrafast",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "fallback_active": {
+                        "default": false,
+                        "type": "boolean"
+                      },
+                      "override_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "override_reasoning_effort": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "override_service_tier": {
+                        "description": "User preference; adapters own wire values such as Codex's `priority`.",
+                        "enum": [
+                          "default",
+                          "fast",
+                          "ultrafast",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "requested_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "runtime_default_model": {
+                        "type": "string"
+                      },
+                      "source": {
+                        "enum": [
+                          "runtime_default",
+                          "agent_override"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "source",
+                      "runtime_default_model",
+                      "effective_model"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": [
+                  "object",
                   "null"
                 ]
               },
@@ -6311,6 +7013,38 @@
                         "null"
                       ]
                     },
+                    "execution_driver": {
+                      "description": "Configuration-level execution driver; omitted for older payloads.",
+                      "properties": {
+                        "harness_profile": {
+                          "description": "ACP harness profile name; falls back to the runtime default profile.",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "kind": {
+                          "default": "native",
+                          "description": "Which execution engine owns an agent's inner turn loop.\n\n `native` keeps Holon's own provider turn. `acp` hands the inner loop to an\n external ACP harness process that the runtime supervises.",
+                          "enum": [
+                            "native",
+                            "acp"
+                          ],
+                          "type": "string"
+                        },
+                        "role": {
+                          "description": "Role text delivered through the negotiated persona channel.",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
                     "folded_subagent_count": {
                       "default": 0,
                       "format": "uint",
@@ -6566,6 +7300,182 @@
                     "root_supervisor_agent_id": {
                       "type": [
                         "string",
+                        "null"
+                      ]
+                    },
+                    "runtime_model": {
+                      "description": "Unified driver-aware runtime model view; omitted for older payloads.",
+                      "properties": {
+                        "acp": {
+                          "properties": {
+                            "attempt": {
+                              "enum": [
+                                "pending",
+                                "accepted",
+                                "confirmed",
+                                "failed",
+                                null
+                              ],
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "choices": {
+                              "items": {
+                                "properties": {
+                                  "id": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "id",
+                                  "name"
+                                ],
+                                "type": "object"
+                              },
+                              "type": "array"
+                            },
+                            "current_model": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "failure": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "last_confirmed_model": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "requested_model": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "source": {
+                              "enum": [
+                                "agent",
+                                "profile",
+                                "harness"
+                              ],
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "source",
+                            "choices"
+                          ],
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        },
+                        "kind": {
+                          "type": "string"
+                        },
+                        "native": {
+                          "properties": {
+                            "active_model": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "effective_fallback_models": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            },
+                            "effective_model": {
+                              "type": "string"
+                            },
+                            "effective_service_tier": {
+                              "description": "User preference; adapters own wire values such as Codex's `priority`.",
+                              "enum": [
+                                "default",
+                                "fast",
+                                "ultrafast",
+                                null
+                              ],
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "fallback_active": {
+                              "default": false,
+                              "type": "boolean"
+                            },
+                            "override_model": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "override_reasoning_effort": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "override_service_tier": {
+                              "description": "User preference; adapters own wire values such as Codex's `priority`.",
+                              "enum": [
+                                "default",
+                                "fast",
+                                "ultrafast",
+                                null
+                              ],
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "requested_model": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "runtime_default_model": {
+                              "type": "string"
+                            },
+                            "source": {
+                              "enum": [
+                                "runtime_default",
+                                "agent_override"
+                              ],
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "source",
+                            "runtime_default_model",
+                            "effective_model"
+                          ],
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ],
+                      "type": [
+                        "object",
                         "null"
                       ]
                     },
@@ -23349,6 +24259,38 @@
         ],
         "type": "string"
       },
+      "RuntimeModelView": {
+        "description": "Unified driver-aware runtime model view exposed on agent list, detail, and state DTOs.\n\n Uses an explicit `kind` string discriminator with optional typed payloads so\n older OpenAPI/Kotlin/Swift/TypeScript clients ignore unknown future driver kinds\n without failing deserialization.",
+        "properties": {
+          "acp": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AcpModelView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "native": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SlimAgentModelDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
       "SchedulerRepairInspection": {
         "properties": {
           "active_waits": {
@@ -24347,6 +25289,79 @@
           "kind"
         ],
         "title": "SetRuntimeCredentialRequest",
+        "type": "object"
+      },
+      "SlimAgentModelDto": {
+        "properties": {
+          "active_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "effective_fallback_models": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "effective_model": {
+            "type": "string"
+          },
+          "effective_service_tier": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ServiceTier"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "fallback_active": {
+            "default": false,
+            "type": "boolean"
+          },
+          "override_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "override_reasoning_effort": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "override_service_tier": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ServiceTier"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "requested_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runtime_default_model": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/AgentModelSource"
+          }
+        },
+        "required": [
+          "source",
+          "runtime_default_model",
+          "effective_model"
+        ],
         "type": "object"
       },
       "SlimTaskDto": {

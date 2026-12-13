@@ -189,7 +189,12 @@ const en = {
     "acpNextRunHint": "This reply won't change. Your selection applies on the next turn.",
     "acpSaveFailed": "Couldn't save the model choice. Try again.",
     "acpSwitchFailed": "Couldn't switch models. The message for that turn wasn't sent to the model.",
-    "acpChooseAgain": "Choose again"
+    "acpChooseAgain": "Choose again",
+    "acpHarnessDefault": "Harness default",
+    "acpModelPending": "{{model}} (pending)",
+    "acpModelFailed": "{{model}} (failed)",
+    "acpModelWithPendingSwitch": "{{current}} (next: {{requested}})",
+    "acpModelWithFailedSwitch": "{{current}} (switch failed: {{requested}})"
 },
   badge: {
     ready: "Ready",
@@ -1850,6 +1855,10 @@ const en = {
   },
 
   agent: {
+    driver: "Driver",
+    driverNative: "Native",
+    driverAcp: "ACP",
+    driverAcpWithProfile: "ACP · {{profile}}",
     model: "Model",
     currentWork: "Current work",
     scheduling: "Scheduling",

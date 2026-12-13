@@ -52,6 +52,64 @@ pub struct AcpModelView {
     pub last_confirmed_model: Option<String>,
 }
 
+impl AcpModelView {
+    pub fn harness_default() -> Self {
+        Self {
+            requested_model: None,
+            source: AcpModelSource::Harness,
+            attempt: None,
+            failure: None,
+            choices: Vec::new(),
+            current_model: None,
+            last_confirmed_model: None,
+        }
+    }
+}
+
+/// Unified driver-aware runtime model view exposed on agent list, detail, and state DTOs.
+///
+/// Uses an explicit `kind` string discriminator with optional typed payloads so
+/// older OpenAPI/Kotlin/Swift/TypeScript clients ignore unknown future driver kinds
+/// without failing deserialization.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct RuntimeModelView {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<SlimAgentModelDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp: Option<AcpModelView>,
+}
+
+impl RuntimeModelView {
+    pub fn native(model: SlimAgentModelDto) -> Self {
+        Self {
+            kind: "native".to_string(),
+            native: Some(model),
+            acp: None,
+        }
+    }
+
+    pub fn acp(model: AcpModelView) -> Self {
+        Self {
+            kind: "acp".to_string(),
+            native: None,
+            acp: Some(model),
+        }
+    }
+
+    pub fn for_driver(
+        driver: &AgentExecutionDriver,
+        native: &SlimAgentModelDto,
+        acp: Option<&AcpModelView>,
+    ) -> Self {
+        if driver.is_native() {
+            Self::native(native.clone())
+        } else {
+            Self::acp(acp.cloned().unwrap_or_else(AcpModelView::harness_default))
+        }
+    }
+}
+
 /// Bounded, read-only lifecycle responsibility; never a deletion decision.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct SubagentCleanupCandidate {
@@ -113,6 +171,9 @@ pub struct SlimAgentDto {
     /// Configuration-level execution driver; omitted for older payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_driver: Option<AgentExecutionDriver>,
+    /// Unified driver-aware runtime model view; omitted for older payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_model: Option<RuntimeModelView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_children: Vec<SlimChildAgentDto>,
 }
@@ -192,6 +253,24 @@ pub struct SlimAgentModelDto {
     pub effective_service_tier: Option<crate::model_values::ServiceTier>,
 }
 
+impl From<&AgentListModelSummary> for SlimAgentModelDto {
+    fn from(model: &AgentListModelSummary) -> Self {
+        Self {
+            source: model.source.clone(),
+            runtime_default_model: model.runtime_default_model.clone(),
+            effective_model: model.effective_model.clone(),
+            requested_model: model.requested_model.clone(),
+            active_model: model.active_model.clone(),
+            fallback_active: model.fallback_active,
+            effective_fallback_models: model.effective_fallback_models.clone(),
+            override_model: model.override_model.clone(),
+            override_reasoning_effort: model.override_reasoning_effort.clone(),
+            override_service_tier: model.override_service_tier,
+            effective_service_tier: model.effective_service_tier,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct SlimClosureDto {
     pub outcome: ClosureOutcome,
@@ -230,15 +309,22 @@ pub struct SlimChildObservabilityDto {
 
 impl From<&AgentSummary> for SlimAgentDto {
     fn from(summary: &AgentSummary) -> Self {
+        let model: SlimAgentModelDto = (&summary.model).into();
+        let runtime_model = Some(RuntimeModelView::for_driver(
+            &summary.agent.execution_driver,
+            &model,
+            summary.agent.acp_model.as_deref(),
+        ));
         Self {
             identity: summary.identity.clone(),
             agent: (&summary.agent).into(),
             scheduling_posture: summary.scheduling_posture.clone(),
             active_task_count: summary.active_task_count,
             lifecycle: summary.lifecycle.clone(),
-            model: (&summary.model).into(),
+            model,
             closure: (&summary.closure).into(),
             execution_driver: Some(summary.agent.execution_driver.clone()),
+            runtime_model,
             active_children: summary.active_children.iter().map(Into::into).collect(),
         }
     }
@@ -413,6 +499,8 @@ impl SlimAgentDto {
             current_run_id: self.agent.current_run_id.clone(),
             waiting_reason: self.closure.waiting_reason,
             model,
+            execution_driver: self.execution_driver.clone(),
+            runtime_model: self.runtime_model.clone(),
             active_workspace_entry,
             attached_workspaces: Vec::new(),
         }

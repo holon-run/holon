@@ -192,7 +192,12 @@ const zh: Record<string, any> = {
     "acpNextRunHint": "当前回复不受影响，下轮使用新选择。",
     "acpSaveFailed": "未能保存模型选择，请重试。",
     "acpSwitchFailed": "模型切换失败，该轮消息未发送给模型。",
-    "acpChooseAgain": "重新选择"
+    "acpChooseAgain": "重新选择",
+    "acpHarnessDefault": "Harness 默认",
+    "acpModelPending": "{{model}}（待生效）",
+    "acpModelFailed": "{{model}}（切换失败）",
+    "acpModelWithPendingSwitch": "{{current}}（下轮：{{requested}}）",
+    "acpModelWithFailedSwitch": "{{current}}（切换失败：{{requested}}）"
 },
   badge: {
     ready: "就绪",
@@ -1851,6 +1856,10 @@ const zh: Record<string, any> = {
   },
 
   agent: {
+    driver: "执行驱动",
+    driverNative: "原生",
+    driverAcp: "ACP",
+    driverAcpWithProfile: "ACP · {{profile}}",
     model: "模型",
     currentWork: "当前工作",
     scheduling: "调度",
