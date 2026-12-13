@@ -1,3 +1,4 @@
+import type { ConnectorDetail, ConnectorSummary } from "../../../runtime/types";
 import {
   emptyConnectorDraft,
   emptyCredentialDraft,
@@ -13,6 +14,32 @@ export interface ConnectorPresetDraftBundle {
   credentialDraft?: CredentialFormDraft;
 }
 
+export interface GuidedEnvField {
+  envKey: string;
+  labelKey: string;
+  placeholder?: string;
+  options?: Array<{ value: string; label: string }>;
+}
+
+export interface GuidedCredentialField {
+  key: string;
+  labelKey: string;
+  placeholderKey: string;
+  secret?: boolean;
+}
+
+export interface ConnectorGuidedSetup {
+  granularityHintKey: string;
+  authMode: "secret" | "fields" | "basic";
+  credentialKind: "api_key" | "bearer_token";
+  credentialOptional?: boolean;
+  secretLabelKey?: string;
+  secretPlaceholderKey?: string;
+  secretHintKey?: string;
+  credentialFields?: GuidedCredentialField[];
+  configEnvFields?: GuidedEnvField[];
+}
+
 export interface ConnectorPreset {
   id: string;
   category: ConnectorPresetCategory;
@@ -22,6 +49,7 @@ export interface ConnectorPreset {
   transport: ConnectorTransportKind;
   defaultConnectorId: string;
   keywords: string[];
+  guidedSetup?: ConnectorGuidedSetup;
   buildDraft: (existingConnectorIds: readonly string[]) => ConnectorPresetDraftBundle;
 }
 
@@ -51,6 +79,15 @@ export const CONNECTOR_PRESETS: readonly ConnectorPreset[] = [
     transport: "stdio",
     defaultConnectorId: "github",
     keywords: ["github", "mcp", "agentinbox", "pr", "issues", "ci", "events"],
+    guidedSetup: {
+      granularityHintKey: "settings.connectors.presets.githubGranularity",
+      authMode: "secret",
+      credentialKind: "bearer_token",
+      credentialOptional: true,
+      secretLabelKey: "settings.connectors.presets.githubTokenLabel",
+      secretPlaceholderKey: "settings.connectors.presets.githubTokenPlaceholder",
+      secretHintKey: "settings.connectors.presets.githubTokenHint",
+    },
     buildDraft(existingConnectorIds) {
       const connectorId = resolveUniqueConnectorId("github", existingConnectorIds);
       return {
@@ -80,6 +117,14 @@ export const CONNECTOR_PRESETS: readonly ConnectorPreset[] = [
     transport: "stdio",
     defaultConnectorId: "telegram",
     keywords: ["telegram", "bot", "mcp", "agentinbox", "chat", "events"],
+    guidedSetup: {
+      granularityHintKey: "settings.connectors.presets.telegramGranularity",
+      authMode: "secret",
+      credentialKind: "bearer_token",
+      secretLabelKey: "settings.connectors.presets.telegramTokenLabel",
+      secretPlaceholderKey: "settings.connectors.presets.telegramTokenPlaceholder",
+      secretHintKey: "settings.connectors.presets.telegramTokenHint",
+    },
     buildDraft(existingConnectorIds) {
       const connectorId = resolveUniqueConnectorId("telegram", existingConnectorIds);
       return {
@@ -109,6 +154,34 @@ export const CONNECTOR_PRESETS: readonly ConnectorPreset[] = [
     transport: "stdio",
     defaultConnectorId: "feishu",
     keywords: ["feishu", "lark", "mcp", "agentinbox", "chat", "events"],
+    guidedSetup: {
+      granularityHintKey: "settings.connectors.presets.feishuGranularity",
+      authMode: "fields",
+      credentialKind: "api_key",
+      credentialFields: [
+        {
+          key: "app_id",
+          labelKey: "settings.connectors.presets.feishuAppIdLabel",
+          placeholderKey: "settings.connectors.presets.feishuAppIdPlaceholder",
+        },
+        {
+          key: "app_secret",
+          labelKey: "settings.connectors.presets.feishuAppSecretLabel",
+          placeholderKey: "settings.connectors.presets.feishuAppSecretPlaceholder",
+          secret: true,
+        },
+      ],
+      configEnvFields: [
+        {
+          envKey: "FEISHU_API_BASE",
+          labelKey: "settings.connectors.presets.feishuApiBaseLabel",
+          options: [
+            { value: "https://open.feishu.cn/open-apis", label: "Feishu (open.feishu.cn)" },
+            { value: "https://open.larksuite.com/open-apis", label: "Lark (open.larksuite.com)" },
+          ],
+        },
+      ],
+    },
     buildDraft(existingConnectorIds) {
       const connectorId = resolveUniqueConnectorId("feishu", existingConnectorIds);
       return {
@@ -122,6 +195,7 @@ export const CONNECTOR_PRESETS: readonly ConnectorPreset[] = [
           env: [
             { key: "FEISHU_APP_ID", value: "{{app_id}}" },
             { key: "FEISHU_APP_SECRET", value: "{{app_secret}}" },
+            { key: "FEISHU_API_BASE", value: "https://open.feishu.cn/open-apis" },
           ],
         },
         credentialDraft: emptyCredentialDraft({
@@ -145,6 +219,38 @@ export const CONNECTOR_PRESETS: readonly ConnectorPreset[] = [
     transport: "stdio",
     defaultConnectorId: "email",
     keywords: ["email", "imap", "jmap", "gmail", "graph", "mcp", "agentinbox", "events"],
+    guidedSetup: {
+      granularityHintKey: "settings.connectors.presets.emailGranularity",
+      authMode: "basic",
+      credentialKind: "api_key",
+      configEnvFields: [
+        {
+          envKey: "EMAIL_PROVIDER",
+          labelKey: "settings.connectors.presets.emailProviderLabel",
+          options: [
+            { value: "imap", label: "IMAP" },
+            { value: "jmap", label: "JMAP" },
+            { value: "gmail", label: "Gmail" },
+            { value: "graph", label: "Microsoft Graph" },
+          ],
+        },
+        {
+          envKey: "EMAIL_IMAP_HOST",
+          labelKey: "settings.connectors.presets.emailImapHostLabel",
+          placeholder: "imap.example.com",
+        },
+        {
+          envKey: "EMAIL_IMAP_PORT",
+          labelKey: "settings.connectors.presets.emailImapPortLabel",
+          placeholder: "993",
+        },
+        {
+          envKey: "EMAIL_MAILBOX",
+          labelKey: "settings.connectors.presets.emailMailboxLabel",
+          placeholder: "INBOX",
+        },
+      ],
+    },
     buildDraft(existingConnectorIds) {
       const connectorId = resolveUniqueConnectorId("email", existingConnectorIds);
       return {
@@ -292,4 +398,41 @@ export function filterConnectorPresets(
       .toLowerCase();
     return haystack.includes(needle);
   });
+}
+
+export function identifyConnectorPreset(
+  connector: Pick<ConnectorSummary, "connectorId" | "description" | "envKeys">,
+  detail?: ConnectorDetail,
+): ConnectorPreset | undefined {
+  const official = CONNECTOR_PRESETS.filter((p) => p.category === "official_plugins");
+  const argsJoined =
+    detail?.definition.transport === "stdio"
+      ? [detail.definition.program, ...(detail.definition.args ?? [])].join(" ").toLowerCase()
+      : "";
+  const desc = (connector.description ?? "").toLowerCase();
+  const envKeys = new Set(connector.envKeys.map((k) => k.toUpperCase()));
+
+  for (const preset of official) {
+    const pkg = preset.packageName?.toLowerCase();
+    if (pkg && (argsJoined.includes(pkg) || desc.includes(pkg))) {
+      return preset;
+    }
+    const shortBin = `agentinbox-${preset.defaultConnectorId}-mcp`;
+    if (argsJoined.includes(shortBin) || argsJoined.includes(`${preset.defaultConnectorId}-mcp`)) {
+      return preset;
+    }
+  }
+  if (envKeys.has("GITHUB_TOKEN") || envKeys.has("GH_TOKEN")) {
+    return official.find((p) => p.id === "agentinbox-github-mcp");
+  }
+  if (envKeys.has("TELEGRAM_BOT_TOKEN")) {
+    return official.find((p) => p.id === "agentinbox-telegram-mcp");
+  }
+  if (envKeys.has("FEISHU_APP_ID") || envKeys.has("FEISHU_TENANT_ACCESS_TOKEN")) {
+    return official.find((p) => p.id === "agentinbox-feishu-mcp");
+  }
+  if (envKeys.has("EMAIL_PROVIDER") || envKeys.has("EMAIL_IMAP_HOST")) {
+    return official.find((p) => p.id === "agentinbox-email-mcp");
+  }
+  return undefined;
 }

@@ -258,8 +258,16 @@ describe("ConnectorsSettingsSection", () => {
     }
   });
 
-  it("opens preset picker on Add connector and pre-fills Feishu MCP editor with inline credential fields", async () => {
+  it("opens preset picker on Add connector and shows guided Feishu MCP setup with unified save", async () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const fetchMock = vi.fn(() => Promise.resolve(new Response("{}", { status: 200 })));
+    vi.stubGlobal("fetch", fetchMock);
+    const onSetCredential = vi.fn(async () => ({
+      appliedVia: "runtime",
+      reloadGeneration: 1,
+      credential: { profile: "feishu", kind: "api_key", configured: true },
+    }));
+
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -274,7 +282,7 @@ describe("ConnectorsSettingsSection", () => {
             credentialStore={credentialStore}
             agents={[]}
             onRefreshConnectors={async () => undefined}
-            onSetCredential={async () => undefined}
+            onSetCredential={onSetCredential}
             onOpenCredentials={() => undefined}
           />,
         );
@@ -301,12 +309,16 @@ describe("ConnectorsSettingsSection", () => {
         feishuCard!.click();
       });
 
+      // Guided view shows friendly App ID / App Secret and collapses raw runtime settings
+      expect(container.textContent).toContain("Add Feishu / Lark MCP");
+      expect(container.textContent).toContain("App ID");
+      expect(container.textContent).toContain("App Secret");
+      expect(container.textContent).toContain("Runtime & command settings (Advanced)");
+
       const inputs = Array.from(container.querySelectorAll("input"));
       expect(inputs.some((input) => input.value === "feishu")).toBe(true);
-      expect(inputs.some((input) => input.value === "FEISHU_APP_ID")).toBe(true);
-      expect(inputs.some((input) => input.value === "{{app_id}}")).toBe(true);
-      expect(inputs.some((input) => input.value === "app_id")).toBe(true);
-      expect(inputs.some((input) => input.value === "app_secret")).toBe(true);
+      // Raw env key inputs are hidden until Runtime & command settings is expanded
+      expect(inputs.some((input) => input.value === "FEISHU_APP_ID")).toBe(false);
     } finally {
       await act(async () => root.unmount());
       container.remove();
