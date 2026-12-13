@@ -6,8 +6,8 @@ use crate::http::connectors::{
     ConnectorSyncResponse,
 };
 use crate::http::inbox::{
-    InboxAckRequest, InboxAckResponse, InboxAgentStatus, InboxBusinessKeyPage, InboxContextWindow, InboxEntryDetail,
-    InboxReadPage,
+    InboxAckRequest, InboxAckResponse, InboxAgentStatus, InboxBusinessKeyPage, InboxContextWindow,
+    InboxEntryDetail, InboxReadPage,
 };
 use crate::http::{
     AgentDeletionListResponse, AgentDeletionResolveResponse, AgentDeletionResponse,

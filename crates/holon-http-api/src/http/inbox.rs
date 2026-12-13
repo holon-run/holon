@@ -203,7 +203,9 @@ fn ledger_error(error: anyhow::Error) -> (StatusCode, Json<Value>) {
     match error.downcast_ref::<InboxError>() {
         Some(InboxError::EntryNotFound) => not_found("inbox entry not found"),
         Some(InboxError::Invalid(
-            reason @ ("inbox page limit out of range" | "invalid inbox business key" | "inbox context limit out of range"),
+            reason @ ("inbox page limit out of range"
+            | "invalid inbox business key"
+            | "inbox context limit out of range"),
         )) => bad_request(*reason),
         Some(InboxError::GapDetected {
             retained_floor_position,
