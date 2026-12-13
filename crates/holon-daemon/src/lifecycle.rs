@@ -524,23 +524,43 @@ pub async fn daemon_start_with_timeout(
 /// Variables the serve process legitimately reads from the environment
 /// (`HOLON_CONTROL_TOKEN`, `HOLON_CONTROL_AUTH_MODE`, an explicitly
 /// configured default `HOLON_AGENT_ID`) are deliberately not listed.
+///
+/// Windows environment names are case-insensitive, so case-variant
+/// spellings of these keys count there; Unix keeps exact-case matching.
+fn daemon_single_turn_env_key(key: &str) -> bool {
+    if cfg!(windows) {
+        return daemon_single_turn_env_key_exact(&key.to_ascii_uppercase());
+    }
+    daemon_single_turn_env_key_exact(key)
+}
+
+fn daemon_single_turn_env_key_exact(key: &str) -> bool {
+    key == "HOLON_AGENT_HOME"
+        || key == "HOLON_RUNTIME"
+        || key.starts_with("HOLON_CALLER_")
+        || key.starts_with("HOLON_EXTERNAL_TRIGGER_")
+}
+
+/// Test seam: run the shared predicate over an explicit variable list.
+#[cfg(test)]
 fn daemon_single_turn_env_keys_from<I>(vars: I) -> Vec<String>
 where
     I: IntoIterator<Item = (String, String)>,
 {
     vars.into_iter()
-        .filter(|(key, _)| {
-            key == "HOLON_AGENT_HOME"
-                || key == "HOLON_RUNTIME"
-                || key.starts_with("HOLON_CALLER_")
-                || key.starts_with("HOLON_EXTERNAL_TRIGGER_")
-        })
+        .filter(|(key, _)| daemon_single_turn_env_key(key))
         .map(|(key, _)| key)
         .collect()
 }
 
+/// Scans `vars_os()` so a non-UTF-8 environment value cannot panic daemon
+/// start/restart; non-UTF-8 keys are skipped (the runtime only sets UTF-8
+/// key names).
 fn daemon_single_turn_env_keys() -> Vec<String> {
-    daemon_single_turn_env_keys_from(std::env::vars())
+    std::env::vars_os()
+        .filter_map(|(key, _)| key.into_string().ok())
+        .filter(|key| daemon_single_turn_env_key(key))
+        .collect()
 }
 
 async fn daemon_start_unlocked(

@@ -869,6 +869,17 @@ impl RuntimeHandle {
         if let Some(trigger_url) = trigger.url {
             env.push(("HOLON_EXTERNAL_TRIGGER_URL".to_string(), trigger_url));
         }
+        // Runtime-effective deployment keys: a nested `holon` CLI spawned by
+        // a command task must target this runtime even when it runs with a
+        // non-default home or socket (#4937).
+        env.extend(
+            self.inner
+                .config_snapshot
+                .load()
+                .deployment_env
+                .iter()
+                .cloned(),
+        );
 
         Ok(ResolvedCommandTask {
             spec: spec.clone(),
@@ -889,10 +900,22 @@ impl RuntimeHandle {
     /// host process (stale turn context from an older restart, control-plane
     /// tokens, external trigger URLs) must not pass through to command
     /// subprocesses.
+    ///
+    /// Windows environment names are case-insensitive, so case-variant
+    /// spellings of runtime keys are stripped there too; Unix keeps
+    /// exact-case matching. Keys that are not valid UTF-8 are skipped
+    /// instead of panicking: the runtime only sets UTF-8 key names.
     fn inherited_holon_env_keys() -> Vec<String> {
-        std::env::vars()
-            .filter(|(key, _)| key.starts_with("HOLON_"))
-            .map(|(key, _)| key)
+        std::env::vars_os()
+            .filter(|(key, _)| {
+                let key = key.as_encoded_bytes();
+                if cfg!(windows) {
+                    key.to_ascii_uppercase().starts_with(b"HOLON_")
+                } else {
+                    key.starts_with(b"HOLON_")
+                }
+            })
+            .filter_map(|(key, _)| key.into_string().ok())
             .collect()
     }
 
@@ -3661,19 +3684,26 @@ mod tests {
         "HOLON_CALLER_SOURCE_TASK_ID",
     ];
 
-    static COMMAND_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Deployment keys polluted in the host environment: stripped like any
+    /// other `HOLON_*` key, then re-injected with this runtime's effective
+    /// values (#4937 review).
+    const COMMAND_DEPLOYMENT_POLLUTION: &[&str] =
+        &["HOLON_HOME", "HOLON_SOCKET_PATH", "HOLON_HTTP_ADDR"];
 
     struct CommandEnvGuard {
         snapshots: Vec<(String, Option<std::ffi::OsString>)>,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
+    /// Uses the crate-wide env lock so other env-mutating tests cannot
+    /// observe this pollution concurrently.
     fn pollute_command_host_env() -> CommandEnvGuard {
-        let lock = COMMAND_ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lock = crate::test_env::lock_env();
         let mut snapshots = Vec::new();
-        for key in COMMAND_HOST_POLLUTION {
+        for key in COMMAND_HOST_POLLUTION
+            .iter()
+            .chain(COMMAND_DEPLOYMENT_POLLUTION)
+        {
             snapshots.push((key.to_string(), std::env::var_os(key)));
             std::env::set_var(key, "host-polluted");
         }
@@ -3751,9 +3781,37 @@ mod tests {
             seen.get("HOLON_AGENT_HOME").map(String::as_str),
             Some(expected_home.as_str())
         );
+        // Deployment keys are stripped from the host and re-injected with
+        // this runtime's effective values; unconfigured keys stay absent.
+        assert_eq!(
+            seen.get("HOLON_HOME").map(String::as_str),
+            Some(expected_home.as_str())
+        );
+        assert!(!seen.contains_key("HOLON_SOCKET_PATH"));
+        assert!(!seen.contains_key("HOLON_HTTP_ADDR"));
         assert!(!seen.contains_key("HOLON_CALLER_AGENT_ID"));
         assert!(!seen.contains_key("HOLON_EXTERNAL_TRIGGER_URL"));
         assert!(seen.contains_key("PATH"));
+    }
+
+    #[tokio::test]
+    async fn command_resolution_injects_runtime_deployment_env() {
+        let (home, _workspace, runtime) = test_runtime();
+        let _guard = pollute_command_host_env();
+
+        let spec = command_spec(false, false);
+        let resolved = resolved_command(&runtime, &spec).await;
+        let env = resolved_env(&resolved);
+        let expected_home = home.path().to_string_lossy().into_owned();
+
+        // The polluted host HOLON_HOME is stripped and replaced with this
+        // runtime's effective home, so a nested `holon` CLI targets this
+        // runtime instead of a wrong default home (#4937).
+        assert_eq!(env.get("HOLON_HOME"), Some(&expected_home));
+        // Socket/http deployment keys are injected only when configured; the
+        // test runtime configures neither, so the polluted values stay gone.
+        assert!(!env.contains_key("HOLON_SOCKET_PATH"));
+        assert!(!env.contains_key("HOLON_HTTP_ADDR"));
     }
 
     #[tokio::test]

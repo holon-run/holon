@@ -1784,6 +1784,9 @@ fn harness_env(env: &BTreeMap<String, String>) -> Vec<(String, String)> {
 /// allowlisted profile environment alone would miss variables every child
 /// process startup path relies on (`CreateProcess` semantics keep a few keys
 /// required for system paths and shell resolution).
+/// `PATH` is included because Windows commonly spells it `Path`, which
+/// case-sensitive allowlist matching drops; without it the harness loses
+/// executable lookup paths.
 #[cfg(windows)]
 const WINDOWS_SYSTEM_ENV: &[&str] = &[
     "SYSTEMROOT",
@@ -1793,6 +1796,7 @@ const WINDOWS_SYSTEM_ENV: &[&str] = &[
     "USERPROFILE",
     "LOCALAPPDATA",
     "APPDATA",
+    "PATH",
 ];
 
 /// The final environment the harness process is launched with.
@@ -1805,7 +1809,10 @@ fn harness_launch_env(env: Vec<(String, String)>) -> Vec<(String, String)> {
     #[cfg(windows)]
     {
         for key in WINDOWS_SYSTEM_ENV {
-            if env.iter().any(|(name, _)| name == key) {
+            // Windows environment names are case-insensitive: a profile
+            // override spelled differently still counts as present, so the
+            // appended host entry cannot overwrite it.
+            if env.iter().any(|(name, _)| name.eq_ignore_ascii_case(key)) {
                 continue;
             }
             if let Ok(value) = std::env::var(key) {
@@ -4384,8 +4391,6 @@ mod acp_driver_tests {
         "NON_ALLOWLIST_MARKER",
     ];
 
-    static HARNESS_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     struct HarnessEnvGuard {
         snapshots: Vec<(String, Option<std::ffi::OsString>)>,
         _lock: std::sync::MutexGuard<'static, ()>,
@@ -4393,10 +4398,10 @@ mod acp_driver_tests {
 
     /// Pollutes the host environment with the full set of `HOLON_*` keys a
     /// long-lived `holon serve` process may carry, restoring originals on drop.
+    /// Uses the crate-wide env lock so other env-mutating tests cannot
+    /// observe this pollution concurrently.
     fn pollute_harness_host_env() -> HarnessEnvGuard {
-        let lock = HARNESS_ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lock = crate::test_env::lock_env();
         let mut snapshots = Vec::new();
         for key in HARNESS_HOST_POLLUTION {
             snapshots.push((key.to_string(), std::env::var_os(key)));
