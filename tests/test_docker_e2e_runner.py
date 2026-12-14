@@ -5755,6 +5755,98 @@ class LiveAcceptanceEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "forbidden TaskOutput"):
             runner.live_events(harness, 0)
 
+    def test_request_records_stage_and_container_state_on_remote_disconnected(self) -> None:
+        import http.client
+
+        with tempfile.TemporaryDirectory() as directory:
+            harness = runner.CaseHarness(
+                image="holon:test",
+                model="openai/gpt-5.4",
+                case_id="scheduler-spawn-agent-supervision",
+                credential_envs=[],
+                env_file=None,
+                runtime_env={},
+                evidence_root=Path(directory),
+                timeout_seconds=10,
+                keep=False,
+            )
+            harness.base_url = "http://127.0.0.1:1"
+            state_json = json.dumps({
+                "Status": "exited",
+                "Running": False,
+                "ExitCode": 134,
+                "OOMKilled": False,
+                "Error": "",
+                "FinishedAt": "2026-12-14T04:10:00Z",
+            })
+
+            def fake_docker(*args, **kwargs):
+                if args[:2] == ("version", "--format"):
+                    return subprocess.CompletedProcess(
+                        args, 0, json.dumps({"Version": "29.0", "Os": "linux", "Arch": "amd64"}), ""
+                    )
+                if args[:2] == ("inspect", "--format"):
+                    return subprocess.CompletedProcess(args, 0, state_json, "")
+                raise AssertionError(f"unexpected docker call: {args}")
+
+            with (
+                patch.object(
+                    runner.urllib.request,
+                    "urlopen",
+                    side_effect=http.client.RemoteDisconnected(
+                        "Remote end closed connection without response"
+                    ),
+                ),
+                patch.object(harness, "docker", side_effect=fake_docker),
+                self.assertRaises(http.client.RemoteDisconnected),
+            ):
+                harness.request("GET", "/api/agents/main/state")
+
+            self.assertIsNotNone(harness.last_request_error)
+            self.assertEqual(harness.last_request_error["method"], "GET")
+            self.assertEqual(harness.last_request_error["path"], "/api/agents/main/state")
+            self.assertEqual(harness.last_request_error["error_type"], "RemoteDisconnected")
+            saved_state = json.loads(
+                (harness.evidence / "request-failure-container-state.json").read_text()
+            )
+            self.assertEqual(saved_state["status"], "exited")
+            self.assertEqual(saved_state["exit_code"], 134)
+            self.assertFalse(saved_state["running"])
+
+    def test_collect_daemon_failure_diagnostics_surfaces_stack_overflow_and_redacts_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory)
+            secret = "super-secret-control-token-12345"
+            (evidence / "container-1.log").write_text(
+                f"2026-12-14T04:10:00Z INFO auth={secret}\n"
+                "thread 'tokio-rt-worker' (39) has overflowed its stack\n"
+                "fatal runtime error: stack overflow, aborting\n"
+            )
+            diag = runner.collect_daemon_failure_diagnostics(
+                evidence,
+                container_state={
+                    "status": "exited",
+                    "running": False,
+                    "exit_code": 134,
+                    "oom_killed": False,
+                },
+                request_error={
+                    "method": "GET",
+                    "path": "/api/agents/main/state",
+                    "error_type": "RemoteDisconnected",
+                    "error": f"Remote end closed connection token={secret}",
+                },
+                secrets_to_redact=[secret],
+            )
+            self.assertEqual(diag["container_log"], "container-1.log")
+            self.assertEqual(len(diag["fatal_lines"]), 2)
+            self.assertIn("request=GET /api/agents/main/state", diag["summary"])
+            self.assertIn("exit_code=134", diag["summary"])
+            self.assertIn("has overflowed its stack", diag["summary"])
+            self.assertIn("fatal runtime error: stack overflow, aborting", diag["summary"])
+            serialized = json.dumps(diag)
+            self.assertNotIn(secret, serialized)
+
 
 # The Makefile names this module explicitly rather than using discovery.
 from tests.test_docker_e2e_shared_credential_delete import SharedCredentialDeletionTests

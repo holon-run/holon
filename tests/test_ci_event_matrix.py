@@ -339,7 +339,10 @@ exit "$STATUS"
                         self.assertFalse(condition(field(step, "if", 8), event, changed))
                         bins = steps("rust-build")["Build application binaries"]
                         self.assertTrue(condition(field(bins, "if", 8), event, changed))
-                        self.assertIn("cargo build --locked --bins --features holon-server/embed-assets", command(bins))
+                        self.assertIn(
+                            "cargo build --locked --profile ci-scheduler --bins --features holon-server/embed-assets",
+                            command(bins),
+                        )
                         continue
                     self.assertTrue(condition(field(step, "if", 8), event, changed))
                     self.assertFalse(condition(
@@ -442,6 +445,7 @@ exit "$STATUS"
 
     def test_dev_supervision_probe_does_not_request_full_matrix_reports(self):
         probe = command(steps("rust-build")["Verify PR image child supervision"])
+        self.assertIn("--image holon:ci-pr-scheduler", probe)
         self.assertIn("--case scheduler-spawn-agent-supervision", probe)
         self.assertNotIn("--scheduler-matrix", probe)
         full = command(steps("scheduler-e2e-required")["Run deterministic scheduler E2E"])
@@ -451,6 +455,10 @@ exit "$STATUS"
     def test_scheduler_uses_one_same_run_image(self):
         build = steps("rust-build")
         scheduler = steps("scheduler-e2e-required")
+        self.assertIn("--profile ci-scheduler", command(build["Build application binaries"]))
+        self.assertIn("holon:ci-pr-scheduler", command(build["Export PR scheduler image"]))
+        self.assertIn("holon:ci-pr-scheduler", command(scheduler["Load PR scheduler image"]))
+        self.assertNotIn("holon:ci-pr-scheduler", JOBS["e2e-scheduler"])
         self.assertIn("      - rust-build", JOBS["scheduler-e2e-required"])
         self.assertNotIn("docker/build-push-action", JOBS["scheduler-e2e-required"])
         for event, changed, docker, prebuilt in (
@@ -468,6 +476,8 @@ exit "$STATUS"
                                                docker=docker), prebuilt)
                 self.assertEqual(condition(field(scheduler["Load shared image"], "if", 8),
                                            event, changed, docker=docker), not prebuilt)
+        self.assertEqual(field(build["Upload PR scheduler image"], "name", 10),
+                         "ci-holon-pr-scheduler-image")
         self.assertEqual(field(build["Upload PR scheduler image"], "name", 10),
                          field(scheduler["Download PR scheduler image"], "name", 10))
 

@@ -53,19 +53,40 @@ those wider runs. The intermediate six-hour Rust runs cover tests only.
 ## Scheduler acceptance images
 
 For PRs that build the application without a dedicated Docker job, Rust build
-packages its own binary into the final stage of the production Dockerfile.
-Use the release Linux runner baseline for glibc compatibility. Build Web and
-App SDK assets first and enable `holon-server/embed-assets` so debug builds can
-serve them outside the checkout. The binary must report the clean PR merge
-revision and pass container readiness before artifact upload. Only this
-dev image sets a 16 MiB Rust worker stack. The unoptimized child supervision
-path exhausted the default Tokio worker stack on #5313. Docker-scoped root
-PRs exercise that case on the dev image as well as running release E2E.
+compiles its PR binary once with the isolated `[profile.ci-scheduler]` profile
+(`inherits = "release"`, `opt-level = 1`, `debug = false`, `lto = false`,
+`codegen-units = 16`) and packages it into the final stage of the production
+Dockerfile under the dedicated `holon:ci-pr-scheduler` tag and
+`ci-holon-pr-scheduler-image` artifact. Use the release Linux runner baseline
+for glibc compatibility. Build Web and App SDK assets first and keep
+`holon-server/embed-assets` enabled so the binary serves embedded assets
+outside the checkout. The binary must report the clean PR merge revision and
+pass container readiness before artifact upload.
 
-Scheduler E2E consumes that image from the same run. Its scheduler, lifecycle
-and task-result tests and revision checks remain mandatory. This uses a dev
-profile for ordinary PR feedback. Docker-scoped PRs, daily and manual full
-sweeps retain the separate release image. No PR image is published.
+No `RUST_MIN_STACK` override is injected into `holon:ci-pr-scheduler`: the
+container runs on the default Linux Tokio worker stack (2 MiB), matching
+production. Controlled same-origin comparison on #5331 (`rustc 1.100.1`,
+`265ccae91`) proved that unoptimized `dev` (`opt-level = 0`) binaries
+deterministically overflow the default 2 MiB worker stack in
+`scheduler-spawn-agent-supervision` across a non-recursive linear call stack
+(~2.0 MiB across ~14 `poll()`/commit frames), whereas optimized builds pass
+with zero recursion. Daily `main` scheduled runs warm `target/ci-scheduler/deps`
+in the `ubuntu-22.04` Rust cache so ordinary PRs preserve #5309's single-build
+reuse target. Docker-scoped root PRs still exercise the isolated
+`holon:ci-pr-scheduler` image on `scheduler-spawn-agent-supervision` in
+addition to running release E2E on `holon:ci`.
+
+Residual risk: switching PR scheduler acceptance to `[profile.ci-scheduler]`
+does not reduce stack usage in unoptimized `dev` (`opt-level = 0`) binaries;
+local `cargo run` / `dev` binaries executing `InvokeAgent` child supervision
+under `rustc 1.100.1` remain susceptible to the default 2 MiB worker stack
+limit unless run with an optimized profile or larger worker stack.
+
+Scheduler E2E consumes `ci-holon-pr-scheduler-image` from the same run when
+the Docker job is skipped. Its scheduler, lifecycle, task-result tests, and
+revision checks remain mandatory, and `holon:ci` / `holon:e2e` /
+`holon:recovery-acceptance` remain isolated. Docker-scoped PRs, daily and
+manual full sweeps retain the separate release image. No PR image is published.
 
 Verification:
 
