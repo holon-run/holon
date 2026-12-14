@@ -2210,10 +2210,11 @@ mod tests {
     #[test]
     fn pending_wake_hint_takes_precedence_over_current_work_item() {
         for status in [AgentStatus::AwakeIdle, AgentStatus::Asleep] {
+            let case = format!("{status:?}");
             let test_runtime = test_runtime();
-            set_agent_status(&test_runtime, status.clone());
+            set_agent_status(&test_runtime, status);
 
-            // Add both a wake hint and an current work item
+            // Add both a wake hint and a current work item
             set_wake_hint(&test_runtime, "wake-test");
             add_current_work_item(&test_runtime, "wi-active", "active-target");
 
@@ -2223,17 +2224,17 @@ mod tests {
                 .block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
                 .unwrap();
 
-            assert!(emitted, "System tick should be emitted");
+            assert!(emitted, "case={case}: system tick should be emitted");
 
             let ticks = get_emitted_system_ticks(&test_runtime);
-            assert_eq!(ticks.len(), 1);
-            assert_eq!(ticks[0].0, "wake_hint", "Wake hint should take precedence");
+            assert_eq!(ticks.len(), 1, "case={case}");
+            assert_eq!(ticks[0].0, "wake_hint", "case={case}");
 
             // Verify wake hint was cleared
             let guard = test_runtime.runtime.inner.agent.blocking_lock();
             assert!(
                 guard.state.pending_wake_hint.is_none(),
-                "Wake hint should be cleared after emission"
+                "case={case}: wake hint should be cleared after emission"
             );
         }
     }
@@ -2241,8 +2242,9 @@ mod tests {
     #[test]
     fn current_work_item_takes_precedence_over_queued_notification() {
         for status in [AgentStatus::AwakeIdle, AgentStatus::Asleep] {
+            let case = format!("{status:?}");
             let test_runtime = test_runtime();
-            set_agent_status(&test_runtime, status.clone());
+            set_agent_status(&test_runtime, status);
 
             // Add both active and queued work items
             add_current_work_item(&test_runtime, "wi-active", "active-target");
@@ -2254,18 +2256,18 @@ mod tests {
                 .block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
                 .unwrap();
 
-            assert!(emitted, "System tick should be emitted");
+            assert!(emitted, "case={case}: system tick should be emitted");
 
             let ticks = get_emitted_system_ticks(&test_runtime);
-            assert_eq!(ticks.len(), 1);
-            assert_eq!(ticks[0].0, "work_queue");
+            assert_eq!(ticks.len(), 1, "case={case}");
+            assert_eq!(ticks[0].0, "work_queue", "case={case}");
 
             // Verify it was for continuing the active item, not activating queued
             let metadata = &ticks[0].1;
             assert_eq!(
-                metadata["reason"].as_str().unwrap(),
-                "continue_active",
-                "Active item should be continued, not queued item activated"
+                metadata["reason"].as_str(),
+                Some("continue_active"),
+                "case={case}"
             );
         }
     }
@@ -2359,8 +2361,9 @@ mod tests {
     #[test]
     fn queued_system_tick_does_not_mutate_current_work_item_id() {
         for status in [AgentStatus::AwakeIdle, AgentStatus::Asleep] {
+            let case = format!("{status:?}");
             let test_runtime = test_runtime();
-            set_agent_status(&test_runtime, status.clone());
+            set_agent_status(&test_runtime, status);
 
             let queued_id = "wi-queued";
             add_queued_work_item(&test_runtime, queued_id, "queued-target");
@@ -2370,15 +2373,29 @@ mod tests {
                 .block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
                 .unwrap();
 
-            assert!(emitted, "queued work should emit a visible system tick");
+            assert!(
+                emitted,
+                "case={case}: queued work should emit a visible system tick"
+            );
 
             let ticks = get_emitted_system_ticks(&test_runtime);
-            assert_eq!(ticks.len(), 1);
-            assert_eq!(ticks[0].1["reason"].as_str(), Some("queued_available"));
-            assert_eq!(ticks[0].1["work_item_id"].as_str(), Some(queued_id));
-            assert!(!ticks[0].1["runtime_switched_current_item"]
-                .as_bool()
-                .unwrap());
+            assert_eq!(ticks.len(), 1, "case={case}");
+            let metadata = &ticks[0].1;
+            assert_eq!(
+                metadata["reason"].as_str(),
+                Some("queued_available"),
+                "case={case}"
+            );
+            assert_eq!(
+                metadata["work_item_id"].as_str(),
+                Some(queued_id),
+                "case={case}"
+            );
+            assert_eq!(
+                metadata["runtime_switched_current_item"].as_bool(),
+                Some(false),
+                "case={case}"
+            );
             let messages = test_runtime
                 .runtime
                 .inner
@@ -2393,11 +2410,17 @@ mod tests {
                         MessageOrigin::System { ref subsystem } if subsystem == "work_queue"
                     )
                 })
-                .expect("work queue tick message should be recorded");
-            assert_eq!(tick_message.work_item_id.as_deref(), Some(queued_id));
+                .unwrap_or_else(|| {
+                    panic!("case={case}: work queue tick message should be recorded")
+                });
+            assert_eq!(
+                tick_message.work_item_id.as_deref(),
+                Some(queued_id),
+                "case={case}"
+            );
 
             let guard = test_runtime.runtime.inner.agent.blocking_lock();
-            assert!(guard.state.current_work_item_id.is_none());
+            assert!(guard.state.current_work_item_id.is_none(), "case={case}");
         }
     }
 

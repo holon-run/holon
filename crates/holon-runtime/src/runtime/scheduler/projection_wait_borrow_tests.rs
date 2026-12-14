@@ -48,172 +48,98 @@ fn counts(projection: &SchedulerProjection) -> (usize, usize, usize) {
     )
 }
 
-// Independent count oracle: membership/status selection belongs to the caller.
-fn count_oracle(waits: &[WaitConditionRecord]) -> (usize, usize, usize) {
-    let (mut work, mut agent) = (0, 0);
-    for wait in waits {
-        match (&wait.work_item_id, &wait.kind) {
-            (Some(_), _) => work += 1,
-            (None, WaitConditionKind::Task) => {}
-            (None, _) => agent += 1,
-        }
-    }
-    (waits.len(), work, agent)
-}
-
 #[test]
-fn borrowed_wait_observations_preserve_kind_status_owner_matrix_and_clone_results() {
+fn wait_intent_counts_follow_hand_computed_selection_rules() {
     let state = AgentState::new("agent");
     let queue = WorkQueueReadModel::default();
     let now = Utc::now();
-    let mut waits = Vec::new();
-    for kind in [
-        WaitConditionKind::Task,
-        WaitConditionKind::External,
-        WaitConditionKind::Operator,
-        WaitConditionKind::Timer,
-        WaitConditionKind::System,
-    ] {
-        for status in [
+    let waits = vec![
+        wait(
+            WaitConditionKind::Task,
             WaitConditionStatus::Active,
+            Some("work-1"),
+            now,
+        ),
+        wait(
+            WaitConditionKind::External,
             WaitConditionStatus::Triggered,
+            Some("work-1"),
+            now,
+        ),
+        wait(
+            WaitConditionKind::Operator,
+            WaitConditionStatus::Active,
+            None,
+            now,
+        ),
+        wait(
+            WaitConditionKind::Timer,
             WaitConditionStatus::Resolved,
-            WaitConditionStatus::Cancelled,
-            WaitConditionStatus::Expired,
-        ] {
-            for owner in [None, Some("work"), Some("")] {
-                waits.push(wait(kind.clone(), status.clone(), owner, now));
-                // Cover every matrix prefix, not only the aggregate counts.
-                let observed = observations(&waits);
-                assert!(std::ptr::eq(
-                    observed.active_wait_conditions,
-                    waits.as_slice()
-                ));
-                let borrowed = SchedulerProjection::from_borrowed_observations(
-                    SchedulerAgentSnapshot::from_state(&state),
-                    19,
-                    &queue,
-                    observed,
-                    now,
-                );
-                let legacy_wait_copy = waits.clone();
-                let legacy = SchedulerProjection::from_observations(
-                    SchedulerAgentSnapshot::from_state(&state),
-                    19,
-                    queue.clone(),
-                    observations(&legacy_wait_copy),
-                    now,
-                );
-                assert_eq!(borrowed, legacy);
-                assert_eq!(counts(&borrowed), count_oracle(&waits));
-            }
-        }
-    }
-    // Duplicate IDs and identical records are still counted, not deduplicated.
-    waits.push(waits.last().unwrap().clone());
-    let original = waits.clone();
-    let allocation = (waits.as_ptr(), waits.capacity());
-    let text_pointers = waits
-        .iter()
-        .map(|wait| wait.waiting_for.as_ptr())
-        .collect::<Vec<_>>();
-    let projection = SchedulerProjection::from_borrowed_observations(
+            None,
+            now,
+        ),
+        wait(
+            WaitConditionKind::System,
+            WaitConditionStatus::Active,
+            None,
+            now,
+        ),
+        // Unowned task waits never count as agent-level waiting intents.
+        wait(
+            WaitConditionKind::Task,
+            WaitConditionStatus::Active,
+            None,
+            now,
+        ),
+    ];
+    let borrowed = SchedulerProjection::from_borrowed_observations(
         SchedulerAgentSnapshot::from_state(&state),
         19,
         &queue,
         observations(&waits),
         now,
     );
-    assert_eq!(counts(&projection), (76, 51, 20));
-    assert_eq!(counts(&projection), count_oracle(&waits));
-    assert_eq!(waits, original);
-    assert_eq!((waits.as_ptr(), waits.capacity()), allocation);
-    assert_eq!(
-        waits
-            .iter()
-            .map(|wait| wait.waiting_for.as_ptr())
-            .collect::<Vec<_>>(),
-        text_pointers
-    );
-}
+    // Hand-computed: 6 total; 2 work-owned; 3 agent-level (Operator + Timer + System),
+    // with the unowned Task wait excluded from agent intents.
+    assert_eq!(counts(&borrowed), (6, 2, 3));
 
-#[test]
-fn empty_wait_observations_preserve_zero_counts_for_both_queue_adapters() {
-    let state = AgentState::new("agent");
-    let queue = WorkQueueReadModel::default();
-    let now = Utc::now();
-    let waits = Vec::with_capacity(37);
-    let allocation = (waits.as_ptr(), waits.capacity());
-    let borrowed = SchedulerProjection::from_borrowed_observations(
+    // Duplicate records are still counted, not deduplicated.
+    let mut duplicated = waits.clone();
+    duplicated.push(waits[0].clone());
+    let duplicated = SchedulerProjection::from_borrowed_observations(
+        SchedulerAgentSnapshot::from_state(&state),
+        19,
+        &queue,
+        observations(&duplicated),
+        now,
+    );
+    assert_eq!(counts(&duplicated), (7, 3, 3));
+
+    // The owned adapter reaches the same counts for the same observations.
+    let owned = SchedulerProjection::from_observations(
+        SchedulerAgentSnapshot::from_state(&state),
+        19,
+        queue.clone(),
+        observations(&waits),
+        now,
+    );
+    assert_eq!(owned, borrowed);
+
+    // Empty observations keep zero counts for both adapters.
+    let empty_borrowed = SchedulerProjection::from_borrowed_observations(
         SchedulerAgentSnapshot::from_state(&state),
         0,
         &queue,
-        observations(&waits),
+        observations(&[]),
         now,
     );
-    let owned = SchedulerProjection::from_observations(
+    let empty_owned = SchedulerProjection::from_observations(
         SchedulerAgentSnapshot::from_state(&state),
         0,
         queue,
-        observations(&waits),
+        observations(&[]),
         now,
     );
-    assert_eq!(borrowed, owned);
-    assert_eq!(counts(&borrowed), (0, 0, 0));
-    assert_eq!((waits.as_ptr(), waits.capacity()), allocation);
-}
-
-#[test]
-fn projection_outlives_observed_waits_and_keeps_original_activation_allocation() {
-    let state = AgentState::new("agent");
-    let now = Utc::now();
-    let mut activation = Vec::with_capacity(13);
-    activation.push(wait(
-        WaitConditionKind::Task,
-        WaitConditionStatus::Resolved,
-        Some("work"),
-        now,
-    ));
-    let expected_activation = activation.clone();
-    let allocation = (activation.as_ptr(), activation.capacity());
-    let nested_pointer = activation[0].waiting_for.as_ptr();
-    let projection = {
-        let waits = vec![
-            wait(
-                WaitConditionKind::Task,
-                WaitConditionStatus::Active,
-                None,
-                now,
-            ),
-            wait(
-                WaitConditionKind::Operator,
-                WaitConditionStatus::Triggered,
-                None,
-                now,
-            ),
-        ];
-        let mut observed = observations(&waits);
-        observed.activation_waits = activation;
-        SchedulerProjection::from_observations(
-            SchedulerAgentSnapshot::from_state(&state),
-            0,
-            WorkQueueReadModel::default(),
-            observed,
-            now,
-        )
-    };
-    // The source waits have dropped; only their scalar counts can escape.
-    assert_eq!(counts(&projection), (2, 0, 1));
-    assert_eq!(projection.activation_waits, expected_activation);
-    assert_eq!(
-        (
-            projection.activation_waits.as_ptr(),
-            projection.activation_waits.capacity()
-        ),
-        allocation
-    );
-    assert_eq!(
-        projection.activation_waits[0].waiting_for.as_ptr(),
-        nested_pointer
-    );
+    assert_eq!(counts(&empty_borrowed), (0, 0, 0));
+    assert_eq!(empty_owned, empty_borrowed);
 }

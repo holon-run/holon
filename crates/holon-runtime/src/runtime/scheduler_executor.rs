@@ -6462,76 +6462,71 @@ mod tests {
     }
 
     #[test]
-    fn durable_wait_obligation_overtakes_non_interject_backlog() {
-        let mut queue = crate::queue::RuntimeQueue::default();
-        queue.push(queued_message(Priority::Next, "backlog"));
-        queue.push(queued_message(Priority::Normal, "wait-trigger"));
-        let wait_trigger_message_ids =
-            std::collections::BTreeSet::from(["wait-trigger".to_string()]);
-
-        let (selected, wait_obligation) = select_queue_message(&queue, &wait_trigger_message_ids);
-
-        assert_eq!(
-            selected.map(|item| item.selection.id.as_str()),
-            Some("wait-trigger")
-        );
-        assert!(wait_obligation);
-    }
-
-    #[test]
-    fn interject_remains_ahead_of_durable_wait_obligation() {
-        let mut queue = crate::queue::RuntimeQueue::default();
-        queue.push(queued_message(Priority::Interject, "interject"));
-        queue.push(queued_message(Priority::Next, "wait-trigger"));
-        let wait_trigger_message_ids =
-            std::collections::BTreeSet::from(["wait-trigger".to_string()]);
-
-        let (selected, wait_obligation) = select_queue_message(&queue, &wait_trigger_message_ids);
-
-        assert_eq!(
-            selected.map(|item| item.selection.id.as_str()),
-            Some("interject")
-        );
-        assert!(!wait_obligation);
-    }
-
-    #[test]
-    fn task_rejoin_remains_ahead_of_durable_wait_obligation() {
-        let mut queue = crate::queue::RuntimeQueue::default();
-        let mut task_rejoin = queued_message(Priority::Next, "task-rejoin");
-        task_rejoin.delivery_surface = Some(crate::types::MessageDeliverySurface::TaskRejoin);
-        queue.push(task_rejoin);
-        queue.push(queued_message(Priority::Normal, "wait-trigger"));
-        let wait_trigger_message_ids =
-            std::collections::BTreeSet::from(["wait-trigger".to_string()]);
-
-        let (selected, wait_obligation) = select_queue_message(&queue, &wait_trigger_message_ids);
-
-        assert_eq!(
-            selected.map(|item| item.selection.id.as_str()),
-            Some("task-rejoin")
-        );
-        assert!(!wait_obligation);
-    }
-
-    #[test]
-    fn durable_wait_obligation_does_not_cross_non_head_task_rejoin() {
-        let mut queue = crate::queue::RuntimeQueue::default();
-        queue.push(queued_message(Priority::Next, "backlog"));
-        let mut task_rejoin = queued_message(Priority::Next, "task-rejoin");
-        task_rejoin.delivery_surface = Some(crate::types::MessageDeliverySurface::TaskRejoin);
-        queue.push(task_rejoin);
-        queue.push(queued_message(Priority::Normal, "wait-trigger"));
-        let wait_trigger_message_ids =
-            std::collections::BTreeSet::from(["wait-trigger".to_string()]);
-
-        let (selected, wait_obligation) = select_queue_message(&queue, &wait_trigger_message_ids);
-
-        assert_eq!(
-            selected.map(|item| item.selection.id.as_str()),
-            Some("backlog")
-        );
-        assert!(!wait_obligation);
+    fn select_queue_message_orders_durable_wait_obligations_per_case() {
+        fn wait_triggers(ids: &[&str]) -> std::collections::BTreeSet<String> {
+            ids.iter().map(|id| id.to_string()).collect()
+        }
+        fn queue_with(messages: Vec<MessageEnvelope>) -> crate::queue::RuntimeQueue {
+            let mut queue = crate::queue::RuntimeQueue::default();
+            for message in messages {
+                queue.push(message);
+            }
+            queue
+        }
+        fn task_rejoin(mut message: MessageEnvelope) -> MessageEnvelope {
+            message.delivery_surface = Some(crate::types::MessageDeliverySurface::TaskRejoin);
+            message
+        }
+        let wait_trigger_message_ids = wait_triggers(&["wait-trigger"]);
+        let cases = [
+            (
+                "durable_wait_obligation_overtakes_non_interject_backlog",
+                vec![
+                    queued_message(Priority::Next, "backlog"),
+                    queued_message(Priority::Normal, "wait-trigger"),
+                ],
+                Some("wait-trigger"),
+                true,
+            ),
+            (
+                "interject_remains_ahead_of_durable_wait_obligation",
+                vec![
+                    queued_message(Priority::Interject, "interject"),
+                    queued_message(Priority::Next, "wait-trigger"),
+                ],
+                Some("interject"),
+                false,
+            ),
+            (
+                "task_rejoin_remains_ahead_of_durable_wait_obligation",
+                vec![
+                    task_rejoin(queued_message(Priority::Next, "task-rejoin")),
+                    queued_message(Priority::Normal, "wait-trigger"),
+                ],
+                Some("task-rejoin"),
+                false,
+            ),
+            (
+                "durable_wait_obligation_does_not_cross_non_head_task_rejoin",
+                vec![
+                    queued_message(Priority::Next, "backlog"),
+                    task_rejoin(queued_message(Priority::Next, "task-rejoin")),
+                    queued_message(Priority::Normal, "wait-trigger"),
+                ],
+                Some("backlog"),
+                false,
+            ),
+        ];
+        for (case, messages, expected_id, wait_obligation) in cases {
+            let queue = queue_with(messages);
+            let (selected, obligation) = select_queue_message(&queue, &wait_trigger_message_ids);
+            assert_eq!(
+                selected.map(|item| item.selection.id.as_str()),
+                expected_id,
+                "case={case}"
+            );
+            assert_eq!(obligation, wait_obligation, "case={case}");
+        }
     }
 
     fn lineage_replay_message(id: &str, root: &str) -> MessageEnvelope {
@@ -8591,56 +8586,8 @@ mod tests {
         state
     }
 
-    #[test]
-    fn bootstrap_recovery_with_queued_messages_becomes_runnable_idle() {
-        let mut state = bootstrap_state(AgentStatus::Asleep);
-        state.pending = 1;
-        assert!(apply_bootstrap_recovered_projection(
-            &mut state,
-            BootstrapRecoveryFacts { queued_messages: 1 },
-        ));
-        assert_eq!(state.status, AgentStatus::AwakeIdle);
-        assert_eq!(state.current_run_id, None);
-    }
-
-    #[test]
-    fn bootstrap_recovery_without_runnable_facts_becomes_idle() {
-        let mut state = bootstrap_state(AgentStatus::Booting);
-        assert!(apply_bootstrap_recovered_projection(
-            &mut state,
-            BootstrapRecoveryFacts { queued_messages: 0 },
-        ));
-        assert_eq!(state.status, AgentStatus::AwakeIdle);
-    }
-
-    #[test]
-    fn bootstrap_recovery_preserves_stopped_gate() {
-        let mut state = bootstrap_state(AgentStatus::Stopped);
-        state.current_run_id = Some("run-1".into());
-        assert!(!apply_bootstrap_recovered_projection(
-            &mut state,
-            BootstrapRecoveryFacts { queued_messages: 1 },
-        ));
-        assert_eq!(state.status, AgentStatus::Stopped);
-        assert_eq!(state.current_run_id.as_deref(), Some("run-1"));
-    }
-
-    #[test]
-    fn bootstrap_recovery_clears_non_durable_current_run() {
-        let mut state = bootstrap_state(AgentStatus::AwakeRunning);
-        state.current_run_id = Some("run-1".into());
-        assert!(apply_bootstrap_recovered_projection(
-            &mut state,
-            BootstrapRecoveryFacts { queued_messages: 0 },
-        ));
-        assert_eq!(state.status, AgentStatus::AwakeIdle);
-        assert_eq!(state.current_run_id, None);
-    }
-
-    #[test]
-    fn bootstrap_recovery_with_pending_wake_hint_becomes_idle() {
-        let mut state = bootstrap_state(AgentStatus::Asleep);
-        state.pending_wake_hint = Some(crate::types::PendingWakeHint {
+    fn bootstrap_pending_wake_hint() -> crate::types::PendingWakeHint {
+        crate::types::PendingWakeHint {
             reason: "external".into(),
             description: None,
             source: None,
@@ -8652,46 +8599,117 @@ mod tests {
             correlation_id: None,
             causation_id: None,
             created_at: chrono::Utc::now(),
-        });
-        assert!(apply_bootstrap_recovered_projection(
-            &mut state,
-            BootstrapRecoveryFacts { queued_messages: 0 },
-        ));
-        assert_eq!(state.status, AgentStatus::AwakeIdle);
+        }
     }
 
     #[test]
-    fn bootstrap_recovery_awaiting_task_transitions_to_idle() {
-        let mut state = bootstrap_state(AgentStatus::AwaitingTask);
-        state.current_run_id = Some("run-task".into());
-        assert!(apply_bootstrap_recovered_projection(
-            &mut state,
-            BootstrapRecoveryFacts { queued_messages: 0 },
-        ));
-        assert_eq!(state.status, AgentStatus::AwakeIdle);
-        assert_eq!(state.current_run_id, None);
-    }
-
-    #[test]
-    fn bootstrap_recovery_already_idle_clears_run_id() {
-        let mut state = bootstrap_state(AgentStatus::AwakeIdle);
-        state.current_run_id = Some("stale-run".into());
-        assert!(apply_bootstrap_recovered_projection(
-            &mut state,
-            BootstrapRecoveryFacts { queued_messages: 0 },
-        ));
-        assert_eq!(state.status, AgentStatus::AwakeIdle);
-        assert_eq!(state.current_run_id, None);
-    }
-
-    #[test]
-    fn bootstrap_recovery_no_change_when_already_idle_without_pending() {
-        let mut state = bootstrap_state(AgentStatus::AwakeIdle);
-        // Already AwakeIdle, no run_id, no pending → returns false (no state change)
-        assert!(!apply_bootstrap_recovered_projection(
-            &mut state,
-            BootstrapRecoveryFacts { queued_messages: 0 },
-        ));
+    fn bootstrap_recovery_table_matches_hand_computed_transitions() {
+        // (case, status, current_run_id, pending_wake_hint, queued_messages,
+        //  applied, expected_status, expected_current_run_id)
+        let cases = [
+            (
+                "queued_messages_become_runnable_idle",
+                AgentStatus::Asleep,
+                None,
+                false,
+                1,
+                true,
+                AgentStatus::AwakeIdle,
+                None,
+            ),
+            (
+                "without_runnable_facts_becomes_idle",
+                AgentStatus::Booting,
+                None,
+                false,
+                0,
+                true,
+                AgentStatus::AwakeIdle,
+                None,
+            ),
+            (
+                "preserves_stopped_gate",
+                AgentStatus::Stopped,
+                Some("run-1"),
+                false,
+                1,
+                false,
+                AgentStatus::Stopped,
+                Some("run-1"),
+            ),
+            (
+                "clears_non_durable_current_run",
+                AgentStatus::AwakeRunning,
+                Some("run-1"),
+                false,
+                0,
+                true,
+                AgentStatus::AwakeIdle,
+                None,
+            ),
+            (
+                "pending_wake_hint_becomes_idle",
+                AgentStatus::Asleep,
+                None,
+                true,
+                0,
+                true,
+                AgentStatus::AwakeIdle,
+                None,
+            ),
+            (
+                "awaiting_task_transitions_to_idle",
+                AgentStatus::AwaitingTask,
+                Some("run-task"),
+                false,
+                0,
+                true,
+                AgentStatus::AwakeIdle,
+                None,
+            ),
+            (
+                "already_idle_clears_run_id",
+                AgentStatus::AwakeIdle,
+                Some("stale-run"),
+                false,
+                0,
+                true,
+                AgentStatus::AwakeIdle,
+                None,
+            ),
+            (
+                "no_change_when_already_idle_without_pending",
+                AgentStatus::AwakeIdle,
+                None,
+                false,
+                0,
+                false,
+                AgentStatus::AwakeIdle,
+                None,
+            ),
+        ];
+        for (case, status, run_id, wake_hint, queued, applied, expected_status, expected_run_id) in
+            cases
+        {
+            let mut state = bootstrap_state(status);
+            state.current_run_id = run_id.map(str::to_owned);
+            if wake_hint {
+                state.pending_wake_hint = Some(bootstrap_pending_wake_hint());
+            }
+            let changed = apply_bootstrap_recovered_projection(
+                &mut state,
+                BootstrapRecoveryFacts {
+                    queued_messages: queued,
+                },
+            );
+            assert_eq!(changed, applied, "case={case}");
+            assert_eq!(state.status, expected_status, "case={case}");
+            assert_eq!(
+                state.current_run_id.as_deref(),
+                expected_run_id,
+                "case={case}"
+            );
+        }
     }
 
     #[tokio::test]
