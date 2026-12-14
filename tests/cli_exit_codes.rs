@@ -38,7 +38,7 @@ fn skills_list_prints_root_level_catalog_only_diagnostic() {
         "ok": true,
         "agent_id": "worker",
         "skills": [],
-        "catalog_only_roots": [{"path": "skills/", "reason": "curated_roots_present"}]
+        "catalog_only_roots": [{"path": "skills/", "reason": "distribution_library"}]
     });
     let body = expected.to_string();
     let handle = thread::spawn(move || {

@@ -83,7 +83,7 @@ pub fn load_skills_runtime_view(
         });
     }
 
-    let catalog_only = workspace_catalog_only_root(&workspace_roots, &discoverable_skills);
+    let catalog_only = workspace_catalog_only_root(&workspace_roots);
     if let Some(root) = catalog_only {
         discoverable_skills.retain(|entry| !workspace_skill_from_root(entry, root));
     }
@@ -212,22 +212,15 @@ fn workspace_skill_root_registrations(
 }
 
 /// Apply workspace policy to the scan results before any same-name selection.
-pub fn workspace_catalog_only_root<'a>(
-    roots: &'a [SkillRootRegistration],
-    entries: &[SkillCatalogEntry],
-) -> Option<&'a Path> {
-    let standalone = roots.iter().find(|root| root.standalone_workspace_skills)?;
+/// A bare workspace `skills/` root is a distribution library: it stays
+/// registered for explicit installs but never contributes discoverable skills,
+/// regardless of whether the hidden roots yield valid entries. A whole-root
+/// curated alias clears `standalone_workspace_skills` and restores discovery.
+pub fn workspace_catalog_only_root(roots: &[SkillRootRegistration]) -> Option<&Path> {
     roots
         .iter()
-        .filter(|root| {
-            root.source_kind == SkillRootSourceKind::Workspace && !root.standalone_workspace_skills
-        })
-        .any(|root| {
-            entries
-                .iter()
-                .any(|entry| workspace_skill_from_root(entry, &root.root_path))
-        })
-        .then_some(standalone.root_path.as_path())
+        .find(|root| root.standalone_workspace_skills)
+        .map(|root| root.root_path.as_path())
 }
 
 /// Use the scanned source, not the physical target of a skill link.
@@ -238,7 +231,7 @@ pub fn workspace_skill_from_root(entry: &SkillCatalogEntry, root: &Path) -> bool
 pub fn catalog_only_workspace_diagnostics(root: Option<&Path>) -> Vec<CatalogOnlySkillRoot> {
     root.map(|_| CatalogOnlySkillRoot {
         path: "skills/".to_string(),
-        reason: CatalogOnlySkillRootReason::CuratedRootsPresent,
+        reason: CatalogOnlySkillRootReason::DistributionLibrary,
     })
     .into_iter()
     .collect()

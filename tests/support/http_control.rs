@@ -2393,8 +2393,11 @@ pub async fn agent_skills_endpoint_uses_effective_registry_snapshot() -> Result<
         .filter_map(|skill| skill["name"].as_str())
         .collect::<std::collections::BTreeSet<_>>();
     assert!(listed_names.contains("shared-demo"));
-    assert!(listed_names.contains("workspace-demo"));
-    assert_eq!(list_payload["catalog_only_roots"], serde_json::json!([]));
+    assert!(!listed_names.contains("workspace-demo"));
+    assert_eq!(
+        list_payload["catalog_only_roots"],
+        serde_json::json!([{"path":"skills/","reason":"distribution_library"}])
+    );
 
     let curated = host
         .config()
@@ -2411,7 +2414,7 @@ pub async fn agent_skills_endpoint_uses_effective_registry_snapshot() -> Result<
         .await?;
     assert_eq!(
         curated_payload["catalog_only_roots"],
-        serde_json::json!([{"path":"skills/","reason":"curated_roots_present"}])
+        serde_json::json!([{"path":"skills/","reason":"distribution_library"}])
     );
     let same_name = curated_payload["skills"]
         .as_array()
@@ -2423,6 +2426,21 @@ pub async fn agent_skills_endpoint_uses_effective_registry_snapshot() -> Result<
     assert_eq!(same_name[0]["path"], curated.to_string_lossy().as_ref());
     std::fs::remove_file(curated)?;
 
+    let list_payload: serde_json::Value = client
+        .get(format!("{base}/api/agents/default/skills"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let listed_names = list_payload["skills"]
+        .as_array()
+        .expect("skills should be an array")
+        .iter()
+        .filter_map(|skill| skill["name"].as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(!listed_names.contains("workspace-demo"));
+    assert!(listed_names.contains("shared-demo"));
+
     std::fs::remove_dir_all(&agent_skill_dir)?;
     let list_payload: serde_json::Value = client
         .get(format!("{base}/api/agents/default/skills"))
@@ -2430,17 +2448,15 @@ pub async fn agent_skills_endpoint_uses_effective_registry_snapshot() -> Result<
         .await?
         .json()
         .await?;
-    assert_eq!(list_payload["catalog_only_roots"], serde_json::json!([]));
-    assert!(list_payload["skills"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|skill| { skill["name"] == "workspace-demo" && skill["description"] == "workspace" }));
     assert!(!list_payload["skills"]
         .as_array()
         .expect("skills should be an array")
         .iter()
-        .any(|skill| skill["name"] == "shared-demo"));
+        .any(|skill| { skill["name"] == "workspace-demo" || skill["name"] == "shared-demo" }));
+    assert_eq!(
+        list_payload["catalog_only_roots"],
+        serde_json::json!([{"path":"skills/","reason":"distribution_library"}])
+    );
 
     server.abort();
     Ok(())
@@ -2507,8 +2523,8 @@ pub async fn agent_skill_detail_follows_active_execution_root_without_canonical_
     let (host, base, server) = spawn_server().await?;
     let runtime = host.default_runtime().await?;
     let workspace_root = host.config().workspace_dir.clone();
-    let canonical_shared = workspace_root.join("skills/shared-detail");
-    let canonical_only = workspace_root.join("skills/canonical-only");
+    let canonical_shared = workspace_root.join(".agents/skills/shared-detail");
+    let canonical_only = workspace_root.join(".agents/skills/canonical-only");
     for (skill_dir, name, body) in [
         (&canonical_shared, "shared-detail", "canonical body"),
         (&canonical_only, "canonical-only", "canonical only body"),
@@ -2549,30 +2565,10 @@ pub async fn agent_skill_detail_follows_active_execution_root_without_canonical_
         .unwrap_or_default()
         .contains("canonical body"));
 
-    let curated = workspace_root.join(".claude/skills/curated/SKILL.md");
-    std::fs::create_dir_all(curated.parent().unwrap())?;
-    std::fs::write(&curated, "only at the canonical root")?;
-    let curated_catalog: serde_json::Value = client
-        .get(format!("{base}/api/agents/default/skills"))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    assert_eq!(
-        curated_catalog["catalog_only_roots"],
-        serde_json::json!([{"path":"skills/","reason":"curated_roots_present"}])
-    );
-    assert!(!curated_catalog["skills"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|skill| { skill["name"] == "shared-detail" || skill["name"] == "canonical-only" }));
-
     let worktree_dir = tempdir()?;
     let worktree_root = worktree_dir.path().to_path_buf();
-    let worktree_shared = worktree_root.join("skills/shared-detail");
-    let worktree_only = worktree_root.join("skills/worktree-only");
+    let worktree_shared = worktree_root.join(".agents/skills/shared-detail");
+    let worktree_only = worktree_root.join(".agents/skills/worktree-only");
     for (skill_dir, name, body) in [
         (&worktree_shared, "shared-detail", "worktree body"),
         (&worktree_only, "worktree-only", "worktree only body"),
