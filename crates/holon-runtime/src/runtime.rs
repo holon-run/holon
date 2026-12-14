@@ -7318,6 +7318,7 @@ impl RuntimeHandle {
         }
 
         let mut resource_retry_delay = resource_refresh::CONTEXT_RESOURCE_RETRY_MIN;
+        let mut idle_recheck = None;
         loop {
             #[cfg(any(test, feature = "http-test-support"))]
             let loop_gate = self.inner.run_loop_test_gate.read().await;
@@ -7430,10 +7431,7 @@ impl RuntimeHandle {
                     // A sleeping loop retains deadlines, not owned Work bodies or Pins.
                     drop(idle_read);
                     let idle_transition = scheduler_executor::SchedulerDecisionExecutor::new(&self)
-                        .transition_run_loop_idle_to_sleep_with_replies(
-                            next_recheck_at,
-                            &waiting_replies,
-                        )
+                        .publish_idle_recheck(next_recheck_at, &waiting_replies, &mut idle_recheck)
                         .await?;
                     let Some(idle_transition) = idle_transition else {
                         continue;
@@ -7471,6 +7469,7 @@ impl RuntimeHandle {
                 }
             };
 
+            idle_recheck = None;
             let message = scheduled.message.clone();
             let original_run_id = scheduled
                 .running_state

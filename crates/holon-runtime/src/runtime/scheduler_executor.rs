@@ -1126,14 +1126,95 @@ impl<'a> SchedulerDecisionExecutor<'a> {
     }
 
     pub(super) async fn bootstrap_recovered(&self) -> Result<AgentState> {
+        // A past deadline is not a receipt. Resolve historical evidence outside
+        // mutation ownership and discard it if the publication changed.
+        let consumed = match self.runtime.inner.mutation_owner.capture()? {
+            Some(root) if self.completed_sleep_wake(&root.state)? => Some(root.token),
+            _ => None,
+        };
         let mut guard = self.runtime.begin_mutation().await?;
         let facts = BootstrapRecoveryFacts {
             queued_messages: guard.queue.len(),
         };
-        if apply_bootstrap_recovered_projection(&mut guard.state, facts) {
+        let clear_sleep = consumed.is_some()
+            && facts.queued_messages == 0
+            && consumed == Some(guard.capture_published_root()?.token);
+        if clear_sleep {
+            guard.state.sleeping_until = None;
+        }
+        if apply_bootstrap_recovered_projection(&mut guard.state, facts) || clear_sleep {
             guard.persist_state(&self.runtime.inner.storage).await?;
         }
         Ok(guard.state.clone())
+    }
+
+    fn completed_sleep_wake(&self, state: &AgentState) -> Result<bool> {
+        use crate::types::{TurnTerminalSummary, TurnTriggerSummary};
+
+        let (Some(deadline), Some(terminal)) = (state.sleeping_until, &state.last_turn_terminal)
+        else {
+            return Ok(false);
+        };
+        if state.status != AgentStatus::Asleep
+            || state.pending != 0
+            || state.pending_wake_hint.is_some()
+            || state.current_run_id.is_some()
+            || state
+                .current_turn_id
+                .as_ref()
+                .is_some_and(|id| id != &terminal.turn_id)
+            || terminal.kind != TurnTerminalKind::Completed
+            || terminal.turn_index != state.turn_index
+            || terminal.completed_at < deadline
+            || terminal.completed_at > self.runtime.now()
+        {
+            return Ok(false);
+        }
+        let db = &self.runtime.inner.runtime_db;
+        let Some(turn) = db
+            .turn_records()
+            .by_id(Some(&state.id), &terminal.turn_id)?
+        else {
+            return Ok(false);
+        };
+        let Some(trigger) = turn.trigger else {
+            return Ok(false);
+        };
+        let Some(id) = &trigger.message_id else {
+            return Ok(false);
+        };
+        if turn.agent_id != state.id
+            || turn.turn_id != terminal.turn_id
+            || turn.turn_index != terminal.turn_index
+            || turn.terminal != Some(TurnTerminalSummary::from_terminal(terminal))
+            || turn.created_at > terminal.completed_at
+            || !turn.input_message_ids.contains(id)
+            || state
+                .current_execution_binding
+                .as_ref()
+                .is_some_and(|binding| {
+                    binding.turn_id != turn.turn_id || &binding.source_message_id != id
+                })
+            || trigger.kind != MessageKind::SystemTick
+            || trigger.authority_class != AuthorityClass::RuntimeInstruction
+            || !matches!(&trigger.origin, MessageOrigin::System { subsystem } if subsystem == "sleep_duration")
+        {
+            return Ok(false);
+        }
+        let Some(tick) = db.messages().by_id(Some(&state.id), id)? else {
+            return Ok(false);
+        };
+        Ok(tick.agent_id == state.id
+            && tick.created_at >= deadline
+            && tick.created_at <= turn.created_at
+            && tick.delivery_surface == Some(MessageDeliverySurface::RuntimeSystem)
+            && tick.admission_context == Some(AdmissionContext::RuntimeOwned)
+            && TurnTriggerSummary::from_message(&tick) == trigger
+            && tick
+                .metadata
+                .as_ref()
+                .and_then(|value| value.pointer("/sleep_wait/sleeping_until"))
+                == Some(&serde_json::json!(deadline)))
     }
 
     pub(super) async fn transition_to_sleep(
@@ -1182,7 +1263,8 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         if dispatch_run.is_some() {
             guard.state.current_run_id = dispatch_run;
         }
-        if posture_changed || previous_sleeping_until != guard.state.sleeping_until {
+        // Even an identical explicit deadline supersedes an idle poll's token.
+        if posture_changed || sleeping_until.is_some() || previous_sleeping_until.is_some() {
             guard.persist_state(&self.runtime.inner.storage).await?;
         }
         Ok(Some(SleepTransition {
@@ -1203,10 +1285,21 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         .await
     }
 
+    #[cfg(test)]
     pub(super) async fn transition_run_loop_idle_to_sleep_with_replies(
         &self,
         sleeping_until: Option<chrono::DateTime<Utc>>,
         waiting: &WaitingReplyQueue,
+    ) -> Result<Option<SleepTransition>> {
+        self.publish_idle_recheck(sleeping_until, waiting, &mut None)
+            .await
+    }
+
+    pub(super) async fn publish_idle_recheck(
+        &self,
+        sleeping_until: Option<chrono::DateTime<Utc>>,
+        waiting: &WaitingReplyQueue,
+        idle_recheck: &mut Option<super::mutation_owner::PublicationToken>,
     ) -> Result<Option<SleepTransition>> {
         let mut guard = self.runtime.begin_mutation().await?;
         if matches!(guard.state.status, AgentStatus::Stopped) {
@@ -1232,7 +1325,13 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         let previous_status = guard.state.status.clone();
         let previous_run_id = guard.state.current_run_id.clone();
         let previous_sleeping_until = guard.state.sleeping_until;
-        let next_sleeping_until = if matches!(previous_status, AgentStatus::Asleep) {
+        // Only replace a recheck published by this idle loop. An explicit
+        // sleep or a restart loses that proof.
+        let owns_deadline = previous_sleeping_until.is_none()
+            || previous_status != AgentStatus::Asleep
+            || (idle_recheck.is_some()
+                && *idle_recheck == Some(guard.capture_published_root()?.token));
+        let next_sleeping_until = if !owns_deadline {
             match (previous_sleeping_until, sleeping_until) {
                 (Some(current), Some(proposed)) => Some(current.min(proposed)),
                 (Some(current), None) => Some(current),
@@ -1259,6 +1358,11 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         if posture_changed || previous_sleeping_until != guard.state.sleeping_until {
             guard.persist_state(&self.runtime.inner.storage).await?;
         }
+        *idle_recheck = if owns_deadline && next_sleeping_until.is_some() {
+            Some(guard.capture_published_root()?.token)
+        } else {
+            None
+        };
         Ok(Some(SleepTransition {
             state: guard.state.clone(),
             posture_changed,
@@ -8588,6 +8692,95 @@ mod tests {
             &mut state,
             BootstrapRecoveryFacts { queued_messages: 0 },
         ));
+    }
+
+    #[tokio::test]
+    async fn idle_recheck_preserves_unowned_explicit_deadline() {
+        use crate::runtime::tests::support::LifecycleHarness;
+
+        let harness = LifecycleHarness::new();
+        let runtime = harness.runtime();
+        let executor = SchedulerDecisionExecutor::new(runtime);
+        let waiting = WaitingReplyQueue::default();
+        let explicit = chrono::Utc::now() + chrono::Duration::hours(2);
+        {
+            let mut guard = runtime.begin_mutation().await.unwrap();
+            guard.state.status = AgentStatus::Asleep;
+            guard.state.sleeping_until = Some(explicit);
+            guard.persist_state(&runtime.inner.storage).await.unwrap();
+        }
+        let mut idle_recheck = None;
+        // A fresh idle loop cannot extend or drop an explicit sleep deadline.
+        let transition = executor
+            .publish_idle_recheck(
+                Some(explicit + chrono::Duration::hours(1)),
+                &waiting,
+                &mut idle_recheck,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(transition.state.sleeping_until, Some(explicit));
+        assert!(idle_recheck.is_none(), "must not adopt an unowned deadline");
+        let transition = executor
+            .publish_idle_recheck(None, &waiting, &mut idle_recheck)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(transition.state.sleeping_until, Some(explicit));
+        assert!(idle_recheck.is_none());
+    }
+
+    #[tokio::test]
+    async fn idle_recheck_replaces_and_cancels_only_its_own_publication() {
+        use crate::runtime::tests::support::LifecycleHarness;
+
+        let harness = LifecycleHarness::new();
+        let runtime = harness.runtime();
+        let executor = SchedulerDecisionExecutor::new(runtime);
+        let waiting = WaitingReplyQueue::default();
+        let first = chrono::Utc::now() + chrono::Duration::minutes(5);
+        let second = first + chrono::Duration::minutes(5);
+        let mut idle_recheck = None;
+        let transition = executor
+            .publish_idle_recheck(Some(first), &waiting, &mut idle_recheck)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(transition.state.sleeping_until, Some(first));
+        assert!(idle_recheck.is_some());
+        let transition = executor
+            .publish_idle_recheck(Some(second), &waiting, &mut idle_recheck)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(transition.state.sleeping_until, Some(second));
+        // Owning the token also means the loop can retire its own recheck.
+        let transition = executor
+            .publish_idle_recheck(None, &waiting, &mut idle_recheck)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(transition.state.sleeping_until, None);
+        assert!(idle_recheck.is_none());
+
+        executor
+            .publish_idle_recheck(Some(first), &waiting, &mut idle_recheck)
+            .await
+            .unwrap()
+            .unwrap();
+        executor
+            .transition_to_sleep(Some(first), SleepTransitionBoundary::LifecycleSleep)
+            .await
+            .unwrap()
+            .unwrap();
+        let transition = executor
+            .publish_idle_recheck(None, &waiting, &mut idle_recheck)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(transition.state.sleeping_until, Some(first));
+        assert!(idle_recheck.is_none());
     }
 
     #[tokio::test]
