@@ -238,14 +238,37 @@ impl RuntimeHost {
                 }
             }
             let loaded = runtime.is_some();
+            let acp_model = if !projection.execution_driver().is_native() {
+                let request =
+                    db.acp_model_request_scoped(&identity.agent_id, identity.incarnation)?;
+                let last_confirmed = projection.acp_last_confirmed_model().map(str::to_owned);
+                Some(if let Some(runtime) = runtime.as_ref() {
+                    runtime.live_acp_model_view(
+                        projection.execution_driver(),
+                        last_confirmed,
+                        request,
+                    )
+                } else {
+                    crate::runtime::acp_model::build_model_view(
+                        projection.execution_driver(),
+                        last_confirmed,
+                        &self.config().stored_config.runtime.acp,
+                        request,
+                        None,
+                    )
+                })
+            } else {
+                None
+            };
             let mut entry = if let Some(runtime) = runtime {
-                runtime.agent_list_entry_from_projection(&identity, &projection)?
+                runtime.agent_list_entry_from_projection(&identity, &projection, acp_model)?
             } else {
                 projection.to_entry(
                     &identity,
                     false,
                     self.inner.registry.model_catalog().as_ref(),
                     &self.config().default_agent_id,
+                    acp_model,
                 )?
             };
             entry.observation = Some(observation);

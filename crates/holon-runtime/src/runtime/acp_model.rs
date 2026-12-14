@@ -14,7 +14,7 @@ pub(crate) struct ModelRequest {
     model: Option<String>,
 }
 
-fn read_request(
+pub(crate) fn read_request(
     db: &rusqlite::Connection,
     agent_id: &str,
     incarnation: u64,
@@ -123,14 +123,14 @@ pub(crate) struct LiveAcpModel {
 
 pub(crate) type ModelAttempt = (EffectiveModelRequest, AcpModelAttempt, Option<String>);
 
-pub(crate) fn project_model(
-    state: &mut AgentState,
+pub(crate) fn build_model_view(
+    driver: &AgentExecutionDriver,
+    last_confirmed_model: Option<String>,
     config: &crate::config::AcpConfigFile,
     request: ModelRequest,
     live: Option<&LiveAcpModel>,
-) {
-    let profile = state
-        .execution_driver
+) -> AcpModelView {
+    let profile = driver
         .harness_profile
         .as_ref()
         .or(config.default_harness_profile.as_ref())
@@ -140,7 +140,7 @@ pub(crate) fn project_model(
     let matching_attempt = live
         .and_then(|live| live.attempt.as_ref())
         .filter(|(attempted, _, _)| attempted == &request);
-    state.acp_model = Some(Box::new(AcpModelView {
+    AcpModelView {
         attempt: request
             .model
             .as_ref()
@@ -150,14 +150,50 @@ pub(crate) fn project_model(
         source: request.source,
         choices: live.map(|live| live.choices.clone()).unwrap_or_default(),
         current_model: live.and_then(|live| live.current_model.clone()),
-        last_confirmed_model: state
-            .acp_session_state
-            .as_ref()
-            .and_then(|session| session.current_model.clone()),
-    }));
+        last_confirmed_model,
+    }
+}
+
+pub(crate) fn project_model(
+    state: &mut AgentState,
+    config: &crate::config::AcpConfigFile,
+    request: ModelRequest,
+    live: Option<&LiveAcpModel>,
+) {
+    let last_confirmed_model = state
+        .acp_session_state
+        .as_ref()
+        .and_then(|session| session.current_model.clone());
+    state.acp_model = Some(Box::new(build_model_view(
+        &state.execution_driver,
+        last_confirmed_model,
+        config,
+        request,
+        live,
+    )));
 }
 
 impl RuntimeHandle {
+    pub(crate) fn live_acp_model_view(
+        &self,
+        driver: &AgentExecutionDriver,
+        last_confirmed_model: Option<String>,
+        request: ModelRequest,
+    ) -> AcpModelView {
+        let live = self
+            .inner
+            .acp_model_live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        build_model_view(
+            driver,
+            last_confirmed_model,
+            &self.inner.config_snapshot.load().acp,
+            request,
+            live.as_ref(),
+        )
+    }
+
     pub(crate) async fn project_acp_model(&self, state: &mut AgentState) -> Result<()> {
         if !state.execution_driver.is_native() {
             let request = self

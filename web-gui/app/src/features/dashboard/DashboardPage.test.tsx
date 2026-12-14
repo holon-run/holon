@@ -291,4 +291,60 @@ describe("Dashboard agent status", () => {
     // Collapsed when idle so historical notifications do not push the roster down.
     expect(recentOnly).not.toContain("Build release bundle");
   });
+
+  it("renders ACP runtime model instead of native model fallback on dashboard cards", () => {
+    const acpAgent: AgentSummary = {
+      id: "acp-worker",
+      badge: "A",
+      profile: "public",
+      lifecycle: "accepts_external_messages",
+      posture: "idle",
+      focusSummary: "Ready",
+      workspace: "holon",
+      attention: "none",
+      model: "openai@default/gpt-5.4",
+      executionDriver: { kind: "acp", harnessProfile: "antigravity" },
+      acpModel: {
+        source: "agent",
+        requested_model: "gemini-2.5-pro",
+        last_confirmed_model: "claude-sonnet-4-6",
+        attempt: "pending",
+        choices: [],
+      },
+      footer: "idle",
+      subtitle: "",
+      lastBrief: "",
+      lastTurnTime: "",
+      postureReason: "ready",
+      pending: 0,
+      activeTaskCount: 0,
+      waitingCount: 0,
+    };
+    const acpDefaultAgent: AgentSummary = {
+      ...acpAgent,
+      id: "acp-default",
+      acpModel: { source: "harness", choices: [] },
+    };
+    const nativeAgent: AgentSummary = {
+      ...acpAgent,
+      id: "native-worker",
+      executionDriver: { kind: "native" },
+      acpModel: undefined,
+    };
+    const markup = renderToStaticMarkup(
+      <DashboardPage
+        agents={[acpAgent, acpDefaultAgent, nativeAgent]}
+        metrics={[]}
+        connection={{ mode: "local", source: "http", summary: "" }}
+        discovery={{ mode: "authoritative", freshness: "fresh", retryAttempt: 0 }}
+        loading={false}
+        onRefresh={() => {}}
+        onOpenAgent={() => {}}
+      />,
+    );
+
+    expect(markup).toContain("claude-sonnet-4-6 (next: gemini-2.5-pro)");
+    expect(markup).toContain("Harness default");
+    expect(markup).toContain("openai/gpt-5.4");
+  });
 });

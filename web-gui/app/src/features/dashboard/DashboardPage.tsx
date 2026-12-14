@@ -22,7 +22,7 @@ import {
   resolvePrimaryWorkspace,
   type PrimaryWorkspaceAssignment,
 } from "../../lib/agent-workspaces";
-import { compactModelRouteDisplay } from "../../lib/model-route-ref";
+import { formatAgentModelDisplay } from "../../lib/agent-runtime-display";
 import type { AgentSummary, DashboardMetric, RuntimeConnection } from "../../runtime/types";
 
 type DashboardFilter = "all" | "attention" | "active";
@@ -212,7 +212,7 @@ export function DashboardPage({
         const workspaceLabel = !primaryWorkspace.isStandalone
           ? primaryWorkspace.label
           : rawWorkspaceLabel;
-        const modelLabel = compactModelRouteDisplay(agent.model);
+        const modelLabel = formatAgentModelDisplay(agent, t);
         const needsAttention = agentNeedsDashboardAttention(reminders.length);
         const activeWork = agentHasActiveWork(agent, status.kind);
         return {

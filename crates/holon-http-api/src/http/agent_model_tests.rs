@@ -157,6 +157,150 @@ async fn control_acp_model_records_requests_without_activating_agent() -> Result
     Ok(())
 }
 
+#[tokio::test]
+async fn runtime_model_projected_across_list_snapshot_detail_and_state_without_activating_agent(
+) -> Result<()> {
+    let (_home, host) = super::tests::control_token_test_host();
+    let acp = "acp-runtime-model-fixture";
+    let native = "native-runtime-model-fixture";
+    for (id, acp_driver) in [(acp, true), (native, false)] {
+        let identity = named_identity(id);
+        let mut state = override_fixture_state(id);
+        if acp_driver {
+            state.execution_driver.kind = crate::types::AgentExecutionDriverKind::Acp;
+            state.execution_driver.harness_profile = Some("antigravity".into());
+            state.acp_session_state = Some(Box::new(crate::types::AcpSessionState {
+                acp_profile: "antigravity".into(),
+                resume_session_id: "sess-1".into(),
+                current_model: Some("claude-sonnet-4-6".into()),
+                bound_execution_root: "/tmp/ws".into(),
+                bound_additional_dirs: Vec::new(),
+                session_grants: Vec::new(),
+            }));
+        }
+        host.runtime_db()
+            .agent_states()
+            .upsert_for_fixture(&state)?;
+        host.append_agent_identity(&identity)?;
+    }
+
+    let app = router(AppState::for_tcp(host.clone()));
+    let post_req = Request::post(format!("/api/control/agents/{acp}/acp-model"))
+        .header("content-type", "application/json")
+        .header(AUTHORIZATION, "Bearer secret")
+        .body(Body::from(
+            json!({"action": "set", "model_id": "gemini-2.5-pro"}).to_string(),
+        ))
+        .unwrap();
+    let post_resp = app.clone().oneshot(post_req).await.unwrap();
+    assert_eq!(post_resp.status(), StatusCode::OK);
+
+    // 1. GET /api/agents/snapshot
+    let (status, body) = get(app.clone(), "/api/agents/snapshot", true).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let snapshot: Value = serde_json::from_slice(&body)?;
+    let agents = snapshot["agents"].as_array().unwrap();
+    let acp_snap = agents
+        .iter()
+        .find(|entry| entry["agent"]["identity"]["agent_id"] == acp)
+        .expect("acp agent in roster snapshot");
+    assert_eq!(acp_snap["agent"]["execution_driver"]["kind"], "acp");
+    assert_eq!(
+        acp_snap["agent"]["execution_driver"]["harness_profile"],
+        "antigravity"
+    );
+    assert_eq!(acp_snap["agent"]["runtime_model"]["kind"], "acp");
+    assert_eq!(
+        acp_snap["agent"]["runtime_model"]["acp"]["requested_model"],
+        "gemini-2.5-pro"
+    );
+    assert_eq!(
+        acp_snap["agent"]["runtime_model"]["acp"]["last_confirmed_model"],
+        "claude-sonnet-4-6"
+    );
+    assert!(acp_snap["agent"]["model"]["effective_model"].is_string());
+
+    let native_snap = agents
+        .iter()
+        .find(|entry| entry["agent"]["identity"]["agent_id"] == native)
+        .expect("native agent in roster snapshot");
+    assert_eq!(native_snap["agent"]["execution_driver"]["kind"], "native");
+    assert_eq!(native_snap["agent"]["runtime_model"]["kind"], "native");
+    assert_eq!(
+        native_snap["agent"]["runtime_model"]["native"]["effective_model"],
+        native_snap["agent"]["model"]["effective_model"]
+    );
+
+    // 2. GET /api/agents/list
+    let (status, body) = get(app.clone(), "/api/agents/list", true).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let list: Value = serde_json::from_slice(&body)?;
+    let list_agents = list.as_array().unwrap();
+    let acp_list = list_agents
+        .iter()
+        .find(|entry| entry["identity"]["agent_id"] == acp)
+        .expect("acp agent in list");
+    assert_eq!(acp_list["execution_driver"]["kind"], "acp");
+    assert_eq!(acp_list["runtime_model"]["kind"], "acp");
+    assert_eq!(
+        acp_list["runtime_model"]["acp"]["requested_model"],
+        "gemini-2.5-pro"
+    );
+    assert_eq!(
+        acp_list["runtime_model"]["acp"]["last_confirmed_model"],
+        "claude-sonnet-4-6"
+    );
+
+    // 3. GET /api/control/agents/{id}/detail
+    let (status, body) = get(
+        app.clone(),
+        &format!("/api/control/agents/{acp}/detail"),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let detail: Value = serde_json::from_slice(&body)?;
+    assert_eq!(detail["execution_driver"]["kind"], "acp");
+    assert_eq!(detail["runtime_model"]["kind"], "acp");
+    assert_eq!(
+        detail["runtime_model"]["acp"]["requested_model"],
+        "gemini-2.5-pro"
+    );
+    assert_eq!(
+        detail["runtime_model"]["acp"]["last_confirmed_model"],
+        "claude-sonnet-4-6"
+    );
+
+    let (status, body) = get(
+        app.clone(),
+        &format!("/api/control/agents/{native}/detail"),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let native_detail: Value = serde_json::from_slice(&body)?;
+    assert_eq!(native_detail["execution_driver"]["kind"], "native");
+    assert_eq!(native_detail["runtime_model"]["kind"], "native");
+    assert!(native_detail["runtime_model"]["native"]["effective_model"].is_string());
+
+    // 4. GET /api/agents/{id}/state
+    let (status, body) = get(app.clone(), &format!("/api/agents/{acp}/state"), true).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let state_json: Value = serde_json::from_slice(&body)?;
+    assert_eq!(state_json["agent"]["execution_driver"]["kind"], "acp");
+    assert_eq!(state_json["agent"]["runtime_model"]["kind"], "acp");
+    assert_eq!(
+        state_json["agent"]["runtime_model"]["acp"],
+        state_json["agent"]["agent"]["acp_model"]
+    );
+    assert!(state_json["agent"]["model"]["effective_model"].is_string());
+
+    // Cold read paths must never activate either agent.
+    assert!(host.try_get_loaded_runtime(acp).await.is_none());
+    assert!(host.try_get_loaded_runtime(native).await.is_none());
+    Ok(())
+}
+
 /// Counts `holon::agent_summary` events, which every full or compact summary
 /// build emits. Zero events during a model read is deterministic evidence that
 /// no summary builder ran.

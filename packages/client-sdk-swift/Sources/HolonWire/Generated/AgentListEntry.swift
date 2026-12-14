@@ -16,6 +16,8 @@ public struct AgentListEntry: Codable, JSONEncodable {
     public var attachedWorkspaces: [AgentListWorkspaceEntry]?
     public var currentRunId: String?
     public var directSupervisorAgentId: String?
+    /** Configuration-level execution driver; omitted for older payloads. */
+    public var executionDriver: AgentExecutionDriver?
     public var foldedSubagentCount: Int? = 0
     public var identity: AgentIdentityView
     public var lifecycle: AgentLifecycleHint?
@@ -25,15 +27,18 @@ public struct AgentListEntry: Codable, JSONEncodable {
     public var operatorAttention: OperatorAttentionProjection?
     public var pending: Int? = 0
     public var rootSupervisorAgentId: String?
+    /** Unified driver-aware runtime model view; omitted for older payloads. */
+    public var runtimeModel: RuntimeModelView?
     public var schedulingPosture: AgentPostureProjection?
     public var status: AgentStatus
     public var waitingReason: WaitingReason?
 
-    public init(activeWorkspaceEntry: ActiveWorkspaceEntry? = nil, attachedWorkspaces: [AgentListWorkspaceEntry]? = nil, currentRunId: String? = nil, directSupervisorAgentId: String? = nil, foldedSubagentCount: Int? = 0, identity: AgentIdentityView, lifecycle: AgentLifecycleHint? = nil, lifecycleAttachment: AgentLifecycleAttachment? = nil, model: AgentListModelSummary, observation: AgentListObservation? = nil, operatorAttention: OperatorAttentionProjection? = nil, pending: Int? = 0, rootSupervisorAgentId: String? = nil, schedulingPosture: AgentPostureProjection? = nil, status: AgentStatus, waitingReason: WaitingReason? = nil) {
+    public init(activeWorkspaceEntry: ActiveWorkspaceEntry? = nil, attachedWorkspaces: [AgentListWorkspaceEntry]? = nil, currentRunId: String? = nil, directSupervisorAgentId: String? = nil, executionDriver: AgentExecutionDriver? = nil, foldedSubagentCount: Int? = 0, identity: AgentIdentityView, lifecycle: AgentLifecycleHint? = nil, lifecycleAttachment: AgentLifecycleAttachment? = nil, model: AgentListModelSummary, observation: AgentListObservation? = nil, operatorAttention: OperatorAttentionProjection? = nil, pending: Int? = 0, rootSupervisorAgentId: String? = nil, runtimeModel: RuntimeModelView? = nil, schedulingPosture: AgentPostureProjection? = nil, status: AgentStatus, waitingReason: WaitingReason? = nil) {
         self.activeWorkspaceEntry = activeWorkspaceEntry
         self.attachedWorkspaces = attachedWorkspaces
         self.currentRunId = currentRunId
         self.directSupervisorAgentId = directSupervisorAgentId
+        self.executionDriver = executionDriver
         self.foldedSubagentCount = foldedSubagentCount
         self.identity = identity
         self.lifecycle = lifecycle
@@ -43,6 +48,7 @@ public struct AgentListEntry: Codable, JSONEncodable {
         self.operatorAttention = operatorAttention
         self.pending = pending
         self.rootSupervisorAgentId = rootSupervisorAgentId
+        self.runtimeModel = runtimeModel
         self.schedulingPosture = schedulingPosture
         self.status = status
         self.waitingReason = waitingReason
@@ -53,6 +59,7 @@ public struct AgentListEntry: Codable, JSONEncodable {
         case attachedWorkspaces = "attached_workspaces"
         case currentRunId = "current_run_id"
         case directSupervisorAgentId = "direct_supervisor_agent_id"
+        case executionDriver = "execution_driver"
         case foldedSubagentCount = "folded_subagent_count"
         case identity
         case lifecycle
@@ -62,6 +69,7 @@ public struct AgentListEntry: Codable, JSONEncodable {
         case operatorAttention = "operator_attention"
         case pending
         case rootSupervisorAgentId = "root_supervisor_agent_id"
+        case runtimeModel = "runtime_model"
         case schedulingPosture = "scheduling_posture"
         case status
         case waitingReason = "waiting_reason"
@@ -75,6 +83,7 @@ public struct AgentListEntry: Codable, JSONEncodable {
         try container.encodeIfPresent(attachedWorkspaces, forKey: .attachedWorkspaces)
         try container.encodeIfPresent(currentRunId, forKey: .currentRunId)
         try container.encodeIfPresent(directSupervisorAgentId, forKey: .directSupervisorAgentId)
+        try container.encodeIfPresent(executionDriver, forKey: .executionDriver)
         try container.encodeIfPresent(foldedSubagentCount, forKey: .foldedSubagentCount)
         try container.encode(identity, forKey: .identity)
         try container.encodeIfPresent(lifecycle, forKey: .lifecycle)
@@ -84,6 +93,7 @@ public struct AgentListEntry: Codable, JSONEncodable {
         try container.encodeIfPresent(operatorAttention, forKey: .operatorAttention)
         try container.encodeIfPresent(pending, forKey: .pending)
         try container.encodeIfPresent(rootSupervisorAgentId, forKey: .rootSupervisorAgentId)
+        try container.encodeIfPresent(runtimeModel, forKey: .runtimeModel)
         try container.encodeIfPresent(schedulingPosture, forKey: .schedulingPosture)
         try container.encode(status, forKey: .status)
         try container.encodeIfPresent(waitingReason, forKey: .waitingReason)

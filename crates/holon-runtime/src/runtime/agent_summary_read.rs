@@ -176,12 +176,14 @@ impl RuntimeHandle {
         &self,
         identity: &crate::types::AgentIdentityRecord,
         projection: &super::agent_list_projection::AgentListProjection,
+        acp_model: Option<holon_domain::AcpModelView>,
     ) -> Result<crate::types::AgentListEntry> {
         projection.to_entry(
             identity,
             true,
             &self.inner.config_snapshot.load().model_catalog,
             &self.inner.default_agent_id,
+            acp_model,
         )
     }
 
@@ -206,7 +208,21 @@ impl RuntimeHandle {
                     .scheduling_posture
             }
         };
-        self.agent_list_entry_from_state(&root.state, &query.identity, posture)
+        let acp_model = if !root.state.execution_driver.is_native() {
+            let request = self
+                .runtime_db()
+                .acp_model_request(&root.state.id, query.identity.incarnation)
+                .await?;
+            let last_confirmed = root
+                .state
+                .acp_session_state
+                .as_ref()
+                .and_then(|session| session.current_model.clone());
+            Some(self.live_acp_model_view(&root.state.execution_driver, last_confirmed, request))
+        } else {
+            None
+        };
+        self.agent_list_entry_from_state(&root.state, &query.identity, posture, acp_model)
     }
 
     fn check_roster_identity(&self, identity: &crate::types::AgentIdentityRecord) -> Result<()> {
@@ -223,11 +239,17 @@ impl RuntimeHandle {
         agent: &AgentState,
         identity: &crate::types::AgentIdentityRecord,
         scheduling_posture: AgentPostureProjection,
+        acp_model: Option<holon_domain::AcpModelView>,
     ) -> Result<crate::types::AgentListEntry> {
         let model = super::try_agent_model_list_summary_for_catalog(
             &self.inner.config_snapshot.load_full().model_catalog,
             agent,
         )?;
+        let runtime_model = holon_domain::RuntimeModelView::for_driver(
+            &agent.execution_driver,
+            &holon_domain::SlimAgentModelDto::from(&model),
+            acp_model.as_ref(),
+        );
         let attached_workspaces = self
             .inner
             .runtime_db
@@ -246,6 +268,8 @@ impl RuntimeHandle {
             current_run_id: agent.current_run_id.clone(),
             waiting_reason: super::lightweight_agent_list_waiting_reason(agent),
             model,
+            execution_driver: Some(agent.execution_driver.clone()),
+            runtime_model: Some(runtime_model),
             active_workspace_entry: agent
                 .active_workspace_entry
                 .clone()

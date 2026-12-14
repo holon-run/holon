@@ -212,6 +212,8 @@ export function mergeBootstrapAgentState(httpAgent: AgentSummary, cachedAgent: A
     attachedWorkspaces: httpAgent.attachedWorkspaces?.length
       ? httpAgent.attachedWorkspaces
       : cachedAgent.attachedWorkspaces,
+    executionDriver: httpAgent.executionDriver ?? cachedAgent.executionDriver,
+    acpModel: httpAgent.acpModel ?? cachedAgent.acpModel,
   };
 }
 

@@ -22,7 +22,7 @@ import { AgentStatusIndicator, StatusBadge } from "../../components/ui/StatusChi
 import { deriveAgentDisplayStatus } from "../../runtime/agent-status";
 import { agentRenameErrorKey, isAgentRenameable, validateAgentDisplayName } from "./agent-rename";
 import { ObjectDetailRefreshFeedback } from "./ObjectDetailRefreshFeedback";
-import { compactModelRouteDisplay } from "../../lib/model-route-ref";
+import { formatAgentDriverDisplay, formatAgentModelDisplay } from "../../lib/agent-runtime-display";
 import { ToolExecutionContent } from "./ToolExecutionRenderers";
 import { AgentTasksPanel } from "./AgentTasksPanel";
 import { TimerContentEditor, timerContentValues, timerDisplayName, type TimerContentPatch } from "./TimerContentEditor";
@@ -547,8 +547,12 @@ export function AgentOverviewPanel({
         ) : null}
         <dl className="inspector-facts inspector-facts-inline">
           <div>
+            <dt>{t("agent.driver")}</dt>
+            <dd>{formatAgentDriverDisplay(agent, t)}</dd>
+          </div>
+          <div>
             <dt>{t("agent.model")}</dt>
-            <dd>{compactModelRouteDisplay(agent.model)}</dd>
+            <dd>{formatAgentModelDisplay(agent, t)}</dd>
           </div>
           <div>
             <dt>{t("agent.scheduling")}</dt>
