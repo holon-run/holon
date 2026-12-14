@@ -842,10 +842,6 @@ export function App() {
     const childAttentionText = childAttention
       ? t("app.subagentAttentionCount", { count: childAttention.count })
       : undefined;
-    const rowAttentionTone =
-      attentionTone === "danger" || childAttention?.tone === "danger"
-        ? "danger"
-        : (attentionTone ?? childAttention?.tone);
     const isSubagent = entryOptions?.isSubagent === true;
     const viaLabel = entryOptions?.viaLabel;
     const viaText = viaLabel ? t("app.viaAgent", { name: viaLabel }) : undefined;
@@ -859,15 +855,20 @@ export function App() {
       : null;
     const isSelected = route === "agent" && selectedAgentId === agent.id;
     const showSubtreeToggle = Boolean(entryOptions?.hasSubtree && entryOptions?.onToggleSubtree && !(navCollapsed && !mobileNavOpen));
+    const toggleBaseLabel = entryOptions?.subtreeCollapsed
+      ? t("app.expandSubagents", { count: entryOptions?.subagentCount ?? 0 })
+      : t("app.collapseSubagents", { count: entryOptions?.subagentCount ?? 0 });
+    const toggleLabel = childAttentionText ? `${toggleBaseLabel} · ${childAttentionText}` : toggleBaseLabel;
 
     return (
       <div
-        className={`agent-list-entry${isSubagent ? " is-subagent" : ""}${showSubtreeToggle ? " has-subtree-toggle" : ""}`}
+        className={`agent-list-entry${isSubagent ? " is-subagent" : ""}${isSelected ? " is-selected" : ""}${showSubtreeToggle ? " has-subtree-toggle" : ""}`}
         data-subagent-depth={isSubagent ? "1" : "0"}
+        data-attention-tone={attentionTone}
         key={agent.id}
       >
         <button
-          className={`agent-row${isSubagent ? " is-subagent" : ""}${rowAttentionTone ? ` has-attention tone-${rowAttentionTone}` : ""} ${isSelected ? "is-selected" : ""} ${agent.lifecycle}`}
+          className={`agent-row${isSubagent ? " is-subagent" : ""} ${isSelected ? "is-selected" : ""} ${agent.lifecycle}`}
           title={`${agent.name ? `${agent.name} (${agent.id})` : agent.id}${viaText ? ` · ${viaText}` : ""}${attentionText ? ` · ${attentionText}${attention?.reason ? `: ${attention.reason}` : ""}` : ""}${childAttentionText ? ` · ${childAttentionText}` : ""} · ${agent.focusSummary} · ${status.title}${workSummary ? ` · ${workSummary}` : ""}`}
           type="button"
           onClick={() =>
@@ -887,15 +888,12 @@ export function App() {
           <span className="agent-row-main">
             <span className="agent-row-title">
               <strong>{agent.name ?? agent.id}</strong>
-              {attentionText && attentionTone ? (
-                <span className={`needs-you-badge tone-${attentionTone}`}>{attentionText}</span>
-              ) : null}
-              {childAttention && childAttentionText ? (
-                <span className={`needs-you-badge tone-${childAttention.tone}`}>{childAttentionText}</span>
-              ) : null}
             </span>
             {secondaryText ? (
-              <span className="agent-row-meta" title={secondaryText}>
+              <span
+                className={`agent-row-meta${attentionTone ? ` is-attention tone-${attentionTone}` : ""}`}
+                title={attentionText ? `${attentionText} · ${secondaryText}` : secondaryText}
+              >
                 <span>{workSummary && !viaText ? truncateToWidth(workSummary, AGENT_ROW_SUMMARY_MAX_WIDTH) : secondaryText}</span>
               </span>
             ) : null}
@@ -915,20 +913,14 @@ export function App() {
         </button>
         {showSubtreeToggle ? (
           <button
-            className="agent-subtree-toggle"
+            className={`agent-subtree-toggle${childAttention ? ` has-attention tone-${childAttention.tone}` : ""}`}
             type="button"
             disabled={entryOptions?.subtreeToggleDisabled}
             aria-expanded={!entryOptions?.subtreeCollapsed}
-            aria-label={
-              entryOptions?.subtreeCollapsed
-                ? t("app.expandSubagents", { count: entryOptions?.subagentCount ?? 0 })
-                : t("app.collapseSubagents", { count: entryOptions?.subagentCount ?? 0 })
-            }
-            title={
-              entryOptions?.subtreeCollapsed
-                ? t("app.expandSubagents", { count: entryOptions?.subagentCount ?? 0 })
-                : t("app.collapseSubagents", { count: entryOptions?.subagentCount ?? 0 })
-            }
+            aria-label={toggleLabel}
+            title={toggleLabel}
+            data-child-attention-count={childAttention?.count}
+            data-child-attention-tone={childAttention?.tone}
             onClick={(event) => {
               event.stopPropagation();
               entryOptions?.onToggleSubtree?.();
@@ -936,6 +928,7 @@ export function App() {
           >
             {entryOptions?.subtreeCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
             <span>{entryOptions?.subagentCount ?? 0}</span>
+            {childAttention ? <span className="agent-subtree-attention-dot" aria-hidden="true" /> : null}
           </button>
         ) : null}
         <AgentIdCopyButton agentId={agent.id} />

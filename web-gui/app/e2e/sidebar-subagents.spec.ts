@@ -385,17 +385,23 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   await expect(page.locator(".needs-you-section")).toHaveCount(0);
   await alphaGroup.locator(".agent-subtree-toggle").click();
   await expect(alphaGroup.locator(".agent-subagent-tree")).toHaveCount(0);
-  const alphaRootEntry = alphaGroup.locator('> .agent-list-entry[data-subagent-depth="0"]');
-  await expect(alphaRootEntry.locator(".needs-you-badge")).toHaveText("1 waiting");
+  const alphaToggle = alphaGroup.locator(".agent-subtree-toggle");
+  await expect(alphaToggle).toHaveAttribute("data-child-attention-count", "1");
+  await expect(alphaToggle).toHaveAttribute("data-child-attention-tone", "attention");
+  await expect(alphaToggle).toHaveAttribute("aria-label", /1 waiting/);
+  await expect(alphaToggle.locator(".agent-subtree-attention-dot")).toHaveCount(1);
+  await expect(alphaGroup.locator(".needs-you-badge")).toHaveCount(0);
 
-  await alphaGroup.locator(".agent-subtree-toggle").click();
-  await expect(alphaRootEntry.locator(".needs-you-badge")).toHaveCount(0);
+  await alphaToggle.click();
+  await expect(alphaToggle.locator(".agent-subtree-attention-dot")).toHaveCount(0);
   const sub2Entry = alphaGroup.locator('.agent-subagent-tree .agent-list-entry[data-subagent-depth="1"]').filter({
     hasText: "test:runner",
   });
   await expect(sub2Entry).toHaveCount(1);
-  await expect(sub2Entry.locator(".needs-you-badge")).toHaveText("Waiting for you");
+  await expect(sub2Entry).toHaveAttribute("data-attention-tone", "attention");
+  await expect(sub2Entry.locator(".agent-row-meta.is-attention.tone-attention")).toContainText("Approve deploy");
   await expect(sub2Entry).toContainText("via pr/5182:lead");
+  await expect(sub2Entry.locator(".needs-you-badge")).toHaveCount(0);
 
   // Clicking the Level 1 attention subagent opens its conversation directly with back-to-parent header.
   await sub2Entry.locator(".agent-row").click();
@@ -403,11 +409,12 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   await expect(page.getByRole("link", { name: "Back to parent agent", exact: true })).toBeVisible();
   await expect(page.locator(".composer textarea")).toBeEnabled();
 
-  // Clearing operator_attention removes the inline badge completely.
+  // Clearing operator_attention removes the attention tone completely.
   agents.get("sub-2")!.operator_attention = null;
   agents.get("sub-2")!.posture = "active_turn";
   await page.reload({ waitUntil: "domcontentloaded" });
-  await expect(alphaGroup.locator(".needs-you-badge")).toHaveCount(0);
+  await expect(alphaGroup.locator("[data-attention-tone]")).toHaveCount(0);
+  await expect(alphaGroup.locator(".agent-subtree-attention-dot")).toHaveCount(0);
 
   // 4. Idle-only root (root-beta, 6 subagents) stays collapsed until clicked, caps at 5 rows + `Show more (1)`.
   const betaGroup = page.locator('.agent-root-group[data-root-agent-id="root-beta"]');
