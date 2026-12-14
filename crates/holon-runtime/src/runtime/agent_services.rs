@@ -327,10 +327,15 @@ impl AgentInvocationService<'_> {
                     } {
                         Ok(driver) => driver,
                         Err(error) => {
-                            self.runtime
-                                .fail_agent_invocation_task(&task, &error)
-                                .await?;
-                            return Err(agent_invocation_admission_error(&task, error));
+                            let (status, judgment) = self
+                                .runtime
+                                .fail_new_subagent_invocation_task(&task, &error, None, true)
+                                .await;
+                            return Err(agent_invocation_admission_error(
+                                &task,
+                                error,
+                                Some((status, judgment)),
+                            ));
                         }
                     };
                     if let Some(driver) = driver {
@@ -357,17 +362,59 @@ impl AgentInvocationService<'_> {
                     {
                         Ok(admitted) => admitted,
                         Err(error) => {
-                            self.runtime
-                                .fail_agent_invocation_task(&task, &error)
-                                .await?;
-                            return Err(agent_invocation_admission_error(&task, error));
+                            let known_child = error
+                                .downcast_ref::<crate::host::ChildTaskSpawnFailure>()
+                                .or_else(|| {
+                                    error.chain().find_map(|cause| {
+                                        cause.downcast_ref::<crate::host::ChildTaskSpawnFailure>()
+                                    })
+                                })
+                                .map(|failure| {
+                                    (
+                                        failure.child_agent_id().to_owned(),
+                                        failure.child_incarnation(),
+                                    )
+                                });
+                            let indeterminate =
+                                crate::runtime_db::persistence::persistence_certainty(&error)
+                                    == Some(crate::runtime_db::PersistenceCertainty::Indeterminate);
+                            let spawn_terminated_before_identity =
+                                known_child.is_none() && !indeterminate;
+                            let (status, judgment) = self
+                                .runtime
+                                .fail_new_subagent_invocation_task(
+                                    &task,
+                                    &error,
+                                    known_child,
+                                    spawn_terminated_before_identity,
+                                )
+                                .await;
+                            return Err(agent_invocation_admission_error(
+                                &task,
+                                error,
+                                Some((status, judgment)),
+                            ));
                         }
                     };
                     admitted.task_detail["created_new_subagent"] = serde_json::json!(true);
-                    let queued_task = self
+                    let admitted_child_id = admitted.child_agent_id.clone();
+                    let admitted_incarnation = admitted
+                        .task_detail
+                        .get("target_identity_incarnation")
+                        .and_then(serde_json::Value::as_u64)
+                        .or_else(|| {
+                            admitted
+                                .task_detail
+                                .get("target")
+                                .and_then(|target| target.get("incarnation"))
+                                .and_then(serde_json::Value::as_u64)
+                        })
+                        .unwrap_or(1);
+                    let admitted_detail_backup = admitted.task_detail.clone();
+                    let queued_task = match self
                         .runtime
                         .start_agent_invocation_monitor(
-                            task,
+                            task.clone(),
                             request.authority_class,
                             workspace_mode.is_worktree(),
                             admitted.child_agent_id.clone(),
@@ -376,7 +423,32 @@ impl AgentInvocationService<'_> {
                             admitted.task_detail,
                             false,
                         )
-                        .await?;
+                        .await
+                    {
+                        Ok(queued_task) => queued_task,
+                        Err(error) => {
+                            let mut failed_base = task.clone();
+                            failed_base.detail =
+                                Some(self.runtime.task_detail_preserving_rejoin_contract(
+                                    &task,
+                                    admitted_detail_backup,
+                                ));
+                            let (status, judgment) = self
+                                .runtime
+                                .fail_new_subagent_invocation_task(
+                                    &failed_base,
+                                    &error,
+                                    Some((admitted_child_id, admitted_incarnation)),
+                                    false,
+                                )
+                                .await;
+                            return Err(agent_invocation_admission_error(
+                                &task,
+                                error,
+                                Some((status, judgment)),
+                            ));
+                        }
+                    };
                     Ok(AgentInvocationReceipt {
                         agent_id: admitted.child_agent_id,
                         created: true,
@@ -394,34 +466,50 @@ pub(super) fn required_model_resolution(
     resolution.ok_or_else(|| anyhow!("new subagent invocation requires model resolution"))
 }
 
-fn agent_invocation_admission_error(task: &TaskRecord, error: anyhow::Error) -> anyhow::Error {
-    let invocation_error = if error
+fn agent_invocation_admission_error(
+    task: &TaskRecord,
+    error: anyhow::Error,
+    initial_input_delivery: Option<(TaskStatus, crate::types::InitialInputDeliveryJudgment)>,
+) -> anyhow::Error {
+    let (message, retryable, default_hint) = if error
         .downcast_ref::<crate::skills::RemoteSkillArchiveFetchFailed>()
         .is_some()
     {
         let descriptor = describe_runtime_error(&error);
-        let mut invocation_error = RuntimeError::new(
-            RuntimeErrorDomain::Task,
-            "agent_invocation_failed",
+        (
             format!("failed to invoke agent: {}", descriptor.operator_message),
+            descriptor.retryable,
+            descriptor.recovery_hint,
         )
-        .with_retryable(descriptor.retryable);
-        if let Some(hint) = descriptor.recovery_hint {
-            invocation_error = invocation_error.with_recovery_hint(hint);
-        }
-        invocation_error
     } else {
         let direct_cause = collect_runtime_error_source_chain(&error)
             .last()
             .cloned()
             .unwrap_or_else(|| "agent invocation admission failed".to_string());
-        RuntimeError::new(
-            RuntimeErrorDomain::Task,
-            "agent_invocation_failed",
+        (
             format!("failed to invoke agent: {direct_cause}"),
+            false,
+            Some("correct the template, model, or workspace configuration and retry".to_string()),
         )
-        .with_recovery_hint("correct the template, model, or workspace configuration and retry")
     };
+    if let Some((task_status, judgment)) = initial_input_delivery {
+        let mut tool_error = crate::tool::ToolError::new("agent_invocation_failed", message)
+            .with_domain(RuntimeErrorDomain::Task)
+            .with_retryable(retryable)
+            .with_details(serde_json::json!({
+                "task_id": task.id,
+                "task_status": task_status,
+                "initial_input_delivery": judgment,
+            }));
+        tool_error = tool_error.with_recovery_hint(judgment.next_step.clone());
+        return error.context(tool_error);
+    }
+    let mut invocation_error =
+        RuntimeError::new(RuntimeErrorDomain::Task, "agent_invocation_failed", message)
+            .with_retryable(retryable);
+    if let Some(hint) = default_hint {
+        invocation_error = invocation_error.with_recovery_hint(hint);
+    }
     error.context(invocation_error.with_safe_context("task_id", &task.id))
 }
 

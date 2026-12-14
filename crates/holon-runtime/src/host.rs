@@ -449,6 +449,8 @@ pub(crate) struct HostInner {
     #[cfg(test)]
     spawn_child_error: Mutex<Option<anyhow::Error>>,
     #[cfg(test)]
+    pub(crate) spawn_child_fault: Mutex<Option<SpawnChildFaultForTest>>,
+    #[cfg(test)]
     runtime_constructor_gate: Mutex<
         Option<(
             tokio::sync::oneshot::Sender<String>,
@@ -739,15 +741,28 @@ pub(crate) struct ChildTaskSpawn {
     pub task_detail: Value,
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) enum SpawnChildFaultForTest {
+    AfterIdentityCreated(anyhow::Error),
+    BeforeInitialInputCommit(anyhow::Error),
+    AfterInitialInputCommitBeforeReceipt,
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("child task spawn failed after creating agent {child_agent_id}")]
 pub(crate) struct ChildTaskSpawnFailure {
     child_agent_id: String,
+    child_incarnation: u64,
 }
 
 impl ChildTaskSpawnFailure {
     pub(crate) fn child_agent_id(&self) -> &str {
         &self.child_agent_id
+    }
+
+    pub(crate) fn child_incarnation(&self) -> u64 {
+        self.child_incarnation
     }
 }
 

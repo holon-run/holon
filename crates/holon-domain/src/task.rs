@@ -620,6 +620,58 @@ impl ChildSupervisionProjection {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InitialInputCommitState {
+    /// Proven not committed and original spawn path has terminated so restart cannot late-deliver.
+    NotCommitted,
+    /// Persistent commit evidence exists for the original first input (even if already consumed,
+    /// restarted, or after the child identity was deleted/recreated).
+    Committed,
+    /// Evidence is insufficient, conflicting, transiently unreadable, or a legacy record cannot be proven.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InitialInputIdentityState {
+    /// Proven that no child identity was created for this original parent task.
+    NotCreated,
+    /// Original child identity and incarnation are confirmed for this parent task.
+    Created,
+    /// Cannot confirm whether a child identity was created or its exact original incarnation.
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InitialInputRecoveryAction {
+    /// Safe to redispatch a new task.
+    SafeToRedispatch,
+    /// Inspect original execution and result; do not redispatch.
+    InspectOriginalExecution,
+    /// Pause redispatch and cleanup based on this judgment; recheck TaskStatus once readable,
+    /// or escalate to an authorized party if it remains unknown.
+    HoldAndRecheck,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct InitialInputDeliveryJudgment {
+    pub state: InitialInputCommitState,
+    pub identity_state: InitialInputIdentityState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_incarnation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_turn_id: Option<String>,
+    pub recovery_action: InitialInputRecoveryAction,
+    pub reason: String,
+    pub next_step: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct TaskStatusSnapshot {
     pub task_id: String,
@@ -645,6 +697,8 @@ pub struct TaskStatusSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_supervision: Option<ChildSupervisionProjection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_input_delivery: Option<InitialInputDeliveryJudgment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_usage: Option<AgentTokenUsageSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_resolution: Option<AgentModelResolution>,
@@ -657,6 +711,8 @@ impl TaskStatusSnapshot {
         let child_observability = task_detail_value(&task.detail, "child_observability")
             .and_then(|value| serde_json::from_value(value.clone()).ok());
         let child_supervision = ChildSupervisionProjection::from_task_record(task);
+        let initial_input_delivery = task_detail_value(&task.detail, "initial_input_delivery")
+            .and_then(|value| serde_json::from_value(value.clone()).ok());
         let token_usage = task_detail_value(&task.detail, "token_usage")
             .and_then(|value| serde_json::from_value(value.clone()).ok());
         let model_resolution = task_detail_value(&task.detail, "model_resolution")
@@ -676,6 +732,7 @@ impl TaskStatusSnapshot {
             target: task.target(),
             child_observability,
             child_supervision,
+            initial_input_delivery,
             token_usage,
             model_resolution,
         }

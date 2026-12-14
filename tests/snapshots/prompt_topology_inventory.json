@@ -537,8 +537,8 @@
         }
       ],
       "tool_count": 14,
-      "tool_description_chars": 6391,
-      "tool_description_estimated_tokens": 1604,
+      "tool_description_chars": 6882,
+      "tool_description_estimated_tokens": 1727,
       "tool_names": [
         "ExecCommand",
         "ExecCommandBatch",
@@ -744,8 +744,8 @@
         }
       ],
       "tool_count": 14,
-      "tool_description_chars": 6391,
-      "tool_description_estimated_tokens": 1604,
+      "tool_description_chars": 6882,
+      "tool_description_estimated_tokens": 1727,
       "tool_names": [
         "ExecCommand",
         "ExecCommandBatch",
@@ -1172,8 +1172,8 @@
         }
       ],
       "tool_count": 40,
-      "tool_description_chars": 23492,
-      "tool_description_estimated_tokens": 5888,
+      "tool_description_chars": 25181,
+      "tool_description_estimated_tokens": 6309,
       "tool_names": [
         "AdvisoryDecision",
         "WaitFor",

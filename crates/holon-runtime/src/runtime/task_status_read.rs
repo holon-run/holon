@@ -125,6 +125,26 @@ impl RuntimeHandle {
                 }
             }
         }
+        if let Some(observed) = read._selected.record() {
+            if crate::runtime_db::initial_input_delivery::is_new_subagent_invocation_task(observed)
+            {
+                let db = self.inner.runtime_db.clone();
+                let observed_task = observed.clone();
+                let judgment = tokio::task::spawn_blocking(move || {
+                    let ctx =
+                        crate::runtime_db::initial_input_delivery::InitialInputJudgmentContext::for_task_status(
+                            &observed_task,
+                        );
+                    crate::runtime_db::initial_input_delivery::evaluate_initial_input_delivery(
+                        &db,
+                        &observed_task,
+                        &ctx,
+                    )
+                })
+                .await?;
+                read.snapshot.initial_input_delivery = Some(judgment);
+            }
+        }
         Ok(read)
     }
 }

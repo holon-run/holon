@@ -193,6 +193,67 @@ impl PreparedInputTransition {
                     }
                 }
             }
+            if terminal.status == crate::types::TaskStatus::Failed
+                && crate::runtime_db::initial_input_delivery::is_new_subagent_invocation_task(
+                    &terminal,
+                )
+            {
+                let ctx = crate::runtime_db::initial_input_delivery::InitialInputJudgmentContext {
+                    known_child: view.target().and_then(|target| {
+                        target
+                            .target_scope()
+                            .map(|s| (s.agent_id.clone(), s.identity_incarnation))
+                    }),
+                    spawn_terminated_before_identity: terminal
+                        .detail
+                        .as_ref()
+                        .and_then(|detail| detail.get("spawn_identity_not_created"))
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true),
+                    spawn_path_terminated: true,
+                    evaluating_spawn_failure: true,
+                };
+                let judgment =
+                    crate::runtime_db::initial_input_delivery::evaluate_initial_input_delivery_conn(
+                        tx, &terminal, &ctx,
+                    )?;
+                let judgment_value = serde_json::to_value(&judgment)?;
+                let sealed_before_commit = judgment.state
+                    == crate::types::InitialInputCommitState::NotCommitted
+                    && judgment.identity_state == crate::types::InitialInputIdentityState::Created;
+                if let Some(detail) = terminal
+                    .detail
+                    .as_mut()
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    if sealed_before_commit {
+                        detail.insert(
+                            "spawn_terminated_before_commit".into(),
+                            serde_json::json!(true),
+                        );
+                    }
+                    detail.insert("initial_input_delivery".into(), judgment_value.clone());
+                }
+                if let Some(metadata) = message
+                    .metadata
+                    .as_mut()
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    metadata.insert("initial_input_delivery".into(), judgment_value.clone());
+                    if let Some(result_detail) = metadata
+                        .get_mut("task_detail")
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        if sealed_before_commit {
+                            result_detail.insert(
+                                "spawn_terminated_before_commit".into(),
+                                serde_json::json!(true),
+                            );
+                        }
+                        result_detail.insert("initial_input_delivery".into(), judgment_value);
+                    }
+                }
+            }
             no_op = crate::runtime::original_task_update_is_ignored(Some(row), &terminal);
             if no_op || crate::runtime::original_task_status_is_terminal(&row.status) {
                 row.clone()

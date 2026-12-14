@@ -129,7 +129,7 @@ class FakeHarness:
             self.identities[data["agent_id"]]["status"] = "deleted"
             names, values = ["DeleteAgent"], [{"deletion": self.deletion}]
         if kind == "stale":
-            names, values = ["DeleteAgent"], [{"error": "agent_cleanup_stale_incarnation"}]
+            names, values = ["DeleteAgent"], [{"error": "agent_cleanup_parent_not_authorized"}]
         events = []
         for index, (name, value) in enumerate(zip(names, values)):
             execution_id = f"{label}-{index}"
@@ -247,7 +247,7 @@ class SharedCredentialDeletionTests(unittest.TestCase):
             self.assertEqual(tool["name"], "DeleteAgent")
             self.assertEqual(json.loads(tool["arguments"]), data)
             output = (
-                {"error": "agent_cleanup_stale_incarnation"} if kind == "stale"
+                {"error": "agent_cleanup_parent_not_authorized"} if kind == "stale"
                 else {"deletion": {"deletion_id": "same-job", "status": "completed"}}
             )
             self.assertEqual(scenario.consume(request(output=output, call_id=tool["call_id"]))[0], 200)

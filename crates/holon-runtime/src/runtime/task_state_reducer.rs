@@ -793,24 +793,35 @@ impl RuntimeHandle {
         task: &TaskRecord,
         event_kind: &'static str,
     ) -> Result<()> {
-        self.apply_task_transition(TaskTransition::new(task, event_kind))
+        self.persist_task_transition_record(task, event_kind)
+            .await
+            .map(|_| ())
+    }
+
+    pub(super) async fn persist_task_transition_record(
+        &self,
+        task: &TaskRecord,
+        event_kind: &'static str,
+    ) -> Result<TaskRecord> {
+        let canonical = self
+            .apply_task_transition_record(TaskTransition::new(task, event_kind))
             .await?;
         if matches!(
-            task.status,
+            canonical.status,
             TaskStatus::Completed
                 | TaskStatus::Failed
                 | TaskStatus::Cancelled
                 | TaskStatus::Interrupted
         ) {
-            if let Err(error) = self.record_decision_outcome_for_task(task).await {
+            if let Err(error) = self.record_decision_outcome_for_task(&canonical).await {
                 tracing::warn!(
                     error = %error,
-                    task_id = %task.id,
+                    task_id = %canonical.id,
                     "failed to append decision outcome telemetry"
                 );
             }
         }
-        Ok(())
+        Ok(canonical)
     }
 
     #[cfg(test)]

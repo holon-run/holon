@@ -29,3 +29,13 @@ Omitting it keeps the generated `agent_id` as the display fallback.
 A newly invoked reusable subagent is retained after its invocation completes.
 The current supervising parent owns cleanup: reuse it while needed, then call
 `DeleteAgent` with the current identity incarnation. Creation requires no TTL.
+
+If `new_subagent` fails, do not assume the initial input was not committed.
+Both the failure receipt (`details.initial_input_delivery`) and `TaskStatus`
+(`initial_input_delivery`) report the same structured judgment (`not_committed`,
+`committed`, or `unknown`) and whether the child identity is `not_created`,
+`created`, or `unconfirmed`. Redispatch only when `state=not_committed` (original
+path terminated); inspect original execution when `state=committed` (commit does
+not imply execution success); hold redispatch and cleanup when `state=unknown`
+and recheck `TaskStatus` once readable. Cleanup always requires separate
+`DeleteAgent` authorization.
