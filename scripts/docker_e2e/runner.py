@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -435,6 +436,84 @@ def redact_evidence(value: Any, secrets_to_redact: list[str] | None = None) -> A
     return value
 
 
+DAEMON_FATAL_LOG_PATTERN = re.compile(
+    r"has overflowed its stack|fatal runtime error:|panicked at|stack backtrace:|SIGABRT|SIGSEGV|Segmentation fault|Aborted",
+    re.IGNORECASE,
+)
+
+
+def _latest_container_log(evidence: Path) -> Path | None:
+    logs: list[tuple[int, Path]] = []
+    for path in evidence.glob("container-*.log"):
+        match = re.fullmatch(r"container-(\d+)\.log", path.name)
+        if match:
+            logs.append((int(match.group(1)), path))
+    if not logs:
+        return None
+    logs.sort(key=lambda item: item[0])
+    return logs[-1][1]
+
+
+def collect_daemon_failure_diagnostics(
+    evidence: Path,
+    *,
+    container_state: dict[str, Any] | None = None,
+    request_error: dict[str, Any] | None = None,
+    secrets_to_redact: list[str] | None = None,
+) -> dict[str, Any]:
+    """Correlate failing HTTP request stage, container exit state, and daemon stderr."""
+    log_path = _latest_container_log(evidence)
+    fatal_lines: list[str] = []
+    log_tail: list[str] = []
+    if log_path is not None and log_path.is_file():
+        lines = [
+            line.rstrip()
+            for line in log_path.read_text(errors="replace").splitlines()
+            if line.strip()
+        ]
+        log_tail = lines[-10:]
+        fatal_lines = [
+            line for line in lines if DAEMON_FATAL_LOG_PATTERN.search(line)
+        ][-10:]
+
+    diagnostics: dict[str, Any] = {
+        "request_error": request_error,
+        "container_state": container_state,
+        "container_log": log_path.name if log_path is not None else None,
+        "fatal_lines": fatal_lines,
+        "log_tail": log_tail,
+    }
+    diagnostics = redact_evidence(diagnostics, secrets_to_redact)
+
+    parts: list[str] = []
+    redacted_req = diagnostics.get("request_error")
+    if isinstance(redacted_req, dict) and redacted_req.get("method") and redacted_req.get("path"):
+        parts.append(f"request={redacted_req['method']} {redacted_req['path']}")
+    redacted_state = diagnostics.get("container_state")
+    if isinstance(redacted_state, dict):
+        state_bits = [f"status={redacted_state.get('status')}"]
+        if redacted_state.get("exit_code") is not None:
+            state_bits.append(f"exit_code={redacted_state.get('exit_code')}")
+        if redacted_state.get("oom_killed") is not None:
+            state_bits.append(
+                f"oom_killed={str(bool(redacted_state.get('oom_killed'))).lower()}"
+            )
+        parts.append("container=" + " ".join(state_bits))
+    redacted_fatal = diagnostics.get("fatal_lines") or []
+    redacted_tail = diagnostics.get("log_tail") or []
+    exited_nonzero = isinstance(redacted_state, dict) and (
+        redacted_state.get("running") is False
+        or (redacted_state.get("exit_code") not in (None, 0))
+    )
+    if redacted_fatal:
+        parts.append("daemon_fatal=" + " | ".join(redacted_fatal[-4:]))
+    elif (exited_nonzero or redacted_req) and redacted_tail:
+        parts.append("daemon_log_tail=" + " | ".join(redacted_tail[-3:]))
+
+    diagnostics["summary"] = "; ".join(parts)
+    return diagnostics
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -674,6 +753,7 @@ class CaseHarness:
             Path(workspace_parent) if workspace_parent else self.evidence / "workspace"
         )
         self.log_index = 0
+        self.last_request_error: dict[str, Any] | None = None
         self._docker_health = {
             "lock": threading.Lock(),
             "consecutive_failures": 0,
@@ -757,6 +837,34 @@ class CaseHarness:
             raise
         write_json(self.evidence / f"{label}-docker-health.json", health)
         return health
+
+    def inspect_container_state(self, label: str) -> dict[str, Any] | None:
+        """Record the Holon daemon container exit status and health for failure triage."""
+        result = self.docker(
+            "inspect",
+            "--format",
+            "{{json .State}}",
+            self.container,
+            check=False,
+        )
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        try:
+            raw_state = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return None
+        state = {
+            "captured_at": utc_now(),
+            "container": self.container,
+            "status": raw_state.get("Status"),
+            "running": raw_state.get("Running"),
+            "exit_code": raw_state.get("ExitCode"),
+            "oom_killed": raw_state.get("OOMKilled"),
+            "error": raw_state.get("Error") or "",
+            "finished_at": raw_state.get("FinishedAt") or "",
+        }
+        write_json(self.evidence / f"{label}-container-state.json", state)
+        return state
 
     def claim_checkpoint(self, name: str) -> bool:
         with self._checkpoint_state["lock"]:
@@ -1416,12 +1524,28 @@ class CaseHarness:
                     status = response.status
                     payload = response.read()
                     response_headers = response.headers
+                self.last_request_error = None
             except urllib.error.HTTPError as error:
                 status = error.code
                 payload = error.read()
                 response_headers = error.headers
-            except urllib.error.URLError:
-                self.check_docker_health("request-failure")
+                self.last_request_error = None
+            except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
+                self.last_request_error = {
+                    "recorded_at": utc_now(),
+                    "method": method,
+                    "path": path,
+                    "error_type": type(error).__name__,
+                    "error": str(error),
+                }
+                try:
+                    self.check_docker_health("request-failure")
+                except Exception:
+                    pass
+                try:
+                    self.inspect_container_state("request-failure")
+                except Exception:
+                    pass
                 raise
             if status not in (429, 503) or time.monotonic() >= retry_deadline:
                 break
@@ -8257,6 +8381,7 @@ def main(argv: list[str] | None = None) -> int:
         error_text = "case did not complete"
         failure_kind: str | None = None
         evidence_collection_error = ""
+        daemon_diagnostics: dict[str, Any] | None = None
         try:
             CASE_RUNNERS[case_id](harness, case)
             harness.assert_stub_complete()
@@ -8265,6 +8390,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"PASS {case_id}")
         except Exception as error:
             status = "fail"
+            failing_request = harness.last_request_error
+            container_state: dict[str, Any] | None = None
+            try:
+                container_state = harness.inspect_container_state("failure")
+            except Exception:
+                pass
             error_text = redact_evidence(
                 f"{type(error).__name__}: {error}", secret_values + control_tokens
             )
@@ -8293,7 +8424,23 @@ def main(argv: list[str] | None = None) -> int:
                 harness.capture_logs()
             except Exception:
                 pass
+            daemon_diagnostics = collect_daemon_failure_diagnostics(
+                harness.evidence,
+                container_state=container_state,
+                request_error=failing_request,
+                secrets_to_redact=secret_values + control_tokens,
+            )
+            write_json(harness.evidence / "failure-diagnostics.json", daemon_diagnostics)
+            if daemon_diagnostics.get("summary"):
+                (harness.evidence / "failure.txt").write_text(
+                    error_text + "\n" + daemon_diagnostics["summary"] + "\n"
+                )
             print(f"FAIL {case_id}: {error_text}", file=sys.stderr)
+            if daemon_diagnostics.get("summary"):
+                print(
+                    f"DIAG {case_id}: {daemon_diagnostics['summary']}",
+                    file=sys.stderr,
+                )
         except BaseException as error:
             # SIGINT (and other BaseException) paths still run the ``finally``
             # cleanup and ownership audit, then re-raise so the runner exits
@@ -8327,6 +8474,7 @@ def main(argv: list[str] | None = None) -> int:
             "status": status,
             "error": error_text,
             "failure_kind": failure_kind,
+            "daemon_diagnostics": daemon_diagnostics,
             "evidence_collection_error": evidence_collection_error,
             "duration_seconds": round(time.monotonic() - case_started, 3),
             "cleanup": cleanup_result["status"],

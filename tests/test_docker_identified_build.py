@@ -113,14 +113,14 @@ class IdentifiedBuildTests(unittest.TestCase):
         tools = self.source / "bin"
         tools.mkdir()
         for path, body in (
-            (scripts / "docker-smoke.sh", 'touch "$RUNNER_TEMP/smoked"'),
+            (scripts / "docker-smoke.sh", 'printf "%s\\n" "$1" > "$RUNNER_TEMP/smoked"'),
             (tools / "strip", 'cp "$4" "$3"'),
             (tools / "docker", 'if [ "$1" = run ]; then echo "holon 0 ($VERSION_SHA)"; fi'),
         ):
             path.write_text("#!/bin/sh\n" + body + "\n")
             path.chmod(0o755)
         (self.source / ".gitignore").write_text("target/\n")
-        binary = self.source / "target/debug/holon"
+        binary = self.source / "target/ci-scheduler/holon"
         binary.parent.mkdir(parents=True)
         binary.write_bytes(b"fixture")
         git(self.source, "add", ".")
@@ -140,13 +140,13 @@ class IdentifiedBuildTests(unittest.TestCase):
         self.assertFalse((stage / "smoked").exists())
         result = package(sha[:12])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((stage / "smoked").exists())
+        self.assertEqual((stage / "smoked").read_text().strip(), "holon:ci-pr-scheduler")
         for context in stage.glob("holon-pr.*"):
             self.assertEqual({p.name for p in context.iterdir()}, {"holon", "Dockerfile"})
             dockerfile = (context / "Dockerfile").read_text()
             self.assertNotIn("cargo build", dockerfile)
+            self.assertNotIn("RUST_MIN_STACK", dockerfile)
             self.assertIn("USER holon", dockerfile)
-            self.assertIn("ENV RUST_MIN_STACK=16777216", dockerfile)
             self.assertIn("COPY --from=rust-builder /tmp/holon /usr/local/bin/holon", dockerfile)
 
     def test_documented_script_entrypoint_prepares_the_build_context(self):

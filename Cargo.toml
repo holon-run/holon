@@ -120,3 +120,12 @@ harness = false
 [[bench]]
 name = "task_history_scale"
 harness = false
+
+# Fast optimized profile for PR scheduler acceptance images (#5331).
+# Keeps default Tokio worker stack behavior without altering dev, test, or release builds.
+[profile.ci-scheduler]
+inherits = "release"
+opt-level = 1
+debug = false
+lto = false
+codegen-units = 16
