@@ -5,7 +5,6 @@ use crate::types::AgentLifecycleAttachment;
 pub struct AgentSkillDiscoveryContext {
     pub visibility: crate::skills::SkillVisibility,
     pub user_home: Option<PathBuf>,
-    pub agent_home: PathBuf,
     pub workspace_anchor: Option<PathBuf>,
 }
 
@@ -234,7 +233,6 @@ impl RuntimeHost {
         Ok(AgentSkillDiscoveryContext {
             visibility: skill_visibility(&identity_view),
             user_home: self.config().user_home_dir.clone(),
-            agent_home: self.agent_data_dir(agent_id),
             workspace_anchor: state
                 .active_workspace_entry
                 .map(|entry| entry.execution_root),
