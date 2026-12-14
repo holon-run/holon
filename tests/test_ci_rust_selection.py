@@ -330,6 +330,38 @@ async fn second() {
             (True, ["holon-http-api", "holon-memory-index"], False),
         )
 
+    def test_website_markdown_preserves_acp_dependency_selection(self):
+        # PR #5295 includes both language versions of the configuration guide.
+        rust = ("crates/holon-config/src/file.rs", "crates/holon-config/src/schema/acp.rs",
+                "crates/holon-runtime/src/runtime/acp.rs")
+        plan = self.plan(*rust)
+        self.assertIn("holon-config", plan["crates"])
+        self.assertNotEqual(plan["crates"], sorted(self.manifests))
+        self.assertEqual(self.plan(*rust, "docs/website/reference/configuration.md",
+                                   "docs/website/zh-CN/reference/configuration.md"), plan)
+
+    def test_web_sources_preserve_web_checks_and_narrow_rust_owners(self):
+        web = "web-gui/app/src/app/App.tsx"
+        isolated = "crates/holon-tui/src/tui/composer/tests.rs"
+        runtime = "crates/holon-runtime/src/runtime/tests/scheduler.rs"
+        mixed = self.plan(isolated, web)
+        self.assertEqual(mixed["crates"], ["holon-tui"])
+        self.assertFalse(mixed["crate_tests_only"])
+        self.assertFalse(self.plan(runtime, web)["crate_tests_only"])
+        self.assertEqual(self.plan(runtime, web)["runtime_test_groups"], ["a"])
+        self.assertEqual(self.plan("src/cli.rs", web, "docs/testing/README.md"),
+                         self.plan("src/cli.rs"))
+
+    def test_embedded_event_contract_keeps_its_rust_test(self):
+        path = "web-gui/app/src/runtime/session-events.ts"
+        plan = self.plan(path)
+        self.assertEqual(plan["runtime_test_groups"], ["c"])
+        self.assertEqual(plan["rust_test_shards"], ["lib-a"])
+        self.assertFalse(plan["crate_tests_only"])
+        self.assertEqual(selection.runtime_changed_tests("HEAD", [path]),
+                         {"c": ["web_gui_supports_current_runtime_event_contract"]})
+        self.assertIn("c", self.plan(path, "src/cli.rs")["runtime_test_groups"])
+
     def test_rfc_does_not_change_isolated_test_selection(self):
         rfc = "docs/rfcs/tui-command-surface.md"
         tui_test = "crates/holon-tui/src/tui/composer/tests.rs"
@@ -349,6 +381,9 @@ async fn second() {
             ("tests/common/mod.rs",),
             ("tests/test_ci_rust_selection.py",),
             ("docs/website/reference/openapi.json",),
+            ("docs/website/assets/logo.png",),
+            ("web-gui/app/dist/index.html",),
+            ("web-gui/app/src/runtime/fixture.json",),
             ("crates/deleted-crate/src/lib.rs",),
             (".github/workflows/ci.yml", "crates/holon-tui/src/tui/composer/tests.rs"),
         ):
