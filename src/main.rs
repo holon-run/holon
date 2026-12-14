@@ -1597,7 +1597,7 @@ async fn serve(
                 );
             }
 
-            let host = startup.observe_sync("host_init", || RuntimeHost::new(config.clone()))?;
+            let host = RuntimeHost::new_for_daemon_startup(config.clone(), &startup)?;
             host.mount_inbox().await?;
             host.adopt_runtime_db_maintenance_lease(maintenance_lease)
                 .await?;

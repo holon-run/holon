@@ -498,12 +498,25 @@ impl RuntimeHost {
         StartupRuntimeRecoveryReport,
         crate::startup::StartupPhaseSummary,
     )> {
+        self.durable_reconcile_for_fixture_with_observation(
+            crate::startup::StartupObservation::new(),
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn durable_reconcile_for_fixture_with_observation(
+        &self,
+        observation: crate::startup::StartupObservation,
+    ) -> Result<(
+        StartupRuntimeRecoveryReport,
+        crate::startup::StartupPhaseSummary,
+    )> {
         let host = self.clone();
         self.run_owned_external_mutation(async move {
             let admission = AcceptedStartupRecovery {
                 host: Arc::downgrade(&host.inner),
             };
-            let observation = crate::startup::StartupObservation::new();
             let scope = observation.scope("durable_reconcile");
             let (report, summary) = host
                 .durable_reconcile_scope(&admission, &observation, scope)
@@ -522,36 +535,47 @@ impl RuntimeHost {
         scope: Option<&crate::startup::StartupPhase>,
     ) -> Result<ObservedStartupRecoveryReport> {
         let selection_span = scope.map(|s| s.child("startup_scope_selection"));
-        let (mut reservations, handoff) = self
-            .reserve_startup_mutations_inner(Some(admission))
-            .await?;
-        for reservation in &reservations {
-            if let Some(root) = reservation.capture_ready_snapshot()? {
-                anyhow::ensure!(
-                    root.episodes.is_none()
-                        && root.input_evidence.is_none()
-                        && root.work.is_none()
-                        && root.tasks.is_none(),
-                    "startup recovery cannot replace a prepared resident root"
-                );
+        let selection_result: Result<_> = async {
+            let (reservations, handoff) = self
+                .reserve_startup_mutations_inner(Some(admission))
+                .await?;
+            for reservation in &reservations {
+                if let Some(root) = reservation.capture_ready_snapshot()? {
+                    anyhow::ensure!(
+                        root.episodes.is_none()
+                            && root.input_evidence.is_none()
+                            && root.work.is_none()
+                            && root.tasks.is_none(),
+                        "startup recovery cannot replace a prepared resident root"
+                    );
+                }
             }
-        }
-        let scopes = reservations
-            .iter()
-            .map(reservation_scope)
-            .collect::<Vec<_>>();
-        let input_scopes = self.runtime_db().startup_input_recovery_scopes(
-            &scopes
+            let scopes = reservations
                 .iter()
-                .map(|s| s.agent_id.clone())
-                .collect::<Vec<_>>(),
-        )?;
-        if let Some(span) = selection_span {
-            span.counters().add_candidates(reservations.len() as u64);
-            span.counters().add_rows_scanned(scopes.len() as u64);
-            span.finish(&Ok::<(), anyhow::Error>(()));
+                .map(reservation_scope)
+                .collect::<Vec<_>>();
+            let input_scopes = self.runtime_db().startup_input_recovery_scopes(
+                &scopes
+                    .iter()
+                    .map(|s| s.agent_id.clone())
+                    .collect::<Vec<_>>(),
+            )?;
+            Ok((reservations, handoff, scopes, input_scopes))
         }
-        let recovery_span = scope.map(|s| s.child("startup_recovery_tx"));
+        .await;
+        if let Some(span) = selection_span {
+            match &selection_result {
+                Ok((reservations, _, scopes, _)) => {
+                    span.counters().add_candidates(reservations.len() as u64);
+                    span.counters().add_rows_scanned(scopes.len() as u64);
+                }
+                Err(_) => {
+                    span.counters().add_failed(1);
+                }
+            }
+            span.finish(&selection_result);
+        }
+        let (mut reservations, handoff, scopes, input_scopes) = selection_result?;
         {
             // No suspension is allowed inside the borrowed physical capability.
             let mut lease = self
@@ -571,118 +595,223 @@ impl RuntimeHost {
                 &handoff,
             )?;
             let session = StartupEndedMemorySession::new(self.runtime_db(), &capability)?;
-            let cold_facts = self.startup_identity_facts(&reservations, false)?;
-            MutationReservation::begin_all(&mut reservations, ids::audit_event_id())?;
-            #[cfg(test)]
-            let global = if let Some(at) = recovered_at {
-                self.runtime_db()
-                    .recover_interrupted_runtime_state_at_startup_with_tasks_in_scopes_at(
-                        &input_scopes,
-                        &capability,
-                        &self.inner.input_evidence_budget,
-                        Some(&scopes),
-                        at,
-                    )
-            } else {
-                self.runtime_db()
-                    .recover_interrupted_runtime_state_at_startup_with_tasks_in_scopes(
-                        &input_scopes,
-                        &capability,
-                        &self.inner.input_evidence_budget,
-                        Some(&scopes),
-                    )
-            };
-            #[cfg(not(test))]
-            let global = {
-                debug_assert!(recovered_at.is_none());
-                self.runtime_db()
-                    .recover_interrupted_runtime_state_at_startup_with_tasks_in_scopes(
-                        &input_scopes,
-                        &capability,
-                        &self.inner.input_evidence_budget,
-                        Some(&scopes),
-                    )
-            };
-            let global = match global {
-                Ok(global) => global,
-                Err(error) => {
-                    clear_definite_failure(&mut reservations, &error)?;
-                    return Err(error);
-                }
-            };
-            // The SQL ACK and exact cold publication are recorded before any
-            // further proof preparation can fail. These old deltas are not roots.
-            let recovered_rows = global.report.interrupted_turns
-                + global.report.interrupted_execution_attempts
-                + global.report.orphaned_claim_turns;
-            let queue_entry_changes = global.report.queue_entries_changed;
-            let report_result = self
-                .inner
-                .startup_recovery_report
-                .lock()
-                .expect("startup recovery report poisoned")
-                .merge(global.report);
-            MutationReservation::committed_all(
-                &mut reservations,
-                metadata_commits(cold_facts.facts),
-            )?;
-            drop(global.input_deltas);
-            self.publish_startup_cold_phase(&mut reservations)?;
-            report_result?;
-            if let Some(span) = recovery_span {
-                let counters = span.counters();
-                counters.record_write_transaction(span.elapsed_ms());
-                counters.add_rows_decoded(recovered_rows as u64);
-                counters.add_batches(queue_entry_changes as u64);
-                span.finish(&Ok::<(), anyhow::Error>(()));
-            }
 
-            let settlement_span = scope.map(|s| s.child("startup_checkpoint_settlement"));
-            let mut checkpoint_batches = 0u64;
-            let mut checkpoint_skipped = 0u64;
-            let addresses = self.startup_memory_addresses(&scopes)?;
-            for address in addresses {
-                let index = reservations
-                    .iter()
-                    .position(|r| {
-                        r.agent_id() == address.scope.agent_id
-                            && r.identity_incarnation() == address.scope.identity_incarnation
-                    })
-                    .context("unfinished memory scope was not reserved")?;
-                let selected = self.select_startup_checkpoint(&address, &session)?;
-                let Some(selected) = selected else {
-                    checkpoint_skipped += 1;
-                    continue;
+            let recovery_span = scope.map(|s| s.child("startup_recovery_tx"));
+            let recovery_result: Result<(usize, usize)> = (|| {
+                let cold_facts = self.startup_identity_facts(&reservations, false)?;
+                MutationReservation::begin_all(&mut reservations, ids::audit_event_id())?;
+                #[cfg(test)]
+                let global = if let Some(at) = recovered_at {
+                    self.runtime_db()
+                        .recover_interrupted_runtime_state_at_startup_with_tasks_in_scopes_at(
+                            &input_scopes,
+                            &capability,
+                            &self.inner.input_evidence_budget,
+                            Some(&scopes),
+                            at,
+                        )
+                } else {
+                    self.runtime_db()
+                        .recover_interrupted_runtime_state_at_startup_with_tasks_in_scopes(
+                            &input_scopes,
+                            &capability,
+                            &self.inner.input_evidence_budget,
+                            Some(&scopes),
+                        )
                 };
-                checkpoint_batches += 1;
-                let checkpoint_started = std::time::Instant::now();
-                self.finish_startup_checkpoint(&mut reservations[index..index + 1], selected)?;
-                if let Some(span) = settlement_span.as_ref() {
-                    span.counters()
-                        .record_write_transaction(checkpoint_started.elapsed().as_millis() as u64);
+                #[cfg(not(test))]
+                let global = {
+                    debug_assert!(recovered_at.is_none());
+                    self.runtime_db()
+                        .recover_interrupted_runtime_state_at_startup_with_tasks_in_scopes(
+                            &input_scopes,
+                            &capability,
+                            &self.inner.input_evidence_budget,
+                            Some(&scopes),
+                        )
+                };
+                let global = match global {
+                    Ok(global) => global,
+                    Err(error) => {
+                        clear_definite_failure(&mut reservations, &error)?;
+                        return Err(error);
+                    }
+                };
+                // The SQL ACK and exact cold publication are recorded before any
+                // further proof preparation can fail. These old deltas are not roots.
+                let recovered_rows = global.report.interrupted_turns
+                    + global.report.interrupted_execution_attempts
+                    + global.report.orphaned_claim_turns;
+                let queue_entry_changes = global.report.queue_entries_changed;
+                let report_result = self
+                    .inner
+                    .startup_recovery_report
+                    .lock()
+                    .expect("startup recovery report poisoned")
+                    .merge(global.report);
+                MutationReservation::committed_all(
+                    &mut reservations,
+                    metadata_commits(cold_facts.facts),
+                )?;
+                drop(global.input_deltas);
+                self.publish_startup_cold_phase(&mut reservations)?;
+                report_result?;
+                Ok((recovered_rows, queue_entry_changes))
+            })();
+            if let Some(span) = recovery_span {
+                match &recovery_result {
+                    Ok((recovered_rows, queue_entry_changes)) => {
+                        let counters = span.counters();
+                        counters.record_write_transaction(span.elapsed_ms());
+                        counters.add_rows_decoded(*recovered_rows as u64);
+                        counters.add_batches(*queue_entry_changes as u64);
+                        counters.add_queue_entries_changed(*queue_entry_changes as u64);
+                    }
+                    Err(_) => {
+                        span.counters().add_failed(1);
+                    }
                 }
+                span.finish(&recovery_result);
             }
-            // Capture final identity and State in one fresh view. Domains stay
-            // cold until ordinary bootstrap, never carried through old metadata.
-            MutationReservation::begin_all(&mut reservations, ids::audit_event_id())?;
-            match self.startup_identity_facts(&reservations, true) {
-                Ok(facts) => {
-                    MutationReservation::committed_all(
-                        &mut reservations,
-                        metadata_commits(facts.facts),
-                    )?;
+            recovery_result?;
+
+            let settlement_scope = scope.map(|s| s.child_scope("startup_checkpoint_settlement"));
+            let settlement_result: Result<()> = (|| {
+                let discovery_span = settlement_scope
+                    .as_ref()
+                    .map(|s| s.child_counted("startup_checkpoint_discovery"));
+                let addresses = self.startup_memory_addresses(&scopes);
+                if let Some(span) = discovery_span {
+                    if let Some(counters) = span.counters() {
+                        match &addresses {
+                            Ok(addresses) => {
+                                counters.add_candidates(addresses.len() as u64);
+                                counters.add_rows_scanned(scopes.len() as u64);
+                            }
+                            Err(_) => {
+                                counters.add_failed(1);
+                            }
+                        }
+                    }
+                    span.finish(&addresses);
                 }
-                Err(error) => {
-                    // Read-only preparation has no canonical SQL write.
-                    MutationReservation::definitely_not_committed_all(&mut reservations)?;
-                    return Err(error);
+                let addresses = addresses?;
+
+                let mut select_stage =
+                    crate::startup::AggregatedStartupStage::new("startup_checkpoint_select");
+                let mut finish_stage =
+                    crate::startup::AggregatedStartupStage::new("startup_checkpoint_finish");
+                let loop_result: Result<()> = (|| {
+                    for address in addresses {
+                        let index = reservations
+                            .iter()
+                            .position(|r| {
+                                r.agent_id() == address.scope.agent_id
+                                    && r.identity_incarnation()
+                                        == address.scope.identity_incarnation
+                            })
+                            .context("unfinished memory scope was not reserved")?;
+                        let select_started =
+                            settlement_scope.as_ref().map(|s| s.observation().now());
+                        #[cfg(test)]
+                        if let Some(scope) = settlement_scope.as_ref() {
+                            scope
+                                .observation()
+                                .notify_test_event("startup_checkpoint_select", "item");
+                        }
+                        let selected = self.select_startup_checkpoint(&address, &session);
+                        if let (Some(scope), Some(started)) =
+                            (settlement_scope.as_ref(), select_started)
+                        {
+                            let elapsed_us = scope.observation().elapsed_us(started);
+                            select_stage.record_attempt(elapsed_us, selected.is_ok());
+                            if matches!(&selected, Ok(None)) {
+                                select_stage.counters().add_skipped(1);
+                            }
+                        }
+                        let Some(selected) = selected? else {
+                            continue;
+                        };
+                        let finish_started =
+                            settlement_scope.as_ref().map(|s| s.observation().now());
+                        #[cfg(test)]
+                        if let Some(scope) = settlement_scope.as_ref() {
+                            scope
+                                .observation()
+                                .notify_test_event("startup_checkpoint_finish", "item");
+                        }
+                        let finished = self.finish_startup_checkpoint(
+                            &mut reservations[index..index + 1],
+                            selected,
+                        );
+                        if let (Some(scope), Some(started)) =
+                            (settlement_scope.as_ref(), finish_started)
+                        {
+                            let elapsed_us = scope.observation().elapsed_us(started);
+                            finish_stage.record_attempt(elapsed_us, finished.is_ok());
+                            if finished.is_ok() {
+                                let counters = finish_stage.counters();
+                                counters.add_settled(1);
+                                counters.add_checkpoints(1);
+                                counters.add_batches(1);
+                                counters.record_write_transaction(elapsed_us / 1000);
+                            }
+                        }
+                        finished?;
+                    }
+                    Ok(())
+                })();
+                if let Some(scope) = settlement_scope.as_ref() {
+                    let select_failed = select_stage.counters().snapshot().failed > 0;
+                    let finish_failed = finish_stage.counters().snapshot().failed > 0;
+                    select_stage.flush_into(scope);
+                    finish_stage.flush_into(scope);
+                    if loop_result.is_err() && !select_failed && !finish_failed {
+                        if let Some(counters) = scope.counters() {
+                            counters.add_failed(1);
+                        }
+                    }
                 }
+                loop_result?;
+
+                // Capture final identity and State in one fresh view. Domains stay
+                // cold until ordinary bootstrap, never carried through old metadata.
+                let final_read_span = settlement_scope
+                    .as_ref()
+                    .map(|s| s.child_counted("startup_checkpoint_final_read"));
+                let final_read_result: Result<()> = (|| {
+                    MutationReservation::begin_all(&mut reservations, ids::audit_event_id())?;
+                    match self.startup_identity_facts(&reservations, true) {
+                        Ok(facts) => {
+                            MutationReservation::committed_all(
+                                &mut reservations,
+                                metadata_commits(facts.facts),
+                            )?;
+                            Ok(())
+                        }
+                        Err(error) => {
+                            // Read-only preparation has no canonical SQL write.
+                            MutationReservation::definitely_not_committed_all(&mut reservations)?;
+                            Err(error)
+                        }
+                    }
+                })();
+                if let Some(span) = final_read_span {
+                    if let Some(counters) = span.counters() {
+                        match &final_read_result {
+                            Ok(()) => counters.add_rows_scanned(reservations.len() as u64),
+                            Err(_) => counters.add_failed(1),
+                        }
+                    }
+                    span.finish(&final_read_result);
+                }
+                final_read_result?;
+                Ok(())
+            })();
+            if let Some(scope) = settlement_scope {
+                scope.finish(&settlement_result);
             }
-            if let Some(span) = settlement_span {
-                span.counters().add_batches(checkpoint_batches);
-                span.counters().add_skipped(checkpoint_skipped);
-                span.finish(&Ok::<(), anyhow::Error>(()));
-            }
+            settlement_result?;
         }
         // Session/maintenance borrow end before registry installation can await.
         drop(handoff);
@@ -2583,6 +2712,627 @@ mod tests {
         )?;
         assert_eq!(checkpoint, "done");
         assert_original_memory_notifications_once(&host, &mut published).await?;
+        Ok(())
+    }
+
+    struct CaptureLogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CaptureLogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn seed_started_dispatch_for_agent(
+        host: &RuntimeHost,
+        agent_id: &str,
+        suffix: &str,
+    ) -> Result<DispatchMemoryBinding> {
+        use crate::domain::execution_protocol::*;
+        use crate::runtime_db::transitions::execution_protocol_repository as protocol;
+        let identity =
+            if let Some(existing) = host.runtime_db().agent_identities().latest(agent_id)? {
+                existing
+            } else {
+                let record = AgentIdentityRecord::new(
+                    agent_id,
+                    AgentKind::Named,
+                    AgentVisibility::Public,
+                    AgentOwnership::SelfOwned,
+                    AgentProfilePreset::PublicNamed,
+                    None,
+                    None,
+                );
+                host.runtime_db()
+                    .agent_identities()
+                    .create_with_relations(&record, &Default::default())?;
+                host.runtime_db()
+                    .agent_identities()
+                    .latest(agent_id)?
+                    .expect("created peer identity")
+            };
+        let scope = InputEvidenceScope {
+            agent_id: identity.agent_id,
+            identity_incarnation: identity.incarnation,
+        };
+        let at: DateTime<Utc> = "2026-10-01T01:00:00Z".parse()?;
+        let (start, source, turn) = host.runtime_db().transaction(|tx| {
+            tx.execute_batch(DISPATCH_MEMORY_SCHEMA)?;
+            let mut source = MessageEnvelope::new(
+                &scope.agent_id,
+                MessageKind::Control,
+                MessageOrigin::Operator {
+                    actor_id: None,
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Normal,
+                MessageBody::Text {
+                    text: format!("secret-body-{suffix}"),
+                },
+            );
+            source.id = format!("host-startup-source-{suffix}");
+            source.created_at = at;
+            let (source, inserted) = append_message_tx(tx, &source)?;
+            assert!(inserted);
+            let mut turn =
+                TurnRecord::new(&scope.agent_id, format!("host-startup-turn-{suffix}"), 1);
+            turn.run_id = Some(format!("host-startup-run-{suffix}"));
+            turn.created_at = at;
+            turn.input_message_ids = vec![source.id.clone()];
+            turn.trigger = Some(TurnTriggerSummary::from_message(&source));
+            upsert_turn_record_tx(tx, &turn)?;
+            let turn = committed_turn_record_tx(tx, &scope.agent_id, &turn.turn_id)?.record;
+            let mut state = AgentState::new(&scope.agent_id);
+            state.status = AgentStatus::AwakeRunning;
+            state.turn_index = 1;
+            state.current_turn_id = Some(turn.turn_id.clone());
+            state.current_run_id = turn.run_id.clone();
+            let baseline = crate::types::WorkingMemorySnapshot {
+                objective: Some(format!("objective-{suffix}")),
+                ..Default::default()
+            };
+            let mut builder =
+                crate::types::ActiveEpisodeBuilder::new_with_start(&scope.agent_id, &baseline, 1);
+            builder.id = format!("host-startup-episode-{suffix}");
+            builder.started_at = at;
+            builder.source_turn_ids = vec![turn.turn_id.clone()];
+            state.working_memory.current_working_memory = baseline;
+            state.working_memory.active_episode_id = Some(builder.id.clone());
+            state.working_memory.active_episode_builder = Some(builder);
+            state.current_execution_binding = Some(WorkItemExecutionBinding {
+                activation_id: None,
+                admission_provenance: None,
+                source_message_id: source.id.clone(),
+                turn_id: turn.turn_id.clone(),
+                owner: None,
+                work_item_id: None,
+                claimed_work_revision: None,
+            });
+            upsert_agent_state_tx(tx, &state)?;
+            upsert_queue_entry_tx(
+                tx,
+                &QueueEntryRecord {
+                    message_id: source.id.clone(),
+                    agent_id: scope.agent_id.clone(),
+                    priority: source.priority.clone(),
+                    status: QueueEntryStatus::Dequeued,
+                    created_at: at,
+                    updated_at: at,
+                },
+            )?;
+            register_committed_input_evidence_tx(
+                tx,
+                &scope,
+                &[
+                    CanonicalInputEvidence::Message(source.clone()),
+                    CanonicalInputEvidence::Turn(turn.clone()),
+                ],
+            )?;
+            let start = DispatchMemoryStart::new(
+                EpisodeMemoryKey {
+                    agent_id: scope.agent_id.clone(),
+                    identity_incarnation: scope.identity_incarnation,
+                    actual_dispatch_turn_id: turn.turn_id.clone(),
+                },
+                EpisodeMemoryInvocation {
+                    message_id: source.id.clone(),
+                    turn_index: 1,
+                },
+                &source,
+                ClosureDecision {
+                    outcome: ClosureOutcome::Completed,
+                    waiting_reason: None,
+                    work_signal: None,
+                    runtime_posture: RuntimePosture::Awake,
+                    evidence: vec![],
+                },
+                state.working_memory,
+            )?;
+            Ok((start, source, turn))
+        })?;
+        let state = host
+            .runtime_db()
+            .agent_states()
+            .latest(&scope.agent_id)?
+            .unwrap();
+        let prepared = PreparedInputTransition::posture(
+            scope.clone(),
+            format!("host-startup-start-{suffix}"),
+            at,
+            AgentPostureTransitionCommand {
+                agent_id: scope.agent_id.clone(),
+                expected_incarnation: Some(scope.identity_incarnation),
+                agent_state: AgentStateMutation {
+                    expected: Some(Box::new(state.clone())),
+                    record: Box::new(state),
+                },
+                audit_events: vec![],
+                fault: None,
+            },
+            Some(turn),
+        )?
+        .with_dispatch_memory(DispatchMemoryIntent::Started {
+            start: Box::new(start.clone()),
+        })?;
+        host.runtime_db()
+            .transitions_in_scope(&scope)
+            .commit_prepared_transition(&prepared)?;
+        host.runtime_db().transaction(|tx| {
+            let authority = protocol::authority_fences_tx(tx, &scope.agent_id)?;
+            let sequence = source.message_seq.unwrap();
+            let attempt = ExecutionAttempt {
+                input_projection: None,
+                attempt_id: format!("activation:message:{}", source.id),
+                agent_id: scope.agent_id.clone(),
+                source_message_id: Some(source.id.clone()),
+                source: ExecutionSource {
+                    identity: ExecutionSourceIdentity::QueueMessage {
+                        message_id: source.id.clone(),
+                    },
+                    generation: sequence,
+                },
+                binding: ExecutionBinding::AgentLifecycle {
+                    agent_id: scope.agent_id.clone(),
+                },
+                provenance: ExecutionProvenance {
+                    origin: ExecutionOrigin::Operator,
+                    trust: ExecutionTrust::OperatorInstruction,
+                    priority: ExecutionPriority::Normal,
+                    correlation_id: None,
+                    causation_id: None,
+                },
+                admitted_fences: AdmittedFences {
+                    source_revision: sequence,
+                    work_item_source_revision: None,
+                    work_item_generation: None,
+                    rejoin: None,
+                    agent_control_revision: authority.agent_control_revision,
+                    host_registry_revision: authority.host_registry_revision,
+                },
+                state: ExecutionAttemptState::Open,
+                run_id: Some(format!("host-startup-run-{suffix}")),
+                turn_id: Some(start.key().actual_dispatch_turn_id.clone()),
+                recovery_of_attempt_id: None,
+                terminal_outcome_id: None,
+                admitted_at: at.to_rfc3339(),
+                terminal_at: None,
+            };
+            let commands = [ExecutionProtocolCommand::Admit(Box::new(AdmitExecution {
+                attempt,
+            }))];
+            let prepared = protocol::validate_execution_commands_tx(
+                tx,
+                &scope.agent_id,
+                Some(&ExecutionProtocolState::empty(&scope.agent_id)),
+                &commands,
+                &[],
+                &[],
+                &[],
+            )?;
+            let (_, actual) =
+                protocol::persist_execution_commands_with_touched_facts_tx(tx, prepared)?;
+            register_committed_input_evidence_tx(tx, &scope, &actual)?;
+            Ok(())
+        })?;
+        Ok(DispatchMemoryBinding::from_start(&start))
+    }
+
+    fn find_startup_line<'a>(logs: &'a str, phase: &str, state: &str) -> Option<&'a str> {
+        logs.lines().find(|line| {
+            line.contains(&format!("phase=\"{phase}\""))
+                && line.contains(&format!("state=\"{state}\""))
+        })
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn startup_checkpoint_settlement_no_checkpoint_distinguishes_unexecuted_from_zero_ms(
+    ) -> Result<()> {
+        let (_home, host) = host()?;
+        let clock = crate::startup::ManualStartupClock::new();
+        let obs =
+            crate::startup::StartupObservation::with_id("startup-no-ckpt".into()).with_clock(clock);
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer_buf = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || CaptureLogWriter(writer_buf.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (_report, summary) = host
+            .durable_reconcile_for_fixture_with_observation(obs)
+            .await?;
+        drop(_guard);
+        let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+
+        assert_eq!(summary.elapsed_ms, 0);
+        assert_eq!(summary.attributed_ms, 0);
+        assert_eq!(summary.counters.checkpoints, 0);
+        assert_eq!(summary.counters.settled, 0);
+        assert_eq!(summary.counters.skipped, 0);
+        assert_eq!(summary.counters.failed, 0);
+        assert_eq!(summary.counters.queue_entries_changed, 0);
+        assert_eq!(summary.counters.max_item_ms, None);
+
+        let discovery = find_startup_line(&logs, "startup_checkpoint_discovery", "counters")
+            .expect("discovery executed in 0ms");
+        assert!(
+            discovery.contains("elapsed_ms=0") && discovery.contains("candidates=0"),
+            "{discovery}"
+        );
+        let final_read = find_startup_line(&logs, "startup_checkpoint_final_read", "counters")
+            .expect("final_read executed in 0ms");
+        assert!(final_read.contains("elapsed_ms=0"), "{final_read}");
+        assert!(
+            find_startup_line(&logs, "startup_checkpoint_select", "finished").is_none(),
+            "select must remain unexecuted with zero checkpoints:\n{logs}"
+        );
+        assert!(
+            find_startup_line(&logs, "startup_checkpoint_finish", "finished").is_none(),
+            "finish must remain unexecuted with zero checkpoints:\n{logs}"
+        );
+        let settlement = find_startup_line(&logs, "startup_checkpoint_settlement", "counters")
+            .expect("settlement counters");
+        assert!(
+            settlement.contains("checkpoints=0")
+                && settlement.contains("settled=0")
+                && !settlement.contains("max_item_ms="),
+            "{settlement}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn startup_checkpoint_settlement_multi_checkpoint_tracks_cumulative_slowest_and_separates_counts(
+    ) -> Result<()> {
+        let (_home, host) = host()?;
+        let default_agent = host.config().default_agent_id.clone();
+        let _first = seed_started_dispatch_for_agent(&host, &default_agent, "one")?;
+        let _second = seed_started_dispatch_for_agent(&host, "checkpoint-peer-02", "two")?;
+
+        let clock = crate::startup::ManualStartupClock::new();
+        let listener_clock = clock.clone();
+        let select_seq = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let finish_seq = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let select_seq_l = select_seq.clone();
+        let finish_seq_l = finish_seq.clone();
+        let obs = crate::startup::StartupObservation::with_id("startup-multi-ckpt".into())
+            .with_clock(clock)
+            .with_phase_listener(Arc::new(move |phase, state| match (phase, state) {
+                ("startup_checkpoint_settlement", "started") => listener_clock.advance_ms(2),
+                ("startup_checkpoint_discovery", "started") => listener_clock.advance_ms(4),
+                ("startup_checkpoint_select", "item") => {
+                    let idx = select_seq_l.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    listener_clock.advance_ms(if idx == 0 { 3 } else { 9 });
+                }
+                ("startup_checkpoint_finish", "item") => {
+                    let idx = finish_seq_l.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    listener_clock.advance_ms(if idx == 0 { 11 } else { 27 });
+                }
+                ("startup_checkpoint_final_read", "started") => listener_clock.advance_ms(6),
+                ("startup_recovery_tx", "started") => listener_clock.advance_ms(5),
+                _ => {}
+            }));
+
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer_buf = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || CaptureLogWriter(writer_buf.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (report, summary) = host
+            .durable_reconcile_for_fixture_with_observation(obs)
+            .await?;
+        drop(_guard);
+        let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+
+        assert_eq!(report.interrupted_turns, 2);
+        assert_eq!(report.queue_entries_changed, 2);
+        assert_eq!(summary.counters.checkpoints, 2);
+        assert_eq!(summary.counters.settled, 2);
+        assert_eq!(summary.counters.skipped, 0);
+        assert_eq!(summary.counters.failed, 0);
+        assert_eq!(summary.counters.queue_entries_changed, 2);
+        assert_eq!(summary.counters.batches, 4);
+        assert_eq!(summary.counters.write_tx_count, 4);
+        assert_eq!(summary.counters.max_write_tx_ms, 27);
+        assert_eq!(summary.counters.max_item_ms, Some(27));
+        // durable_reconcile attributes direct children once: recovery_tx(5) + settlement(62) = 67.
+        assert_eq!(summary.elapsed_ms, 67);
+        assert_eq!(summary.attributed_ms, 67);
+
+        // Select and finish must each emit once (stage-aggregated, never per-agent).
+        let select_lines: Vec<_> = logs
+            .lines()
+            .filter(|l| {
+                l.contains("phase=\"startup_checkpoint_select\"")
+                    && l.contains("state=\"counters\"")
+            })
+            .collect();
+        assert_eq!(select_lines.len(), 1, "{logs}");
+        assert!(
+            select_lines[0].contains("elapsed_ms=12")
+                && select_lines[0].contains("max_item_ms=9")
+                && select_lines[0].contains("skipped=0")
+                && select_lines[0].contains("failed=0"),
+            "{}",
+            select_lines[0]
+        );
+
+        let finish_lines: Vec<_> = logs
+            .lines()
+            .filter(|l| {
+                l.contains("phase=\"startup_checkpoint_finish\"")
+                    && l.contains("state=\"counters\"")
+            })
+            .collect();
+        assert_eq!(finish_lines.len(), 1, "{logs}");
+        assert!(
+            finish_lines[0].contains("elapsed_ms=38")
+                && finish_lines[0].contains("max_item_ms=27")
+                && finish_lines[0].contains("settled=2")
+                && finish_lines[0].contains("checkpoints=2")
+                && finish_lines[0].contains("failed=0"),
+            "{}",
+            finish_lines[0]
+        );
+
+        let settlement = find_startup_line(&logs, "startup_checkpoint_settlement", "counters")
+            .expect("settlement counters");
+        assert!(
+            settlement.contains("elapsed_ms=62")
+                && settlement.contains("attributed_ms=60")
+                && settlement.contains("unattributed_ms=2")
+                && settlement.contains("candidates=2")
+                && settlement.contains("settled=2")
+                && settlement.contains("checkpoints=2"),
+            "{settlement}"
+        );
+
+        // Never leak identities, turn IDs, or message bodies on holon::startup lines.
+        for line in logs.lines().filter(|l| l.contains("holon::startup")) {
+            assert!(
+                !line.contains("agent_id=")
+                    && !line.contains("checkpoint-peer-02")
+                    && !line.contains("secret-body-")
+                    && !line.contains("host-startup-turn-"),
+                "startup log leaked sensitive/high-cardinality field: {line}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn startup_checkpoint_settlement_failures_locate_step_without_misrecording_success(
+    ) -> Result<()> {
+        // Case 1: second checkpoint fails during select after first checkpoint settles.
+        {
+            let (_home, host) = host()?;
+            let default_agent = host.config().default_agent_id.clone();
+            let _first = seed_started_dispatch_for_agent(&host, &default_agent, "ok-first")?;
+            let second = seed_started_dispatch_for_agent(&host, "zz-fail-select", "bad-second")?;
+            // Corrupt turn_index in the checkpoint inventory so select_startup_checkpoint fails.
+            host.runtime_db().connection()?.execute(
+                "UPDATE dispatch_memory_checkpoints SET turn_index = 999 WHERE agent_id = ?1 AND turn_id = ?2",
+                params![second.scope().agent_id, second.key().actual_dispatch_turn_id],
+            )?;
+
+            let clock = crate::startup::ManualStartupClock::new();
+            let listener_clock = clock.clone();
+            let obs = crate::startup::StartupObservation::with_id("startup-fail-select".into())
+                .with_clock(clock)
+                .with_phase_listener(Arc::new(move |phase, state| {
+                    if state == "item" && phase == "startup_checkpoint_select" {
+                        listener_clock.advance_ms(4);
+                    } else if state == "item" && phase == "startup_checkpoint_finish" {
+                        listener_clock.advance_ms(7);
+                    }
+                }));
+
+            let buffer = Arc::new(Mutex::new(Vec::new()));
+            let writer_buf = buffer.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || CaptureLogWriter(writer_buf.clone()))
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let res = host
+                .durable_reconcile_for_fixture_with_observation(obs)
+                .await;
+            drop(_guard);
+            let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+            assert!(res.is_err(), "corrupted checkpoint must fail select");
+
+            let select_finished = find_startup_line(&logs, "startup_checkpoint_select", "finished")
+                .expect("select finished");
+            assert!(
+                select_finished.contains("outcome=\"error\"")
+                    && select_finished.contains("error_class=\"startup_checkpoint_select\""),
+                "{select_finished}"
+            );
+            let select_counters = find_startup_line(&logs, "startup_checkpoint_select", "counters")
+                .expect("select counters");
+            assert!(
+                select_counters.contains("failed=1") && select_counters.contains("max_item_ms=4"),
+                "{select_counters}"
+            );
+            // First item settled cleanly before second item failed; failed item is never counted as settled.
+            let settlement_counters =
+                find_startup_line(&logs, "startup_checkpoint_settlement", "counters")
+                    .expect("settlement counters");
+            assert!(
+                settlement_counters.contains("candidates=2")
+                    && settlement_counters.contains("failed=1")
+                    && !settlement_counters.contains("settled=2"),
+                "{settlement_counters}"
+            );
+            assert!(
+                find_startup_line(&logs, "startup_checkpoint_final_read", "started").is_none(),
+                "final_read must stay unexecuted after select failure:\n{logs}"
+            );
+            let settlement_finished =
+                find_startup_line(&logs, "startup_checkpoint_settlement", "finished")
+                    .expect("settlement finished");
+            assert!(
+                settlement_finished.contains("outcome=\"error\""),
+                "{settlement_finished}"
+            );
+        }
+
+        // Case 2: discovery fails on an orphan retired handoff; select/finish/final_read stay unexecuted.
+        {
+            let (_home, host) = host()?;
+            let binding = seed_started_dispatch(&host)?;
+            let digest = "0".repeat(64);
+            host.runtime_db().connection()?.execute(
+                "INSERT INTO dispatch_memory_retired_handoffs(
+                    agent_id, identity_incarnation, turn_id, source_message_id, turn_index,
+                    seed_digest, checkpoint_digest, control_command_id, control_digest,
+                    run_id, runtime_lease_id, record_digest, payload_json
+                 ) VALUES (?1, ?2, 'orphan-retired-turn', 'orphan-source', 1, ?3, ?3, 'cmd-orphan', ?3, 'run-orphan', 'lease-orphan', ?3, '{\"physical_stop\":{\"owner_epoch\":1}}')",
+                params![
+                    binding.scope().agent_id,
+                    binding.scope().identity_incarnation,
+                    digest
+                ],
+            )?;
+            let obs = crate::startup::StartupObservation::with_id("startup-fail-disc".into())
+                .with_clock(crate::startup::ManualStartupClock::new());
+            let buffer = Arc::new(Mutex::new(Vec::new()));
+            let writer_buf = buffer.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || CaptureLogWriter(writer_buf.clone()))
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let res = host
+                .durable_reconcile_for_fixture_with_observation(obs)
+                .await;
+            drop(_guard);
+            let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+            assert!(res.is_err(), "orphan retired handoff must fail discovery");
+
+            let discovery_finished =
+                find_startup_line(&logs, "startup_checkpoint_discovery", "finished")
+                    .expect("discovery finished");
+            assert!(
+                discovery_finished.contains("outcome=\"error\"")
+                    && discovery_finished.contains("error_class=\"startup_checkpoint_discovery\""),
+                "{discovery_finished}"
+            );
+            assert!(
+                find_startup_line(&logs, "startup_checkpoint_select", "finished").is_none()
+                    && find_startup_line(&logs, "startup_checkpoint_finish", "finished").is_none()
+                    && find_startup_line(&logs, "startup_checkpoint_final_read", "started").is_none(),
+                "downstream settlement stages must stay unexecuted after discovery failure:\n{logs}"
+            );
+        }
+
+        // Case 3: finish fails on second checkpoint after first checkpoint settles.
+        {
+            let (_home, host) = host()?;
+            let default_agent = host.config().default_agent_id.clone();
+            let _first = seed_started_dispatch_for_agent(&host, &default_agent, "finish-ok")?;
+            let second = seed_started_dispatch_for_agent(&host, "zz-fail-finish", "finish-bad")?;
+            host.runtime_db().connection()?.execute_batch(&format!(
+                "CREATE TRIGGER fail_second_checkpoint_finish
+                 BEFORE UPDATE ON dispatch_memory_checkpoints
+                 WHEN NEW.agent_id = '{}' AND NEW.state = 'done'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected checkpoint finish failure');
+                 END;",
+                second.scope().agent_id
+            ))?;
+
+            let clock = crate::startup::ManualStartupClock::new();
+            let listener_clock = clock.clone();
+            let finish_seq = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let finish_seq_l = finish_seq.clone();
+            let obs = crate::startup::StartupObservation::with_id("startup-fail-finish".into())
+                .with_clock(clock)
+                .with_phase_listener(Arc::new(move |phase, state| {
+                    if state == "item" && phase == "startup_checkpoint_select" {
+                        listener_clock.advance_ms(2);
+                    } else if state == "item" && phase == "startup_checkpoint_finish" {
+                        let idx = finish_seq_l.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        listener_clock.advance_ms(if idx == 0 { 5 } else { 13 });
+                    }
+                }));
+
+            let buffer = Arc::new(Mutex::new(Vec::new()));
+            let writer_buf = buffer.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || CaptureLogWriter(writer_buf.clone()))
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let res = host
+                .durable_reconcile_for_fixture_with_observation(obs)
+                .await;
+            drop(_guard);
+            let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+            assert!(res.is_err(), "trigger must fail second checkpoint finish");
+
+            let select_finished = find_startup_line(&logs, "startup_checkpoint_select", "finished")
+                .expect("select finished");
+            assert!(
+                select_finished.contains("outcome=\"ok\""),
+                "{select_finished}"
+            );
+
+            let finish_finished = find_startup_line(&logs, "startup_checkpoint_finish", "finished")
+                .expect("finish finished");
+            assert!(
+                finish_finished.contains("outcome=\"error\"")
+                    && finish_finished.contains("error_class=\"startup_checkpoint_finish\"")
+                    && finish_finished.contains("elapsed_ms=18"),
+                "{finish_finished}"
+            );
+            let finish_counters = find_startup_line(&logs, "startup_checkpoint_finish", "counters")
+                .expect("finish counters");
+            assert!(
+                finish_counters.contains("settled=1")
+                    && finish_counters.contains("checkpoints=1")
+                    && finish_counters.contains("failed=1")
+                    && finish_counters.contains("max_item_ms=13"),
+                "{finish_counters}"
+            );
+            assert!(
+                find_startup_line(&logs, "startup_checkpoint_final_read", "started").is_none(),
+                "final_read must stay unexecuted after finish failure:\n{logs}"
+            );
+        }
         Ok(())
     }
 }

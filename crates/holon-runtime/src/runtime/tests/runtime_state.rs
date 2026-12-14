@@ -1350,6 +1350,19 @@ async fn startup_durable_reconcile_counters_stay_bounded_by_selected_recovery_su
         baseline_summary.counters.write_tx_count, scaled_summary.counters.write_tx_count,
         "unrelated history must not add write transactions"
     );
+    assert_eq!(
+        baseline_summary.counters.checkpoints, scaled_summary.counters.checkpoints,
+        "unrelated history must not add settled checkpoints"
+    );
+    assert_eq!(
+        baseline_summary.counters.settled, scaled_summary.counters.settled,
+        "unrelated history must not add settled items"
+    );
+    assert_eq!(
+        baseline_summary.counters.queue_entries_changed,
+        scaled_summary.counters.queue_entries_changed,
+        "unrelated history must not add queue mutations"
+    );
     assert!(baseline_summary.counters.write_tx_count >= 1);
     // Host-speed independent invariants: named subphases must attribute a
     // non-empty durable scope and never exceed the measured wall clock.
