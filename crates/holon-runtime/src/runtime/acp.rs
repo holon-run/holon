@@ -1300,6 +1300,7 @@ pub(crate) struct AcpTurnMetadata {
     pub(crate) turn_id: String,
     pub(crate) turn_index: u64,
     pub(crate) work_item_id: Option<String>,
+    pub(crate) authority_class: crate::types::AuthorityClass,
 }
 
 impl AcpTurnMetadata {
@@ -1314,6 +1315,7 @@ impl AcpTurnMetadata {
         execution_work_item_id: Option<Option<&str>>,
         current_turn_work_item_id: Option<&str>,
         current_work_item_id: Option<&str>,
+        authority_class: crate::types::AuthorityClass,
     ) -> Result<Self> {
         let turn_id = current_turn_id
             .map(str::trim)
@@ -1334,6 +1336,7 @@ impl AcpTurnMetadata {
             turn_id,
             turn_index,
             work_item_id,
+            authority_class,
         })
     }
 }
@@ -2014,13 +2017,77 @@ const WINDOWS_SYSTEM_ENV: &[&str] = &[
     "PATH",
 ];
 
+/// Non-sensitive Holon identity and control-plane deployment environment
+/// injected into an ACP harness process on top of `ProcessEnvPolicy::Exclusive` (#5267).
+///
+/// All values come strictly from the current agent, current turn authority, and
+/// runtime deployment config — never inherited from host `HOLON_*` variables.
+/// Secrets (`HOLON_CONTROL_TOKEN`, `HOLON_CONTROL_AUTH_MODE`) and per-turn
+/// provenance (`HOLON_CALLER_SOURCE_*`) are never included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AcpControlEnv {
+    agent_id: String,
+    agent_home: PathBuf,
+    authority_class: crate::types::AuthorityClass,
+    external_trigger_url: Option<String>,
+    deployment_env: Vec<(String, String)>,
+}
+
+fn is_holon_env_key(key: &str) -> bool {
+    key.len() >= 6 && key[..6].eq_ignore_ascii_case("HOLON_")
+}
+
+fn is_allowed_acp_deployment_env_key(key: &str) -> bool {
+    matches!(key, "HOLON_HOME" | "HOLON_SOCKET_PATH" | "HOLON_HTTP_ADDR")
+}
+
+impl AcpControlEnv {
+    fn to_env_pairs(&self) -> Result<Vec<(String, String)>> {
+        let authority_class = serde_json::to_string(&self.authority_class)?
+            .trim_matches('"')
+            .to_string();
+        let mut pairs = Vec::with_capacity(7 + self.deployment_env.len());
+        pairs.push(("HOLON_RUNTIME".to_string(), "1".to_string()));
+        for (key, value) in &self.deployment_env {
+            if is_allowed_acp_deployment_env_key(key) {
+                pairs.push((key.clone(), value.clone()));
+            }
+        }
+        pairs.push(("HOLON_AGENT_ID".to_string(), self.agent_id.clone()));
+        pairs.push((
+            "HOLON_AGENT_HOME".to_string(),
+            self.agent_home.to_string_lossy().into_owned(),
+        ));
+        pairs.push((
+            crate::types::HOLON_CALLER_AGENT_ID_ENV.to_string(),
+            self.agent_id.clone(),
+        ));
+        pairs.push((
+            crate::types::HOLON_CALLER_AUTHORITY_CLASS_ENV.to_string(),
+            authority_class,
+        ));
+        if let Some(trigger_url) = self.external_trigger_url.as_ref() {
+            pairs.push((
+                "HOLON_EXTERNAL_TRIGGER_URL".to_string(),
+                trigger_url.clone(),
+            ));
+        }
+        Ok(pairs)
+    }
+}
+
 /// The final environment the harness process is launched with.
 ///
-/// The result replaces the host environment entirely; on Windows it is
-/// amended with the host's base system variables that were not allowlisted.
-fn harness_launch_env(env: Vec<(String, String)>) -> Vec<(String, String)> {
-    #[cfg(windows)]
-    let mut env = env;
+/// The result replaces the host environment entirely; any stray `HOLON_*`
+/// entries from profile overrides are stripped before the runtime injects the
+/// exact non-sensitive control-plane identity for this agent and turn. On
+/// Windows, base system variables required by `CreateProcess` are preserved.
+fn harness_launch_env(
+    mut env: Vec<(String, String)>,
+    control_env: &AcpControlEnv,
+) -> Result<Vec<(String, String)>> {
+    env.retain(|(name, _)| !is_holon_env_key(name));
+    env.extend(control_env.to_env_pairs()?);
     #[cfg(windows)]
     {
         for key in WINDOWS_SYSTEM_ENV {
@@ -2035,7 +2102,7 @@ fn harness_launch_env(env: Vec<(String, String)>) -> Vec<(String, String)> {
             }
         }
     }
-    env
+    Ok(env)
 }
 
 /// Prompt text handed to the harness for one delegated turn.
@@ -2309,15 +2376,17 @@ async fn spawn_harness(
     profile: &ResolvedProfile,
     execution: &EffectiveExecution,
     gate: Arc<AcpPermissionGate>,
+    control_env: &AcpControlEnv,
 ) -> Result<SpawnedHarness> {
-    #[cfg(test)]
-    if let Some(harness) = runtime.test_acp_harness(gate.clone()).await {
-        return Ok(harness);
-    }
     let (request, env) = launch_request(profile, execution)?;
     let launch = profile.spec.build_launch(&request);
     ensure_permission_gate_preserved(&launch, profile)?;
-    let env = harness_launch_env(env);
+    let env = harness_launch_env(env, control_env)?;
+
+    #[cfg(test)]
+    if let Some(harness) = runtime.test_acp_harness(gate.clone(), env.clone()).await {
+        return Ok(harness);
+    }
 
     let system = runtime.system();
     let scope = super::resident_input_evidence::InputEvidenceScope {
@@ -2419,7 +2488,7 @@ impl From<AcpTestHarness> for SpawnedHarness {
 
 #[cfg(test)]
 pub(crate) type AcpTestHarnessFactory =
-    Arc<dyn Fn(Arc<dyn AcpClientHandler>) -> AcpTestHarness + Send + Sync>;
+    Arc<dyn Fn(Arc<dyn AcpClientHandler>, Vec<(String, String)>) -> AcpTestHarness + Send + Sync>;
 
 /// A resident harness process and its bridged ACP client.
 pub(crate) struct AcpResidentSession {
@@ -2447,6 +2516,10 @@ pub(crate) struct AcpResidentSession {
     prompt_capabilities: holon_acp::protocol::PromptCapabilities,
     bound_sandbox: SandboxMode,
     bound_log_file: Option<String>,
+    /// Controlled Holon identity and trigger URL bound into the resident
+    /// process environment; changes to authority class or default trigger URL
+    /// force a rebuild before the next turn.
+    bound_control_env: AcpControlEnv,
     stderr_tail: BoundedStderrTail,
     model_info: holon_acp::SessionInfo,
     accepted_model: Option<String>,
@@ -2734,9 +2807,13 @@ impl super::RuntimeHandle {
         self.inner.config_snapshot.store(Arc::new(snapshot));
     }
 
-    async fn test_acp_harness(&self, gate: Arc<AcpPermissionGate>) -> Option<SpawnedHarness> {
+    async fn test_acp_harness(
+        &self,
+        gate: Arc<AcpPermissionGate>,
+        env: Vec<(String, String)>,
+    ) -> Option<SpawnedHarness> {
         let factory = self.inner.acp_test_harness.lock().await.clone()?;
-        Some(factory(gate as Arc<dyn AcpClientHandler>).into())
+        Some(factory(gate as Arc<dyn AcpClientHandler>, env).into())
     }
 }
 
@@ -2868,12 +2945,39 @@ impl super::RuntimeHandle {
         Ok(())
     }
 
+    /// Resolve the non-sensitive Holon identity and deployment environment for
+    /// one ACP turn using a read-only external-trigger lookup.
+    async fn resolve_acp_control_env(
+        &self,
+        agent_id: &str,
+        authority_class: crate::types::AuthorityClass,
+    ) -> Result<AcpControlEnv> {
+        let (_, trigger) = self.acquire_command_trigger_read(agent_id).await?;
+        let deployment_env = self
+            .inner
+            .config_snapshot
+            .load()
+            .deployment_env
+            .iter()
+            .filter(|(key, _)| is_allowed_acp_deployment_env_key(key))
+            .cloned()
+            .collect();
+        Ok(AcpControlEnv {
+            agent_id: agent_id.to_owned(),
+            agent_home: self.agent_home().to_path_buf(),
+            authority_class,
+            external_trigger_url: trigger.url,
+            deployment_env,
+        })
+    }
+
     async fn acquire_acp_session(
         &self,
         profile: &ResolvedProfile,
         binding: &AcpDriverBinding,
         execution: &EffectiveExecution,
         gate: Arc<AcpPermissionGate>,
+        control_env: &AcpControlEnv,
     ) -> Result<AcpSessionAcquire> {
         let (bound_execution_root, bound_additional_dirs) = execution_binding(execution);
         if let Some(resident) = self.inner.acp_session.lock().await.take() {
@@ -2894,6 +2998,7 @@ impl super::RuntimeHandle {
                 && resident.bound_mode == profile.session_options.mode
                 && resident.bound_sandbox == profile.sandbox
                 && resident.bound_log_file == profile.log_file
+                && resident.bound_control_env == *control_env
                 && acp_resident_is_alive(&resident).await
             {
                 #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -2928,7 +3033,7 @@ impl super::RuntimeHandle {
             self.clear_acp_session_state().await?;
         }
 
-        let spawned = spawn_harness(self, profile, execution, gate.clone()).await?;
+        let spawned = spawn_harness(self, profile, execution, gate.clone(), control_env).await?;
         let SpawnedHarness {
             client,
             process,
@@ -3243,6 +3348,7 @@ impl super::RuntimeHandle {
         let prompt_capabilities = handshake.agent_capabilities.prompt_capabilities.clone();
         let bound_sandbox = profile.sandbox;
         let bound_log_file = profile.log_file.clone();
+        let bound_control_env = control_env.clone();
         Ok(AcpSessionAcquire {
             session: AcpResidentSession {
                 client,
@@ -3263,6 +3369,7 @@ impl super::RuntimeHandle {
                 prompt_capabilities,
                 bound_sandbox,
                 bound_log_file,
+                bound_control_env,
                 stderr_tail,
                 model_info: session,
                 accepted_model: None,
@@ -3500,8 +3607,11 @@ impl super::RuntimeHandle {
             interaction,
         ));
         let previous_state = self.agent_state().await?;
+        let control_env = self
+            .resolve_acp_control_env(agent_id, turn.authority_class)
+            .await?;
         let acquired = self
-            .acquire_acp_session(&profile, binding, execution, gate)
+            .acquire_acp_session(&profile, binding, execution, gate, &control_env)
             .await?;
         let AcpSessionAcquire {
             mut session,
@@ -4167,6 +4277,7 @@ mod acp_driver_tests {
         new_session_system_prompts: Vec<Option<String>>,
         resumed_sessions: Vec<String>,
         session_meta: Vec<(String, Value)>,
+        spawn_envs: Vec<std::collections::BTreeMap<String, String>>,
     }
 
     /// What the mock peer observed across every connection it served.
@@ -4206,6 +4317,10 @@ mod acp_driver_tests {
 
         fn resumed_sessions(&self) -> Vec<String> {
             self.state.lock().unwrap().resumed_sessions.clone()
+        }
+
+        fn spawn_envs(&self) -> Vec<std::collections::BTreeMap<String, String>> {
+            self.state.lock().unwrap().spawn_envs.clone()
         }
 
         fn session_meta(&self) -> Vec<(String, Value)> {
@@ -4369,7 +4484,13 @@ mod acp_driver_tests {
         let config = Arc::new(config);
         let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         runtime
-            .install_acp_test_harness(Arc::new(move |handler| {
+            .install_acp_test_harness(Arc::new(move |handler, env| {
+                factory_log
+                    .state
+                    .lock()
+                    .unwrap()
+                    .spawn_envs
+                    .push(env.into_iter().collect());
                 let (client_io, server_io) = tokio::io::duplex(64 * 1024);
                 tokio::spawn(run_test_peer(
                     server_io,
@@ -4977,7 +5098,15 @@ mod acp_driver_tests {
     #[tokio::test]
     async fn acp_live_progress_falls_back_to_tool_name_and_bounds_large_payloads() {
         let (_home, _workspace, runtime) = acp_continuity_runtime();
-        let turn = AcpTurnMetadata::resolve(Some("turn-acp-tools"), 1, None, None, None).unwrap();
+        let turn = AcpTurnMetadata::resolve(
+            Some("turn-acp-tools"),
+            1,
+            None,
+            None,
+            None,
+            crate::types::AuthorityClass::OperatorInstruction,
+        )
+        .unwrap();
         let mut live = AcpLiveProgress::new("default", "sess-tools", &turn);
 
         // 1. Missing title with explicit payload toolName falls back to toolName,
@@ -5072,11 +5201,28 @@ mod acp_driver_tests {
     }
 
     async fn turn(runtime: &RuntimeHandle, execution: &EffectiveExecution, prompt: &str) -> String {
-        let turn = AcpTurnMetadata::resolve(Some("turn-acp-test"), 0, None, None, None)
-            .expect("turn metadata");
+        turn_with_authority(
+            runtime,
+            execution,
+            prompt,
+            crate::types::AuthorityClass::OperatorInstruction,
+        )
+        .await
+    }
+
+    async fn turn_with_authority(
+        runtime: &RuntimeHandle,
+        execution: &EffectiveExecution,
+        prompt: &str,
+        authority_class: crate::types::AuthorityClass,
+    ) -> String {
+        let agent_id = runtime.agent_id().await.expect("agent id");
+        let turn =
+            AcpTurnMetadata::resolve(Some("turn-acp-test"), 0, None, None, None, authority_class)
+                .expect("turn metadata");
         runtime
             .run_acp_turn(
-                "default",
+                &agent_id,
                 prompt,
                 &[],
                 execution,
@@ -5125,10 +5271,15 @@ mod acp_driver_tests {
         "HOLON_AGENT_HOME",
         "HOLON_CALLER_AGENT_ID",
         "HOLON_CALLER_SOURCE_TURN_ID",
+        "HOLON_CALLER_SOURCE_TASK_ID",
+        "HOLON_CALLER_SOURCE_WORK_ITEM_ID",
+        "HOLON_CALLER_SOURCE_ACTIVATION_ID",
         "HOLON_CALLER_AUTHORITY_CLASS",
         "HOLON_CONTROL_TOKEN",
         "HOLON_CONTROL_AUTH_MODE",
         "HOLON_EXTERNAL_TRIGGER_URL",
+        "HOLON_EXTERNAL_TRIGGER_SCOPE",
+        "HOLON_EXTERNAL_TRIGGER_DELIVERY_MODE",
         "HOLON_RUNTIME",
         "NON_ALLOWLIST_MARKER",
     ];
@@ -5168,7 +5319,17 @@ mod acp_driver_tests {
 
     #[tokio::test]
     async fn spawn_harness_runs_with_exclusive_allowlisted_environment() {
-        let (_home, _workspace, runtime) = acp_continuity_runtime();
+        let (home, workspace) = (tempdir().unwrap(), tempdir().unwrap());
+        let runtime = RuntimeHandle::new(
+            "agent-a",
+            home.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            Arc::new(StubProvider::new("done")),
+            "default".into(),
+            ContextConfig::default(),
+        )
+        .unwrap();
         let dir = tempdir().unwrap();
         let exec = execution(dir.path(), true);
 
@@ -5193,6 +5354,13 @@ mod acp_driver_tests {
             "MOCK_HARNESS_ENV_OUT".to_string(),
             env_out.to_string_lossy().into_owned(),
         );
+        // Even a profile-level HOLON_* override must not leak forbidden secrets
+        // or spoof caller identity.
+        profile_env.insert(
+            "HOLON_CONTROL_TOKEN".to_string(),
+            "profile-sneak".to_string(),
+        );
+        profile_env.insert("HOLON_AGENT_ID".to_string(), "spoofed-agent".to_string());
         overrides.env = Some(profile_env);
         let mut config = crate::config::AcpConfigFile::default();
         config
@@ -5203,7 +5371,11 @@ mod acp_driver_tests {
 
         let profile = resolve_profile(&config, &antigravity_binding(), &exec).expect("profile");
         let gate = Arc::new(unattended_gate(&exec));
-        let spawned = spawn_harness(&runtime, &profile, &exec, gate)
+        let control_env = runtime
+            .resolve_acp_control_env("agent-a", crate::types::AuthorityClass::OperatorInstruction)
+            .await
+            .expect("resolve control env without trigger");
+        let spawned = spawn_harness(&runtime, &profile, &exec, gate.clone(), &control_env)
             .await
             .expect("spawned harness");
 
@@ -5217,32 +5389,250 @@ mod acp_driver_tests {
         }
         let _ = spawned.process.lock().await.wait().await;
 
-        let dump = std::fs::read_to_string(&env_out).expect("harness env dump");
-        let seen: std::collections::BTreeMap<String, String> = dump
-            .lines()
-            .filter_map(|line| line.split_once('='))
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect();
+        let parse_dump = |path: &std::path::Path| -> std::collections::BTreeMap<String, String> {
+            std::fs::read_to_string(path)
+                .expect("harness env dump")
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect()
+        };
+        let seen = parse_dump(&env_out);
 
-        for key in seen.keys() {
+        assert_eq!(seen.get("HOLON_RUNTIME").map(String::as_str), Some("1"));
+        assert_eq!(
+            seen.get("HOLON_HOME").map(String::as_str),
+            Some(home.path().to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            seen.get("HOLON_AGENT_ID").map(String::as_str),
+            Some("agent-a")
+        );
+        assert_eq!(
+            seen.get("HOLON_AGENT_HOME").map(String::as_str),
+            Some(runtime.agent_home().to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            seen.get("HOLON_CALLER_AGENT_ID").map(String::as_str),
+            Some("agent-a")
+        );
+        assert_eq!(
+            seen.get("HOLON_CALLER_AUTHORITY_CLASS").map(String::as_str),
+            Some("operator_instruction")
+        );
+        assert!(
+            !seen.contains_key("HOLON_EXTERNAL_TRIGGER_URL"),
+            "missing default trigger must not inject HOLON_EXTERNAL_TRIGGER_URL: {seen:?}"
+        );
+        assert!(
+            runtime.latest_external_triggers().await.unwrap().is_empty(),
+            "spawn_harness must not implicitly create an external trigger"
+        );
+        for forbidden in [
+            "HOLON_CONTROL_TOKEN",
+            "HOLON_CONTROL_AUTH_MODE",
+            "HOLON_EXTERNAL_TRIGGER_SCOPE",
+            "HOLON_EXTERNAL_TRIGGER_DELIVERY_MODE",
+            "HOLON_CALLER_SOURCE_TURN_ID",
+            "HOLON_CALLER_SOURCE_TASK_ID",
+            "HOLON_CALLER_SOURCE_WORK_ITEM_ID",
+            "HOLON_CALLER_SOURCE_ACTIVATION_ID",
+            "NON_ALLOWLIST_MARKER",
+        ] {
             assert!(
-                !key.starts_with("HOLON_"),
-                "harness environment leaked `{key}`: {seen:?}"
+                !seen.contains_key(forbidden),
+                "forbidden host/profile key `{forbidden}` leaked: {seen:?}"
+            );
+        }
+        for (key, value) in &seen {
+            assert_ne!(
+                value, "host-polluted",
+                "host pollution value leaked under `{key}`: {seen:?}"
             );
         }
         assert!(
             seen.contains_key("PATH"),
             "allowlisted PATH missing from harness environment: {seen:?}"
         );
-        assert!(
-            !seen.contains_key("NON_ALLOWLIST_MARKER"),
-            "non-allowlisted host variable leaked: {seen:?}"
-        );
         assert_eq!(
             seen.get("MOCK_HARNESS_ENV_OUT").map(String::as_str),
             Some(env_out.to_string_lossy().as_ref()),
             "profile env override missing: {seen:?}"
         );
+
+        // Once the agent has an active default external trigger, spawn_harness
+        // injects its exact URL without leaking scope or delivery-mode keys.
+        let trigger = runtime
+            .default_external_trigger(crate::types::CallbackDeliveryMode::WakeHint)
+            .await
+            .expect("create default trigger");
+        std::fs::remove_file(&env_out).unwrap();
+        let control_env_with_trigger = runtime
+            .resolve_acp_control_env("agent-a", crate::types::AuthorityClass::IntegrationSignal)
+            .await
+            .expect("resolve control env with trigger");
+        let spawned = spawn_harness(&runtime, &profile, &exec, gate, &control_env_with_trigger)
+            .await
+            .expect("spawned harness with trigger");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !env_out.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "mock harness never dumped its second environment"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = spawned.process.lock().await.wait().await;
+        let seen_with_trigger = parse_dump(&env_out);
+        assert_eq!(
+            seen_with_trigger
+                .get("HOLON_EXTERNAL_TRIGGER_URL")
+                .map(String::as_str),
+            Some(trigger.trigger_url.as_str())
+        );
+        assert_eq!(
+            seen_with_trigger
+                .get("HOLON_CALLER_AUTHORITY_CLASS")
+                .map(String::as_str),
+            Some("integration_signal")
+        );
+        assert!(!seen_with_trigger.contains_key("HOLON_EXTERNAL_TRIGGER_SCOPE"));
+        assert!(!seen_with_trigger.contains_key("HOLON_EXTERNAL_TRIGGER_DELIVERY_MODE"));
+        assert!(!seen_with_trigger.contains_key("HOLON_CONTROL_TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn resident_session_rebuilds_when_authority_class_or_default_trigger_changes() {
+        let (home, workspace) = (tempdir().unwrap(), tempdir().unwrap());
+        let runtime = RuntimeHandle::new(
+            "agent-a",
+            home.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            Arc::new(StubProvider::new("done")),
+            "default".into(),
+            ContextConfig::default(),
+        )
+        .unwrap();
+        let peer = install_test_peer(
+            &runtime,
+            TestPeerConfig {
+                supports_resume: true,
+                supports_load: false,
+                resume_missing: false,
+                prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
+            },
+        )
+        .await;
+        let root = tempdir().unwrap();
+        let exec = execution(root.path(), true);
+
+        // Turns 1 & 2 share identical authority_class and absent trigger -> reuse resident.
+        turn_with_authority(
+            &runtime,
+            &exec,
+            "turn-1",
+            crate::types::AuthorityClass::OperatorInstruction,
+        )
+        .await;
+        turn_with_authority(
+            &runtime,
+            &exec,
+            "turn-2",
+            crate::types::AuthorityClass::OperatorInstruction,
+        )
+        .await;
+        assert_eq!(peer.handshakes(), 1);
+        let envs = peer.spawn_envs();
+        assert_eq!(envs.len(), 1);
+        assert_eq!(
+            envs[0]
+                .get("HOLON_CALLER_AUTHORITY_CLASS")
+                .map(String::as_str),
+            Some("operator_instruction")
+        );
+        assert!(!envs[0].contains_key("HOLON_EXTERNAL_TRIGGER_URL"));
+
+        // Turn 3 drops authority to ExternalEvidence -> rebuild resident and resume session.
+        turn_with_authority(
+            &runtime,
+            &exec,
+            "turn-3",
+            crate::types::AuthorityClass::ExternalEvidence,
+        )
+        .await;
+        assert_eq!(peer.handshakes(), 2);
+        assert_eq!(peer.method_count("session/resume"), 1);
+        let envs = peer.spawn_envs();
+        assert_eq!(
+            envs[1]
+                .get("HOLON_CALLER_AUTHORITY_CLASS")
+                .map(String::as_str),
+            Some("external_evidence")
+        );
+
+        // Creating a default external trigger -> rebuild resident with the new URL.
+        let trigger_1 = runtime
+            .default_external_trigger(crate::types::CallbackDeliveryMode::WakeHint)
+            .await
+            .expect("create default trigger");
+        turn_with_authority(
+            &runtime,
+            &exec,
+            "turn-4",
+            crate::types::AuthorityClass::ExternalEvidence,
+        )
+        .await;
+        assert_eq!(peer.handshakes(), 3);
+        assert_eq!(peer.method_count("session/resume"), 2);
+        let envs = peer.spawn_envs();
+        assert_eq!(
+            envs[2]
+                .get("HOLON_EXTERNAL_TRIGGER_URL")
+                .map(String::as_str),
+            Some(trigger_1.trigger_url.as_str())
+        );
+
+        // Rotating the default external trigger -> rebuild resident with the rotated URL.
+        let trigger_2 = runtime
+            .reset_external_trigger()
+            .await
+            .expect("rotate default trigger");
+        assert_ne!(trigger_1.trigger_url, trigger_2.trigger_url);
+        turn_with_authority(
+            &runtime,
+            &exec,
+            "turn-5",
+            crate::types::AuthorityClass::ExternalEvidence,
+        )
+        .await;
+        assert_eq!(peer.handshakes(), 4);
+        assert_eq!(peer.method_count("session/resume"), 3);
+        let envs = peer.spawn_envs();
+        assert_eq!(
+            envs[3]
+                .get("HOLON_EXTERNAL_TRIGGER_URL")
+                .map(String::as_str),
+            Some(trigger_2.trigger_url.as_str())
+        );
+
+        // Revoking the default external trigger -> rebuild resident and remove the URL.
+        runtime
+            .revoke_external_trigger(&trigger_2.external_trigger_id)
+            .await
+            .expect("revoke default trigger");
+        turn_with_authority(
+            &runtime,
+            &exec,
+            "turn-6",
+            crate::types::AuthorityClass::ExternalEvidence,
+        )
+        .await;
+        assert_eq!(peer.handshakes(), 5);
+        assert_eq!(peer.method_count("session/resume"), 4);
+        let envs = peer.spawn_envs();
+        assert!(!envs[4].contains_key("HOLON_EXTERNAL_TRIGGER_URL"));
     }
 
     #[test]
@@ -5450,8 +5840,15 @@ mod acp_driver_tests {
         .await;
         let root = tempdir().unwrap();
         let exec = execution(root.path(), true);
-        let turn_metadata = AcpTurnMetadata::resolve(Some("turn-acp-test"), 0, None, None, None)
-            .expect("turn metadata");
+        let turn_metadata = AcpTurnMetadata::resolve(
+            Some("turn-acp-test"),
+            0,
+            None,
+            None,
+            None,
+            crate::types::AuthorityClass::OperatorInstruction,
+        )
+        .expect("turn metadata");
 
         let outcome = runtime
             .run_acp_turn(
@@ -6382,8 +6779,15 @@ mod acp_driver_tests {
     }
 
     fn acp_turn_metadata() -> AcpTurnMetadata {
-        AcpTurnMetadata::resolve(Some("turn-acp"), 3, Some(Some("work-item-acp")), None, None)
-            .expect("turn metadata")
+        AcpTurnMetadata::resolve(
+            Some("turn-acp"),
+            3,
+            Some(Some("work-item-acp")),
+            None,
+            None,
+            crate::types::AuthorityClass::OperatorInstruction,
+        )
+        .expect("turn metadata")
     }
 
     #[test]
@@ -6419,8 +6823,15 @@ mod acp_driver_tests {
     #[test]
     fn acp_turn_metadata_requires_an_assigned_turn_id() {
         for missing in [None, Some(""), Some("   ")] {
-            let error = AcpTurnMetadata::resolve(missing, 0, None, None, None)
-                .expect_err("an unassigned ACP turn must fail fast");
+            let error = AcpTurnMetadata::resolve(
+                missing,
+                0,
+                None,
+                None,
+                None,
+                crate::types::AuthorityClass::OperatorInstruction,
+            )
+            .expect_err("an unassigned ACP turn must fail fast");
             assert!(
                 error.to_string().contains("current_turn_id"),
                 "unexpected error: {error}"
@@ -6431,9 +6842,16 @@ mod acp_driver_tests {
     #[test]
     fn acp_turn_metadata_work_item_precedence_matches_turn_record() {
         let resolve = |execution, turn, agent| {
-            AcpTurnMetadata::resolve(Some("turn-acp"), 1, execution, turn, agent)
-                .expect("turn metadata")
-                .work_item_id
+            AcpTurnMetadata::resolve(
+                Some("turn-acp"),
+                1,
+                execution,
+                turn,
+                agent,
+                crate::types::AuthorityClass::OperatorInstruction,
+            )
+            .expect("turn metadata")
+            .work_item_id
         };
         assert_eq!(
             resolve(Some(Some("execution")), Some("turn"), Some("agent")).as_deref(),

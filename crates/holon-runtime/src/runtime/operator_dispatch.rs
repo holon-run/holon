@@ -596,6 +596,7 @@ impl RuntimeHandle {
                 .map(|binding| binding.work_item_id.as_deref()),
             state.current_turn_work_item_id.as_deref(),
             state.current_work_item_id.as_deref(),
+            message.authority_class,
         )?;
         let abort = self.current_run_abort_token().await;
         let cancel = abort
