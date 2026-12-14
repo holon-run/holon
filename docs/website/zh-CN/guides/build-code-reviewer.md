@@ -24,7 +24,7 @@ order: 88
 `code-reviewer` 模板预置了审阅职责契约（`AGENTS.md`）以及所需的全部技能：
 - `code-review` 与 `github-review`：按证据分级问题、过滤已解决评论、避免在同一轮同时发送顶层评论与 Review 造成重复通知；
 - `ghx` 与 `sview`：读取 GitHub PR 上下文与本地源码结构；
-- `agentinbox` 与 `uxc`：接入仓库 PR 与 CI 事件订阅。
+- [`github-pr-inbox`](https://github.com/holon-run/holon/blob/main/skills/github-pr-inbox/SKILL.md)：使用 Holon 内置 Inbox 与已绑定的 GitHub MCP connector 跟进单条 PR（PR 动态、CI 结果收敛、按条 ACK 与订阅清理）。
 
 #### 推荐方式：在 Web GUI 中创建
 
@@ -42,7 +42,7 @@ order: 88
 
 ### 2. 在对话中让 Agent 关联代码仓库并记录权限边界
 
-`code-reviewer` 模板内置了权限确认协议（`Permission Confirmation Protocol`）：在开始持续审阅前，Agent 需要明确知道自己能否批准 PR、能否直接合并、是否订阅事件，以及是否允许代作者改代码。
+`code-reviewer` 模板内置了权限确认协议（`Permission Confirmation Protocol`）：在开始持续审阅前，Agent 需要明确知道自己能否批准 PR、能否直接合并、是否通过内置 Inbox 订阅 PR 事件，以及是否允许代作者改代码。
 
 你不需要手动去编辑它的 `AGENTS.md`，也不需要先用命令行挂载目录。直接在对话框中把仓库地址（或本地路径）和团队规则发给它：
 
@@ -63,7 +63,7 @@ order: 88
 
 ### 3. 先发一条已有 PR 试跑单次审阅
 
-在开启全自动仓库监听前，建议先拿一条熟悉的 PR 让它试跑一次，确认本地测试环境与审阅口径符合预期。直接在对话框中发送：
+在开启持续 PR 跟进前，建议先拿一条熟悉的 PR 让它试跑一次，确认本地测试环境与审阅口径符合预期。直接在对话框中发送：
 
 ```text
 先审阅一下 https://github.com/owner/repo/pull/123 ，按刚确认的规则在本地核对相关代码和测试，只发布一次结构化审阅结论，不要重复刷屏。
@@ -82,41 +82,42 @@ order: 88
 下一步：等待 <作者修复 / 当前 head 的 CI / 维护者决定>
 ```
 
-### 4. 让 Agent 配置仓库与 PR 事件自动跟进
+### 4. 让 Agent 通过内置 Inbox 跟进该 PR
 
-单次审阅验证通过后，就可以让它接通事件源，实现“新 PR 自动接手 + 同一条 PR 持续跟进修订与 CI”。
+单次审阅验证通过后，就可以让它继续跟进这条 PR 的动态。
 
 同样无需自己拼写订阅命令，直接在对话里告诉它：
 
 ```text
-请按你自带的 agentinbox Skill，接通 <owner/repo> 的新 PR 自动发现订阅，以及每条在审 PR 的新提交、CI 和评论跟进。如果缺少工具或需要我完成认证，请直接告诉我怎么操作。
+请用你的 github-pr-inbox skill 跟进 https://github.com/owner/repo/pull/123 的 PR 动态与 CI 收敛结果，直到它合并或关闭。先检查已有的 connector 与订阅；如果缺少 GitHub MCP connector 绑定或凭证，请直接告诉我。
 ```
 
 **Agent 会自动完成的事**：
-- 按照自带的 `agentinbox` 与 `uxc` 技能，检查本机服务、仓库访问权限和自己的唤醒回调目标；
-- 如果本机尚未安装或登录相关工具，它会一步步提示你完成认证（切勿把 Token 直接贴进对话框）；接入细节也可参考 [AgentInbox 接入指南](https://agentinbox.holon.run/guides/onboarding-with-agent-skill)；
-- 自动建立两层订阅机制：
-  - **仓库级长期订阅**：发现新打开的 PR，自动为其创建 WorkItem 并开始首次审阅；
-  - **单条 PR 动态订阅**：在审阅未结束前，监听该 PR 的新 push、CI 状态变化与审阅回复；当 PR 合并或关闭后，自动完成对应的 WorkItem 并清理该 PR 的订阅。
+- 用 `holon connector list` 与 `holon inbox sub list` 检查已绑定的 connector 和现有订阅，复用健康的匹配项而不是重复创建；
+- 确认已绑定具备 poll 交付和仓库访问权限的 GitHub MCP connector（仅有 `gh` 认证不够）。如果 connector、事件授权或凭证缺失，它会报告缺口，而不是扩大访问或退回仓库级 feed；配置方式见[连接 MCP 事件源与工具](./connect-mcp-event-sources.md)；
+- 只补缺失的单 PR 订阅：
+  - `github.pr.activity`（`poll` 交付、`coalesced` 策略、60 秒静默窗口、180 秒最大等待、终态 retire），用于评论与讨论条目；
+  - `github.pr.checks_settled`（`poll` 交付、`coalesced` 策略、终态 retire），用于收敛后的 CI 结果；
+- 被唤醒后读取待处理收件箱条目，先核对 GitHub 当前状态再行动，按条 ACK 已处理条目，并在 PR 合并或关闭后 retire 或移除临时订阅。
 
-> **提示**：新建立的事件订阅默认只接收后续发生的新事件。如果你希望它同时接手仓库里当前已经打开的 PR，只需在对话中补一句：“请把当前已经打开的 PR 也接管起来。”
+> **范围**：`github-pr-inbox` 一次只跟进一条 PR，不会发现仓库里新开的 PR。新 PR 需要在对话中逐条指派，或接入单独授权的 external event source 才能实现仓库级新 PR 发现。
 
 ### 5. 验证自动复查与合并收尾
 
 配置完成后，观察一次完整的 PR 演进周期（期间无需向它发送“请继续”）：
 
-1. **自动发现新 PR**：当仓库出现新 PR 时，在 Web GUI 的 WorkItems 视图中可以看到 `reviewer` 自动创建了对应的工作项并完成首轮审阅。
-2. **推送修复或 CI 完成时自动复查**：当作者推送新 commit 或 CI 跑完时，事件会唤醒同一个 WorkItem。`reviewer` 会先核对最新 `head SHA`，逐条检查上一轮的阻塞问题是否已解决、当前版本的 CI 是否通过，以及是否引入了新问题——**已经解决的旧评论不会再次重复发送**。
+1. **跟踪中的 PR**：指派并订阅后，在 Web GUI 的 WorkItems 视图（或 `holon inbox sub list`）确认 `reviewer` 已为该 PR 创建 WorkItem，并持有有效的 `github.pr.activity` 与 `github.pr.checks_settled` 订阅。
+2. **新提交或 CI 收敛后自动复查**：收到审阅评论，或新 head 的检查收敛时，内置 Inbox 会唤醒 `reviewer`。它核对最新 `head SHA`，逐条检查上一轮的阻塞问题是否已解决、该提交的 CI 是否通过，以及是否引入了新问题——**已经解决的旧评论不会再次重复发送**，并按条 ACK 已处理的收件箱条目。
 3. **合并或升级交接**：
-   - 当最新 `head` 的必要检查全部通过且无遗留阻塞时，`reviewer` 按授权执行合并（或通知你合并），随后标记 WorkItem 完成并退订该 PR 的事件；
+   - 当最新 `head` 的必要检查全部通过且无遗留阻塞时，`reviewer` 按授权执行合并（或通知你合并），随后标记 WorkItem 完成并确认两条单 PR 订阅都已 retire（仍处于 active 的临时 binding 会被移除）；
    - 当遇到需要人工拍板的架构或安全变更时，它会在简报中列出证据与阻塞原因，等待你的指示。
 
 ## 常见问题排查
 
 遇到异常时，优先在对话中直接让 `reviewer` 自检：
 
-- **新 PR 出现后没有自动开始审阅**：
-  在对话中发送：“请检查你对 `<owner/repo>` 的 AgentInbox 仓库订阅状态和唤醒目标是否正常。” 它会自动核对订阅列表、最近事件记录与回调配置。
+- **跟进中的 PR 有了新评论或 CI 结果，但 reviewer 没有醒来**：
+  在对话中发送：“请运行 holon connector list 和 holon inbox sub list，检查这条 PR 的 github.pr.activity 与 github.pr.checks_settled 订阅状态，并报告缺失的 connector 授权或已暂停的 binding。”（内置 `github-pr-inbox` 路径只覆盖单条 PR；新开的 PR 需要逐条指派，或通过单独授权的 external event source 路由。）
 - **作者推了新代码，但审阅仍引用旧的 CI 结果**：
   在对话中发送：“请重新核对这条 PR 的最新 head SHA 以及对应版本的 CI 状态。”
 - **想调整审阅松紧度或收回自动合并权限**：

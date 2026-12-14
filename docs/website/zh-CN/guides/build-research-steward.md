@@ -24,13 +24,14 @@ order: 86
 
 打开 Web GUI 的 **Agent Templates** 页面（`/templates`），选择 **`research-steward`**，点击 **Create Agent** 并填写一个空闲的语义化 ID（如 `research-steward` 或 `tech-research`）；也可以直接在对话中让 `main` 代为创建。
 
-该模板会在新 Agent 独立的 `agent_home` 中默认绑定 6 项 Skill：
+该模板会在新 Agent 独立的 `agent_home` 中默认绑定 5 项 Skill：
 
 - `research-artifact`：按 `question-card`、`search-plan`、`source-ledger`、`claim-matrix`、`decision-brief`、`follow-up-queue` 与 `provenance` 七段式结构输出研究包。
 - `citation-verifier`：逐条核查主张与来源之间的蕴含关系、适用范围、时效性与反证，未通过核验不标记为 `supported`。
 - `ghx` 与 `sview`：把 GitHub Issue、Release 与代码库文件作为一手来源精准读取，避免整库倾倒污染上下文。
-- `agentinbox`：管理跨会话的待核验队列与异步跟进事项。
 - `writing-clearly-and-concisely`：仅在证据核验完成后润色表达，避免流畅文风掩盖薄弱证据。
+
+跨会话待核验由 WorkItem 加定时等待（`WaitFor`）跟踪；只有在收到明确授权的事件订阅时，才用内置 Inbox 唤醒。
 
 > **可选（CLI）：** 无头服务器上可运行 `holon agent create tech-research --template research-steward`。模板安装细节见[在 Web GUI 中从模板创建首个专用 Agent](./create-agent.md)。
 

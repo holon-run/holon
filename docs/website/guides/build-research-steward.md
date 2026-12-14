@@ -24,13 +24,14 @@ Use this guide to set up a long-lived `research-steward` agent that turns open e
 
 In the Web GUI, open **Agent Templates** (`/templates`), select **`research-steward`**, click **Create Agent**, and give it a descriptive unused ID such as `research-steward` or `tech-research`. (Or ask `main` in chat to create it from the `research-steward` template.)
 
-The template automatically binds six skills in the new agent's isolated `agent_home`:
+The template automatically binds five skills in the new agent's isolated `agent_home`:
 
 - `research-artifact`: structures outputs into `question-card`, `search-plan`, `source-ledger`, `claim-matrix`, `decision-brief`, `follow-up-queue`, and `provenance`.
 - `citation-verifier`: audits claim-to-source entailment, scope, freshness, and counter-evidence before marking any claim `supported`.
 - `ghx` & `sview`: inspect GitHub issues, releases, and repository files as primary sources without dumping full trees.
-- `agentinbox`: tracks cross-session follow-up queues when a check depends on pending upstream releases or access.
 - `writing-clearly-and-concisely`: polishes the brief only after the evidence pass is complete.
+
+For pending cross-session verification, the agent tracks state in a `WorkItem` with a timed wait (`WaitFor`), and uses Holon's built-in Inbox only when waking on explicitly authorized event subscriptions.
 
 > **Optional (CLI):** On headless servers, run `holon agent create tech-research --template research-steward`. See [Create an agent from a template](./create-agent.md) for template installation details.
 

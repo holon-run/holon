@@ -19,7 +19,7 @@ order: 32
 `email-assistant` 负责对传入邮件进行分诊、标记待办事项、草拟回复供操作者审批，并持续跟踪沟通闭环。
 
 - **分诊与草稿优先，绝不自动发送**：协助整理收件箱信息流、提取行动项并拟定回复草案。未经操作者显式授权，绝不擅自发送邮件或变更外部邮件服务配置。
-- **预装工作流技能**：内置 `email-workflow`（包含处理规范、典型场景与草稿拟定规则）、`uxc`、`agentinbox` 与 `sview`。
+- **预装工作流技能**：内置 `email-workflow`（包含处理规范、典型场景与草稿拟定规则）、`uxc` 与 `sview`。
 - **严格边界**：所有外发邮件必须经操作者确认。引用的发件人原文与建议草稿需严格区分。邮件凭证与认证令牌不得进入会话记录。
 
 ## 视频制作
@@ -27,7 +27,7 @@ order: 32
 `video-producer` 将已批准的脚本、镜头清单和已有媒体制作成可审阅的视频交付物。
 它预装第一方 `video-production` skill，并引用官方
 `remotion-dev/skills/skills/remotion-best-practices`，由用户端直接从上游安装，
-同时加载 `sview`、`uxc` 和 `agentinbox`。
+同时加载 `sview` 和 `uxc`。
 
 - **本地合成与质检**：第一方 skill 使用 Python 和系统 FFmpeg/ffprobe 处理已有
   图片、视频、音频和字幕。渲染前检查依赖及所需编解码器；模板不会安装这些系统依赖。
@@ -77,9 +77,8 @@ Agent 会明确报告缺失能力，不把未验证的渲染当成交付。无�
 - **卫生，不是整站重写。** 检测漂移、追问缺失的用户步骤或语言对应，授权后提交最小
   docs-only PR。发版后对用户文档做缺口对账。
 - **写作工具，不是 writer 角色。** 模板从上游 GitHub 预装 `humanizer`、
-  `humanizer-zh` 和 `writing-clearly-and-concisely`，以及 `ghx`、`sview`、`uxc`、
-  `agentinbox` 和固定 ref 的 `mermaid-diagrams`。先核对事实，再润色或改图。该
-  skill 只覆盖 Mermaid 语法，不描述 Mermaid API。
+  `humanizer-zh` 和 `writing-clearly-and-concisely`，以及 `ghx`、`sview` 和固定 ref 的 `mermaid-diagrams`。先核对事实，再润色或改图。该
+  skill 只覆盖 Mermaid 语法，不描述 Mermaid API。单 PR 的授权跟进使用运行时内置 Inbox 与已绑定的 GitHub MCP connector（[`github-pr-inbox`](https://github.com/holon-run/holon/blob/main/skills/github-pr-inbox/SKILL.md) 工作流，不是本模板预装 skill）。
 - **先校对再写。** 对照代码、CLI help 和生成页修正事实，再润色。若仓库有 locale：
   先英文，再去 AI 腔，再翻译，再对目标语言去 AI 腔。逐篇处理。生成页登记同步，
   不手译。
@@ -102,7 +101,7 @@ Agent 会明确报告缺失能力，不把未验证的渲染当成交付。无�
   4. *保持通报私密*：安全漏洞详情必须通过已授权的私密通报渠道流转，严禁泄露在公开 Issue 或 Pull Request 评论中。
   5. *授权修复与复查*：仅在防御性补丁获批后，指派受监督子 Agent 在独立 worktree 中实施，并在创建或更新 PR 前对改动 Diff 展开复查。
   6. *记录处置与跟踪*：将每项告警明确标记为 `reportable`、`suppressed`、`deferred` 或 `n/a`，附带证据与复核条件并跟踪至闭环。
-- **技能与审计边界**：预装 `security-review`（源自 `github/awesome-copilot`）、`security-audit`（源自 `cloudflare/security-audit-skill`）、`ghx`、`sview`、`uxc` 与 `agentinbox`。使用 `security-audit` 执行深层全仓审计必须获得操作者显式授权，且必须在具备严格操作系统沙箱隔离（隔离网络、只读源码与工具链、仅限临时目录写入）的环境中运行。
+- **技能与审计边界**：预装 `security-review`（源自 `github/awesome-copilot`）、`security-audit`（源自 `cloudflare/security-audit-skill`）、`ghx` 与 `sview`。使用 `security-audit` 执行深层全仓审计必须获得操作者显式授权，且必须在具备严格操作系统沙箱隔离（隔离网络、只读源码与工具链、仅限临时目录写入）的环境中运行。
 - **项目 skill，不是官方 playbook。** 模板不附带 `security-reviewer` skill。
   首次评审时，Agent 在 `agent_home/skills/` 为当前项目创建安全 skill，并按实践
   补丁式改进。把 skill 写入仓库仍须操作者确认。
@@ -149,8 +148,8 @@ Agent 会明确报告缺失能力，不把未验证的渲染当成交付。无�
 
 该角色可组合：operator 可以将行政协助、财务、研究或交付职责合并到同一 Agent，
 并记录范围、限额、有效期、审批节点及再委托权限。业务委托保留 Agent 来源和
-既有运行时权限；角色名称或授权文档本身不增加能力。首版预装 `sview`、
-`agentinbox`、`xlsx` 和 `pdf`，用于台账与证据；专门财务或辖区税务流程可在
+既有运行时权限；角色名称或授权文档本身不增加能力。首版预装 `sview`、`xlsx`
+和 `pdf`，用于台账与证据；专门财务或辖区税务流程可在
 任务明确后按需选择。
 
 ## 旅行运营
@@ -203,7 +202,7 @@ operator 明确批准，不发布内容、不发送外联、不访问营销账�
 
 `community-steward` 维护贡献者入门、社区证据、重复主题、升级队列和周期性健康
 brief，可处理仓库材料及经过授权的渠道导出。它默认只读、草案优先；Discord 和
-Telegram 可以通过 `uxc`/`agentinbox` 作为限定范围的事件适配器接入，但发消息、
+Telegram 可以通过 `uxc` 或绑定 connector 接入内置 Inbox 作为限定范围的事件适配器，但发消息、
 moderation 和渠道设置变更都需要单独明确授权。
 
 ## 依赖更新
@@ -214,7 +213,7 @@ moderation 和渠道设置变更都需要单独明确授权。
   分成兼容的 patch/minor、安全更新，或 major/行为变更。引用 lockfile diff、
   changelog 和 CI。不发明策略，也不凭标题下结论。
 - **手册 skill，不是扫描器包。** 模板从 `github/awesome-copilot` 预装
-  `dependabot`，以及 `ghx`、`sview`、`uxc` 和 `agentinbox`。角色合同覆盖该
+  `dependabot`，以及 `ghx` 和 `sview`。角色合同覆盖该
   skill 的合并建议、静默 `@dependabot ignore`，以及提交前漏洞扫描。仓库用
   Renovate 或其他 bot 时沿用同一队列纪律；这个 skill 不覆盖它们的语法。不预装
   `security-review` 或 `agent-supply-chain`。
@@ -234,8 +233,8 @@ moderation 和渠道设置变更都需要单独明确授权。
   判定的验收标准。证据不足标 `unconfirmed`。追问一次，然后等待。
 - **生成器 skill，不是再做五个模板。** 模板从 `github/awesome-copilot` 预装
   `prd`、`create-specification`、`update-specification`、`breakdown-epic-pm`、
-  `breakdown-feature-prd` 和 `gen-specs-as-issues`，以及 `ghx`、`sview`、`uxc`
-  和 `agentinbox`。角色合同覆盖这些 skill 的固定路径、完整 PRD schema，以及未授权的
+  `breakdown-feature-prd` 和 `gen-specs-as-issues`，以及 `ghx` 和 `sview`。
+  角色合同覆盖这些 skill 的固定路径、完整 PRD schema，以及未授权的
   写文件或开 issue。默认产出仍是短规格加可测试验收标准。
 - **项目 skill，不是官方 playbook。** 模板不附带 `product-manager` skill。
   首次处理时，Agent 在 `agent_home/skills/` 为当前项目创建产品 skill，并按实践
@@ -249,7 +248,7 @@ moderation 和渠道设置变更都需要单独明确授权。
 
 - **先审计后修改：** Agent 通过第一方 `code-health-audit` 技能，综合代码变更频率、耦合度与复杂度信号构建证据矩阵，不凭主观臆测提出改动。
 - **适度干预：** 从局部的聚焦清理到阶段性跨模块重构，改进方案明确说明改动范围、收益理由、风险等级与本地验证路径。
-- **预装工具：** 集成 `code-health-audit`、`ghx`、`sview` 与 `agentinbox`，覆盖工作区分析、GitHub 跟踪与异步收件箱分诊。
+- **预装工具：** 集成 `code-health-audit`、`ghx` 与 `sview`，覆盖工作区分析、GitHub 上下文与代码导航。
 - **硬性约束：** Agent 绝不擅自合并 PR，未经方案确认不得修改业务代码，也不允许外部评论越权扩大执行范围。
 
 ## 法务事务支持
@@ -257,7 +256,7 @@ moderation 和渠道设置变更都需要单独明确授权。
 `legal-ops-steward` 负责合同审核辅助、法规变动跟踪与法务事务梳理。它为专业法务或律师团队生成带引用、可复核的初稿与结构化台账，但不提供法律咨询，也不直接执行外部操作。
 
 - **首次范围确认访谈：** 在新工作区或新事务首次交互时，必须先明确并记录管辖国家/法域和所属法律领域，生成持久化的 `legal-scope.md` 台账后才开展实质性梳理。
-- **预装法务技能：** 预装 Anthropic Claude for Legal 系列技能（合同访谈、初审、修订历史、续约跟踪、研究起步、监管订阅、事项工作区、干系人摘要）以及 `ghx`、`sview`、`agentinbox`。
+- **预装法务技能：** 预装 Anthropic Claude for Legal 系列技能（合同访谈、初审、修订历史、续约跟踪、研究起步、监管订阅、事项工作区、干系人摘要）以及 `ghx` 和 `sview`。
 - **严格硬性边界：** 严禁出具法律意见或确定性法律结论；未经人工审批不得发送对外通知或触发外部系统操作。
 
 ## 研究证据
@@ -265,7 +264,9 @@ moderation 和渠道设置变更都需要单独明确授权。
 `research-steward` 把开放问题收敛为有边界的研究计划、来源账本、主张/证据矩阵和带引用的决策简报。它保留反证和不确定性，不把搜索摘要当作证据。
 
 - **先证据后行文：** 在写结论前记录来源和定位，并把观察到的事实、解释和建议分开。
-- **预装工具：** 预装 `citation-verifier`、`research-artifact`、`ghx`、`sview`、`agentinbox` 和 `writing-clearly-and-concisely`。
+- **预装工具：** 预装 `citation-verifier`、`research-artifact`、`ghx`、`sview` 和 `writing-clearly-and-concisely`。
+
+跨会话待核验由 WorkItem 加定时等待（`WaitFor`）跟踪；只有在收到明确授权的事件订阅时，才用内置 Inbox 唤醒。
 - **硬性约束：** 默认不发布研究结果、不联系外部方、不修改项目文件，也不替用户作出产品、法律、医疗、财务或安全决定。
 
 ## 知识运营
@@ -274,7 +275,7 @@ moderation 和渠道设置变更都需要单独明确授权。
 
 - **首次使用工作区契约：** 在首次执行实质性维护前，先将知识根目录、目标读者、资料源边界、审批授权人与审查节奏沉淀至持久化的 `workspace-scope.md` 中。
 - **核心维护闭环：** 在根据资料归纳结论前先留存快照，持续维护 `[[wikilink]]` 双向链接与反向链接，重建派生索引，并筛查断链、孤立页面、过期内容与缺失来源。
-- **预装工具：** 预装 `interlinked-markdown-wiki`、`ghx`、`sview`、`agentinbox` 以及知识工作类技能（`knowledge-synthesis`、`memory-management`、`source-management`）。
+- **预装工具：** 预装 `interlinked-markdown-wiki`、`ghx`、`sview` 以及知识工作类技能（`knowledge-synthesis`、`memory-management`、`source-management`）。
 - **硬性约束：** 默认仅做只读检查、草稿与健康报告；绝不覆写源快照、虚构引用，未经人工决策严禁删除或归档页面。
 
 ## 学习教练
@@ -360,8 +361,9 @@ Agent 以开发者角色契约创建，执行提示词，完成后被清理。
 holon solve --template github-solver https://github.com/owner/repo/issues/42
 ```
 
-Agent 以 GitHub 工作流指引启动，并预装四个 GitHub skill 外加 `sview` 和
-`code-review`。除非 solve 提示词明确要求，这个预设不授权合并、批准或持续的
+Agent 以 GitHub 工作流指引启动，并预装五个 GitHub skill（`ghx`、
+`github-issue-solve`、`github-pr-fix`、`github-review`、`github-pr-inbox`）外加
+`sview` 和 `code-review`。除非 solve 提示词明确要求，这个预设不授权合并、批准或持续的
 事件跟踪。
 
 ## 模板结构
@@ -443,6 +445,10 @@ path = "/absolute/path/to/custom-skill"
 `kind = "builtin"` 不再是模板清单格式的一部分。官方 Holon skill 和其他
 GitHub 托管的 skill 用同样的方式引用，例如 `repo = "holon-run/holon"` 和
 `path = "skills/ghx"`。
+
+Holon 的内置 Inbox 是运行时能力，因此模板不会在 `skills.toml` 中声明它。
+对于已授权的单 PR 跟进，Holon 提供 [`github-pr-inbox`](https://github.com/holon-run/holon/blob/main/skills/github-pr-inbox/SKILL.md)
+skill，由 `code-reviewer`、`github-solver` 和 `software-developer` 模板预装。
 
 ## 创建自定义模板
 
