@@ -247,7 +247,33 @@ fn task_from_message_preserves_task_detail_and_recovery() {
             "parent_turn_id": "turn-parent"
         })
     );
-    assert!(record.recovery.is_some());
+    assert!(record.recovery.is_some(), "case=valid_task_recovery");
+
+    let null_recovery_msg = task_message_with_metadata(
+        MessageKind::TaskStatus,
+        serde_json::json!({
+            "task_id": "t-null-recovery",
+            "task_kind": "command_task",
+            "task_recovery": null
+        }),
+    );
+    let null_recovery = tasks::task_from_message(&null_recovery_msg, "default")
+        .expect("case=null_task_recovery: null task_recovery should be accepted as None");
+    assert!(
+        null_recovery.recovery.is_none(),
+        "case=null_task_recovery: null task_recovery must decode to None"
+    );
+
+    let malformed_recovery_msg = task_message_with_metadata(
+        MessageKind::TaskStatus,
+        serde_json::json!({
+            "task_id": "t-bad-recovery",
+            "task_kind": "command_task",
+            "task_recovery": { "kind": "unknown" }
+        }),
+    );
+    tasks::task_from_message(&malformed_recovery_msg, "default")
+        .expect_err("case=malformed_task_recovery: malformed task_recovery must be rejected");
 }
 
 // ── stop_task ───────────────────────────────────────────────────────
