@@ -60,6 +60,7 @@ def condition(expression, event, changed=(), labels=(), docker="success"):
     expression = expression.replace("github.event.action", "'synchronize'").replace("github.event.label.name", "''")
     expression = expression.replace("github.event_name", repr(event))
     expression = expression.replace("needs.docker.result", repr(docker))
+    expression = expression.replace("needs.rust-build.result", repr("success"))
     expression = re.sub(
         r"needs.changes.outputs.(\w+)",
         lambda m: repr(
@@ -286,7 +287,7 @@ class CiEventMatrixTests(unittest.TestCase):
                         self.assertFalse(condition(field(step, "if", 8), event, changed))
                         bins = steps("rust-build")["Build application binaries"]
                         self.assertTrue(condition(field(bins, "if", 8), event, changed))
-                        self.assertEqual(command(bins), "cargo build --locked --bins")
+                        self.assertIn("cargo build --locked --bins --features holon-server/embed-assets", command(bins))
                         continue
                     self.assertTrue(condition(field(step, "if", 8), event, changed))
                     self.assertFalse(condition(
@@ -377,10 +378,38 @@ class CiEventMatrixTests(unittest.TestCase):
                 self.assertEqual(output.read_text(), "" if restored else "cold=true\n")
 
     def test_pr_builds_only_read_shared_docker_cache(self):
-        for job in ("docker", "scheduler-e2e-required", "e2e-scheduler"):
+        for job in ("docker", "e2e-scheduler"):
             self.assertIn("cache-from: type=gha,scope=holon-docker", JOBS[job])
             self.assertIn("cache-to: ${{ github.event_name != 'pull_request' && "
                           "'type=gha,mode=max,scope=holon-docker' || '' }}", JOBS[job])
+
+    def test_pr_binary_cache_tracks_linux_abi_baseline(self):
+        runner = field(JOBS["rust-build"], "runs-on", 4)
+        self.assertEqual(runner, "ubuntu-22.04")
+        self.assertIn(runner, field(steps("rust-build")["Restore Rust build cache"], "key", 10))
+
+    def test_scheduler_uses_one_same_run_image(self):
+        build = steps("rust-build")
+        scheduler = steps("scheduler-e2e-required")
+        self.assertIn("      - rust-build", JOBS["scheduler-e2e-required"])
+        self.assertNotIn("docker/build-push-action", JOBS["scheduler-e2e-required"])
+        for event, changed, docker, prebuilt in (
+            ("pull_request", {"root_rust"}, "skipped", True),
+            ("pull_request", {"root_rust", "docker"}, "success", False),
+            ("pull_request", {"docker"}, "success", False),
+            ("schedule", set(), "success", False),
+            ("workflow_dispatch", set(), "success", False),
+        ):
+            with self.subTest(event=event, changed=changed):
+                for name in ("Export PR scheduler image", "Upload PR scheduler image"):
+                    self.assertEqual(condition(field(build[name], "if", 8), event, changed), prebuilt)
+                for name in ("Download PR scheduler image", "Load PR scheduler image"):
+                    self.assertEqual(condition(field(scheduler[name], "if", 8), event, changed,
+                                               docker=docker), prebuilt)
+                self.assertEqual(condition(field(scheduler["Load shared image"], "if", 8),
+                                           event, changed, docker=docker), not prebuilt)
+        self.assertEqual(field(build["Upload PR scheduler image"], "name", 10),
+                         field(scheduler["Download PR scheduler image"], "name", 10))
 
     def test_beta_reads_the_library_shard_cache_with_the_same_profile(self):
         release = (ROOT / ".github/workflows/release-e2e.yml").read_text()

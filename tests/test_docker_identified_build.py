@@ -103,6 +103,51 @@ class IdentifiedBuildTests(unittest.TestCase):
             with self.subTest(count=count), self.assertRaisesRegex(ValueError, "exactly one"):
                 prepare(self.source, self.root / f"invalid-{index}", recovery_acceptance=True)
 
+    def test_pr_image_uses_only_the_binary_and_rejects_stale_identity(self):
+        repo = Path(__file__).resolve().parents[1]
+        stage = self.root / "staging"
+        stage.mkdir()
+        (self.source / "Dockerfile").write_bytes((repo / "Dockerfile").read_bytes())
+        scripts = self.source / "scripts"
+        scripts.mkdir()
+        tools = self.source / "bin"
+        tools.mkdir()
+        for path, body in (
+            (scripts / "docker-smoke.sh", 'touch "$RUNNER_TEMP/smoked"'),
+            (tools / "strip", 'cp "$4" "$3"'),
+            (tools / "docker", 'if [ "$1" = run ]; then echo "holon 0 ($VERSION_SHA)"; fi'),
+        ):
+            path.write_text("#!/bin/sh\n" + body + "\n")
+            path.chmod(0o755)
+        (self.source / ".gitignore").write_text("target/\n")
+        binary = self.source / "target/debug/holon"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"fixture")
+        git(self.source, "add", ".")
+        git(self.source, "commit", "-qm", "test packaging")
+        sha = git(self.source, "rev-parse", "HEAD")
+        env = dict(os.environ, GITHUB_SHA=sha, RUNNER_TEMP=str(stage),
+                   PATH=f"{tools}:{os.environ['PATH']}")
+
+        def package(version):
+            return subprocess.run(
+                ["bash", repo / "scripts/docker_e2e/package_pr_image.sh"],
+                env={**env, "VERSION_SHA": version}, cwd=self.source,
+                text=True, capture_output=True,
+            )
+
+        self.assertNotEqual(package("deadbeef").returncode, 0)
+        self.assertFalse((stage / "smoked").exists())
+        result = package(sha[:12])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((stage / "smoked").exists())
+        for context in stage.glob("holon-pr.*"):
+            self.assertEqual({p.name for p in context.iterdir()}, {"holon", "Dockerfile"})
+            dockerfile = (context / "Dockerfile").read_text()
+            self.assertNotIn("cargo build", dockerfile)
+            self.assertIn("USER holon", dockerfile)
+            self.assertIn("COPY --from=rust-builder /tmp/holon /usr/local/bin/holon", dockerfile)
+
     def test_documented_script_entrypoint_prepares_the_build_context(self):
         # The acceptance workflow runs this file as a script; a missing
         # __main__ guard would silently prepare nothing and build nothing.
