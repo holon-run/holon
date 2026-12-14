@@ -80,11 +80,18 @@ against the same real library that a user would upgrade. Requirements:
 - `DEMO_CONTROL_TOKEN` and `DEMO_AGENT_ID` for the round-trip probe: the
   verifier prompts that agent and waits for a brief containing the probe.
 
+`upgrade` pins the service's source image to the published reference and
+redeploys; it never builds or pushes a derived image. The GitHub release tag
+keeps its `v` prefix, the GHCR image tag does not. Record the deployment's
+`meta.imageDigest` and require it to match the published `linux/amd64` manifest
+digest for that tag: the publish job's `docker buildx imagetools create` re-tag
+produces a fresh index digest, so compare the platform manifest, not the index.
+
 ```bash
 scripts/demo-trial.sh discover            # project/environment/service for demo.holon.run
-scripts/demo-trial.sh upgrade --image ghcr.io/holon-run/holon:v0.62.0-beta.20261124
+scripts/demo-trial.sh upgrade --image ghcr.io/holon-run/holon:0.62.0-beta.20261124
 scripts/demo-trial.sh verify --expect-version 0.62.0-beta.20261124
-scripts/demo-trial.sh run --image ghcr.io/holon-run/holon:v0.62.0-beta.20261124 \
+scripts/demo-trial.sh run --image ghcr.io/holon-run/holon:0.62.0-beta.20261124 \
   --expect-version 0.62.0-beta.20261124
 ```
 
