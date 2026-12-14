@@ -299,57 +299,62 @@ async fn lifecycle_zombie_settlement_converges_on_terminal_anchor() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn nonterminal_anchor_turn_keeps_settlement_recoverable() {
-    let harness = LifecycleHarness::new();
-    let runtime = harness.runtime();
-    let record = lifecycle_result(
-        &runtime,
-        "live-anchor-task",
-        harness.now() - chrono::Duration::seconds(2000),
-    )
-    .await;
-    anchor_turn(&runtime, "turn-anchor", false, harness.now()).await;
+async fn live_or_replaying_anchor_turn_keeps_settlement_recoverable() {
+    for (case, task_id, open_attempt_on_terminal_anchor) in [
+        ("nonterminal_anchor", "live-anchor-task", false),
+        (
+            "open_attempt_on_terminal_anchor",
+            "replaying-anchor-task",
+            true,
+        ),
+    ] {
+        let harness = LifecycleHarness::new();
+        let runtime = harness.runtime();
+        let record = lifecycle_result(
+            &runtime,
+            task_id,
+            harness.now() - chrono::Duration::seconds(2000),
+        )
+        .await;
+        if open_attempt_on_terminal_anchor {
+            bind_open_attempt_to_anchor(
+                &runtime,
+                "turn-anchor",
+                "attempt-anchor-open",
+                harness.now(),
+            )
+            .await;
+        } else {
+            anchor_turn(&runtime, "turn-anchor", false, harness.now()).await;
+        }
 
-    assert!(runtime.emit_due_task_result_recovery().await.unwrap());
+        assert!(
+            runtime.emit_due_task_result_recovery().await.unwrap(),
+            "case={case}"
+        );
 
-    let deferred = latest_record(&runtime, &record.message_id);
-    assert_eq!(deferred.state, TaskResultSettlementState::PersistedPending);
-    assert!(deferred.disposition.is_none());
-    assert!(deferred.next_recheck_at.is_some());
-    assert!(outstanding_recovery_message_id(
-        &runtime,
-        "default",
-        None,
-        &recovery_owner_key(&record)
-    )
-    .unwrap()
-    .is_some());
-}
-
-#[tokio::test(start_paused = true)]
-async fn open_attempt_bound_to_terminal_anchor_keeps_settlement_recoverable() {
-    let harness = LifecycleHarness::new();
-    let runtime = harness.runtime();
-    let record = lifecycle_result(
-        &runtime,
-        "replaying-anchor-task",
-        harness.now() - chrono::Duration::seconds(2000),
-    )
-    .await;
-    bind_open_attempt_to_anchor(
-        &runtime,
-        "turn-anchor",
-        "attempt-anchor-open",
-        harness.now(),
-    )
-    .await;
-
-    assert!(runtime.emit_due_task_result_recovery().await.unwrap());
-
-    let deferred = latest_record(&runtime, &record.message_id);
-    assert_eq!(deferred.state, TaskResultSettlementState::PersistedPending);
-    assert!(deferred.disposition.is_none());
-    assert!(deferred.next_recheck_at.is_some());
+        let deferred = latest_record(&runtime, &record.message_id);
+        assert_eq!(
+            deferred.state,
+            TaskResultSettlementState::PersistedPending,
+            "case={case}"
+        );
+        assert!(deferred.disposition.is_none(), "case={case}");
+        assert!(deferred.next_recheck_at.is_some(), "case={case}");
+        if !open_attempt_on_terminal_anchor {
+            assert!(
+                outstanding_recovery_message_id(
+                    &runtime,
+                    "default",
+                    None,
+                    &recovery_owner_key(&record)
+                )
+                .unwrap()
+                .is_some(),
+                "case={case}"
+            );
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

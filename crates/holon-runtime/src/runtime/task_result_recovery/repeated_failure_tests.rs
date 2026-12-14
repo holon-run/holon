@@ -26,37 +26,26 @@ mod terminal_reply_tests;
 mod non_model_reply_tests;
 
 #[tokio::test(start_paused = true)]
-async fn exact_recovery_restarts_after_anchor_snapshot_before_first_result_admission() {
-    Box::pin(assert_exact_recovery_restart_before_admission(
-        true, None, false,
-    ))
-    .await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn exact_recovery_restarts_before_any_input_batch_or_result_admission() {
-    Box::pin(assert_exact_recovery_restart_before_admission(
-        false, None, false,
-    ))
-    .await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn batchless_exact_recovery_rejects_missing_original_memory_start() {
-    Box::pin(assert_exact_recovery_restart_before_admission(
-        false,
-        Some("missing_start"),
-        false,
-    ))
-    .await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn exact_recovery_restart_preserves_promised_result_beyond_owner_candidate_capacity() {
-    Box::pin(assert_exact_recovery_restart_before_admission(
-        true, None, true,
-    ))
-    .await;
+async fn exact_recovery_restarts_before_admission_cases() {
+    for (case, anchor_snapshot, revoke, fill_owner_capacity) in [
+        ("after_anchor_snapshot", true, None, false),
+        ("before_any_input_batch", false, None, false),
+        (
+            "batchless_rejects_missing_start",
+            false,
+            Some("missing_start"),
+            false,
+        ),
+        ("beyond_owner_candidate_capacity", true, None, true),
+    ] {
+        let _ = case;
+        Box::pin(assert_exact_recovery_restart_before_admission(
+            anchor_snapshot,
+            revoke,
+            fill_owner_capacity,
+        ))
+        .await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
