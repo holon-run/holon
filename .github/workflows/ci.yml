@@ -1102,7 +1102,8 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           prefix-key: v1-rust
-          key: ci-rust
+          # runner.os alone cannot distinguish incompatible glibc versions in native archives.
+          key: ci-rust-ubuntu-22.04
           env-vars: RUSTFLAGS
           cache-bin: false
           save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}

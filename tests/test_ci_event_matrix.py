@@ -383,6 +383,11 @@ class CiEventMatrixTests(unittest.TestCase):
             self.assertIn("cache-to: ${{ github.event_name != 'pull_request' && "
                           "'type=gha,mode=max,scope=holon-docker' || '' }}", JOBS[job])
 
+    def test_pr_binary_cache_tracks_linux_abi_baseline(self):
+        runner = field(JOBS["rust-build"], "runs-on", 4)
+        self.assertEqual(runner, "ubuntu-22.04")
+        self.assertIn(runner, field(steps("rust-build")["Restore Rust build cache"], "key", 10))
+
     def test_scheduler_uses_one_same_run_image(self):
         build = steps("rust-build")
         scheduler = steps("scheduler-e2e-required")
