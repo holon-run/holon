@@ -825,12 +825,18 @@ button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
+  gap: 6px;
   height: 30px;
   min-height: 30px;
-  padding: 0;
+  padding: 0 10px;
   border-radius: 7px;
   color: var(--muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.secondary-global-nav button strong {
+  font-weight: 560;
 }
 
 .secondary-global-nav button:hover,
@@ -1220,6 +1226,7 @@ button {
   width: 32px;
   height: 32px;
   min-height: 32px;
+  padding: 0;
 }
 
 .topbar {
@@ -10639,12 +10646,18 @@ code {
     padding-top: 6px;
   }
 
+  .app-shell .sidebar .secondary-global-nav {
+    margin-bottom: 0;
+    padding-bottom: 0;
+    border-bottom: 0;
+  }
+
   .app-shell .sidebar .secondary-global-nav button {
     justify-content: center;
-    width: 32px;
+    width: auto;
     height: 32px;
     min-height: 32px;
-    padding: 0;
+    padding: 0 10px;
   }
 
   .app-shell .sidebar .connection-status {

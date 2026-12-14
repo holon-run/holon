@@ -974,6 +974,7 @@ const zh: Record<string, any> = {
     builtinDefaults: "使用内置提供商默认值",
     navGroupSystem: "系统与接入",
     navGroupCapabilities: "模型与能力",
+    navGroupLibrary: "资源库",
     navGroupAdvanced: "高级与诊断",
     tabGeneral: "通用",
     tabGeneralDesc: "语言、系统通知与节点信息",
@@ -993,6 +994,10 @@ const zh: Record<string, any> = {
     tabConnectorsDesc: "MCP 服务、OpenAPI/GraphQL/JSON-RPC 连接器与智能体绑定",
     tabCredentials: "凭证管理",
     tabCredentialsDesc: "只写 API 密钥、令牌、请求头与认证配置",
+    tabSkills: "技能",
+    tabSkillsDesc: "已安装技能库与远程来源",
+    tabTemplates: "智能体模板",
+    tabTemplatesDesc: "角色模板、远程目录与智能体创建",
     tabAdvanced: "高级与诊断",
     tabAdvancedDesc: "执行限制、诊断与原始配置",
     connectors: {

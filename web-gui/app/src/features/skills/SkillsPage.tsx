@@ -24,6 +24,7 @@ interface SkillsPageProps {
   onAddSkill: (input: AddSkillInput) => Promise<boolean>;
   onRemoveSkill: (name: string) => Promise<boolean>;
   onOpenSkill: (skillId: string) => void;
+  embedded?: boolean;
 }
 
 type AddSourceType = Extract<AddSkillInput["kind"], "local" | "remote">;
@@ -39,6 +40,7 @@ export function SkillsPage({
   onAddSkill,
   onRemoveSkill,
   onOpenSkill,
+  embedded = false,
 }: SkillsPageProps) {
   const { t } = useTranslation();
   const skills = catalog.catalog;
@@ -82,7 +84,13 @@ export function SkillsPage({
   }
 
   return (
-    <div className="skills-inner workspace-page workspace-page-content scroll-surface">
+    <div
+      className={
+        embedded
+          ? "skills-inner settings-embedded-section"
+          : "skills-inner workspace-page workspace-page-content scroll-surface"
+      }
+    >
       <PageHeading title={t("skillsPage.title")} actions={<>
           <Button type="button" variant="outline" disabled={loading} onClick={() => void updateSkill()}>
             <RefreshCw size={14} style={{ marginRight: 4 }} />

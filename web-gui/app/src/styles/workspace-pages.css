@@ -786,6 +786,21 @@
   gap: 24px;
   min-width: 0;
 }
+.workspace-page .settings-embedded-section {
+  padding: 0;
+  max-height: none;
+  overflow: visible;
+  gap: 18px;
+}
+.workspace-page .settings-embedded-section > .page-heading {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.workspace-page .settings-embedded-section > .page-heading h1 {
+  font-size: 18px;
+  font-weight: 620;
+  letter-spacing: -0.02em;
+}
 .workspace-page .settings-card { grid-template-columns: minmax(0, 1fr); padding: 0 0 24px; gap: 16px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; min-width: 0; }
 .workspace-page .settings-card-head button { border-radius: 8px; }
 .workspace-page .settings-card-head button:not(.bg-accent) { background: var(--surface); }

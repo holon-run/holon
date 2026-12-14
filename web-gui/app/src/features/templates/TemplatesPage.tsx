@@ -31,6 +31,7 @@ interface TemplatesPageProps {
   onRemoveRemoteSource: (sourceId: string) => Promise<boolean>;
   onDismissDiagnostics: () => void;
   onDismissError: () => void;
+  embedded?: boolean;
 }
 
 interface TemplateDetailPageProps {
@@ -60,6 +61,7 @@ export function TemplatesPage({
   onRemoveRemoteSource,
   onDismissDiagnostics,
   onDismissError,
+  embedded = false,
 }: TemplatesPageProps) {
   const { t } = useTranslation();
   const templates = catalog.catalog;
@@ -139,7 +141,13 @@ export function TemplatesPage({
   }
 
   return (
-    <div className="templates-inner skills-inner workspace-page workspace-page-content scroll-surface">
+    <div
+      className={
+        embedded
+          ? "templates-inner skills-inner settings-embedded-section"
+          : "templates-inner skills-inner workspace-page workspace-page-content scroll-surface"
+      }
+    >
       <PageHeading title={t("templatesPage.title")} actions={<>
           <Button type="button" variant="outline" disabled={loading || syncInProgress} onClick={() => void onSyncSources()}>
             {syncInProgress ? t("templatesPage.syncing") : t("templatesPage.syncSources")}
