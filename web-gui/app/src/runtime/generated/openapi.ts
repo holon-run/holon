@@ -2068,7 +2068,7 @@ export interface paths {
         put?: never;
         /**
          * Disable agent skill
-         * @description Disable a skill for an agent.
+         * @description Uninstall an agent-local skill installation for an agent. Does not manage workspace or shared user-library skills (returns 409 skill_not_agent_installed when only provided by those sources) and reports any remaining effective source after removal.
          */
         post: operations["disableSkill"];
         delete?: never;
@@ -2128,7 +2128,7 @@ export interface paths {
         put?: never;
         /**
          * Uninstall skill compatibility alias
-         * @description Compatibility alias for disabling an agent skill.
+         * @description Compatibility alias for /skills/disable (uninstalls an agent-local skill installation with the same error and remaining-source contract).
          */
         post: operations["uninstallSkill"];
         delete?: never;

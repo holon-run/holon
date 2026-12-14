@@ -268,36 +268,7 @@ pub async fn uninstall_skill(
     headers: HeaderMap,
     ApiJson(request): ApiJson<crate::types::UninstallSkillRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    authorize_control(&headers, &state).map_err(authentication_error_response)?;
-    let runtime = state
-        .host
-        .get_operator_agent(&agent_id)
-        .await
-        .map_err(agent_access_error)?;
-    let agent_home = runtime.agent_home();
-    let _writer = state
-        .host
-        .context_resources()
-        .begin_path_write(vec![agent_home.clone()])
-        .map_err(error_response)?;
-    _writer.enter_physical().map_err(error_response)?;
-    crate::skills::uninstall_skill(&agent_home, &request.name).map_err(error_response)?;
-    runtime
-        .append_audit_event(
-            "skill_uninstalled",
-            json!({
-                "target_agent_id": agent_id,
-                "skill_name": request.name,
-            }),
-        )
-        .await
-        .map_err(error_response)?;
-    Ok(Json(json!({
-        "ok": true,
-        "agent_id": agent_id,
-        "skill_name": request.name,
-        "compat": "uninstall",
-    })))
+    disable_or_uninstall_skill(agent_id, state, headers, request.name, true).await
 }
 
 pub async fn disable_skill(
@@ -306,11 +277,25 @@ pub async fn disable_skill(
     headers: HeaderMap,
     ApiJson(request): ApiJson<crate::types::DisableSkillRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    disable_or_uninstall_skill(agent_id, state, headers, request.name, false).await
+}
+
+async fn disable_or_uninstall_skill(
+    agent_id: String,
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    skill_name: String,
+    compat_uninstall: bool,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
     let runtime = state
         .host
         .get_operator_agent(&agent_id)
         .await
+        .map_err(agent_access_error)?;
+    let discovery = state
+        .host
+        .operator_agent_skill_discovery_context(&agent_id)
         .map_err(agent_access_error)?;
     let agent_home = runtime.agent_home();
     let _writer = state
@@ -319,22 +304,109 @@ pub async fn disable_skill(
         .begin_path_write(vec![agent_home.clone()])
         .map_err(error_response)?;
     _writer.enter_physical().map_err(error_response)?;
-    crate::skills::disable_agent_skill(&agent_home, &request.name).map_err(error_response)?;
-    runtime
-        .append_audit_event(
-            "skill_disabled",
-            json!({
-                "target_agent_id": agent_id,
-                "skill_name": request.name,
-            }),
+
+    let outcome = if compat_uninstall {
+        crate::skills::uninstall_agent_skill_with_context(
+            discovery.visibility,
+            discovery.user_home.as_deref(),
+            &agent_home,
+            discovery.workspace_anchor.as_deref(),
+            &skill_name,
         )
+    } else {
+        crate::skills::disable_agent_skill_with_context(
+            discovery.visibility,
+            discovery.user_home.as_deref(),
+            &agent_home,
+            discovery.workspace_anchor.as_deref(),
+            &skill_name,
+        )
+    }
+    .map_err(|error| skill_disable_error_response(&agent_id, compat_uninstall, error))?;
+
+    let still_effective = outcome.remaining_effective_source.is_some();
+    let audit_event_kind = if compat_uninstall {
+        "skill_uninstalled"
+    } else {
+        "skill_disabled"
+    };
+    let mut audit_payload = json!({
+        "target_agent_id": agent_id,
+        "skill_name": skill_name,
+        "removed_path": outcome.removed_path.to_string_lossy().to_string(),
+        "still_effective": still_effective,
+    });
+    if let Some(remaining) = outcome.remaining_effective_source.as_ref() {
+        audit_payload["remaining_effective_scope"] = json!(remaining.scope);
+    }
+    runtime
+        .append_audit_event(audit_event_kind, audit_payload)
         .await
         .map_err(error_response)?;
-    Ok(Json(json!({
+
+    let mut response = json!({
         "ok": true,
         "agent_id": agent_id,
-        "skill_name": request.name,
-    })))
+        "skill_name": skill_name,
+        "removed_path": outcome.removed_path.to_string_lossy().to_string(),
+        "still_effective": still_effective,
+    });
+    if compat_uninstall {
+        response["compat"] = json!("uninstall");
+    }
+    if let Some(remaining) = outcome.remaining_effective_source.as_ref() {
+        response["remaining_effective_source"] = json!(remaining);
+        response["remaining_sources"] = json!(&outcome.remaining_sources);
+        response["warning"] = json!(format_remaining_effective_warning(
+            &agent_id,
+            &skill_name,
+            remaining,
+            &outcome.remaining_sources,
+        ));
+    }
+    Ok(Json(response))
+}
+
+fn format_remaining_effective_warning(
+    agent_id: &str,
+    skill_name: &str,
+    effective: &crate::skills::EffectiveSkillSource,
+    sources: &[crate::skills::EffectiveSkillSource],
+) -> String {
+    let has_user_fallback = sources
+        .iter()
+        .any(|source| source.scope == crate::types::SkillScope::UserGlobal)
+        && effective.scope == crate::types::SkillScope::Workspace;
+    let source_desc = match effective.scope {
+        crate::types::SkillScope::Workspace if has_user_fallback => format!(
+            "workspace ({}) (a user library fallback also exists)",
+            effective.path.display()
+        ),
+        crate::types::SkillScope::Workspace => {
+            format!("workspace ({})", effective.path.display())
+        }
+        crate::types::SkillScope::UserGlobal => {
+            format!("user (user_global, {})", effective.path.display())
+        }
+        crate::types::SkillScope::Agent => format!("agent ({})", effective.path.display()),
+    };
+    let follow_up = match effective.scope {
+        crate::types::SkillScope::Workspace if has_user_fallback => format!(
+            "Ask a project maintainer to remove the workspace skill if it is no longer needed (and run `holon skills remove {skill_name}` to remove the shared user library copy), or restrict usage in this agent's AGENTS.md (note: this does not revoke service access)."
+        ),
+        crate::types::SkillScope::Workspace => {
+            "Ask a project maintainer to remove the workspace skill if the project no longer needs it, or restrict usage in this agent's AGENTS.md (note: this does not revoke service access).".to_string()
+        }
+        crate::types::SkillScope::UserGlobal => format!(
+            "Run `holon skills remove {skill_name}` to remove it from the shared user library, or restrict usage in this agent's AGENTS.md (note: this does not revoke service access)."
+        ),
+        crate::types::SkillScope::Agent => {
+            "Inspect the agent's skill directories to remove any remaining copy.".to_string()
+        }
+    };
+    format!(
+        "Removed the agent-local installation of '{skill_name}' for agent '{agent_id}', but '{skill_name}' is still effective from {source_desc} and is not completely disabled. Run `holon skills list --agent {agent_id}` to verify. {follow_up}"
+    )
 }
 
 pub async fn skills_catalog(

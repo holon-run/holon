@@ -19,11 +19,12 @@ pub(crate) use package::{
 };
 pub use package::{
     disable_agent_skill, effective_skill_root_registrations, find_skill_by_entrypoint,
-    find_skill_by_script_path, skill_root_registration, uninstall_skill, GithubSkillInstallRequest,
+    find_skill_by_script_path, skill_root_registration, uninstall_skill,
+    AgentSkillUninstallOutcome, EffectiveSkillSource, GithubSkillInstallRequest,
     InstalledSkillView, RemoteSkillInstallFailed, RemoteSkillInstallTimedOut, SkillInstallConflict,
     SkillLibraryCheckResult, SkillLibraryReconcileResult, SkillLibraryUpdateProgress,
-    SkillLibraryUpdateResult, SkillLibraryUpdateState, SkillLibraryUpdateStatus, SkillVisibility,
-    REMOTE_SKILL_INSTALL_TIMEOUT_SECONDS,
+    SkillLibraryUpdateResult, SkillLibraryUpdateState, SkillLibraryUpdateStatus,
+    SkillUninstallError, SkillVisibility, REMOTE_SKILL_INSTALL_TIMEOUT_SECONDS,
 };
 pub use package::{
     existing_skill_roots, user_global_skill_root_candidates, RemoteSkillArchiveFetchFailed,
@@ -100,6 +101,40 @@ pub fn enable_agent_skill(
     mode: &SkillInstallMode,
 ) -> Result<String> {
     package::enable_agent_skill(&RuntimePackageIo, agent_home, user_home, name, mode)
+}
+
+pub fn uninstall_agent_skill_with_context(
+    visibility: SkillVisibility,
+    user_home: Option<&Path>,
+    agent_home: &Path,
+    workspace_anchor: Option<&Path>,
+    name: &str,
+) -> Result<AgentSkillUninstallOutcome> {
+    package::uninstall_agent_skill_with_context(
+        &RuntimePackageIo,
+        visibility,
+        user_home,
+        agent_home,
+        workspace_anchor,
+        name,
+    )
+}
+
+pub fn disable_agent_skill_with_context(
+    visibility: SkillVisibility,
+    user_home: Option<&Path>,
+    agent_home: &Path,
+    workspace_anchor: Option<&Path>,
+    name: &str,
+) -> Result<AgentSkillUninstallOutcome> {
+    package::disable_agent_skill_with_context(
+        &RuntimePackageIo,
+        visibility,
+        user_home,
+        agent_home,
+        workspace_anchor,
+        name,
+    )
 }
 
 pub fn remove_library_skill(user_home: &Path, name: &str) -> Result<()> {
