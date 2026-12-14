@@ -1007,6 +1007,17 @@ def build_comparison(cells_report: Sequence[Dict[str, Any]]) -> List[Dict[str, A
     return rows
 
 
+def format_second_boot_idempotency(idemp: Optional[Dict[str, Any]]) -> str:
+    """Classify second-boot idempotency outcome as PASS, SKIPPED (not executed), or FAIL."""
+    if not isinstance(idemp, dict) or not idemp:
+        return "SKIPPED"
+    if idemp.get("ok") is True:
+        return "PASS"
+    if idemp.get("skipped_reason"):
+        return "SKIPPED"
+    return "FAIL"
+
+
 def render_markdown_report(report: Dict[str, Any]) -> str:
     env = report["environment"]
     lines = [
@@ -1056,8 +1067,7 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
                 if act
                 else "-"
             )
-            idemp = bdata.get("second_boot_idempotency") or {}
-            idemp_str = "PASS" if idemp.get("ok") else "FAIL"
+            idemp_str = format_second_boot_idempotency(bdata.get("second_boot_idempotency"))
             lines.append(
                 f"| `{cell['id']}` | `{label}` | {s['ok_rounds']}/{s['planned_rounds']} "
                 f"| {_fmt(m['first_probeable_ms_median'])} | {_fmt(m['healthy_ready_ms_median'])} "

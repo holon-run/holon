@@ -162,6 +162,108 @@ class SummaryAndAnomalyTests(unittest.TestCase):
         self.assertEqual(len(summary["anomalies"]["isolated"]), 1)
         self.assertEqual(len(summary["anomalies"]["errors"]), 1)
 
+    def test_markdown_report_distinguishes_pass_skipped_and_fail_idempotency(self) -> None:
+        self.assertEqual(run.format_second_boot_idempotency({"ok": True}), "PASS")
+        self.assertEqual(
+            run.format_second_boot_idempotency(
+                {"ok": False, "skipped_reason": "round 1 status was timeout"}
+            ),
+            "SKIPPED",
+        )
+        self.assertEqual(run.format_second_boot_idempotency(None), "SKIPPED")
+        self.assertEqual(
+            run.format_second_boot_idempotency({"ok": False, "failures": ["duplicate events"]}),
+            "FAIL",
+        )
+
+        empty_summary = run.summarize_binary_rounds([], planned_rounds=3)
+        row_counts = {
+            "agent_identities_active": 25,
+            "agent_identities_deleted": 0,
+            "agent_identity_reservations_retired": 0,
+            "agent_deletion_jobs_completed": 0,
+            "turn_records_total": 100,
+            "dispatch_memory_checkpoints_done": 100,
+            "dispatch_memory_checkpoints_unfinished": 0,
+            "timers_active": 25,
+            "wait_conditions_active": 25,
+            "db_size_bytes": 1024,
+        }
+        report = {
+            "schema": run.SCHEMA_VERSION,
+            "seed": 5317,
+            "profile": "matrix",
+            "rounds": 3,
+            "environment": {
+                "recorded_at_utc": "2026-12-14T00:00:00Z",
+                "git_sha": "deadbeef",
+                "git_dirty": False,
+                "rustc_version": "rustc 1.91.1",
+                "python_version": "3.9.12",
+                "python_sqlite_version": "3.40.0",
+                "os": "Linux",
+                "machine": "x86_64",
+                "cpu_count": 8,
+                "disk_filesystem_type": "ext4",
+                "cache_policy": {"os_page_cache": "unknown"},
+            },
+            "binaries": {
+                "baseline": {
+                    "profile_hint": "release",
+                    "version": "holon 0.64.0",
+                    "sha256": "0" * 64,
+                    "size_bytes": 100,
+                }
+            },
+            "cells": [
+                {
+                    "id": "cell-pass",
+                    "fixture": {"validation": {"row_counts": row_counts}},
+                    "binaries": {
+                        "baseline": {
+                            "summary": empty_summary,
+                            "second_boot_idempotency": {"ok": True},
+                        }
+                    },
+                },
+                {
+                    "id": "cell-skipped",
+                    "fixture": {"validation": {"row_counts": row_counts}},
+                    "binaries": {
+                        "baseline": {
+                            "summary": empty_summary,
+                            "second_boot_idempotency": {
+                                "ok": False,
+                                "skipped_reason": "round 1 status was timeout",
+                            },
+                        }
+                    },
+                },
+                {
+                    "id": "cell-fail",
+                    "fixture": {"validation": {"row_counts": row_counts}},
+                    "binaries": {
+                        "baseline": {
+                            "summary": empty_summary,
+                            "second_boot_idempotency": {
+                                "ok": False,
+                                "failures": ["second boot emitted 1 duplicate recovery events"],
+                            },
+                        }
+                    },
+                },
+            ],
+            "comparison": [],
+        }
+        md = run.render_markdown_report(report)
+        self.assertIn("| `cell-pass` | `baseline` |", md)
+        self.assertIn(" | PASS |\n", md)
+        self.assertIn("| `cell-skipped` | `baseline` |", md)
+        self.assertIn(" | SKIPPED |\n", md)
+        self.assertIn("| `cell-fail` | `baseline` |", md)
+        self.assertIn(" | FAIL |\n", md)
+        self.assertFalse(md.endswith("\n\n"), "rendered markdown must not have a trailing blank line")
+
 
 class AbnormalCleanupTests(unittest.TestCase):
     def _pid_alive(self, pid: int) -> bool:
