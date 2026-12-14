@@ -9,9 +9,8 @@ use super::*;
 use crate::{
     config::{
         normalize_credential_profile_fields, runtime_acp_write_key, set_provider_headers,
-        set_runtime_acp_json_key, unset_provider_headers, write_credential_profile_at,
-        ApiPromptConfigFile, AppConfig, CredentialProfileFile, ProviderConfigFile,
-        ProviderEndpointId, ProviderId,
+        set_runtime_acp_json_key, unset_provider_headers, ApiPromptConfigFile, AppConfig,
+        CredentialProfileFile, ProviderConfigFile, ProviderEndpointId, ProviderId,
     },
     daemon::RuntimeStatusResponse,
     runtime::AcpInteractionOutcome,
@@ -1668,6 +1667,8 @@ pub async fn list_credentials(
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
     let config = state.host.config();
     let path = credential_store_path(&config.home_dir);
+    let caller = declared_control_caller(&headers)?;
+    tracing::debug!(?caller, "list runtime credential profiles");
     let profiles = list_credential_profiles_at(&path).map_err(error_response)?;
     Ok(Json(CredentialListResponse { ok: true, profiles }))
 }
@@ -1679,9 +1680,9 @@ pub async fn set_credential(
     ApiJson(request): ApiJson<SetRuntimeCredentialRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
-    let config = state.host.config();
-    let path = credential_store_path(&config.home_dir);
     let kind = CredentialKind::parse(&request.kind).map_err(error_response)?;
+    let caller = declared_control_caller(&headers)?;
+    tracing::debug!(?caller, "set runtime credential");
     let entry = normalize_credential_profile_fields(CredentialProfileFile {
         kind,
         material: request.material,
@@ -1692,11 +1693,10 @@ pub async fn set_credential(
         oauth: None,
     })
     .map_err(error_response)?;
-    let profile_status =
-        write_credential_profile_at(&path, &profile, entry).map_err(error_response)?;
-    let reload_generation = state
+    let (profile_status, reload_generation) = state
         .host
-        .schedule_config_reload()
+        .update_runtime_credential(&profile, Some(entry))
+        .await
         .map_err(error_response)?;
     Ok(Json(RuntimeCredentialMutationResponse {
         ok: true,
@@ -1711,12 +1711,12 @@ pub async fn delete_credential(
     Path(profile): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
-    let config = state.host.config();
-    let path = credential_store_path(&config.home_dir);
-    let profile_status = remove_credential_profile_at(&path, &profile).map_err(error_response)?;
-    let reload_generation = state
+    let caller = declared_control_caller(&headers)?;
+    tracing::debug!(?caller, "remove runtime credential");
+    let (profile_status, reload_generation) = state
         .host
-        .schedule_config_reload()
+        .update_runtime_credential(&profile, None)
+        .await
         .map_err(error_response)?;
     Ok(Json(RuntimeCredentialMutationResponse {
         ok: true,

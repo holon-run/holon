@@ -924,7 +924,11 @@ pub enum ConfigCommands {
         #[command(subcommand)]
         command: ConfigProviderCommands,
     },
+    /// Manage credential profiles through the local daemon (except local OAuth).
     Credentials {
+        /// Maintain the local store only, with the daemon stopped. Not valid for OAuth.
+        #[arg(long)]
+        offline: bool,
         #[command(subcommand)]
         command: ConfigCredentialCommands,
     },

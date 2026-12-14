@@ -124,6 +124,174 @@ async fn malformed_declaration_is_not_an_absent_caller() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn credential_modes_preserve_admission_across_callers() -> Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let f = Fixture::new().await?;
+    let running = f.host.config().home_dir.clone();
+    // The test router skips the CLI serve startup that normally owns this lease.
+    let lease = holon::runtime_db::RuntimeDbLock::try_lock(
+        f.host.config().runtime_db_maintenance_lock_path(),
+    )?;
+    f.host.adopt_runtime_db_maintenance_lease(lease).await?;
+    let stopped = f.home.path();
+    let gh = stopped.join("gh");
+    fs::write(
+        &gh,
+        "#!/bin/sh\nprintf '%s\\n' \"$MOCK_TOKEN\"\nprintf '%s\\n' \"$MOCK_TOKEN\" >&2\n",
+    )?;
+    fs::set_permissions(gh, fs::Permissions::from_mode(0o700))?;
+    let sentinel = "synthetic-credential-marker";
+    for offline in [false, true] {
+        let mut malformed = f.command(Some("bad/id"), &["config", "credentials"]);
+        if offline {
+            malformed.arg("--offline");
+        }
+        let out = malformed.arg("list").output().await?;
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(HOLON_CALLER_AGENT_ID_ENV));
+        for caller in CALLERS {
+            for operation in [
+                &["import", "--from", "gh", B][..],
+                &["set", B, "--kind", "bearer_token", "--material", sentinel][..],
+                &["list"][..],
+                &["remove", B][..],
+            ] {
+                for allow in [false, true] {
+                    let mut cmd = f.command(caller, &["config", "credentials"]);
+                    let home = if offline && allow { stopped } else { &running };
+                    cmd.env("HOLON_HOME", home)
+                        .env("RUST_LOG", "debug")
+                        .env("PATH", stopped)
+                        .env("MOCK_TOKEN", sentinel);
+                    if offline {
+                        cmd.arg("--offline");
+                    } else if !allow {
+                        cmd.env("HOLON_CONTROL_TOKEN", "wrong");
+                    }
+                    let store = home.join("credentials.json");
+                    let before = fs::read(&store).ok();
+                    let out = cmd.args(operation).output().await?;
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    assert!(!stderr.contains(sentinel));
+                    assert!(!String::from_utf8_lossy(&out.stdout).contains(sentinel));
+                    assert_eq!(
+                        out.status.success(),
+                        allow,
+                        "offline={offline}, caller={caller:?}, op={}: {stderr}",
+                        operation[0]
+                    );
+                    if !allow {
+                        assert!(
+                            stderr.contains(if offline {
+                                "exclusive ownership"
+                            } else {
+                                "HTTP 401"
+                            }),
+                            "{stderr}"
+                        );
+                        assert!(before == fs::read(store).ok());
+                    } else {
+                        assert!(stderr.contains(&format!("caller={caller:?}")));
+                        let data: Value = serde_json::from_slice(&out.stdout)?;
+                        if operation[0] == "list" {
+                            assert_eq!(data[0]["profile"], B);
+                        } else {
+                            assert_eq!(data["credential"]["profile"], B);
+                            assert_eq!(data["credential"]["configured"], operation[0] != "remove");
+                            assert_eq!(
+                                data["applied_via"],
+                                if offline {
+                                    "offline_store"
+                                } else {
+                                    "daemon_api"
+                                }
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let audit = f
+        .host
+        .runtime_db()
+        .audit_events()
+        .range(None, None, None, false, 1000)?;
+    assert!(!audit.is_empty());
+    assert!(!serde_json::to_string(&audit)?.contains(sentinel));
+    Ok(())
+}
+
+#[tokio::test]
+async fn credential_mutations_do_not_fall_back_or_retry() -> Result<()> {
+    use axum::{routing::get, Json, Router};
+    use std::sync::{Arc, Mutex};
+    let f = Fixture::new().await?;
+    let home = f.home.path();
+    let store = home.join("credentials.json");
+    let sentinel = "synthetic-unknown-outcome";
+    let args = [
+        "config",
+        "credentials",
+        "set",
+        B,
+        "--kind",
+        "bearer_token",
+        "--material",
+        sentinel,
+    ];
+    let mismatch = f.command(Some(A), &args).output().await?;
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("does not match"));
+    assert!(!store.exists());
+    let mut config = f.get(None, "control/runtime/config").await?;
+    config["config_file_path"] = serde_json::to_value(holon::config::persisted_config_path(home))?;
+    for (status, diagnostic) in [
+        (StatusCode::NOT_FOUND, "HTTP 404"),
+        (StatusCode::OK, "commit outcome unknown"),
+        (StatusCode::BAD_GATEWAY, "commit outcome unknown"),
+    ] {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let seen = writes.clone();
+        let probe = config.clone();
+        let router = Router::new()
+            .route(
+                "/api/control/runtime/config",
+                get(move || async move { Json(probe) }),
+            )
+            .fallback(
+                move |method: Method, headers: axum::http::HeaderMap| async move {
+                    seen.lock()
+                        .unwrap()
+                        .push((method, headers.get(HOLON_CALLER_AGENT_ID_HEADER).cloned()));
+                    (status, sentinel)
+                },
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let task = tokio::spawn(async move { axum::serve(listener, router).await });
+        let out = f
+            .command(Some(A), &args)
+            .env("HOLON_HTTP_ADDR", addr.to_string())
+            .output()
+            .await?;
+        task.abort();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains(sentinel));
+        assert!(out.stdout.is_empty());
+        assert!(stderr.contains(diagnostic), "{stderr}");
+        assert_eq!(
+            *writes.lock().unwrap(),
+            vec![(Method::PUT, Some(A.parse()?))]
+        );
+        assert!(!store.exists());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn u1_explicit_views_and_defaults() -> Result<()> {
     let f = Fixture::new().await?;
@@ -627,7 +795,7 @@ async fn u5_workspace_management_preserves_offline_boundaries() -> Result<()> {
         if caller.is_some() {
             for (args, reason) in [
                 (
-                    &["config", "credentials", "list"][..],
+                    &["config", "credentials", "oauth", "logout", "demo"][..],
                     "local operator-only",
                 ),
                 (

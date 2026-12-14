@@ -311,6 +311,12 @@ async fn run_runtime_command(
         return run_tui(config, *no_alt_screen, Some(client), agent.clone()).await;
     }
 
+    // Take ownership before the initial credential snapshot, not just before binding.
+    if let Commands::Serve { options } = command {
+        let lease = credential_maintenance_lease()
+            .context("serve requires exclusive runtime database maintenance ownership")?;
+        return serve(AppConfig::load()?, options, logs, lease).await;
+    }
     let config = if runtime_command_uses_config_inspection(&command) {
         AppConfig::load_for_config_inspection()?
     } else {
@@ -327,7 +333,9 @@ async fn run_runtime_command(
             }))
         }
         Commands::Commands => print_json(&serde_json::to_value(holon::cli::collect_snapshot())?),
-        Commands::Serve { options } => serve(config, options, logs).await,
+        Commands::Serve { .. } => {
+            unreachable!("serve acquires the maintenance lease before loading")
+        }
         Commands::Daemon { json, command } => handle_daemon_command(config, json, command).await,
         Commands::Prompt { text, agent } => {
             let client = LocalClient::new(config)?;
@@ -1503,6 +1511,7 @@ async fn serve(
     mut config: AppConfig,
     options: ServeOptions,
     logs: Option<&holon::daemon::logging::ManagedDaemonLog>,
+    maintenance_lease: RuntimeDbLock,
 ) -> Result<()> {
     warn_legacy_acp_config(&config.config_file_path);
     let (options, registration_lock) = if std::env::var_os(PRE_SERVER_PREPARED_ENV).is_some() {
@@ -1580,9 +1589,10 @@ async fn serve(
         startup_dispatch,
     ) = startup
         .observe("serve_startup", async {
-            let maintenance_lease =
-                RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())
-                    .context("serve requires exclusive runtime database maintenance ownership")?;
+            anyhow::ensure!(
+                maintenance_lease.path() == config.runtime_db_maintenance_lock_path(),
+                "runtime maintenance lease path mismatch"
+            );
             if std::env::var_os(PRE_SERVER_PREPARED_ENV).is_none() {
                 prepare_runtime_before_server_observed_with_maintenance_lease(
                     &config,
@@ -8339,7 +8349,9 @@ async fn handle_config_command(command: ConfigCommands) -> Result<()> {
         },
         ConfigCommands::Unset { key } => config_unset_command(key).await,
         ConfigCommands::Providers { command } => handle_config_providers_command(command).await,
-        ConfigCommands::Credentials { command } => config_credentials::handle(command).await,
+        ConfigCommands::Credentials { offline, command } => {
+            config_credentials::handle(offline, command).await
+        }
         ConfigCommands::Connector { command } => config_mcp::handle(command).await,
         ConfigCommands::Models { command } => handle_config_models_command(command).await,
         ConfigCommands::ModelProviders { command } => {
@@ -9092,11 +9104,17 @@ fn config_file_path() -> std::path::PathBuf {
     persisted_config_path(&home_dir)
 }
 
-fn credentials_file_path() -> std::path::PathBuf {
-    let home_dir = std::env::var("HOLON_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| default_holon_home());
-    credential_store_path(&home_dir)
+fn credential_maintenance_lease() -> Result<RuntimeDbLock> {
+    let home = credential_home()?;
+    RuntimeDbLock::try_lock(AppConfig::maintenance_lock_path_for_home(&home))
+}
+
+fn credential_home() -> Result<std::path::PathBuf> {
+    match std::env::var("HOLON_HOME") {
+        Ok(home) if !home.is_empty() => Ok(home.into()),
+        Err(std::env::VarError::NotPresent) => Ok(default_holon_home()),
+        _ => anyhow::bail!("invalid HOLON_HOME"),
+    }
 }
 
 fn trim_trailing_newlines(value: &mut String) {

@@ -10,7 +10,7 @@ fn cli(home: &Path) -> Command {
     cmd.env_clear()
         .env("HOME", home)
         .env("HOLON_HOME", home)
-        .args(["config", "credentials"])
+        .args(["config", "credentials", "--offline"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -40,6 +40,93 @@ async fn run(mut cmd: Command, input: &str, expected_success: bool, hidden: &[&s
         output.status.success() == expected_success,
         "unexpected credential command outcome"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_credentials_never_touch_a_stopped_store() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let store = credential_store_path(home);
+    // Reading the store here would surface a JSON error instead of the daemon diagnostic.
+    let invalid = "synthetic-unreadable-store";
+    std::fs::write(&store, invalid)?;
+    for args in [
+        &["list"][..],
+        &[
+            "set",
+            "demo",
+            "--kind",
+            "bearer_token",
+            "--material",
+            invalid,
+        ],
+        &["remove", "demo"],
+        &["import", "--from", "gh", "demo"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_holon"))
+            .env_clear()
+            .env("HOME", home)
+            .env("HOLON_HOME", home)
+            .env("PATH", home)
+            .args(["config", "credentials"])
+            .args(args)
+            .output()
+            .await?;
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains(invalid));
+        assert!(
+            stderr.contains("daemon") && stderr.contains("--offline"),
+            "{stderr}"
+        );
+        assert!(out.stdout.is_empty());
+        assert!(std::fs::read_to_string(&store)? == invalid);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn offline_credentials_exclude_startup_during_import() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let gh = home.join("gh");
+    std::fs::write(&gh, "#!/bin/sh\n: > ready\nwhile [ ! -e release ]; do /bin/sleep 0.05; done\nprintf 'synthetic-import\\n'\n")?;
+    std::fs::set_permissions(gh, std::fs::Permissions::from_mode(0o700))?;
+    let import = cli(home)
+        .env("PATH", home)
+        .current_dir(home)
+        .args(["import", "--from", "gh", "demo"])
+        .spawn()?;
+    let ready = timeout(Duration::from_secs(5), async {
+        while !home.join("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let serve = timeout(
+        Duration::from_secs(5),
+        Command::new(env!("CARGO_BIN_EXE_holon"))
+            .env_clear()
+            .env("HOME", home)
+            .env("HOLON_HOME", home)
+            .arg("serve")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    std::fs::write(home.join("release"), "")?;
+    ready?;
+    let serve = serve??;
+    assert!(!serve.status.success());
+    let stderr = String::from_utf8_lossy(&serve.stderr);
+    assert!(
+        stderr.contains("exclusive runtime database maintenance ownership"),
+        "{stderr}"
+    );
+    assert!(import.wait_with_output().await?.status.success());
     Ok(())
 }
 

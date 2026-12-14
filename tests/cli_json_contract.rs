@@ -1022,6 +1022,7 @@ fn config_credentials_json_contract_is_stable_and_redacted() {
         &[
             "config",
             "credentials",
+            "--offline",
             "set",
             "demo",
             "--kind",
@@ -1048,7 +1049,7 @@ fn config_credentials_json_contract_is_stable_and_redacted() {
         })
     );
 
-    let list = run_json(&home, &["config", "credentials", "list"]);
+    let list = run_json(&home, &["config", "credentials", "--offline", "list"]);
     assert_eq!(
         list,
         json!([
@@ -1070,7 +1071,10 @@ fn config_credentials_json_contract_is_stable_and_redacted() {
         "credential list JSON must not expose credential material"
     );
 
-    let removed = run_json(&home, &["config", "credentials", "remove", "demo"]);
+    let removed = run_json(
+        &home,
+        &["config", "credentials", "--offline", "remove", "demo"],
+    );
     assert_eq!(
         removed,
         json!({
@@ -1089,7 +1093,7 @@ fn config_credentials_json_contract_is_stable_and_redacted() {
         })
     );
 
-    let empty_list = run_json(&home, &["config", "credentials", "list"]);
+    let empty_list = run_json(&home, &["config", "credentials", "--offline", "list"]);
     assert_eq!(empty_list, json!([]));
 }
 
@@ -1709,6 +1713,7 @@ fn onboard_json_contract_is_secret_safe_and_actionable() {
         &[
             "config",
             "credentials",
+            "--offline",
             "set",
             "demo",
             "--kind",

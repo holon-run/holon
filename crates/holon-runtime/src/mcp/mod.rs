@@ -296,7 +296,7 @@ pub(crate) const MCP_SESSION_REAPER_INTERVAL: Duration = Duration::from_secs(30)
 /// Host-owned registry of active MCP subscription workers, pooled tool sessions,
 /// and credential I/O lock.
 pub(crate) struct McpHostState {
-    pub(crate) credential_lock: Arc<AsyncMutex<()>>,
+    pub(crate) credential_lock: credentials::CredentialLock,
     pub(crate) workers: Mutex<HashMap<String, ActiveWorker>>,
     pub(crate) shutdown_token: CancellationToken,
     pub(crate) session_pool: McpSessionPool,
@@ -306,7 +306,7 @@ pub(crate) struct McpHostState {
 impl Default for McpHostState {
     fn default() -> Self {
         Self {
-            credential_lock: Arc::new(AsyncMutex::new(())),
+            credential_lock: Arc::new(AsyncMutex::new(HashMap::new())),
             workers: Mutex::new(HashMap::new()),
             shutdown_token: CancellationToken::new(),
             session_pool: McpSessionPool::new(),

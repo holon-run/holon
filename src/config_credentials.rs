@@ -1,11 +1,15 @@
 use anyhow::{anyhow, bail, Context, Result};
 use holon::{
     cli::ConfigCredentialCommands,
-    client::{local_config::LocalConfigClient, wire::SetRuntimeCredentialRequest},
+    client::{
+        local_config::LocalConfigClient,
+        wire::{RuntimeConfigReloadState, SetRuntimeCredentialRequest},
+        ConnectionConfig,
+    },
     config::{
-        list_credential_profiles_at, normalize_credential_profile_fields,
-        remove_credential_profile_at, set_credential_profile_at, write_credential_profile_at,
-        CredentialKind, CredentialProfileFile,
+        credential_store_path, list_credential_profiles_at, normalize_credential_profile_fields,
+        remove_credential_profile_at, write_credential_profile_at, CredentialKind,
+        CredentialProfileFile,
     },
 };
 use serde::Deserialize;
@@ -28,13 +32,42 @@ struct ProfileInput {
     headers: BTreeMap<String, String>,
 }
 
-pub(super) async fn handle(command: ConfigCredentialCommands) -> Result<()> {
-    if super::cli_invocation_context()?.is_some() {
-        bail!("holon config credentials is a local operator-only command");
+pub(super) async fn handle(offline: bool, command: ConfigCredentialCommands) -> Result<()> {
+    let caller = super::control_caller()?;
+    let home = super::credential_home()?;
+    let path = credential_store_path(&home);
+    if let ConfigCredentialCommands::Oauth { command } = command {
+        if offline {
+            bail!("--offline is not supported for OAuth");
+        }
+        if caller.is_some() {
+            bail!("holon config credentials oauth is a local operator-only command");
+        }
+        return oauth::handle(&path, command).await;
     }
-    let path = super::credentials_file_path();
-    let status = match command {
-        ConfigCredentialCommands::Oauth { command } => return oauth::handle(&path, command).await,
+    let _lease;
+    let client = if offline {
+        _lease = super::credential_maintenance_lease().context(
+            "offline credentials require exclusive ownership; stop the local daemon first",
+        )?;
+        None
+    } else {
+        // AppConfig loads credentials, which are exclusively the daemon's concern here.
+        let http = std::env::var_os("HOLON_HTTP_ADDR");
+        let config = ConnectionConfig {
+            socket_path: std::env::var_os("HOLON_SOCKET_PATH")
+                .map(Into::into)
+                .unwrap_or_else(|| home.join("run/holon.sock")),
+            http_addr: "127.0.0.1:7878".into(),
+            control_token: std::env::var("HOLON_CONTROL_TOKEN").ok(),
+            default_agent_id: String::new(),
+            home_dir: home,
+        };
+        Some(LocalConfigClient::credentials(config, std::env::var_os("HOLON_HOME").is_some(), http.as_deref(), caller.clone()).await
+            .context("credentials require the local daemon; start it or explicitly use --offline with the daemon stopped")?)
+    };
+    let (profile, entry) = match command {
+        ConfigCredentialCommands::Oauth { .. } => unreachable!(),
         ConfigCredentialCommands::Set {
             profile,
             kind,
@@ -72,27 +105,7 @@ pub(super) async fn handle(command: ConfigCredentialCommands) -> Result<()> {
                 }
             };
             let entry = build_profile(kind, input)?;
-            if let Some(client) = local_credential_client().await? {
-                let response = client
-                    .set_runtime_credential(
-                        &profile,
-                        &SetRuntimeCredentialRequest {
-                            kind: kind.as_str().into(),
-                            material: entry.material,
-                            username: entry.username,
-                            password: entry.password,
-                            fields: entry.fields,
-                            headers: entry.headers,
-                        },
-                    )
-                    .await?;
-                return super::print_json(&json!({
-                    "applied_via": "daemon_api",
-                    "credential": response.profile,
-                    "reload_generation": response.reload_generation,
-                }));
-            }
-            write_credential_profile_at(&path, &profile, entry)?
+            (profile, Some(entry))
         }
         ConfigCredentialCommands::Import {
             profile,
@@ -127,34 +140,73 @@ pub(super) async fn handle(command: ConfigCredentialCommands) -> Result<()> {
             if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 bail!("GitHub CLI returned invalid token output");
             }
-            set_credential_profile_at(&path, &profile, CredentialKind::BearerToken, token)?
+            (
+                profile,
+                Some(build_profile(
+                    CredentialKind::BearerToken,
+                    ProfileInput {
+                        material: Some(token),
+                        ..Default::default()
+                    },
+                )?),
+            )
         }
         ConfigCredentialCommands::List => {
-            return super::print_json(&serde_json::to_value(list_credential_profiles_at(&path)?)?);
+            let profiles = match client {
+                Some(client) => client.list_runtime_credentials().await?,
+                None => list_credential_profiles_at(&path)?,
+            };
+            tracing::debug!(
+                ?caller,
+                offline,
+                count = profiles.len(),
+                "credential profiles listed"
+            );
+            return super::print_json(&serde_json::to_value(profiles)?);
         }
-        ConfigCredentialCommands::Remove { profile } => {
-            if let Some(client) = local_credential_client().await? {
-                let response = client.remove_runtime_credential(&profile).await?;
-                return super::print_json(&json!({
-                    "applied_via": "daemon_api",
-                    "credential": response.profile,
-                    "reload_generation": response.reload_generation,
-                }));
+        ConfigCredentialCommands::Remove { profile } => (profile, None),
+    };
+    let operation = if entry.is_some() { "put" } else { "delete" };
+    tracing::debug!(?caller, offline, operation, %profile, "credential mutation");
+    let Some(client) = client else {
+        let status = match entry {
+            Some(entry) => write_credential_profile_at(&path, &profile, entry)?,
+            None => remove_credential_profile_at(&path, &profile)?,
+        };
+        return super::print_json(&json!({"applied_via":"offline_store", "credential":status}));
+    };
+    let response = match entry {
+        Some(entry) => {
+            client
+                .set_runtime_credential(
+                    &profile,
+                    &SetRuntimeCredentialRequest {
+                        kind: entry.kind.as_str().into(),
+                        material: entry.material,
+                        username: entry.username,
+                        password: entry.password,
+                        fields: entry.fields,
+                        headers: entry.headers,
+                    },
+                )
+                .await?
+        }
+        None => client.remove_runtime_credential(&profile).await?,
+    };
+    let generation = response.reload_generation;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let reload = client.credential_runtime().await.context("credential committed; reload outcome unknown")?.reload;
+            if reload.completed_generation >= generation {return Ok::<_,anyhow::Error>(());}
+            if reload.state == RuntimeConfigReloadState::Failed && reload.requested_generation >= generation {
+                bail!("credential committed but not applied: runtime reload failed (generation {generation})");
             }
-            remove_credential_profile_at(&path, &profile)?
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-    };
-    super::print_json(&json!({ "applied_via": "offline_store", "credential": status }))
-}
-
-async fn local_credential_client() -> Result<Option<LocalConfigClient>> {
-    let Some((client, daemon)) = super::local_runtime_config().await? else {
-        return Ok(None);
-    };
-    if daemon.config_file_path != super::config_file_path() {
-        bail!("local daemon configuration path does not match the selected credential store");
-    }
-    Ok(Some(client))
+    }).await.context("credential committed; reload still pending")??;
+    super::print_json(
+        &json!({"applied_via":"daemon_api", "credential":response.profile,"reload_generation":generation}),
+    )
 }
 
 fn read_profile_json(reader: impl std::io::Read) -> Result<ProfileInput> {
