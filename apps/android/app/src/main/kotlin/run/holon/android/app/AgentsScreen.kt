@@ -47,11 +47,13 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
@@ -75,7 +77,8 @@ internal fun AgentsScreen(state: HolonUiState, viewModel: AgentsActions) {
         !state.online -> "离线缓存"
         else -> "连接异常"
     }
-    val filtered = state.filteredAgents
+    val groups = remember(state.agentsState) { state.agentGroups() }
+    val live = state.online && state.rosterState == AgentRosterState.Synced && !switchingNetwork
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
@@ -90,7 +93,7 @@ internal fun AgentsScreen(state: HolonUiState, viewModel: AgentsActions) {
                             Icon(Icons.Default.ExpandMore, contentDescription = ui("切换网络"), modifier = Modifier.size(20.dp))
                         }
                         Text(
-                            ui("${if (rosterKnown) state.agents.size else "—"} 个 Agent") + " · " + ui(rosterStatus) +
+                            ui("${if (rosterKnown) state.agents.sumOf { 1 + it.foldedSubagentCount } else "—"} 个 Agent") + " · " + ui(rosterStatus) +
                                 (state.lastSyncedAt?.let { " ${syncClock(it)}" } ?: ""),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -149,20 +152,44 @@ internal fun AgentsScreen(state: HolonUiState, viewModel: AgentsActions) {
                 modifier = Modifier.fillMaxWidth().weight(1f),
             ) {
                 LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
-                    items(filtered, key = AgentSummary::id) { agent ->
-                        AgentConversationRow(
-                            agent,
-                            operatorPreview = state.operatorPreviews[agent.id],
-                            unreadCount =
-                                if (state.briefReadStatesLoaded) agent.unreadCount(state.briefReadStates)
-                                else if (state.readBriefsLoaded && agent.hasUnreadBrief(state.readBriefIds)) 1
-                                else 0,
-                            onClick = { viewModel.openAgent(agent) },
-                            live = state.online && state.rosterState == AgentRosterState.Synced && !switchingNetwork,
-                        )
-                        HorizontalDivider(modifier = Modifier.padding(start = 76.dp, end = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                    groups.forEach { group ->
+                        val root = group.root
+                        item(key = "root:${root.id}") {
+                            RosterRow(root, state, viewModel, live)
+                            if (group.total > 0) SubagentSummary(group, live) {
+                                viewModel.subagentAction(root.id, SubagentAction.Toggle)
+                            }
+                            RosterDivider()
+                        }
+                        items(group.children, key = { "child:${root.id}:${it.id}" }) { child ->
+                            Column(Modifier.padding(start = 24.dp)) {
+                                RosterRow(child, state, viewModel, live)
+                                RosterDivider()
+                            }
+                        }
+                        if (group.showMore || group.loadPage) item(key = "more:${root.id}") {
+                            val action = if (group.showMore) SubagentAction.More else SubagentAction.Load
+                            val loading = group.window.request != null
+                            if (group.loadPage && live && !loading && !group.window.failed) {
+                                LaunchedEffect(root.id, group.window.page?.nextCursor) {
+                                    viewModel.subagentAction(root.id, SubagentAction.Load)
+                                }
+                            }
+                            TextButton(
+                                onClick = { viewModel.subagentAction(root.id, action) },
+                                enabled = group.showMore || (live && group.window.failed && !loading),
+                                modifier = Modifier.padding(start = 68.dp),
+                            ) {
+                                Text(ui(when {
+                                    group.showMore -> "查看更多子 Agent"
+                                    !live -> "离线缓存"
+                                    group.window.failed -> "加载失败，点击重试"
+                                    else -> "加载中"
+                                }))
+                            }
+                        }
                     }
-                    if (filtered.isEmpty()) item {
+                    if (groups.isEmpty()) item {
                         when {
                             !rosterKnown && rosterLoading ->
                                 EmptyPage(ui("正在加载 Agent…"), ui("正在连接并获取此网络的 Agent 列表。"))
@@ -193,6 +220,53 @@ internal fun AgentsScreen(state: HolonUiState, viewModel: AgentsActions) {
             }
         }
         TextButton(onClick = { networkChooser = false; viewModel.beginAddNetwork() }, modifier = Modifier.padding(8.dp)) { Text(ui("添加网络")) }
+    }
+}
+
+@Composable
+private fun RosterRow(agent: AgentSummary, state: HolonUiState, actions: AgentsActions, live: Boolean) {
+    AgentConversationRow(
+        agent,
+        operatorPreview = state.operatorPreviews[agent.id],
+        unreadCount =
+            if (state.briefReadStatesLoaded) agent.unreadCount(state.briefReadStates)
+            else if (state.readBriefsLoaded && agent.hasUnreadBrief(state.readBriefIds)) 1
+            else 0,
+        onClick = { actions.openAgent(agent) },
+        live = live,
+    )
+}
+
+@Composable
+private fun RosterDivider() {
+    HorizontalDivider(Modifier.padding(start = 76.dp, end = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+}
+
+@Composable
+private fun SubagentSummary(group: AgentGroup, live: Boolean, toggle: () -> Unit) {
+    val label = buildList {
+        add(ui("${group.total} 个子 Agent"))
+        if (live && group.replies > 0) add(ui("${group.replies} 个待回复"))
+        if (live && group.attention > 0) add(ui("${group.attention} 个需关注"))
+        if (live && group.running > 0) add(ui("${group.running} 个运行中"))
+    }.joinToString(" · ")
+    Row(
+        Modifier.fillMaxWidth().padding(start = 52.dp)
+            .clickable(enabled = !group.searchExpanded, role = Role.Button, onClick = toggle)
+            .heightIn(min = 48.dp).padding(end = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            Icons.Default.ExpandMore,
+            contentDescription = ui(if (group.expanded) "已展开" else "已折叠"),
+            modifier = Modifier.size(24.dp).rotate(if (group.expanded) 0f else -90f),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            label, style = MaterialTheme.typography.labelLarge,
+            color = if (live && group.replies + group.attention > 0) MaterialTheme.colorScheme.error
+                else MaterialTheme.colorScheme.primary,
+        )
     }
 }
 

@@ -25,6 +25,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import run.holon.client.wire.generated.models.AgentListEntry
+import run.holon.client.wire.generated.models.SubagentListPage
 import run.holon.client.wire.generated.models.CurrentUserResponse
 import run.holon.client.wire.generated.models.ErrorResponse
 import run.holon.client.wire.generated.models.HandshakeResponse
@@ -142,6 +143,20 @@ public class HolonHttpClient internal constructor(
             path = "agents/list",
             serializer = ListSerializer(AgentListEntry.serializer()),
         ).map(AgentListEntry::toAgentSummary)
+
+    public fun foldedSubagents(agentId: String, cursor: String? = null, limit: Int = 5): FoldedSubagentPage {
+        require(limit in 1..100)
+        val page = get(
+            path = "agents/${encodePathSegment(agentId.pathSegment())}/subagents",
+            query = buildMap {
+                put("filter", "folded")
+                put("limit", limit.toString())
+                cursor?.let { put("cursor", it) }
+            },
+            serializer = SubagentListPage.serializer(),
+        )
+        return FoldedSubagentPage(page.subagents.map { it.toAgentSummary(agentId) }, page.nextCursor)
+    }
 
     /** Reads opaque PNG bytes; capability negotiation belongs to the session owner. */
     public fun readAgentAvatar(
