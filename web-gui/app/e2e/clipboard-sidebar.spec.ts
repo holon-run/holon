@@ -83,12 +83,16 @@ test("one- and two-line agents align status with copy without hover movement", a
   await request.post(`/__e2e__/configure?session=${encodeURIComponent(sessionFor(info))}`, { data: { visibleAgentIds: ["bootstrap-agent", "agent-ecosystem-researcher"] } });
   await context.route(/\/api\/agents\/(list|snapshot|[^/]+\/state)$/, async (route) => {
     await fetchJsonRoute(route, (data) => {
-      const rename = (value: any) => {
+      const patch = (value: any) => {
         if (!value || typeof value !== "object") return;
         if (value.identity?.agent_id === "agent-ecosystem-researcher") value.identity.name = "Agent调研员";
-        for (const child of Object.values(value)) rename(child);
+        if (value.identity?.agent_id && ("status" in value || "scheduling_posture" in value)) {
+          value.scheduling_posture = { posture: "active_turn", reason: "working" };
+          value.status = "awake_running";
+        }
+        for (const child of Object.values(value)) patch(child);
       };
-      rename(data);
+      patch(data);
       return data;
     }, "response");
   });
