@@ -709,7 +709,56 @@ class HolonHttpClientTest {
             assertEquals("main", agents.single().id)
             assertEquals("Primary", agents.single().displayName)
             assertEquals(1, agents.single().incarnation)
+            assertEquals(0, agents.single().foldedSubagentCount)
+            assertNull(agents.single().rootSupervisorAgentId)
             assertEquals("/agents/list", server.takeRequest().path)
+        }
+    }
+
+    @Test
+    fun `roster preserves supervision and folded pages use an opaque cursor`() {
+        MockWebServer().use { server ->
+            val client = HolonHttpClient(server.url("/").toString())
+            val entry = fixture("agent-list-v1.json").substringAfter("[").substringBeforeLast("]")
+                .replace("\"future_agent_field\"", """
+                    "lifecycle_attachment":"supervision_attached",
+                    "root_supervisor_agent_id":"root",
+                    "direct_supervisor_agent_id":"parent",
+                    "operator_attention":{"kind":"waiting_for_operator","reason":"reply","since":"now"},
+                    "folded_subagent_count":8,"future_agent_field"
+                """.trimIndent())
+            server.enqueue(jsonResponse("""
+                {"runtime_id":"test","event_log_epoch":"epoch","visibility_scope_id":"scope","agents":[{"agent":$entry}]}
+            """.trimIndent()))
+            val child = client.rosterSnapshot().agents.single()
+            assertEquals("supervision_attached", child.lifecycleAttachment)
+            assertEquals("root", child.rootSupervisorAgentId)
+            assertEquals("parent", child.directSupervisorAgentId)
+            assertEquals("waiting_for_operator", child.operatorAttentionKind)
+            assertEquals(8, child.foldedSubagentCount)
+            assertEquals("/agents/snapshot", server.takeRequest().path)
+
+            server.enqueue(jsonResponse("""
+                {"limit":5,"next_cursor":"next","subagents":[{
+                    "identity":{"agent_id":"idle","name":"Review","incarnation":4,"is_default_agent":false,"status":"active"},
+                    "direct_supervisor_agent_id":"parent","updated_at":"now","status":"awake_idle",
+                    "scheduling_posture":{"posture":"idle","reason":"done"},
+                    "latest_brief":{"brief_id":"b","created_at":"now","created_event_seq":7,"preview":"OK"}
+                }]}
+            """.trimIndent()))
+            val page = client.foldedSubagents("root", "a+/=&")
+            val url = checkNotNull(server.takeRequest().requestUrl)
+            assertEquals("/agents/root/subagents", url.encodedPath)
+            assertEquals("folded", url.queryParameter("filter"))
+            assertEquals("5", url.queryParameter("limit"))
+            assertEquals("a+/=&", url.queryParameter("cursor"))
+            assertEquals("next", page.nextCursor)
+            val idle = page.agents.single()
+            assertEquals("root", idle.rootSupervisorAgentId)
+            assertEquals("parent", idle.directSupervisorAgentId)
+            assertEquals(4, idle.incarnation)
+            assertEquals("Review", idle.displayName)
+            assertEquals(7L, idle.latestBrief?.createdEventSeq)
         }
     }
 

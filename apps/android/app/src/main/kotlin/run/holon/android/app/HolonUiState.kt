@@ -73,6 +73,7 @@ internal data class ConnectionUiState(
 internal enum class AgentRosterState { NotLoaded, Cached, Synced }
 
 internal data class AgentsUiState(
+    val subagents: Map<String, SubagentWindow> = emptyMap(),
     val agents: List<AgentSummary> = emptyList(),
     val rosterState: AgentRosterState = AgentRosterState.NotLoaded,
     val operatorPreviews: Map<String, OperatorPreview?> = emptyMap(),
@@ -393,6 +394,8 @@ internal data class HolonUiState(
         networkProfiles: List<NetworkProfile> = this.networkProfiles,
         switchingNetworkId: String? = this.switchingNetworkId,
         agents: List<AgentSummary> = this.agents,
+        subagents: Map<String, SubagentWindow> =
+            if (session?.scopeKey == this.session?.scopeKey && agents.isNotEmpty()) agentsState.subagents else emptyMap(),
         rosterState: AgentRosterState = this.rosterState,
         operatorPreviews: Map<String, OperatorPreview?> = this.operatorPreviews,
         briefReadStates: Map<String, HolonBriefReadState> = this.briefReadStates,
@@ -461,7 +464,7 @@ internal data class HolonUiState(
         search: String = this.search,
     ): HolonUiState = HolonUiState(
         connectionState = ConnectionUiState(phase = phase, baseUrl = baseUrl, token = token, showToken = showToken, allowInsecureHttp = allowInsecureHttp, pendingPairing = pendingPairing, authenticationMethod = authenticationMethod, browserLoginUrl = browserLoginUrl),
-        agentsState = AgentsUiState(agents = agents, rosterState = rosterState, operatorPreviews = operatorPreviews, briefReadStates = briefReadStates, briefReadStatesLoaded = briefReadStatesLoaded, readBriefIds = readBriefIds, readBriefsLoaded = readBriefsLoaded, search = search),
+        agentsState = AgentsUiState(subagents = subagents, agents = agents, rosterState = rosterState, operatorPreviews = operatorPreviews, briefReadStates = briefReadStates, briefReadStatesLoaded = briefReadStatesLoaded, readBriefIds = readBriefIds, readBriefsLoaded = readBriefsLoaded, search = search),
         conversationState = ConversationUiState(enqueueing = enqueueing, stagingAttachment = stagingAttachment, abortingRun = abortingRun, modelCatalog = modelCatalog, modelBusy = modelBusy, modelError = modelError, conversation = conversation, syncState = conversationSyncState, lastSyncedAt = conversationLastSyncedAt, olderTurns = olderTurns, historyBeforeCursor = historyBeforeCursor, hasOlderTurns = hasOlderTurns, historyBusy = historyBusy, outbox = outbox, draft = draft, attachments = attachments, briefs = briefs, briefLoads = briefLoads, selectedBrief = selectedBrief, briefOriginWork = briefOriginWork, workOriginBrief = workOriginBrief, selectedTurn = selectedTurn, fullScreenTurn = fullScreenTurn, conversationDetail = conversationDetail, olderActivitiesBusy = olderActivitiesBusy, olderActivitiesLoaded = olderActivitiesLoaded, activityPageRepair = activityPageRepair, selectedActivity = selectedActivity, selectedToolExecution = selectedToolExecution, detailBusy = detailBusy, reportTarget = reportTarget, reportCategory = reportCategory, reportDescription = reportDescription, reportSubmitting = reportSubmitting, reportError = reportError, sourceInspection = this.sourceInspection?.takeIf { it.scope.matches(session, selectedAgent, conversation) }),
         workState = WorkUiState(workItems = workItems, workItemsLimit = workItemsLimit, workItemsHasMore = workItemsHasMore, workItemsLoadingMore = workItemsLoadingMore, selectedWorkItem = selectedWorkItem, tasks = tasks, tasksBusy = tasksBusy, tasksError = tasksError, selectedTask = selectedTask, taskOutput = taskOutput, workItemsBusy = workItemsBusy),
         filesState = FilesUiState(planFile = planFile, workspaces = workspaces, selectedWorkspace = selectedWorkspace, workspaceDirectory = workspaceDirectory, workspaceBusy = workspaceBusy, preparedArtifact = preparedArtifact, fileLinkOrigin = fileLinkOrigin),

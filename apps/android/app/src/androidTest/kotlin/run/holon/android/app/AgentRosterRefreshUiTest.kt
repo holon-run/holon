@@ -86,6 +86,24 @@ class AgentRosterRefreshUiTest {
     }
 
     @Test
+    fun subagentDisclosureAndChildOpenAreSeparateFromParentOpen() {
+        val root = AgentSummary("root", "Coordinator", false, "active", "awake_idle", "", pending = 0, currentRunId = null)
+        val child = root.copy(id = "child", displayName = "Reviewer", lifecycleAttachment = "supervision_attached", rootSupervisorAgentId = root.id)
+        val state = HolonUiState(agents = listOf(root, child), online = true)
+        withScreen(state) { actions ->
+            compose.onNodeWithText("Reviewer").assertDoesNotExist()
+            compose.onNodeWithText("Coordinator").performClick()
+            assertEquals("root", actions.openedAgentId)
+            compose.onNodeWithText("1 subagent").performClick()
+            assertEquals("root" to SubagentAction.Toggle, actions.lastAction)
+        }
+        withScreen(state.copy(subagents = mapOf("root" to SubagentWindow(expanded = true)))) { actions ->
+            compose.onNodeWithText("Reviewer").performClick()
+            assertEquals("child", actions.openedAgentId)
+        }
+    }
+
+    @Test
     fun cachedRosterStaysVisibleWhileTargetNetworkUpdates() {
         val agent = AgentSummary(
             id = "cached", displayName = "Cached target", isDefault = false,
@@ -176,6 +194,8 @@ class AgentRosterRefreshUiTest {
     private class RecordingAgentsActions : AgentsActions {
         val refreshRequests: MutableList<Boolean> = Collections.synchronizedList(mutableListOf())
         @Volatile var openedAgentId: String? = null
+        @Volatile var lastAction: Pair<String, SubagentAction>? = null
+        override fun subagentAction(rootId: String, action: SubagentAction) { lastAction = rootId to action }
 
         override fun beginAddNetwork() = Unit
         override fun openAgent(agent: AgentSummary) { openedAgentId = agent.id }

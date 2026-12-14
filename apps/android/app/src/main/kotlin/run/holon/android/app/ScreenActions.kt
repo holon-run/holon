@@ -31,6 +31,7 @@ internal interface ConnectionActions {
 }
 
 internal interface AgentsActions {
+    fun subagentAction(rootId: String, action: SubagentAction)
     fun beginAddNetwork(): Unit
     fun openAgent(agent: AgentSummary): Unit
     fun refresh(showProgress: Boolean = true): Unit
@@ -143,6 +144,7 @@ internal class AndroidScreenActions(private val delegate: HolonViewModel) {
         override fun toggleToken(): Unit { delegate.toggleToken() }
     }
     val agents: AgentsActions = object : AgentsActions {
+        override fun subagentAction(rootId: String, action: SubagentAction) = delegate.subagentAction(rootId, action)
         override fun beginAddNetwork(): Unit { delegate.beginAddNetwork() }
         override fun openAgent(agent: AgentSummary): Unit { delegate.openAgent(agent) }
         override fun refresh(showProgress: Boolean): Unit { delegate.refresh(showProgress) }

@@ -390,6 +390,40 @@ internal class HolonViewModel(
         resetConnectionAddress(state.value.baseUrl, allowHttp = value)
     fun setSearch(value: String) = mutableState.update { it.copy(search = value) }
 
+    fun subagentAction(rootId: String, action: SubagentAction) {
+        val current = state.value
+        val window = current.agentsState.subagents[rootId] ?: SubagentWindow()
+        val next = when (action) {
+            SubagentAction.Toggle -> window.copy(expanded = !window.expanded)
+            SubagentAction.More -> window.copy(limit = window.limit + SubagentPageSize)
+            SubagentAction.Load -> {
+                if (window.request != null || !current.online || current.session == null) return
+                window.copy(request = Any(), failed = false)
+            }
+        }
+        mutableState.update { it.copy(subagents = it.agentsState.subagents + (rootId to next)) }
+        if (action != SubagentAction.Load) return
+        viewModelScope.launch {
+            val page = try {
+                val lease = repository.sessions.capture()
+                check(lease.session.scopeKey == current.session?.scopeKey)
+                withContext(Dispatchers.IO) {
+                    repository.sessions.read(lease) { it.foldedSubagents(rootId, window.page?.nextCursor, SubagentPageSize) }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                null
+            }
+            mutableState.update { state ->
+                val latest = state.agentsState.subagents[rootId]
+                if (latest == null || latest.request !== next.request) return@update state
+                val result = if (page == null) latest.copy(request = null, failed = true) else latest.append(page)
+                state.copy(subagents = state.agentsState.subagents + (rootId to result))
+            }
+        }
+    }
+
     fun beginAddNetwork() {
         val current = state.value
         if (current.phase != AppPhase.Ready || current.busy || current.session == null) return
@@ -908,6 +942,7 @@ internal class HolonViewModel(
             it.copy(
                 session = session,
                 agents = roster.agents,
+                subagents = if (scopeChanged) emptyMap() else it.agentsState.reconcileSubagents(roster.agents, it.rosterRefreshing),
                 rosterState = AgentRosterState.Synced,
                 briefReadStates = if (scopeChanged) emptyMap() else it.briefReadStates,
                 briefReadStatesLoaded = if (scopeChanged) false else it.briefReadStatesLoaded,

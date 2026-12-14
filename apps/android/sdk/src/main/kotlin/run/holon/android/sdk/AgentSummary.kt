@@ -1,6 +1,7 @@
 package run.holon.android.sdk
 
 import run.holon.client.wire.generated.models.AgentListEntry
+import run.holon.client.wire.generated.models.SubagentListItem
 
 public data class AgentSummary(
     val id: String,
@@ -24,6 +25,11 @@ public data class AgentSummary(
     val workspaceProjectionKind: String? = null,
     val latestBrief: HolonLatestBrief? = null,
     val incarnation: Int? = null,
+    val lifecycleAttachment: String? = null,
+    val directSupervisorAgentId: String? = null,
+    val rootSupervisorAgentId: String? = null,
+    val foldedSubagentCount: Int = 0,
+    val operatorAttentionKind: String? = null,
 )
 
 internal fun AgentListEntry.toAgentSummary(): AgentSummary =
@@ -48,4 +54,36 @@ internal fun AgentListEntry.toAgentSummary(): AgentSummary =
         executionRootId = activeWorkspaceEntry?.executionRootId,
         workspaceProjectionKind = activeWorkspaceEntry?.projectionKind?.value,
         incarnation = identity.incarnation,
+        lifecycleAttachment = lifecycleAttachment?.value,
+        directSupervisorAgentId = directSupervisorAgentId,
+        rootSupervisorAgentId = rootSupervisorAgentId,
+        foldedSubagentCount = foldedSubagentCount ?: 0,
+        operatorAttentionKind = operatorAttention?.kind?.value,
+    )
+
+public data class FoldedSubagentPage(
+    val agents: List<AgentSummary>,
+    val nextCursor: String?,
+)
+
+internal fun SubagentListItem.toAgentSummary(rootId: String): AgentSummary =
+    AgentSummary(
+        id = identity.agentId,
+        displayName = identity.name ?: identity.agentId,
+        isDefault = identity.isDefaultAgent,
+        registryStatus = identity.status.value,
+        runtimeStatus = status.value,
+        effectiveModel = "", // Folded entries do not include model information.
+        pending = 0,
+        currentRunId = null,
+        schedulingPosture = schedulingPosture.posture.value,
+        postureReason = schedulingPosture.reason,
+        currentWorkItemId = schedulingPosture.workItemId,
+        incarnation = identity.incarnation,
+        lifecycleAttachment = "supervision_attached",
+        directSupervisorAgentId = directSupervisorAgentId,
+        rootSupervisorAgentId = rootId,
+        latestBrief = latestBrief?.let {
+            HolonLatestBrief(it.briefId, it.createdAt, it.preview, it.createdEventSeq?.toLong())
+        },
     )

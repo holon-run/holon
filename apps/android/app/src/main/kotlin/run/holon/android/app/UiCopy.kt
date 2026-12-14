@@ -430,6 +430,10 @@ internal object UiCopy {
         排版|Rendered
         搜索|Search
         搜索名称或 ID|Search name or ID
+        查看更多子 Agent|Show more subagents
+        加载失败，点击重试|Could not load. Tap to retry
+        已展开|Expanded
+        已折叠|Collapsed
         摘要|Summary
         标准输出|Standard output
         错误输出|Standard error
@@ -683,6 +687,10 @@ internal object UiCopy {
 
         match("页面返回错误（(\\d+)），可手动重试。")?.let { return "Page returned an error (${it[1]}). Retry manually." }
         match("(\\d+|—) 个 Agent")?.let { return count(it[1], "Agent") }
+        match("(\\d+) 个子 Agent")?.let { return count(it[1], "subagent") }
+        match("(\\d+) 个待回复")?.let { return "${it[1]} awaiting reply" }
+        match("(\\d+) 个需关注")?.let { return "${it[1]} need attention" }
+        match("(\\d+) 个运行中")?.let { return "${it[1]} running" }
         match("(\\d+) 个 Agent · (已同步|已连接|离线缓存|连接异常)(.*)")?.let { (_, value, status, clock) ->
             return "${count(value, "Agent")} · ${translate(status, "en")}$clock"
         }
