@@ -70,6 +70,8 @@ pub(crate) struct TerminalSettlementFence {
     turn: TurnRecord,
     attempt: Option<crate::domain::execution_protocol::ExecutionAttempt>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pending_command: Option<Box<ToolExecutionRecord>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     abort_intent: Option<crate::runtime_db::current_run_abort::CurrentRunAbortIntent>,
 }
 
@@ -82,7 +84,7 @@ impl TerminalSettlementFence {
         abort_retry: Option<&TurnRecord>,
     ) -> Result<Self> {
         let fence = runtime_db
-            .read_for_preparation(|tx| Self::read_tx(tx, record, turn_id, abort_retry))?;
+            .read_for_preparation(|tx| Self::read_tx(tx, record, turn_id, abort_retry, None))?;
         anyhow::ensure!(
             fence
                 .attempt
@@ -94,11 +96,64 @@ impl TerminalSettlementFence {
         Ok(fence)
     }
 
+    pub(crate) fn for_command_exit(
+        runtime_db: &RuntimeDb,
+        record: &QueueEntryRecord,
+        run_id: &str,
+        attempt_id: &str,
+        pending: &ToolExecutionRecord,
+    ) -> Result<Self> {
+        let turn_id = pending.turn_id.as_deref().context("missing command Turn")?;
+        let fence = runtime_db.read_for_preparation(|tx| {
+            Self::read_tx(tx, record, turn_id, None, Some(&pending.id))
+        })?;
+        anyhow::ensure!(
+            fence.turn.run_id.as_deref() == Some(run_id)
+                && fence.turn.turn_index == pending.turn_index
+                && fence.attempt.as_ref().is_some_and(|attempt| {
+                    // Activation attempts may predate run allocation. The linked
+                    // Turn above must always carry the exact run.
+                    attempt.attempt_id == attempt_id
+                        && attempt.run_id.as_deref().is_none_or(|id| id == run_id)
+                })
+                && pending.status == crate::types::ToolExecutionStatus::Pending
+                && fence.pending_command.as_deref() == Some(pending),
+            "foreground command no longer owns the pending attempt {attempt_id}"
+        );
+        Ok(fence)
+    }
+
+    pub(crate) fn has_command_abort(&self) -> bool {
+        self.pending_command.is_some() && self.abort_intent.is_some()
+    }
+
+    // An abort can win after capture. Only attach its intent; never refresh
+    // the queue, Turn, open attempt or pending command from a new baseline.
+    pub(crate) fn bind_command_abort(&mut self, runtime_db: &RuntimeDb) -> Result<()> {
+        anyhow::ensure!(
+            self.pending_command.is_some(),
+            "operator abort won the terminal settlement fence"
+        );
+        let attempt = self.attempt.as_ref().context("missing command attempt")?;
+        if self.abort_intent.is_none() {
+            self.abort_intent = Some(runtime_db.read_for_preparation(|tx| {
+                crate::runtime_db::current_run_abort::exact_abort_intent_tx(
+                    tx,
+                    &self.turn,
+                    &self.queue.message_id,
+                    Some(&attempt.attempt_id),
+                )
+            })?);
+        }
+        Ok(())
+    }
+
     fn read_tx(
         tx: &Transaction<'_>,
         record: &QueueEntryRecord,
         turn_id: &str,
         abort_retry: Option<&TurnRecord>,
+        command_id: Option<&str>,
     ) -> Result<Self> {
         use crate::domain::execution_protocol::ExecutionAttemptState;
         let payload: String = tx.query_row(
@@ -152,9 +207,9 @@ impl TerminalSettlementFence {
                 }),
             "terminal settlement recovery requires no attempt or the exact open attempt"
         );
-        let abort_intent = if let Some(retry) = abort_retry {
+        if let Some(retry) = abort_retry {
             anyhow::ensure!(
-                attempt.is_none()
+                (attempt.is_none() || command_id.is_some())
                     && record.status == QueueEntryStatus::Aborted
                     && retry.agent_id == turn.agent_id
                     && retry.turn_id == turn.turn_id
@@ -165,28 +220,36 @@ impl TerminalSettlementFence {
                     }),
                 "terminal settlement requires the original operator abort"
             );
-            Some(
-                crate::runtime_db::current_run_abort::zero_attempt_abort_intent_tx(
-                    tx,
-                    &turn,
-                    &record.message_id,
-                )?,
-            )
-        } else {
+        }
+        let abort_intent = if abort_retry.is_some()
+            || crate::runtime_db::current_run_abort::input_aborted_tx(
+                tx,
+                &record.agent_id,
+                &record.message_id,
+            )? {
             anyhow::ensure!(
-                !crate::runtime_db::current_run_abort::input_aborted_tx(
-                    tx,
-                    &record.agent_id,
-                    &record.message_id
-                )?,
+                abort_retry.is_some() || (command_id.is_some() && attempt.is_some()),
                 "operator-aborted input fenced terminal settlement"
             );
+            Some(crate::runtime_db::current_run_abort::exact_abort_intent_tx(
+                tx,
+                &turn,
+                &record.message_id,
+                attempt.map(|attempt| attempt.attempt_id.as_str()),
+            )?)
+        } else {
             None
         };
         Ok(Self {
             queue,
             turn,
             attempt: attempt.cloned(),
+            pending_command: command_id
+                .map(|id| {
+                    crate::runtime_db::evidence::committed_tool_tx(tx, &record.agent_id, id)
+                        .map(Box::new)
+                })
+                .transpose()?,
             abort_intent,
         })
     }
@@ -207,7 +270,10 @@ impl TerminalSettlementFence {
                         tx,
                         record,
                         &self.turn.turn_id,
-                        self.abort_intent.as_ref().and(command.turn_record.as_ref())
+                        self.abort_intent.as_ref().and(command.turn_record.as_ref()),
+                        self.pending_command
+                            .as_ref()
+                            .map(|pending| pending.id.as_str()),
                     )?,
             "terminal settlement fence changed before settlement"
         );

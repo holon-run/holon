@@ -5378,6 +5378,18 @@ impl RuntimeHandle {
                         }
                     }
                     Err(err) => {
+                        if err.is::<crate::runtime::command_task::ForegroundCommandPanic>() {
+                            let pending = tool_execution_context
+                                .external_command_attempt
+                                .as_ref()
+                                .and_then(|attempt| attempt.submitted.get())
+                                .expect("foreground exit follows durable command registration");
+                            return Err(crate::runtime::command_task::ForegroundCommandExit {
+                                binding: execution_binding,
+                                pending: pending.clone(),
+                            }
+                            .into());
+                        }
                         if let Some(aborted) = err.downcast_ref::<CurrentRunAborted>() {
                             runtime
                                 .persist_turn_aborted_record(
@@ -7421,7 +7433,7 @@ mod tests {
     }
 
     #[test]
-    fn reselection_preserves_terminal_failure_usage_and_source() {
+    fn reselection_merges_failure_usage_and_carried_attempts() {
         let previous = reselection_failure_timeline("primary/model", 7, 11);
         let current = reselection_failure_timeline("fallback/model", 3, 5);
         let error = provider_turn_error(
@@ -7436,7 +7448,8 @@ mod tests {
                 .find_map(|source| source.downcast_ref::<std::io::Error>())
                 .unwrap()
                 .kind(),
-            std::io::ErrorKind::ConnectionReset
+            std::io::ErrorKind::ConnectionReset,
+            "case=merged_terminal_failure"
         );
         let timeline = crate::provider::provider_attempt_timeline(&error).unwrap();
         assert_eq!(timeline.requested_model_ref, "primary/model");
@@ -7451,20 +7464,42 @@ mod tests {
         );
 
         // A subsequent local rejection adds neither an HTTP attempt nor usage.
-        let error =
+        let local_err =
             merge_reselected_provider_attempts(Some(timeline), Err(anyhow!("local rejection")))
                 .unwrap_err();
         assert_eq!(
-            crate::provider::provider_attempt_timeline(&error).unwrap(),
-            timeline
+            crate::provider::provider_attempt_timeline(&local_err).unwrap(),
+            timeline,
+            "case=subsequent_local_rejection"
+        );
+
+        // Early break error attaches carried attempts only when present.
+        let carried =
+            attach_carried_provider_attempts(Some(&previous), anyhow!("interjection probe failed"));
+        assert_eq!(
+            crate::provider::provider_attempt_timeline(&carried),
+            Some(&previous),
+            "case=early_break_with_carried"
+        );
+        assert!(
+            carried.to_string().contains("interjection probe failed"),
+            "case=early_break_with_carried"
+        );
+        let uncarried = attach_carried_provider_attempts(None, anyhow!("no carried attempts"));
+        assert_eq!(
+            crate::provider::provider_attempt_timeline(&uncarried),
+            None,
+            "case=early_break_without_carried"
         );
     }
 
     #[test]
-    fn reselection_preserves_typed_local_dispatch_rejection() {
+    fn reselection_preserves_typed_errors_with_and_without_prior_attempts() {
         use crate::runtime_error::{describe_runtime_error, RuntimeError, RuntimeErrorDomain};
 
         let previous = reselection_failure_timeline("primary/model", 7, 11);
+
+        // case=typed_runtime_error
         let expected = RuntimeError::new(
             RuntimeErrorDomain::Conflict,
             "provider_dispatch_rejected",
@@ -7476,25 +7511,39 @@ mod tests {
         .with_recovery_hint("Recheck the canonical execution.");
         let expected = anyhow!("dispatch guard rejected").context(expected);
         let descriptor = describe_runtime_error(&expected);
-        let error = merge_reselected_provider_attempts(Some(&previous), Err(expected)).unwrap_err();
-
-        assert!(error.downcast_ref::<RuntimeError>().is_some());
-        let actual = describe_runtime_error(&error);
-        assert_eq!(actual.domain, RuntimeErrorDomain::Conflict);
-        assert_eq!(actual.code, "provider_dispatch_rejected");
-        assert!(!actual.retryable);
-        assert_eq!(actual.safe_context, descriptor.safe_context);
-        assert_eq!(actual.recovery_hint, descriptor.recovery_hint);
-        assert_eq!(
-            crate::provider::provider_attempt_timeline(&error),
-            Some(&previous)
+        let runtime_err =
+            merge_reselected_provider_attempts(Some(&previous), Err(expected)).unwrap_err();
+        assert!(
+            runtime_err.downcast_ref::<RuntimeError>().is_some(),
+            "case=typed_runtime_error"
         );
-    }
+        let actual = describe_runtime_error(&runtime_err);
+        assert_eq!(
+            actual.domain,
+            RuntimeErrorDomain::Conflict,
+            "case=typed_runtime_error"
+        );
+        assert_eq!(
+            actual.code, "provider_dispatch_rejected",
+            "case=typed_runtime_error"
+        );
+        assert!(!actual.retryable, "case=typed_runtime_error");
+        assert_eq!(
+            actual.safe_context, descriptor.safe_context,
+            "case=typed_runtime_error"
+        );
+        assert_eq!(
+            actual.recovery_hint, descriptor.recovery_hint,
+            "case=typed_runtime_error"
+        );
+        assert_eq!(
+            crate::provider::provider_attempt_timeline(&runtime_err),
+            Some(&previous),
+            "case=typed_runtime_error"
+        );
 
-    #[test]
-    fn reselection_preserves_typed_run_abort() {
-        let previous = reselection_failure_timeline("primary/model", 7, 11);
-        let error = merge_reselected_provider_attempts(
+        // case=typed_run_abort
+        let abort_err = merge_reselected_provider_attempts(
             Some(&previous),
             Err(super::CurrentRunAborted {
                 run_id: "cancelled-run".into(),
@@ -7503,112 +7552,84 @@ mod tests {
             .into()),
         )
         .unwrap_err();
-        let aborted = error.downcast_ref::<super::CurrentRunAborted>().unwrap();
-        assert_eq!(aborted.run_id, "cancelled-run");
-    }
+        let aborted = abort_err
+            .downcast_ref::<super::CurrentRunAborted>()
+            .expect("case=typed_run_abort");
+        assert_eq!(aborted.run_id, "cancelled-run", "case=typed_run_abort");
 
-    #[test]
-    fn early_break_error_keeps_carried_attempts() {
-        let previous = reselection_failure_timeline("primary/model", 7, 11);
-        let error =
-            attach_carried_provider_attempts(Some(&previous), anyhow!("interjection probe failed"));
-        assert_eq!(
-            crate::provider::provider_attempt_timeline(&error),
-            Some(&previous)
-        );
-        assert!(error.to_string().contains("interjection probe failed"));
-
-        let error = attach_carried_provider_attempts(None, anyhow!("no carried attempts"));
-        assert_eq!(crate::provider::provider_attempt_timeline(&error), None);
-    }
-
-    #[test]
-    fn reselection_without_prior_http_attempts_keeps_original_error() {
-        let error = merge_reselected_provider_attempts(
+        // case=no_prior_http_attempts
+        let io_err = merge_reselected_provider_attempts(
             None,
             Err(
                 std::io::Error::new(std::io::ErrorKind::PermissionDenied, "local rejection").into(),
             ),
         )
         .unwrap_err();
-        assert!(crate::provider::provider_attempt_timeline(&error).is_none());
-        assert_eq!(
-            error.downcast_ref::<std::io::Error>().unwrap().kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-    }
-
-    #[test]
-    fn fallback_success_does_not_resolve_primary_quota_incident() {
-        let timeline = ProviderAttemptTimeline {
-            attempts: vec![
-                quota_attempt(
-                    "primary/model",
-                    ProviderAttemptOutcome::RetriesExhausted,
-                    Some("rate_limited"),
-                ),
-                quota_attempt("fallback/model", ProviderAttemptOutcome::Succeeded, None),
-            ],
-            requested_model_ref: "primary/model".into(),
-            active_model_ref: Some("fallback/model".into()),
-            winning_model_ref: Some("fallback/model".into()),
-            pending_fallback_model_ref: None,
-            pending_fallback_disposition: None,
-            aggregated_token_usage: None,
-        };
-
         assert!(
-            provider_quota_incident_identities_to_resolve(&timeline, "agent")
-                .expect("identity resolution should succeed")
-                .is_empty()
+            crate::provider::provider_attempt_timeline(&io_err).is_none(),
+            "case=no_prior_http_attempts"
+        );
+        assert_eq!(
+            io_err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "case=no_prior_http_attempts"
         );
     }
 
     #[test]
-    fn winning_route_success_resolves_its_prior_quota_incident() {
-        let timeline = ProviderAttemptTimeline {
-            attempts: vec![
-                quota_attempt(
-                    "primary/model",
-                    ProviderAttemptOutcome::Retrying,
-                    Some("rate_limited"),
-                ),
-                quota_attempt("primary/model", ProviderAttemptOutcome::Succeeded, None),
-            ],
-            requested_model_ref: "primary/model".into(),
-            active_model_ref: Some("primary/model".into()),
-            winning_model_ref: Some("primary/model".into()),
-            pending_fallback_model_ref: None,
-            pending_fallback_disposition: None,
-            aggregated_token_usage: None,
-        };
-
-        let resolved = provider_quota_incident_identities_to_resolve(&timeline, "agent")
-            .expect("identity resolution should succeed");
-        assert_eq!(resolved.len(), 1);
-        assert_eq!(resolved[0].1, "primary/model");
-    }
-
-    #[test]
-    fn clean_winning_route_success_resolves_its_prior_quota_incident() {
-        let timeline = ProviderAttemptTimeline {
-            attempts: vec![quota_attempt(
+    fn provider_quota_incident_resolution_by_winning_route_cases() {
+        for (case, attempts, winning_model, expected_models) in [
+            (
+                "fallback_success_does_not_resolve_primary",
+                vec![
+                    quota_attempt(
+                        "primary/model",
+                        ProviderAttemptOutcome::RetriesExhausted,
+                        Some("rate_limited"),
+                    ),
+                    quota_attempt("fallback/model", ProviderAttemptOutcome::Succeeded, None),
+                ],
+                "fallback/model",
+                vec![],
+            ),
+            (
+                "winning_route_retry_then_success_resolves",
+                vec![
+                    quota_attempt(
+                        "primary/model",
+                        ProviderAttemptOutcome::Retrying,
+                        Some("rate_limited"),
+                    ),
+                    quota_attempt("primary/model", ProviderAttemptOutcome::Succeeded, None),
+                ],
                 "primary/model",
-                ProviderAttemptOutcome::Succeeded,
-                None,
-            )],
-            requested_model_ref: "primary/model".into(),
-            active_model_ref: Some("primary/model".into()),
-            winning_model_ref: Some("primary/model".into()),
-            pending_fallback_model_ref: None,
-            pending_fallback_disposition: None,
-            aggregated_token_usage: None,
-        };
-
-        let resolved = provider_quota_incident_identities_to_resolve(&timeline, "agent")
-            .expect("identity resolution should succeed");
-        assert_eq!(resolved.len(), 1);
-        assert_eq!(resolved[0].1, "primary/model");
+                vec!["primary/model"],
+            ),
+            (
+                "clean_winning_route_success_resolves",
+                vec![quota_attempt(
+                    "primary/model",
+                    ProviderAttemptOutcome::Succeeded,
+                    None,
+                )],
+                "primary/model",
+                vec!["primary/model"],
+            ),
+        ] {
+            let timeline = ProviderAttemptTimeline {
+                attempts,
+                requested_model_ref: "primary/model".into(),
+                active_model_ref: Some(winning_model.into()),
+                winning_model_ref: Some(winning_model.into()),
+                pending_fallback_model_ref: None,
+                pending_fallback_disposition: None,
+                aggregated_token_usage: None,
+            };
+            let resolved = provider_quota_incident_identities_to_resolve(&timeline, "agent")
+                .unwrap_or_else(|err| panic!("case={case}: identity resolution failed: {err}"));
+            let actual_models: Vec<&str> = resolved.iter().map(|(_, m)| m.as_str()).collect();
+            assert_eq!(actual_models, expected_models, "case={case}");
+        }
     }
 
     fn context_error(provider_message_id: Option<&str>, streaming: bool) -> anyhow::Error {
@@ -7706,12 +7727,9 @@ mod tests {
         assert!(!provider_error_is_safe_for_context_recovery(
             &unknown_transport_timeline
         ));
-    }
-
-    #[test]
-    fn context_recovery_rejects_errors_without_provider_timeline() {
-        assert!(!provider_error_is_safe_for_context_recovery(&anyhow!(
-            "context_length_exceeded"
-        )));
+        assert!(
+            !provider_error_is_safe_for_context_recovery(&anyhow!("context_length_exceeded")),
+            "case=missing_provider_timeline"
+        );
     }
 }

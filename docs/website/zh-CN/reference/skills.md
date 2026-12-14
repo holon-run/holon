@@ -109,10 +109,16 @@ Contents/Tree API。归档内容会计算校验和并生成稳定的文件夹哈
 
 #### 为 Agent 禁用 skill
 
-`holon skills disable <name> [--agent <id>]` 移除 Agent 层面的启用配置。
+`holon skills disable <name> [--agent <id>]` 只卸载目标 Agent 本地技能目录中安装的 skill。
 
-> **兼容别名：** `holon skills install` 和 `holon skills uninstall` 仍被接受，
-> 但会映射到新的 add/enable 和 remove/disable 模型。为了清晰，优先用新命令。
+工作区自动发现的 skill 与共享用户库（`user_global`）中的 skill 不归 `disable` 管理：
+
+- 若 `<name>` 在目标 Agent 本地未安装，但存在有效的 `workspace` 或 `user_global` 发现来源，CLI 以非零退出码结束，HTTP 端点返回 `409 Conflict` 及错误码 `skill_not_agent_installed`，指出实际来源且不做任何更改。可用 `holon skills list [--agent <id>]` 核对当前生效来源；若项目不再需要该工作区 skill，请由项目维护者移除；若需移除共享用户库中的条目，请使用 `holon skills remove <name>`；若只希望约束单个 Agent 的使用而不修改共享文件，可在该 Agent 的 `AGENTS.md` 中说明（注意：这不撤销底层服务访问权限）。
+- 若 `<name>` 既无本地安装也无有效发现来源，返回 `404 Not Found`（`skill_not_found`）；非法名称返回 `400 Bad Request`（`invalid_skill_name`）；目标 Agent 下多个不同本地安装根存在同名歧义时返回 `409 Conflict`（`ambiguous_skill_installation`），不任选其一删除。
+- 若存在唯一本地安装并成功卸载，但卸载后仍有其他有效来源（如 `workspace` 或 `user_global`）提供同名 skill，响应会设置 `still_effective: true` 并提示剩余有效来源，不会声称该名称已完全禁用。
+
+> **兼容别名：** `holon skills install` 和 `holon skills uninstall` 仍被接受
+>（`uninstall` 与 `disable` 保持一致的本地卸载语义与错误契约）。为了清晰，优先用新命令。
 
 ### Skill 的 `uses` 简写
 
@@ -149,7 +155,7 @@ holon skills add holon-run/holon/skills/ghx@main
 | Library | `holon skills reconcile [name]` | 与 lock 文件校准 |
 | Agent | `holon skills list [--agent]` | 列出已启用的 skill |
 | Agent | `holon skills enable <name>` | 为 Agent 启用 |
-| Agent | `holon skills disable <name>` | 为 Agent 禁用 |
+| Agent | `holon skills disable <name>` | 卸载 Agent 本地安装的 skill |
 
 > **注意：** `--builtin` 标志和模板清单里的 `kind = "builtin"` 已在 v0.26.0
 > 移除。官方 Holon skill 现在和其他 GitHub 托管的 skill 用同样的方式引用。
@@ -177,7 +183,7 @@ HTTP 控制平面把 library 操作和 Agent 操作分开：
 |--------|------|---------|
 | `GET` | `/agents/:agent_id/skills` | 列出 Agent 的 skill |
 | `POST` | `/control/agents/:agent_id/skills/enable` | 为 Agent 启用 |
-| `POST` | `/control/agents/:agent_id/skills/disable` | 为 Agent 禁用 |
+| `POST` | `/control/agents/:agent_id/skills/disable` | 卸载 Agent 本地安装的 skill |
 
 > **已弃用：** `POST /api/control/agents/:agent_id/skills/install` 和
 > `POST /api/control/agents/:agent_id/skills/uninstall` 仍保留以兼容，但已被

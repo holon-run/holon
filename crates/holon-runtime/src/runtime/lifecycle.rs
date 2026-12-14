@@ -3322,7 +3322,7 @@ mod tests {
     }
 
     #[test]
-    fn child_blocked_reason_ignores_background_tasks() {
+    fn child_blocked_reason_and_idle_waiting_defaults() {
         let queued = task_with_wait_policy(
             "queued",
             TaskStatus::Queued,
@@ -3342,23 +3342,27 @@ mod tests {
 
         assert_eq!(
             child_blocked_reason(&AgentStatus::AwakeRunning, &active),
-            None
+            None,
+            "case=awake_running_background_only"
         );
-
         assert_eq!(
             child_blocked_reason(&AgentStatus::AwaitingTask, &active),
-            Some(ChildAgentBlockedReason::AwaitingManagedTask)
+            Some(ChildAgentBlockedReason::AwaitingManagedTask),
+            "case=awaiting_task"
         );
-    }
 
-    #[test]
-    fn idle_child_defaults_to_waiting_not_running() {
         let mut agent = AgentState::new("child");
         agent.status = AgentStatus::AwakeIdle;
+        let idle = build_child_agent_observability(&agent, None, &[], &[]);
+        assert_eq!(idle.phase, ChildAgentPhase::Waiting, "case=idle_no_tasks");
 
-        let snapshot = build_child_agent_observability(&agent, None, &[], &[]);
-
-        assert_eq!(snapshot.phase, ChildAgentPhase::Waiting);
+        let with_bg = build_child_agent_observability(&agent, None, &[running], &[]);
+        assert_ne!(
+            with_bg.phase,
+            ChildAgentPhase::Blocked,
+            "case=idle_background_only"
+        );
+        assert_eq!(with_bg.blocked_reason, None, "case=idle_background_only");
     }
 
     #[test]
@@ -3443,28 +3447,6 @@ mod tests {
     }
 
     #[test]
-    fn background_only_tasks_do_not_mark_child_blocked() {
-        let background = task_with_wait_policy(
-            "background",
-            TaskStatus::Running,
-            crate::types::TaskWaitPolicy::Background,
-        );
-        let active = vec![&background];
-
-        assert_eq!(
-            child_blocked_reason(&AgentStatus::AwakeRunning, &active),
-            None
-        );
-
-        let mut agent = AgentState::new("child");
-        agent.status = AgentStatus::AwakeIdle;
-        let snapshot = build_child_agent_observability(&agent, None, &[background], &[]);
-
-        assert_ne!(snapshot.phase, ChildAgentPhase::Blocked);
-        assert_eq!(snapshot.blocked_reason, None);
-    }
-
-    #[test]
     fn storage_fallback_ignores_background_only_tasks_for_waiting_reason() {
         let temp = tempfile::tempdir().expect("tempdir");
         let storage = AppStorage::new_for_agent_for_test(temp.path().to_path_buf(), "child")
@@ -3494,101 +3476,60 @@ mod tests {
     // --- resolve_enter_cwd: path escape safety ---
 
     #[test]
-    fn resolve_enter_cwd_none_returns_execution_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("workspace");
-        std::fs::create_dir_all(&root).unwrap();
-
-        let result = resolve_enter_cwd(&root, None).unwrap();
-        assert_eq!(result, root);
-    }
-
-    #[test]
-    fn resolve_enter_cwd_relative_inside_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("workspace");
-        let nested = root.join("src").join("lib");
-        std::fs::create_dir_all(&nested).unwrap();
-
-        let result = resolve_enter_cwd(&root, Some(Path::new("src/lib"))).unwrap();
-        assert_eq!(result, root.join("src/lib"));
-    }
-
-    #[test]
-    fn resolve_enter_cwd_absolute_inside_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("workspace");
-        let nested = root.join("src");
-        std::fs::create_dir_all(&nested).unwrap();
-
-        let abs = root.join("src");
-        let result = resolve_enter_cwd(&root, Some(&abs)).unwrap();
-        assert_eq!(result, abs);
-    }
-
-    #[test]
-    fn resolve_enter_cwd_relative_escape_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("workspace");
-        std::fs::create_dir_all(&root).unwrap();
-
-        let result = resolve_enter_cwd(&root, Some(Path::new("../escape")));
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("escapes execution root"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn resolve_enter_cwd_absolute_escape_rejected() {
+    fn resolve_enter_cwd_accepts_contained_paths_and_rejects_escapes() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("workspace");
         let outside = dir.path().join("outside");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
+        for subdir in [
+            root.join("src").join("lib"),
+            root.join("a").join("b"),
+            root.join("sub"),
+            outside.clone(),
+        ] {
+            std::fs::create_dir_all(&subdir).unwrap();
+        }
 
-        let result = resolve_enter_cwd(&root, Some(&outside));
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("escapes execution root"),
-            "unexpected error: {err}"
-        );
-    }
+        let abs_inside = root.join("src");
+        for (case, input, expected) in [
+            ("none_returns_root", None, root.clone()),
+            (
+                "relative_inside",
+                Some(Path::new("src/lib")),
+                root.join("src/lib"),
+            ),
+            (
+                "absolute_inside",
+                Some(abs_inside.as_path()),
+                abs_inside.clone(),
+            ),
+            (
+                "dotdot_within_root",
+                Some(Path::new("a/b/../c")),
+                root.join("a/b/../c"),
+            ),
+            (
+                "exact_root_via_dotdot",
+                Some(Path::new("sub/..")),
+                root.join("sub/.."),
+            ),
+        ] {
+            let result = resolve_enter_cwd(&root, input)
+                .unwrap_or_else(|err| panic!("case={case}: unexpected error: {err}"));
+            assert_eq!(result, expected, "case={case}");
+        }
 
-    #[test]
-    fn resolve_enter_cwd_dotdot_within_root_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("workspace");
-        let deep = root.join("a").join("b");
-        std::fs::create_dir_all(&deep).unwrap();
-
-        // "a/b/../c" resolves to "a/c" which is still inside root
-        let result = resolve_enter_cwd(&root, Some(Path::new("a/b/../c"))).unwrap();
-        assert_eq!(result, root.join("a/b/../c"));
-    }
-
-    #[test]
-    fn resolve_enter_cwd_multiple_dotdot_escape_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("workspace");
-        std::fs::create_dir_all(&root).unwrap();
-
-        let result = resolve_enter_cwd(&root, Some(Path::new("../../escape")));
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn resolve_enter_cwd_exact_root_via_dotdot_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("workspace");
-        let sub = root.join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-
-        // "sub/.." resolves to root itself, which is valid
-        let result = resolve_enter_cwd(&root, Some(Path::new("sub/.."))).unwrap();
-        assert_eq!(result, root.join("sub/.."));
+        for (case, input) in [
+            ("relative_escape", Path::new("../escape")),
+            ("absolute_escape", outside.as_path()),
+            ("multiple_dotdot_escape", Path::new("../../escape")),
+        ] {
+            let err = resolve_enter_cwd(&root, Some(input))
+                .expect_err(&format!("case={case}: escaping path must be rejected"))
+                .to_string();
+            assert!(
+                err.contains("escapes execution root"),
+                "case={case}: unexpected error: {err}"
+            );
+        }
     }
 }

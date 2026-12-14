@@ -1015,3 +1015,117 @@ fn docs_command_serves_embedded_manuals_offline_and_rejects_malformed_context() 
         "{stderr}"
     );
 }
+
+#[test]
+fn skills_disable_and_uninstall_cli_surface_409_source_hint_remaining_warning_and_help() {
+    // 1. `--help` documents agent-local scope for both disable and uninstall.
+    for subcommand in ["disable", "uninstall"] {
+        let (mut cmd, _home) = isolated_holon_command();
+        let out = cmd
+            .args(["skills", subcommand, "--help"])
+            .output()
+            .expect("run holon skills --help");
+        let (stdout, stderr) = output_text(&out);
+        assert_eq!(out.status.code(), Some(0), "stderr:\n{stderr}");
+        assert!(
+            stdout.contains("agent-local"),
+            "`skills {subcommand} --help` should clarify agent-local scope:\n{stdout}"
+        );
+    }
+
+    // 2. HTTP 409 `skill_not_agent_installed` exits non-zero and prints source + hint.
+    for (subcommand, expected_path) in [
+        ("disable", "/api/control/agents/main/skills/disable"),
+        ("uninstall", "/api/control/agents/main/skills/uninstall"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock control plane");
+        let addr = listener.local_addr().expect("mock addr");
+        let expected_path = expected_path.to_string();
+        let body = serde_json::json!({
+            "ok": false,
+            "code": "skill_not_agent_installed",
+            "error": "skill 'repo-svc' is not locally installed for agent 'main'; it is currently provided by workspace (/repo/.agents/skills/repo-svc/SKILL.md). No changes were made because `disable` only removes agent-local installations.",
+            "hint": "Run `holon skills list --agent main` to inspect active skill sources. Because this skill comes from workspace, it cannot be disabled for only this agent; ask a project maintainer to remove it or restrict usage in this agent's AGENTS.md (note: this does not revoke service access).",
+            "effective_scope": "workspace",
+            "changed": false,
+        })
+        .to_string();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let request = read_http_request(&mut stream);
+            assert!(
+                request.starts_with(&format!("POST {expected_path} ")),
+                "unexpected request: {request}"
+            );
+            write!(
+                stream,
+                "HTTP/1.1 409 Conflict\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .expect("write 409 response");
+        });
+
+        let (mut cmd, _home) = isolated_holon_command();
+        let out = cmd
+            .env("HOLON_HTTP_ADDR", addr.to_string())
+            .args(["skills", subcommand, "repo-svc"])
+            .output()
+            .expect("run holon skills disable/uninstall");
+        handle.join().expect("mock thread");
+        let (stdout, stderr) = output_text(&out);
+        assert_eq!(out.status.code(), Some(1), "stderr:\n{stderr}");
+        assert!(
+            stdout.is_empty(),
+            "stdout should be empty on error: {stdout}"
+        );
+        assert!(stderr.contains("HTTP 409"), "stderr:\n{stderr}");
+        assert!(
+            stderr.contains("[skill_not_agent_installed]"),
+            "stderr:\n{stderr}"
+        );
+        assert!(stderr.contains("workspace"), "stderr:\n{stderr}");
+        assert!(stderr.contains("holon skills list"), "stderr:\n{stderr}");
+        assert!(stderr.contains("AGENTS.md"), "stderr:\n{stderr}");
+    }
+
+    // 3. HTTP 200 with remaining effective source prints `still_effective` and `warning` JSON.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock control plane");
+    let addr = listener.local_addr().expect("mock addr");
+    let expected = serde_json::json!({
+        "ok": true,
+        "agent_id": "main",
+        "skill_name": "shared",
+        "removed_path": "/agent/skills/shared",
+        "still_effective": true,
+        "remaining_effective_source": {
+            "scope": "workspace",
+            "skill_id": "workspace:abc:shared",
+            "name": "shared",
+            "skill_dir": "shared",
+            "path": "/repo/.agents/skills/shared/SKILL.md"
+        },
+        "warning": "Removed the agent-local installation of 'shared' for agent 'main', but 'shared' is still effective from workspace (/repo/.agents/skills/shared/SKILL.md) and is not completely disabled."
+    });
+    let body = expected.to_string();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept request");
+        let request = read_http_request(&mut stream);
+        assert!(request.starts_with("POST /api/control/agents/main/skills/disable "));
+        write_json_response(&mut stream, &body);
+    });
+    let (mut cmd, _home) = isolated_holon_command();
+    let out = cmd
+        .env("HOLON_HTTP_ADDR", addr.to_string())
+        .args(["skills", "disable", "shared"])
+        .output()
+        .expect("run holon skills disable shared");
+    handle.join().expect("mock thread");
+    let (stdout, stderr) = output_text(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{stderr}");
+    assert!(stderr.is_empty(), "stderr:\n{stderr}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
+        expected
+    );
+}

@@ -290,6 +290,28 @@ pub enum ConnectorCommands {
         #[arg(long)]
         agent: Option<String>,
     },
+    /// List active pooled MCP sessions for a connector
+    Sessions {
+        connector_id: String,
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Manage an individual connector MCP session
+    Session {
+        #[command(subcommand)]
+        command: ConnectorSessionCommands,
+    },
+    /// Evict pooled MCP sessions and restart active subscription workers for a connector
+    RestartSessions { connector_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConnectorSessionCommands {
+    /// Terminate one active pooled MCP session by session key
+    Kill {
+        connector_id: String,
+        session_key: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2032,7 +2054,10 @@ pub enum SkillsCommands {
         #[arg(long)]
         agent: Option<String>,
     },
-    #[command(about = "Disable a skill for an agent")]
+    #[command(
+        about = "Uninstall an agent-local skill installation for an agent",
+        long_about = "Uninstall an agent-local skill installation for an agent.\n\nOnly removes skills installed directly in the target agent's local skills directory. Skills discovered from a workspace or the shared user library are not managed by this command and fail without modifying files; run `holon skills list` to inspect active sources. If another source still provides the same skill name after uninstalling the local copy, the response reports the remaining effective source."
+    )]
     Disable {
         name: String,
         #[arg(long)]
@@ -2050,7 +2075,10 @@ pub enum SkillsCommands {
         #[arg(long)]
         agent: Option<String>,
     },
-    #[command(about = "Compatibility alias for disabling a skill for an agent")]
+    #[command(
+        about = "Compatibility alias for `holon skills disable` (agent-local skills only)",
+        long_about = "Compatibility alias for `holon skills disable`.\n\nOnly removes an agent-local skill installation and does not manage workspace or shared user-library skills."
+    )]
     Uninstall {
         name: String,
         #[arg(long)]

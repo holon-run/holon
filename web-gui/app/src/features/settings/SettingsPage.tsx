@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   Activity,
+  Boxes,
   Compass,
   Cpu,
   Globe,
   Image as ImageIcon,
   KeyRound,
+  LayoutTemplate,
   Plug,
   QrCode,
   Shield,
@@ -99,7 +101,12 @@ interface SettingsPageProps {
   codexDeviceLogin: CodexDeviceLoginState;
   onStartCodexDeviceLogin: (providerId?: string) => Promise<void>;
   onClearCodexDeviceLogin: () => void;
+  activeTab?: SettingsTabKey;
   onActiveTabChange?: (tab: SettingsTabKey) => void;
+  skillsSection?: ReactNode;
+  templatesSection?: ReactNode;
+  skillsCount?: number;
+  templatesCount?: number;
 }
 
 interface SettingsNavItem {
@@ -107,7 +114,7 @@ interface SettingsNavItem {
   labelKey: string;
   descriptionKey: string;
   icon: LucideIcon;
-  group: "system" | "capabilities" | "advanced";
+  group: "system" | "capabilities" | "library" | "advanced";
 }
 
 const settingsNavItems: SettingsNavItem[] = [
@@ -120,12 +127,15 @@ const settingsNavItems: SettingsNavItem[] = [
   { key: "decision", labelKey: "settings.tabDecision", descriptionKey: "settings.tabDecisionDesc", icon: Compass, group: "capabilities" },
   { key: "connectors", labelKey: "settings.tabConnectors", descriptionKey: "settings.tabConnectorsDesc", icon: Plug, group: "capabilities" },
   { key: "credentials", labelKey: "settings.tabCredentials", descriptionKey: "settings.tabCredentialsDesc", icon: Shield, group: "capabilities" },
+  { key: "skills", labelKey: "settings.tabSkills", descriptionKey: "settings.tabSkillsDesc", icon: Boxes, group: "library" },
+  { key: "templates", labelKey: "settings.tabTemplates", descriptionKey: "settings.tabTemplatesDesc", icon: LayoutTemplate, group: "library" },
   { key: "advanced", labelKey: "settings.tabAdvanced", descriptionKey: "settings.tabAdvancedDesc", icon: Activity, group: "advanced" },
 ];
 
 const settingsNavGroups: Array<{ key: SettingsNavItem["group"]; labelKey: string }> = [
   { key: "system", labelKey: "settings.navGroupSystem" },
   { key: "capabilities", labelKey: "settings.navGroupCapabilities" },
+  { key: "library", labelKey: "settings.navGroupLibrary" },
   { key: "advanced", labelKey: "settings.navGroupAdvanced" },
 ];
 
@@ -154,7 +164,12 @@ export function SettingsPage({
   codexDeviceLogin,
   onStartCodexDeviceLogin,
   onClearCodexDeviceLogin,
+  activeTab: controlledActiveTab,
   onActiveTabChange,
+  skillsSection,
+  templatesSection,
+  skillsCount,
+  templatesCount,
 }: SettingsPageProps) {
   const { t } = useTranslation();
   const serve = useServeStatus(connection);
@@ -236,15 +251,17 @@ export function SettingsPage({
     void refreshConnectors();
   }, [refreshConnectors]);
 
-  const [activeTab, updateActiveTab] = useState<SettingsTabKey>(() => readSettingsTab(window.location.search));
+  const [internalActiveTab, setInternalActiveTab] = useState<SettingsTabKey>(() => controlledActiveTab ?? readSettingsTab(window.location.search));
+  const activeTab = controlledActiveTab ?? internalActiveTab;
 
   useEffect(() => {
     onActiveTabChange?.(activeTab);
   }, [activeTab, onActiveTabChange]);
 
   function setActiveTab(tab: SettingsTabKey) {
-    updateActiveTab(tab);
+    setInternalActiveTab(tab);
     rememberSettingsTab(tab);
+    onActiveTabChange?.(tab);
     const url = new URL(window.location.href);
     if (url.searchParams.has("tab")) {
       url.searchParams.set("tab", tab);
@@ -853,6 +870,12 @@ export function SettingsPage({
     if (key === "credentials" && credentialStore.profiles.length > 0) {
       return <span className="settings-nav-badge">{credentialStore.profiles.length}</span>;
     }
+    if (key === "skills" && typeof skillsCount === "number" && skillsCount > 0) {
+      return <span className="settings-nav-badge">{skillsCount}</span>;
+    }
+    if (key === "templates" && typeof templatesCount === "number" && templatesCount > 0) {
+      return <span className="settings-nav-badge">{templatesCount}</span>;
+    }
     return null;
   }
 
@@ -1148,6 +1171,10 @@ export function SettingsPage({
                 onDeleteCredential={onDeleteCredential}
               />
             ) : null}
+
+            {activeTab === "skills" ? skillsSection ?? null : null}
+
+            {activeTab === "templates" ? templatesSection ?? null : null}
 
             {activeTab === "advanced" ? (
               <AdvancedSettingsSection

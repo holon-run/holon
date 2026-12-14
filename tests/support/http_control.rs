@@ -3123,6 +3123,535 @@ pub async fn skill_library_reconcile_and_check_lock_file() -> Result<()> {
     Ok(())
 }
 
+async fn attach_workspace_for_agent(
+    host: &RuntimeHost,
+    agent_id: &str,
+    workspace_dir: &std::path::Path,
+) -> Result<()> {
+    let runtime = host.get_operator_agent(agent_id).await?;
+    let workspace = host.ensure_workspace_entry(workspace_dir.to_path_buf())?;
+    runtime.attach_workspace(&workspace).await?;
+    runtime
+        .enter_workspace(
+            &workspace,
+            WorkspaceProjectionKind::CanonicalRoot,
+            WorkspaceAccessMode::SharedRead,
+            Some(workspace_dir.to_path_buf()),
+            None,
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn skills_disable_and_uninstall_workspace_and_user_source_contracts() -> Result<()> {
+    let config = test_config();
+    let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("ok")))?;
+    attach_default_workspace(&host).await?;
+    host.create_named_agent("peer", None).await?;
+    attach_workspace_for_agent(&host, "peer", &host.config().workspace_dir).await?;
+
+    let workspace_dir = host.config().workspace_dir.clone();
+    let ws_skill_path = workspace_dir.join(".agents/skills/repo-svc/SKILL.md");
+    let ws_skill_contents = "---\nname: repo-svc\ndescription: Repo service skill\n---\nBody\n";
+    std::fs::create_dir_all(ws_skill_path.parent().unwrap())?;
+    std::fs::write(&ws_skill_path, ws_skill_contents)?;
+
+    // Distribution-only skill under bare workspace `skills/` (not discovered).
+    let dist_only_path = workspace_dir.join("skills/dist-only/SKILL.md");
+    std::fs::create_dir_all(dist_only_path.parent().unwrap())?;
+    std::fs::write(
+        &dist_only_path,
+        "---\nname: dist-only\ndescription: Distribution only\n---\nBody\n",
+    )?;
+
+    // User-global-only skill (visible to default agent, not to non-default peer).
+    let user_home = host
+        .config()
+        .user_home_dir
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("test user home must be configured"))?;
+    let user_skill_path = user_home.join(".agents/skills/user-only/SKILL.md");
+    std::fs::create_dir_all(user_skill_path.parent().unwrap())?;
+    std::fs::write(
+        &user_skill_path,
+        "---\nname: user-only\ndescription: User global skill\n---\nBody\n",
+    )?;
+
+    // Peer agent has its own unrelated local skill that must stay untouched.
+    let peer_home = host.config().data_dir.join("agents/peer");
+    let peer_local_path = peer_home.join("skills/peer-local/SKILL.md");
+    std::fs::create_dir_all(peer_local_path.parent().unwrap())?;
+    std::fs::write(
+        &peer_local_path,
+        "---\nname: peer-local\ndescription: Peer local skill\n---\nBody\n",
+    )?;
+
+    let (base, server) = spawn_server_for_host(host.clone()).await?;
+    let client = Client::new();
+
+    // Confirm both agents see `repo-svc` as workspace-scoped before the operation.
+    for agent_id in ["default", "peer"] {
+        let list: serde_json::Value = client
+            .get(format!("{base}/api/agents/{agent_id}/skills"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let repo_skill = list["skills"]
+            .as_array()
+            .expect("skills array")
+            .iter()
+            .find(|skill| skill["name"] == "repo-svc")
+            .expect("repo-svc should be discoverable");
+        assert_eq!(repo_skill["scope"], "workspace");
+    }
+
+    // Both `disable` and compatibility alias `uninstall` must return HTTP 409
+    // with `skill_not_agent_installed` and actionable workspace guidance.
+    for endpoint in ["disable", "uninstall"] {
+        let response = client
+            .post(format!(
+                "{base}/api/control/agents/default/skills/{endpoint}"
+            ))
+            .json(&serde_json::json!({ "name": "repo-svc" }))
+            .send()
+            .await?;
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::CONFLICT,
+            "{endpoint} on workspace-only skill should return 409"
+        );
+        let body: serde_json::Value = response.json().await?;
+        assert_eq!(body["code"], "skill_not_agent_installed");
+        assert_eq!(body["effective_scope"], "workspace");
+        assert_eq!(body["changed"], false);
+        let error_text = body["error"].as_str().unwrap_or_default();
+        let hint_text = body["hint"].as_str().unwrap_or_default();
+        assert!(error_text.contains("workspace"), "error: {error_text}");
+        assert!(
+            error_text.to_ascii_lowercase().contains("no changes"),
+            "error should state no changes were made: {error_text}"
+        );
+        assert!(
+            hint_text.contains("holon skills list"),
+            "hint should mention holon skills list: {hint_text}"
+        );
+        assert!(
+            hint_text.contains("AGENTS.md"),
+            "hint should mention AGENTS.md: {hint_text}"
+        );
+        assert!(
+            hint_text.to_ascii_lowercase().contains("does not revoke"),
+            "hint should clarify AGENTS.md does not revoke service access: {hint_text}"
+        );
+    }
+
+    // Re-read both agents' skill lists and confirm shared file & peer agent are untouched.
+    for agent_id in ["default", "peer"] {
+        let list: serde_json::Value = client
+            .get(format!("{base}/api/agents/{agent_id}/skills"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let repo_skill = list["skills"]
+            .as_array()
+            .expect("skills array")
+            .iter()
+            .find(|skill| skill["name"] == "repo-svc")
+            .expect("repo-svc must remain discoverable");
+        assert_eq!(repo_skill["scope"], "workspace");
+    }
+    assert_eq!(std::fs::read_to_string(&ws_skill_path)?, ws_skill_contents);
+    assert!(peer_local_path.is_file());
+
+    // Confirm failed disable/uninstall did not append audit events on default agent.
+    let audit_events = host
+        .default_runtime()
+        .await?
+        .storage()
+        .read_recent_events(200)?;
+    assert!(
+        !audit_events
+            .iter()
+            .any(|event| matches!(event.kind.as_str(), "skill_disabled" | "skill_uninstalled")),
+        "failed disable/uninstall must not record audit events: {audit_events:?}"
+    );
+
+    // User-global-only skill: 409 on default agent (source=user_global), 404 on non-default peer.
+    let user_default = client
+        .post(format!("{base}/api/control/agents/default/skills/disable"))
+        .json(&serde_json::json!({ "name": "user-only" }))
+        .send()
+        .await?;
+    assert_eq!(user_default.status(), reqwest::StatusCode::CONFLICT);
+    let user_body: serde_json::Value = user_default.json().await?;
+    assert_eq!(user_body["code"], "skill_not_agent_installed");
+    assert_eq!(user_body["effective_scope"], "user_global");
+    assert!(
+        !user_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("workspace"),
+        "user-global skill must not be mislabeled as workspace: {user_body}"
+    );
+
+    let user_peer = client
+        .post(format!("{base}/api/control/agents/peer/skills/disable"))
+        .json(&serde_json::json!({ "name": "user-only" }))
+        .send()
+        .await?;
+    assert_eq!(user_peer.status(), reqwest::StatusCode::NOT_FOUND);
+    let user_peer_body: serde_json::Value = user_peer.json().await?;
+    assert_eq!(user_peer_body["code"], "skill_not_found");
+
+    // Distribution-only bare `workspace/skills/dist-only` is NOT actually discovered -> 404.
+    let dist_resp = client
+        .post(format!("{base}/api/control/agents/default/skills/disable"))
+        .json(&serde_json::json!({ "name": "dist-only" }))
+        .send()
+        .await?;
+    assert_eq!(dist_resp.status(), reqwest::StatusCode::NOT_FOUND);
+    let dist_body: serde_json::Value = dist_resp.json().await?;
+    assert_eq!(dist_body["code"], "skill_not_found");
+
+    // Unknown skill -> 404.
+    let missing_resp = client
+        .post(format!("{base}/api/control/agents/default/skills/disable"))
+        .json(&serde_json::json!({ "name": "no-such-skill" }))
+        .send()
+        .await?;
+    assert_eq!(missing_resp.status(), reqwest::StatusCode::NOT_FOUND);
+    let missing_body: serde_json::Value = missing_resp.json().await?;
+    assert_eq!(missing_body["code"], "skill_not_found");
+
+    // Invalid names -> 400.
+    for invalid in ["", ".", "..", "../escape", "a/b"] {
+        let invalid_resp = client
+            .post(format!("{base}/api/control/agents/default/skills/disable"))
+            .json(&serde_json::json!({ "name": invalid }))
+            .send()
+            .await?;
+        assert_eq!(
+            invalid_resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "invalid name {invalid:?} should return 400"
+        );
+        let invalid_body: serde_json::Value = invalid_resp.json().await?;
+        assert_eq!(invalid_body["code"], "invalid_skill_name");
+    }
+
+    server.abort();
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_test_symlink(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(src, dst)
+}
+
+#[cfg(windows)]
+fn create_test_symlink(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(src, dst)
+}
+
+pub async fn skills_disable_shadowing_fallback_root_aliases_ambiguity_and_auth() -> Result<()> {
+    let config = TestConfigBuilder::new()
+        .with_control_token("secret-token")
+        .build_retained();
+    let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("ok")))?;
+    attach_default_workspace(&host).await?;
+    host.create_named_agent("peer", None).await?;
+    attach_workspace_for_agent(&host, "peer", &host.config().workspace_dir).await?;
+
+    let workspace_dir = host.config().workspace_dir.clone();
+    let user_home = host
+        .config()
+        .user_home_dir
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("test user home must be configured"))?;
+    let default_home = host.config().data_dir.join("agents/default");
+    let peer_home = host.config().data_dir.join("agents/peer");
+
+    // 1. Workspace shadows agent-local install of `shadowed`.
+    let ws_shadowed = workspace_dir.join(".agents/skills/shadowed/SKILL.md");
+    let agent_shadowed = default_home.join("skills/shadowed/SKILL.md");
+    std::fs::create_dir_all(ws_shadowed.parent().unwrap())?;
+    std::fs::create_dir_all(agent_shadowed.parent().unwrap())?;
+    std::fs::write(&ws_shadowed, "---\nname: shadowed\n---\nworkspace copy")?;
+    std::fs::write(&agent_shadowed, "---\nname: shadowed\n---\nagent copy")?;
+
+    // 2. Agent-local install shadows user-global `fallback`.
+    let user_fallback = user_home.join(".agents/skills/fallback/SKILL.md");
+    let default_fallback = default_home.join("skills/fallback/SKILL.md");
+    let peer_fallback = peer_home.join("skills/fallback/SKILL.md");
+    std::fs::create_dir_all(user_fallback.parent().unwrap())?;
+    std::fs::create_dir_all(default_fallback.parent().unwrap())?;
+    std::fs::create_dir_all(peer_fallback.parent().unwrap())?;
+    std::fs::write(&user_fallback, "---\nname: fallback\n---\nuser copy")?;
+    std::fs::write(&default_fallback, "---\nname: fallback\n---\ndefault copy")?;
+    std::fs::write(&peer_fallback, "---\nname: fallback\n---\npeer copy")?;
+
+    // 3. AgentHome root alias (`.agents/skills -> ../skills`) with unique local skill `aliased`.
+    let default_aliased = default_home.join("skills/aliased/SKILL.md");
+    std::fs::create_dir_all(default_aliased.parent().unwrap())?;
+    std::fs::write(&default_aliased, "---\nname: aliased\n---\nlocal copy")?;
+    std::fs::create_dir_all(default_home.join(".agents"))?;
+    create_test_symlink(
+        std::path::Path::new("../skills"),
+        &default_home.join(".agents/skills"),
+    )?;
+
+    // 4. Ambiguous duplicate install across distinct local roots on peer (`skills` + `.codex/skills`).
+    for root in ["skills", ".codex/skills"] {
+        let dup = peer_home.join(root).join("dup/SKILL.md");
+        std::fs::create_dir_all(dup.parent().unwrap())?;
+        std::fs::write(&dup, "---\nname: dup\n---\ndup copy")?;
+    }
+
+    // 5. Non-skill directory under peer `skills/not-a-skill`.
+    let not_a_skill = peer_home.join("skills/not-a-skill");
+    std::fs::create_dir_all(&not_a_skill)?;
+    std::fs::write(not_a_skill.join("README.md"), "not a skill")?;
+
+    // 6. Workspace single-skill symlink into bare `skills/` + unlinked bare skill.
+    let bare_linked = workspace_dir.join("skills/bare-linked/SKILL.md");
+    let bare_unlinked = workspace_dir.join("skills/bare-unlinked/SKILL.md");
+    std::fs::create_dir_all(bare_linked.parent().unwrap())?;
+    std::fs::create_dir_all(bare_unlinked.parent().unwrap())?;
+    std::fs::write(&bare_linked, "---\nname: bare-linked\n---\nlinked")?;
+    std::fs::write(&bare_unlinked, "---\nname: bare-unlinked\n---\nunlinked")?;
+    create_test_symlink(
+        std::path::Path::new("../../skills/bare-linked"),
+        &workspace_dir.join(".agents/skills/bare-linked"),
+    )?;
+
+    let (base, server) = spawn_server_for_host(host.clone()).await?;
+    let client = Client::new();
+
+    // Auth guard is preserved on both disable and uninstall.
+    for endpoint in ["disable", "uninstall"] {
+        let unauth = client
+            .post(format!(
+                "{base}/api/control/agents/default/skills/{endpoint}"
+            ))
+            .json(&serde_json::json!({ "name": "aliased" }))
+            .send()
+            .await?;
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+
+    // Before disabling `shadowed`, winning scope is `workspace`, yet local install MUST still be removable.
+    let pre_list: serde_json::Value = client
+        .get(format!("{base}/api/agents/default/skills"))
+        .bearer_auth("secret-token")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let pre_shadowed = pre_list["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skill| skill["name"] == "shadowed")
+        .expect("shadowed present");
+    assert_eq!(pre_shadowed["scope"], "workspace");
+
+    let disable_shadowed = client
+        .post(format!("{base}/api/control/agents/default/skills/disable"))
+        .bearer_auth("secret-token")
+        .json(&serde_json::json!({ "name": "shadowed" }))
+        .send()
+        .await?;
+    assert_eq!(disable_shadowed.status(), reqwest::StatusCode::OK);
+    let shadowed_body: serde_json::Value = disable_shadowed.json().await?;
+    assert_eq!(shadowed_body["still_effective"], true);
+    assert_eq!(
+        shadowed_body["remaining_effective_source"]["scope"],
+        "workspace"
+    );
+    let shadowed_warning = shadowed_body["warning"].as_str().unwrap_or_default();
+    assert!(
+        shadowed_warning.contains("workspace")
+            && shadowed_warning.contains("not completely disabled"),
+        "warning should state remaining workspace source: {shadowed_warning}"
+    );
+    assert!(!agent_shadowed.exists());
+    assert!(ws_shadowed.is_file());
+
+    // Disabling `fallback` on default removes local copy and falls back to `user_global`.
+    let disable_fallback = client
+        .post(format!(
+            "{base}/api/control/agents/default/skills/uninstall"
+        ))
+        .bearer_auth("secret-token")
+        .json(&serde_json::json!({ "name": "fallback" }))
+        .send()
+        .await?;
+    assert_eq!(disable_fallback.status(), reqwest::StatusCode::OK);
+    let fallback_body: serde_json::Value = disable_fallback.json().await?;
+    assert_eq!(fallback_body["compat"], "uninstall");
+    assert_eq!(fallback_body["still_effective"], true);
+    assert_eq!(
+        fallback_body["remaining_effective_source"]["scope"],
+        "user_global"
+    );
+    assert!(!default_fallback.exists());
+    assert!(user_fallback.is_file());
+    let post_default_list: serde_json::Value = client
+        .get(format!("{base}/api/agents/default/skills"))
+        .bearer_auth("secret-token")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let post_fallback = post_default_list["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skill| skill["name"] == "fallback")
+        .expect("fallback remains effective via user_global");
+    assert_eq!(post_fallback["scope"], "user_global");
+
+    // Disabling `fallback` on non-default peer removes local copy with NO remaining source.
+    let peer_disable_fallback = client
+        .post(format!("{base}/api/control/agents/peer/skills/disable"))
+        .bearer_auth("secret-token")
+        .json(&serde_json::json!({ "name": "fallback" }))
+        .send()
+        .await?;
+    assert_eq!(peer_disable_fallback.status(), reqwest::StatusCode::OK);
+    let peer_fallback_body: serde_json::Value = peer_disable_fallback.json().await?;
+    assert_eq!(peer_fallback_body["still_effective"], false);
+    assert!(peer_fallback_body.get("warning").is_none());
+    assert!(!peer_fallback.exists());
+
+    // AgentHome root alias (`skills` + `.agents/skills -> ../skills`) is treated as one root -> 200.
+    let disable_aliased = client
+        .post(format!("{base}/api/control/agents/default/skills/disable"))
+        .bearer_auth("secret-token")
+        .json(&serde_json::json!({ "name": "aliased" }))
+        .send()
+        .await?;
+    assert_eq!(disable_aliased.status(), reqwest::StatusCode::OK);
+    let aliased_body: serde_json::Value = disable_aliased.json().await?;
+    assert_eq!(aliased_body["still_effective"], false);
+    assert!(!default_aliased.exists());
+
+    // Ambiguous distinct local roots -> 409 `ambiguous_skill_installation`, neither removed.
+    let dup_resp = client
+        .post(format!("{base}/api/control/agents/peer/skills/disable"))
+        .bearer_auth("secret-token")
+        .json(&serde_json::json!({ "name": "dup" }))
+        .send()
+        .await?;
+    assert_eq!(dup_resp.status(), reqwest::StatusCode::CONFLICT);
+    let dup_body: serde_json::Value = dup_resp.json().await?;
+    assert_eq!(dup_body["code"], "ambiguous_skill_installation");
+    assert_eq!(dup_body["changed"], false);
+    assert!(peer_home.join("skills/dup/SKILL.md").is_file());
+    assert!(peer_home.join(".codex/skills/dup/SKILL.md").is_file());
+
+    // Non-skill directory -> 409 `invalid_skill_installation`, untouched.
+    let non_skill_resp = client
+        .post(format!("{base}/api/control/agents/peer/skills/disable"))
+        .bearer_auth("secret-token")
+        .json(&serde_json::json!({ "name": "not-a-skill" }))
+        .send()
+        .await?;
+    assert_eq!(non_skill_resp.status(), reqwest::StatusCode::CONFLICT);
+    let non_skill_body: serde_json::Value = non_skill_resp.json().await?;
+    assert_eq!(non_skill_body["code"], "invalid_skill_installation");
+    assert!(not_a_skill.join("README.md").is_file());
+
+    // Single-skill symlink from bare `skills/` into `.agents/skills/` -> 409 workspace;
+    // unlinked sibling in bare `skills/` -> 404.
+    let linked_resp = client
+        .post(format!("{base}/api/control/agents/default/skills/disable"))
+        .bearer_auth("secret-token")
+        .json(&serde_json::json!({ "name": "bare-linked" }))
+        .send()
+        .await?;
+    assert_eq!(linked_resp.status(), reqwest::StatusCode::CONFLICT);
+    let linked_body: serde_json::Value = linked_resp.json().await?;
+    assert_eq!(linked_body["code"], "skill_not_agent_installed");
+    assert_eq!(linked_body["effective_scope"], "workspace");
+
+    let unlinked_resp = client
+        .post(format!("{base}/api/control/agents/default/skills/disable"))
+        .bearer_auth("secret-token")
+        .json(&serde_json::json!({ "name": "bare-unlinked" }))
+        .send()
+        .await?;
+    assert_eq!(unlinked_resp.status(), reqwest::StatusCode::NOT_FOUND);
+    let unlinked_body: serde_json::Value = unlinked_resp.json().await?;
+    assert_eq!(unlinked_body["code"], "skill_not_found");
+
+    server.abort();
+    Ok(())
+}
+
+#[cfg(unix)]
+pub async fn skills_disable_propagates_permission_denied_as_500() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return Ok(());
+    }
+
+    struct ModeGuard(std::path::PathBuf, u32);
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    let host = RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("ok")))?;
+    attach_default_workspace(&host).await?;
+    let default_home = host.config().data_dir.join("agents/default");
+    let workspace_dir = host.config().workspace_dir.clone();
+    let agent_skills_root = default_home.join("skills");
+    let ws_skills_root = workspace_dir.join(".agents/skills");
+    std::fs::create_dir_all(&agent_skills_root)?;
+    std::fs::create_dir_all(ws_skills_root.join("demo"))?;
+    std::fs::write(
+        ws_skills_root.join("demo/SKILL.md"),
+        "---\nname: demo\n---\nws",
+    )?;
+
+    let (base, server) = spawn_server_for_host(host.clone()).await?;
+    let client = Client::new();
+
+    // Unreadable agent skills root -> HTTP 500 (never 404 or 409).
+    std::fs::set_permissions(&agent_skills_root, std::fs::Permissions::from_mode(0o000))?;
+    let _guard1 = ModeGuard(agent_skills_root.clone(), 0o755);
+    let resp = client
+        .post(format!("{base}/api/control/agents/default/skills/disable"))
+        .json(&serde_json::json!({ "name": "demo" }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    drop(_guard1);
+
+    // Unreadable workspace skills root -> HTTP 500 (never 404).
+    std::fs::set_permissions(&ws_skills_root, std::fs::Permissions::from_mode(0o000))?;
+    let _guard2 = ModeGuard(ws_skills_root.clone(), 0o755);
+    let resp = client
+        .post(format!("{base}/api/control/agents/default/skills/disable"))
+        .json(&serde_json::json!({ "name": "demo" }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    drop(_guard2);
+
+    server.abort();
+    Ok(())
+}
+
 pub async fn control_agent_timezone_validates_and_requires_token() -> Result<()> {
     let mut config = TestConfigBuilder::new()
         .with_control_token("secret")

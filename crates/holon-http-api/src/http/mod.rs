@@ -794,6 +794,18 @@ pub fn router(state: AppState) -> Router {
             put(connectors::definition_set_enabled),
         )
         .route(
+            "/control/connectors/{connector_id}/sessions",
+            get(mcp::connector_sessions_list),
+        )
+        .route(
+            "/control/connectors/{connector_id}/sessions/kill",
+            post(mcp::connector_session_kill),
+        )
+        .route(
+            "/control/connectors/{connector_id}/sessions/restart",
+            post(mcp::connector_sessions_restart),
+        )
+        .route(
             "/control/agents/{agent_id}/external-triggers",
             get(control::list_external_triggers),
         )
@@ -1958,6 +1970,148 @@ pub(crate) fn abort_error_response(error: anyhow::Error) -> (StatusCode, Json<Va
             )
             .extension("agent_id", agent_id),
         ),
+        Err(error) => error_response(error),
+    }
+}
+
+pub(crate) fn skill_disable_error_response(
+    agent_id: &str,
+    compat_uninstall: bool,
+    error: anyhow::Error,
+) -> (StatusCode, Json<Value>) {
+    let command = if compat_uninstall {
+        "uninstall"
+    } else {
+        "disable"
+    };
+    match error.downcast::<crate::skills::SkillUninstallError>() {
+        Ok(crate::skills::SkillUninstallError::InvalidName { name }) => http_error(
+            StatusCode::BAD_REQUEST,
+            HttpErrorEnvelope::new(
+                "invalid_skill_name",
+                format!(
+                    "invalid skill name '{name}': must be a single path component without traversal"
+                ),
+            )
+            .hint("Pass a single skill directory or skill name without path separators or `..`.")
+            .extension("agent_id", agent_id)
+            .extension("skill_name", name)
+            .extension("changed", false),
+        ),
+        Ok(crate::skills::SkillUninstallError::NotAgentInstalled {
+            name,
+            effective_source,
+            sources,
+        }) => {
+            let has_user_fallback = sources
+                .iter()
+                .any(|source| source.scope == crate::types::SkillScope::UserGlobal)
+                && effective_source.scope == crate::types::SkillScope::Workspace;
+            let (message, hint) = match effective_source.scope {
+                crate::types::SkillScope::Workspace if has_user_fallback => (
+                    format!(
+                        "skill '{name}' is not locally installed for agent '{agent_id}'; it is currently provided by workspace ({}) (and also present in user library). No changes were made because `{command}` only removes agent-local installations.",
+                        effective_source.path.display()
+                    ),
+                    format!(
+                        "Run `holon skills list --agent {agent_id}` to inspect active skill sources. Because this skill comes from workspace (with a user library fallback), it cannot be disabled for only this agent; ask a project maintainer to remove it from the workspace (and run `holon skills remove {name}` to remove the shared user copy), or restrict usage in this agent's AGENTS.md (note: this does not revoke service access)."
+                    ),
+                ),
+                crate::types::SkillScope::Workspace => (
+                    format!(
+                        "skill '{name}' is not locally installed for agent '{agent_id}'; it is currently provided by workspace ({}). No changes were made because `{command}` only removes agent-local installations.",
+                        effective_source.path.display()
+                    ),
+                    format!(
+                        "Run `holon skills list --agent {agent_id}` to inspect active skill sources. Because this skill comes from workspace, it cannot be disabled for only this agent; if the project no longer needs it, ask a project maintainer to remove it. To restrict usage only for this agent, document that constraint in this agent's AGENTS.md (note: this does not revoke service access)."
+                    ),
+                ),
+                crate::types::SkillScope::UserGlobal => (
+                    format!(
+                        "skill '{name}' is not locally installed for agent '{agent_id}'; it is currently provided by user (user_global, {}). No changes were made because `{command}` only removes agent-local installations.",
+                        effective_source.path.display()
+                    ),
+                    format!(
+                        "Run `holon skills list --agent {agent_id}` to inspect active skill sources. Because this skill comes from the shared user (user_global) library, `{command}` cannot remove it for only this agent; run `holon skills remove {name}` to remove it from the shared user library, or restrict usage in this agent's AGENTS.md (note: this does not revoke service access)."
+                    ),
+                ),
+                crate::types::SkillScope::Agent => (
+                    format!(
+                        "skill '{name}' is not locally installed for agent '{agent_id}'. No changes were made because `{command}` only removes agent-local installations."
+                    ),
+                    format!("Run `holon skills list --agent {agent_id}` to inspect active skill sources."),
+                ),
+            };
+            http_error(
+                StatusCode::CONFLICT,
+                HttpErrorEnvelope::new("skill_not_agent_installed", message)
+                    .hint(hint)
+                    .extension("agent_id", agent_id)
+                    .extension("skill_name", name)
+                    .extension("effective_scope", json!(effective_source.scope))
+                    .extension(
+                        "effective_path",
+                        effective_source.path.to_string_lossy().to_string(),
+                    )
+                    .extension("sources", json!(sources))
+                    .extension("changed", false),
+            )
+        }
+        Ok(crate::skills::SkillUninstallError::NotFound { name }) => http_error(
+            StatusCode::NOT_FOUND,
+            HttpErrorEnvelope::new(
+                "skill_not_found",
+                format!(
+                    "skill '{name}' is not locally installed for agent '{agent_id}' and has no effective discovery source; no changes were made"
+                ),
+            )
+            .hint(format!(
+                "Run `holon skills list --agent {agent_id}` to check discoverable skills for this agent."
+            ))
+            .extension("agent_id", agent_id)
+            .extension("skill_name", name)
+            .extension("changed", false),
+        ),
+        Ok(crate::skills::SkillUninstallError::AmbiguousLocalRoots { name, destinations }) => {
+            let paths = destinations
+                .iter()
+                .map(|path| path.to_string_lossy().to_string())
+                .collect::<Vec<_>>();
+            http_error(
+                StatusCode::CONFLICT,
+                HttpErrorEnvelope::new(
+                    "ambiguous_skill_installation",
+                    format!(
+                        "skill '{name}' is installed in multiple agent skill roots for agent '{agent_id}': {}; no changes were made",
+                        paths.join(", ")
+                    ),
+                )
+                .hint(
+                    "Remove the duplicate local directories manually so at most one agent-local installation remains.",
+                )
+                .extension("agent_id", agent_id)
+                .extension("skill_name", name)
+                .extension("destinations", paths)
+                .extension("changed", false),
+            )
+        }
+        Ok(crate::skills::SkillUninstallError::InvalidLocalInstallation { name, destination }) => {
+            http_error(
+                StatusCode::CONFLICT,
+                HttpErrorEnvelope::new(
+                    "invalid_skill_installation",
+                    format!(
+                        "path '{}' for skill '{name}' in agent '{agent_id}' does not appear to be a skill installation (missing SKILL.md); no changes were made",
+                        destination.display()
+                    ),
+                )
+                .hint("Inspect the path manually before removing it.")
+                .extension("agent_id", agent_id)
+                .extension("skill_name", name)
+                .extension("destination", destination.to_string_lossy().to_string())
+                .extension("changed", false),
+            )
+        }
         Err(error) => error_response(error),
     }
 }

@@ -3770,6 +3770,10 @@ mod view_image_route_tests {
     }
 
     async fn vision_runtime(server: &VisionServer) -> (TempDir, RuntimeHost, RuntimeHandle) {
+        vision_runtime_for_url(&server.url).await
+    }
+
+    async fn vision_runtime_for_url(base_url: &str) -> (TempDir, RuntimeHost, RuntimeHandle) {
         let home = tempdir().unwrap();
         std::fs::write(
             home.path().join("config.json"),
@@ -3796,7 +3800,7 @@ mod view_image_route_tests {
         config.providers.retain(|id, _| id == &provider_id);
         let provider = config.providers.get_mut(&provider_id).unwrap();
         provider.transport = ProviderTransportKind::OpenAiChatCompletions;
-        provider.base_url = server.url.clone();
+        provider.base_url = base_url.to_string();
         provider.auth.source = CredentialSource::None;
         provider.auth.kind = CredentialKind::None;
         provider.credential = None;
@@ -4316,8 +4320,7 @@ mod view_image_route_tests {
 
     #[tokio::test]
     async fn view_image_retryable_provider_errors_do_not_change_health() {
-        let server = VisionServer::new("unused", StatusCode::OK).await;
-        let (_home, _host, runtime) = vision_runtime(&server).await;
+        let (_home, _host, runtime) = vision_runtime_for_url("http://127.0.0.1:9/v1").await;
         let selection = runtime
             .current_view_image_vision_route_selection()
             .await
@@ -4341,7 +4344,6 @@ mod view_image_route_tests {
         let health = runtime.inner.view_image_candidate_health.lock().await;
         assert!(health.failures.is_empty());
         assert!(health.explicit_failures.is_empty());
-        assert_eq!(server.count(), 0);
     }
 
     #[tokio::test]

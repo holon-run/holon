@@ -1708,6 +1708,65 @@
     "aliases": []
   },
   {
+    "path": "connector.restart-sessions",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "connector.session",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "connector.session.kill",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      },
+      {
+        "name": "session_key",
+        "value_name": "SESSION_KEY",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "connector.sessions",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "connector.tools",
     "positionals": [
       {

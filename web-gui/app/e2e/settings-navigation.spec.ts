@@ -58,3 +58,31 @@ test("settings sections support keyboard navigation with a single tab stop", asy
   await page.keyboard.press("Tab");
   await expect(panel).toBeFocused();
 });
+
+test("skills and templates live under Settings navigation and direct routes resolve into Settings tabs", async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem("holon.webGui.languageMode.v1", "en");
+  });
+  await page.goto("/");
+  const systemNavButtons = page.locator(".secondary-global-nav button");
+  await expect(systemNavButtons).toHaveCount(1);
+  await expect(systemNavButtons.first()).toContainText("Settings");
+  await systemNavButtons.first().click();
+
+  await expect(page).toHaveURL(/\/settings$/);
+  await page.locator("#settings-tab-skills").click();
+  await expect(page.locator("#settings-tab-skills")).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator("#settings-panel .skills-inner")).toBeVisible();
+
+  await page.locator("#settings-tab-templates").click();
+  await expect(page.locator("#settings-tab-templates")).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator("#settings-panel .templates-inner")).toBeVisible();
+
+  await page.goto("/skills");
+  await expect(page).toHaveURL(/\/settings\?tab=skills$/);
+  await expect(page.locator("#settings-tab-skills")).toHaveAttribute("aria-selected", "true");
+
+  await page.goto("/templates");
+  await expect(page).toHaveURL(/\/settings\?tab=templates$/);
+  await expect(page.locator("#settings-tab-templates")).toHaveAttribute("aria-selected", "true");
+});

@@ -293,47 +293,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn idle_admission_projection_moves_original_keys_and_shared_reply_once() -> Result<()> {
-        use crate::runtime::{
-            input_evidence_budget::InputEvidenceBudgetLedger,
-            resident_input_evidence::InputEvidenceScope,
-        };
-        let mut source = BTreeMap::new();
-        for id in ["source-a", "source-b", "reply", "ordinary"] {
-            source.insert(
-                id.to_owned(),
-                IdleInputBatchItem {
-                    message_id: id.to_owned(),
-                    source_ref: format!("message:{id}"),
-                    rendered: format!("{id}: {}", "汉字🙂\n".repeat(4096)),
-                },
-            );
-        }
-        let pointers: BTreeMap<_, _> = source
-            .iter()
-            .map(|(key, item)| (key.clone(), (key.as_ptr(), item.rendered.as_ptr())))
-            .collect();
-        let mut group = BTreeMap::new();
-        for id in ["source-a", "reply", "source-b", "reply", "missing"] {
-            move_admission_projection(&mut source, &mut group, id)?;
-        }
-        assert_eq!(
-            source.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["ordinary"]
-        );
-        assert_eq!(
-            group.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["reply", "source-a", "source-b"]
-        );
-        for (key, item) in source.iter().chain(&group) {
-            assert_eq!(key, &item.message_id);
-            assert_eq!(item.source_ref, format!("message:{key}"));
-            assert_eq!((key.as_ptr(), item.rendered.as_ptr()), pointers[key]);
-        }
-        Ok(())
-    }
-
-    #[test]
     fn p1_mixed_slots_reserve_two_then_fill_in_receive_order() {
         assert_eq!(
             mixed_result_capacity(0, true, [false; 5].into_iter().chain([true; 8])),

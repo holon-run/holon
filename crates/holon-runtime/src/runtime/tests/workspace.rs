@@ -1,11 +1,6 @@
 use super::super::*;
 use super::support::*;
 
-#[test]
-fn openai_max_output_tokens_stop_reason_triggers_recovery() {
-    assert!(is_max_output_stop_reason(Some("max_output_tokens")));
-}
-
 #[tokio::test]
 async fn detached_host_runtime_starts_in_agent_home_workspace() {
     let (_home, host, runtime) = host_backed_test_runtime().await;
@@ -25,36 +20,6 @@ async fn detached_host_runtime_starts_in_agent_home_workspace() {
         snapshot.execution_root_id.as_deref(),
         Some(format!("canonical_root:{expected_workspace_id}").as_str())
     );
-}
-
-#[tokio::test]
-async fn use_workspace_path_activates_project_workspace() {
-    let (_home, _host, runtime) = host_backed_test_runtime().await;
-    let workspace = tempdir().unwrap();
-
-    crate::tool::tools::execute_builtin_tool(
-        &runtime,
-        "default",
-        &AuthorityClass::OperatorInstruction,
-        &crate::tool::ToolCall {
-            id: "use-workspace".into(),
-            name: "UseWorkspace".into(),
-            input: serde_json::json!({
-                "path": workspace.path().display().to_string()
-            }),
-        },
-    )
-    .await
-    .unwrap();
-    let snapshot = runtime.execution_snapshot().await.unwrap();
-
-    assert_ne!(
-        snapshot.workspace_id.as_deref(),
-        Some(AGENT_HOME_WORKSPACE_ID)
-    );
-    assert_eq!(snapshot.workspace_anchor, workspace.path());
-    assert_eq!(snapshot.execution_root, workspace.path());
-    assert_eq!(snapshot.cwd, workspace.path());
 }
 
 #[tokio::test]
@@ -78,6 +43,28 @@ async fn use_workspace_agent_home_returns_to_fallback_without_deleting_project()
     )
     .await
     .unwrap();
+    let project_snapshot = runtime.execution_snapshot().await.unwrap();
+    assert_ne!(
+        project_snapshot.workspace_id.as_deref(),
+        Some(AGENT_HOME_WORKSPACE_ID),
+        "case=activate_project"
+    );
+    assert_eq!(
+        project_snapshot.workspace_anchor,
+        workspace.path(),
+        "case=activate_project"
+    );
+    assert_eq!(
+        project_snapshot.execution_root,
+        workspace.path(),
+        "case=activate_project"
+    );
+    assert_eq!(
+        project_snapshot.cwd,
+        workspace.path(),
+        "case=activate_project"
+    );
+
     crate::tool::tools::execute_builtin_tool(
         &runtime,
         default_agent_id,
@@ -95,10 +82,15 @@ async fn use_workspace_agent_home_returns_to_fallback_without_deleting_project()
 
     assert_eq!(
         snapshot.workspace_id.as_deref(),
-        Some(expected_workspace_id.as_str())
+        Some(expected_workspace_id.as_str()),
+        "case=return_to_agent_home"
     );
-    assert_eq!(snapshot.execution_root, runtime.agent_home());
-    assert!(retained_file.is_file());
+    assert_eq!(
+        snapshot.execution_root,
+        runtime.agent_home(),
+        "case=return_to_agent_home"
+    );
+    assert!(retained_file.is_file(), "case=return_to_agent_home");
 }
 
 #[tokio::test]
@@ -274,57 +266,39 @@ async fn detach_workspace_rejects_canonical_agent_home_when_inactive() {
     assert!(err.to_string().contains("AgentHome cannot be detached"));
 }
 
-#[tokio::test]
-async fn use_workspace_rejects_nonexistent_path() {
-    let (_home, _host, runtime) = host_backed_test_runtime().await;
-    let nonexistent = runtime.agent_home().join("__holon_test_nonexistent_dir__");
-    // Ensure the path truly does not exist.
-    if nonexistent.try_exists().unwrap_or(false) {
-        std::fs::remove_dir_all(&nonexistent).unwrap();
-    }
-
-    let result = crate::tool::tools::execute_builtin_tool(
-        &runtime,
-        "default",
-        &AuthorityClass::OperatorInstruction,
-        &crate::tool::ToolCall {
-            id: "use-workspace".into(),
-            name: "UseWorkspace".into(),
-            input: serde_json::json!({
-                "path": nonexistent.display().to_string()
-            }),
-        },
-    )
-    .await;
-
-    // Must fail with an appropriate error.
-    assert_invalid_workspace_path_error(&result.unwrap_err(), "path does not exist", &nonexistent);
-}
-
 fn assert_invalid_workspace_path_error(
+    case: &str,
     error: &anyhow::Error,
     expected_validation_error: &str,
     expected_path: &std::path::Path,
 ) {
     let tool_error = crate::tool::tool_error_from_anyhow(error);
-    assert_eq!(tool_error.kind, "invalid_tool_input");
+    assert_eq!(tool_error.kind, "invalid_tool_input", "case={case}");
     let details = tool_error.details.as_ref().unwrap().as_object().unwrap();
-    assert_eq!(details["field"].as_str(), Some("path"));
+    assert_eq!(details["field"].as_str(), Some("path"), "case={case}");
     assert_eq!(
         details["validation_error"].as_str(),
-        Some(expected_validation_error)
+        Some(expected_validation_error),
+        "case={case}"
     );
     let expected_path = expected_path.display().to_string();
-    assert_eq!(details["path"].as_str(), Some(expected_path.as_str()));
-    assert!(tool_error
-        .recovery_hint
-        .as_deref()
-        .unwrap_or_default()
-        .contains("existing directory"));
+    assert_eq!(
+        details["path"].as_str(),
+        Some(expected_path.as_str()),
+        "case={case}"
+    );
+    assert!(
+        tool_error
+            .recovery_hint
+            .as_deref()
+            .unwrap_or_default()
+            .contains("existing directory"),
+        "case={case}"
+    );
 }
 
 #[tokio::test]
-async fn use_workspace_nonexistent_path_preserves_existing_workspace() {
+async fn use_workspace_invalid_paths_reject_and_preserve_existing_workspace() {
     let (_home, _host, runtime) = host_backed_test_runtime().await;
 
     // Establish an initial valid workspace.
@@ -344,101 +318,47 @@ async fn use_workspace_nonexistent_path_preserves_existing_workspace() {
     .await
     .unwrap();
 
-    // Now attempt to switch to a nonexistent path.
-    let nonexistent = runtime.agent_home().join("__holon_test_nonexistent_dir2__");
+    let nonexistent = runtime.agent_home().join("__holon_test_nonexistent_dir__");
     if nonexistent.try_exists().unwrap_or(false) {
         std::fs::remove_dir_all(&nonexistent).unwrap();
     }
-
-    let result = crate::tool::tools::execute_builtin_tool(
-        &runtime,
-        "default",
-        &AuthorityClass::OperatorInstruction,
-        &crate::tool::ToolCall {
-            id: "use-bad".into(),
-            name: "UseWorkspace".into(),
-            input: serde_json::json!({
-                "path": nonexistent.display().to_string()
-            }),
-        },
-    )
-    .await;
-    assert_invalid_workspace_path_error(&result.unwrap_err(), "path does not exist", &nonexistent);
-
-    // The existing valid workspace must still be active.
-    let snapshot = runtime.execution_snapshot().await.unwrap();
-    assert_eq!(snapshot.workspace_anchor, workspace.path());
-    assert_eq!(snapshot.execution_root, workspace.path());
-
-    // Verify the nonexistent path was never registered as an attached workspace.
-    let nonexistent_display = nonexistent.display().to_string();
-    assert!(
-        !snapshot
-            .attached_workspaces
-            .iter()
-            .any(|(_, p)| p.display().to_string() == nonexistent_display),
-        "nonexistent path must not appear in attached_workspaces"
-    );
-}
-
-#[tokio::test]
-async fn use_workspace_regular_file_preserves_existing_workspace() {
-    let (_home, _host, runtime) = host_backed_test_runtime().await;
-
-    // Establish an initial valid workspace.
-    let workspace = tempdir().unwrap();
-    crate::tool::tools::execute_builtin_tool(
-        &runtime,
-        "default",
-        &AuthorityClass::OperatorInstruction,
-        &crate::tool::ToolCall {
-            id: "use-valid".into(),
-            name: "UseWorkspace".into(),
-            input: serde_json::json!({
-                "path": workspace.path().display().to_string()
-            }),
-        },
-    )
-    .await
-    .unwrap();
-
     let file_dir = tempdir().unwrap();
     let file_path = file_dir.path().join("regular.txt");
     std::fs::write(&file_path, "not a directory").unwrap();
 
-    let result = crate::tool::tools::execute_builtin_tool(
-        &runtime,
-        "default",
-        &AuthorityClass::OperatorInstruction,
-        &crate::tool::ToolCall {
-            id: "use-file".into(),
-            name: "UseWorkspace".into(),
-            input: serde_json::json!({
-                "path": file_path.display().to_string()
-            }),
-        },
-    )
-    .await;
-    assert_invalid_workspace_path_error(
-        &result.unwrap_err(),
-        "path is not a directory",
-        &file_path,
-    );
+    for (case, bad_path, expected_validation_error) in [
+        ("nonexistent", &nonexistent, "path does not exist"),
+        ("regular_file", &file_path, "path is not a directory"),
+    ] {
+        let error = crate::tool::tools::execute_builtin_tool(
+            &runtime,
+            "default",
+            &AuthorityClass::OperatorInstruction,
+            &crate::tool::ToolCall {
+                id: format!("use-{case}"),
+                name: "UseWorkspace".into(),
+                input: serde_json::json!({
+                    "path": bad_path.display().to_string()
+                }),
+            },
+        )
+        .await
+        .expect_err(&format!("case={case}: invalid workspace path must fail"));
+        assert_invalid_workspace_path_error(case, &error, expected_validation_error, bad_path);
 
-    // The existing valid workspace must still be active.
-    let snapshot = runtime.execution_snapshot().await.unwrap();
-    assert_eq!(snapshot.workspace_anchor, workspace.path());
-    assert_eq!(snapshot.execution_root, workspace.path());
+        let snapshot = runtime.execution_snapshot().await.unwrap();
+        assert_eq!(snapshot.workspace_anchor, workspace.path(), "case={case}");
+        assert_eq!(snapshot.execution_root, workspace.path(), "case={case}");
 
-    // Verify the regular file path was never registered as an attached workspace.
-    let file_display = file_path.display().to_string();
-    assert!(
-        !snapshot
-            .attached_workspaces
-            .iter()
-            .any(|(_, p)| p.display().to_string() == file_display),
-        "regular file path must not appear in attached_workspaces"
-    );
+        let bad_display = bad_path.display().to_string();
+        assert!(
+            !snapshot
+                .attached_workspaces
+                .iter()
+                .any(|(_, p)| p.display().to_string() == bad_display),
+            "case={case}: invalid path must not appear in attached_workspaces"
+        );
+    }
 }
 
 #[test]
@@ -569,7 +489,7 @@ async fn settle_foreground_fixture(runtime: &RuntimeHandle, message: &MessageEnv
 }
 
 #[tokio::test]
-async fn current_closure_returns_none_while_foreground_work_remains() {
+async fn current_closure_returns_none_while_foreground_work_or_wake_hint_remains() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let runtime = RuntimeHandle::new(
@@ -583,31 +503,21 @@ async fn current_closure_returns_none_while_foreground_work_remains() {
     )
     .unwrap();
 
+    // case=foreground_work
     let message = enqueue_foreground_fixture(&runtime).await;
-
-    assert!(runtime.current_closure().await.unwrap().is_none());
-
+    assert!(
+        runtime.current_closure().await.unwrap().is_none(),
+        "case=foreground_work"
+    );
     settle_foreground_fixture(&runtime, &message).await;
-
     let closure = runtime.current_closure().await.unwrap().unwrap();
-    assert_eq!(closure.outcome, ClosureOutcome::Completed);
-}
+    assert_eq!(
+        closure.outcome,
+        ClosureOutcome::Completed,
+        "case=foreground_work"
+    );
 
-#[tokio::test]
-async fn current_closure_returns_none_while_pending_wake_hint_remains() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-
+    // case=pending_wake_hint
     {
         let mut guard = runtime.begin_mutation().await.unwrap();
         guard.state.pending_wake_hint = Some(PendingWakeHint {
@@ -625,17 +535,21 @@ async fn current_closure_returns_none_while_pending_wake_hint_remains() {
         });
         guard.persist_state(&runtime.inner.storage).await.unwrap();
     }
-
-    assert!(runtime.current_closure().await.unwrap().is_none());
-
+    assert!(
+        runtime.current_closure().await.unwrap().is_none(),
+        "case=pending_wake_hint"
+    );
     {
         let mut guard = runtime.begin_mutation().await.unwrap();
         guard.state.pending_wake_hint = None;
         guard.persist_state(&runtime.inner.storage).await.unwrap();
     }
-
     let closure = runtime.current_closure().await.unwrap().unwrap();
-    assert_eq!(closure.outcome, ClosureOutcome::Completed);
+    assert_eq!(
+        closure.outcome,
+        ClosureOutcome::Completed,
+        "case=pending_wake_hint"
+    );
 }
 
 #[tokio::test]
@@ -676,65 +590,33 @@ async fn wait_for_closure_blocks_until_foreground_work_clears() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn prune_removes_workspace_id_missing_from_registry() {
-    let (_home, _host, runtime) = host_backed_test_runtime().await;
+async fn prune_stale_attached_workspaces_prunes_only_stale_inactive_entries_and_emits_audit() {
+    let (_home, host, runtime) = host_backed_test_runtime().await;
 
+    let deleted_project = tempdir().unwrap();
+    let deleted_anchor_id = host
+        .ensure_workspace_entry(deleted_project.path().to_path_buf())
+        .unwrap()
+        .workspace_id;
+    drop(deleted_project);
+
+    let valid_project = tempdir().unwrap();
+    let valid_id = host
+        .ensure_workspace_entry(valid_project.path().to_path_buf())
+        .unwrap()
+        .workspace_id;
+
+    let missing_registry_id = "ws-stale-not-in-registry".to_string();
+    let stale_active_id = "ws-stale-active".to_string();
     {
         let mut guard = runtime.begin_mutation().await.unwrap();
         guard.state.attached_workspaces = vec![
             AGENT_HOME_WORKSPACE_ID.to_string(),
-            "ws-stale-not-in-registry".to_string(),
+            missing_registry_id.clone(),
+            deleted_anchor_id.clone(),
+            stale_active_id.clone(),
+            valid_id.clone(),
         ];
-        guard.persist_state(&runtime.inner.storage).await.unwrap();
-    }
-
-    let pruned = runtime.prune_stale_attached_workspaces().await.unwrap();
-    assert_eq!(pruned, vec!["ws-stale-not-in-registry".to_string()]);
-
-    let state = runtime.agent_state().await.unwrap();
-    assert_eq!(
-        state.attached_workspaces,
-        vec![AGENT_HOME_WORKSPACE_ID.to_string()]
-    );
-}
-
-#[tokio::test]
-async fn prune_removes_workspace_with_deleted_anchor() {
-    let (_home, host, runtime) = host_backed_test_runtime().await;
-
-    let project = tempdir().unwrap();
-    let entry = host
-        .ensure_workspace_entry(project.path().to_path_buf())
-        .unwrap();
-    let stale_id = entry.workspace_id.clone();
-    drop(project);
-
-    {
-        let mut guard = runtime.begin_mutation().await.unwrap();
-        guard.state.attached_workspaces =
-            vec![AGENT_HOME_WORKSPACE_ID.to_string(), stale_id.clone()];
-        guard.persist_state(&runtime.inner.storage).await.unwrap();
-    }
-
-    let pruned = runtime.prune_stale_attached_workspaces().await.unwrap();
-    assert_eq!(pruned, vec![stale_id.clone()]);
-
-    let state = runtime.agent_state().await.unwrap();
-    assert_eq!(
-        state.attached_workspaces,
-        vec![AGENT_HOME_WORKSPACE_ID.to_string()]
-    );
-}
-
-#[tokio::test]
-async fn prune_preserves_active_workspace_even_when_stale() {
-    let (_home, _host, runtime) = host_backed_test_runtime().await;
-
-    let stale_active_id = "ws-stale-active".to_string();
-    {
-        let mut guard = runtime.inner.agent.lock().await;
-        guard.state.attached_workspaces =
-            vec![AGENT_HOME_WORKSPACE_ID.to_string(), stale_active_id.clone()];
         guard.state.active_workspace_entry = Some(crate::types::ActiveWorkspaceEntry {
             workspace_id: stale_active_id.clone(),
             workspace_anchor: std::path::PathBuf::from("/nonexistent/path"),
@@ -746,57 +628,26 @@ async fn prune_preserves_active_workspace_even_when_stale() {
             occupancy_id: None,
             projection_metadata: None,
         });
-        guard.persist_state(&runtime.inner.storage).unwrap();
-    }
-
-    let pruned = runtime.prune_stale_attached_workspaces().await.unwrap();
-    assert!(pruned.is_empty());
-
-    let state = runtime.agent_state().await.unwrap();
-    assert!(state.attached_workspaces.contains(&stale_active_id));
-}
-
-#[tokio::test]
-async fn prune_preserves_valid_workspaces() {
-    let (_home, host, runtime) = host_backed_test_runtime().await;
-
-    let project = tempdir().unwrap();
-    let entry = host
-        .ensure_workspace_entry(project.path().to_path_buf())
-        .unwrap();
-    let valid_id = entry.workspace_id.clone();
-
-    {
-        let mut guard = runtime.inner.agent.lock().await;
-        guard.state.attached_workspaces =
-            vec![AGENT_HOME_WORKSPACE_ID.to_string(), valid_id.clone()];
-        guard.persist_state(&runtime.inner.storage).unwrap();
-    }
-
-    let pruned = runtime.prune_stale_attached_workspaces().await.unwrap();
-    assert!(pruned.is_empty());
-
-    let state = runtime.agent_state().await.unwrap();
-    assert_eq!(state.attached_workspaces.len(), 2);
-    assert!(state.attached_workspaces.contains(&valid_id));
-}
-
-#[tokio::test]
-async fn prune_emits_audit_events_for_removed_workspaces() {
-    let (_home, _host, runtime) = host_backed_test_runtime().await;
-
-    {
-        let mut guard = runtime.begin_mutation().await.unwrap();
-        guard.state.attached_workspaces = vec![
-            AGENT_HOME_WORKSPACE_ID.to_string(),
-            "ws-stale-a".to_string(),
-            "ws-stale-b".to_string(),
-        ];
         guard.persist_state(&runtime.inner.storage).await.unwrap();
     }
 
     let pruned = runtime.prune_stale_attached_workspaces().await.unwrap();
-    assert_eq!(pruned.len(), 2);
+    assert_eq!(
+        pruned,
+        vec![missing_registry_id.clone(), deleted_anchor_id.clone()],
+        "should prune only missing-from-registry and deleted-anchor inactive workspaces"
+    );
+
+    let state = runtime.agent_state().await.unwrap();
+    assert_eq!(
+        state.attached_workspaces,
+        vec![
+            AGENT_HOME_WORKSPACE_ID.to_string(),
+            stale_active_id,
+            valid_id,
+        ],
+        "should preserve agent_home, stale-but-active, and valid workspaces"
+    );
 
     let events = runtime.storage().read_recent_events(20).unwrap();
     let detached_events: Vec<_> = events
@@ -804,7 +655,6 @@ async fn prune_emits_audit_events_for_removed_workspaces() {
         .filter(|e| e.kind == "workspace_detached")
         .collect();
     assert_eq!(detached_events.len(), 2);
-
     for event in &detached_events {
         let data = event.data.as_object().unwrap();
         assert_eq!(

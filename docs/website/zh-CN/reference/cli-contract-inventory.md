@@ -181,9 +181,9 @@ Provider 写入针对应答 daemon 的配置文件，不要求该路径与 CLI �
 | `holon skills reconcile` | `[NAME]` | none | 美化 JSON 控制平面响应 | `experimental` | 将库条目与锁文件对账。 |
 | `holon skills list` | none | `--agent <AGENT>` | JSON agent 技能响应 | `experimental` | 列出某 agent 已启用/生效的技能。 |
 | `holon skills enable` | `<NAME>` | `--agent <AGENT>`；`--copy` | 美化 JSON 控制平面响应 | `experimental` | 为 agent 启用本地已知技能。 |
-| `holon skills disable` | `<NAME>` | `--agent <AGENT>` | 美化 JSON 控制平面响应 | `experimental` | 为 agent 禁用技能。 |
+| `holon skills disable` | `<NAME>` | `--agent <AGENT>` | 美化 JSON 控制平面响应 | `experimental` | 卸载 agent 本地安装的技能。仅由 workspace 或用户库提供时返回非零退出码（`409 skill_not_agent_installed`）且不修改文件；卸载后若仍有其他来源提供同名技能则提示剩余有效来源。 |
 | `holon skills install` | `<NAME_OR_PATH>` | `--remote`；`--skill <SKILL>`；`--copy`；`--agent <AGENT>` | 美化 JSON 控制平面响应 | `deprecated` | 兼容别名。库操作用 `skills add`，agent 用 `skills enable`。 |
-| `holon skills uninstall` | `<NAME>` | `--agent <AGENT>` | 美化 JSON 控制平面响应 | `deprecated` | 兼容别名。库操作用 `skills remove`，agent 用 `skills disable`。 |
+| `holon skills uninstall` | `<NAME>` | `--agent <AGENT>` | 美化 JSON 控制平面响应 | `deprecated` | `skills disable` 的兼容别名（仅处理 agent 本地安装）。库操作用 `skills remove`，agent 用 `skills disable`。 |
 
 ### 一次性与 solve 工作流
 

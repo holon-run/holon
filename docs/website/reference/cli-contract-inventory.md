@@ -190,9 +190,9 @@ Skill management is split into library operations and agent enablement:
 | `holon skills reconcile` | `[NAME]` | none | pretty JSON control-plane response | `experimental` | Reconciles library entries with lock file. |
 | `holon skills list` | none | `--agent <AGENT>` | JSON agent skills response | `experimental` | Lists skills enabled/effective for an agent. |
 | `holon skills enable` | `<NAME>` | `--agent <AGENT>`; `--copy` | pretty JSON control-plane response | `experimental` | Enables a locally known skill for an agent. |
-| `holon skills disable` | `<NAME>` | `--agent <AGENT>` | pretty JSON control-plane response | `experimental` | Disables a skill for an agent. |
+| `holon skills disable` | `<NAME>` | `--agent <AGENT>` | pretty JSON control-plane response | `experimental` | Uninstalls an agent-local skill installation. Fails non-zero (`409 skill_not_agent_installed`) for workspace/user-only skills without modifying files; reports remaining effective sources when another scope still provides `<NAME>`. |
 | `holon skills install` | `<NAME_OR_PATH>` | `--remote`; `--skill <SKILL>`; `--copy`; `--agent <AGENT>` | pretty JSON control-plane response | `deprecated` | Compatibility alias. Prefer `skills add` for library or `skills enable` for agents. |
-| `holon skills uninstall` | `<NAME>` | `--agent <AGENT>` | pretty JSON control-plane response | `deprecated` | Compatibility alias. Prefer `skills remove` for library or `skills disable` for agents. |
+| `holon skills uninstall` | `<NAME>` | `--agent <AGENT>` | pretty JSON control-plane response | `deprecated` | Compatibility alias for `skills disable` (agent-local skills only). Prefer `skills remove` for library or `skills disable` for agents. |
 
 ### One-shot and solve workflows
 

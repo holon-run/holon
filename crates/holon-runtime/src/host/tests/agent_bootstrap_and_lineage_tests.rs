@@ -41,7 +41,7 @@ async fn spawn_public_named_records_lineage_without_supervision() {
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
-async fn operator_agent_tree_nests_supervised_child_and_allows_detail_navigation() {
+async fn operator_agent_tree_nests_lineage_and_hides_deleted_agents() {
     let (_home, host) = test_host();
     let parent = host.default_runtime().await.unwrap();
     let parent_agent_id = host.config().default_agent_id.clone();
@@ -58,67 +58,8 @@ async fn operator_agent_tree_nests_supervised_child_and_allows_detail_navigation
     let child_agent_id = spawned.agent_id.clone();
     assert!(!spawned.task_handle.task_id.is_empty());
 
-    let tree = ready_observer(|| host.operator_agent_tree()).await;
-    assert_eq!(
-        tree.roots.len(),
-        1,
-        "only the default agent should root the operator tree"
-    );
-    let root = &tree.roots[0];
-    assert_eq!(root.agent.identity.agent_id, parent_agent_id);
-    assert_eq!(root.children.len(), 1);
-    let child = &root.children[0];
-    assert_eq!(child.agent.identity.agent_id, child_agent_id);
-    assert_eq!(
-        child
-            .canonical_relations
-            .lineage
-            .as_ref()
-            .expect("child lineage")
-            .parent_agent_id,
-        parent_agent_id
-    );
-    assert!(
-        child.canonical_relations.supervision.is_some(),
-        "private child keeps its supervision attachment in the tree"
-    );
-    assert!(child.children.is_empty());
-    assert_eq!(
-        tree.into_agent_entries()
-            .iter()
-            .filter(|entry| entry.identity.agent_id == child_agent_id)
-            .count(),
-        1,
-        "each active child appears exactly once in the operator tree"
-    );
-
-    // The operator can open the private child directly even though peers cannot enumerate it.
-    let child_detail = host.operator_agent_detail(&child_agent_id).unwrap();
-    assert_eq!(
-        child_detail
-            .canonical_relations
-            .lineage
-            .as_ref()
-            .unwrap()
-            .parent_agent_id,
-        parent_agent_id
-    );
-    let parent_detail = host.operator_agent_detail(&parent_agent_id).unwrap();
-    assert!(parent_detail
-        .lineage_children
-        .iter()
-        .any(|record| record.child_agent_id == child_agent_id));
-}
-
-#[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
-async fn operator_agent_tree_keeps_unsupervised_public_named_lineage() {
-    let (_home, host) = test_host();
-    let parent = host.default_runtime().await.unwrap();
-    let parent_agent_id = host.config().default_agent_id.clone();
-
     host.spawn_public_named_agent(
-        parent,
+        parent.clone(),
         "release-bot",
         Some("coordinate release work".into()),
         AuthorityClass::OperatorInstruction,
@@ -128,26 +69,6 @@ async fn operator_agent_tree_keeps_unsupervised_public_named_lineage() {
     .await
     .unwrap();
 
-    let tree = ready_observer(|| host.operator_agent_tree()).await;
-    assert_eq!(tree.roots.len(), 1);
-    let root = &tree.roots[0];
-    assert_eq!(root.agent.identity.agent_id, parent_agent_id);
-    let child = root
-        .children
-        .iter()
-        .find(|node| node.agent.identity.agent_id == "release-bot")
-        .expect("detached public named agent should stay nested under its lineage parent");
-    assert!(
-        child.canonical_relations.supervision.is_none(),
-        "public named agents keep lineage without a supervision attachment"
-    );
-}
-
-#[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
-async fn operator_agent_tree_hides_deleted_agent_but_keeps_history() {
-    let (_home, host) = test_host();
-    let parent = host.default_runtime().await.unwrap();
     host.spawn_public_named_agent(
         parent,
         "gone-bot",
@@ -158,7 +79,6 @@ async fn operator_agent_tree_hides_deleted_agent_but_keeps_history() {
     )
     .await
     .unwrap();
-
     let (_, job, _) = host
         .begin_public_agent_deletion("gone-bot", false, "operator")
         .await
@@ -166,12 +86,81 @@ async fn operator_agent_tree_hides_deleted_agent_but_keeps_history() {
     host.execute_deletion_job(job).await.unwrap();
 
     let tree = ready_observer(|| host.operator_agent_tree()).await;
+    assert_eq!(
+        tree.roots.len(),
+        1,
+        "only the default agent should root the operator tree"
+    );
+    let root = &tree.roots[0];
+    assert_eq!(root.agent.identity.agent_id, parent_agent_id);
+
+    // case=supervised_child_and_detail
+    let child = root
+        .children
+        .iter()
+        .find(|node| node.agent.identity.agent_id == child_agent_id)
+        .expect("case=supervised_child_and_detail: child present under root");
+    assert_eq!(
+        child
+            .canonical_relations
+            .lineage
+            .as_ref()
+            .expect("child lineage")
+            .parent_agent_id,
+        parent_agent_id,
+        "case=supervised_child_and_detail"
+    );
     assert!(
-        !tree
-            .into_agent_entries()
+        child.canonical_relations.supervision.is_some(),
+        "case=supervised_child_and_detail: private child keeps its supervision attachment"
+    );
+    assert!(child.children.is_empty());
+    let child_detail = host.operator_agent_detail(&child_agent_id).unwrap();
+    assert_eq!(
+        child_detail
+            .canonical_relations
+            .lineage
+            .as_ref()
+            .unwrap()
+            .parent_agent_id,
+        parent_agent_id,
+        "case=supervised_child_and_detail"
+    );
+    let parent_detail = host.operator_agent_detail(&parent_agent_id).unwrap();
+    assert!(
+        parent_detail
+            .lineage_children
+            .iter()
+            .any(|record| record.child_agent_id == child_agent_id),
+        "case=supervised_child_and_detail"
+    );
+
+    // case=unsupervised_public_named
+    let release_bot = root
+        .children
+        .iter()
+        .find(|node| node.agent.identity.agent_id == "release-bot")
+        .expect("case=unsupervised_public_named: public named agent nested under lineage parent");
+    assert!(
+        release_bot.canonical_relations.supervision.is_none(),
+        "case=unsupervised_public_named: public named agents keep lineage without supervision"
+    );
+
+    // case=deleted_hidden_with_history
+    let entries = tree.into_agent_entries();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.identity.agent_id == child_agent_id)
+            .count(),
+        1,
+        "case=supervised_child_and_detail: each active child appears exactly once"
+    );
+    assert!(
+        !entries
             .iter()
             .any(|entry| entry.identity.agent_id == "gone-bot"),
-        "deleted identities must be hidden from the operator tree"
+        "case=deleted_hidden_with_history: deleted identities must be hidden from operator tree"
     );
     assert!(
         host.runtime_db()
@@ -179,7 +168,7 @@ async fn operator_agent_tree_hides_deleted_agent_but_keeps_history() {
             .latest("gone-bot")
             .unwrap()
             .is_some(),
-        "canonical relation history must remain queryable after deletion"
+        "case=deleted_hidden_with_history: canonical relation history stays queryable"
     );
 }
 
@@ -875,13 +864,14 @@ async fn independent_agent_initial_message_is_optional_and_inherits_only_attache
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
-async fn public_agent_creation_without_initial_message_enqueues_default_bootstrap() {
+async fn default_bootstrap_initial_message_modes() {
     let fixture = provider_test_config(Some("dummy-token"));
     let host = RuntimeHost::new(fixture.config).unwrap();
-    let agent_id = "intro-agent".to_string();
 
+    // case=default_without_initial_message
+    let intro_id = "intro-agent";
     host.create_public_named_agent_with_name(
-        &agent_id,
+        intro_id,
         None,
         None,
         None,
@@ -891,19 +881,14 @@ async fn public_agent_creation_without_initial_message_enqueues_default_bootstra
     )
     .await
     .unwrap();
-
-    let runtime = host.get_public_agent(&agent_id).await.unwrap();
+    let runtime = host.get_public_agent(intro_id).await.unwrap();
     let messages = runtime.storage().read_recent_messages(10).unwrap();
-    assert_eq!(
-        messages.len(),
-        1,
-        "default bootstrap should enqueue exactly one initialization message"
-    );
+    assert_eq!(messages.len(), 1, "case=default_without_initial_message");
     let bootstrap = &messages[0];
     assert_eq!(
         bootstrap.id,
-        format!("agent_bootstrap_message:{agent_id}:1"),
-        "default bootstrap message must use the deterministic bootstrap id"
+        format!("agent_bootstrap_message:{intro_id}:1"),
+        "case=default_without_initial_message"
     );
     assert_eq!(bootstrap.kind, MessageKind::InternalFollowup);
     assert_eq!(
@@ -935,23 +920,82 @@ async fn public_agent_creation_without_initial_message_enqueues_default_bootstra
             .and_then(|value| value.as_bool()),
         Some(true)
     );
+    let MessageBody::Text { text } = &bootstrap.body else {
+        panic!("case=default_without_initial_message: bootstrap message must carry text");
+    };
+    assert!(
+        text.contains("This agent was just created without an initial message")
+            && text.contains("Choose the user's most likely language"),
+        "case=default_without_initial_message: unexpected default bootstrap text: {text}"
+    );
+
+    // case=explicit_initial_message
+    let parent = host.default_runtime().await.unwrap();
+    let explicit_id = "explicit-bootstrap";
+    host.spawn_public_named_agent(
+        parent,
+        explicit_id,
+        Some("bootstrap release lane".into()),
+        AuthorityClass::OperatorInstruction,
+        None,
+        inherited_model_resolution("anthropic", "claude-sonnet-4-6"),
+    )
+    .await
+    .unwrap();
+    let explicit_runtime = host.get_public_agent(explicit_id).await.unwrap();
+    let explicit_messages = explicit_runtime.storage().read_recent_messages(10).unwrap();
+    let explicit_bootstrap = explicit_messages
+        .iter()
+        .find(|message| message.id == format!("agent_bootstrap_message:{explicit_id}:1"))
+        .expect("case=explicit_initial_message: bootstrap input should be enqueued");
+    assert!(
+        explicit_bootstrap
+            .metadata
+            .as_ref()
+            .unwrap()
+            .get("bootstrap_default")
+            .is_none(),
+        "case=explicit_initial_message: explicit initial_message must not be marked default"
+    );
     assert_eq!(
-        bootstrap.body,
-        MessageBody::Text {
-            text: default_agent_bootstrap_initial_message_text(None)
-        }
+        explicit_messages
+            .iter()
+            .filter(|message| message
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("bootstrap"))
+                .and_then(|value| value.as_bool())
+                == Some(true))
+            .count(),
+        1,
+        "case=explicit_initial_message: must not also trigger default bootstrap"
+    );
+
+    // case=legacy_silent
+    host.create_public_named_agent("legacy-silent", None, None, None)
+        .await
+        .unwrap();
+    let silent_runtime = host.get_public_agent("legacy-silent").await.unwrap();
+    assert!(
+        silent_runtime
+            .storage()
+            .read_recent_messages(10)
+            .unwrap()
+            .is_empty(),
+        "case=legacy_silent: legacy creation without default intent must stay silent"
     );
 }
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
-async fn default_bootstrap_message_follows_the_creation_time_language_hint() {
+async fn default_bootstrap_language_hint_contract() {
     let fixture = provider_test_config(Some("dummy-token"));
     let host = RuntimeHost::new(fixture.config).unwrap();
-    let agent_id = "language-hint-agent".to_string();
 
+    // case=valid_zh_cn_message_and_locality_and_repair
+    let agent_id = "language-hint-agent";
     host.create_public_named_agent_for_user(
-        &agent_id,
+        agent_id,
         None,
         Some("Language Hint Agent"),
         AgentBootstrapExecution::Inline,
@@ -962,122 +1006,42 @@ async fn default_bootstrap_message_follows_the_creation_time_language_hint() {
     .await
     .unwrap();
 
-    let runtime = host.get_public_agent(&agent_id).await.unwrap();
+    let message_id = format!("agent_bootstrap_message:{agent_id}:1");
+    let runtime = host.get_public_agent(agent_id).await.unwrap();
     let messages = runtime.storage().read_recent_messages(10).unwrap();
     let bootstrap = messages
         .iter()
-        .find(|message| message.id == format!("agent_bootstrap_message:{agent_id}:1"))
-        .expect("default bootstrap should enqueue one initialization message");
+        .find(|message| message.id == message_id)
+        .expect("case=valid_zh_cn: default bootstrap message enqueued");
     let MessageBody::Text { text } = &bootstrap.body else {
-        panic!("bootstrap message must carry text");
+        panic!("case=valid_zh_cn: bootstrap message must carry text");
     };
     assert!(
-        text.contains("Respond in zh-CN for this first reply"),
-        "bootstrap instruction should follow the creation-time language hint: {text}"
+        text.contains("Respond in zh-CN for this first reply")
+            && !text.contains("Choose the user's most likely language"),
+        "case=valid_zh_cn: unexpected hint guidance: {text}"
     );
-    assert!(
-        !text.contains("Choose the user's most likely language"),
-        "the fallback language guidance must yield to the explicit hint: {text}"
-    );
-}
 
-#[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
-async fn unmapped_creation_time_language_hint_keeps_the_default_guidance() {
-    let fixture = provider_test_config(Some("dummy-token"));
-    let host = RuntimeHost::new(fixture.config).unwrap();
-    let agent_id = "language-hint-invalid".to_string();
-
-    host.create_public_named_agent_for_user(
-        &agent_id,
-        None,
-        Some("Language Hint Invalid"),
-        AgentBootstrapExecution::Inline,
-        Some("not a language tag"),
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-
-    let runtime = host.get_public_agent(&agent_id).await.unwrap();
-    let messages = runtime.storage().read_recent_messages(10).unwrap();
-    let bootstrap = messages
-        .iter()
-        .find(|message| message.id == format!("agent_bootstrap_message:{agent_id}:1"))
-        .expect("default bootstrap should enqueue one initialization message");
-    assert_eq!(
-        bootstrap.body,
-        MessageBody::Text {
-            text: default_agent_bootstrap_initial_message_text(None)
-        }
-    );
-}
-
-#[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
-async fn creation_time_language_hint_stays_bootstrap_local() {
-    let fixture = provider_test_config(Some("dummy-token"));
-    let host = RuntimeHost::new(fixture.config).unwrap();
-    let agent_id = "language-hint-guard".to_string();
-
-    host.create_public_named_agent_for_user(
-        &agent_id,
-        None,
-        Some("Language Hint Guard"),
-        AgentBootstrapExecution::Inline,
-        Some("zh-CN"),
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-
-    let detail = host.operator_agent_detail(&agent_id).unwrap();
+    let detail = host.operator_agent_detail(agent_id).unwrap();
     let identity = serde_json::to_string(&detail.identity).unwrap();
     assert!(
         !identity.contains("zh-CN"),
-        "the response-language hint must not become an identity field: {identity}"
+        "case=valid_zh_cn_locality: hint must not leak into identity: {identity}"
     );
-
-    let runtime = host.get_public_agent(&agent_id).await.unwrap();
     let agent_home = runtime.agent_home();
     for relative in ["AGENTS.md", "memory/operator.md", "memory/self.md"] {
-        let path = agent_home.join(relative);
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        assert!(
-            !content.contains("zh-CN"),
-            "the response-language hint must not reach agent file {relative}: {content}"
-        );
+        if let Ok(content) = std::fs::read_to_string(agent_home.join(relative)) {
+            assert!(
+                !content.contains("zh-CN"),
+                "case=valid_zh_cn_locality: hint leaked into {relative}: {content}"
+            );
+        }
     }
-}
 
-#[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
-async fn response_language_hint_survives_bootstrap_repair() {
-    let fixture = provider_test_config(Some("dummy-token"));
-    let host = RuntimeHost::new(fixture.config).unwrap();
-    let agent_id = "language-hint-repair".to_string();
-
-    host.create_public_named_agent_for_user(
-        &agent_id,
-        None,
-        Some("Language Hint Repair"),
-        AgentBootstrapExecution::Inline,
-        Some("zh-CN"),
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-
-    let message_id = format!("agent_bootstrap_message:{agent_id}:1");
     let mut bootstrap_record = host
         .runtime_db()
         .agent_bootstraps()
-        .latest(&agent_id)
+        .latest(agent_id)
         .unwrap()
         .unwrap();
     bootstrap_record.initial_message.status = AgentBootstrapStepStatus::Failed;
@@ -1088,87 +1052,47 @@ async fn response_language_hint_survives_bootstrap_repair() {
         .agent_bootstraps()
         .upsert(&bootstrap_record)
         .unwrap();
-
-    host.repair_public_agent(&agent_id).await.unwrap();
-
-    let runtime = host.get_public_agent(&agent_id).await.unwrap();
-    let messages = runtime.storage().read_recent_messages(10).unwrap();
-    let bootstrap = messages
+    host.repair_public_agent(agent_id).await.unwrap();
+    let repaired_messages = runtime.storage().read_recent_messages(10).unwrap();
+    let repaired = repaired_messages
         .iter()
         .find(|message| message.id == message_id)
-        .expect("repair should re-enqueue the bootstrap message");
-    let MessageBody::Text { text } = &bootstrap.body else {
-        panic!("bootstrap message must carry text");
+        .expect("case=valid_zh_cn_repair: repair re-enqueues bootstrap message");
+    let MessageBody::Text { text } = &repaired.body else {
+        panic!("case=valid_zh_cn_repair: bootstrap message must carry text");
     };
     assert!(
         text.contains("Respond in zh-CN for this first reply"),
-        "bootstrap retry must reuse the persisted one-time hint: {text}"
+        "case=valid_zh_cn_repair: retry must reuse persisted hint: {text}"
     );
-}
 
-#[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
-async fn explicit_initial_message_bootstrap_has_no_default_marker() {
-    let fixture = provider_test_config(Some("dummy-token"));
-    let host = RuntimeHost::new(fixture.config).unwrap();
-    let parent = host.default_runtime().await.unwrap();
-    let agent_id = "explicit-bootstrap".to_string();
-
-    host.spawn_public_named_agent(
-        parent,
-        &agent_id,
-        Some("bootstrap release lane".into()),
-        AuthorityClass::OperatorInstruction,
+    // case=unmapped_tag_keeps_default_guidance
+    let invalid_id = "language-hint-invalid";
+    host.create_public_named_agent_for_user(
+        invalid_id,
         None,
-        inherited_model_resolution("anthropic", "claude-sonnet-4-6"),
+        Some("Language Hint Invalid"),
+        AgentBootstrapExecution::Inline,
+        Some("not a language tag"),
+        None,
+        None,
     )
     .await
     .unwrap();
-
-    let runtime = host.get_public_agent(&agent_id).await.unwrap();
-    let messages = runtime.storage().read_recent_messages(10).unwrap();
-    let bootstrap = messages
+    let invalid_runtime = host.get_public_agent(invalid_id).await.unwrap();
+    let invalid_messages = invalid_runtime.storage().read_recent_messages(10).unwrap();
+    let invalid_bootstrap = invalid_messages
         .iter()
-        .find(|message| message.id == format!("agent_bootstrap_message:{agent_id}:1"))
-        .expect("explicit initial_message should still enqueue its bootstrap input");
-    let metadata = bootstrap.metadata.as_ref().unwrap();
+        .find(|message| message.id == format!("agent_bootstrap_message:{invalid_id}:1"))
+        .expect("case=unmapped_tag_keeps_default_guidance: bootstrap message enqueued");
+    let MessageBody::Text { text } = &invalid_bootstrap.body else {
+        panic!("case=unmapped_tag_keeps_default_guidance: bootstrap message must carry text");
+    };
     assert!(
-        metadata.get("bootstrap_default").is_none(),
-        "explicit initial_message must not be marked as the default bootstrap"
-    );
-    assert_eq!(
-        messages
-            .iter()
-            .filter(|message| message
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("bootstrap"))
-                .and_then(|value| value.as_bool())
-                == Some(true))
-            .count(),
-        1,
-        "explicit initial_message must not also trigger the default bootstrap"
-    );
-}
-
-#[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
-async fn legacy_creation_without_default_intent_stays_silent() {
-    let fixture = provider_test_config(Some("dummy-token"));
-    let host = RuntimeHost::new(fixture.config).unwrap();
-
-    host.create_public_named_agent("legacy-silent", None, None, None)
-        .await
-        .unwrap();
-
-    let runtime = host.get_public_agent("legacy-silent").await.unwrap();
-    assert!(
-        runtime
-            .storage()
-            .read_recent_messages(10)
-            .unwrap()
-            .is_empty(),
-        "legacy creation without the default intent must stay silent even with a ready provider"
+        text.contains("This agent was just created without an initial message")
+            && text.contains("Choose the user's most likely language")
+            && !text.contains("not a language tag"),
+        "case=unmapped_tag_keeps_default_guidance: unexpected fallback text: {text}"
     );
 }
 
@@ -1477,12 +1401,12 @@ async fn child_identity_template_resolves_parent_agent_template_catalog() {
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
-async fn create_named_agent_rejects_conflicting_existing_identity() {
+async fn named_agent_creation_and_lookup_rejection_guards() {
     let (_home, host) = test_host();
-    let agent_id = "conflicting-release-bot";
 
+    let conflicting_id = "conflicting-release-bot";
     let child = AgentIdentityRecord::new(
-        agent_id,
+        conflicting_id,
         AgentKind::Child,
         AgentVisibility::Private,
         AgentOwnership::ParentSupervised,
@@ -1493,25 +1417,35 @@ async fn create_named_agent_rejects_conflicting_existing_identity() {
     host.append_agent_identity(&child).unwrap();
     host.runtime_db().agent_identities().upsert(&child).unwrap();
 
-    let error = host
-        .create_named_agent(agent_id, None)
+    let conflict_err = host
+        .create_named_agent(conflicting_id, None)
         .await
         .err()
-        .expect("conflicting identity should fail named-agent creation");
-    assert!(error.to_string().contains("different identity type"));
-}
+        .expect("case=conflicting_private_child: conflicting identity must fail");
+    assert!(
+        conflict_err.to_string().contains("different identity type"),
+        "case=conflicting_private_child: {conflict_err}"
+    );
 
-#[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
-async fn create_named_agent_rejects_temporary_prefix() {
-    let (_home, host) = test_host();
-
-    let error = host
+    let tmp_err = host
         .create_named_agent("tmp_release_bot", None)
         .await
         .err()
-        .expect("temporary prefix should be reserved");
-    assert!(error.to_string().contains("reserved temporary prefix"));
+        .expect("case=temporary_prefix: temporary prefix must be reserved");
+    assert!(
+        tmp_err.to_string().contains("reserved temporary prefix"),
+        "case=temporary_prefix: {tmp_err}"
+    );
+
+    let unknown_err = host
+        .get_or_create_agent("release-bot")
+        .await
+        .err()
+        .expect("case=unknown_not_auto_created: unknown named agent must fail");
+    assert!(
+        unknown_err.to_string().contains("create it first"),
+        "case=unknown_not_auto_created: {unknown_err}"
+    );
 }
 
 #[cfg(holon_lib_test_shard = "d")]
@@ -1608,19 +1542,6 @@ async fn create_reincarnates_deleted_temporary_child_without_old_supervision() {
         job.deletion_id
     );
     host.shutdown().await.unwrap();
-}
-
-#[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
-async fn unknown_named_agents_are_not_auto_created() {
-    let (_home, host) = test_host();
-
-    let error = host
-        .get_or_create_agent("release-bot")
-        .await
-        .err()
-        .expect("unknown named agent should fail");
-    assert!(error.to_string().contains("create it first"));
 }
 
 #[cfg(holon_lib_test_shard = "d")]

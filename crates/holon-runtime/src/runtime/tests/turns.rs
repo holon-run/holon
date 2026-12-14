@@ -1857,6 +1857,27 @@ impl AgentProvider for PickThenExecProvider {
     }
 }
 
+#[test]
+fn max_output_stop_reason_matches_truncation_variants() {
+    for (case, stop_reason, expected) in [
+        ("max_tokens", Some("max_tokens"), true),
+        ("max_output_tokens", Some("max_output_tokens"), true),
+        (
+            "model_context_window_exceeded",
+            Some("model_context_window_exceeded"),
+            true,
+        ),
+        ("end_turn", Some("end_turn"), false),
+        ("none", None, false),
+    ] {
+        assert_eq!(
+            is_max_output_stop_reason(stop_reason),
+            expected,
+            "case={case}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn runtime_recovers_from_max_token_truncation() {
     let dir = tempdir().unwrap();
@@ -1962,7 +1983,7 @@ async fn runtime_aborts_with_failure_brief_when_empty_output_recovery_is_exhaust
 }
 
 #[tokio::test]
-async fn runtime_records_text_only_round_observations() {
+async fn runtime_records_single_round_observations_cache_identity_and_request_events() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let runtime = RuntimeHandle::new(
@@ -1981,11 +2002,16 @@ async fn runtime_records_text_only_round_observations() {
     runtime.storage().enable_event_bus(bus.clone()).unwrap();
     let mut notifications = bus.subscribe();
 
+    let mut prompt = test_effective_prompt();
+    prompt.cache_identity.compression_epoch = 3;
+    prompt.cache_identity.prompt_cache_key = "default:ce3".into();
+    prompt.cache_identity.context_fingerprint = "fingerprint-ce3".into();
+
     let outcome = runtime
         .run_agent_loop(
             "default",
             AuthorityClass::OperatorInstruction,
-            test_effective_prompt(),
+            prompt,
             LoopControlOptions {
                 max_tool_rounds: None,
             },
@@ -1996,7 +2022,7 @@ async fn runtime_records_text_only_round_observations() {
     assert!(outcome.final_text.contains("runtime split"));
     assert!(outcome.should_sleep);
 
-    let events = runtime.storage().read_recent_events(10).unwrap();
+    let events = runtime.storage().read_recent_events(64).unwrap();
     let provider_event = events
         .iter()
         .find(|event| event.kind == "provider_round_completed")
@@ -2005,6 +2031,15 @@ async fn runtime_records_text_only_round_observations() {
     assert_eq!(provider_event.data["tool_call_count"], 0);
     assert_eq!(provider_event.data["text_block_count"], 1);
     assert!(provider_event.data.get("text_preview").is_none());
+    assert_eq!(
+        provider_event.data["prompt_cache_key"].as_str(),
+        Some("default:ce3")
+    );
+    assert_eq!(provider_event.data["compression_epoch"].as_u64(), Some(3));
+    assert_eq!(
+        provider_event.data["context_fingerprint"].as_str(),
+        Some("fingerprint-ce3")
+    );
 
     let assistant_event = events
         .iter()
@@ -2034,6 +2069,35 @@ async fn runtime_records_text_only_round_observations() {
         .as_str()
         .unwrap()
         .contains("runtime split"));
+
+    let transcript = runtime.storage().read_recent_transcript(10).unwrap();
+    let assistant_round = transcript
+        .iter()
+        .find(|entry| entry.kind == TranscriptEntryKind::AssistantRound)
+        .expect("missing assistant round transcript");
+    assert_eq!(
+        assistant_round.data["prompt_cache_key"].as_str(),
+        Some("default:ce3")
+    );
+    assert_eq!(assistant_round.data["compression_epoch"].as_u64(), Some(3));
+    assert_eq!(
+        assistant_round.data["context_fingerprint"].as_str(),
+        Some("fingerprint-ce3")
+    );
+
+    assert!(provider_event_of(&events, "provider_switch").is_empty());
+    let started = provider_event_of(&events, "provider_request_started");
+    let finished = provider_event_of(&events, "provider_request_finished");
+    assert_eq!(started.len(), 1);
+    assert_eq!(finished.len(), 1);
+    assert_eq!(
+        finished[0].data["request_id"],
+        started[0].data["request_id"]
+    );
+    assert_eq!(finished[0].data["outcome"], "succeeded");
+    assert_eq!(finished[0].data["route_known"], false);
+    assert_eq!(finished[0].data["model_ref"], started[0].data["model_ref"]);
+
     assert_original_turn_audit_notifications(
         &runtime,
         &mut notifications,
@@ -2155,68 +2219,6 @@ async fn ordinary_final_response_persists_canonical_brief_settlement() {
         .unwrap()
         .expect("canonical result brief");
     assert_eq!(brief.text, "Final operator-visible response.");
-}
-
-#[tokio::test]
-async fn first_provider_round_records_prompt_cache_identity_fields() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("done")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    let mut prompt = test_effective_prompt();
-    prompt.cache_identity.compression_epoch = 3;
-    prompt.cache_identity.prompt_cache_key = "default:ce3".into();
-    prompt.cache_identity.context_fingerprint = "fingerprint-ce3".into();
-
-    runtime
-        .run_agent_loop(
-            "default",
-            AuthorityClass::OperatorInstruction,
-            prompt,
-            LoopControlOptions {
-                max_tool_rounds: None,
-            },
-        )
-        .await
-        .unwrap();
-
-    let events = runtime.storage().read_recent_events(10).unwrap();
-    let provider_event = events
-        .iter()
-        .find(|event| event.kind == "provider_round_completed")
-        .expect("missing provider_round_completed");
-    assert_eq!(
-        provider_event.data["prompt_cache_key"].as_str(),
-        Some("default:ce3")
-    );
-    assert_eq!(provider_event.data["compression_epoch"].as_u64(), Some(3));
-    assert_eq!(
-        provider_event.data["context_fingerprint"].as_str(),
-        Some("fingerprint-ce3")
-    );
-
-    let transcript = runtime.storage().read_recent_transcript(10).unwrap();
-    let assistant_round = transcript
-        .iter()
-        .find(|entry| entry.kind == TranscriptEntryKind::AssistantRound)
-        .expect("missing assistant round transcript");
-    assert_eq!(
-        assistant_round.data["prompt_cache_key"].as_str(),
-        Some("default:ce3")
-    );
-    assert_eq!(assistant_round.data["compression_epoch"].as_u64(), Some(3));
-    assert_eq!(
-        assistant_round.data["context_fingerprint"].as_str(),
-        Some("fingerprint-ce3")
-    );
 }
 
 #[tokio::test]
@@ -5880,7 +5882,7 @@ async fn successful_recovery_turn_supersedes_older_queued_provider_recovery() {
 }
 
 #[tokio::test]
-async fn view_image_selection_uses_current_turn_fallback_model() {
+async fn turn_fallback_model_controls_vision_patch_surface_and_model_policy() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let runtime = RuntimeHandle::new(
@@ -5893,47 +5895,57 @@ async fn view_image_selection_uses_current_turn_fallback_model() {
         context_config(),
     )
     .unwrap();
+
+    // case=primary_default: without turn-local fallback, patch surface follows the primary chain head
+    assert_eq!(
+        runtime.current_apply_patch_surface().await,
+        ApplyPatchSurface::UnifiedDiffJson,
+        "case=primary_default"
+    );
+    let state = runtime.agent_state().await.unwrap();
+    let primary_state = runtime.model_state_for_turn(&state, None);
+
+    // case=deepseek_fallback: fallback model updates model_state_for_turn and apply_patch surface
+    let deepseek_fallback =
+        crate::config::ModelRouteRef::parse("deepseek@responses/deepseek-v4-pro").unwrap();
+    let fallback_state = runtime.model_state_for_turn(&state, Some(&deepseek_fallback));
+    assert_eq!(
+        fallback_state.active_model.as_ref(),
+        Some(&deepseek_fallback),
+        "case=deepseek_fallback"
+    );
+    assert!(fallback_state.fallback_active, "case=deepseek_fallback");
+    assert_eq!(
+        fallback_state.resolved_policy.model_ref.as_string(),
+        "deepseek/deepseek-v4-pro",
+        "case=deepseek_fallback"
+    );
+    assert_ne!(
+        fallback_state.resolved_policy.model_ref, primary_state.resolved_policy.model_ref,
+        "case=deepseek_fallback"
+    );
+    *runtime.inner.turn_fallback_model.write().await = Some(deepseek_fallback);
+    assert_eq!(
+        runtime.current_apply_patch_surface().await,
+        ApplyPatchSurface::CodexDslFreeform,
+        "case=deepseek_fallback"
+    );
+
+    // case=anthropic_fallback: view_image vision selection follows turn-local fallback
     *runtime.inner.turn_fallback_model.write().await = Some(
         crate::config::ModelRouteRef::parse_compatible("anthropic/claude-sonnet-4-6").unwrap(),
     );
-
     let selection = runtime.current_view_image_vision_selection().await.unwrap();
-    assert_eq!(selection.primary_provider.as_deref(), Some("anthropic"));
+    assert_eq!(
+        selection.primary_provider.as_deref(),
+        Some("anthropic"),
+        "case=anthropic_fallback"
+    );
     assert_eq!(
         selection.primary_model.as_deref(),
-        Some("claude-sonnet-4-6")
+        Some("claude-sonnet-4-6"),
+        "case=anthropic_fallback"
     );
-}
-
-#[tokio::test]
-async fn apply_patch_surface_uses_current_turn_fallback_model() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("unused")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-
-    // Without the turn-local fallback binding the surface follows the primary
-    // chain head (anthropic in this test setup).
-    assert_eq!(
-        runtime.current_apply_patch_surface().await,
-        ApplyPatchSurface::UnifiedDiffJson
-    );
-
-    *runtime.inner.turn_fallback_model.write().await = Some(
-        crate::config::ModelRouteRef::parse_compatible("deepseek@responses/deepseek-v4-pro")
-            .unwrap(),
-    );
-
-    let surface = runtime.current_apply_patch_surface().await;
-    assert_eq!(surface, ApplyPatchSurface::CodexDslFreeform);
 }
 
 #[tokio::test]
@@ -6107,38 +6119,6 @@ async fn panicking_model_discovery_refresh_releases_waiters_and_in_flight_state(
         .lock()
         .await
         .contains(&provider_id));
-}
-
-#[tokio::test]
-async fn fallback_turn_model_state_uses_fallback_model_policy() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("unused")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-    let state = runtime.agent_state().await.unwrap();
-    let fallback =
-        crate::config::ModelRouteRef::parse("deepseek@responses/deepseek-v4-pro").unwrap();
-
-    let model_state = runtime.model_state_for_turn(&state, Some(&fallback));
-    let snapshot = runtime.inner.config_snapshot.load();
-    let expected_policy = snapshot
-        .model_catalog
-        .resolved_model_policy(&snapshot.base_context_config, Some(&fallback));
-
-    assert_eq!(model_state.active_model.as_ref(), Some(&fallback));
-    assert_eq!(model_state.resolved_policy, expected_policy);
-    assert_eq!(
-        model_state.resolved_policy.model_ref.as_string(),
-        "deepseek/deepseek-v4-pro"
-    );
 }
 
 #[tokio::test]
@@ -6401,7 +6381,7 @@ async fn run_failure_artifact_provider_fixture(
 }
 
 #[tokio::test]
-async fn runtime_failure_artifacts_preserve_provider_attempt_timeline() {
+async fn runtime_failure_artifacts_persist_timeline_failure_brief_and_turn_record() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let runtime = RuntimeHandle::new(
@@ -6434,6 +6414,15 @@ async fn runtime_failure_artifacts_preserve_provider_attempt_timeline() {
         Ok(_) => panic!("provider must fail"),
         Err(error) => error,
     };
+    let terminal = runtime
+        .agent_state()
+        .await
+        .unwrap()
+        .last_turn_terminal
+        .expect("missing aborted turn terminal");
+    assert_eq!(terminal.kind, TurnTerminalKind::Aborted);
+    assert_eq!(terminal.no_brief_reason, Some(TurnNoBriefReason::Aborted));
+
     runtime
         .persist_runtime_failure_artifacts(&message, &error)
         .await
@@ -6490,55 +6479,6 @@ async fn runtime_failure_artifacts_preserve_provider_attempt_timeline() {
     assert!(failure.data["token_usage"].is_null());
     assert!(failure.data["provider_attempt_timeline"]["winning_model_ref"].is_null());
     assert!(!failure.data["error_chain"].as_array().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn runtime_failure_artifacts_append_turn_record_after_failure_brief() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(FailingTimelineProvider),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-
-    let message = MessageEnvelope::new(
-        "default",
-        MessageKind::OperatorPrompt,
-        MessageOrigin::Operator {
-            actor_id: None,
-            actor_display_name: None,
-        },
-        AuthorityClass::OperatorInstruction,
-        Priority::Next,
-        MessageBody::Text {
-            text: "trigger runtime failure".into(),
-        },
-    );
-    // Failure briefs reference an ingress-accepted message, never a raw value.
-    let message = runtime.enqueue(message).await.unwrap();
-    let error = match run_failure_artifact_provider_fixture(&runtime, &message).await {
-        Ok(_) => panic!("provider failure should abort the turn"),
-        Err(error) => error,
-    };
-    let terminal = runtime
-        .agent_state()
-        .await
-        .unwrap()
-        .last_turn_terminal
-        .expect("missing aborted turn terminal");
-    assert_eq!(terminal.kind, TurnTerminalKind::Aborted);
-    assert_eq!(terminal.no_brief_reason, Some(TurnNoBriefReason::Aborted));
-
-    runtime
-        .persist_runtime_failure_artifacts(&message, &error)
-        .await
-        .unwrap();
 
     let briefs = runtime.storage().read_recent_briefs(10).unwrap();
     let failure_brief = briefs
@@ -6841,52 +6781,6 @@ async fn in_turn_fallback_publishes_one_switch_and_paired_request_events() {
             crate::runtime_event::ProjectionEffect::DisplayInvalidation
         );
     }
-}
-
-#[tokio::test]
-async fn primary_route_success_publishes_no_switch_event() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(StubProvider::new("Primary route answered.")),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
-
-    runtime
-        .run_agent_loop(
-            "default",
-            AuthorityClass::OperatorInstruction,
-            test_effective_prompt(),
-            LoopControlOptions {
-                max_tool_rounds: None,
-            },
-        )
-        .await
-        .unwrap();
-
-    let events = runtime.storage().read_recent_events(64).unwrap();
-    assert!(provider_event_of(&events, "provider_switch").is_empty());
-
-    let started = provider_event_of(&events, "provider_request_started");
-    let finished = provider_event_of(&events, "provider_request_finished");
-    assert_eq!(started.len(), 1);
-    assert_eq!(finished.len(), 1);
-    assert_eq!(
-        finished[0].data["request_id"],
-        started[0].data["request_id"]
-    );
-    assert_eq!(finished[0].data["outcome"], "succeeded");
-    // The stub provider returns no attempt timeline, so the frozen contract
-    // (`winning_model_ref`/`active_model_ref` missing) falls back to the
-    // started route and marks the actual route unknown.
-    assert_eq!(finished[0].data["route_known"], false);
-    assert_eq!(finished[0].data["model_ref"], started[0].data["model_ref"]);
 }
 
 #[tokio::test]
