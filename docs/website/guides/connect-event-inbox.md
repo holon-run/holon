@@ -6,6 +6,8 @@ order: 105
 
 # Unify external notifications and async events with Agent Inbox
 
+> **Legacy external-service guide:** This page covers the existing integration with the external `@holon-run/agentinbox` service. For new event subscriptions, Holon defaults to the runtime's built-in Inbox with a bound MCP connector; see [Connect MCP event sources and tools](./connect-mcp-event-sources.md).
+
 Use this guide when an agent needs to watch ongoing or bursty external notifications—such as GitHub PR reviews and CI runs, team chat mentions, or mailbox threads—without flooding its conversation queue or duplicating webhook connectors inside each runtime.
 
 Direct webhooks covered in [Connect external events](connect-external-events.md) work well for one-to-one callbacks (such as a single pipeline or alert endpoint waking one parked task). When multiple agents share the same repositories or mailboxes, or when events arrive in bursts that need filtering, deduplication, and batch triage, use **Agent Inbox** (`agentinbox`) as the shared local ingress layer.

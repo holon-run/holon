@@ -27,7 +27,6 @@ In the Web GUI, click **New Agent**, choose the **Docs Steward** (`docs-steward`
 The `docs-steward` template preconfigures the agent's role contract (`AGENTS.md`) and bundles the necessary skills:
 - `ghx`: GitHub CLI integration for querying merged PRs, reading issues, and opening docs-only pull requests;
 - `sview`: structured inspection for codebases, symbol tables, and document trees without full-tree file dumps;
-- `agentinbox`: persistent event subscriptions for repository changes and PR events;
 - `writing-clearly-and-concisely`, `humanizer`, and `humanizer-zh`: style guidelines for clear technical writing and bilingual synchronization;
 - `mermaid-diagrams`: validated diagram generation for architecture and workflow docs.
 
@@ -75,16 +74,18 @@ The agent:
 
 You can inspect the generated PR directly on GitHub or in the Web GUI without leaving your current workspace.
 
-### 5. Subscribe to repository PR events for continuous synchronization
+### 5. Follow a specific PR for continuous synchronization
 
-To ensure the agent keeps documentation fresh over time, ask it to configure continuous event tracking:
+When you want `docs-steward` to follow a specific pull request or release PR after submitting documentation updates, bind a GitHub MCP connector to the agent (see [Connect MCP event sources and tools](./connect-mcp-event-sources.md)) and authorize per-PR tracking in the built-in Inbox:
 
-> "Please set up an event subscription using `agentinbox` to track merged pull requests on this repository. When new PRs touching `src/` or `crates/` are merged, wake up and perform a doc drift check."
+> "Follow PR #142 in `<owner/repo>` using your built-in Inbox and bound GitHub MCP connector for review activity and settled CI checks until it merges or closes. Tell me if the connector binding or credentials are missing."
 
-The agent subscribes to GitHub repository events. When a pull request merges:
-- Holon receives the webhook event and wakes the `docs-steward` agent;
-- The agent creates a tracking work item, checks whether user-facing contracts or flags changed, and prepares a draft PR or notification brief if updates are needed;
+With a bound GitHub MCP connector:
+- The agent checks its connector bindings and existing inbox subscriptions, adds only the missing per-PR subscriptions (`github.pr.activity` and `github.pr.checks_settled`), and wakes when review comments or settled CI results arrive;
+- After handling each batch, it acknowledges handled inbox entries by ID and retires or removes its temporary subscriptions once the PR merges or closes;
 - Between events, the agent stays idle with zero token consumption.
+
+Built-in GitHub MCP PR tracking is scoped to individual PRs and is not a template-bundled repository-wide watcher. If you want `docs-steward` to wake automatically whenever any PR merges across the repository, configure a separately authorized external event source (see [Connect external events and webhooks](./connect-external-events.md)) or schedule a periodic drift check (see [Schedule recurring agent checks and timers](./schedule-agent-work.md)).
 
 ## Verification
 

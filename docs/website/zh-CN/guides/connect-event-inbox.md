@@ -6,6 +6,8 @@ order: 105
 
 # 用 Agent Inbox 统一收口外部通知与异步事件
 
+> **遗留（legacy）外部服务指南：** 本页介绍与外部 `@holon-run/agentinbox` 服务的既有集成。新的事件订阅默认使用 Holon 运行时内置 Inbox 加已绑定的 MCP connector；参见[连接 MCP 事件源与工具](./connect-mcp-event-sources.md)。
+
 当你的 Agent 需要持续关注多来源、高频率或突发性外部通知——例如 GitHub PR 评论与 CI 状态、群聊 `@` 提及或邮箱来信——同时又不想把原始推送直接灌满对话队列，或在每个 Agent 里重复造一遍连接器时，可以按本指南接入 **Agent Inbox**（`agentinbox`）。
 
 在[为 Agent 配置外部事件 Webhook](connect-external-events.md) 中介绍的直连 Webhook 适合“一个外部回调唤醒一个挂起任务”的点对点场景；而当多个 Agent 需要复用同一套仓库或邮箱监听源，或事件本身需要过滤、合并摘要、分批确认与归档时，更适合由 **Agent Inbox** 作为共享的本地事件收口层。
