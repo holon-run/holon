@@ -306,17 +306,18 @@ Outside an Agent shell, pass the target ID. Display names can repeat and
 may contain `/`, `\`, or `:`; renaming never changes the Agent ID.
 
 ```bash
-holon agent trigger status --agent reviewer
-holon agent trigger url --agent reviewer
-holon agent trigger rotate --agent reviewer
-holon agent trigger revoke --agent reviewer
+holon inbox webhook --agent reviewer list
+holon inbox webhook --agent reviewer url --name default
+holon inbox webhook --agent reviewer rotate --name default
+holon inbox webhook --agent reviewer revoke --name default
 ```
 
-`holon agent trigger status` prints redacted metadata (including
-`callback_base_url_is_loopback`) without creating a trigger. `url` retrieves or
-provisions the default `wake_hint` URL on demand without rotating it, `rotate`
-replaces it, and `revoke` disables it (pass `--id <TRIGGER_ID>` to revoke a
-specific trigger; omit `--agent` in agent mode to target the calling agent). `holon agent reset-callback` stays available for compatibility.
+Use `holon inbox webhook` (`list`, `url`, `rotate`, `revoke`) to inspect,
+provision, rotate, or revoke Event Inbox webhook URLs (pass `--agent <ID>`
+before the subcommand, or omit it in agent mode to target the calling agent;
+`--name` defaults to `default`). The legacy `holon agent trigger`
+(`status`/`url`/`rotate`/`revoke`) and `holon agent reset-callback` commands
+remain deprecated compatibility aliases.
 
 ### Model selection
 

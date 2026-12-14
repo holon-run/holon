@@ -15,8 +15,8 @@
   },
   "embedded_docs": [
     {
-      "chars": 12809,
-      "estimated_tokens": 3203,
+      "chars": 13095,
+      "estimated_tokens": 3274,
       "slug": "cli",
       "title": "Holon CLI Control-Plane Contract"
     },
@@ -61,11 +61,11 @@
     {
       "apply_patch_surface": null,
       "profile": "zero-tools",
-      "rendered_system_chars": 13577,
-      "rendered_system_estimated_tokens": 3395,
-      "shared_prefix_chars": 10946,
-      "shared_prefix_estimated_tokens": 2737,
-      "shared_prefix_fingerprint": "f0600bffae5d64f76d4b734080e98ee0b8cf1b1879fcbcaf6389bcbb7c86d13e",
+      "rendered_system_chars": 13610,
+      "rendered_system_estimated_tokens": 3403,
+      "shared_prefix_chars": 10979,
+      "shared_prefix_estimated_tokens": 2745,
+      "shared_prefix_fingerprint": "59ae58c6c79f43402b06f26618eee5a503a6b2888010b4d830a271ef54cda671",
       "shared_prefix_sections": 7,
       "system_sections": [
         {
@@ -109,8 +109,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1689,
-          "estimated_tokens": 423,
+          "chars": 1722,
+          "estimated_tokens": 431,
           "id": "runtime_scheduling_contract",
           "layout": "shared_prefix",
           "name": "runtime_scheduling_contract",
@@ -157,11 +157,11 @@
     {
       "apply_patch_surface": null,
       "profile": "no-shell-steward",
-      "rendered_system_chars": 22776,
-      "rendered_system_estimated_tokens": 5694,
-      "shared_prefix_chars": 18969,
-      "shared_prefix_estimated_tokens": 4743,
-      "shared_prefix_fingerprint": "fce2e49ca44e86a622c8fca6f25e62c36d485aa3cd1ecaa0674be66ef11c8a8c",
+      "rendered_system_chars": 22829,
+      "rendered_system_estimated_tokens": 5708,
+      "shared_prefix_chars": 19022,
+      "shared_prefix_estimated_tokens": 4756,
+      "shared_prefix_fingerprint": "928790f89f575f2355491b6e90af303d58b1be770a4fe65282bf87e2517a8620",
       "shared_prefix_sections": 14,
       "system_sections": [
         {
@@ -205,8 +205,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1689,
-          "estimated_tokens": 423,
+          "chars": 1722,
+          "estimated_tokens": 431,
           "id": "runtime_scheduling_contract",
           "layout": "shared_prefix",
           "name": "runtime_scheduling_contract",
@@ -221,8 +221,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1758,
-          "estimated_tokens": 440,
+          "chars": 1775,
+          "estimated_tokens": 444,
           "id": "tool_wait_for",
           "layout": "shared_prefix",
           "name": "tool_wait_for",
@@ -261,8 +261,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1474,
-          "estimated_tokens": 369,
+          "chars": 1477,
+          "estimated_tokens": 370,
           "id": "tool_work_item_write",
           "layout": "shared_prefix",
           "name": "tool_work_item_write",
@@ -326,8 +326,8 @@
         }
       ],
       "tool_count": 18,
-      "tool_description_chars": 11796,
-      "tool_description_estimated_tokens": 2956,
+      "tool_description_chars": 11806,
+      "tool_description_estimated_tokens": 2958,
       "tool_names": [
         "WaitFor",
         "CreateWorkItem",
@@ -352,11 +352,11 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "coding-shell-patch-json",
-      "rendered_system_chars": 25752,
-      "rendered_system_estimated_tokens": 6438,
-      "shared_prefix_chars": 22283,
-      "shared_prefix_estimated_tokens": 5571,
-      "shared_prefix_fingerprint": "b4b0d061ee67dd421478758762fb7ca91bc9441cde9ba7dbafa7012586e708e7",
+      "rendered_system_chars": 25805,
+      "rendered_system_estimated_tokens": 6452,
+      "shared_prefix_chars": 22336,
+      "shared_prefix_estimated_tokens": 5584,
+      "shared_prefix_fingerprint": "d4466a1113e0efbf954a0fcdcd561d56bd0b2822ebb70a887ceb8a45624390ad",
       "shared_prefix_sections": 17,
       "system_sections": [
         {
@@ -400,8 +400,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1689,
-          "estimated_tokens": 423,
+          "chars": 1722,
+          "estimated_tokens": 431,
           "id": "runtime_scheduling_contract",
           "layout": "shared_prefix",
           "name": "runtime_scheduling_contract",
@@ -416,8 +416,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1758,
-          "estimated_tokens": 440,
+          "chars": 1775,
+          "estimated_tokens": 444,
           "id": "tool_wait_for",
           "layout": "shared_prefix",
           "name": "tool_wait_for",
@@ -432,8 +432,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1390,
-          "estimated_tokens": 348,
+          "chars": 1393,
+          "estimated_tokens": 349,
           "id": "tool_work_item_write",
           "layout": "shared_prefix",
           "name": "tool_work_item_write",
@@ -537,8 +537,8 @@
         }
       ],
       "tool_count": 14,
-      "tool_description_chars": 6381,
-      "tool_description_estimated_tokens": 1602,
+      "tool_description_chars": 6391,
+      "tool_description_estimated_tokens": 1604,
       "tool_names": [
         "ExecCommand",
         "ExecCommandBatch",
@@ -559,11 +559,11 @@
     {
       "apply_patch_surface": "codex_dsl_freeform",
       "profile": "coding-shell-patch-dsl",
-      "rendered_system_chars": 25591,
-      "rendered_system_estimated_tokens": 6398,
-      "shared_prefix_chars": 22122,
-      "shared_prefix_estimated_tokens": 5531,
-      "shared_prefix_fingerprint": "2d8bc10ebd41a29e0f0d64edc5b1a056c72f4077e8cb3bf022e8ef62163fc8d3",
+      "rendered_system_chars": 25644,
+      "rendered_system_estimated_tokens": 6411,
+      "shared_prefix_chars": 22175,
+      "shared_prefix_estimated_tokens": 5544,
+      "shared_prefix_fingerprint": "fecfdd9d6075501f93920e413ae32fe5abac04b4024b89c3da3adfa62587abe4",
       "shared_prefix_sections": 17,
       "system_sections": [
         {
@@ -607,8 +607,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1689,
-          "estimated_tokens": 423,
+          "chars": 1722,
+          "estimated_tokens": 431,
           "id": "runtime_scheduling_contract",
           "layout": "shared_prefix",
           "name": "runtime_scheduling_contract",
@@ -623,8 +623,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1758,
-          "estimated_tokens": 440,
+          "chars": 1775,
+          "estimated_tokens": 444,
           "id": "tool_wait_for",
           "layout": "shared_prefix",
           "name": "tool_wait_for",
@@ -639,8 +639,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1390,
-          "estimated_tokens": 348,
+          "chars": 1393,
+          "estimated_tokens": 349,
           "id": "tool_work_item_write",
           "layout": "shared_prefix",
           "name": "tool_work_item_write",
@@ -744,8 +744,8 @@
         }
       ],
       "tool_count": 14,
-      "tool_description_chars": 6381,
-      "tool_description_estimated_tokens": 1602,
+      "tool_description_chars": 6391,
+      "tool_description_estimated_tokens": 1604,
       "tool_names": [
         "ExecCommand",
         "ExecCommandBatch",
@@ -766,11 +766,11 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "delegated-child",
-      "rendered_system_chars": 22328,
-      "rendered_system_estimated_tokens": 5582,
-      "shared_prefix_chars": 18637,
-      "shared_prefix_estimated_tokens": 4660,
-      "shared_prefix_fingerprint": "bd2992a556b029f4f2d1452c833f7767578c9c2621f847991ff95ba18d4662c6",
+      "rendered_system_chars": 22378,
+      "rendered_system_estimated_tokens": 5595,
+      "shared_prefix_chars": 18687,
+      "shared_prefix_estimated_tokens": 4672,
+      "shared_prefix_fingerprint": "c4191c2d96dd89fd9f0da40376602dfb2d1f7db451930008588e92e48b02f0b5",
       "shared_prefix_sections": 12,
       "system_sections": [
         {
@@ -814,8 +814,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1689,
-          "estimated_tokens": 423,
+          "chars": 1722,
+          "estimated_tokens": 431,
           "id": "runtime_scheduling_contract",
           "layout": "shared_prefix",
           "name": "runtime_scheduling_contract",
@@ -830,8 +830,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1758,
-          "estimated_tokens": 440,
+          "chars": 1775,
+          "estimated_tokens": 444,
           "id": "tool_wait_for",
           "layout": "shared_prefix",
           "name": "tool_wait_for",
@@ -903,8 +903,8 @@
         }
       ],
       "tool_count": 4,
-      "tool_description_chars": 3398,
-      "tool_description_estimated_tokens": 851,
+      "tool_description_chars": 3408,
+      "tool_description_estimated_tokens": 853,
       "tool_names": [
         "ExecCommand",
         "ApplyPatch",
@@ -915,11 +915,11 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "full-surface",
-      "rendered_system_chars": 32675,
-      "rendered_system_estimated_tokens": 8169,
-      "shared_prefix_chars": 27697,
-      "shared_prefix_estimated_tokens": 6925,
-      "shared_prefix_fingerprint": "edb6f093a002f5617e1dde7edb21de00f27770b0845dfc751bfbae6466942be8",
+      "rendered_system_chars": 32728,
+      "rendered_system_estimated_tokens": 8182,
+      "shared_prefix_chars": 27750,
+      "shared_prefix_estimated_tokens": 6938,
+      "shared_prefix_fingerprint": "77b80c659c24eaba26e663c74ac649becf19d23fb57853cf1e47bb58c4848a7b",
       "shared_prefix_sections": 21,
       "system_sections": [
         {
@@ -963,8 +963,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1689,
-          "estimated_tokens": 423,
+          "chars": 1722,
+          "estimated_tokens": 431,
           "id": "runtime_scheduling_contract",
           "layout": "shared_prefix",
           "name": "runtime_scheduling_contract",
@@ -979,8 +979,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1758,
-          "estimated_tokens": 440,
+          "chars": 1775,
+          "estimated_tokens": 444,
           "id": "tool_wait_for",
           "layout": "shared_prefix",
           "name": "tool_wait_for",
@@ -1027,8 +1027,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1474,
-          "estimated_tokens": 369,
+          "chars": 1477,
+          "estimated_tokens": 370,
           "id": "tool_work_item_write",
           "layout": "shared_prefix",
           "name": "tool_work_item_write",
@@ -1172,8 +1172,8 @@
         }
       ],
       "tool_count": 40,
-      "tool_description_chars": 23482,
-      "tool_description_estimated_tokens": 5886,
+      "tool_description_chars": 23492,
+      "tool_description_estimated_tokens": 5888,
       "tool_names": [
         "AdvisoryDecision",
         "WaitFor",
