@@ -342,10 +342,11 @@ class CiEventMatrixTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(log.exists())
 
-    def test_only_scheduled_main_writes_test_caches(self):
+    def test_only_full_main_runs_write_test_caches(self):
         cache = steps("rust-test")["Restore test shard build cache"]
         writers = field(cache, "save-if", 10)
         self.assertIn("github.event_name == 'schedule'", writers)
+        self.assertIn("github.event_name == 'workflow_dispatch'", writers)
         self.assertIn("github.ref == 'refs/heads/main'", writers)
         self.assertIn('["lib-b","misc","crates"]', writers)
         self.assertNotIn("pull_request", writers)
@@ -353,6 +354,33 @@ class CiEventMatrixTests(unittest.TestCase):
         concurrent = steps("rust-concurrent")["Restore concurrent test build cache"]
         self.assertIn(field(concurrent, "shared-key", 10), field(cache, "shared-key", 10))
         self.assertEqual(field(concurrent, "save-if", 10), "false")
+
+    def test_cold_standalone_restore_uses_the_root_test_cache_read_only(self):
+        shard = steps("rust-test")
+        check = shard["Check standalone dependency cache"]
+        self.assertEqual(field(check, "if", 8),
+                         "matrix.shard == 'crates' && steps.rust-cache.outputs.cache-hit != 'true'")
+        fallback = shard["Restore root test dependencies on a cold standalone build"]
+        self.assertEqual(field(fallback, "if", 8), "steps.standalone-cache.outputs.cold == 'true'")
+        self.assertEqual(field(fallback, "save-if", 10), "false")
+        root = steps("rust-concurrent")["Restore concurrent test build cache"]
+        for key in ("prefix-key", "shared-key", "env-vars", "cache-bin"):
+            self.assertEqual(field(fallback, key, 10), field(root, key, 10))
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory, "outputs")
+            for restored in (False, True):
+                if restored:
+                    Path(directory, "target/debug/deps").mkdir(parents=True)
+                output.write_text("")
+                result = self.run_shell(command(check), directory, {"GITHUB_OUTPUT": str(output)})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output.read_text(), "" if restored else "cold=true\n")
+
+    def test_pr_builds_only_read_shared_docker_cache(self):
+        for job in ("docker", "scheduler-e2e-required", "e2e-scheduler"):
+            self.assertIn("cache-from: type=gha,scope=holon-docker", JOBS[job])
+            self.assertIn("cache-to: ${{ github.event_name != 'pull_request' && "
+                          "'type=gha,mode=max,scope=holon-docker' || '' }}", JOBS[job])
 
     def test_beta_reads_the_library_shard_cache_with_the_same_profile(self):
         release = (ROOT / ".github/workflows/release-e2e.yml").read_text()

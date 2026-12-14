@@ -64,6 +64,20 @@ def reverse_dependencies(manifests):
     return normal, dev
 
 
+SESSION_EVENTS = "web-gui/app/src/runtime/session-events.ts"
+
+
+def rust_input(path):
+    # Web CI owns frontend sources. runtime_event.rs also reads session-events.ts.
+    if path.parts[0] == "docs" and path.suffix == ".md":
+        return False
+    if path.parts[:3] == ("web-gui", "app", "src") and path.suffix in {
+        ".ts", ".tsx", ".css", ".js", ".jsx",
+    }:
+        return str(path) == SESSION_EVENTS
+    return True
+
+
 def select(paths, manifests, dependency_graph):
     """Return (root checks, standalone crate names or all, standalone tests only)."""
     if not paths:
@@ -74,9 +88,11 @@ def select(paths, manifests, dependency_graph):
         path = PurePosixPath(changed)
         if path.name in {"Cargo.toml", "Cargo.lock"}:
             return True, None, False
-        if path.parts[:2] == ("docs", "rfcs") and path.suffix == ".md":
+        if not rust_input(path):
             continue
-        if path.parts[0] == "src":
+        if str(path) == SESSION_EVENTS:
+            tests.add("holon")
+        elif path.parts[0] == "src":
             production.add("holon")
         elif path.parts[0] == "tests" and path.suffix == ".rs" and (
             len(path.parts) == 2 or path.parts[1] == "support"
@@ -128,6 +144,8 @@ def cli_source(path):
 
 def runtime_test_group(path):
     """Recognize an existing test file with a single explicit module gate."""
+    if str(path) == SESSION_EVENTS:
+        return "c"
     if path.parts[:2] != ("crates", "holon-runtime"):
         return None
     relative = PurePosixPath(*path.parts[2:])
@@ -170,8 +188,7 @@ def runtime_test_group(path):
 
 def plan_outputs(paths, manifests, dependency_graph):
     rust_paths = [
-        PurePosixPath(path) for path in paths
-        if not (path.startswith("docs/rfcs/") and path.endswith(".md"))
+        path for path in map(PurePosixPath, paths) if rust_input(path)
     ]
     cli_only = bool(rust_paths) and all(map(cli_source, rust_paths))
     groups = [runtime_test_group(path) for path in rust_paths]
@@ -198,6 +215,9 @@ def plan_outputs(paths, manifests, dependency_graph):
         if root and crates == []:
             shards.remove("crates")
 
+    # crate_tests_only suppresses both Web CI and main image publication.
+    if any(path.startswith("web-gui/") for path in paths):
+        tests_only = False
     return {
         "root": root,
         "crates": crates,
@@ -249,6 +269,8 @@ def changed_test_functions(source, diff):
 
 def runtime_changed_tests(base, paths):
     changed = defaultdict(set)
+    if SESSION_EVENTS in paths:
+        changed["c"].add("web_gui_supports_current_runtime_event_contract")
     for path in paths:
         if not path.startswith("crates/holon-runtime/src/") or not path.endswith(".rs"):
             continue

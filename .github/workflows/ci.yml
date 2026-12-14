@@ -203,6 +203,7 @@ jobs:
               - '.github/workflows/e2e-scheduler-nightly.yml'
               - '.github/workflows/release-e2e.yml'
             rust:
+              - 'web-gui/app/src/runtime/session-events.ts'
               - '.github/workflows/ci.yml'
               - 'src/**'
               - 'tests/**'
@@ -882,7 +883,7 @@ jobs:
           tags: holon:ci
           labels: org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=holon-docker
-          cache-to: type=gha,mode=max,scope=holon-docker
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=holon-docker' || '' }}
 
       - name: Smoke test image
         if: github.event_name != 'push'
@@ -1200,8 +1201,28 @@ jobs:
           shared-key: ${{ matrix.shard == 'crates' && 'ci-independent' || 'ci-rust-rust-test' }}
           env-vars: RUSTFLAGS CI_CRATE_INPUTS
           cache-bin: false
-          # One scheduled writer per cache family. lib-b also builds the application.
-          save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' && contains(fromJSON('["lib-b","misc","crates"]'), matrix.shard) }}
+          # Only trusted full runs publish shared test caches.
+          save-if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && contains(fromJSON('["lib-b","misc","crates"]'), matrix.shard) }}
+
+      # A fallback hit also reports cache-hit=false. Never overlay a restored target.
+      - name: Check standalone dependency cache
+        id: standalone-cache
+        if: matrix.shard == 'crates' && steps.rust-cache.outputs.cache-hit != 'true'
+        run: |
+          if [[ ! -d target/debug/deps ]]; then
+            echo "cold=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore root test dependencies on a cold standalone build
+        if: steps.standalone-cache.outputs.cold == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          prefix-key: v1-rust
+          shared-key: ci-rust-rust-test
+          env-vars: RUSTFLAGS
+          cache-bin: false
+          save-if: false
+          # The dedicated cache remains the only writer on this shard.
 
       - name: Set up Node.js for App SDK tests
         if: matrix.shard == 'misc'
@@ -1328,7 +1349,7 @@ jobs:
           push: false
           tags: holon:e2e
           cache-from: type=gha,scope=holon-docker
-          cache-to: type=gha,mode=max,scope=holon-docker
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=holon-docker' || '' }}
 
       - name: Prepare provider configuration
         env:
@@ -1495,7 +1516,7 @@ jobs:
           push: false
           tags: holon:scheduler-required
           cache-from: type=gha,scope=holon-docker
-          cache-to: type=gha,mode=max,scope=holon-docker
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=holon-docker' || '' }}
 
       - name: Run deterministic scheduler E2E
         run: |
