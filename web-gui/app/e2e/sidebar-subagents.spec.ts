@@ -386,7 +386,8 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   await alphaGroup.locator(".agent-subtree-toggle").click();
   await expect(alphaGroup.locator(".agent-subagent-tree")).toHaveCount(0);
   const alphaRootEntry = alphaGroup.locator('> .agent-list-entry[data-subagent-depth="0"]');
-  await expect(alphaRootEntry.locator(".needs-you-badge")).toHaveText("1 waiting");
+  await expect(alphaRootEntry.locator(".agent-row-meta .needs-you-badge")).toHaveText("1 waiting");
+  await expect(alphaRootEntry.locator(".agent-row-title .needs-you-badge")).toHaveCount(0);
 
   await alphaGroup.locator(".agent-subtree-toggle").click();
   await expect(alphaRootEntry.locator(".needs-you-badge")).toHaveCount(0);
@@ -394,7 +395,8 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
     hasText: "test:runner",
   });
   await expect(sub2Entry).toHaveCount(1);
-  await expect(sub2Entry.locator(".needs-you-badge")).toHaveText("Waiting for you");
+  await expect(sub2Entry.locator(".agent-row-meta .needs-you-badge")).toHaveText("Waiting for you");
+  await expect(sub2Entry.locator(".agent-row-title .needs-you-badge")).toHaveCount(0);
   await expect(sub2Entry).toContainText("via pr/5182:lead");
 
   // Clicking the Level 1 attention subagent opens its conversation directly with back-to-parent header.

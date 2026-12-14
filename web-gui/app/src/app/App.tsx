@@ -887,16 +887,18 @@ export function App() {
           <span className="agent-row-main">
             <span className="agent-row-title">
               <strong>{agent.name ?? agent.id}</strong>
-              {attentionText && attentionTone ? (
-                <span className={`needs-you-badge tone-${attentionTone}`}>{attentionText}</span>
-              ) : null}
-              {childAttention && childAttentionText ? (
-                <span className={`needs-you-badge tone-${childAttention.tone}`}>{childAttentionText}</span>
-              ) : null}
             </span>
-            {secondaryText ? (
-              <span className="agent-row-meta" title={secondaryText}>
-                <span>{workSummary && !viaText ? truncateToWidth(workSummary, AGENT_ROW_SUMMARY_MAX_WIDTH) : secondaryText}</span>
+            {attentionText || childAttentionText || secondaryText ? (
+              <span className="agent-row-meta" title={secondaryText ?? attentionText ?? childAttentionText}>
+                {attentionText && attentionTone ? (
+                  <span className={`needs-you-badge tone-${attentionTone}`}>{attentionText}</span>
+                ) : null}
+                {childAttention && childAttentionText ? (
+                  <span className={`needs-you-badge tone-${childAttention.tone}`}>{childAttentionText}</span>
+                ) : null}
+                {secondaryText ? (
+                  <span>{workSummary && !viaText ? truncateToWidth(workSummary, AGENT_ROW_SUMMARY_MAX_WIDTH) : secondaryText}</span>
+                ) : null}
               </span>
             ) : null}
           </span>

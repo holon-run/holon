@@ -641,6 +641,7 @@ button {
 
 .agent-row-meta {
   display: flex;
+  align-items: center;
   min-width: 0;
   gap: 6px;
   color: var(--faint);
@@ -10020,6 +10021,16 @@ code {
 
 .agent-list-entry .agent-row-meta span {
   flex: 1 1 auto;
+}
+
+.agent-list-entry .agent-row-meta .needs-you-badge {
+  flex: 0 0 auto;
+}
+
+.agent-row-meta .needs-you-badge::before,
+.agent-row-meta .needs-you-badge + span::before {
+  margin-right: 0;
+  content: none;
 }
 
 .agent-id-copy {
