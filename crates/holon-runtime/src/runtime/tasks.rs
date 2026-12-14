@@ -1123,6 +1123,7 @@ impl RuntimeHandle {
             known_child: known_child.clone(),
             spawn_terminated_before_identity,
             spawn_path_terminated: true,
+            evaluating_spawn_failure: true,
         };
         let judgment = evaluate_initial_input_delivery(self.runtime_db(), &failed, &ctx);
         if let Some(map) = failed
@@ -1148,6 +1149,14 @@ impl RuntimeHandle {
             if judgment.identity_state == crate::types::InitialInputIdentityState::NotCreated {
                 map.insert("spawn_identity_not_created".into(), serde_json::json!(true));
             }
+            if judgment.state == crate::types::InitialInputCommitState::NotCommitted
+                && judgment.identity_state == crate::types::InitialInputIdentityState::Created
+            {
+                map.insert(
+                    "spawn_terminated_before_commit".into(),
+                    serde_json::json!(true),
+                );
+            }
             if let Ok(value) = serde_json::to_value(&judgment) {
                 map.insert("initial_input_delivery".into(), value);
             }
@@ -1162,10 +1171,21 @@ impl RuntimeHandle {
             return (base.status, persisted_judgment);
         }
         match self
-            .persist_task_status_direct(&failed, "task_agent_invocation_failed")
+            .persist_task_status_direct_record(&failed, "task_agent_invocation_failed")
             .await
         {
-            Ok(()) => (TaskStatus::Failed, judgment),
+            Ok(canonical) => {
+                if canonical.status == failed.status && canonical.detail == failed.detail {
+                    (canonical.status, judgment)
+                } else {
+                    let canonical_judgment = evaluate_initial_input_delivery(
+                        self.runtime_db(),
+                        &canonical,
+                        &InitialInputJudgmentContext::for_task_status(&canonical),
+                    );
+                    (canonical.status, canonical_judgment)
+                }
+            }
             Err(persist_error) => {
                 tracing::warn!(
                     task_id = %task.id,
@@ -1185,6 +1205,7 @@ impl RuntimeHandle {
                     known_child,
                     spawn_terminated_before_identity: false,
                     spawn_path_terminated: false,
+                    evaluating_spawn_failure: false,
                 };
                 let fallback =
                     evaluate_initial_input_delivery(self.runtime_db(), &current, &fallback_ctx);
@@ -3386,6 +3407,14 @@ impl RuntimeHandle {
         event_kind: &'static str,
     ) -> Result<()> {
         self.persist_task_transition(task, event_kind).await
+    }
+
+    pub(super) async fn persist_task_status_direct_record(
+        &self,
+        task: &TaskRecord,
+        event_kind: &'static str,
+    ) -> Result<TaskRecord> {
+        self.persist_task_transition_record(task, event_kind).await
     }
 
     async fn persist_interrupted_tasks(&self, tasks: Vec<TaskRecord>) -> Result<Vec<TaskRecord>> {

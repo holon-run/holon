@@ -29,6 +29,7 @@ pub(crate) struct InitialInputJudgmentContext {
     pub known_child: Option<(String, u64)>,
     pub spawn_terminated_before_identity: bool,
     pub spawn_path_terminated: bool,
+    pub evaluating_spawn_failure: bool,
 }
 
 impl InitialInputJudgmentContext {
@@ -40,6 +41,7 @@ impl InitialInputJudgmentContext {
                 task.status,
                 TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Interrupted
             ),
+            evaluating_spawn_failure: false,
         }
     }
 }
@@ -74,7 +76,10 @@ pub(crate) fn evaluate_initial_input_delivery(
     task: &TaskRecord,
     ctx: &InitialInputJudgmentContext,
 ) -> InitialInputDeliveryJudgment {
-    match db.with_read(|conn| evaluate_initial_input_delivery_conn(conn, task, ctx)) {
+    match db.with_read(|conn| {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        evaluate_initial_input_delivery_conn(&tx, task, ctx)
+    }) {
         Ok(judgment) => judgment,
         Err(_) => transient_unreadable_judgment(task, ctx),
     }
@@ -95,6 +100,12 @@ pub(crate) fn evaluate_initial_input_delivery_conn(
         .and_then(|detail| detail.get("spawn_identity_not_created"))
         .and_then(serde_json::Value::as_bool)
         == Some(true);
+    let detail_spawn_terminated_before_commit = task
+        .detail
+        .as_ref()
+        .and_then(|detail| detail.get("spawn_terminated_before_commit"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
 
     let target_child = task
         .target()
@@ -108,34 +119,6 @@ pub(crate) fn evaluate_initial_input_delivery_conn(
                 .and_then(|detail| detail.get("target_identity_incarnation"))
                 .and_then(serde_json::Value::as_u64)
         });
-
-    let mut db_identity_rows = Vec::<AgentIdentityRecord>::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT payload_json FROM agent_identities
-             WHERE json_extract(payload_json, '$.parent_agent_id') = ?1
-               AND json_extract(payload_json, '$.delegated_from_task_id') = ?2",
-        )?;
-        let rows = stmt.query_map(params![&task.agent_id, &task.id], |row| {
-            row.get::<_, String>(0)
-        })?;
-        for payload in rows {
-            db_identity_rows.push(decode_agent_identity_payload(&payload?)?);
-        }
-    }
-    let mut db_supervision_children = BTreeSet::<String>::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT child_agent_id FROM agent_supervisions
-             WHERE supervisor_agent_id = ?1 AND delegated_from_task_id = ?2",
-        )?;
-        let rows = stmt.query_map(params![&task.agent_id, &task.id], |row| {
-            row.get::<_, String>(0)
-        })?;
-        for child_id in rows {
-            db_supervision_children.insert(child_id?);
-        }
-    }
 
     let mut child_candidates = BTreeSet::<String>::new();
     if let Some((ref id, _)) = ctx.known_child {
@@ -153,11 +136,31 @@ pub(crate) fn evaluate_initial_input_delivery_conn(
     {
         child_candidates.insert(id.clone());
     }
-    for row in &db_identity_rows {
-        child_candidates.insert(row.agent_id.clone());
-    }
-    for id in &db_supervision_children {
-        child_candidates.insert(id.clone());
+
+    // Avoid scanning agent_identities/agent_supervisions on ordinary TaskStatus
+    // polls when durable task evidence already identifies the original child.
+    if child_candidates.is_empty() || ctx.evaluating_spawn_failure {
+        let mut stmt = conn.prepare(
+            "SELECT agent_id FROM agent_identities
+             WHERE parent_agent_id = ?1
+               AND delegated_from_task_id = ?2",
+        )?;
+        let rows = stmt.query_map(params![&task.agent_id, &task.id], |row| {
+            row.get::<_, String>(0)
+        })?;
+        for id in rows {
+            child_candidates.insert(id?);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT child_agent_id FROM agent_supervisions
+             WHERE supervisor_agent_id = ?1 AND delegated_from_task_id = ?2",
+        )?;
+        let rows = stmt.query_map(params![&task.agent_id, &task.id], |row| {
+            row.get::<_, String>(0)
+        })?;
+        for child_id in rows {
+            child_candidates.insert(child_id?);
+        }
     }
 
     if child_candidates.len() > 1 {
@@ -298,15 +301,138 @@ pub(crate) fn evaluate_initial_input_delivery_conn(
     };
 
     let child_history_intact = current_identity.as_ref().is_some_and(|identity| {
-        identity.status != AgentRegistryStatus::Deleted
+        identity.status == AgentRegistryStatus::Active
             && identity.incarnation == expected_incarnation
             && identity.parent_agent_id.as_deref() == Some(task.agent_id.as_str())
             && identity.delegated_from_task_id.as_deref() == Some(task.id.as_str())
     });
 
-    // Load durable task-origin messages for this child + original parent task.
-    let mut task_origin_messages = Vec::<MessageEnvelope>::new();
+    let matching_prior_committed = prior.as_ref().filter(|p| {
+        p.state == InitialInputCommitState::Committed
+            && p.child_agent_id.as_deref() == Some(child_agent_id.as_str())
+            && p.child_incarnation == Some(expected_incarnation)
+    });
+
+    // 1. Monotone committed evidence from bound source_message_id on the task record.
+    if let Some(source_message_id) = detail_source_message_id.clone() {
+        if child_history_intact {
+            let bound_message: Option<MessageEnvelope> = conn
+                .query_row(
+                    "SELECT payload_json FROM messages WHERE message_id = ?1 AND agent_id = ?2",
+                    params![&source_message_id, &child_agent_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .map(|payload| decode_message_payload(&payload))
+                .transpose()?;
+            if let Some(bound_message) = bound_message {
+                if !message_matches_original_invocation(
+                    &bound_message,
+                    task,
+                    &child_agent_id,
+                    expected_incarnation,
+                ) {
+                    return Ok(unknown_judgment(
+                        InitialInputIdentityState::Created,
+                        Some(child_agent_id),
+                        Some(expected_incarnation),
+                        Some(source_message_id),
+                        detail_source_turn_id,
+                        "conflicting_source_message_evidence",
+                    ));
+                }
+                if let Some(ref turn_id) = detail_source_turn_id {
+                    if bound_message.turn_id.as_deref() != Some(turn_id.as_str()) {
+                        return Ok(unknown_judgment(
+                            InitialInputIdentityState::Created,
+                            Some(child_agent_id),
+                            Some(expected_incarnation),
+                            Some(source_message_id),
+                            detail_source_turn_id,
+                            "conflicting_source_turn_evidence",
+                        ));
+                    }
+                }
+                return Ok(committed_judgment(
+                    child_agent_id,
+                    expected_incarnation,
+                    Some(source_message_id),
+                    bound_message.turn_id.or(detail_source_turn_id),
+                    "committed_source_message_verified",
+                ));
+            }
+            // Bound message is absent while identity is still Active (for example,
+            // turn content deletion pruned the settled turn). Never downgrade
+            // matching sealed Committed evidence or a confirmed pruned source turn.
+            if let Some(prior_committed) = matching_prior_committed.filter(|p| {
+                p.source_message_id
+                    .as_deref()
+                    .is_none_or(|id| id == source_message_id.as_str())
+                    && match (&p.source_turn_id, &detail_source_turn_id) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => true,
+                    }
+            }) {
+                return Ok(committed_judgment(
+                    child_agent_id,
+                    expected_incarnation,
+                    Some(source_message_id),
+                    detail_source_turn_id.or_else(|| prior_committed.source_turn_id.clone()),
+                    "committed_evidence_retained_on_task",
+                ));
+            }
+            if let Some(ref turn_id) = detail_source_turn_id {
+                let source_turn_pruned: bool = conn.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM turn_records
+                        WHERE agent_id = ?1 AND turn_id = ?2 AND content_deleted_at IS NOT NULL
+                    )",
+                    params![&child_agent_id, turn_id],
+                    |row| row.get(0),
+                )?;
+                if source_turn_pruned {
+                    return Ok(committed_judgment(
+                        child_agent_id,
+                        expected_incarnation,
+                        Some(source_message_id),
+                        detail_source_turn_id,
+                        "committed_source_turn_pruned",
+                    ));
+                }
+            }
+            return Ok(unknown_judgment(
+                InitialInputIdentityState::Created,
+                Some(child_agent_id),
+                Some(expected_incarnation),
+                Some(source_message_id),
+                detail_source_turn_id,
+                "missing_bound_source_message",
+            ));
+        }
+        // Child is deleting, deleted, or reincarnated after commit: never downgrade Committed.
+        return Ok(committed_judgment(
+            child_agent_id,
+            expected_incarnation,
+            Some(source_message_id),
+            detail_source_turn_id,
+            "committed_source_bound_on_task",
+        ));
+    }
+
+    // 2. Prior durable Committed judgment is monotone and never downgraded.
+    if let Some(prior_committed) = matching_prior_committed {
+        return Ok(committed_judgment(
+            child_agent_id,
+            expected_incarnation,
+            prior_committed.source_message_id.clone(),
+            prior_committed.source_turn_id.clone(),
+            "committed_evidence_retained_on_task",
+        ));
+    }
+
+    // 3. Durable message evidence in the original child's intact message log.
     if child_history_intact {
+        let mut task_origin_messages = Vec::<MessageEnvelope>::new();
         let mut stmt = conn.prepare(
             "SELECT payload_json FROM messages
              WHERE agent_id = ?1
@@ -321,124 +447,47 @@ pub(crate) fn evaluate_initial_input_delivery_conn(
         for payload in rows {
             task_origin_messages.push(decode_message_payload(&payload?)?);
         }
-    }
-
-    // 1. Monotone committed evidence from bound source_message_id on the task record.
-    if let Some(source_message_id) = detail_source_message_id.clone() {
-        if child_history_intact {
-            let bound_message: Option<MessageEnvelope> = conn
-                .query_row(
-                    "SELECT payload_json FROM messages WHERE message_id = ?1 AND agent_id = ?2",
-                    params![&source_message_id, &child_agent_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?
-                .map(|payload| decode_message_payload(&payload))
-                .transpose()?;
-            let Some(bound_message) = bound_message else {
-                return Ok(unknown_judgment(
-                    InitialInputIdentityState::Created,
-                    Some(child_agent_id),
-                    Some(expected_incarnation),
-                    Some(source_message_id),
-                    detail_source_turn_id,
-                    "missing_bound_source_message",
-                ));
-            };
-            if !message_matches_original_invocation(
-                &bound_message,
-                task,
-                &child_agent_id,
-                expected_incarnation,
-            ) {
-                return Ok(unknown_judgment(
-                    InitialInputIdentityState::Created,
-                    Some(child_agent_id),
-                    Some(expected_incarnation),
-                    Some(source_message_id),
-                    detail_source_turn_id,
-                    "conflicting_source_message_evidence",
-                ));
-            }
-            if let Some(ref turn_id) = detail_source_turn_id {
-                if bound_message.turn_id.as_deref() != Some(turn_id.as_str()) {
-                    return Ok(unknown_judgment(
-                        InitialInputIdentityState::Created,
-                        Some(child_agent_id),
-                        Some(expected_incarnation),
-                        Some(source_message_id),
-                        detail_source_turn_id,
-                        "conflicting_source_turn_evidence",
-                    ));
+        if !task_origin_messages.is_empty() {
+            let mut matching = Vec::new();
+            let mut conflicting = false;
+            for msg in &task_origin_messages {
+                if message_matches_original_invocation(
+                    msg,
+                    task,
+                    &child_agent_id,
+                    expected_incarnation,
+                ) {
+                    matching.push(msg);
+                } else {
+                    conflicting = true;
                 }
             }
-            return Ok(committed_judgment(
-                child_agent_id,
-                expected_incarnation,
-                Some(source_message_id),
-                bound_message.turn_id.or(detail_source_turn_id),
-                "committed_source_message_verified",
-            ));
-        }
-        // Child was deleted or reincarnated after commit: never downgrade Committed.
-        return Ok(committed_judgment(
-            child_agent_id,
-            expected_incarnation,
-            Some(source_message_id),
-            detail_source_turn_id,
-            "committed_source_bound_on_task",
-        ));
-    }
-
-    // 2. Prior durable Committed judgment is monotone and never downgraded.
-    if let Some(prior_committed) = prior
-        .as_ref()
-        .filter(|p| p.state == InitialInputCommitState::Committed)
-    {
-        return Ok(committed_judgment(
-            child_agent_id,
-            expected_incarnation,
-            prior_committed.source_message_id.clone(),
-            prior_committed.source_turn_id.clone(),
-            "committed_evidence_retained_on_task",
-        ));
-    }
-
-    // 3. Durable message evidence in the original child's intact message log.
-    if child_history_intact && !task_origin_messages.is_empty() {
-        let mut matching = Vec::new();
-        let mut conflicting = false;
-        for msg in &task_origin_messages {
-            if message_matches_original_invocation(msg, task, &child_agent_id, expected_incarnation)
-            {
-                matching.push(msg);
-            } else {
-                conflicting = true;
+            if let Some(first) = matching.first() {
+                return Ok(committed_judgment(
+                    child_agent_id,
+                    expected_incarnation,
+                    Some(first.id.clone()),
+                    first.turn_id.clone(),
+                    "committed_initial_input_message_present",
+                ));
+            }
+            if conflicting {
+                return Ok(unknown_judgment(
+                    InitialInputIdentityState::Created,
+                    Some(child_agent_id),
+                    Some(expected_incarnation),
+                    None,
+                    None,
+                    "conflicting_message_evidence",
+                ));
             }
         }
-        if let Some(first) = matching.first() {
-            return Ok(committed_judgment(
-                child_agent_id,
-                expected_incarnation,
-                Some(first.id.clone()),
-                first.turn_id.clone(),
-                "committed_initial_input_message_present",
-            ));
-        }
-        if conflicting {
-            return Ok(unknown_judgment(
-                InitialInputIdentityState::Created,
-                Some(child_agent_id),
-                Some(expected_incarnation),
-                None,
-                None,
-                "conflicting_message_evidence",
-            ));
-        }
     }
 
-    // 4. NotCommitted requires BOTH terminated spawn path AND intact child history
-    //    (or a prior sealed NotCommitted recorded after terminal failure before cleanup).
+    // 4. NotCommitted requires terminated spawn path PLUS positive durable
+    //    negative-commit evidence; never infer NotCommitted from an empty
+    //    messages table on legacy/unsealed tasks, because turn content deletion
+    //    removes messages without changing identity or incarnation.
     let terminated = ctx.spawn_path_terminated
         || matches!(
             task.status,
@@ -455,7 +504,70 @@ pub(crate) fn evaluate_initial_input_delivery_conn(
         ));
     }
 
-    if child_history_intact {
+    let matching_prior_not_committed = prior.as_ref().filter(|p| {
+        p.state == InitialInputCommitState::NotCommitted
+            && p.identity_state == InitialInputIdentityState::Created
+            && p.child_agent_id.as_deref() == Some(child_agent_id.as_str())
+            && p.child_incarnation == Some(expected_incarnation)
+            && matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled)
+    });
+
+    if ctx.evaluating_spawn_failure && child_history_intact {
+        let child_has_turn_history: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turn_records WHERE agent_id = ?1)",
+            [&child_agent_id],
+            |row| row.get(0),
+        )?;
+        if !child_has_turn_history {
+            return Ok(InitialInputDeliveryJudgment {
+                state: InitialInputCommitState::NotCommitted,
+                identity_state: InitialInputIdentityState::Created,
+                child_agent_id: Some(child_agent_id),
+                child_incarnation: Some(expected_incarnation),
+                source_message_id: None,
+                source_turn_id: None,
+                recovery_action: InitialInputRecoveryAction::SafeToRedispatch,
+                reason: "spawn_terminated_before_commit".into(),
+                next_step: NEXT_STEP_REDISPATCH.into(),
+            });
+        }
+        return Ok(unknown_judgment(
+            InitialInputIdentityState::Created,
+            Some(child_agent_id),
+            Some(expected_incarnation),
+            None,
+            None,
+            "child_turn_history_present_without_commit_evidence",
+        ));
+    }
+
+    if let Some(prior_not_committed) = matching_prior_not_committed {
+        return Ok(prior_not_committed.clone());
+    }
+
+    if detail_spawn_terminated_before_commit
+        && matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled)
+    {
+        if child_history_intact {
+            let child_has_pruned_turns: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM turn_records
+                    WHERE agent_id = ?1 AND content_deleted_at IS NOT NULL
+                )",
+                [&child_agent_id],
+                |row| row.get(0),
+            )?;
+            if child_has_pruned_turns {
+                return Ok(unknown_judgment(
+                    InitialInputIdentityState::Created,
+                    Some(child_agent_id),
+                    Some(expected_incarnation),
+                    None,
+                    None,
+                    "child_turn_history_pruned",
+                ));
+            }
+        }
         return Ok(InitialInputDeliveryJudgment {
             state: InitialInputCommitState::NotCommitted,
             identity_state: InitialInputIdentityState::Created,
@@ -464,28 +576,23 @@ pub(crate) fn evaluate_initial_input_delivery_conn(
             source_message_id: None,
             source_turn_id: None,
             recovery_action: InitialInputRecoveryAction::SafeToRedispatch,
-            reason: "no_committed_initial_input_after_spawn_termination".into(),
+            reason: "spawn_terminated_before_commit".into(),
             next_step: NEXT_STEP_REDISPATCH.into(),
         });
     }
 
-    if let Some(prior_not_committed) = prior.as_ref().filter(|p| {
-        p.state == InitialInputCommitState::NotCommitted
-            && p.identity_state == InitialInputIdentityState::Created
-            && p.child_agent_id.as_deref() == Some(child_agent_id.as_str())
-            && p.child_incarnation == Some(expected_incarnation)
-            && matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled)
-    }) {
-        return Ok(prior_not_committed.clone());
-    }
-
+    let reason = if child_history_intact {
+        "unconfirmed_not_committed_without_durable_evidence"
+    } else {
+        "original_child_history_unavailable"
+    };
     Ok(unknown_judgment(
         InitialInputIdentityState::Created,
         Some(child_agent_id),
         Some(expected_incarnation),
         None,
         None,
-        "original_child_history_unavailable",
+        reason,
     ))
 }
 

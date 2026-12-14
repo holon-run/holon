@@ -211,17 +211,27 @@ impl PreparedInputTransition {
                         .and_then(serde_json::Value::as_bool)
                         == Some(true),
                     spawn_path_terminated: true,
+                    evaluating_spawn_failure: true,
                 };
                 let judgment =
                     crate::runtime_db::initial_input_delivery::evaluate_initial_input_delivery_conn(
                         tx, &terminal, &ctx,
                     )?;
                 let judgment_value = serde_json::to_value(&judgment)?;
+                let sealed_before_commit = judgment.state
+                    == crate::types::InitialInputCommitState::NotCommitted
+                    && judgment.identity_state == crate::types::InitialInputIdentityState::Created;
                 if let Some(detail) = terminal
                     .detail
                     .as_mut()
                     .and_then(serde_json::Value::as_object_mut)
                 {
+                    if sealed_before_commit {
+                        detail.insert(
+                            "spawn_terminated_before_commit".into(),
+                            serde_json::json!(true),
+                        );
+                    }
                     detail.insert("initial_input_delivery".into(), judgment_value.clone());
                 }
                 if let Some(metadata) = message
@@ -234,6 +244,12 @@ impl PreparedInputTransition {
                         .get_mut("task_detail")
                         .and_then(serde_json::Value::as_object_mut)
                     {
+                        if sealed_before_commit {
+                            result_detail.insert(
+                                "spawn_terminated_before_commit".into(),
+                                serde_json::json!(true),
+                            );
+                        }
                         result_detail.insert("initial_input_delivery".into(), judgment_value);
                     }
                 }

@@ -293,6 +293,7 @@ async fn registered_host_spawn_keeps_success_and_failure_after_original_monitor_
                             known_child: Some((created.0.clone(), created.1)),
                             spawn_terminated_before_identity: false,
                             spawn_path_terminated: true,
+                            evaluating_spawn_failure: true,
                         };
                     crate::runtime_db::initial_input_delivery::evaluate_initial_input_delivery_conn(
                         conn,
@@ -321,6 +322,12 @@ async fn registered_host_spawn_keeps_success_and_failure_after_original_monitor_
                     InitialInputIdentityState::Created
                 );
                 let expected_judgment_json = serde_json::to_value(&expected_judgment)?;
+                if expected_judgment.state == InitialInputCommitState::NotCommitted
+                    && expected_judgment.identity_state == InitialInputIdentityState::Created
+                {
+                    expected_task.detail.as_mut().unwrap()["spawn_terminated_before_commit"] =
+                        serde_json::json!(true);
+                }
                 expected_task.detail.as_mut().unwrap()["initial_input_delivery"] =
                     expected_judgment_json.clone();
                 expected_message.metadata.as_mut().unwrap()["initial_input_delivery"] =
@@ -1737,6 +1744,334 @@ async fn initial_input_delivery_handles_unreadable_convergence_legacy_and_confli
 }
 
 #[tokio::test]
+async fn initial_input_delivery_protects_deleting_pruning_canonical_race_and_bound_lookup(
+) -> Result<()> {
+    use crate::host::SpawnChildFaultForTest;
+    use crate::runtime_db::initial_input_delivery::{
+        evaluate_initial_input_delivery, InitialInputJudgmentContext,
+    };
+
+    let (_home, host, runtime) = crate::runtime::tests::support::host_backed_test_runtime().await;
+    let state = runtime.agent_state().await?;
+    let model = default_test_model_resolution(&runtime, &state);
+
+    // 1. Committed failed task (AfterInitialInputCommitBeforeReceipt) retains Committed when:
+    //    (a) bound source message is pruned by turn content deletion while identity stays Active;
+    //    (b) child identity enters Deleting with messages purged.
+    *host.inner.spawn_child_fault.lock().unwrap() =
+        Some(SpawnChildFaultForTest::AfterInitialInputCommitBeforeReceipt);
+    let committed_err = runtime
+        .agent_invocation_service()
+        .invoke_with_execution_driver(
+            InvokeAgentRequest {
+                target: InvokeAgentTarget::NewSubagent {
+                    template: None,
+                    name: None,
+                    workspace_mode: ChildAgentWorkspaceMode::Inherit,
+                    model_resolution: Some(model.clone()),
+                },
+                message: "committed pruning monotonicity test".into(),
+                authority_class: AuthorityClass::OperatorInstruction,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    let committed_details = crate::tool::tool_error_from_anyhow(&committed_err)
+        .details
+        .expect("failure receipt details");
+    let committed_task_id = committed_details["task_id"].as_str().unwrap().to_string();
+    let committed_child_id = committed_details["initial_input_delivery"]["child_agent_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let committed_source_turn = committed_details["initial_input_delivery"]["source_turn_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        committed_details["initial_input_delivery"]["state"],
+        serde_json::json!("committed")
+    );
+
+    // (a) Simulate turn content deletion: delete messages and mark content_deleted_at on turn_records
+    // while keeping agent_identities.status = 'active'.
+    runtime.runtime_db().transaction(|tx| {
+        tx.execute(
+            "DELETE FROM messages WHERE agent_id = ?1",
+            [&committed_child_id],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO turn_records (
+                turn_id, turn_index, agent_id, created_at, completed_at, payload_json, content_deleted_at
+             ) VALUES (?1, 1, ?2, ?3, ?3, '{}', ?3)",
+            rusqlite::params![
+                &committed_source_turn,
+                &committed_child_id,
+                runtime.now().to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    })?;
+    let after_prune = runtime.task_status_read(&committed_task_id).await?.snapshot;
+    let after_prune_judgment = after_prune.initial_input_delivery.unwrap();
+    assert_eq!(
+        after_prune_judgment.state,
+        InitialInputCommitState::Committed,
+        "sealed committed judgment must never downgrade when source message is pruned"
+    );
+    assert_eq!(
+        after_prune_judgment.recovery_action,
+        InitialInputRecoveryAction::InspectOriginalExecution
+    );
+
+    // Also verify a bound source_message_id + source_turn_id WITHOUT sealed prior judgment
+    // stays Committed when the source turn is marked content_deleted_at.
+    let mut unsealed_committed = runtime
+        .runtime_db()
+        .tasks()
+        .latest(&committed_task_id)?
+        .unwrap();
+    unsealed_committed
+        .detail
+        .as_mut()
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("initial_input_delivery");
+    let pruned_bound_judgment = evaluate_initial_input_delivery(
+        runtime.runtime_db(),
+        &unsealed_committed,
+        &InitialInputJudgmentContext::for_task_status(&unsealed_committed),
+    );
+    assert_eq!(
+        pruned_bound_judgment.state,
+        InitialInputCommitState::Committed
+    );
+    assert_eq!(pruned_bound_judgment.reason, "committed_source_turn_pruned");
+
+    // (b) Child identity enters Deleting (messages already purged): committed task stays Committed.
+    runtime.runtime_db().transaction(|tx| {
+        tx.execute(
+            "UPDATE agent_identities
+             SET status = 'deleting',
+                 payload_json = json_set(payload_json, '$.status', 'deleting')
+             WHERE agent_id = ?1",
+            [&committed_child_id],
+        )?;
+        Ok(())
+    })?;
+    let while_deleting_committed = runtime.task_status_read(&committed_task_id).await?.snapshot;
+    assert_eq!(
+        while_deleting_committed
+            .initial_input_delivery
+            .as_ref()
+            .map(|j| j.state),
+        Some(InitialInputCommitState::Committed)
+    );
+
+    // 2. Unsealed/legacy failed tasks MUST NOT infer NotCommitted from empty messages:
+    //    (a) Active child whose executed turn was content-deleted -> Unknown (HoldAndRecheck).
+    //    (b) Active child with empty messages & no durable negative-commit seal -> Unknown.
+    //    (c) Deleting child with purged messages -> Unknown (original_child_history_unavailable).
+    //    (d) Live spawn-failure evaluation against a child that already has turn_records -> Unknown.
+    *host.inner.spawn_child_fault.lock().unwrap() = Some(
+        SpawnChildFaultForTest::BeforeInitialInputCommit(anyhow::anyhow!("pre-commit fixture")),
+    );
+    let pre_err = runtime
+        .agent_invocation_service()
+        .invoke_with_execution_driver(
+            InvokeAgentRequest {
+                target: InvokeAgentTarget::NewSubagent {
+                    template: None,
+                    name: None,
+                    workspace_mode: ChildAgentWorkspaceMode::Inherit,
+                    model_resolution: Some(model.clone()),
+                },
+                message: "legacy pruning guard test".into(),
+                authority_class: AuthorityClass::OperatorInstruction,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    let pre_details = crate::tool::tool_error_from_anyhow(&pre_err)
+        .details
+        .expect("pre-commit receipt details");
+    let pre_task_id = pre_details["task_id"].as_str().unwrap().to_string();
+    let pre_child_id = pre_details["initial_input_delivery"]["child_agent_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Strip sealed negative-commit fields to construct a legacy/unsealed failed task record.
+    let mut legacy_unsealed = runtime.runtime_db().tasks().latest(&pre_task_id)?.unwrap();
+    if let Some(map) = legacy_unsealed
+        .detail
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        map.remove("initial_input_delivery");
+        map.remove("spawn_terminated_before_commit");
+    }
+
+    // (b) Empty messages without durable negative-commit seal -> Unknown (never SafeToRedispatch).
+    let unsealed_judgment = evaluate_initial_input_delivery(
+        runtime.runtime_db(),
+        &legacy_unsealed,
+        &InitialInputJudgmentContext::for_task_status(&legacy_unsealed),
+    );
+    assert_eq!(unsealed_judgment.state, InitialInputCommitState::Unknown);
+    assert_eq!(
+        unsealed_judgment.recovery_action,
+        InitialInputRecoveryAction::HoldAndRecheck
+    );
+
+    // (a) Active child with a pruned turn in turn_records -> Unknown (never SafeToRedispatch),
+    // and (d) even live spawn-failure evaluation refuses NotCommitted when turn_records exist.
+    runtime.runtime_db().transaction(|tx| {
+        tx.execute(
+            "INSERT INTO turn_records (
+                turn_id, turn_index, agent_id, created_at, completed_at, payload_json, content_deleted_at
+             ) VALUES ('turn-pruned-legacy', 1, ?1, ?2, ?2, '{}', ?2)",
+            rusqlite::params![&pre_child_id, runtime.now().to_rfc3339()],
+        )?;
+        Ok(())
+    })?;
+    let pruned_legacy_judgment = evaluate_initial_input_delivery(
+        runtime.runtime_db(),
+        &legacy_unsealed,
+        &InitialInputJudgmentContext::for_task_status(&legacy_unsealed),
+    );
+    assert_eq!(
+        pruned_legacy_judgment.state,
+        InitialInputCommitState::Unknown
+    );
+    assert_eq!(
+        pruned_legacy_judgment.recovery_action,
+        InitialInputRecoveryAction::HoldAndRecheck
+    );
+    let live_with_turns = evaluate_initial_input_delivery(
+        runtime.runtime_db(),
+        &legacy_unsealed,
+        &InitialInputJudgmentContext {
+            known_child: Some((pre_child_id.clone(), 1)),
+            spawn_terminated_before_identity: false,
+            spawn_path_terminated: true,
+            evaluating_spawn_failure: true,
+        },
+    );
+    assert_eq!(live_with_turns.state, InitialInputCommitState::Unknown);
+    assert_eq!(
+        live_with_turns.reason,
+        "child_turn_history_present_without_commit_evidence"
+    );
+
+    // (c) Child enters Deleting -> child_history_intact is false -> Unknown.
+    runtime.runtime_db().transaction(|tx| {
+        tx.execute(
+            "UPDATE agent_identities
+             SET status = 'deleting',
+                 payload_json = json_set(payload_json, '$.status', 'deleting')
+             WHERE agent_id = ?1",
+            [&pre_child_id],
+        )?;
+        Ok(())
+    })?;
+    let deleting_legacy_judgment = evaluate_initial_input_delivery(
+        runtime.runtime_db(),
+        &legacy_unsealed,
+        &InitialInputJudgmentContext::for_task_status(&legacy_unsealed),
+    );
+    assert_eq!(
+        deleting_legacy_judgment.state,
+        InitialInputCommitState::Unknown
+    );
+    assert_eq!(
+        deleting_legacy_judgment.reason,
+        "original_child_history_unavailable"
+    );
+
+    // 3. Bound TaskStatus reads avoid scanning agent_supervisions / full agent_identities:
+    //    renaming agent_supervisions must not break a bound TaskStatus lookup.
+    let _hold_refresh = runtime.hold_resource_preparation_for_test().await?;
+    runtime.runtime_db().transaction(|tx| {
+        tx.execute_batch(
+            "ALTER TABLE agent_supervisions RENAME TO agent_supervisions_hidden_for_test;",
+        )?;
+        Ok(())
+    })?;
+    let bound_read = runtime.task_status_read(&committed_task_id).await?.snapshot;
+    assert_eq!(
+        bound_read.initial_input_delivery.as_ref().map(|j| j.state),
+        Some(InitialInputCommitState::Committed),
+        "bound TaskStatus lookup must use primary key without scanning agent_supervisions"
+    );
+    runtime.runtime_db().transaction(|tx| {
+        tx.execute_batch(
+            "ALTER TABLE agent_supervisions_hidden_for_test RENAME TO agent_supervisions;",
+        )?;
+        Ok(())
+    })?;
+    drop(_hold_refresh);
+
+    // 4. Canonical transition record on concurrent cancellation race:
+    //    persist_task_status_direct_record returns the winning Cancelled record,
+    //    and fail_new_subagent_invocation_task derives receipt status from it.
+    let raced_task = runtime
+        .create_agent_invocation_task(
+            "concurrent cancel race".into(),
+            "race prompt".into(),
+            AuthorityClass::OperatorInstruction,
+            None,
+            true,
+            ChildAgentWorkspaceMode::Inherit,
+        )
+        .await?;
+    let mut cancelled = raced_task.clone();
+    cancelled.status = TaskStatus::Cancelled;
+    cancelled.updated_at = runtime.now();
+    runtime
+        .persist_task_transition(&cancelled, "task_cancelled_race_fixture")
+        .await?;
+    let canonical = runtime
+        .persist_task_status_direct_record(
+            &crate::runtime::agent_services::failed_invocation_task(
+                &raced_task,
+                &anyhow::anyhow!("late spawn failure"),
+            ),
+            "task_agent_invocation_failed",
+        )
+        .await?;
+    assert_eq!(
+        canonical.status,
+        TaskStatus::Cancelled,
+        "persist_task_status_direct_record must return the winning canonical terminal record"
+    );
+    let (receipt_status, receipt_judgment) = runtime
+        .fail_new_subagent_invocation_task(
+            &raced_task,
+            &anyhow::anyhow!("late spawn failure"),
+            None,
+            true,
+        )
+        .await;
+    let status_snapshot = runtime.task_status_read(&raced_task.id).await?.snapshot;
+    assert_eq!(receipt_status, TaskStatus::Cancelled);
+    assert_eq!(status_snapshot.status, TaskStatus::Cancelled);
+    assert_eq!(
+        Some(receipt_judgment),
+        status_snapshot.initial_input_delivery
+    );
+
+    runtime.join_owned_mutations().await?;
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_denials(
 ) -> Result<()> {
     use crate::host::SpawnChildFaultForTest;
@@ -2219,10 +2554,10 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
         child_id
     );
     // Complete deletion + recreate same agent_id as an independent incarnation 2:
-    // - Prior parent replaying stale incarnation 1 gets agent_cleanup_stale_incarnation
-    //   without leaking current_incarnation.
-    // - Prior parent targeting new incarnation 2 gets generic unauthorized denial.
-    // - Unrelated peer targeting incarnation 1 still gets generic unauthorized denial.
+    // Per Spec A, after delete + same-id recreation to an independent identity, the
+    // prior parent is no longer the current canonical supervisor and MUST receive the
+    // generic non-leaking denial for both stale incarnation 1 and new incarnation 2
+    // (same as an unrelated peer). Active-supervisor stale incarnation is covered in Case 3.
     let job: AgentDeletionJob =
         serde_json::from_value(ok_res.envelope.result.as_ref().unwrap()["deletion"].clone())?;
     host.execute_deletion_job(job).await?;
@@ -2237,16 +2572,11 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
     let stale_after_recreate_tool_err = tool_error_from_anyhow(&stale_after_recreate_err);
     assert_eq!(
         stale_after_recreate_tool_err.kind,
-        "agent_cleanup_stale_incarnation"
+        "agent_cleanup_parent_not_authorized"
     );
-    assert!(
-        stale_after_recreate_tool_err
-            .details
-            .as_ref()
-            .unwrap()
-            .get("current_incarnation")
-            .is_none(),
-        "stale replay after recreation must not leak the new incarnation number"
+    assert_eq!(
+        stale_after_recreate_tool_err.details,
+        Some(serde_json::json!({ "category": "authorization_denied" }))
     );
     let new_inc_err = delete_agent::execute(
         &parent,
