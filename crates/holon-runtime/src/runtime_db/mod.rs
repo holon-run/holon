@@ -30,6 +30,7 @@ pub mod current_query;
 pub(crate) mod current_read_writes;
 pub(crate) mod current_run_abort;
 pub(crate) mod dispatch_memory;
+pub(crate) use dispatch_memory::offline_repair as offline_dispatch_repair;
 pub(crate) mod episode_memory;
 pub(crate) mod episode_snapshot;
 pub mod evidence;
@@ -1088,11 +1089,11 @@ impl RuntimeDb {
         }
     }
 
-    /// Completed queue settlement must read back and fence plain BUSY before
+    /// Completion and operator abort must read back and fence plain BUSY before
     /// replaying. Keep the existing snapshot-to-immediate fallback, but do
     /// not let that fallback replay the callback itself on ordinary BUSY.
     #[track_caller]
-    pub(crate) fn transaction_for_completed_queue_settlement<T>(
+    pub(crate) fn transaction_for_runtime_retried_settlement<T>(
         &self,
         context: RuntimeDbWriteContext,
         phases: &WriteCallbackPhases,

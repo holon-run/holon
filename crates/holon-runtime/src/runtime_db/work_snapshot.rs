@@ -49,13 +49,11 @@ pub(crate) use completion_writes::{
 };
 #[cfg(test)]
 pub(super) use holon_storage::schema::WORK_DOMAIN_SCHEMA;
-#[cfg(test)]
-pub(crate) use loader::preflight_work_domain_snapshot_tx;
 pub(crate) use loader::{
     current_recovery_owning_input_roots, load_work_domain_snapshot_tx,
-    preflight_named_work_snapshot_tx, prepare_original_work_recovery_snapshot_tx,
-    prepare_work_domain_snapshot_tx, validate_work_domain_observation_tx,
-    validate_work_domain_observation_with_scope_tx,
+    preflight_named_work_snapshot_tx, preflight_work_domain_snapshot_tx,
+    prepare_original_work_recovery_snapshot_tx, prepare_work_domain_snapshot_tx,
+    validate_work_domain_observation_tx, validate_work_domain_observation_with_scope_tx,
 };
 pub(super) use ownership_upgrade::{
     backfill_canonical_work_ownership_tx, capture_work_domain_upgrade_tx,

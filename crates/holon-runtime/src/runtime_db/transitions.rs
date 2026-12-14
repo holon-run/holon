@@ -50,7 +50,7 @@ pub(crate) use prepared_input::{
     ExternalTriggerMutationOutcome, InputMutationExecution, OriginalChildStatusSelection,
     OriginalTaskCleanupView, PreparedExternalTriggerTransition, PreparedInputTransition,
     PreparedQueueTransition, PreparedSupervisedInvocationAdmission, PreparedTaskBaselines,
-    PreparedTaskTransition, PreparedTimerTransition, TimerMutationOutcome,
+    PreparedTaskTransition, PreparedTimerTransition, TerminalSettlementFence, TimerMutationOutcome,
 };
 pub(crate) use prepared_task_result::{PreparedTaskResultTransition, TaskResultOperation};
 
@@ -112,6 +112,10 @@ pub(crate) enum TransitionFaultPoint {
     ToolResultCommitAckLost,
     #[cfg(test)]
     BeforeCommitBusy,
+    #[cfg(test)]
+    TerminalBeginBusy,
+    #[cfg(test)]
+    TerminalWitnessBusy,
     #[cfg(test)]
     BeforeCommitIndeterminate,
     #[cfg(test)]

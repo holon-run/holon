@@ -62,11 +62,166 @@ mod task_status_metadata;
 #[path = "prepared_task_stop_result.rs"]
 mod task_stop_result;
 
+/// Exact source, nonterminal Turn and execution baseline for an online
+/// recovery write. Capture on the read side; recheck under the settlement writer.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct TerminalSettlementFence {
+    queue: QueueEntryRecord,
+    turn: TurnRecord,
+    attempt: Option<crate::domain::execution_protocol::ExecutionAttempt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    abort_intent: Option<crate::runtime_db::current_run_abort::CurrentRunAbortIntent>,
+}
+
+impl TerminalSettlementFence {
+    pub(crate) fn capture(
+        runtime_db: &RuntimeDb,
+        record: &QueueEntryRecord,
+        turn_id: &str,
+        attempt_id: Option<&str>,
+        abort_retry: Option<&TurnRecord>,
+    ) -> Result<Self> {
+        let fence = runtime_db
+            .read_for_preparation(|tx| Self::read_tx(tx, record, turn_id, abort_retry))?;
+        anyhow::ensure!(
+            fence
+                .attempt
+                .as_ref()
+                .map(|attempt| attempt.attempt_id.as_str())
+                == attempt_id,
+            "terminal settlement execution binding changed"
+        );
+        Ok(fence)
+    }
+
+    fn read_tx(
+        tx: &Transaction<'_>,
+        record: &QueueEntryRecord,
+        turn_id: &str,
+        abort_retry: Option<&TurnRecord>,
+    ) -> Result<Self> {
+        use crate::domain::execution_protocol::ExecutionAttemptState;
+        let payload: String = tx.query_row(
+            "SELECT payload_json FROM queue_entries WHERE message_id = ?1",
+            [&record.message_id],
+            |row| row.get(0),
+        )?;
+        let queue = repositories::decode_queue_entry_payload(&payload)?;
+        let turn = holon_storage::turn::context_turn_by_id_on(tx, Some(&record.agent_id), turn_id)?
+            .context("terminal settlement recovery requires the original Turn")?;
+        anyhow::ensure!(
+            queue.status == QueueEntryStatus::Dequeued
+                && queue.agent_id == record.agent_id
+                && queue.message_id == record.message_id
+                && queue.created_at == record.created_at
+                && queue.priority == record.priority
+                && turn.terminal.is_none()
+                && turn
+                    .trigger
+                    .as_ref()
+                    .and_then(|trigger| trigger.message_id.as_deref())
+                    == Some(record.message_id.as_str()),
+            "terminal settlement source or Turn is no longer unsettled"
+        );
+        let protocol =
+            execution_protocol_repository::context_execution_protocol_on(tx, &record.agent_id)?;
+        let mut attempts = protocol
+            .as_ref()
+            .into_iter()
+            .flat_map(|state| state.attempts.values())
+            .filter(|attempt| {
+                // Same-message replays keep the interrupted predecessor's
+                // terminal attempt for this source in the protocol. It is
+                // history, not competing work; only open attempts for this
+                // source still compete with the settlement fence.
+                attempt.turn_id.as_deref() == Some(turn_id)
+                    || (attempt
+                        .source_message_id
+                        .as_deref()
+                        .is_some_and(|source| source == record.message_id)
+                        && attempt.state == ExecutionAttemptState::Open)
+            });
+        let attempt = attempts.next();
+        anyhow::ensure!(
+            attempts.next().is_none()
+                && attempt.is_none_or(|attempt| {
+                    attempt.state == ExecutionAttemptState::Open
+                        && attempt.terminal_outcome_id.is_none()
+                        && attempt.turn_id.as_deref() == Some(turn_id)
+                        && attempt.source_message_id.as_deref() == Some(record.message_id.as_str())
+                }),
+            "terminal settlement recovery requires no attempt or the exact open attempt"
+        );
+        let abort_intent = if let Some(retry) = abort_retry {
+            anyhow::ensure!(
+                attempt.is_none()
+                    && record.status == QueueEntryStatus::Aborted
+                    && retry.agent_id == turn.agent_id
+                    && retry.turn_id == turn.turn_id
+                    && retry.run_id == turn.run_id
+                    && retry.terminal.as_ref().is_some_and(|terminal| {
+                        terminal.kind == crate::types::TurnTerminalKind::Aborted
+                            && terminal.reason.as_deref() == Some("operator_aborted")
+                    }),
+                "terminal settlement requires the original operator abort"
+            );
+            Some(
+                crate::runtime_db::current_run_abort::zero_attempt_abort_intent_tx(
+                    tx,
+                    &turn,
+                    &record.message_id,
+                )?,
+            )
+        } else {
+            anyhow::ensure!(
+                !crate::runtime_db::current_run_abort::input_aborted_tx(
+                    tx,
+                    &record.agent_id,
+                    &record.message_id
+                )?,
+                "operator-aborted input fenced terminal settlement"
+            );
+            None
+        };
+        Ok(Self {
+            queue,
+            turn,
+            attempt: attempt.cloned(),
+            abort_intent,
+        })
+    }
+
+    fn validate_tx(&self, tx: &Transaction<'_>, command: &QueueTransitionCommand) -> Result<()> {
+        let record = match &command.mutation {
+            QueueMutation::Upsert(record)
+            | QueueMutation::SettleWithProviderRecovery { record, .. } => record,
+            _ => anyhow::bail!("terminal settlement fence requires the original queue mutation"),
+        };
+        anyhow::ensure!(
+            command.operation == QueueOperation::Settle
+                && command.turn_record.as_ref().is_some_and(|turn| {
+                    turn.turn_id == self.turn.turn_id && turn.terminal.is_some()
+                })
+                && *self
+                    == Self::read_tx(
+                        tx,
+                        record,
+                        &self.turn.turn_id,
+                        self.abort_intent.as_ref().and(command.turn_record.as_ref())
+                    )?,
+            "terminal settlement fence changed before settlement"
+        );
+        Ok(())
+    }
+}
+
 /// Every argument of the original queue transaction is frozen before its owner
 /// ticket begins. No field is inferred from a callback or the current database.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct PreparedQueueTransition {
     pub command: QueueTransitionCommand,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_settlement_fence: Option<Box<TerminalSettlementFence>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     // Keep the per-message proof out of the shared transition enum's stack footprint.
     pub claim_source: Option<Box<crate::runtime_db::queue_source::PreparedQueueClaimSource>>,
@@ -93,6 +248,7 @@ impl PreparedQueueTransition {
     pub(crate) fn new(command: QueueTransitionCommand) -> Self {
         Self {
             command,
+            terminal_settlement_fence: None,
             claim_source: None,
             supervised_invocation: None,
             execution_protocol: Default::default(),
@@ -2702,6 +2858,11 @@ impl RuntimeTransitionRepository<'_> {
                 receipt: Box::new(receipt),
             });
         }
+        if let InputTransitionCommand::Queue(queue) = prepared.command.as_ref() {
+            if let Some(fence) = queue.terminal_settlement_fence.as_deref() {
+                fence.validate_tx(tx, &queue.command)?;
+            }
+        }
         // Exact replay above is legal after later dispatches. A new claim
         // or StartedTurn must first finish the prior actual phase.
         if matches!(prepared.command.as_ref(),InputTransitionCommand::Queue(queue)
@@ -4126,20 +4287,25 @@ impl RuntimeTransitionRepository<'_> {
         };
         let queue_phases = queue.map(|_| WriteCallbackPhases::default());
         let phases = queue_phases.as_ref();
-        let completed_queue_settlement = queue.is_some_and(|queue| {
+        let runtime_retries_settlement = queue.is_some_and(|queue| {
+            use crate::types::TurnTerminalKind;
             let command = &queue.command;
+            let (QueueMutation::Upsert(record) | QueueMutation::CompareAndSet { record, .. }) =
+                &command.mutation
+            else {
+                return false;
+            };
             command.operation == QueueOperation::Settle
-                && matches!(
-                    &command.mutation,
-                    QueueMutation::Upsert(record) | QueueMutation::CompareAndSet { record, .. }
-                        if record.status == QueueEntryStatus::Processed
-                )
                 && command
                     .turn_record
                     .as_ref()
                     .and_then(|turn| turn.terminal.as_ref())
                     .is_some_and(|terminal| {
-                        terminal.kind == crate::types::TurnTerminalKind::Completed
+                        (record.status == QueueEntryStatus::Processed
+                            && terminal.kind == TurnTerminalKind::Completed)
+                            || (record.status == QueueEntryStatus::Aborted
+                                && terminal.kind == TurnTerminalKind::Aborted
+                                && terminal.reason.as_deref() == Some("operator_aborted"))
                     })
         });
         let _queue_span = queue.map(|queue| {
@@ -4267,9 +4433,9 @@ impl RuntimeTransitionRepository<'_> {
             // The original producer owns the bounded OCC retry policy. Do not
             // invisibly consume extra attempts inside the generic write queue.
             self.db.transaction_once_with_context(write_context, commit)
-        } else if let Some(phases) = phases.filter(|_| completed_queue_settlement) {
+        } else if let Some(phases) = phases.filter(|_| runtime_retries_settlement) {
             self.db
-                .transaction_for_completed_queue_settlement(write_context, phases, commit)
+                .transaction_for_runtime_retried_settlement(write_context, phases, commit)
         } else {
             // Queue admit/claim/settle callbacks start with a history-sensitive
             // read-only preflight. Run the attempt DEFERRED so those reads hold

@@ -14,6 +14,7 @@ use crate::{
     runtime_db::{
         connection::ensure_runtime_db_sidecars_are_consistent,
         evidence::{append_audit_event_tx, upsert_agent_state_tx},
+        offline_dispatch_repair::{self, OfflineDispatchRepairCandidate},
         repositories::{upsert_queue_entry_tx, upsert_turn_record_tx},
         RuntimeDb, RUNTIME_DB_BUSY_TIMEOUT,
     },
@@ -86,7 +87,18 @@ struct TurnSettlementRepairPlan {
     created_at: String,
     agent_id: Option<String>,
     turn_id: Option<String>,
-    candidates: Vec<TurnSettlementRepairCandidate>,
+    candidates: Vec<PlanCandidate>,
+}
+
+// Preserve the existing plan representation for attempts. Older binaries
+// reject an offline candidate instead of applying an attempt-only repair.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum PlanCandidate {
+    Attempt(TurnSettlementRepairCandidate),
+    OfflineDispatch {
+        offline_dispatch: OfflineDispatchRepairCandidate,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +136,7 @@ enum CandidateInspection {
         candidate: TurnSettlementRepairCandidate,
         snapshot: CandidateSnapshot,
     },
+    OfflineDispatch(OfflineDispatchRepairCandidate),
     Skipped(TurnSettlementRepairDiagnostic),
 }
 
@@ -242,17 +255,46 @@ impl RuntimeDb {
             let mut already_settled = 0;
             let mut diagnostics = Vec::new();
             for candidate in &plan.candidates {
-                match apply_candidate(tx, self, candidate, maintenance)? {
+                let (agent_id, turn_id, disposition, repair_reason) = match candidate {
+                    PlanCandidate::Attempt(candidate) => (
+                        &candidate.agent_id,
+                        &candidate.turn_id,
+                        apply_candidate(tx, self, candidate, maintenance)?,
+                        "turn, queue, and execution attempt interrupted",
+                    ),
+                    PlanCandidate::OfflineDispatch { offline_dispatch } => {
+                        let maintenance = maintenance.context(
+                            "zero-attempt repair requires exclusive offline maintenance",
+                        )?;
+                        let applied = offline_dispatch_repair::apply_tx(
+                            tx,
+                            self,
+                            maintenance,
+                            offline_dispatch,
+                        )?;
+                        (
+                            &offline_dispatch.agent_id,
+                            &offline_dispatch.turn_id,
+                            if applied {
+                                ApplyDisposition::Applied
+                            } else {
+                                ApplyDisposition::AlreadySettled
+                            },
+                            "zero-attempt dispatch interrupted and original checkpoint finalized",
+                        )
+                    }
+                };
+                match disposition {
                     ApplyDisposition::Applied => {
                         repaired += 1;
                         push_diagnostic(
                             &mut diagnostics,
                             diagnostic_sample_limit,
                             TurnSettlementRepairDiagnostic {
-                                agent_id: candidate.agent_id.clone(),
-                                turn_id: candidate.turn_id.clone(),
+                                agent_id: agent_id.clone(),
+                                turn_id: turn_id.clone(),
                                 status: "repaired".into(),
-                                reason: "turn, queue, and execution attempt interrupted".into(),
+                                reason: repair_reason.into(),
                             },
                         );
                     }
@@ -262,8 +304,8 @@ impl RuntimeDb {
                             &mut diagnostics,
                             diagnostic_sample_limit,
                             TurnSettlementRepairDiagnostic {
-                                agent_id: candidate.agent_id.clone(),
-                                turn_id: candidate.turn_id.clone(),
+                                agent_id: agent_id.clone(),
+                                turn_id: turn_id.clone(),
                                 status: "already_settled".into(),
                                 reason: "repair was already applied".into(),
                             },
@@ -355,7 +397,21 @@ fn prepare_turn_settlement_repair_with_connection(
                             reason: "unique orphaned terminal settlement evidence".into(),
                         },
                     );
-                    candidates.push(candidate);
+                    candidates.push(PlanCandidate::Attempt(candidate));
+                }
+                CandidateInspection::OfflineDispatch(offline_dispatch) => {
+                    report.repairable_turns += 1;
+                    push_diagnostic(
+                        &mut report.diagnostics,
+                        diagnostic_sample_limit,
+                        TurnSettlementRepairDiagnostic {
+                            agent_id,
+                            turn_id,
+                            status: "repairable".into(),
+                            reason: "zero-attempt orphan with a started dispatch checkpoint".into(),
+                        },
+                    );
+                    candidates.push(PlanCandidate::OfflineDispatch { offline_dispatch });
                 }
                 CandidateInspection::Skipped(diagnostic) => {
                     report.skipped_turns += 1;
@@ -520,6 +576,21 @@ fn inspect_candidate(
     agent_id: &str,
     turn_id: &str,
 ) -> Result<CandidateInspection> {
+    // Route by the same Turn binding as load_snapshot, before evaluating
+    // any predicates specific to a zero-attempt dispatch.
+    let has_attempt: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM execution_protocol_attempts
+         WHERE agent_id = ?1 AND json_extract(payload_json, '$.turn_id') = ?2)",
+        params![agent_id, turn_id],
+        |row| row.get(0),
+    )?;
+    if !has_attempt {
+        match offline_dispatch_repair::inspect_on(connection, agent_id, turn_id) {
+            Ok(Some(candidate)) => return Ok(CandidateInspection::OfflineDispatch(candidate)),
+            Ok(None) => {}
+            Err(error) => return Ok(skipped_inspection(agent_id, turn_id, error.to_string())),
+        }
+    }
     let snapshot = match load_snapshot(connection, agent_id, turn_id) {
         Ok(snapshot) => snapshot,
         Err(error) => return Ok(skipped_inspection(agent_id, turn_id, error.to_string())),
@@ -1608,6 +1679,27 @@ mod tests {
         assert!(report.diagnostics[0]
             .reason
             .contains("durable wait evidence"));
+        Ok(())
+    }
+
+    #[test]
+    fn turn_settlement_repair_audits_schema_without_dispatch_checkpoints() -> Result<()> {
+        let (dir, db, _) = fixture()?;
+        let (agent_id, turn_id, _) = seed_orphaned_turn(&db)?;
+        db.connection()?
+            .execute_batch("DROP TABLE dispatch_memory_checkpoints;")?;
+
+        let report = RuntimeDb::prepare_turn_settlement_repair_read_only(
+            &dir.path().join("runtime.sqlite"),
+            None,
+            Some(&agent_id),
+            Some(&turn_id),
+            20,
+            |_| {},
+        )?;
+        assert_eq!(report.scanned_turns, 1);
+        assert_eq!(report.repairable_turns, 1);
+        assert_eq!(report.skipped_turns, 0);
         Ok(())
     }
 

@@ -1566,6 +1566,13 @@ mod tests {
     }
 
     fn seed_started_dispatch(host: &RuntimeHost) -> Result<DispatchMemoryBinding> {
+        seed_started_dispatch_with_attempt(host, true)
+    }
+
+    fn seed_started_dispatch_with_attempt(
+        host: &RuntimeHost,
+        with_execution_attempt: bool,
+    ) -> Result<DispatchMemoryBinding> {
         use crate::domain::execution_protocol::*;
         use crate::runtime_db::transitions::execution_protocol_repository as protocol;
         let scope = scope(host)?;
@@ -1691,6 +1698,9 @@ mod tests {
         host.runtime_db()
             .transitions_in_scope(&scope)
             .commit_prepared_transition(&prepared)?;
+        if !with_execution_attempt {
+            return Ok(DispatchMemoryBinding::from_start(&start));
+        }
         host.runtime_db().transaction(|tx| {
             let authority = protocol::authority_fences_tx(tx, &scope.agent_id)?;
             let sequence = source.message_seq.unwrap();
@@ -1749,6 +1759,401 @@ mod tests {
             Ok(())
         })?;
         Ok(DispatchMemoryBinding::from_start(&start))
+    }
+
+    #[tokio::test]
+    async fn startup_finishes_started_dispatch_with_no_execution_attempt() -> Result<()> {
+        let (_home, host) = host()?;
+        let binding = seed_started_dispatch_with_attempt(&host, false)?;
+        let db = host.runtime_db();
+        let agent_id = &binding.scope().agent_id;
+        let turn_id = &binding.key().actual_dispatch_turn_id;
+        let message_id = &binding.invocation().message_id;
+        let read = || -> Result<(String, Option<String>, String, usize, usize)> {
+            Ok(db.connection()?.query_row(
+                "SELECT c.state, t.terminal_kind, q.status,
+                        (SELECT COUNT(*) FROM execution_protocol_attempts WHERE agent_id = ?1),
+                        (SELECT COUNT(*) FROM episode_memory_results WHERE agent_id = ?1)
+                 FROM dispatch_memory_checkpoints c
+                 JOIN turn_records t ON t.agent_id = c.agent_id AND t.turn_id = c.turn_id
+                 JOIN queue_entries q ON q.agent_id = c.agent_id AND q.message_id = ?3
+                 WHERE c.agent_id = ?1 AND c.turn_id = ?2",
+                params![agent_id, turn_id, message_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )?)
+        };
+        assert_eq!(read()?, ("started".into(), None, "dequeued".into(), 0, 0));
+
+        let admission = AcceptedStartupRecovery {
+            host: Arc::downgrade(&host.inner),
+        };
+        let report = host
+            .recover_startup_dispatch_memory_inner(&admission, None)
+            .await?;
+        assert_eq!(report.interrupted_execution_attempts, 0);
+        assert_eq!(report.orphaned_claim_turns, 1);
+        assert!(report.recovered_queue_agent_ids.contains(agent_id));
+        assert_eq!(
+            read()?,
+            (
+                "done".into(),
+                Some("interrupted".into()),
+                "interrupted".into(),
+                0,
+                1,
+            ),
+        );
+        Ok(())
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum OfflineZeroAttemptEntry {
+        TurnSettlement,
+        SchedulerRecovery,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum OfflineZeroAttemptShape {
+        Historical,
+        InFlight,
+        ForeignBinding,
+        ReceiptMismatch,
+    }
+
+    #[tokio::test]
+    async fn offline_zero_attempt_repairs_and_refusals() -> Result<()> {
+        use crate::runtime::{
+            apply_scheduler_recovery_plan_with_maintenance, scheduler_recovery_report,
+            SchedulerRecoveryBackupPolicy,
+        };
+        use crate::runtime_db::{OfflineInputMaintenance, RuntimeDbLock};
+        use crate::storage::AppStorage;
+
+        for entry in [
+            OfflineZeroAttemptEntry::TurnSettlement,
+            OfflineZeroAttemptEntry::SchedulerRecovery,
+        ] {
+            for shape in [
+                OfflineZeroAttemptShape::Historical,
+                OfflineZeroAttemptShape::InFlight,
+                OfflineZeroAttemptShape::ForeignBinding,
+                OfflineZeroAttemptShape::ReceiptMismatch,
+            ] {
+                let (home, host) = host()?;
+                let binding = seed_started_dispatch_with_attempt(&host, false)?;
+                let key = binding.key();
+                let agent_id = &key.agent_id;
+                let turn_id = &key.actual_dispatch_turn_id;
+                let message_id = &binding.invocation().message_id;
+                let config = host.config().clone();
+                let state = host.runtime_db().agent_states().latest(agent_id)?.unwrap();
+                host.runtime_db().transaction(|tx| {
+                    match shape {
+                        OfflineZeroAttemptShape::InFlight => {}
+                        OfflineZeroAttemptShape::ForeignBinding => {
+                            // Idle cleanup of a newer dispatch moved the durable
+                            // pointers on; this orphan stays manual review.
+                            let mut residual = state.clone();
+                            residual.status = AgentStatus::AwakeIdle;
+                            residual.current_run_id = None;
+                            residual.current_turn_id = Some("host-startup-newer-turn".into());
+                            residual.current_execution_binding = Some(WorkItemExecutionBinding {
+                                activation_id: None,
+                                admission_provenance: None,
+                                source_message_id: "host-startup-newer-source".into(),
+                                turn_id: "host-startup-newer-turn".into(),
+                                owner: None,
+                                work_item_id: None,
+                                claimed_work_revision: None,
+                            });
+                            upsert_agent_state_tx(tx, &residual)?;
+                        }
+                        _ => {
+                            // Real post-settlement residue: the idle projection
+                            // cleared the run pointer while the historical
+                            // turn and execution binding stayed populated.
+                            let mut residual = state.clone();
+                            residual.status = AgentStatus::AwakeIdle;
+                            residual.current_run_id = None;
+                            upsert_agent_state_tx(tx, &residual)?;
+                        }
+                    }
+                    if matches!(shape, OfflineZeroAttemptShape::ReceiptMismatch) {
+                        tx.execute(
+                            "INSERT INTO episode_memory_results
+                             (agent_id, identity_incarnation, turn_id, phase_version,
+                              command_digest, invocation_json, result_json, committed_at)
+                             VALUES (?1, ?2, ?3, ?4, 'inconsistent', '{}', '{}', ?5)",
+                            params![
+                                agent_id,
+                                key.identity_incarnation,
+                                turn_id,
+                                crate::runtime_db::episode_memory::EPISODE_MEMORY_PHASE,
+                                Utc::now().to_rfc3339()
+                            ],
+                        )?;
+                    }
+                    Ok(())
+                })?;
+                drop(host);
+
+                let db_path = config.runtime_db_path();
+                let db_lock_path = config.runtime_db_lock_path();
+                let maintenance_path = config.runtime_db_maintenance_lock_path();
+                let lease = RuntimeDbLock::try_lock(&maintenance_path)?;
+                let (db, applied, refusal) = match entry {
+                    OfflineZeroAttemptEntry::TurnSettlement => {
+                        let plan = home.path().join("offline-turn-settlement.json");
+                        let report = RuntimeDb::prepare_turn_settlement_repair_read_only(
+                            &db_path,
+                            Some(&plan),
+                            Some(agent_id),
+                            Some(turn_id),
+                            10,
+                            |_| {},
+                        )?;
+                        let db =
+                            RuntimeDb::open_for_turn_settlement_repair(&db_path, &db_lock_path)?;
+                        let maintenance =
+                            OfflineInputMaintenance::for_database(&db, &lease, &maintenance_path)?;
+                        let applied = db.apply_turn_settlement_repair_plan_with_maintenance(
+                            &plan,
+                            None,
+                            10,
+                            |_| {},
+                            &maintenance,
+                        )?;
+                        if matches!(shape, OfflineZeroAttemptShape::Historical) {
+                            let replay = db.apply_turn_settlement_repair_plan_with_maintenance(
+                                &plan,
+                                None,
+                                10,
+                                |_| {},
+                                &maintenance,
+                            )?;
+                            assert_eq!(replay.repaired_turns, 0);
+                            assert_eq!(replay.already_settled_turns, 1);
+                        }
+                        (
+                            db,
+                            applied.repaired_turns,
+                            report
+                                .diagnostics
+                                .into_iter()
+                                .find(|row| row.status != "repairable")
+                                .map(|row| row.reason),
+                        )
+                    }
+                    OfflineZeroAttemptEntry::SchedulerRecovery => {
+                        let db = RuntimeDb::open_for_scheduler_recovery(&db_path, &db_lock_path)?;
+                        let storage = AppStorage::new_for_agent(
+                            config.agent_root_dir().join(agent_id),
+                            agent_id.clone(),
+                            db.clone(),
+                        )?;
+                        let maintenance =
+                            OfflineInputMaintenance::for_database(&db, &lease, &maintenance_path)?;
+                        let report = scheduler_recovery_report(&storage, &db, agent_id)?;
+                        let refusal = report
+                            .candidates
+                            .iter()
+                            .find(|row| &row.message_id == message_id && !row.eligible)
+                            .map(|row| row.reason.clone());
+                        let (applied, _) = apply_scheduler_recovery_plan_with_maintenance(
+                            &storage,
+                            &db,
+                            agent_id,
+                            &report,
+                            SchedulerRecoveryBackupPolicy::SkipApproved,
+                            &maintenance,
+                        )?;
+                        if matches!(shape, OfflineZeroAttemptShape::Historical) {
+                            let (replayed, _) = apply_scheduler_recovery_plan_with_maintenance(
+                                &storage,
+                                &db,
+                                agent_id,
+                                &report,
+                                SchedulerRecoveryBackupPolicy::SkipApproved,
+                                &maintenance,
+                            )?;
+                            assert_eq!(replayed, 0);
+                        }
+                        (db, applied, refusal)
+                    }
+                };
+                let (checkpoint, terminal, queue, attempts, receipts): (
+                    String, Option<String>, String, usize, usize,
+                ) = db.connection()?.query_row(
+                    "SELECT c.state, t.terminal_kind, q.status,
+                            (SELECT COUNT(*) FROM execution_protocol_attempts WHERE agent_id = ?1),
+                            (SELECT COUNT(*) FROM episode_memory_results WHERE agent_id = ?1 AND turn_id = ?2)
+                     FROM dispatch_memory_checkpoints c
+                     JOIN turn_records t ON t.agent_id = c.agent_id AND t.turn_id = c.turn_id
+                     JOIN queue_entries q ON q.agent_id = c.agent_id AND q.message_id = ?3
+                     WHERE c.agent_id = ?1 AND c.turn_id = ?2",
+                    params![agent_id, turn_id, message_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )?;
+                assert_eq!(attempts, 0, "{entry:?} {shape:?}");
+                match shape {
+                    OfflineZeroAttemptShape::Historical => {
+                        assert_eq!(applied, 1, "{entry:?} refused: {refusal:?}");
+                        assert_eq!(checkpoint, "done");
+                        assert_eq!(terminal.as_deref(), Some("interrupted"));
+                        assert_eq!(queue, "interrupted");
+                        assert_eq!(receipts, 1);
+                        drop(db);
+                        drop(lease);
+                        let restarted = RuntimeHost::new_with_provider(
+                            config.as_ref().clone(),
+                            Arc::new(StubProvider::new("done")),
+                        )?;
+                        let admission = AcceptedStartupRecovery {
+                            host: Arc::downgrade(&restarted.inner),
+                        };
+                        let report = restarted
+                            .recover_startup_dispatch_memory_inner(&admission, None)
+                            .await?;
+                        assert_eq!(report.interrupted_execution_attempts, 0);
+                        let after_restart: usize = restarted.runtime_db().connection()?.query_row(
+                            "SELECT count(*) FROM episode_memory_results WHERE agent_id=?1 AND turn_id=?2",
+                            params![agent_id, turn_id],
+                            |row| row.get(0),
+                        )?;
+                        assert_eq!(after_restart, 1, "{entry:?} duplicated the receipt");
+                    }
+                    _ => {
+                        let refusal = refusal.context("expected an offline repair refusal")?;
+                        let reason = match shape {
+                            OfflineZeroAttemptShape::InFlight
+                            | OfflineZeroAttemptShape::ForeignBinding => "in-flight",
+                            _ => "receipt",
+                        };
+                        assert!(refusal.contains(reason), "{entry:?} {shape:?}: {refusal}");
+                        assert_eq!(applied, 0);
+                        assert_eq!(checkpoint, "started");
+                        assert_eq!(terminal, None);
+                        assert_eq!(queue, "dequeued");
+                        assert_eq!(
+                            receipts,
+                            usize::from(matches!(shape, OfflineZeroAttemptShape::ReceiptMismatch))
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn started_checkpoint_with_open_attempt_keeps_attempt_repair() -> Result<()> {
+        use crate::runtime_db::{OfflineInputMaintenance, RuntimeDbLock};
+        use crate::types::{AuthorityClass, ToolExecutionRecord, ToolExecutionStatus};
+
+        let (home, host) = host()?;
+        let binding = seed_started_dispatch_with_attempt(&host, true)?;
+        let key = binding.key();
+        let agent_id = &key.agent_id;
+        let turn_id = &key.actual_dispatch_turn_id;
+        let message_id = &binding.invocation().message_id;
+        // The mainline attempt inspector requires exactly one successful
+        // terminal intent tool and no durable wait evidence.
+        let now = chrono::Utc::now();
+        host.runtime_db()
+            .evidence()
+            .append_tool_execution(&ToolExecutionRecord {
+                id: "tool-wait-started-open-attempt".into(),
+                agent_id: agent_id.clone(),
+                work_item_id: None,
+                turn_index: 1,
+                turn_id: Some(turn_id.clone()),
+                tool_name: "WaitFor".into(),
+                created_at: now,
+                completed_at: Some(now),
+                duration_ms: 1,
+                authority_class: AuthorityClass::RuntimeInstruction,
+                status: ToolExecutionStatus::Success,
+                input: serde_json::json!({ "wake": "external" }),
+                output: serde_json::json!({
+                    "envelope": {
+                        "tool_name": "WaitFor",
+                        "status": "success",
+                        "result": { "wait_condition": { "id": "wait-started-open-attempt" } }
+                    },
+                    "is_error": false,
+                    "should_sleep": true,
+                    "sleep_duration_ms": null,
+                    "error": null
+                }),
+                summary: "prepared external wait".into(),
+                call_binding: None,
+                invocation_surface: None,
+            })?;
+        let config = host.config().clone();
+        drop(host);
+
+        let db_path = config.runtime_db_path();
+        let db_lock_path = config.runtime_db_lock_path();
+        let maintenance_path = config.runtime_db_maintenance_lock_path();
+        let lease = RuntimeDbLock::try_lock(&maintenance_path)?;
+        let plan_path = home
+            .path()
+            .join("offline-turn-settlement-open-attempt.json");
+        let audit = RuntimeDb::prepare_turn_settlement_repair_read_only(
+            &db_path,
+            Some(&plan_path),
+            Some(agent_id),
+            Some(turn_id),
+            10,
+            |_| {},
+        )?;
+        assert_eq!(audit.scanned_turns, 1);
+        assert_eq!(audit.skipped_turns, 0);
+        assert_eq!(audit.repairable_turns, 1);
+        assert_eq!(
+            audit.diagnostics.first().map(|row| row.reason.as_str()),
+            Some("unique orphaned terminal settlement evidence"),
+            "attempt-bearing turns must keep the snapshot/attempt repair path"
+        );
+        let db = RuntimeDb::open_for_turn_settlement_repair(&db_path, &db_lock_path)?;
+        let maintenance = OfflineInputMaintenance::for_database(&db, &lease, &maintenance_path)?;
+        let applied = db.apply_turn_settlement_repair_plan_with_maintenance(
+            &plan_path,
+            None,
+            10,
+            |_| {},
+            &maintenance,
+        )?;
+        assert_eq!(applied.repaired_turns, 1);
+        // The attempt path settles the execution facts; the started dispatch
+        // checkpoint stays for startup memory recovery, which requires the
+        // canonically interrupted Turn this repair just wrote.
+        let (checkpoint, terminal, queue, attempt_state): (String, Option<String>, String, String) =
+            db.connection()?.query_row(
+                "SELECT c.state, t.terminal_kind, q.status,
+                    (SELECT lifecycle_state FROM execution_protocol_attempts
+                     WHERE agent_id = c.agent_id
+                       AND json_extract(payload_json, '$.turn_id') = c.turn_id)
+             FROM dispatch_memory_checkpoints c
+             JOIN turn_records t ON t.agent_id = c.agent_id AND t.turn_id = c.turn_id
+             JOIN queue_entries q ON q.agent_id = c.agent_id AND q.message_id = ?3
+             WHERE c.agent_id = ?1 AND c.turn_id = ?2",
+                params![agent_id, turn_id, message_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+        assert_eq!(checkpoint, "started");
+        assert_eq!(terminal.as_deref(), Some("interrupted"));
+        assert_eq!(queue, "interrupted");
+        assert_eq!(attempt_state, "interrupted");
+        Ok(())
     }
 
     #[tokio::test]

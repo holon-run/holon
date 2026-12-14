@@ -329,6 +329,11 @@ completion cannot replace an already committed terminal decision. This does
 not undo tool side effects, close the WorkItem, or cancel independent tasks,
 waits, timers, or business blockers.
 
+For a dispatch without an attempt, a confirmed rolled-back busy write may
+retry `operator_aborted` only against the original run, Turn, source and
+current incarnation. The writer rechecks the entire captured cancellation
+intent. This exception authorizes neither a completion nor a fallback abort.
+
 The attempt becomes `Settled`, with an owner-specific `Aborted` outcome rather
 than a recoverable `Interrupted` attempt. WorkItem cancellation leaves the
 WorkItem runnable without an input recovery anchor; admitted task-result
@@ -341,6 +346,23 @@ aborted producer only with its exact persisted abort intent, original
 source/Turn/run, terminal queue claim, and settled attempt/outcome. Its
 session-bound proof is budgeted before decoding and revalidated at Finish;
 an abort is not converted into a recoverable startup interruption.
+
+Online terminal settlement retries transient locks only on proven non-commit.
+If readback is ambiguous, a retry or fallback abort must revalidate the same
+dequeued source, nonterminal Turn, and exact open attempt (or absence of one)
+under the writer lock. Changed evidence or cancellation prevents the fallback.
+
+The offline `debug runtime-db turn-settlement` and `debug scheduler-recovery`
+commands can repair a historical dispatch with a `started` memory checkpoint
+and no execution attempt. Holding the configured exclusive maintenance lock is
+necessary but is not evidence that a specific dispatch ended. The repair
+revalidates the original identity/incarnation, Turn/run, source and queue
+binding, checkpoint, and absence of live ownership in a single write
+transaction. It records the interruption and finishes the checkpoint with its
+original D1 memory settlement in that transaction. Live work and inconsistent
+receipts are refused; this authority is not available to online settlement or
+startup recovery. Serialized scheduler-recovery diagnostics are not an apply
+plan; the command applies only its in-memory audit candidate.
 
 Online admission, bootstrap, exact task/wait reentry, and debug recovery must
 all reject the cancelled source and its attached replay lineage. A new explicit

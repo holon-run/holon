@@ -55,7 +55,6 @@ pub(crate) fn prepare_original_work_recovery_snapshot_tx(
 }
 
 /// Same finite qualification and body budget checks, without sidecar mutation.
-#[cfg(test)]
 pub(crate) fn preflight_work_domain_snapshot_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,

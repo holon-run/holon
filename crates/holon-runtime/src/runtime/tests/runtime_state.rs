@@ -2690,10 +2690,12 @@ async fn provider_recovery_work_item_scoped_request_pins_source_outside_owner_wi
         ),
         "scoped projection must actually be adopted"
     );
-    assert!(!events.iter().any(|event| event
-        .data
-        .to_string()
-        .contains("provider_projection_capability_unavailable")));
+    assert!(!events.iter().any(|event| {
+        event
+            .data
+            .to_string()
+            .contains("provider_projection_capability_unavailable")
+    }));
     assert_eq!(
         runtime.latest_work_item(&other.id).await.unwrap().unwrap(),
         other_before
@@ -12851,24 +12853,9 @@ async fn exact_task_rejoin_claim_is_atomic_and_restart_safe() {
     );
 }
 
-#[cfg(holon_lib_test_shard = "a")]
-#[tokio::test]
-async fn terminal_task_result_without_work_item_is_canonical_reducer_only() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(CountingProvider {
-            calls: Mutex::new(0),
-            reply: "unused",
-        }),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
+async fn enqueue_terminal_task_result_without_work_item(
+    runtime: &RuntimeHandle,
+) -> MessageEnvelope {
     runtime
         .persist_task_transition(
             &TaskRecord {
@@ -12899,7 +12886,28 @@ async fn terminal_task_result_without_work_item_is_canonical_reducer_only() {
         "task_status": "completed",
         "task_result_id": "result-without-work-item",
     }));
-    let message = runtime.enqueue(message).await.unwrap();
+    runtime.enqueue(message).await.unwrap()
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+#[tokio::test]
+async fn terminal_task_result_without_work_item_is_canonical_reducer_only() {
+    let dir = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let runtime = RuntimeHandle::new(
+        "default",
+        dir.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        "http://127.0.0.1:7878".into(),
+        Arc::new(CountingProvider {
+            calls: Mutex::new(0),
+            reply: "unused",
+        }),
+        "default".into(),
+        context_config(),
+    )
+    .unwrap();
+    let message = enqueue_terminal_task_result_without_work_item(&runtime).await;
     assert!(message.work_item_id.is_none());
     assert_eq!(
         scheduler::canonical_activation_candidate(
@@ -12949,6 +12957,504 @@ async fn terminal_task_result_without_work_item_is_canonical_reducer_only() {
             .map(|entry| entry.status),
         Some(QueueEntryStatus::Dequeued)
     );
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+fn seed_terminal_attempt(
+    state: &mut crate::domain::execution_protocol::ExecutionProtocolState,
+    attempt_id: &str,
+    interrupted: bool,
+) {
+    use crate::domain::execution_protocol::{
+        ConversationOutcome, ExecutionAttemptState, ExecutionOutcome, ExecutionOutcomeRecord,
+    };
+    let attempt = state.attempts.get_mut(attempt_id).unwrap();
+    let outcome_id = format!("outcome-{attempt_id}");
+    let created_at = "2026-09-18T08:01:00Z".to_string();
+    let outcome = if interrupted {
+        attempt.state = ExecutionAttemptState::Interrupted;
+        ConversationOutcome::Interrupted {
+            reason: "replay".into(),
+        }
+    } else {
+        attempt.state = ExecutionAttemptState::Settled;
+        ConversationOutcome::Replied
+    };
+    attempt.terminal_outcome_id = Some(outcome_id.clone());
+    attempt.terminal_at = Some(created_at.clone());
+    state.outcomes.insert(
+        outcome_id.clone(),
+        ExecutionOutcomeRecord {
+            outcome_id,
+            attempt_id: attempt_id.into(),
+            outcome: ExecutionOutcome::Conversation(outcome),
+            created_at,
+        },
+    );
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+fn seed_same_message_replay_predecessor(runtime: &RuntimeHandle, agent_id: &str, message_id: &str) {
+    use crate::domain::execution_protocol::{
+        AdmittedFences, ExecutionAttempt, ExecutionAttemptState, ExecutionBinding, ExecutionOrigin,
+        ExecutionPriority, ExecutionProvenance, ExecutionSource, ExecutionSourceIdentity,
+        ExecutionTrust,
+    };
+    use crate::runtime_db::transitions::execution_protocol_repository as protocol;
+
+    runtime
+        .inner
+        .runtime_db
+        .transaction(|tx| {
+            let mut state = protocol::load_state_unchecked_tx(tx, agent_id)?;
+            state.attempts.insert(
+                "attempt-replay-predecessor".into(),
+                ExecutionAttempt {
+                    input_projection: None,
+                    attempt_id: "attempt-replay-predecessor".into(),
+                    agent_id: agent_id.to_string(),
+                    source_message_id: Some(message_id.to_string()),
+                    source: ExecutionSource {
+                        identity: ExecutionSourceIdentity::QueueMessage {
+                            message_id: message_id.to_string(),
+                        },
+                        generation: 1,
+                    },
+                    binding: ExecutionBinding::AgentLifecycle {
+                        agent_id: agent_id.to_string(),
+                    },
+                    provenance: ExecutionProvenance {
+                        origin: ExecutionOrigin::Operator,
+                        trust: ExecutionTrust::OperatorInstruction,
+                        priority: ExecutionPriority::Normal,
+                        correlation_id: None,
+                        causation_id: None,
+                    },
+                    admitted_fences: AdmittedFences {
+                        source_revision: 1,
+                        work_item_source_revision: None,
+                        work_item_generation: None,
+                        rejoin: None,
+                        agent_control_revision: 1,
+                        host_registry_revision: 1,
+                    },
+                    state: ExecutionAttemptState::Open,
+                    run_id: Some("run-replay-predecessor".into()),
+                    turn_id: Some("turn-replay-predecessor".into()),
+                    recovery_of_attempt_id: None,
+                    terminal_outcome_id: None,
+                    admitted_at: "2026-09-18T08:00:00Z".into(),
+                    terminal_at: None,
+                },
+            );
+            seed_terminal_attempt(&mut state, "attempt-replay-predecessor", true);
+            protocol::persist_state_tx(tx, &state)
+        })
+        .expect("seed replay predecessor attempt");
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+#[tokio::test]
+async fn zero_attempt_operator_abort_terminal_settlement_retries_busy_and_fences_success() {
+    use TerminalSettlementStep::{Backoff, Readback, Write};
+    use TurnTerminalKind::Aborted;
+
+    let home = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let runtime = RuntimeHandle::new(
+        "default",
+        home.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        String::new(),
+        Arc::new(StubProvider::new("unused")),
+        "default".into(),
+        context_config(),
+    )
+    .unwrap();
+    let source = enqueue_terminal_task_result_without_work_item(&runtime).await;
+    let scheduler_executor::RunLoopPoll::Message(scheduled) =
+        scheduler_executor::SchedulerDecisionExecutor::new(&runtime)
+            .poll()
+            .await
+            .unwrap()
+    else {
+        panic!("expected reducer-only dispatch");
+    };
+    assert_eq!(scheduled.message.id, source.id);
+    assert!(scheduled
+        .dispatch_plan
+        .execution_admission_provenance
+        .is_none());
+    let message = start_protocol_settlement_fixture(&runtime, &scheduled).await;
+    let success = terminal_transition_from_started_turn(&runtime, &message);
+    let turn_id = &success.terminal.turn_id;
+    let db = runtime.runtime_db();
+    let mut record = db.queue_entries().latest(&message.id).unwrap().unwrap();
+    let checkpoint = || {
+        db.transaction(|tx| {
+            tx.query_row(
+                "SELECT state FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND turn_id=?2",
+                rusqlite::params![message.agent_id, turn_id],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(Into::into)
+        })
+        .unwrap()
+    };
+    assert_eq!(checkpoint(), "started");
+    runtime
+        .abort_current_run(CurrentRunAbortRequest {
+            run_id: success.turn_record.run_id.clone(),
+            mode: CurrentRunAbortMode::IdleAfterAbort,
+        })
+        .await
+        .unwrap();
+    assert!(db
+        .operator_aborted_input(&message.agent_id, &message.id)
+        .unwrap());
+    finish_claimed_test_run(&runtime).await;
+
+    let mut abort = success.try_clone().unwrap();
+    abort.terminal.kind = Aborted;
+    abort.terminal.reason = Some("operator_aborted".into());
+    abort.terminal.no_brief_reason = Some(TurnNoBriefReason::Aborted);
+    abort.turn_record.set_terminal(&abort.terminal).unwrap();
+    record.status = QueueEntryStatus::Aborted;
+    record.updated_at = Utc::now();
+    assert!(
+        terminal_execution_settlement_witness(runtime.storage(), db, &record, &abort)
+            .unwrap()
+            .is_none()
+    );
+    use crate::runtime_db::transitions::TerminalSettlementFence;
+    assert!(TerminalSettlementFence::capture(db, &record, turn_id, None, None).is_err());
+    assert!(TerminalSettlementFence::capture(
+        db,
+        &record,
+        turn_id,
+        None,
+        Some(&success.turn_record)
+    )
+    .is_err());
+    let fence =
+        TerminalSettlementFence::capture(db, &record, turn_id, None, Some(&abort.turn_record))
+            .unwrap();
+    // Same Turn and source, but a different cancellation lease during backoff.
+    let original = db
+        .transaction(|tx| {
+            let payload: String = tx.query_row(
+                "SELECT payload_json FROM current_run_abort_intents WHERE source_message_id=?1",
+                [&message.id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                tx.execute(
+                    "UPDATE current_run_abort_intents SET payload_json=json_set(
+                payload_json,'$.runtime_lease_id','replacement') WHERE source_message_id=?1",
+                    [&message.id],
+                )?,
+                1
+            );
+            Ok(payload)
+        })
+        .unwrap();
+    let error = Box::pin(
+        runtime.commit_queue_terminal_settlement_with_evidence_inner(
+            record.clone(),
+            Vec::new(),
+            true,
+            Some(&abort),
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(Box::new(fence)),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("terminal settlement fence changed"),
+        "{error:#}"
+    );
+    assert_eq!(checkpoint(), "started");
+    assert_eq!(
+        db.queue_entries()
+            .latest(&message.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        QueueEntryStatus::Dequeued
+    );
+    db.transaction(|tx| {
+        assert_eq!(
+            tx.execute(
+                "UPDATE current_run_abort_intents SET payload_json=?1 WHERE source_message_id=?2",
+                rusqlite::params![original, message.id],
+            )?,
+            1
+        );
+        Ok(())
+    })
+    .unwrap();
+    runtime.inject_next_terminal_transition_fault(TransitionFaultPoint::BeforeCommitBusy);
+    *runtime.inner.terminal_settlement_trace.lock().unwrap() = Some(Vec::new());
+    assert_eq!(
+        Box::pin(runtime.commit_queue_terminal_settlement_resilient(
+            record.clone(),
+            Vec::new(),
+            &abort,
+            None,
+            Vec::new(),
+            Vec::new(),
+            1,
+        ))
+        .await
+        .unwrap(),
+        TerminalSettlementDisposition::Intended
+    );
+    assert_eq!(
+        runtime
+            .inner
+            .terminal_settlement_trace
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap(),
+        vec![
+            Write(Aborted),
+            Readback(TerminalSettlementReadback::Ambiguous),
+            Backoff(std::time::Duration::from_millis(50)),
+            Write(Aborted),
+        ]
+    );
+    assert_eq!(checkpoint(), "done");
+    record.status = QueueEntryStatus::Processed;
+    Box::pin(runtime.commit_queue_terminal_settlement_resilient(
+        record,
+        Vec::new(),
+        &success,
+        None,
+        Vec::new(),
+        Vec::new(),
+        1,
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(
+        db.queue_entries()
+            .latest(&message.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        QueueEntryStatus::Aborted
+    );
+    let retained = runtime.storage().read_turn_by_id(turn_id).unwrap().unwrap();
+    assert_eq!(retained.terminal, abort.turn_record.terminal);
+    assert_eq!(checkpoint(), "done");
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+#[tokio::test]
+async fn zero_attempt_terminal_settlement_retries_or_aborts_and_finishes_checkpoint() {
+    use TerminalSettlementStep::{Backoff, Readback, Write};
+    use TransitionFaultPoint::{
+        BeforeCommit, BeforeCommitBusy, TerminalBeginBusy, TerminalWitnessBusy,
+    };
+    use TurnTerminalKind::{Aborted, Completed};
+
+    for (replay_predecessor, fault, disposition, expected_kind, queue_status, last_step) in [
+        (
+            false,
+            TerminalBeginBusy,
+            TerminalSettlementDisposition::Intended,
+            Completed,
+            QueueEntryStatus::Processed,
+            Write(Completed),
+        ),
+        (
+            false,
+            TerminalWitnessBusy,
+            TerminalSettlementDisposition::Intended,
+            Completed,
+            QueueEntryStatus::Processed,
+            Write(Completed),
+        ),
+        (
+            false,
+            BeforeCommitBusy,
+            TerminalSettlementDisposition::Intended,
+            Completed,
+            QueueEntryStatus::Processed,
+            Write(Completed),
+        ),
+        (
+            false,
+            BeforeCommit,
+            TerminalSettlementDisposition::AbortedFallback,
+            Aborted,
+            QueueEntryStatus::Aborted,
+            Write(Aborted),
+        ),
+        // Same-message replay residue: the predecessor turn's terminal attempt
+        // must not block the settlement fence during ambiguous BUSY retry or
+        // fenced abort.
+        (
+            true,
+            BeforeCommitBusy,
+            TerminalSettlementDisposition::Intended,
+            Completed,
+            QueueEntryStatus::Processed,
+            Write(Completed),
+        ),
+        (
+            true,
+            BeforeCommit,
+            TerminalSettlementDisposition::AbortedFallback,
+            Aborted,
+            QueueEntryStatus::Aborted,
+            Write(Aborted),
+        ),
+    ] {
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let runtime = RuntimeHandle::new(
+            "default",
+            home.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+            String::new(),
+            Arc::new(StubProvider::new("unused")),
+            "default".into(),
+            context_config(),
+        )
+        .unwrap();
+        let source = enqueue_terminal_task_result_without_work_item(&runtime).await;
+        let scheduler_executor::RunLoopPoll::Message(scheduled) =
+            scheduler_executor::SchedulerDecisionExecutor::new(&runtime)
+                .poll()
+                .await
+                .unwrap()
+        else {
+            panic!("expected reducer-only dispatch");
+        };
+        assert_eq!(scheduled.message.id, source.id);
+        assert!(scheduled
+            .dispatch_plan
+            .execution_admission_provenance
+            .is_none());
+        let message = start_protocol_settlement_fixture(&runtime, &scheduled).await;
+        finish_claimed_test_run(&runtime).await;
+        let terminal = terminal_transition_from_started_turn(&runtime, &message);
+        let record = QueueEntryRecord {
+            message_id: message.id.clone(),
+            agent_id: message.agent_id.clone(),
+            priority: message.priority.clone(),
+            status: QueueEntryStatus::Processed,
+            created_at: message.created_at,
+            updated_at: Utc::now(),
+        };
+        assert!(terminal_execution_settlement_witness(
+            runtime.storage(),
+            runtime.runtime_db(),
+            &record,
+            &terminal,
+        )
+        .unwrap()
+        .is_none());
+        let checkpoint = || {
+            runtime.runtime_db().transaction(|tx| {
+                tx.query_row(
+                    "SELECT state FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND turn_id=?2",
+                    rusqlite::params![message.agent_id, terminal.terminal.turn_id],
+                    |row| row.get::<_, String>(0),
+                ).map_err(Into::into)
+            }).unwrap()
+        };
+        assert_eq!(checkpoint(), "started");
+        if replay_predecessor {
+            seed_same_message_replay_predecessor(&runtime, &message.agent_id, &message.id);
+        }
+        runtime
+            .inner
+            .terminal_transition_faults
+            .lock()
+            .unwrap()
+            .push_back(fault);
+        *runtime.inner.terminal_settlement_trace.lock().unwrap() = Some(Vec::new());
+        assert_eq!(
+            runtime
+                .commit_queue_terminal_settlement_resilient(
+                    record,
+                    Vec::new(),
+                    &terminal,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    1,
+                )
+                .await
+                .unwrap(),
+            disposition
+        );
+        let mut steps = if fault == TerminalWitnessBusy {
+            Vec::new()
+        } else {
+            vec![
+                Write(Completed),
+                Readback(TerminalSettlementReadback::Ambiguous),
+            ]
+        };
+        if fault != BeforeCommit {
+            steps.push(Backoff(std::time::Duration::from_millis(50)));
+        }
+        steps.push(last_step);
+        assert_eq!(
+            runtime
+                .inner
+                .terminal_settlement_trace
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap(),
+            steps
+        );
+        assert_eq!(checkpoint(), "done");
+        assert_eq!(
+            runtime
+                .runtime_db()
+                .queue_entries()
+                .latest(&message.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            queue_status,
+        );
+        assert_eq!(
+            runtime
+                .storage()
+                .read_turn_by_id(&terminal.terminal.turn_id)
+                .unwrap()
+                .unwrap()
+                .terminal
+                .unwrap()
+                .kind,
+            expected_kind
+        );
+        drop(scheduled);
+        let next = runtime
+            .enqueue(trusted_operator_prompt(None, "next input"))
+            .await
+            .unwrap();
+        let scheduler_executor::RunLoopPoll::Message(scheduled) =
+            scheduler_executor::SchedulerDecisionExecutor::new(&runtime)
+                .poll()
+                .await
+                .unwrap()
+        else {
+            panic!("next input must be claimable after settlement");
+        };
+        assert_eq!(scheduled.message.id, next.id);
+    }
 }
 
 #[cfg(holon_lib_test_shard = "a")]
@@ -15749,6 +16255,130 @@ async fn terminal_settlement_materialization_failure_is_fenced_and_aborted() {
 
 #[cfg(holon_lib_test_shard = "a")]
 #[tokio::test]
+async fn terminal_settlement_fence_rejects_changed_durable_evidence() {
+    use crate::runtime_db::{
+        repositories::{upsert_queue_entry_tx, upsert_turn_record_tx},
+        transitions::TerminalSettlementFence,
+    };
+    for changed in ["turn", "queue", "settled", "attempt_id"] {
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let runtime = RuntimeHandle::new(
+            "default",
+            dir.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            Arc::new(StubProvider::new("unused")),
+            "default".into(),
+            context_config(),
+        )
+        .unwrap();
+        runtime
+            .enqueue(trusted_operator_prompt(None, "fence fixture"))
+            .await
+            .unwrap();
+        let scheduler_executor::RunLoopPoll::Message(scheduled) =
+            scheduler_executor::SchedulerDecisionExecutor::new(&runtime)
+                .poll()
+                .await
+                .unwrap()
+        else {
+            panic!("expected claimed prompt")
+        };
+        let message = start_protocol_settlement_fixture(&runtime, &scheduled).await;
+        finish_claimed_test_run(&runtime).await;
+        let db = &runtime.inner.runtime_db;
+        let mut terminal = terminal_transition_from_started_turn(&runtime, &message);
+        let mut record = db.queue_entries().latest(&message.id).unwrap().unwrap();
+        let turn_id = message.turn_id.as_deref().unwrap();
+        let attempt_id = terminal_execution_open_attempt_id(db, &record)
+            .unwrap()
+            .unwrap();
+        assert!(TerminalSettlementFence::capture(
+            db,
+            &record,
+            turn_id,
+            Some("wrong-attempt"),
+            None
+        )
+        .is_err());
+        let fence = TerminalSettlementFence::capture(db, &record, turn_id, Some(&attempt_id), None)
+            .unwrap();
+        db.transaction(|tx| {
+            match changed {
+                "turn" => upsert_turn_record_tx(tx, &terminal.turn_record)?,
+                "queue" => assert!(upsert_queue_entry_tx(
+                    tx,
+                    &QueueEntryRecord {
+                        status: QueueEntryStatus::Processed,
+                        ..record.clone()
+                    },
+                )?),
+                "settled" => {
+                    use crate::runtime_db::transitions::execution_protocol_repository as protocol;
+                    let mut state = protocol::load_state_unchecked_tx(tx, "default")?;
+                    seed_terminal_attempt(&mut state, &attempt_id, false);
+                    protocol::persist_state_tx(tx, &state)?;
+                }
+                "attempt_id" => {
+                    assert_eq!(
+                        tx.execute(
+                            "UPDATE execution_protocol_attempts SET attempt_id='replacement',
+                         payload_json=json_set(payload_json, '$.attempt_id','replacement')
+                         WHERE attempt_id=?1",
+                            [&attempt_id]
+                        )?,
+                        1
+                    );
+                }
+                _ => unreachable!(),
+            }
+            Ok(())
+        })
+        .unwrap();
+        let snapshot = || {
+            (
+                db.queue_entries().latest(&message.id).unwrap(),
+                runtime.storage().read_turn_by_id(turn_id).unwrap(),
+                db.transitions()
+                    .load_execution_protocol_state_if_initialized("default")
+                    .unwrap(),
+            )
+        };
+        let before = snapshot();
+        record.status = QueueEntryStatus::Aborted;
+        terminal.terminal.kind = TurnTerminalKind::Aborted;
+        terminal.terminal.reason = Some("terminal_settlement_failed".into());
+        terminal.terminal.no_brief_reason = Some(TurnNoBriefReason::Aborted);
+        terminal
+            .turn_record
+            .set_terminal(&terminal.terminal)
+            .unwrap();
+        let error = Box::pin(
+            runtime.commit_queue_terminal_settlement_with_evidence_inner(
+                record,
+                Vec::new(),
+                true,
+                Some(&terminal),
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+                Some(Box::new(fence)),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("terminal settlement"),
+            "{changed}: {error:#}"
+        );
+        assert_eq!(snapshot(), before, "{changed}");
+    }
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+#[tokio::test]
 async fn completed_terminal_settlement_busy_retries_and_protects_other_outcomes() {
     use TerminalSettlementReadback::{Committed, NotCommitted};
     use TerminalSettlementStep::{Backoff, Readback, Write};
@@ -15759,8 +16389,9 @@ async fn completed_terminal_settlement_busy_retries_and_protects_other_outcomes(
     use TurnTerminalKind::{Aborted, Completed};
 
     let ms = std::time::Duration::from_millis;
-    for (faults, trace, expected_terminal) in [
+    for (replay_predecessor, faults, trace, expected_terminal) in [
         (
+            false,
             vec![BeforeCommitBusy; 3],
             vec![
                 Write(Completed),
@@ -15776,16 +16407,19 @@ async fn completed_terminal_settlement_busy_retries_and_protects_other_outcomes(
             Some(Aborted),
         ),
         (
+            false,
             vec![BeforeCommitIndeterminate],
             vec![Write(Completed), Readback(NotCommitted)],
             None,
         ),
         (
+            false,
             vec![BeforeCommitStateConflict],
             vec![Write(Completed)],
             None,
         ),
         (
+            false,
             vec![BeforeCommitBusy, TerminalCommitAckLost],
             vec![
                 Write(Completed),
@@ -15797,6 +16431,32 @@ async fn completed_terminal_settlement_busy_retries_and_protects_other_outcomes(
             Some(Completed),
         ),
         (
+            false,
+            vec![BeforeCommit],
+            vec![Write(Completed), Readback(NotCommitted), Write(Aborted)],
+            Some(Aborted),
+        ),
+        // Same-message replay residue: the predecessor turn's terminal attempt
+        // must not block the settlement fence while this turn keeps its own
+        // open attempt.
+        (
+            true,
+            vec![BeforeCommitBusy; 3],
+            vec![
+                Write(Completed),
+                Readback(NotCommitted),
+                Backoff(ms(50)),
+                Write(Completed),
+                Readback(NotCommitted),
+                Backoff(ms(100)),
+                Write(Completed),
+                Readback(NotCommitted),
+                Write(Aborted),
+            ],
+            Some(Aborted),
+        ),
+        (
+            true,
             vec![BeforeCommit],
             vec![Write(Completed), Readback(NotCommitted), Write(Aborted)],
             Some(Aborted),
@@ -15838,6 +16498,9 @@ async fn completed_terminal_settlement_busy_retries_and_protects_other_outcomes(
             created_at: message.created_at,
             updated_at: Utc::now(),
         };
+        if replay_predecessor {
+            seed_same_message_replay_predecessor(&runtime, &message.agent_id, &message.id);
+        }
         runtime
             .inner
             .terminal_transition_faults
@@ -16018,6 +16681,16 @@ async fn successful_turn_terminal_fault_is_fenced_and_aborted_without_losing_ear
 #[cfg(holon_lib_test_shard = "a")]
 #[tokio::test]
 async fn operator_aborted_terminal_fault_retries_confirmed_rollback_and_closes_claim() {
+    for fault in [
+        TransitionFaultPoint::AfterAuditWrites,
+        TransitionFaultPoint::BeforeCommitBusy,
+    ] {
+        assert_operator_abort_retry(fault).await;
+    }
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+async fn assert_operator_abort_retry(fault: TransitionFaultPoint) {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let started = Arc::new(tokio::sync::Notify::new());
@@ -16075,9 +16748,7 @@ async fn operator_aborted_terminal_fault_retries_confirmed_rollback_and_closes_c
         .unwrap()
         .current_run_id
         .expect("active run id");
-    runtime.inject_next_terminal_transition_fault(
-        crate::runtime_db::transitions::TransitionFaultPoint::AfterAuditWrites,
-    );
+    runtime.inject_next_terminal_transition_fault(fault);
     runtime
         .abort_current_run(CurrentRunAbortRequest {
             run_id: Some(run_id),
@@ -26511,8 +27182,11 @@ fn d5_q1_retry_processing(
             return;
         }
         assert_eq!(retry.unwrap(), (turn.clone(), index));
-        assert_eq!(d5_q1_start_observation(&processing_runtime,&turn,&scheduled.message.id),before,
-                "same dispatch retry must preserve State, queue, Start, receipts and turn_started count");
+        assert_eq!(
+            d5_q1_start_observation(&processing_runtime, &turn, &scheduled.message.id),
+            before,
+            "same dispatch retry must preserve State, queue, Start, receipts and turn_started count"
+        );
         let state = processing_runtime.agent_state().await.unwrap();
         assert_eq!(
             state.current_execution_binding.as_ref().unwrap().turn_id,
