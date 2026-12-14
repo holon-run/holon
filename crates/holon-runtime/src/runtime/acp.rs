@@ -2051,7 +2051,7 @@ impl AcpControlEnv {
         let mut pairs = Vec::with_capacity(7 + self.deployment_env.len());
         pairs.push(("HOLON_RUNTIME".to_string(), "1".to_string()));
         for (key, value) in &self.deployment_env {
-            if is_allowed_acp_deployment_env_key(key) {
+            if is_allowed_acp_deployment_env_key(key) && !value.trim().is_empty() {
                 pairs.push((key.clone(), value.clone()));
             }
         }
@@ -2961,7 +2961,9 @@ impl super::RuntimeHandle {
             .load()
             .deployment_env
             .iter()
-            .filter(|(key, _)| is_allowed_acp_deployment_env_key(key))
+            .filter(|(key, value)| {
+                is_allowed_acp_deployment_env_key(key) && !value.trim().is_empty()
+            })
             .cloned()
             .collect();
         Ok(AcpControlEnv {
@@ -5450,6 +5452,14 @@ mod acp_driver_tests {
                 value, "host-polluted",
                 "host pollution value leaked under `{key}`: {seen:?}"
             );
+            assert_ne!(
+                value, "profile-sneak",
+                "profile-forged HOLON_CONTROL_TOKEN leaked under `{key}`: {seen:?}"
+            );
+            assert_ne!(
+                value, "spoofed-agent",
+                "profile-forged HOLON_AGENT_ID leaked under `{key}`: {seen:?}"
+            );
         }
         assert!(
             seen.contains_key("PATH"),
@@ -5505,6 +5515,31 @@ mod acp_driver_tests {
         assert!(!is_holon_env_key("ABCDEé"));
         assert!(is_holon_env_key("holon_agent_id"));
         assert!(is_holon_env_key("HOLON_CONTROL_TOKEN"));
+
+        // Empty or whitespace-only deployment env values must be omitted rather than
+        // injected as blank overrides.
+        let env_with_blanks = AcpControlEnv {
+            agent_id: "agent-a".to_string(),
+            agent_home: runtime.agent_home().to_path_buf(),
+            authority_class: crate::types::AuthorityClass::OperatorInstruction,
+            external_trigger_url: None,
+            deployment_env: vec![
+                (
+                    "HOLON_HOME".to_string(),
+                    home.path().to_string_lossy().into_owned(),
+                ),
+                ("HOLON_SOCKET_PATH".to_string(), String::new()),
+                ("HOLON_HTTP_ADDR".to_string(), "   ".to_string()),
+            ],
+        };
+        let pairs: std::collections::BTreeMap<String, String> = env_with_blanks
+            .to_env_pairs()
+            .expect("env pairs")
+            .into_iter()
+            .collect();
+        assert!(pairs.contains_key("HOLON_HOME"));
+        assert!(!pairs.contains_key("HOLON_SOCKET_PATH"));
+        assert!(!pairs.contains_key("HOLON_HTTP_ADDR"));
     }
 
     #[tokio::test]
