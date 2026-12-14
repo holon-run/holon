@@ -2034,7 +2034,9 @@ struct AcpControlEnv {
 }
 
 fn is_holon_env_key(key: &str) -> bool {
-    key.len() >= 6 && key[..6].eq_ignore_ascii_case("HOLON_")
+    key.as_bytes()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"HOLON_"))
 }
 
 fn is_allowed_acp_deployment_env_key(key: &str) -> bool {
@@ -5499,6 +5501,11 @@ mod acp_driver_tests {
         assert!(!seen_with_trigger.contains_key("HOLON_EXTERNAL_TRIGGER_SCOPE"));
         assert!(!seen_with_trigger.contains_key("HOLON_EXTERNAL_TRIGGER_DELIVERY_MODE"));
         assert!(!seen_with_trigger.contains_key("HOLON_CONTROL_TOKEN"));
+
+        // Non-HOLON Unicode env keys whose 6th byte falls inside a multibyte char must not panic.
+        assert!(!is_holon_env_key("ABCDEé"));
+        assert!(is_holon_env_key("holon_agent_id"));
+        assert!(is_holon_env_key("HOLON_CONTROL_TOKEN"));
     }
 
     #[tokio::test]
