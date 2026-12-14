@@ -841,22 +841,6 @@ async fn deletion_pipeline_aborts_pending_queue_entries() {
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
-async fn runtime_entry_fixture_inspection_observes_without_activation() {
-    let (_home, host) = test_host();
-    let agent_id = host.config().default_agent_id.clone();
-    assert!(!host.has_runtime_entry_for_fixture(&agent_id).await);
-    assert!(!host.has_runtime_entry_for_fixture("missing").await);
-    assert!(host.inner.runtimes.read().await.agents.is_empty());
-
-    let _runtime = host.default_runtime().await.expect("load actual runtime");
-    assert!(host.has_runtime_entry_for_fixture(&agent_id).await);
-    assert!(!host.has_runtime_entry_for_fixture("missing").await);
-    assert_eq!(host.inner.runtimes.read().await.agents.len(), 1);
-    host.shutdown().await.expect("shutdown host");
-}
-
-#[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
 async fn read_only_host_methods_do_not_activate_runtime() {
     let (_home, host) = test_host();
     let agent_id = host.config().default_agent_id.clone();

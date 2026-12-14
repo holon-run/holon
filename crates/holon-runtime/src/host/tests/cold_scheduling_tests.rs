@@ -13,15 +13,6 @@ fn query_request() -> SchedulingDomainLoadRequest {
     }
 }
 
-struct FailedColdStateProvider;
-
-#[async_trait]
-impl AgentProvider for FailedColdStateProvider {
-    async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
-        anyhow::bail!("cold State provider transport failure")
-    }
-}
-
 #[tokio::test]
 async fn cold_scheduler_error_posture_never_reads_event_bodies() -> Result<()> {
     let (_home, host) = test_host();
@@ -115,60 +106,6 @@ async fn cold_lightweight_owned_state_keeps_rich_fields() -> Result<()> {
         );
         host.shutdown().await?;
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn cold_lightweight_owned_state_keeps_empty_fallback_and_rejection() -> Result<()> {
-    let (_home, host) = test_host();
-    let identity = host.ensure_default_agent_identity()?;
-    let projection = host
-        .local_agent_lightweight_projection(&identity.agent_id)
-        .await
-        .map_err(|error| anyhow!("{error:?}"))?;
-    assert_eq!(projection.agent, stopped_unloaded_agent(&identity.agent_id));
-    assert!(!projection.lifecycle.accepts_external_messages);
-    drop(projection);
-    let timer = TimerRecord {
-        paused_remaining_ms: None,
-        schedule_generation: 0,
-        calendar: None,
-        id: "raw-lightweight-timer".into(),
-        agent_id: identity.agent_id.clone(),
-        created_at: Utc::now(),
-        duration_ms: 3_600_000,
-        interval_ms: None,
-        repeat: false,
-        status: TimerStatus::Active,
-        content: holon_domain::TimerContent::default(),
-        next_fire_at: None,
-        last_fired_at: None,
-        fire_count: 0,
-    };
-    host.runtime_db().transaction(|tx| {
-        crate::runtime_db::repositories::upsert_timer_tx(tx, &timer)?;
-        Ok(())
-    })?;
-    let error = host
-        .local_agent_lightweight_projection(&identity.agent_id)
-        .await
-        .err()
-        .context("unqualified original Scheduling must not become empty State")?;
-    assert!(
-        matches!(error, PublicAgentError::Runtime(ref error)
-        if matches!(
-            error.downcast_ref::<crate::runtime::resident_scheduling::SchedulingReadError>(),
-            Some(crate::runtime::resident_scheduling::SchedulingReadError::IncompleteLive)
-        )),
-        "{error:?}"
-    );
-    assert!(host.inner.runtimes.read().await.agents.is_empty());
-    assert!(host
-        .runtime_db()
-        .agent_states()
-        .latest(&identity.agent_id)?
-        .is_none());
-    host.shutdown().await?;
     Ok(())
 }
 

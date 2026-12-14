@@ -1648,126 +1648,113 @@ fn runtime_host_new_fails_when_no_configured_provider_is_available() {
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
-async fn get_public_agent_rejects_private_child() {
+async fn agent_lookup_visibility_and_local_status_gates() {
     let (_home, host) = test_host();
+    let default_id = host.config().default_agent_id.clone();
 
-    let child = AgentIdentityRecord::new(
+    let private_child = AgentIdentityRecord::new(
         "child_private_1",
         AgentKind::Child,
         AgentVisibility::Private,
         AgentOwnership::ParentSupervised,
         AgentProfilePreset::PrivateChild,
-        Some(host.config().default_agent_id.clone()),
+        Some(default_id.clone()),
         Some("task-1".into()),
     );
-    host.append_agent_identity(&child).unwrap();
-    host.runtime_db().agent_identities().upsert(&child).unwrap();
-
-    let err = host
-        .get_public_agent("child_private_1")
-        .await
-        .err()
-        .expect("private child should be rejected by get_public_agent");
-    match err {
-        PublicAgentError::Private { agent_id } => {
-            assert_eq!(agent_id, "child_private_1");
-        }
-        other => panic!("expected Private error, got: {other}"),
-    }
-}
-
-#[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
-async fn get_agent_for_local_status_accepts_private_child() {
-    let (_home, host) = test_host();
-
-    let child = AgentIdentityRecord::new(
-        "child_local_1",
-        AgentKind::Child,
-        AgentVisibility::Private,
-        AgentOwnership::ParentSupervised,
-        AgentProfilePreset::PrivateChild,
-        Some(host.config().default_agent_id.clone()),
-        Some("task-1".into()),
-    );
-    host.append_agent_identity(&child).unwrap();
-    host.runtime_db().agent_identities().upsert(&child).unwrap();
-
-    let child_storage = host.agent_storage("child_local_1").unwrap();
-    let mut child_state = AgentState::new("child_local_1");
+    host.append_agent_identity(&private_child).unwrap();
+    host.runtime_db()
+        .agent_identities()
+        .upsert(&private_child)
+        .unwrap();
+    let child_storage = host.agent_storage("child_private_1").unwrap();
+    let mut child_state = AgentState::new("child_private_1");
     child_state.status = AgentStatus::AwakeRunning;
     child_storage.write_agent_for_fixture(&child_state).unwrap();
 
-    let runtime = host
-        .get_agent_for_local_status("child_local_1")
-        .await
-        .expect("private child should be accessible through local status API");
-    let summary = runtime.agent_summary().await.unwrap();
-    assert_eq!(summary.identity.agent_id, "child_local_1");
-    assert_eq!(summary.identity.visibility, AgentVisibility::Private);
-    assert_eq!(summary.identity.kind, AgentKind::Child);
-}
-
-#[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
-async fn get_agent_for_local_status_rejects_archived() {
-    let (_home, host) = test_host();
-
-    let mut child = AgentIdentityRecord::new(
+    let mut archived_child = AgentIdentityRecord::new(
         "child_archived_1",
         AgentKind::Child,
         AgentVisibility::Private,
         AgentOwnership::ParentSupervised,
         AgentProfilePreset::PrivateChild,
-        Some(host.config().default_agent_id.clone()),
+        Some(default_id.clone()),
         Some("task-1".into()),
     );
-    child.status = AgentRegistryStatus::Deleted;
-    host.append_agent_identity(&child).unwrap();
-    host.runtime_db().agent_identities().upsert(&child).unwrap();
+    archived_child.status = AgentRegistryStatus::Deleted;
+    host.append_agent_identity(&archived_child).unwrap();
+    host.runtime_db()
+        .agent_identities()
+        .upsert(&archived_child)
+        .unwrap();
+
+    let err = host
+        .get_public_agent("child_private_1")
+        .await
+        .err()
+        .expect("case=public_rejects_private_child: private child should be rejected");
+    match err {
+        PublicAgentError::Private { agent_id } => {
+            assert_eq!(agent_id, "child_private_1", "case=public_rejects_private_child");
+        }
+        other => panic!("case=public_rejects_private_child: expected Private error, got: {other}"),
+    }
+
+    let private_runtime = host
+        .get_agent_for_local_status("child_private_1")
+        .await
+        .expect("case=local_status_accepts_private_child: private child should be accessible");
+    let private_summary = private_runtime.agent_summary().await.unwrap();
+    assert_eq!(
+        private_summary.identity.agent_id, "child_private_1",
+        "case=local_status_accepts_private_child"
+    );
+    assert_eq!(
+        private_summary.identity.visibility,
+        AgentVisibility::Private,
+        "case=local_status_accepts_private_child"
+    );
+    assert_eq!(
+        private_summary.identity.kind,
+        AgentKind::Child,
+        "case=local_status_accepts_private_child"
+    );
 
     let err = host
         .get_agent_for_local_status("child_archived_1")
         .await
         .err()
-        .expect("archived agent should be rejected");
+        .expect("case=local_status_rejects_deleted: archived agent should be rejected");
     match err {
         PublicAgentError::Deleted { agent_id } => {
-            assert_eq!(agent_id, "child_archived_1");
+            assert_eq!(agent_id, "child_archived_1", "case=local_status_rejects_deleted");
         }
-        other => panic!("expected Archived error, got: {other}"),
+        other => panic!("case=local_status_rejects_deleted: expected Deleted error, got: {other}"),
     }
-}
-
-#[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
-async fn get_agent_for_local_status_rejects_unknown() {
-    let (_home, host) = test_host();
 
     let err = host
         .get_agent_for_local_status("nonexistent_agent")
         .await
         .err()
-        .expect("unknown agent should be rejected");
+        .expect("case=local_status_rejects_unknown: unknown agent should be rejected");
     match err {
         PublicAgentError::NotFound { agent_id } => {
-            assert_eq!(agent_id, "nonexistent_agent");
+            assert_eq!(agent_id, "nonexistent_agent", "case=local_status_rejects_unknown");
         }
-        other => panic!("expected NotFound error, got: {other}"),
+        other => panic!("case=local_status_rejects_unknown: expected NotFound error, got: {other}"),
     }
-}
 
-#[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
-async fn get_agent_for_local_status_accepts_public_agent() {
-    let (_home, host) = test_host();
-
-    let default_id = host.config().default_agent_id.clone();
-    let runtime = host
+    let public_runtime = host
         .get_agent_for_local_status(&default_id)
         .await
-        .expect("public agent should be accessible through local status API");
-    let summary = runtime.agent_summary().await.unwrap();
-    assert_eq!(summary.identity.agent_id, default_id);
-    assert_eq!(summary.identity.visibility, AgentVisibility::Public);
+        .expect("case=local_status_accepts_public: public agent should be accessible");
+    let public_summary = public_runtime.agent_summary().await.unwrap();
+    assert_eq!(
+        public_summary.identity.agent_id, default_id,
+        "case=local_status_accepts_public"
+    );
+    assert_eq!(
+        public_summary.identity.visibility,
+        AgentVisibility::Public,
+        "case=local_status_accepts_public"
+    );
 }
