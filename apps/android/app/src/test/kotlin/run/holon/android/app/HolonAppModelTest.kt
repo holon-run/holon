@@ -156,7 +156,7 @@ class HolonAppModelTest {
     }
 
     @Test
-    fun `roster ranks by status then latest activity then normalized name and id`() {
+    fun `roster ranks by activity then name and id with only unattended stopped agents last`() {
         val old = "2026-09-20T10:00:00Z"
         val stopped = agent("stopped", "2026-09-28T10:00:00Z").copy(runtimeStatus = "stopped")
         val blocked = agent("blocked", old).copy(
@@ -179,7 +179,7 @@ class HolonAppModelTest {
                 "brief" to OperatorPreview("earlier", old),
             ),
         )
-        val expected = listOf("worker", "boot", "brief", "blocked", "input", "b", "c", "a", "stopped")
+        val expected = listOf("brief", "blocked", "input", "worker", "b", "c", "boot", "a", "stopped")
         assertEquals(expected, state.recentAgents.map { it.id })
         assertEquals(expected, state.agentGroups().map { it.root.id })
     }

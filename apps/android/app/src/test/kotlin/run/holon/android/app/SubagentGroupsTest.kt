@@ -3,29 +3,30 @@ package run.holon.android.app
 import kotlin.test.*
 import run.holon.android.sdk.AgentSummary
 import run.holon.android.sdk.FoldedSubagentPage
+import run.holon.android.sdk.HolonLatestBrief
 
 class SubagentGroupsTest {
     private fun agent(id: String) = AgentSummary(id, id, false, "active", "awake_idle", "", pending = 0, currentRunId = null)
     private val root = agent("root").copy(foldedSubagentCount = 8, incarnation = 1)
     private fun child(id: String) = agent(id).copy(lifecycleAttachment = "supervision_attached", rootSupervisorAgentId = root.id)
 
-    @Test fun `running child raises a collapsed group and replies stay visible without jumping ahead`() {
+    @Test fun `running and reply counts stay visible without lifting a collapsed group`() {
         val nested = child("nested").copy(directSupervisorAgentId = "worker", operatorAttentionKind = "waiting_for_operator")
         val worker = child("worker").copy(schedulingPosture = "active_turn")
         val state = HolonUiState(agents = listOf(agent("aa"), worker, root, nested))
-        val group = state.agentGroups().first()
+        val group = state.agentGroups().last()
         assertEquals(root, group.root)
         assertEquals(10, group.total)
         assertEquals(1, group.running)
         assertEquals(1, group.replies)
         assertTrue(group.children.isEmpty())
         assertFalse(group.loadPage)
-        val open = state.copy(subagents = mapOf(root.id to SubagentWindow(expanded = true))).agentGroups().first()
-        assertEquals(listOf(worker, nested), open.children)
+        val open = state.copy(subagents = mapOf(root.id to SubagentWindow(expanded = true))).agentGroups().last()
+        assertEquals(listOf(nested, worker), open.children)
         assertTrue(open.loadPage)
     }
 
-    @Test fun `active children contribute tier and activity independently but folded pages never do`() {
+    @Test fun `active child chat lifts the group but running and folded history do not`() {
         val running = child("worker").copy(schedulingPosture = "active_turn")
         val other = agent("other").copy(schedulingPosture = "active_turn")
         val reply = child("reply").copy(operatorAttentionKind = "waiting_for_operator")
@@ -41,13 +42,48 @@ class SubagentGroupsTest {
         assertEquals(root, state.agentGroups().first().root)
         val page = SubagentWindow(expanded = true, page = FoldedSubagentPage(listOf(folded), null))
         val open = state.copy(subagents = mapOf(root.id to page))
-        assertEquals(listOf(running, reply, folded), open.agentGroups().first().children)
+        assertEquals(listOf(reply, running, folded), open.agentGroups().first().children)
         assertEquals(other, open.copy(agents = listOf(other, root, running)).agentGroups().first().root)
-        assertEquals(other, open.copy(agents = listOf(other, root, reply)).agentGroups().first().root)
+        assertEquals(root, open.copy(agents = listOf(other, root, reply)).agentGroups().first().root)
+    }
+
+    @Test fun `a final brief reorders siblings without moving the group before the child folds`() {
+        val other = agent("other")
+        val sibling = child("a")
+        val worker = child("worker").copy(schedulingPosture = "active_turn")
+        val done = worker.copy(
+            schedulingPosture = "awake_idle",
+            latestBrief = HolonLatestBrief("final", "2026-09-20T14:00:00Z", "done", 1),
+        )
+        val state = HolonUiState(
+            agents = listOf(root, sibling, other),
+            operatorPreviews = mapOf("other" to OperatorPreview("hello", "2026-09-20T12:00:00Z")),
+        ).copy(subagents = mapOf(root.id to SubagentWindow(expanded = true)))
+        fun children(agents: List<AgentSummary>): List<AgentSummary> {
+            val groups = state.copy(agents = agents).agentGroups()
+            assertEquals(listOf(other, root), groups.map { it.root })
+            return groups.last().children
+        }
+        assertEquals(listOf(sibling, worker), children(state.agents + worker))
+        assertEquals(listOf(done, sibling), children(state.agents + done))
+        assertEquals(listOf(sibling), children(state.agents))
+    }
+
+    @Test fun `stopped parent leaves the last tier only for an active roster child outside it`() {
+        val stopped = root.copy(runtimeStatus = "stopped")
+        val other = agent("z")
+        val idle = child("idle")
+        val state = HolonUiState(agents = listOf(stopped, other))
+        fun first(child: AgentSummary) = state.copy(agents = state.agents + child).agentGroups().first().root
+        assertEquals(other, first(idle.copy(runtimeStatus = "stopped")))
+        assertEquals(stopped, first(idle))
     }
 
     @Test fun `only matching active children rank a group unless the root itself matches`() {
-        val worker = child("worker").copy(schedulingPosture = "active_turn")
+        val worker = child("worker").copy(
+            operatorAttentionKind = "waiting_for_operator",
+            operatorAttentionSince = "2026-09-20T13:00:00Z",
+        )
         val match = child("match-root")
         val other = agent("another-match-root")
         val state = HolonUiState(agents = listOf(root, worker, match, other))
