@@ -483,6 +483,8 @@ pub(crate) struct HostInner {
     startup_cold_publication_error: AtomicBool,
     #[cfg(any(test, feature = "http-test-support"))]
     parent_deletion_admission_hook: Mutex<Option<Arc<agent_deletion::ParentDeletionAdmissionHook>>>,
+    #[cfg(any(test, feature = "http-test-support"))]
+    detail_native_model_summary_fault: Mutex<Option<String>>,
     runtime_recovery_tx: mpsc::UnboundedSender<RuntimeRecoveryNotice>,
     runtime_recovery_rx: Mutex<Option<mpsc::UnboundedReceiver<RuntimeRecoveryNotice>>>,
     runtime_recovery_token: CancellationToken,

@@ -640,6 +640,24 @@ impl RuntimeHandle {
         resolve_acp_model_cache_key(&state.execution_driver, &config.acp, root, access)
     }
 
+    #[cfg(any(test, feature = "http-test-support"))]
+    pub fn set_acp_live_model_for_test(
+        &self,
+        current_model: Option<String>,
+        choices: Vec<AcpModelChoice>,
+    ) {
+        let mut live = self
+            .inner
+            .acp_model_live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *live = Some(LiveAcpModel {
+            current_model,
+            choices,
+            attempt: None,
+        });
+    }
+
     pub(crate) fn live_acp_model_view(
         &self,
         driver: &AgentExecutionDriver,

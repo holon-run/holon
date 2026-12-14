@@ -239,7 +239,7 @@ interface AgentListEntryDto {
   waiting_reason?: unknown;
   model?: AgentListModelDto;
   execution_driver?: {
-    kind: "native" | "acp";
+    kind: "native" | "acp" | (string & {});
     harness_profile?: string | null;
     role?: string | null;
   } | null;
@@ -3038,7 +3038,68 @@ function projectMemorySourceContent(response: MemorySourceContentDto): MemorySou
   };
 }
 
-function projectAgent(entry: AgentListEntryDto, state?: AgentStateDto, brief?: BriefRecordDto, workItemRecords?: WorkItemDto[]): AgentSummary {
+function normalizeDriver(
+  rawDriver: { kind: string; harness_profile?: string | null; role?: string | null } | null | undefined,
+  runtimeModel: AgentRuntimeModelDto | null | undefined,
+): AgentSummary["executionDriver"] {
+  if (rawDriver != null) {
+    const kind = typeof rawDriver.kind === "string" ? rawDriver.kind.trim() : "";
+    if (kind === "acp" || kind === "native") {
+      return {
+        kind,
+        harnessProfile: rawDriver.harness_profile ?? undefined,
+        role: rawDriver.role ?? undefined,
+      };
+    }
+    return { kind };
+  }
+  const runtimeKind = typeof runtimeModel?.kind === "string" ? runtimeModel.kind.trim() : "";
+  if (runtimeKind === "acp" || runtimeKind === "native") {
+    return { kind: runtimeKind };
+  }
+  if (runtimeKind) {
+    return { kind: runtimeKind };
+  }
+  return undefined;
+}
+
+function normalizedDriverProfile(driver: AgentSummary["executionDriver"]): string | undefined {
+  const profile = driver?.harnessProfile?.trim();
+  return profile ? profile : undefined;
+}
+
+function isSourceDriverCompatible(
+  sourceDriver: AgentSummary["executionDriver"],
+  effectiveDriver: AgentSummary["executionDriver"],
+): boolean {
+  if (!effectiveDriver) return !sourceDriver;
+  if (!sourceDriver) return true;
+  if (sourceDriver.kind !== effectiveDriver.kind) return false;
+  if (effectiveDriver.kind === "acp") {
+    const sourceProfile = normalizedDriverProfile(sourceDriver);
+    const effectiveProfile = normalizedDriverProfile(effectiveDriver);
+    if (sourceProfile && effectiveProfile && sourceProfile !== effectiveProfile) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function selectSourceModelGroup(
+  source: { runtime_model?: AgentRuntimeModelDto | null; model?: AgentListModelDto | null } | undefined,
+  driverKind: string | undefined,
+): AgentListModelDto | undefined {
+  if (!source) return undefined;
+  if (driverKind === "native") {
+    if (source.runtime_model?.kind === "native" && source.runtime_model.native != null) {
+      return source.runtime_model.native;
+    }
+    return source.model ?? undefined;
+  }
+  return source.model ?? undefined;
+}
+
+export function projectAgent(entry: AgentListEntryDto, state?: AgentStateDto, brief?: BriefRecordDto, workItemRecords?: WorkItemDto[]): AgentSummary {
   const id = entry.identity?.agent_id ?? state?.agent?.agent?.id ?? "unknown-agent";
   const status = state?.agent?.agent?.status ?? entry.status ?? "unknown";
   // Legacy display field: identity visibility/ownership enums left the public
@@ -3046,7 +3107,7 @@ function projectAgent(entry: AgentListEntryDto, state?: AgentStateDto, brief?: B
   const profile = "public";
   const name = entry.identity?.name ?? undefined;
   const canRename = entry.identity?.can_rename ?? undefined;
-  const incarnation = entry.identity?.incarnation ?? undefined;
+  const incarnation = entry.identity?.incarnation ?? state?.agent?.identity?.incarnation ?? undefined;
   const wsList = state?.workspace?.workspaces ?? [];
   const activeWs = wsList.find((w) => w.is_active);
   // Fallback to list entry's active_workspace_entry when state hasn't loaded yet.
@@ -3091,25 +3152,47 @@ function projectAgent(entry: AgentListEntryDto, state?: AgentStateDto, brief?: B
   const posture = state?.agent?.scheduling_posture?.posture ?? entry.scheduling_posture?.posture ?? "unknown";
   const postureReason = state?.agent?.scheduling_posture?.reason ?? entry.scheduling_posture?.reason ?? "posture unavailable";
   const focusSummary = currentWork?.objective ?? postureReason;
-  const model = state?.agent?.model?.active_model ?? state?.agent?.model?.effective_model ?? entry.model?.active_model ?? entry.model?.effective_model ?? "runtime default";
-  const modelSource = state?.agent?.model?.source ?? entry.model?.source;
-  const serviceTierModel = state?.agent?.model ?? entry.model;
-  const modelReasoningEffort = state?.agent?.model?.override_reasoning_effort ?? entry.model?.override_reasoning_effort ?? undefined;
-  const rawExecutionDriver = state?.agent?.execution_driver ?? entry.execution_driver ?? undefined;
-  const runtimeModel = state?.agent?.runtime_model ?? entry.runtime_model ?? undefined;
-  const executionDriver = rawExecutionDriver
-    ? {
-      kind: rawExecutionDriver.kind,
-      harnessProfile: rawExecutionDriver.harness_profile ?? undefined,
-      role: rawExecutionDriver.role ?? undefined,
-    }
-    : runtimeModel?.kind === "acp"
-      ? { kind: "acp" as const }
+  const stateAgentId = state?.agent?.identity?.agent_id ?? state?.agent?.agent?.id;
+  const stateIncarnation = state?.agent?.identity?.incarnation;
+  const entryAgentId = entry.identity?.agent_id;
+  const entryIncarnation = entry.identity?.incarnation;
+  const stateIdentityCompatible =
+    state != null
+    && (entryAgentId == null || stateAgentId == null || entryAgentId === stateAgentId)
+    && (entryIncarnation == null || stateIncarnation == null || entryIncarnation === stateIncarnation);
+  const stateSource = stateIdentityCompatible ? state?.agent : undefined;
+  const stateDriver = stateSource
+    ? normalizeDriver(stateSource.execution_driver, stateSource.runtime_model)
+    : undefined;
+  const entryDriver = normalizeDriver(entry.execution_driver, entry.runtime_model);
+  const executionDriver = stateDriver ?? entryDriver;
+  const stateModelCompatible = stateSource != null && isSourceDriverCompatible(stateDriver, executionDriver);
+  const entryModelCompatible = isSourceDriverCompatible(entryDriver, executionDriver);
+  const selectedModelGroup =
+    (stateModelCompatible ? selectSourceModelGroup(stateSource, executionDriver?.kind) : undefined)
+    ?? (entryModelCompatible ? selectSourceModelGroup(entry, executionDriver?.kind) : undefined);
+  const rawModel =
+    selectedModelGroup?.active_model?.trim()
+    || selectedModelGroup?.effective_model?.trim()
+    || undefined;
+  const model = rawModel ?? (executionDriver?.kind === "native" ? "runtime default" : "");
+  const modelSource = selectedModelGroup?.source;
+  const modelSelection = selectedModelGroup?.effective_model;
+  const runtimeDefaultModel = selectedModelGroup?.runtime_default_model;
+  const modelReasoningEffort = selectedModelGroup?.override_reasoning_effort ?? undefined;
+  const stateAcpModel = stateModelCompatible
+    ? (stateSource.runtime_model?.kind === "acp" ? stateSource.runtime_model.acp : undefined)
+      ?? stateSource.agent?.acp_model
+      ?? undefined
+    : undefined;
+  const entryAcpModel =
+    entryModelCompatible && entry.runtime_model?.kind === "acp"
+      ? entry.runtime_model.acp ?? undefined
       : undefined;
   const acpModel =
-    (runtimeModel?.kind === "acp" ? runtimeModel.acp : undefined)
-    ?? state?.agent?.agent?.acp_model
-    ?? undefined;
+    executionDriver?.kind === "acp"
+      ? stateAcpModel ?? entryAcpModel
+      : undefined;
   const lifecycle = stringifyLifecycle(state?.agent?.lifecycle ?? entry.lifecycle ?? status);
   const lifecycleHint = state?.agent?.lifecycle ?? (typeof entry.lifecycle === "object" ? entry.lifecycle : undefined);
   const currentRunId = state?.session?.current_run_id ?? entry.current_run_id ?? null;
@@ -3139,11 +3222,11 @@ function projectAgent(entry: AgentListEntryDto, state?: AgentStateDto, brief?: B
     attention: attentionLabel(pending, waitingCount),
     model,
     modelSource,
-    modelSelection: state?.agent?.model?.effective_model ?? entry.model?.effective_model,
-    runtimeDefaultModel: state?.agent?.model?.runtime_default_model ?? entry.model?.runtime_default_model,
-    modelReasoningEffort: modelReasoningEffort ?? undefined,
-    modelServiceTier: serviceTierModel?.effective_service_tier ?? undefined,
-    modelServiceTierOverride: serviceTierModel?.override_service_tier ?? undefined,
+    modelSelection,
+    runtimeDefaultModel,
+    modelReasoningEffort,
+    modelServiceTier: selectedModelGroup?.effective_service_tier ?? undefined,
+    modelServiceTierOverride: selectedModelGroup?.override_service_tier ?? undefined,
     executionDriver,
     acpModel,
     footer: `${lifecycle} · ${posture}`,

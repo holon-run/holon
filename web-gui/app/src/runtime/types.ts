@@ -422,10 +422,10 @@ export interface AgentSummary {
   modelReasoningEffort?: string;
   modelServiceTier?: string;
   modelServiceTierOverride?: string;
-  /** Configuration-level execution driver; omitted keeps Holon's native provider turn. */
+  /** Configuration-level execution driver; omitted means unknown on legacy payloads. */
   acpModel?: AcpModelView;
   executionDriver?: {
-    kind: "native" | "acp";
+    kind: "native" | "acp" | (string & {});
     harnessProfile?: string | null;
     role?: string | null;
   };

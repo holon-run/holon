@@ -13,21 +13,27 @@ export function formatAgentDriverDisplay(
   agent: Pick<AgentSummary, "executionDriver">,
   t: TFunction,
 ): string {
-  if (agent.executionDriver?.kind === "acp") {
-    const profile = agent.executionDriver.harnessProfile?.trim();
+  const kind = agent.executionDriver?.kind;
+  if (kind === "native") {
+    return t("agent.driverNative");
+  }
+  if (kind === "acp") {
+    const profile = agent.executionDriver?.harnessProfile?.trim();
     return profile
       ? t("agent.driverAcpWithProfile", { profile })
       : t("agent.driverAcp");
   }
-  return t("agent.driverNative");
+  return t("agent.driverUnknown");
 }
 
 export function formatAgentModelDisplay(
   agent: AgentRuntimeDisplayInput,
   t: TFunction,
 ): string {
-  if (agent.executionDriver?.kind !== "acp") {
-    return compactModelRouteDisplay(agent.model);
+  const kind = agent.executionDriver?.kind;
+  if (kind !== "acp") {
+    const model = agent.model?.trim();
+    return model ? compactModelRouteDisplay(model) : t("agent.modelUnknown");
   }
 
   const acp = agent.acpModel;

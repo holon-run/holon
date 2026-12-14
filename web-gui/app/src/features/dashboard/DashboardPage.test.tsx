@@ -347,4 +347,52 @@ describe("Dashboard agent status", () => {
     expect(markup).toContain("Harness default");
     expect(markup).toContain("openai/gpt-5.4");
   });
+
+  it("matches Overview model display for legacy and unknown driver agents on dashboard cards", () => {
+    const legacyWithModel: AgentSummary = {
+      id: "legacy-with-model",
+      badge: "L",
+      profile: "public",
+      lifecycle: "accepts_external_messages",
+      posture: "idle",
+      focusSummary: "Ready",
+      workspace: "holon",
+      attention: "none",
+      model: "openai@default/gpt-5.4",
+      executionDriver: undefined,
+      acpModel: undefined,
+      footer: "idle",
+      subtitle: "",
+      lastBrief: "",
+      lastTurnTime: "",
+      postureReason: "ready",
+      pending: 0,
+      activeTaskCount: 0,
+      waitingCount: 0,
+    };
+    const unknownWithoutModel: AgentSummary = {
+      ...legacyWithModel,
+      id: "unknown-without-model",
+      executionDriver: { kind: "future_driver" },
+      model: "",
+      acpModel: { source: "agent", current_model: "gemini-2.5-pro", choices: [] },
+    };
+
+    const markup = renderToStaticMarkup(
+      <DashboardPage
+        agents={[legacyWithModel, unknownWithoutModel]}
+        metrics={[]}
+        connection={{ mode: "local", source: "http", summary: "" }}
+        discovery={{ mode: "authoritative", freshness: "fresh", retryAttempt: 0 }}
+        loading={false}
+        onRefresh={() => {}}
+        onOpenAgent={() => {}}
+      />,
+    );
+
+    expect(markup).toContain("openai/gpt-5.4");
+    expect(markup).toContain("Unknown");
+    expect(markup).not.toContain("future_driver");
+    expect(markup).not.toContain("gemini-2.5-pro");
+  });
 });
