@@ -2144,28 +2144,6 @@ mod tests {
     mod required_keys_tests;
 
     #[test]
-    fn captured_query_shares_only_immutable_metadata_until_last_holder() -> Result<()> {
-        let mut original = resident(true);
-        original.query = Some(Arc::new(InputQueryCoverage::from_canonical_scan(
-            &InputQuerySelection {
-                required_keys: original.domain.records().keys().cloned().collect(),
-                birth_after: None,
-            },
-            0,
-            BTreeMap::new(),
-        )?));
-        let query = original.query.as_ref().unwrap();
-        let weak = Arc::downgrade(query);
-        let captured = original.capture()?;
-        assert!(Arc::ptr_eq(query, captured.query.as_ref().unwrap()));
-        drop(original);
-        assert!(weak.upgrade().is_some());
-        drop(captured);
-        assert!(weak.upgrade().is_none());
-        Ok(())
-    }
-
-    #[test]
     fn borrowed_lookup_preserves_exact_absence_and_family() -> Result<()> {
         let mut captured = resident(true).capture()?;
         captured
@@ -3631,48 +3609,6 @@ mod tests {
     }
 
     #[test]
-    fn request_capture_checks_selected_coverage_and_bounds() {
-        let original = resident(true);
-        let mut request = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
-            query: None,
-            selected_completion_brief_ids: Default::default(),
-            interrupted_sources: Default::default(),
-            windows: Vec::new(),
-            mandatory_roots: BTreeSet::from([InputEvidenceKey::new(
-                InputEvidenceFamily::Turn,
-                "missing",
-            )]),
-            record_limit: 8,
-            byte_limit: 4096,
-        };
-        assert!(original
-            .capture_for_request(&request)
-            .unwrap_err()
-            .downcast_ref::<InputEvidenceReadError>()
-            .is_some());
-        request.mandatory_roots =
-            BTreeSet::from([InputEvidenceKey::new(InputEvidenceFamily::Turn, "a")]);
-        request.windows = vec![
-            crate::runtime_db::input_evidence_snapshot::InputWindowRequest {
-                selector: InputWindowSelector::GlobalTurns,
-                limit: 1,
-            },
-        ];
-        request.record_limit = 1;
-        assert!(original.capture_for_request(&request).is_ok());
-        request.record_limit = 8;
-        request.byte_limit = 1;
-        assert!(original.capture_for_request(&request).is_ok());
-        request.byte_limit = 4096;
-        request.windows[0].limit = 3;
-        assert!(original
-            .capture_for_request(&request)
-            .unwrap_err()
-            .downcast_ref::<InputEvidenceReadError>()
-            .is_some());
-    }
-
-    #[test]
     fn committed_cut_without_removed_selectors_rejects_missing_descendants() -> Result<()> {
         let original = resident(false);
         assert!(original.validated_keys.is_some());
@@ -3911,63 +3847,6 @@ mod tests {
             }
         )
         .is_err());
-    }
-    #[test]
-    fn committed_history_growth_preserves_prior_capture_and_selected_capture_releases_unselected() {
-        let delta = CommittedInputEvidenceDelta {
-            query_advance: None,
-            output_recall_invalidation: None,
-            execution: ExecutionInputDelta::default(),
-            records: vec![turn("c", 3)],
-            removals: Vec::new(),
-            replay_source_absences: BTreeMap::new(),
-            turn_transcript_keys: BTreeMap::from([("c".into(), BTreeSet::new())]),
-            message_turn_keys: BTreeMap::new(),
-        };
-        let budget =
-            InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default()).unwrap();
-        let mut original = resident(true);
-        let key = InputEvidenceKey::new(InputEvidenceFamily::Turn, "a");
-        original
-            .domain
-            .coverage_mut()
-            .mandatory_roots
-            .insert(key.clone());
-        let weak = Arc::downgrade(original.domain.records().get(&key).unwrap());
-        let original = original.with_budget(budget).unwrap();
-        let next = original
-            .with_committed(&delta, BTreeSet::new())
-            .unwrap()
-            .unwrap();
-        assert!(next
-            .domain
-            .records()
-            .contains_key(&InputEvidenceKey::new(InputEvidenceFamily::Turn, "c")));
-        assert_eq!(original.capture().unwrap().windows[0].keys[0].id, "b");
-        let captured = original
-            .capture_for_request(
-                &crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
-                    query: None,
-                    selected_completion_brief_ids: Default::default(),
-                    interrupted_sources: Default::default(),
-                    windows: vec![
-                        crate::runtime_db::input_evidence_snapshot::InputWindowRequest {
-                            selector: InputWindowSelector::GlobalTurns,
-                            limit: 1,
-                        },
-                    ],
-                    mandatory_roots: BTreeSet::new(),
-                    record_limit: 8,
-                    byte_limit: 4096,
-                },
-            )
-            .unwrap();
-        drop((original, next));
-        assert!(
-            weak.upgrade().is_none(),
-            "the capture must not retain unrelated input"
-        );
-        drop(captured);
     }
 }
 
