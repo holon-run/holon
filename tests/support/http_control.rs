@@ -8319,32 +8319,15 @@ async fn offline_daemon_sample(isolated: &str, has_peer: bool) -> Result<()> {
                 default_warning == (isolated == "default"),
                 "unexpected default agent warning"
             );
-            // The shutdown route drains the whole host before writing the
-            // receipt, so this one request needs a drain-sized deadline; the
-            // shared 3s client deadline aborts the connection on a loaded
-            // runner, cancelling the in-flight drain (#5345). A daemon that
-            // stops responding still trips this deadline, and the child-exit
-            // assertion below still bounds the shutdown.
-            let response = client
-                .post(format!("http://{address}/api/control/runtime/shutdown"))
-                .bearer_auth(TOKEN)
-                .timeout(Duration::from_secs(8))
-                .send()
-                .await
-                .with_context(|| format!("shutdown request did not complete (boot {boot})"))?;
-            let receipt_status = response.status();
-            let receipt: Value = response.json().await?;
-            ensure!(
-                receipt_status.is_success(),
-                "shutdown receipt status {receipt_status}: {receipt}"
-            );
-            ensure!(
-                receipt["ok"] == true && receipt["shutdown_requested"] == true,
-                "incomplete shutdown receipt: {receipt}"
-            );
-            ensure!(tokio::time::timeout(Duration::from_secs(10), child.wait())
-                .await??
-                .success());
+            shutdown_offline_fixture_daemon(
+                &client,
+                &address,
+                TOKEN,
+                boot,
+                &mut child,
+                OFFLINE_FIXTURE_SHUTDOWN_EXIT_TIMEOUT,
+            )
+            .await?;
             Ok::<(), anyhow::Error>(())
         }
         .await;
@@ -8358,5 +8341,461 @@ async fn offline_daemon_sample(isolated: &str, has_peer: bool) -> Result<()> {
             )
         })?;
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+const OFFLINE_FIXTURE_SHUTDOWN_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Send one shutdown request using the caller's client deadline (no retry, no
+/// sleep), verify the complete HTTP 2xx JSON receipt (`ok=true` and
+/// `shutdown_requested=true`), and then independently wait for the daemon
+/// child to exit with status 0 within `exit_timeout`.
+///
+/// The response body is read before checking the HTTP status so failure
+/// diagnostics distinguish four stages: incomplete request/body, HTTP status
+/// error, malformed or negative receipt, and child exit failure (timeout or
+/// non-zero exit). Killing a timed-out child is cleanup only and never turns a
+/// timeout into success.
+#[cfg(unix)]
+async fn shutdown_offline_fixture_daemon(
+    client: &Client,
+    address: &str,
+    token: &str,
+    boot: &str,
+    child: &mut tokio::process::Child,
+    exit_timeout: Duration,
+) -> Result<()> {
+    use anyhow::{ensure, Context as _};
+    use serde_json::Value;
+
+    let response = client
+        .post(format!("http://{address}/api/control/runtime/shutdown"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .with_context(|| format!("shutdown request did not complete (boot {boot})"))?;
+    let receipt_status = response.status();
+    let receipt_body = response.text().await.with_context(|| {
+        format!("shutdown response body did not complete (boot {boot}, status {receipt_status})")
+    })?;
+    ensure!(
+        receipt_status.is_success(),
+        "shutdown receipt status error (boot {boot}): {receipt_status}: {receipt_body}"
+    );
+    let receipt: Value = serde_json::from_str(&receipt_body)
+        .with_context(|| format!("shutdown receipt JSON invalid (boot {boot}): {receipt_body}"))?;
+    ensure!(
+        receipt["ok"] == true && receipt["shutdown_requested"] == true,
+        "shutdown receipt incomplete or negative (boot {boot}): {receipt}"
+    );
+    let exit_status = match tokio::time::timeout(exit_timeout, child.wait()).await {
+        Ok(waited) => waited
+            .with_context(|| format!("waiting for shutdown child exit failed (boot {boot})"))?,
+        Err(_) => {
+            let _ = child.kill().await;
+            anyhow::bail!(
+                "shutdown child exit timed out after {:?} (boot {boot})",
+                exit_timeout
+            );
+        }
+    };
+    ensure!(
+        exit_status.success(),
+        "shutdown child exited with non-zero status (boot {boot}): {exit_status}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn spawn_exited_stub_child(exit_code: i32) -> Result<tokio::process::Child> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt as _;
+
+    let mut child = tokio::process::Command::new("/bin/sh")
+        .args(["-c", &format!("exit {exit_code}")])
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // Draining piped stdout to EOF guarantees the process has finished and
+    // closed its descriptor without reaping `child` before the helper runs.
+    let mut stdout = child.stdout.take().expect("piped stub child stdout");
+    let mut sink = Vec::new();
+    stdout.read_to_end(&mut sink).await?;
+    Ok(child)
+}
+
+#[cfg(unix)]
+fn spawn_hanging_stub_child() -> Result<tokio::process::Child> {
+    use std::process::Stdio;
+
+    Ok(tokio::process::Command::new("/bin/sh")
+        .args(["-c", "exec sleep 30"])
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?)
+}
+
+#[cfg(unix)]
+async fn start_shutdown_stub_server(
+    status: axum::http::StatusCode,
+    body: &'static str,
+    expected_token: &'static str,
+) -> Result<(
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+)> {
+    use axum::{http::HeaderMap, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let route_hits = hits.clone();
+    let app = Router::new().route(
+        "/api/control/runtime/shutdown",
+        post(move |headers: HeaderMap| {
+            let route_hits = route_hits.clone();
+            async move {
+                route_hits.fetch_add(1, Ordering::SeqCst);
+                let expected = format!("Bearer {expected_token}");
+                let auth = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok());
+                assert_eq!(auth, Some(expected.as_str()));
+                (status, body)
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?.to_string();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("shutdown stub server");
+    });
+    Ok((address, hits, server))
+}
+
+#[cfg(unix)]
+pub async fn offline_daemon_shutdown_rejects_no_response_even_when_child_exits_zero() -> Result<()>
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    const TOKEN: &str = "fixture-control-token";
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(200))
+        .build()?;
+
+    // Subcase 1: connection closed with no response while child already exited 0.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?.to_string();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = hits.clone();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 256];
+                let _ = stream.read(&mut buf).await;
+                drop(stream);
+            }
+        });
+        let mut child = spawn_exited_stub_child(0).await?;
+        let err = shutdown_offline_fixture_daemon(
+            &client,
+            &address,
+            TOKEN,
+            "one",
+            &mut child,
+            Duration::from_secs(1),
+        )
+        .await
+        .expect_err("EOF without shutdown response must fail even if child exited 0");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("shutdown request did not complete (boot one)"),
+            "expected incomplete-request error, got: {message}"
+        );
+        assert!(child.wait().await?.success());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    // Subcase 2: stalled connection times out past client deadline while child already exited 0.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?.to_string();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = hits.clone();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let _ = release_rx.await;
+            }
+        });
+        let mut child = spawn_exited_stub_child(0).await?;
+        let err = shutdown_offline_fixture_daemon(
+            &client,
+            &address,
+            TOKEN,
+            "two",
+            &mut child,
+            Duration::from_secs(1),
+        )
+        .await
+        .expect_err("timed-out shutdown request must fail even if child exited 0");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("shutdown request did not complete (boot two)")
+                && message.to_ascii_lowercase().contains("timed out"),
+            "expected request-timeout error, got: {message}"
+        );
+        assert!(child.wait().await?.success());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let _ = release_tx.send(());
+        server.abort();
+    }
+
+    // Subcase 3: headers sent, body truncated mid-stream while child already exited 0.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?.to_string();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = hits.clone();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n{\"ok\":true")
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let mut child = spawn_exited_stub_child(0).await?;
+        let err = shutdown_offline_fixture_daemon(
+            &client,
+            &address,
+            TOKEN,
+            "two",
+            &mut child,
+            Duration::from_secs(1),
+        )
+        .await
+        .expect_err("truncated response body must fail even if child exited 0");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("shutdown response body did not complete (boot two"),
+            "expected incomplete-body error, got: {message}"
+        );
+        assert!(child.wait().await?.success());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+pub async fn offline_daemon_shutdown_rejects_error_http_status() -> Result<()> {
+    use axum::http::StatusCode;
+    use std::sync::atomic::Ordering;
+
+    const TOKEN: &str = "fixture-control-token";
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+
+    for (case, status, body) in [
+        (
+            "json-error-body",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"ok":false,"error":"shutdown failed"}"#,
+        ),
+        (
+            "json-positive-body-on-500",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"ok":true,"shutdown_requested":true}"#,
+        ),
+        (
+            "plain-text-500",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal server error",
+        ),
+    ] {
+        let (address, hits, server) = start_shutdown_stub_server(status, body, TOKEN).await?;
+        let mut child = spawn_exited_stub_child(0).await?;
+        let err = shutdown_offline_fixture_daemon(
+            &client,
+            &address,
+            TOKEN,
+            "one",
+            &mut child,
+            Duration::from_secs(1),
+        )
+        .await
+        .expect_err(&format!("{case}: non-2xx shutdown status must fail"));
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("shutdown receipt status error (boot one): 500")
+                && message.contains(body)
+                && !message.contains("JSON invalid"),
+            "{case}: expected status error carrying raw body, got: {message}"
+        );
+        assert!(child.wait().await?.success());
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "{case}");
+        server.abort();
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+pub async fn offline_daemon_shutdown_rejects_malformed_or_negative_receipt() -> Result<()> {
+    use axum::http::StatusCode;
+    use std::sync::atomic::Ordering;
+
+    const TOKEN: &str = "fixture-control-token";
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+
+    for (case, body, expected_stage) in [
+        (
+            "truncated-json",
+            "{truncated",
+            "shutdown receipt JSON invalid",
+        ),
+        ("empty-body", "", "shutdown receipt JSON invalid"),
+        (
+            "ok-false",
+            r#"{"ok":false,"shutdown_requested":true}"#,
+            "shutdown receipt incomplete or negative",
+        ),
+        (
+            "missing-shutdown-requested",
+            r#"{"ok":true}"#,
+            "shutdown receipt incomplete or negative",
+        ),
+        (
+            "shutdown-requested-false",
+            r#"{"ok":true,"shutdown_requested":false}"#,
+            "shutdown receipt incomplete or negative",
+        ),
+        (
+            "missing-ok",
+            r#"{"shutdown_requested":true}"#,
+            "shutdown receipt incomplete or negative",
+        ),
+    ] {
+        let (address, hits, server) =
+            start_shutdown_stub_server(StatusCode::OK, body, TOKEN).await?;
+        let mut child = spawn_exited_stub_child(0).await?;
+        let err = shutdown_offline_fixture_daemon(
+            &client,
+            &address,
+            TOKEN,
+            "two",
+            &mut child,
+            Duration::from_secs(1),
+        )
+        .await
+        .expect_err(&format!("{case}: bad shutdown receipt must fail"));
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(expected_stage),
+            "{case}: expected {expected_stage:?}, got: {message}"
+        );
+        assert!(child.wait().await?.success());
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "{case}");
+        server.abort();
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+pub async fn offline_daemon_shutdown_rejects_child_exit_timeout_and_nonzero_exit() -> Result<()> {
+    use axum::http::StatusCode;
+    use std::sync::atomic::Ordering;
+
+    const TOKEN: &str = "fixture-control-token";
+    const VALID_RECEIPT: &str = r#"{"ok":true,"shutdown_requested":true}"#;
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+
+    // Subcase 1: valid receipt followed by non-zero child exit fails immediately
+    // without waiting for the 10s exit deadline.
+    {
+        let (address, hits, server) =
+            start_shutdown_stub_server(StatusCode::OK, VALID_RECEIPT, TOKEN).await?;
+        let mut child = spawn_exited_stub_child(7).await?;
+        let started = Instant::now();
+        let err = shutdown_offline_fixture_daemon(
+            &client,
+            &address,
+            TOKEN,
+            "one",
+            &mut child,
+            OFFLINE_FIXTURE_SHUTDOWN_EXIT_TIMEOUT,
+        )
+        .await
+        .expect_err("non-zero child exit after shutdown receipt must fail");
+        let elapsed = started.elapsed();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("shutdown child exited with non-zero status (boot one)")
+                && message.contains('7'),
+            "expected non-zero exit error, got: {message}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "non-zero exit should fail immediately rather than waiting for 10s timeout (took {elapsed:?})"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    // Subcase 2: valid receipt followed by child hanging past exit timeout fails;
+    // the post-timeout kill cleans up the child without masking the failure.
+    {
+        let (address, hits, server) =
+            start_shutdown_stub_server(StatusCode::OK, VALID_RECEIPT, TOKEN).await?;
+        let mut child = spawn_hanging_stub_child()?;
+        let err = shutdown_offline_fixture_daemon(
+            &client,
+            &address,
+            TOKEN,
+            "two",
+            &mut child,
+            Duration::from_millis(200),
+        )
+        .await
+        .expect_err("hanging child past shutdown exit timeout must fail");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("shutdown child exit timed out"),
+            "expected child-exit-timeout error, got: {message}"
+        );
+        assert!(
+            child.try_wait()?.is_some(),
+            "timed-out child should have been killed and reaped for cleanup"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
     Ok(())
 }
