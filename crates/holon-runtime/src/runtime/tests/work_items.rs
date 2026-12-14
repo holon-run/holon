@@ -7972,12 +7972,13 @@ fn closure_cases() -> Vec<ClosureCase> {
             case: "ignores_other_agent_timers",
             scenario: ClosureScenario::IgnoresOtherAgentTimers,
             // Another agent's active timer must neither block this agent's
-            // closure nor leak into its timer evidence.
+            // closure nor leak into its timer evidence, while the owning
+            // agent still observes it as its own wake source.
             outcome: ClosureOutcome::Completed,
             waiting_reason: None,
             signal: None,
             required_evidence: &[],
-            forbidden_evidence: &["active_timers=1", "active_timers=0"],
+            forbidden_evidence: &["active_timers=1", "active_timers=2"],
         },
     ]
 }
@@ -7999,6 +8000,7 @@ async fn current_closure_decisions_cover_runnable_and_scoped_evidence() {
         .unwrap();
 
         // Each `case=` row builds only the state its combination needs.
+        let mut foreign_runtime: Option<RuntimeHandle> = None;
         let expected_work_item_id: Option<String> = match case.scenario {
             ClosureScenario::ContinuableCurrent => {
                 let active = runtime
@@ -8078,64 +8080,83 @@ async fn current_closure_decisions_cover_runnable_and_scoped_evidence() {
                 Some(queued.id.clone())
             }
             ClosureScenario::IgnoresOtherAgentTimers => {
-                // Timer scope is a projection concern, so build the decision
-                // through the same `SchedulerProjection` path with a storage
-                // that holds another agent's active timer. A scoped read must
-                // ignore it; only this agent's own active timers may count.
-                let now = Utc::now();
-                let storage = runtime.storage();
-                storage
-                    .append_timer(&TimerRecord {
-                        id: "other-timer".into(),
-                        agent_id: "other".into(),
-                        created_at: now,
-                        duration_ms: 1000,
-                        interval_ms: None,
-                        repeat: false,
-                        status: TimerStatus::Active,
-                        content: holon_domain::TimerContent::default(),
-                        next_fire_at: Some(now),
-                        last_fired_at: None,
-                        fire_count: 0,
-                        paused_remaining_ms: None,
-                        schedule_generation: 0,
-                        calendar: None,
-                    })
+                // A second runtime on the same root publishes one live timer
+                // under its own agent scope. Its own closure must see it, so
+                // the shared storage really carries a live Timer row; this
+                // agent's scoped reads and closure must stay clean. Note the
+                // scoped live coverage holds no foreign key for this agent,
+                // so this case guards the scoped read path end to end rather
+                // than a raw-row filter.
+                let other = RuntimeHandle::new(
+                    "other agent with an active timer",
+                    dir.path().to_path_buf(),
+                    workspace.path().to_path_buf(),
+                    "http://127.0.0.1:7878".into(),
+                    Arc::new(StubProvider::new("other idle")),
+                    "other agent with an active timer".into(),
+                    context_config(),
+                )
+                .unwrap();
+                other
+                    .schedule_timer(3_600_000, None, Some("other agent wake".into()))
+                    .await
                     .unwrap();
-                let state = AgentState::new("default");
-                let projection =
-                    SchedulerProjection::from_state_with_queue_len_at(&storage, &state, 0, now)
-                        .unwrap();
-                assert_eq!(
-                    projection.active_timers, 0,
-                    "case=ignores_other_agent_timers: the scoped projection must count only this agent's timers"
-                );
-                let closure =
-                    RuntimeHandle::closure_decision_from_projection(&state, &projection, None)
-                        .unwrap();
-                assert_eq!(
-                    closure.outcome, case.outcome,
-                    "case={}: unexpected closure outcome",
-                    case.case
-                );
-                assert_eq!(
-                    closure.waiting_reason, case.waiting_reason,
-                    "case={}: unexpected waiting reason",
-                    case.case
-                );
-                assert!(closure.work_signal.is_none());
-                for forbidden in case.forbidden_evidence {
-                    assert!(
-                        !closure.evidence.iter().any(|item| item == forbidden),
-                        "case={}: unexpected evidence `{forbidden}` in {:?}",
-                        case.case,
-                        closure.evidence
-                    );
-                }
-                continue;
+                other.agent_state().await.unwrap();
+                foreign_runtime = Some(other);
+                None
             }
         };
 
+        if matches!(case.scenario, ClosureScenario::IgnoresOtherAgentTimers) {
+            // The other agent's scope owns the live timer this case proves
+            // invisible; this agent's scope never sees it.
+            let other = foreign_runtime
+                .as_ref()
+                .expect("case=ignores_other_agent_timers: the other agent runtime is built above");
+            let other_closure = other.current_closure_decision().await.unwrap();
+            assert_eq!(
+                other_closure.outcome,
+                ClosureOutcome::Waiting,
+                "case={}: the owning agent must wait on its own timer",
+                case.case
+            );
+            assert_eq!(
+                other_closure.waiting_reason,
+                Some(WaitingReason::AwaitingTimer),
+                "case={}: the owning agent must report its timer as the reason",
+                case.case
+            );
+            assert!(
+                other_closure
+                    .evidence
+                    .iter()
+                    .any(|item| item == "active_timers=1"),
+                "case={}: the owning agent must count exactly its one timer in {:?}",
+                case.case,
+                other_closure.evidence
+            );
+            let decision = runtime.current_closure_decision().await.unwrap();
+            assert_eq!(
+                decision.outcome, case.outcome,
+                "case={}: unexpected closure outcome",
+                case.case
+            );
+            assert_eq!(
+                decision.waiting_reason, case.waiting_reason,
+                "case={}: unexpected waiting reason",
+                case.case
+            );
+            assert!(decision.work_signal.is_none());
+            for forbidden in case.forbidden_evidence {
+                assert!(
+                    !decision.evidence.iter().any(|item| item == forbidden),
+                    "case={}: unexpected evidence `{forbidden}` in {:?}",
+                    case.case,
+                    decision.evidence
+                );
+            }
+            continue;
+        }
         let closure = runtime.current_closure_decision().await.unwrap();
         assert_eq!(
             closure.outcome, case.outcome,
