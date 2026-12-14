@@ -1829,6 +1829,38 @@ pub(crate) fn validate_parent_cleanup_tx(
             ) || identity.status == AgentRegistryStatus::Deleted)
     });
     if !is_current_supervisor {
+        // When the same parent previously completed parent_cleanup for an earlier
+        // incarnation of this agent_id and replays a strictly older incarnation after
+        // same-id recreation, report `agent_cleanup_stale_incarnation` without leaking
+        // the new incarnation number or current identity/relationship details.
+        let requested_by = format!("agent:{parent_agent_id}");
+        let replaying_prior_completed_parent_cleanup = expected_incarnation < identity.incarnation
+            && tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM agent_deletion_jobs
+                    WHERE agent_id = ?1
+                      AND status = 'completed'
+                      AND json_extract(payload_json, '$.mode') = 'parent_cleanup'
+                      AND json_extract(payload_json, '$.requested_by') = ?2
+                )",
+                params![agent_id, requested_by],
+                |row| row.get::<_, bool>(0),
+            )?;
+        if replaying_prior_completed_parent_cleanup {
+            return Err(crate::tool::ToolError::new(
+                "agent_cleanup_stale_incarnation",
+                "agent_cleanup_stale_incarnation: requested incarnation is no longer current",
+            )
+            .with_domain(crate::runtime_error::RuntimeErrorDomain::Conflict)
+            .with_details(serde_json::json!({
+                "category": "authorization_denied",
+                "unmet_conditions": ["stale_target_incarnation"],
+            }))
+            .with_recovery_hint(
+                "do not retry with the stale incarnation; contact an authorized operator if inspection is needed",
+            )
+            .into());
+        }
         return Err(generic_unauthorized());
     }
 

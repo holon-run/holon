@@ -2218,6 +2218,63 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
         ok_res.envelope.result.as_ref().unwrap()["deletion"]["agent_id"],
         child_id
     );
+    // Complete deletion + recreate same agent_id as an independent incarnation 2:
+    // - Prior parent replaying stale incarnation 1 gets agent_cleanup_stale_incarnation
+    //   without leaking current_incarnation.
+    // - Prior parent targeting new incarnation 2 gets generic unauthorized denial.
+    // - Unrelated peer targeting incarnation 1 still gets generic unauthorized denial.
+    let job: AgentDeletionJob =
+        serde_json::from_value(ok_res.envelope.result.as_ref().unwrap()["deletion"].clone())?;
+    host.execute_deletion_job(job).await?;
+    host.create_public_named_agent(&child_id, None, None, None)
+        .await?;
+    let stale_after_recreate_err = delete_agent::execute(
+        &parent,
+        &serde_json::json!({ "agent_id": child_id, "incarnation": 1 }),
+    )
+    .await
+    .expect_err("stale replay after same-id recreation must reject");
+    let stale_after_recreate_tool_err = tool_error_from_anyhow(&stale_after_recreate_err);
+    assert_eq!(
+        stale_after_recreate_tool_err.kind,
+        "agent_cleanup_stale_incarnation"
+    );
+    assert!(
+        stale_after_recreate_tool_err
+            .details
+            .as_ref()
+            .unwrap()
+            .get("current_incarnation")
+            .is_none(),
+        "stale replay after recreation must not leak the new incarnation number"
+    );
+    let new_inc_err = delete_agent::execute(
+        &parent,
+        &serde_json::json!({ "agent_id": child_id, "incarnation": 2 }),
+    )
+    .await
+    .expect_err("prior parent has no authority over recreated independent identity");
+    let new_inc_tool_err = tool_error_from_anyhow(&new_inc_err);
+    assert_eq!(new_inc_tool_err.kind, "agent_cleanup_parent_not_authorized");
+    assert_eq!(
+        new_inc_tool_err.details,
+        Some(serde_json::json!({ "category": "authorization_denied" }))
+    );
+    let peer_stale_err = delete_agent::execute(
+        &peer,
+        &serde_json::json!({ "agent_id": child_id, "incarnation": 1 }),
+    )
+    .await
+    .expect_err("unrelated peer must still get generic denial on recreated agent");
+    let peer_stale_tool_err = tool_error_from_anyhow(&peer_stale_err);
+    assert_eq!(
+        peer_stale_tool_err.kind,
+        "agent_cleanup_parent_not_authorized"
+    );
+    assert_eq!(
+        peer_stale_tool_err.details,
+        Some(serde_json::json!({ "category": "authorization_denied" }))
+    );
 
     // Case 9: Missing AgentCreation capability on supervising parent -> capability denied.
     let (_cap_task, cap_child) =
