@@ -10,7 +10,8 @@
 # Commands:
 #   discover                       Print the Railway project/environment/service
 #                                  that serves DEMO_DOMAIN as JSON.
-#   upgrade --image <ref>          Point the demo service at <ref> and redeploy,
+#   upgrade --image <ref>          Point the demo service at <ref> (a published
+#                                  GHCR tag, which carries no leading v) and redeploy,
 #                                  then wait for the new deployment to succeed
 #                                  (bound to the new deployment id).
 #   verify [--expect-version <v>]  Public health + control status + agent
@@ -158,6 +159,9 @@ upgrade() { # <image>
   case "$image" in
     ''|*[!A-Za-z0-9._:/@-]*) die "invalid image reference: ${image}" ;;
   esac
+  case "$image" in
+    *:v[0-9]*) die "image tags carry no leading v (only GitHub release tags do): ${image/:v/:}" ;;
+  esac
   target="$(discover)"
   env_id="$(jq -r '.environmentId' <<<"$target")"
   service_id="$(jq -r '.serviceId' <<<"$target")"
@@ -266,7 +270,7 @@ case "$SCENARIO" in
     # explicitly, or derive it from a version-bearing image tag.
     if [ -z "$EXPECT" ]; then
       case "$IMAGE" in
-        *:v?*-beta.*) EXPECT="${IMAGE##*:}"; EXPECT="${EXPECT#v}" ;;
+        *:v[0-9]*-beta.*|*:[0-9]*-beta.*) EXPECT="${IMAGE##*:}"; EXPECT="${EXPECT#v}" ;;
         *) die "run requires the candidate beta version: pass --expect-version <vX.Y.Z-beta.date> or --image <registry>:<name>:<version-tag>" ;;
       esac
     fi
