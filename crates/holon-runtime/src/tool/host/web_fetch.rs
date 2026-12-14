@@ -85,9 +85,16 @@ mod tests {
             ContextConfig::default(),
         )
         .unwrap();
-        let mut config =
-            crate::config::AppConfig::load_with_home(Some(dir.path().to_path_buf())).unwrap();
+        let mut config = crate::config::AppConfig::load_with_home_for_config_inspection(Some(
+            dir.path().to_path_buf(),
+        ))
+        .unwrap();
         config.user_home_dir = None;
+        config
+            .providers
+            .get_mut(&crate::config::ProviderId::openai())
+            .unwrap()
+            .credential = Some("fixture-only-key".into());
         config.web_config.fetch.enabled = true;
         config.web_config.fetch.allowed_hosts = vec![allowed_host];
         config.web_config.fetch.max_response_bytes = max_response_bytes;
