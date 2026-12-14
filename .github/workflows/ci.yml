@@ -150,6 +150,9 @@ jobs:
       rust_sweep: ${{ steps.cadence.outputs.rust_sweep }}
       docker: ${{ steps.filter.outputs.docker }}
       rust: ${{ steps.filter.outputs.rust }}
+      strict_targets: ${{ steps.rust-selection.outputs.strict_targets }}
+      check_onnx: ${{ steps.rust-selection.outputs.check_onnx }}
+      check_recovery: ${{ steps.rust-selection.outputs.check_recovery }}
       root_rust: ${{ steps.rust-selection.outputs.root || steps.filter.outputs.rust }}
       rust_crates: ${{ steps.rust-selection.outputs.crates }}
       crate_tests_only: ${{ steps.rust-selection.outputs.crate_tests_only }}
@@ -1067,7 +1070,12 @@ jobs:
           if [[ "$CI_CLI_ONLY" == true ]]; then
             cargo clippy --locked --lib --bins
           else
-            make lint
+            set -eo pipefail
+            export CARGO_TARGET_DIR="$PWD/target" HOLON_LIB_TEST_SHARD=all
+            for manifest in Cargo.toml crates/holon-runtime/Cargo.toml; do
+              cargo clippy --locked --manifest-path "$manifest" --all-targets --message-format=json |
+                python3 scripts/ci_rust_selection.py check-diagnostics
+            done
           fi
         env:
           RUSTFLAGS: ""
@@ -1153,10 +1161,10 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-      # No CI job runs the default complete test crate; keep that selector
-      # warning-free. See docs/implementation-decisions/lib-test-compile-shards.md.
+      # Ordinary PRs check both complete target sets in Rust lint. Keep a
+      # separate rustc pass for shared build inputs, explicit Full and daily CI.
       - name: Check complete test crate with warnings denied
-        if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || (needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.cli_only != 'true'))
+        if: needs.changes.outputs.full_sweep == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.strict_targets == 'true')
         run: |
           cargo check --locked --all-targets
           cargo check --locked --manifest-path crates/holon-runtime/Cargo.toml --target-dir target --all-targets
@@ -1166,11 +1174,11 @@ jobs:
       # Release binaries build with --features local-onnx (see release.yml);
       # keep the feature-gated path compiling on CI.
       - name: Check with local-onnx feature
-        if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true')
+        if: needs.changes.outputs.full_sweep == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.check_onnx == 'true')
         run: cargo check --locked --features local-onnx
 
       - name: Check controlled recovery acceptance feature
-        if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true')
+        if: needs.changes.outputs.full_sweep == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && (needs.changes.outputs.check_recovery == 'true' || contains(github.event.pull_request.labels.*.name, 'recovery-acceptance')))
         run: cargo check --locked --features recovery-acceptance
 
       - name: Check main application

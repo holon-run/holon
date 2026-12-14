@@ -27,6 +27,23 @@ The main-push check catches compilation failures but cannot establish logical
 correctness. The daily all-target build still links tests and benchmarks.
 Beta retains its candidate-specific runtime and E2E checks.
 
+## Avoid repeating all-target checks on the scheduler path
+
+Rust build produces the scheduler image. The separate Rust lint job checks
+both application and runtime targets in parallel. For ordinary root PRs its
+Cargo JSON stream distinguishes compiler warnings from advisory Clippy lints.
+Both Cargo failures and compiler warnings fail the check. A Clippy invocation
+can differ from rustc under conditional compilation, so keep the independent
+strict pass for shared build inputs, explicit Full and platform sweeps.
+
+The [selector](../../scripts/ci_rust_selection.py) enables the ONNX check for
+decision-core, decision-local-onnx and decision integration changes. Recovery
+checks cover the runtime entry point, recovery controller, scheduler executor,
+task reducer and settlement paths. The recovery-acceptance label also opts
+root PRs into the feature check. Shared inputs, explicit Full and platform
+sweeps exercise both features. Indirect changes outside these paths rely on
+those wider runs. The intermediate six-hour Rust runs cover tests only.
+
 ## Scheduler acceptance images
 
 For PRs that build the application without a dedicated Docker job, Rust build

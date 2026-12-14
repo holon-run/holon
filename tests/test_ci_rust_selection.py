@@ -240,6 +240,30 @@ async fn second() {
         self.assertEqual(list(selection.changed_test_functions(source, diff)), [])
         self.assertEqual(list(selection.changed_test_functions(source, "@@ -7 +7 @@")), ["second"])
 
+    def test_feature_check_scope(self):
+        for paths in ([], ["Cargo.lock"], ["crates/holon-runtime/Cargo.toml"],
+                      ["scripts/ci_rust_selection.py"], [".github/workflows/ci.yml"]):
+            self.assertTrue(all(selection.build_checks(paths).values()))
+        with patch.dict(os.environ, CI_FORCE_FULL="true"):
+            self.assertTrue(all(selection.build_checks(["src/cli.rs"]).values()))
+        self.assertFalse(any(selection.build_checks(["crates/holon-runtime/src/runtime/acp.rs"]).values()))
+        for path, key in (
+            ("crates/decision-core/src/lib.rs", "check_onnx"),
+            ("crates/decision-local-onnx/src/lib.rs", "check_onnx"),
+            ("crates/holon-runtime/src/runtime/recovery_acceptance.rs", "check_recovery"),
+            ("crates/holon-runtime/src/runtime_db/task_result_settlement.rs", "check_recovery"),
+        ):
+            flags = selection.build_checks([path])
+            self.assertEqual([name for name, enabled in flags.items() if enabled], [key])
+
+    def test_every_feature_gate_in_the_runtime_is_covered(self):
+        for file in (selection.ROOT / "crates/holon-runtime/src").rglob("*.rs"):
+            source = file.read_text(encoding="utf-8")
+            for feature, key in (("local-onnx", "check_onnx"), ("recovery-acceptance", "check_recovery")):
+                if f'feature = "{feature}"' in source:
+                    path = file.relative_to(selection.ROOT).as_posix()
+                    self.assertTrue(selection.build_checks([path])[key], path)
+
     def test_only_pr_plan_exports_core_groups(self):
         paths = ["crates/holon-runtime/src/runtime/agent_summary_read.rs"]
         for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
