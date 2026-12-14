@@ -4,14 +4,19 @@ use anyhow::Result;
 use chrono::DateTime;
 use rusqlite::Connection;
 
+use crate::runtime_db::task_result_settlement::ADMISSION_EVIDENCE_SQL;
+
 const IN_FLIGHT: &str = "in_flight_business";
+const LIVE_ADMISSION: &str = "live_task_result_admission";
 const CLAIM_CONFLICT: &str = "projection_claim_evidence_conflict";
 
 // v18 renamed queue_entries_current back to queue_entries: it has one
 // current row per message. Interjected is the record of an attachment, not
 // an independent scheduler claim; its live attempt is checked separately.
 // Read the claims and their evidence in one SQLite snapshot.
-const EVIDENCE_SQL: &str = r#"
+static EVIDENCE_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        r#"
 WITH claims AS (
     SELECT agent_id, message_id, identity_incarnation, updated_at
     FROM queue_entries
@@ -31,14 +36,16 @@ attempt_sources AS (
            END AS identity_source
     FROM execution_protocol_attempts a
     WHERE a.agent_id = ?1
-)
+),
+admissions AS ({ADMISSION_EVIDENCE_SQL} AND s.agent_id = ?1)
 SELECT 'active', NULL, NULL, NULL
 WHERE EXISTS (SELECT 1 FROM execution_protocol_attempts
               WHERE agent_id = ?1 AND lifecycle_state = 'open')
    OR EXISTS (SELECT 1 FROM tasks
               WHERE owner_agent_id = ?1 AND status IN ('running', 'cancelling'))
-   OR EXISTS (SELECT 1 FROM task_result_settlements
-              WHERE agent_id = ?1 AND state = 'caller_admitted')
+UNION ALL
+SELECT 'admissions', COUNT(*) - SUM(historical), SUM(historical), NULL
+FROM admissions HAVING COUNT(*) > 0
 UNION ALL
 SELECT 'claim', message_id, updated_at, NULL FROM claims
 UNION ALL
@@ -83,7 +90,9 @@ SELECT CASE WHEN s.agent_id <> c.agent_id
        c.message_id, c.updated_at, s.settled_at
 FROM claims c
 JOIN task_result_settlements s ON s.message_id = c.message_id
-"#;
+"#
+    )
+});
 
 #[derive(Default)]
 struct ClaimEvidence {
@@ -97,13 +106,27 @@ pub(crate) fn persisted_business_blocker(
     connection: &Connection,
     agent_id: &str,
 ) -> Result<Option<&'static str>> {
-    let mut statement = connection.prepare_cached(EVIDENCE_SQL)?;
+    let mut statement = connection.prepare_cached(&EVIDENCE_SQL)?;
     let mut rows = statement.query([agent_id])?;
     let mut claims = BTreeMap::<String, ClaimEvidence>::new();
     while let Some(row) = rows.next()? {
         let kind: String = row.get(0)?;
         if kind == "active" {
             return Ok(Some(IN_FLIGHT));
+        }
+        if kind == "admissions" {
+            let live: i64 = row.get(1)?;
+            let historical: i64 = row.get(2)?;
+            tracing::info!(
+                agent_id,
+                live,
+                historical,
+                "projection task result admissions"
+            );
+            if live > 0 {
+                return Ok(Some(LIVE_ADMISSION));
+            }
+            continue;
         }
         let claim = claims.entry(row.get(1)?).or_default();
         match kind.as_str() {
@@ -274,18 +297,66 @@ mod tests {
     }
 
     #[test]
-    fn task_result_admission_blocks_and_its_settlement_clears_the_claim() -> Result<()> {
+    fn terminal_admission_does_not_pin_a_missing_projection() -> Result<()> {
         with_db(|conn| {
-            queue(conn, "result", "dequeued")?;
+            admission(conn)?;
+            attempt(conn, "activation", "source", "settled", Some(AFTER))?;
             conn.execute(
-                "INSERT INTO task_result_settlements
+                "INSERT INTO turn_records(turn_id,turn_index,agent_id,created_at,payload_json)
+                 VALUES ('turn',1,?1,?2,'{}')",
+                params![AGENT, BEFORE],
+            )?;
+            assert_eq!(
+                persisted_business_blocker(conn, AGENT)?,
+                Some(LIVE_ADMISSION)
+            );
+            for kind in [
+                "completed",
+                "provider_failed_needs_recovery",
+                "aborted",
+                "interrupted",
+            ] {
+                conn.execute(
+                    "UPDATE turn_records SET terminal_kind=?1, completed_at=?2",
+                    params![kind, AFTER],
+                )?;
+                assert_eq!(persisted_business_blocker(conn, AGENT)?, None, "{kind}");
+            }
+            conn.execute(
+                "UPDATE execution_protocol_attempts SET lifecycle_state='interrupted'",
+                [],
+            )?;
+            assert_eq!(persisted_business_blocker(conn, AGENT)?, None);
+            conn.execute(
+                "UPDATE execution_protocol_attempts SET lifecycle_state='open'",
+                [],
+            )?;
+            assert_eq!(persisted_business_blocker(conn, AGENT)?, Some(IN_FLIGHT));
+            Ok(())
+        })
+    }
+
+    fn admission(conn: &Connection) -> Result<()> {
+        conn.execute(
+            "INSERT INTO task_result_settlements
                  (result_identity,agent_id,task_id,message_id,rejoin_generation,parent_turn_id,
                   state,activation_id,created_at,updated_at,admitted_at,payload_json)
                  VALUES ('result',?1,'task','result',1,'turn','caller_admitted',
                          'activation',?2,?2,?2,'{}')",
-                params![AGENT, CLAIMED],
-            )?;
-            assert_eq!(persisted_business_blocker(conn, AGENT)?, Some(IN_FLIGHT));
+            params![AGENT, CLAIMED],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn task_result_admission_blocks_and_its_settlement_clears_the_claim() -> Result<()> {
+        with_db(|conn| {
+            queue(conn, "result", "dequeued")?;
+            admission(conn)?;
+            assert_eq!(
+                persisted_business_blocker(conn, AGENT)?,
+                Some(LIVE_ADMISSION)
+            );
             conn.execute(
                 "UPDATE task_result_settlements SET state='settled', disposition='model_delivered',
                  settled_at=?1, updated_at=?1",

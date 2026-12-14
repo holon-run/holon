@@ -21,6 +21,30 @@ use crate::{
 
 pub(crate) const TASK_RESULT_SETTLEMENT_ADMISSION_LIMIT: usize = 8;
 
+// Shared by the read-only projection gate and startup repair. The parent
+// that spawned a task is not necessarily the activation consuming its result.
+// Neither a closed parent nor a missing recheck overrides a live consumer.
+pub(crate) const ADMISSION_EVIDENCE_SQL: &str = r#"
+    SELECT s.agent_id, s.activation_id, s.message_id, s.task_id, s.parent_turn_id,
+           s.next_recheck_at, s.recovery_paused_at,
+           a.payload_json AS attempt_payload, a.source_identity_json AS attempt_source,
+           CASE WHEN a.lifecycle_state IN ('settled', 'interrupted')
+                  AND (s.parent_turn_id IS NULL OR t.terminal_kind IN
+                       ('completed', 'aborted', 'baseline_over_budget', 'interrupted',
+                        'deferred_to_fallback', 'provider_failed_needs_recovery'))
+                  AND (s.identity_incarnation IS NULL OR a.identity_incarnation IS NULL
+                       OR s.identity_incarnation = a.identity_incarnation)
+                  AND (s.identity_incarnation IS NULL OR t.identity_incarnation IS NULL
+                       OR s.identity_incarnation = t.identity_incarnation)
+                THEN 1 ELSE 0 END AS historical
+    FROM task_result_settlements s
+    LEFT JOIN execution_protocol_attempts a
+      ON a.agent_id = s.agent_id AND a.attempt_id = s.activation_id
+    LEFT JOIN turn_records t
+      ON t.agent_id = s.agent_id AND t.turn_id = s.parent_turn_id
+    WHERE s.state = 'caller_admitted'
+"#;
+
 // live_turn is shared beyond this repository: the scheduler downcasts its
 // InterruptedReplaySourceInvalid for queue-head containment, and startup
 // repair reuses its strict attached-turn matcher.
