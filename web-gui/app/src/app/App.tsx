@@ -1232,6 +1232,7 @@ export function App() {
         </section>
 
         <div className="sidebar-bottom">
+          <ConnectionStatus connection={bootstrap.connection} loading={loading} onRetry={() => refresh()} />
           <nav className="global-nav secondary-global-nav" aria-label={t("app.systemNav")}>
             {secondaryGlobalRoutes.map((item) => {
               const isActive = item.activeRoutes.includes(route);
@@ -1244,13 +1245,11 @@ export function App() {
                   title={t(item.labelKey)}
                   onClick={() => navigateRoute(item.key)}
                 >
-                  <item.icon size={15} />
-                  <strong>{t(item.labelKey)}</strong>
+                  <item.icon size={16} />
                 </button>
               );
             })}
           </nav>
-          <ConnectionStatus connection={bootstrap.connection} loading={loading} onRetry={() => refresh()} />
         </div>
       </aside>
       {mobileNavOpen ? (
@@ -1858,12 +1857,12 @@ function ConnectionStatus({ connection, loading, onRetry }: {
 
   return (
     <div className="connection-switcher is-popover" ref={panelRef}>
-      <button className="connection-status" type="button" ref={triggerRef}
+      <button className={`connection-status${connection.error ? " is-error" : ""}`} type="button" ref={triggerRef}
         aria-expanded={open} aria-haspopup="dialog" aria-controls="connection-panel"
         aria-label={`${t("connection.title")}: ${status} · ${addressLabel}`}
-        title={location.origin} onClick={() => setOpen(!open)}>
+        title={`${status} · ${addressLabel}`} onClick={() => setOpen(!open)}>
         <span className={`runtime-dot ${loading ? "connecting" : connection.error ? "error" : ""}`} />
-        <span><strong>{status}</strong><small>{addressLabel}</small></span>
+        <span className="connection-status-label">{status}</span>
       </button>
       {open ? (
         <div className="connection-panel" id="connection-panel" role="dialog" aria-label={t("connection.title")}>

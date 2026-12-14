@@ -812,31 +812,30 @@ button {
 }
 
 .secondary-global-nav {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 3px;
-  margin: 0 0 8px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  border: 0;
 }
 
 .secondary-global-nav button {
-  flex-direction: column;
+  display: inline-flex;
+  align-items: center;
   justify-content: center;
-  gap: 4px;
-  min-height: 46px;
-  padding: 6px 4px;
-  border-radius: 8px;
-  text-align: center;
-  font-size: 11px;
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 7px;
+  color: var(--muted);
 }
 
-.secondary-global-nav button strong {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 11px;
+.secondary-global-nav button:hover,
+.secondary-global-nav button.is-active {
+  color: var(--text);
 }
 
 .agent-sidebar-filters {
@@ -928,11 +927,45 @@ button {
 
 .sidebar-bottom {
   position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
   flex: none;
   margin-top: auto;
-  padding-top: 8px;
+  padding-top: 6px;
   border-top: 1px solid color-mix(in srgb, var(--line-strong) 62%, transparent);
   background: var(--sidebar);
+}
+
+.sidebar-bottom .connection-switcher {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.sidebar-bottom .connection-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  width: auto;
+  max-width: 100%;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 7px;
+  border-radius: 7px;
+  color: var(--muted);
+}
+
+.sidebar-bottom .connection-status.is-error {
+  color: var(--danger);
+}
+
+.connection-status-label {
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 560;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .session-logout {
@@ -1163,12 +1196,30 @@ button {
   display: none;
 }
 
-.app-shell[data-nav-collapsed="true"] .secondary-global-nav {
-  grid-template-columns: 1fr;
+.app-shell[data-nav-collapsed="true"]:not([data-mobile-nav-open="true"]) .sidebar-bottom {
+  flex-direction: column-reverse;
+  gap: 4px;
 }
 
-.app-shell[data-nav-collapsed="true"] .secondary-global-nav button {
-  min-height: 36px;
+.app-shell[data-nav-collapsed="true"]:not([data-mobile-nav-open="true"]) .sidebar-bottom .connection-switcher {
+  flex: none;
+}
+
+.app-shell[data-nav-collapsed="true"]:not([data-mobile-nav-open="true"]) .sidebar-bottom .connection-status {
+  width: 32px;
+  justify-content: center;
+  padding: 0;
+}
+
+.app-shell[data-nav-collapsed="true"]:not([data-mobile-nav-open="true"]) .secondary-global-nav {
+  flex-direction: column;
+  gap: 4px;
+}
+
+.app-shell[data-nav-collapsed="true"]:not([data-mobile-nav-open="true"]) .secondary-global-nav button {
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
 }
 
 .topbar {
@@ -10556,13 +10607,21 @@ code {
   }
 
   .app-shell .sidebar .sidebar-bottom {
-    margin-top: 8px;
-    padding-top: 7px;
+    margin-top: 6px;
+    padding-top: 6px;
+  }
+
+  .app-shell .sidebar .secondary-global-nav button {
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    min-height: 32px;
+    padding: 0;
   }
 
   .app-shell .sidebar .connection-status {
-    min-height: 48px;
-    padding-block: 5px;
+    min-height: 32px;
+    padding-block: 0;
   }
 
   .topbar-primary {
@@ -10725,12 +10784,12 @@ code {
   }
 
   .app-shell .sidebar .sidebar-bottom {
-    margin-top: 5px;
-    padding-top: 5px;
+    margin-top: 4px;
+    padding-top: 4px;
   }
 
   .app-shell .sidebar .connection-status {
-    min-height: 42px;
+    min-height: 30px;
   }
 
   .topbar-primary {
