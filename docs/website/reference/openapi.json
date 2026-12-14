@@ -30593,7 +30593,7 @@
     },
     "/api/agents/{agent_id}": {
       "get": {
-        "description": "Return the compact public agent status projection by default; pass detail=full for the complete AgentSummary read model.",
+        "description": "Return the compact public agent status projection by default. detail=full is deprecated (#5336): it still returns the complete AgentSummary read model during the deprecation window, but will be removed in a future breaking release; prefer compact plus dedicated detail queries.",
         "operationId": "getAgent",
         "parameters": [
           {
@@ -30607,7 +30607,7 @@
             "style": "simple"
           },
           {
-            "description": "Response detail level. Compact is the default; full returns the complete AgentSummary read model.",
+            "description": "Response detail level. compact is the default and returns the lightweight projection. full is deprecated (#5336): it returns the complete AgentSummary read model during the deprecation window and will be removed in a future breaking release; prefer compact plus dedicated detail queries (model, state, tasks, work-items, timers, briefs, transcript, queue dispositions).",
             "in": "query",
             "name": "detail",
             "schema": {
@@ -32108,7 +32108,7 @@
     },
     "/api/agents/{agent_id}/status": {
       "get": {
-        "description": "Return the compact public agent status projection by default; pass detail=full for the complete AgentSummary read model.",
+        "description": "Return the compact public agent status projection by default. detail=full is deprecated (#5336): it still returns the complete AgentSummary read model during the deprecation window, but will be removed in a future breaking release; prefer compact plus dedicated detail queries.",
         "operationId": "agentStatus",
         "parameters": [
           {
@@ -32122,7 +32122,7 @@
             "style": "simple"
           },
           {
-            "description": "Response detail level. Compact is the default; full returns the complete AgentSummary read model.",
+            "description": "Response detail level. compact is the default and returns the lightweight projection. full is deprecated (#5336): it returns the complete AgentSummary read model during the deprecation window and will be removed in a future breaking release; prefer compact plus dedicated detail queries (model, state, tasks, work-items, timers, briefs, transcript, queue dispositions).",
             "in": "query",
             "name": "detail",
             "schema": {
@@ -42436,11 +42436,11 @@
     },
     "/api/status": {
       "get": {
-        "description": "Compatibility alias for the default agent status route; pass detail=full for the complete AgentSummary read model.",
+        "description": "Compatibility alias for the default agent status route. detail=full is deprecated (#5336): it still returns the complete AgentSummary read model during the deprecation window, but will be removed in a future breaking release; prefer compact plus dedicated detail queries.",
         "operationId": "defaultStatus",
         "parameters": [
           {
-            "description": "Response detail level. Compact is the default; full returns the complete AgentSummary read model.",
+            "description": "Response detail level. compact is the default and returns the lightweight projection. full is deprecated (#5336): it returns the complete AgentSummary read model during the deprecation window and will be removed in a future breaking release; prefer compact plus dedicated detail queries (model, state, tasks, work-items, timers, briefs, transcript, queue dispositions).",
             "in": "query",
             "name": "detail",
             "schema": {

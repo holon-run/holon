@@ -147,7 +147,10 @@ provider 发现失败不会阻止其他可用模型被返回。
 **`GET /api/agents/:id/status`** — 单个 agent 状态
 
 默认返回 compact 的公开 agent 状态投影。传入 `detail=full` 时返回完整的
-`AgentSummary` 读模型。
+`AgentSummary` 读模型。`detail=full` 已弃用（#5336）：弃用期内仍按原样返回，
+将在后续允许破坏兼容的版本中移除；请改用 compact 加
+[Full status 弃用](./full-status-deprecation.md)中列出的专用查询。
+`GET /api/agents/:id` 与默认代理别名 `GET /api/status` 同样适用。
 
 **`GET /api/agents/:id/state`** — 轻量 agent 状态引导
 

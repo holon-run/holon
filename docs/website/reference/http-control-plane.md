@@ -179,7 +179,12 @@ loading full per-agent runtime summaries.
 **`GET /api/agents/:id/status`** — Single agent status
 
 Returns the compact public agent status projection by default. Pass
-`detail=full` to return the complete `AgentSummary` read model.
+`detail=full` to return the complete `AgentSummary` read model. `detail=full`
+is deprecated (#5336): it is still served unchanged during the deprecation
+window and will be removed in a future breaking release; prefer compact plus
+the dedicated queries listed in
+[Full status deprecation](./full-status-deprecation.md). The same applies to
+`GET /api/agents/:id` and the default-agent alias `GET /api/status`.
 
 **`GET /api/agents/:id/state`** — Lightweight agent state bootstrap
 

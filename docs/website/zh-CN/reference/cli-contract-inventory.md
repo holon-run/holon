@@ -150,7 +150,7 @@ CLI 只通过 Unix socket 或回环 HTTP 发送凭据材料。
 |---|---|---|---|---:|---|
 | `holon agent` / `holon agents` | 可选子命令 | none | 默认为 `agent list` JSON | `stable` 候选 | `agents` 是别名。 |
 | `holon agent list` | none | none | JSON agent 条目 | `stable` 候选 | 公开的多 Agent 检查接口。 |
-| `holon agent status` | 可选 `[AGENT_ID]` | `--detail <compact\|full>` 默认 `compact` | JSON compact agent 状态；传入 `--detail full` 时返回完整 `AgentSummary` | `stable` 候选 | 位置参数 agent id；默认为配置的默认 agent。 |
+| `holon agent status` | 可选 `[AGENT_ID]` | `--detail <compact\|full>` 默认 `compact` | JSON compact agent 状态；传入 `--detail full` 时返回完整 `AgentSummary` | `stable` 候选（compact）；`--detail full` 已弃用 | 位置参数 agent id；默认为配置的默认 agent。`--detail full` 已弃用（#5336）：弃用期内 stdout 仍输出完整 `AgentSummary`，stderr 附带迁移警告；见 [Full status 弃用](./full-status-deprecation.md)。 |
 | `holon agent create` | `<AGENT_ID>` | `--template <TEMPLATE>` | 美化 JSON 控制平面响应 | `stable` 候选 | 模板标识符契约应与 Agent 初始化文档对齐。 |
 | `holon agent repair` | `<AGENT_ID>` | none | 美化 JSON `AgentDetail` | `experimental` | 重试未完成的创建后引导步骤，而不重建 Agent。 |
 | `holon agent start` | 可选 `[AGENT_ID]` | none | JSON 生命周期控制响应 | `stable` 候选 | 已废弃 `control start` 的替代。 |
@@ -165,6 +165,10 @@ CLI 只通过 Unix socket 或回环 HTTP 发送凭据材料。
 已废弃的 `holon control` 兼容性记录在
 [CLI 稳定性策略](/zh-CN/reference/cli-stability-policy.md)。
 新自动化应使用 `holon agent ...` 生命周期命令。
+
+`holon agent status` 与 `holon agent get` 的 `--detail full` 已进入 #5336
+弃用窗口：JSON 输出不变，stderr 警告指向替代查询，仅在允许破坏 CLI 兼容的
+版本中移除。见 [Full status 弃用](./full-status-deprecation.md)。
 
 ### Skills
 

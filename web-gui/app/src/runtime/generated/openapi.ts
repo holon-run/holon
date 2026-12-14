@@ -90,7 +90,7 @@ export interface paths {
         };
         /**
          * Get agent
-         * @description Return the compact public agent status projection by default; pass detail=full for the complete AgentSummary read model.
+         * @description Return the compact public agent status projection by default. detail=full is deprecated (#5336): it still returns the complete AgentSummary read model during the deprecation window, but will be removed in a future breaking release; prefer compact plus dedicated detail queries.
          */
         get: operations["getAgent"];
         put?: never;
@@ -510,7 +510,7 @@ export interface paths {
         };
         /**
          * Agent status
-         * @description Return the compact public agent status projection by default; pass detail=full for the complete AgentSummary read model.
+         * @description Return the compact public agent status projection by default. detail=full is deprecated (#5336): it still returns the complete AgentSummary read model during the deprecation window, but will be removed in a future breaking release; prefer compact plus dedicated detail queries.
          */
         get: operations["agentStatus"];
         put?: never;
@@ -3558,7 +3558,7 @@ export interface paths {
         };
         /**
          * Default agent status alias
-         * @description Compatibility alias for the default agent status route; pass detail=full for the complete AgentSummary read model.
+         * @description Compatibility alias for the default agent status route. detail=full is deprecated (#5336): it still returns the complete AgentSummary read model during the deprecation window, but will be removed in a future breaking release; prefer compact plus dedicated detail queries.
          */
         get: operations["defaultStatus"];
         put?: never;
@@ -12480,7 +12480,7 @@ export interface operations {
     getAgent: {
         parameters: {
             query?: {
-                /** @description Response detail level. Compact is the default; full returns the complete AgentSummary read model. */
+                /** @description Response detail level. compact is the default and returns the lightweight projection. full is deprecated (#5336): it returns the complete AgentSummary read model during the deprecation window and will be removed in a future breaking release; prefer compact plus dedicated detail queries (model, state, tasks, work-items, timers, briefs, transcript, queue dispositions). */
                 detail?: "compact" | "full";
             };
             header?: never;
@@ -13415,7 +13415,7 @@ export interface operations {
     agentStatus: {
         parameters: {
             query?: {
-                /** @description Response detail level. Compact is the default; full returns the complete AgentSummary read model. */
+                /** @description Response detail level. compact is the default and returns the lightweight projection. full is deprecated (#5336): it returns the complete AgentSummary read model during the deprecation window and will be removed in a future breaking release; prefer compact plus dedicated detail queries (model, state, tasks, work-items, timers, briefs, transcript, queue dispositions). */
                 detail?: "compact" | "full";
             };
             header?: never;
@@ -20372,7 +20372,7 @@ export interface operations {
     defaultStatus: {
         parameters: {
             query?: {
-                /** @description Response detail level. Compact is the default; full returns the complete AgentSummary read model. */
+                /** @description Response detail level. compact is the default and returns the lightweight projection. full is deprecated (#5336): it returns the complete AgentSummary read model during the deprecation window and will be removed in a future breaking release; prefer compact plus dedicated detail queries (model, state, tasks, work-items, timers, briefs, transcript, queue dispositions). */
                 detail?: "compact" | "full";
             };
             header?: never;

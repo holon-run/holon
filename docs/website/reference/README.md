@@ -70,6 +70,10 @@ baselines are refreshed from source instead of edited here.
   Post-baseline stability inventory for Holon's HTTP control-plane API parameters, responses, and Phase 2 contract work.
   <!-- mdorigin:index kind=article -->
 
+- [Full status deprecation](./full-status-deprecation.md)
+  Deprecation and migration guide for detail=full agent status reads (#5336).
+  <!-- mdorigin:index kind=article -->
+
 - [Model tool schema inventory](./model-tool-schema-inventory.md)
   Versioned inventory for Holon's model-facing built-in tool schemas, result envelopes, and stability labels.
   <!-- mdorigin:index kind=article -->

@@ -7,11 +7,16 @@ const STATE_BOOTSTRAP_FAILURE_ARTIFACT_ENTRY_LIMIT: usize = 16;
 #[path = "state_work_item_tests.rs"]
 mod work_item_tests;
 
+/// `detail` query level for the agent summary routes.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum AgentSummaryDetail {
     #[default]
+    /// Lightweight projection; the default and recommended level.
     Compact,
+    /// Deprecated (#5336): full `AgentSummary` read model. Still returned
+    /// unchanged during the deprecation window; removed in a future breaking
+    /// release where explicit full requests fail with a migration error.
     Full,
 }
 
@@ -314,6 +319,15 @@ async fn agent_summary(
         route,
         phase = "handler_entry",
         "full agent status read"
+    );
+    // Deprecation signal (#5336): full summaries are unbounded on agents with
+    // large history queues. The response contract is unchanged; only the log
+    // makes the deprecated usage visible to operators.
+    tracing::warn!(
+        target: "holon::http",
+        route,
+        agent_id = %agent_id,
+        "deprecated detail=full agent summary served; use compact plus dedicated detail queries (#5336)"
     );
     let agent = state
         .host

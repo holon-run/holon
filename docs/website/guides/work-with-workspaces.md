@@ -94,7 +94,7 @@ While natural language interaction in the Web GUI is recommended for daily devel
 holon workspace attach --agent developer /home/user/src/github.com/my-org/my-app
 
 # 2. Inspect an agent's active workspace and execution root
-holon agent get developer --detail full
+holon agent get developer
 
 # 3. Detach a workspace when no longer needed
 holon workspace detach --agent developer ws_12345
@@ -102,6 +102,10 @@ holon workspace detach --agent developer ws_12345
 # 4. Exit to Agent Home
 holon workspace exit --agent developer
 ```
+
+The default compact output already carries `agent.active_workspace_entry`
+(workspace, execution root, and cwd). The former `--detail full` flag is
+deprecated (#5336); see [Full status deprecation](/reference/full-status-deprecation.md).
 
 ## Next steps
 

@@ -73,6 +73,10 @@ See [Agent templates](/concepts/agent-templates.md) for the model.
 
 Use `loaded_agents_md.agent_source.path` in the full agent detail to locate
 `AGENTS.md`, then inspect it and `template-provenance.json` in the same home.
+`--detail full` is deprecated (#5336) and prints a stderr migration warning;
+`loaded_agents_md` has no compact replacement yet, so this audit use stays on
+full during the deprecation window. See
+[Full status deprecation](/reference/full-status-deprecation.md).
 The contract should match your template, the provenance should identify its
 source, and any declared skills should appear in the effective skill list.
 The test should report the missing test command without modifying files.

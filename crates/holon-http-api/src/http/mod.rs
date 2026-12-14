@@ -68,6 +68,8 @@ pub(crate) use crate::{
 };
 #[cfg(test)]
 mod agent_model_tests;
+#[cfg(test)]
+mod agent_status_deprecation_tests;
 mod agents;
 mod apps;
 mod auth;

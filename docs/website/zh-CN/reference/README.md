@@ -69,6 +69,10 @@ order: 40
   Holon HTTP 控制平面 API 参数、响应和第二阶段契约工作的基线后稳定性清单。
   <!-- mdorigin:index kind=article -->
 
+- [Full status 弃用](./full-status-deprecation.md)
+  detail=full agent status 读取的弃用与迁移说明（#5336）。
+  <!-- mdorigin:index kind=article -->
+
 - [模型工具 schema 清单](./model-tool-schema-inventory.md)
   Holon 面向模型的内置工具 schema、结果信封和稳定性标签的版本化清单。
   <!-- mdorigin:index kind=article -->

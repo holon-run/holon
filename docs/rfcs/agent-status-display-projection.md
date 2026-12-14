@@ -122,7 +122,10 @@ separate:
 
 `/agents/list` should eventually expose enough compact summary fields for
 clients to render the primary display status without issuing one `/state`
-request per agent. A detail page may fetch the selected agent's full state.
+request per agent. A detail page fetches bounded projections from dedicated
+routes (`/agents/{id}/state`, `/agents/{id}/tasks`, and siblings) rather than
+the deprecated full `AgentSummary` read model (#5336); see
+`docs/website/reference/full-status-deprecation.md`.
 
 During migration, clients may compute the display status from the existing
 summary fields, but should keep that computation centralized and aligned with
