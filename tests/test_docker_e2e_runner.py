@@ -1241,11 +1241,11 @@ class DockerE2ERunnerTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(response["output"][0]["name"], "PickWorkItem")
-        scenario.phase = 5
+        scenario.phase = 7
         status, response = scenario.consume({"input": []})
         self.assertEqual(status, 200)
         self.assertEqual(response["output"][1]["name"], "CompleteWorkItem")
-        self.assertEqual(scenario.phase, 6)
+        self.assertEqual(scenario.phase, 8)
         self.assertTrue(scenario.status()["complete"])
         status, response = scenario.consume({"input": []})
         self.assertEqual(status, 409)
@@ -1405,7 +1405,7 @@ class DockerE2ERunnerTests(unittest.TestCase):
         }
         for name, phase, marker_key, marker, tool in [
             ("scheduler-multi", 7, "multi_b", "SCHEDULER-MULTI-B-abcd", "GetWorkspaceState"),
-            ("scheduler-concurrent", 6, "concurrent_a", "SCHEDULER-CONCURRENT-A-abcd", "GetWorkItem"),
+            ("scheduler-concurrent", 6, "concurrent_a", "inbox wake", "PickWorkItem"),
         ]:
             quoted = f"[trigger:system_tick] {marker}"
             variants = [
@@ -1605,7 +1605,7 @@ class DockerE2ERunnerTests(unittest.TestCase):
                                 "## current_input\nCurrent input:\n"
                                 "- [system][runtime_system][runtime_owned]"
                                 "[trigger:system_tick][runtime_instruction][SystemTick] "
-                                "SCHEDULER-CONCURRENT-A-abcd"
+                                "inbox wake: 1 unacknowledged inbox entry"
                             ),
                         }
                     ],
@@ -1622,7 +1622,7 @@ class DockerE2ERunnerTests(unittest.TestCase):
         status, response = scenario.consume(callback)
 
         self.assertEqual(status, 200)
-        self.assertEqual(response["output"][0]["name"], "GetWorkItem")
+        self.assertEqual(response["output"][0]["name"], "PickWorkItem")
         self.assertEqual(scenario.phase, 8)
 
     def test_openai_stub_interject_resumes_a_immediately_after_b_completion(self) -> None:
@@ -1779,6 +1779,7 @@ class DockerE2ERunnerTests(unittest.TestCase):
                 "WaitFor",
                 "GetWorkItem",
                 "WaitFor",
+                "PickWorkItem",
                 "GetWorkItem",
                 "UpdateWorkItem",
                 "CompleteWorkItem",
@@ -1800,6 +1801,7 @@ class DockerE2ERunnerTests(unittest.TestCase):
                 "CreateWorkItem",
                 "PickWorkItem",
                 "WaitFor",
+                "PickWorkItem",
                 "GetWorkItem",
                 "UpdateWorkItem",
                 "CompleteWorkItem",
@@ -1819,6 +1821,7 @@ class DockerE2ERunnerTests(unittest.TestCase):
                 "ListWorkItems",
                 "UpdateWorkItem",
                 "CompleteWorkItem",
+                "PickWorkItem",
                 "GetWorkItem",
                 "UpdateWorkItem",
                 "CompleteWorkItem",
@@ -1875,6 +1878,7 @@ class DockerE2ERunnerTests(unittest.TestCase):
                 "ListWorkItems",
                 "UpdateWorkItem",
                 "CompleteWorkItem",
+                "PickWorkItem",
                 "GetWorkItem",
                 "UpdateWorkItem",
                 "CompleteWorkItem",
@@ -3992,7 +3996,7 @@ class DockerE2ERunnerTests(unittest.TestCase):
                     "wait_condition_id": "wait-1",
                     "work_item_id": "work-1",
                     "kind": "external",
-                    "status": "resolved",
+                    "status": "cancelled",
                 }
             ],
             "audit_events": [],
@@ -4000,39 +4004,67 @@ class DockerE2ERunnerTests(unittest.TestCase):
 
         with self.assertRaisesRegex(
             AssertionError,
-            "lacked callback trigger evidence",
+            "lacked inbox_wake_bridge wake evidence",
         ):
             runner.require_scheduler_wait_terminal(
                 harness,
                 snapshot,
                 work_item_id="work-1",
                 wait_kind="external",
+                expected_status="cancelled",
                 require_callback_trigger=True,
                 callback_external_trigger_id="trigger-target",
             )
 
         snapshot["audit_events"] = [
             {
-                "kind": "callback_delivered",
+                "kind": "wake_hint_triggered",
                 "data_json": json.dumps(
                     {
                         "data": {
-                            "disposition": "triggered",
-                            "external_trigger_id": "trigger-target",
+                            "source": "inbox_wake_bridge",
                         }
                     }
                 ),
             }
         ]
+        with self.assertRaisesRegex(
+            AssertionError,
+            "lacked pick_work_item_clear_blocker cancellation evidence",
+        ):
+            runner.require_scheduler_wait_terminal(
+                harness,
+                snapshot,
+                work_item_id="work-1",
+                wait_kind="external",
+                expected_status="cancelled",
+                require_callback_trigger=True,
+                callback_external_trigger_id="trigger-target",
+            )
+
+        snapshot["audit_events"].append(
+            {
+                "kind": "wait_conditions_cancelled",
+                "data_json": json.dumps(
+                    {
+                        "data": {
+                            "reason": "pick_work_item_clear_blocker",
+                            "wait_condition_ids": ["wait-1"],
+                        }
+                    }
+                ),
+            }
+        )
         waits = runner.require_scheduler_wait_terminal(
             harness,
             snapshot,
             work_item_id="work-1",
             wait_kind="external",
+            expected_status="cancelled",
             require_callback_trigger=True,
             callback_external_trigger_id="trigger-target",
         )
-        self.assertEqual(waits[0]["status"], "resolved")
+        self.assertEqual(waits[0]["status"], "cancelled")
 
     def test_canonical_activation_oracle_distinguishes_conversation_and_work_item(
         self,
@@ -4271,7 +4303,6 @@ class DockerE2ERunnerTests(unittest.TestCase):
             'expected_source_kinds=(\n'
             '            "work_item_continuation",\n'
             '            "work_item_continuation",\n'
-            '            "triggered_wait",\n'
             "        )",
             source,
         )
@@ -4432,21 +4463,6 @@ class DockerE2ERunnerTests(unittest.TestCase):
                     "agent_id": "default",
                     "payload_json": json.dumps(
                         attempt(
-                            "attempt-resume",
-                            "message-resume",
-                            2,
-                            {
-                                "kind": "triggered_wait",
-                                "wait_id": "wait-1",
-                                "trigger_message_id": "message-resume",
-                            },
-                        )
-                    ),
-                },
-                {
-                    "agent_id": "default",
-                    "payload_json": json.dumps(
-                        attempt(
                             "attempt-completion",
                             "message-completion",
                             3,
@@ -4462,7 +4478,7 @@ class DockerE2ERunnerTests(unittest.TestCase):
                 {
                     "wait_condition_id": "wait-1",
                     "work_item_id": "work-1",
-                    "status": "resolved",
+                    "status": "cancelled",
                 }
             ],
         }
@@ -4474,12 +4490,12 @@ class DockerE2ERunnerTests(unittest.TestCase):
             wait_id="wait-1",
         )
 
-        resume = json.loads(snapshot["execution_protocol_attempts"][1]["payload_json"])
-        resume["source"]["identity"]["wait_id"] = "other-wait"
-        snapshot["execution_protocol_attempts"][1]["payload_json"] = json.dumps(resume)
+        completion = json.loads(snapshot["execution_protocol_attempts"][1]["payload_json"])
+        completion["admitted_fences"]["work_item_generation"] = 99
+        snapshot["execution_protocol_attempts"][1]["payload_json"] = json.dumps(completion)
         with self.assertRaisesRegex(
             AssertionError,
-            "wait-resume attempt mismatch",
+            "completion attempt mismatch",
         ):
             runner.require_checkpoint_restart_activation_lineage(
                 before_restart_snapshot,

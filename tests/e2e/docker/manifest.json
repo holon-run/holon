@@ -449,7 +449,7 @@
             "ApplyPatch",
             "ExecCommand"
           ],
-          "prompt": "Scheduler Docker E2E case {case_id}. Create exactly one WorkItem whose objective is {objective}, with plan_status ready and exactly these todos: external-wait pending, external-complete pending. Pick that WorkItem, then call WaitFor with wake=external, resource=docker-e2e:{marker}, delivery=silent, and a concrete reason. This is a tool-only setup wait: do not request delivery=final or publish a waiting report. Do not complete it in this turn. When the external wake later resumes this exact WorkItem, call GetWorkItem, update both todos to completed, then emit a concise completion result containing {completion_marker} immediately followed by CompleteWorkItem for the exact current item. Do not create another WorkItem and do not modify files."
+          "prompt": "Scheduler Docker E2E case {case_id}. Create exactly one WorkItem whose objective is {objective}, with plan_status ready and exactly these todos: external-wait pending, external-complete pending. Pick that WorkItem, then call WaitFor with wake=external, resource=docker-e2e:{marker}, delivery=silent, and a concrete reason. This is a tool-only setup wait: do not request delivery=final or publish a waiting report. Do not complete it in this turn. When the external inbox wake arrives later, call PickWorkItem with clear_blocker=true and a reason to resume this exact WorkItem, then on the resumed turn call GetWorkItem, update both todos to completed, and emit a concise completion result containing {completion_marker} immediately followed by CompleteWorkItem for the exact current item. Do not create another WorkItem and do not modify files."
         }
       ]
     },
@@ -505,7 +505,7 @@
             "ApplyPatch",
             "ExecCommand"
           ],
-          "prompt": "Scheduler Docker E2E case {case_id}. Create exactly one WorkItem whose objective is {objective_a}, with plan_status ready and exactly these todos: concurrent-wait pending, concurrent-complete pending. Pick that WorkItem, then call WaitFor with wake=external, resource=docker-e2e:{marker}, and a concrete reason. Do not complete it in this turn. When the external wake later resumes this exact WorkItem, call GetWorkItem, update both todos to completed, then emit a concise completion result containing {completion_a} immediately followed by CompleteWorkItem for the exact current item. Do not create another WorkItem and do not modify files."
+          "prompt": "Scheduler Docker E2E case {case_id}. Create exactly one WorkItem whose objective is {objective_a}, with plan_status ready and exactly these todos: concurrent-wait pending, concurrent-complete pending. Pick that WorkItem, then call WaitFor with wake=external, resource=docker-e2e:{marker}, and a concrete reason. Do not complete it in this turn. When the external inbox wake arrives later, call PickWorkItem with clear_blocker=true and a reason to resume this exact WorkItem, then on the resumed turn call GetWorkItem, update both todos to completed, and emit a concise completion result containing {completion_a} immediately followed by CompleteWorkItem for the exact current item. Do not create another WorkItem and do not modify files."
         }
       ]
     },
