@@ -16,6 +16,7 @@ import unittest
 import urllib.error
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
+from typing import Any
 
 from scripts.docker_e2e.turn_protocol import agent_binding, turn_settlement
 
@@ -74,6 +75,346 @@ def stub_batch_request(*items: tuple[dict, str], recent_turns: str = "") -> dict
             "content": [{"type": "input_text", "text": "".join(rendered)}],
         }],
     }
+
+
+def external_wait_chain_snapshot(
+    *,
+    same_turn_completion: bool = False,
+    drop_continuation_turn: bool = False,
+    drop_continuation_attempt: bool = False,
+    replace_source: bool = False,
+    misbind_work_item: bool = False,
+    unsettle_attempt: bool = False,
+    drop_bridge_wake: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Minimal sanitized scheduler-external wait/resume runtime-db snapshot.
+
+    Modeled on the nightly evidence: the prompt turn registers the external
+    wait, the inbox-wake bridge turn unblocks the item with a non-terminal
+    PickWorkItem, and a later work-item-owned continuation turn settles the
+    completion attempt. ``same_turn_completion`` reproduces the live-canary
+    failure shape where the wake turn completes the item itself.
+    """
+    turns = [
+        {
+            "turn_id": "turn-bootstrap",
+            "turn_index": 1,
+            "agent_id": "main",
+            "current_work_item_id": None,
+            "owner_kind": "agent_lifecycle",
+            "owner_id": "main",
+            "trigger_message_id": "msg-bootstrap",
+            "terminal_kind": "completed",
+        },
+        {
+            "turn_id": "turn-prompt",
+            "turn_index": 2,
+            "agent_id": "main",
+            "current_work_item_id": None,
+            "owner_kind": "conversation",
+            "owner_id": "interaction-external",
+            "trigger_message_id": "msg-prompt",
+            "terminal_kind": "completed",
+        },
+        {
+            "turn_id": "turn-wake",
+            "turn_index": 3,
+            "agent_id": "main",
+            "current_work_item_id": None,
+            "owner_kind": "agent_lifecycle",
+            "owner_id": "main",
+            "trigger_message_id": "msg-wake",
+            "terminal_kind": "completed",
+        },
+    ]
+    messages = [
+        {
+            "message_id": "msg-bootstrap",
+            "agent_id": "main",
+            "turn_id": "turn-bootstrap",
+            "work_item_id": None,
+            "kind": "internal_followup",
+            "payload_json": json.dumps({"metadata": {"bootstrap": True}}),
+        },
+        {
+            "message_id": "msg-prompt",
+            "agent_id": "main",
+            "turn_id": "turn-prompt",
+            "work_item_id": None,
+            "kind": "operator_prompt",
+            "payload_json": json.dumps({"metadata": {"control": True}}),
+        },
+        {
+            "message_id": "msg-wake",
+            "agent_id": "main",
+            "turn_id": "turn-wake",
+            "work_item_id": None,
+            "kind": "system_tick",
+            "payload_json": json.dumps(
+                {"metadata": {"wake_hint": {"source": "inbox_wake_bridge"}}}
+            ),
+        },
+    ]
+    if not (same_turn_completion or drop_continuation_turn):
+        turns.append(
+            {
+                "turn_id": "turn-continuation",
+                "turn_index": 4,
+                "agent_id": "main",
+                "current_work_item_id": "work-external",
+                "owner_kind": "work_item",
+                "owner_id": "work-external",
+                "trigger_message_id": "msg-continuation",
+                "terminal_kind": "completed",
+            }
+        )
+        messages.append(
+            {
+                "message_id": "msg-continuation",
+                "agent_id": "main",
+                "turn_id": "turn-continuation",
+                "work_item_id": "work-external",
+                "kind": "system_tick",
+                "payload_json": json.dumps(
+                    {"metadata": {"work_queue": {"work_item_id": "work-external"}}}
+                ),
+            }
+        )
+    attempts = [
+        {
+            "agent_id": "main",
+            "attempt_id": "attempt-bootstrap",
+            "lifecycle_state": "settled",
+            "terminal_outcome_id": "outcome-bootstrap",
+            "payload_json": json.dumps(
+                {
+                    "attempt_id": "attempt-bootstrap",
+                    "source_message_id": "msg-bootstrap",
+                    "source": {
+                        "identity": {
+                            "kind": "internal_followup",
+                            "message_id": "msg-bootstrap",
+                        }
+                    },
+                    "binding": agent_binding("main"),
+                }
+            ),
+        },
+        {
+            "agent_id": "main",
+            "attempt_id": "attempt-prompt",
+            "lifecycle_state": "settled",
+            "terminal_outcome_id": "outcome-prompt",
+            "payload_json": json.dumps(
+                {
+                    "attempt_id": "attempt-prompt",
+                    "source_message_id": "msg-prompt",
+                    "source": {
+                        "identity": {
+                            "kind": "queue_message",
+                            "message_id": "msg-prompt",
+                        }
+                    },
+                    "binding": agent_binding(
+                        "main", interaction_id="interaction-external"
+                    ),
+                }
+            ),
+        },
+        {
+            "agent_id": "main",
+            "attempt_id": "attempt-wake",
+            "lifecycle_state": "settled",
+            "terminal_outcome_id": "outcome-wake",
+            "payload_json": json.dumps(
+                {
+                    "attempt_id": "attempt-wake",
+                    "source_message_id": "msg-wake",
+                    "source": {
+                        "identity": {"kind": "queue_message", "message_id": "msg-wake"}
+                    },
+                    "binding": agent_binding("main"),
+                }
+            ),
+        },
+        # An unrelated WorkItem attempt must never be selected for the target.
+        {
+            "agent_id": "main",
+            "attempt_id": "attempt-unrelated",
+            "lifecycle_state": "settled",
+            "terminal_outcome_id": "outcome-unrelated",
+            "payload_json": json.dumps(
+                {
+                    "attempt_id": "attempt-unrelated",
+                    "source_message_id": "msg-unrelated",
+                    "source": {
+                        "identity": {
+                            "kind": "work_item_continuation",
+                            "work_item_id": "work-unrelated",
+                        }
+                    },
+                    "binding": agent_binding("main", work_item_id="work-unrelated"),
+                }
+            ),
+        },
+    ]
+    if not (same_turn_completion or drop_continuation_attempt):
+        bound_work_item = "work-unrelated" if misbind_work_item else "work-external"
+        attempts.append(
+            {
+                "agent_id": "main",
+                "attempt_id": "attempt-continuation",
+                "lifecycle_state": "open" if unsettle_attempt else "settled",
+                "terminal_outcome_id": (
+                    None if unsettle_attempt else "outcome-continuation"
+                ),
+                "payload_json": json.dumps(
+                    {
+                        "attempt_id": "attempt-continuation",
+                        "source_message_id": "msg-continuation",
+                        "source": {
+                            "identity": (
+                                {
+                                    "kind": "queue_message",
+                                    "message_id": "msg-continuation",
+                                }
+                                if replace_source
+                                else {
+                                    "kind": "work_item_continuation",
+                                    "work_item_id": bound_work_item,
+                                }
+                            )
+                        },
+                        "binding": agent_binding("main", work_item_id=bound_work_item),
+                    }
+                ),
+            }
+        )
+    brief_turn = "turn-wake" if same_turn_completion else "turn-continuation"
+    result_brief = {
+        "id": "brief-completion",
+        "turn_id": brief_turn,
+        "turn_index": 3 if same_turn_completion else 4,
+        "work_item_id": "work-external",
+        "kind": "result",
+        "text": "SCHEDULER-EXTERNAL-COMPLETE-fixture",
+    }
+    snapshot = {
+        "turn_records": turns,
+        "messages": messages,
+        "briefs": [
+            {
+                "evidence_id": "brief-completion",
+                "agent_id": "main",
+                "turn_id": brief_turn,
+                "message_id": (
+                    "msg-wake" if same_turn_completion else "msg-continuation"
+                ),
+                "work_item_id": "work-external",
+                "kind": "result",
+                "preview": "SCHEDULER-EXTERNAL-COMPLETE-fixture",
+                "payload_json": json.dumps(
+                    {"text": "SCHEDULER-EXTERNAL-COMPLETE-fixture"}
+                ),
+            }
+        ],
+        "wait_conditions": [
+            {
+                "wait_condition_id": "wait-external-1",
+                "agent_id": "main",
+                "work_item_id": "work-external",
+                "status": "cancelled",
+                "kind": "external",
+                "last_turn_id": "turn-prompt",
+                "trigger_message_id": None,
+                "payload_json": json.dumps({"status": "cancelled"}),
+            }
+        ],
+        "audit_events": [
+            {
+                "kind": "callback_delivered",
+                "data_json": json.dumps(
+                    {
+                        "data": {
+                            "disposition": "triggered",
+                            "external_trigger_id": "trigger-external",
+                        }
+                    }
+                ),
+            },
+            {
+                "kind": "wake_hint_triggered",
+                "data_json": json.dumps(
+                    {"data": {"source": "inbox_wake_bridge", "reason": "inbox wake"}}
+                ),
+            },
+            {
+                "kind": "continuation_trigger_received",
+                "data_json": json.dumps(
+                    {
+                        "data": {
+                            "message_id": "msg-wake",
+                            "trigger_kind": "system_tick",
+                            "wake_hint_source": (
+                                None if drop_bridge_wake else "inbox_wake_bridge"
+                            ),
+                            "prior_waiting_reason": "awaiting_external_change",
+                        }
+                    }
+                ),
+            },
+            {
+                "kind": "wait_conditions_cancelled",
+                "data_json": json.dumps(
+                    {
+                        "data": {
+                            "reason": "pick_work_item_clear_blocker",
+                            "wait_condition_ids": ["wait-external-1"],
+                        }
+                    }
+                ),
+            },
+            {
+                "kind": "work_item_picked",
+                "data_json": json.dumps(
+                    {
+                        "data": {
+                            "blocker_cleared": True,
+                            "cancelled_wait_condition_ids": ["wait-external-1"],
+                            "current_work_item_id": "work-external",
+                            "switch_kind": "same_work_item",
+                            "terminal_transition": False,
+                        }
+                    }
+                ),
+            },
+        ],
+        "execution_protocol_attempts": attempts,
+        "execution_protocol_outcomes": [
+            {
+                "agent_id": "main",
+                "outcome_id": outcome_id,
+                "payload_json": json.dumps({"attempt_id": attempt_id}),
+            }
+            for outcome_id, attempt_id in (
+                ("outcome-bootstrap", "attempt-bootstrap"),
+                ("outcome-prompt", "attempt-prompt"),
+                ("outcome-wake", "attempt-wake"),
+                ("outcome-continuation", "attempt-continuation"),
+            )
+        ],
+        "execution_protocol_work_items": [
+            {
+                "agent_id": "main",
+                "work_item_id": "work-external",
+                "source_revision": 3,
+                "generation": 4,
+                "lifecycle_state": "terminal",
+                "payload_json": json.dumps({}),
+            }
+        ],
+    }
+    return snapshot, result_brief
 
 
 class DockerE2ERunnerTests(unittest.TestCase):
@@ -3679,6 +4020,45 @@ class DockerE2ERunnerTests(unittest.TestCase):
         self.assertIn("tool-only setup wait", prompt)
         self.assertIn("do not request delivery=final or publish a waiting report", prompt)
 
+    def test_scheduler_external_wait_prompt_pins_three_phase_turn_split(self) -> None:
+        case = next(
+            case
+            for case in self.manifest["cases"]
+            if case["id"] == "scheduler-external-wait-resume"
+        )
+        with patch.object(runner, "CaseHarness", autospec=True) as harness_type:
+            harness = harness_type.return_value
+            harness.prompt.side_effect = RuntimeError("stop after seed prompt capture")
+            with self.assertRaisesRegex(RuntimeError, "seed prompt capture"):
+                runner.run_scheduler_external_wait_resume_case(harness, case)
+            harness.prompt.assert_called_once()
+            label, prompt = harness.prompt.call_args.args
+        self.assertEqual(label, "scheduler-external-wait")
+        objective, _ = json.JSONDecoder().raw_decode(
+            prompt.split("whose objective is ", 1)[1]
+        )
+        # Persistent goal: the wake turn only unblocks; completion happens on
+        # the scheduler's independent continuation turn.
+        for instruction in (
+            "three separate turns",
+            "only unblock this item",
+            "end that turn without any further work",
+            "scheduler's later independent continuation turn",
+        ):
+            with self.subTest(objective_instruction=instruction):
+                self.assertIn(instruction, objective)
+        # Seed prompt: the same three-phase split, stated on the prompt
+        # surface so the live canary model stops the wake turn after Pick.
+        for instruction in (
+            "three strictly separated turns",
+            "that wake only unblocks the WorkItem",
+            "end that turn immediately",
+            "the scheduler must run this item again in its own later turn",
+            "independent scheduler continuation turn",
+        ):
+            with self.subTest(prompt_instruction=instruction):
+                self.assertIn(instruction, prompt)
+
     def test_crash_restart_uses_docker_sigkill(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             harness = runner.CaseHarness(
@@ -4162,6 +4542,178 @@ class DockerE2ERunnerTests(unittest.TestCase):
                 conversation_message_ids={"message-create"},
             )
 
+    def external_wake_harness(self) -> Any:
+        return type(
+            "CanonicalHarness",
+            (),
+            {"canonical_scheduler_enabled": True, "agent_id": "main"},
+        )()
+
+    def test_external_wake_continuation_accepts_independent_resume_turn(self) -> None:
+        harness = self.external_wake_harness()
+        snapshot, result_brief = external_wait_chain_snapshot()
+
+        # The full canonical path still passes: wait terminal evidence,
+        # activation lineage with unrelated attempts present, and the new
+        # wake-to-continuation chain.
+        waits = runner.require_scheduler_wait_terminal(
+            harness,
+            snapshot,
+            work_item_id="work-external",
+            wait_kind="external",
+            expected_status="cancelled",
+            require_callback_trigger=True,
+            callback_external_trigger_id="trigger-external",
+        )
+        runner.require_scheduler_engine_activation_chain(
+            harness,
+            snapshot,
+            work_item_id="work-external",
+            expected_source_kinds=("work_item_continuation",),
+            conversation_message_ids={"msg-prompt"},
+        )
+        chain = runner.require_scheduler_external_wake_continuation(
+            harness,
+            snapshot,
+            work_item_id="work-external",
+            wait=waits[0],
+            prompt_message_id="msg-prompt",
+            result_brief=result_brief,
+        )
+        self.assertEqual(chain["prompt_turn"]["turn_id"], "turn-prompt")
+        self.assertEqual(chain["wake_turn"]["turn_id"], "turn-wake")
+        self.assertEqual(chain["wake_turn"]["turn_index"], 3)
+        self.assertEqual(chain["continuation_turn"]["turn_id"], "turn-continuation")
+        self.assertEqual(chain["continuation_turn"]["turn_index"], 4)
+        self.assertEqual(
+            chain["continuation_attempt"],
+            {
+                "attempt_id": "attempt-continuation",
+                "source_kind": "work_item_continuation",
+                "lifecycle_state": "settled",
+                "terminal_outcome_id": "outcome-continuation",
+            },
+        )
+        # Unrelated attempts stay visible in the totals but never claim the
+        # target WorkItem.
+        self.assertEqual(
+            chain["attempt_counts"], {"total": 5, "work_item": 1}
+        )
+
+    def test_external_wake_continuation_rejects_same_turn_completion(self) -> None:
+        harness = self.external_wake_harness()
+        snapshot, result_brief = external_wait_chain_snapshot(
+            same_turn_completion=True
+        )
+
+        with self.assertRaisesRegex(
+            AssertionError, "same-turn completion"
+        ):
+            runner.require_scheduler_external_wake_continuation(
+                harness,
+                snapshot,
+                work_item_id="work-external",
+                wait={"wait_condition_id": "wait-external-1", "status": "cancelled"},
+                prompt_message_id="msg-prompt",
+                result_brief=result_brief,
+            )
+
+    def test_external_wake_continuation_rejects_unscheduled_continuation(self) -> None:
+        harness = self.external_wake_harness()
+        snapshot, result_brief = external_wait_chain_snapshot(
+            drop_continuation_turn=True
+        )
+
+        with self.assertRaisesRegex(
+            AssertionError, "not scheduled"
+        ):
+            runner.require_scheduler_external_wake_continuation(
+                harness,
+                snapshot,
+                work_item_id="work-external",
+                wait={"wait_condition_id": "wait-external-1", "status": "cancelled"},
+                prompt_message_id="msg-prompt",
+                result_brief=result_brief,
+            )
+
+    def test_external_wake_continuation_rejects_missing_continuation_attempt(
+        self,
+    ) -> None:
+        harness = self.external_wake_harness()
+        snapshot, result_brief = external_wait_chain_snapshot(
+            drop_continuation_attempt=True
+        )
+
+        with self.assertRaisesRegex(
+            AssertionError, "no execution attempt records it"
+        ):
+            runner.require_scheduler_external_wake_continuation(
+                harness,
+                snapshot,
+                work_item_id="work-external",
+                wait={"wait_condition_id": "wait-external-1", "status": "cancelled"},
+                prompt_message_id="msg-prompt",
+                result_brief=result_brief,
+            )
+
+    def test_external_wake_continuation_rejects_replaced_attempt_source(self) -> None:
+        harness = self.external_wake_harness()
+        snapshot, result_brief = external_wait_chain_snapshot(replace_source=True)
+
+        with self.assertRaisesRegex(AssertionError, "replaced source"):
+            runner.require_scheduler_external_wake_continuation(
+                harness,
+                snapshot,
+                work_item_id="work-external",
+                wait={"wait_condition_id": "wait-external-1", "status": "cancelled"},
+                prompt_message_id="msg-prompt",
+                result_brief=result_brief,
+            )
+
+    def test_external_wake_continuation_rejects_misbound_attempt(self) -> None:
+        harness = self.external_wake_harness()
+        snapshot, result_brief = external_wait_chain_snapshot(misbind_work_item=True)
+
+        with self.assertRaisesRegex(AssertionError, "misbound"):
+            runner.require_scheduler_external_wake_continuation(
+                harness,
+                snapshot,
+                work_item_id="work-external",
+                wait={"wait_condition_id": "wait-external-1", "status": "cancelled"},
+                prompt_message_id="msg-prompt",
+                result_brief=result_brief,
+            )
+
+    def test_external_wake_continuation_rejects_unsettled_attempt(self) -> None:
+        harness = self.external_wake_harness()
+        snapshot, result_brief = external_wait_chain_snapshot(unsettle_attempt=True)
+
+        with self.assertRaisesRegex(AssertionError, "did not settle"):
+            runner.require_scheduler_external_wake_continuation(
+                harness,
+                snapshot,
+                work_item_id="work-external",
+                wait={"wait_condition_id": "wait-external-1", "status": "cancelled"},
+                prompt_message_id="msg-prompt",
+                result_brief=result_brief,
+            )
+
+    def test_external_wake_continuation_requires_bridge_wake_evidence(self) -> None:
+        harness = self.external_wake_harness()
+        snapshot, result_brief = external_wait_chain_snapshot(drop_bridge_wake=True)
+
+        with self.assertRaisesRegex(
+            AssertionError, "lacked inbox_wake_bridge trigger evidence"
+        ):
+            runner.require_scheduler_external_wake_continuation(
+                harness,
+                snapshot,
+                work_item_id="work-external",
+                wait={"wait_condition_id": "wait-external-1", "status": "cancelled"},
+                prompt_message_id="msg-prompt",
+                result_brief=result_brief,
+            )
+
     def test_schema47_binding_retention_accepts_unified_and_legacy_shapes(
         self,
     ) -> None:
@@ -4297,6 +4849,36 @@ class DockerE2ERunnerTests(unittest.TestCase):
         self.assertLess(
             source.index("harness.wait_queue_drained()"),
             source.index('harness.runtime_db_snapshot("scheduler-external")'),
+        )
+
+    def test_external_wait_resume_requires_wake_then_continuation_chain(self) -> None:
+        source = inspect.getsource(runner.run_scheduler_external_wait_resume_case)
+        # The wake-to-continuation chain gate runs before any tool
+        # assertion, and the sanitized chain is preserved as evidence.
+        self.assertLess(
+            source.index("require_scheduler_external_wake_continuation("),
+            source.index('"scheduler-external-wake-turn"'),
+        )
+        self.assertIn("scheduler-external-wake-chain.json", source)
+        wake_turn_block = source.split('"scheduler-external-wake-turn"', 1)[
+            1
+        ].split('"scheduler-external-resume"', 1)[0]
+        # The wake turn must only unblock: it forbids waiting again and the
+        # completion tools, and its scope is the chain's wake turn.
+        for tool in (
+            "WaitFor",
+            "GetWorkItem",
+            "UpdateWorkItem",
+            "CompleteWorkItem",
+            "CreateWorkItem",
+        ):
+            self.assertIn(f'"{tool}"', wake_turn_block)
+        self.assertIn('turn_ids={wake_chain["wake_turn"]["turn_id"]}', wake_turn_block)
+        # The resume (completion) tool assertion only covers the independent
+        # continuation turn from the chain.
+        self.assertIn(
+            'resume_turn_ids = {wake_chain["continuation_turn"]["turn_id"]}',
+            source,
         )
 
     def test_checkpoint_replay_tracks_wait_and_completion_continuations(self) -> None:

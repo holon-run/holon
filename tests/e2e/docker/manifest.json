@@ -432,7 +432,7 @@
       "tier": "extended",
       "tags": ["scheduler", "workitem", "external", "wait", "resume", "e2e-tier-1"],
       "timeout_seconds": 120,
-      "description": "Verify real-LLM WaitFor(external) + external trigger callback + autonomous resume and completion.",
+      "description": "Verify real-LLM WaitFor(external) + external trigger callback + unblocking wake turn + completion on an independent scheduler continuation turn.",
       "scheduler_protocol_commands_enabled": true,
       "phases": [
         {
@@ -449,7 +449,7 @@
             "ApplyPatch",
             "ExecCommand"
           ],
-          "prompt": "Scheduler Docker E2E case {case_id}. Create exactly one WorkItem whose objective is {objective}, with plan_status ready and exactly these todos: external-wait pending, external-complete pending. Pick that WorkItem, then call WaitFor with wake=external, resource=docker-e2e:{marker}, delivery=silent, and a concrete reason. This is a tool-only setup wait: do not request delivery=final or publish a waiting report. Do not complete it in this turn. When the external inbox wake arrives later, call PickWorkItem with clear_blocker=true and a reason to resume this exact WorkItem, then on the resumed turn call GetWorkItem, update both todos to completed, and emit a concise completion result containing {completion_marker} immediately followed by CompleteWorkItem for the exact current item. Do not create another WorkItem and do not modify files."
+          "prompt": "Scheduler Docker E2E case {case_id}. This case has three strictly separated turns. Turn 1 (this operator-triggered turn): create exactly one WorkItem whose objective is {objective}, with plan_status ready and exactly these todos: external-wait pending, external-complete pending. Pick that WorkItem, then call WaitFor with wake=external, resource=docker-e2e:{marker}, delivery=silent, and a concrete reason. This is a tool-only setup wait: do not request delivery=final or publish a waiting report. Do not complete it in this turn. Turn 2 (the turn woken by the external inbox wake): that wake only unblocks the WorkItem; call PickWorkItem with clear_blocker=true and a concrete reason for this exact WorkItem, then end that turn immediately with a concise non-final acknowledgement. In the wake turn do not call WaitFor again, do not call GetWorkItem, UpdateWorkItem, or CompleteWorkItem, and do not emit the completion result: the scheduler must run this item again in its own later turn. Turn 3 (that later independent scheduler continuation turn for this exact WorkItem, after the scheduler re-admits the item): only there call GetWorkItem, update both todos to completed, and emit a concise completion result containing {completion_marker} immediately followed by CompleteWorkItem for the exact current item. Do not create another WorkItem and do not modify files."
         }
       ]
     },
