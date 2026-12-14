@@ -59,8 +59,11 @@ const acpAgent: AgentSummary = {
 const choices = [{ id: "alpha", name: "Alpha Model" }, { id: "beta", name: "Beta Model" }];
 const trigger = () => host.querySelector<HTMLButtonElement>(".model-button")!;
 const menu = () => document.body.querySelector<HTMLDivElement>(".model-menu");
-const option = (name: string) => Array.from(menu()!.querySelectorAll<HTMLButtonElement>(".model-option"))
-  .find((button) => button.textContent === name)!;
+const defaultOption = () => menu()!.querySelector<HTMLButtonElement>(".model-option")!;
+const choiceButtons = () => Array.from(menu()!.querySelectorAll<HTMLButtonElement>("button[data-model-choice]"));
+const choiceOption = (name: string) => choiceButtons()
+  .find((button) => button.querySelector("strong")?.textContent === name)!;
+const searchInput = () => menu()?.querySelector<HTMLInputElement>(".model-browser-search input") ?? null;
 const open = () => act(async () => trigger().click());
 
 async function render(agent: AgentSummary, onSetAcpModel?: (model: string | null) => Promise<void>) {
@@ -105,7 +108,7 @@ afterEach(async () => {
 });
 
 describe("AgentPage ACP execution driver composer gating", () => {
-  it("shows a single ACP entry and an empty catalog in the same portal as the native picker", async () => {
+  it("shows a single ACP entry and a neutral empty catalog without refresh controls when no choices exist", async () => {
     await render(acpAgent);
     expect(trigger().textContent).toContain("Model: Default");
     expect(host.querySelectorAll(".model-picker button")).toHaveLength(1);
@@ -113,9 +116,11 @@ describe("AgentPage ACP execution driver composer gating", () => {
     expect(host.querySelector('a[href*="/issues/4873"]')).toBeNull();
     await open();
     expect(menu()?.parentElement).toBe(document.body);
-    expect(menu()?.textContent).toContain("No models are available");
-    expect(menu()?.querySelector("button, select, a")).toBeNull();
+    expect(menu()?.querySelector(".acp-model-empty")?.textContent).toContain("No models are available");
+    expect(menu()?.querySelector('[role="alert"]')).toBeNull();
+    expect(menu()?.querySelector("button, select, a, input")).toBeNull();
     expect(menu()?.textContent).not.toContain("next turn");
+    expect(menu()?.textContent?.toLowerCase()).not.toContain("refresh");
     await act(async () => menu()?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
     expect(menu()).toBeNull();
     expect(document.activeElement).toBe(trigger());
@@ -132,13 +137,98 @@ describe("AgentPage ACP execution driver composer gating", () => {
     expect(host.textContent).not.toContain("next turn");
     await open();
     expect(menu()?.textContent).toContain("Your selection applies on the next turn");
-    expect(Array.from(menu()!.querySelectorAll(".model-option"), (button) => button.textContent))
-      .toEqual(["Default", "Alpha Model", "Beta Model"]);
-    await act(async () => option("Beta Model").click());
+    expect(defaultOption().querySelector("strong")?.textContent).toBe("Default");
+    expect(defaultOption().querySelector("small")?.textContent).toBe("Alpha Model");
+    expect(defaultOption().disabled).toBe(true);
+    expect(choiceButtons().map((button) => button.querySelector("strong")?.textContent))
+      .toEqual(["Alpha Model", "Beta Model"]);
+    expect(choiceButtons().map((button) => button.querySelector("span")?.textContent))
+      .toEqual(["alpha", "beta"]);
+    expect(document.activeElement).toBe(searchInput());
+    await act(async () => choiceOption("Beta Model").click());
     expect(save).toHaveBeenCalledExactlyOnceWith("beta");
     expect(menu()).toBeNull();
     expect(trigger().textContent).toContain("Model: Beta Model");
     expect(host.textContent).not.toContain("next turn");
+  });
+
+  it("filters advertised choices by name or id, shows a distinct no-match state, and moves focus with arrow keys without submitting", async () => {
+    const save = vi.fn(async (_id: string | null) => {});
+    const manyChoices = [
+      { id: "gemini-4-neon", name: "Gemini 4 Neon" },
+      { id: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+      { id: "orch-argon", name: "Orchestrator (Argon)" },
+    ];
+    await render({
+      ...acpAgent,
+      acpModel: { source: "agent", requested_model: "gemini-4-carbon", choices: manyChoices, attempt: "confirmed" },
+    }, save);
+    await open();
+
+    // Selected model appears first under Selected model, remaining under Available models.
+    const sectionHeadings = Array.from(menu()!.querySelectorAll(".model-browser-results h3"), (h) => h.textContent);
+    expect(sectionHeadings).toEqual(["Selected model", "Available models"]);
+    expect(choiceButtons().map((button) => button.querySelector("strong")?.textContent))
+      .toEqual(["Gemini 4 Carbon", "Gemini 4 Neon", "Orchestrator (Argon)"]);
+    expect(defaultOption().disabled).toBe(false);
+    expect(defaultOption().querySelector("small")?.textContent).toBe("Clear agent override");
+
+    // Arrow keys move focus only and never invoke onSelect; Enter in search input does not submit.
+    const input = searchInput()!;
+    const enterEvent = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    await act(async () => input.dispatchEvent(enterEvent));
+    expect(enterEvent.defaultPrevented).toBe(true);
+    await act(async () => input.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+    expect(document.activeElement).toBe(choiceButtons()[0]);
+    await act(async () => choiceButtons()[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+    expect(document.activeElement).toBe(choiceButtons()[1]);
+    await act(async () => choiceButtons()[1].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })));
+    expect(document.activeElement).toBe(choiceButtons()[0]);
+    expect(save).not.toHaveBeenCalled();
+
+    // Filter by model id.
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(input, "orch-argon");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(choiceButtons().map((button) => button.querySelector("strong")?.textContent))
+      .toEqual(["Orchestrator (Argon)"]);
+
+    // No-match filter is distinct from empty-session and alert error states.
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(input, "nonexistent-model");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(choiceButtons()).toHaveLength(0);
+    expect(menu()?.querySelector(".acp-model-empty")).toBeNull();
+    expect(menu()?.querySelector('[role="alert"]')).toBeNull();
+    expect(menu()?.querySelector(".model-browser-results [role=\"status\"]")?.textContent)
+      .toContain("No matching models");
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("keeps header, default row, and search outside the scrollable results region for long lists", async () => {
+    const longList = Array.from({ length: 24 }, (_, idx) => ({
+      id: `model-${idx + 1}`,
+      name: `Model Option ${idx + 1}`,
+    }));
+    await render({
+      ...acpAgent,
+      acpModel: { source: "harness", choices: longList, current_model: "model-1" },
+    }, vi.fn(async () => {}));
+    await open();
+
+    const dialog = menu()!;
+    const browser = dialog.querySelector<HTMLDivElement>(":scope > .model-browser");
+    const results = browser?.querySelector<HTMLDivElement>(":scope > .model-browser-results");
+    expect(browser).not.toBeNull();
+    expect(results).not.toBeNull();
+    expect(results?.contains(dialog.querySelector(".model-menu-header"))).toBe(false);
+    expect(results?.contains(defaultOption())).toBe(false);
+    expect(results?.contains(searchInput())).toBe(false);
+    expect(results?.querySelectorAll("button[data-model-choice]")).toHaveLength(24);
   });
 
   it("keeps the previous choice and lets the user retry a failed preference write", async () => {
@@ -149,11 +239,11 @@ describe("AgentPage ACP execution driver composer gating", () => {
       acpModel: { source: "agent", requested_model: "alpha", choices, attempt: "confirmed" },
     }, save);
     await open();
-    await act(async () => option("Beta Model").click());
+    await act(async () => choiceOption("Beta Model").click());
     expect(menu()?.querySelector('[role="alert"]')?.textContent).toContain("Couldn't save the model choice");
     expect(menu()?.textContent).not.toContain("next turn");
     expect(trigger().textContent).toContain("Model: Alpha Model");
-    await act(async () => option("Beta Model").click());
+    await act(async () => choiceOption("Beta Model").click());
     expect(menu()).toBeNull();
     expect(trigger().textContent).toContain("Model: Beta Model");
   });
@@ -166,8 +256,9 @@ describe("AgentPage ACP execution driver composer gating", () => {
     }, save);
     expect(host.querySelector(".acp-model-error")?.textContent).toContain("wasn't sent to the model");
     await act(async () => host.querySelector<HTMLButtonElement>(".acp-model-error button")!.click());
-    expect(menu()?.textContent).toContain("No models are available");
-    await act(async () => option("Default").click());
+    expect(menu()?.querySelector(".acp-model-empty")?.textContent).toContain("No models are available");
+    expect(menu()?.querySelector(".model-browser")).toBeNull();
+    await act(async () => defaultOption().click());
     expect(save).toHaveBeenCalledExactlyOnceWith(null);
     expect(host.querySelector(".acp-model-error")).toBeNull();
     expect(trigger().textContent).toContain("Model: Default");

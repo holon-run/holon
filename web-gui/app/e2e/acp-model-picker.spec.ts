@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { fetchJsonRoute, sessionFor } from "./test-session";
 
-test("ACP model menu escapes the composer and fits a narrow viewport", async ({ page, context }, info) => {
+test("ACP model menu escapes the composer, scrolls only results, and fits a narrow viewport", async ({ page, context }, info) => {
   const width = 360;
   const height = 600;
   await page.setViewportSize({ width, height });
@@ -9,7 +9,7 @@ test("ACP model menu escapes the composer and fits a narrow viewport", async ({ 
   const choices = [
     { id: "alpha", name: "Alpha Model" },
     { id: "beta", name: "Beta Model" },
-    ...Array.from({ length: 10 }, (_, i) => ({ id: `other-${i}`, name: `Other Model ${i + 1}` })),
+    ...Array.from({ length: 18 }, (_, i) => ({ id: `other-${i}`, name: `Other Model ${i + 1}` })),
   ];
   let saved: string | undefined;
   const writes: unknown[] = [];
@@ -33,7 +33,8 @@ test("ACP model menu escapes the composer and fits a narrow viewport", async ({ 
   await page.goto("/agents/bootstrap-agent/conversation");
   await page.getByRole("button", { name: "Model: Alpha Model" }).click();
   const dialog = page.getByRole("dialog", { name: "Switch agent model" });
-  await expect(dialog).toBeFocused();
+  const search = dialog.getByRole("textbox", { name: "Search models" });
+  await expect(search).toBeFocused();
   expect(await dialog.evaluate((node) => node.parentElement === document.body)).toBe(true);
   const bounds = (await dialog.boundingBox())!;
   expect(bounds.x).toBeGreaterThanOrEqual(0);
@@ -42,7 +43,35 @@ test("ACP model menu escapes the composer and fits a narrow viewport", async ({ 
   expect(bounds.y + bounds.height).toBeLessThanOrEqual(height);
   await expect(dialog.getByText("next turn")).toHaveCount(0);
   await expect(page.locator('a[href*="/issues/4873"]')).toHaveCount(0);
-  await dialog.getByRole("button", { name: "Other Model 10", exact: true }).click();
+
+  // Only the results region scrolls; the dialog itself stays single-scroll and .model-option has padding.
+  const layout = await dialog.evaluate((node) => {
+    const results = node.querySelector<HTMLElement>(".model-browser-results")!;
+    const defaultBtn = node.querySelector<HTMLElement>(".model-option")!;
+    const defaultStyle = window.getComputedStyle(defaultBtn);
+    return {
+      dialogOverflows: node.scrollHeight > node.clientHeight + 1,
+      resultsScrolls: results.scrollHeight > results.clientHeight,
+      paddingLeft: Number.parseFloat(defaultStyle.paddingLeft),
+      paddingRight: Number.parseFloat(defaultStyle.paddingRight),
+    };
+  });
+  expect(layout.dialogOverflows).toBe(false);
+  expect(layout.resultsScrolls).toBe(true);
+  expect(layout.paddingLeft).toBeGreaterThanOrEqual(10);
+  expect(layout.paddingRight).toBeGreaterThanOrEqual(10);
+
+  // Arrow key moves keyboard focus with a visible focus ring without submitting.
+  await page.keyboard.press("ArrowDown");
+  const firstChoice = dialog.locator("button[data-model-choice]").first();
+  await expect(firstChoice).toBeFocused();
+  const focusOutlineWidth = await firstChoice.evaluate((el) => Number.parseFloat(window.getComputedStyle(el).outlineWidth));
+  expect(focusOutlineWidth).toBeGreaterThan(0);
+  expect(writes).toEqual([]);
+
+  // Filter and select a distant option.
+  await search.fill("Other Model 10");
+  await dialog.locator("button[data-model-choice]", { hasText: "Other Model 10" }).click();
   expect(writes).toEqual([{ action: "set", model_id: "other-9" }]);
   await expect(dialog).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Model: Other Model 10" })).toBeVisible();
