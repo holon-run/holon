@@ -148,8 +148,13 @@ class PublishTests(unittest.TestCase):
         self.bundle.write_bytes(b"verified candidate fixture")
         self.publisher = Publisher()
 
-    def upload(self, status="completed", notes="Conversation recovery and report access fixes."):
-        return alpha.publish(self.publisher, self.bundle, "0.50.1", 50001, status, notes)
+    def upload(
+        self, status="completed", notes="Conversation recovery and report access fixes.",
+        tester_mode="google-group",
+    ):
+        return alpha.publish(
+            self.publisher, self.bundle, "0.50.1", 50001, status, notes, tester_mode
+        )
 
     def commits(self):
         return [call for call in self.publisher.calls if call[1].endswith(":commit")]
@@ -249,6 +254,50 @@ class PublishTests(unittest.TestCase):
                 self.upload()
             self.assertFalse(any("uploadType" in call[1] for call in self.publisher.calls))
             self.assertEqual(self.publisher.calls[-1][0], "DELETE")
+
+    def test_missing_alpha_is_rejected_in_every_tester_mode(self):
+        for mode in alpha.TESTER_MODES:
+            with self.subTest(mode=mode):
+                self.publisher = Publisher()
+                self.publisher.tracks.pop(0)
+                with self.assertRaisesRegex(alpha.AlphaError, "Existing Alpha track"):
+                    self.upload(tester_mode=mode)
+                self.assertFalse(
+                    any("uploadType" in call[1] for call in self.publisher.calls)
+                )
+
+    def test_email_lists_mode_accepts_api_invisible_testers(self):
+        self.publisher.testers = {}
+        self.assertEqual(
+            self.upload(tester_mode="email-lists"),
+            hashlib.sha256(self.bundle.read_bytes()).hexdigest(),
+        )
+        self.assertEqual(self.publisher.testers, {})
+        self.assertFalse(
+            any(
+                method == "PUT" and "/testers/" in url
+                for method, url, _ in self.publisher.calls
+            )
+        )
+        self.assertEqual(len(self.commits()), 1)
+
+    def test_email_lists_mode_rejects_api_visible_google_groups(self):
+        with self.assertRaisesRegex(alpha.AlphaError, "Google Groups"):
+            self.upload(tester_mode="email-lists")
+        self.assertFalse(any("uploadType" in call[1] for call in self.publisher.calls))
+        self.assertEqual(self.commits(), [])
+
+    def test_email_lists_mode_still_rejects_visible_tester_changes(self):
+        self.publisher.testers = {}
+        self.publisher.mutate = "testers"
+        with self.assertRaisesRegex(alpha.AlphaError, "Alpha tester configuration"):
+            self.upload(tester_mode="email-lists")
+        self.assertEqual(self.commits(), [])
+
+    def test_unknown_tester_mode_makes_no_api_calls(self):
+        with self.assertRaisesRegex(alpha.AlphaError, "tester mode"):
+            self.upload(tester_mode="email")
+        self.assertEqual(self.publisher.calls, [])
 
     def test_existing_draft_or_rollout_is_not_overwritten(self):
         for status in ("draft", "inProgress", "halted"):

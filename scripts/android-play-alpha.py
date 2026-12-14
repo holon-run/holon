@@ -15,6 +15,9 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = "run.holon.android"
 TRACK = "alpha"
 GROUP = "holon-pioneers@googlegroups.com"
+# The Play Developer API only exposes Google Groups. Console email lists stay
+# invisible to edits.testers, so email-list tracks need an explicit mode.
+TESTER_MODES = ("google-group", "email-lists")
 API = f"https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{PACKAGE}/edits"
 UPLOAD = f"https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/{PACKAGE}/edits"
 
@@ -107,17 +110,24 @@ def discard_edit(session, edit):
         )
 
 
-def publish(session, bundle, name, code, status, notes):
+def publish(session, bundle, name, code, status, notes, tester_mode="google-group"):
     if status not in ("draft", "completed"):
         raise AlphaError("Only draft or completed Alpha releases are allowed.")
     if not notes.strip() or len(notes) > 500:
         raise AlphaError("Provide nonempty release notes of at most 500 characters.")
+    if tester_mode not in TESTER_MODES:
+        raise AlphaError("Unknown Alpha tester mode.")
     edit = request(session, "POST", API, json={})["id"]
     committed = False
     try:
         before, testers = snapshot(session, edit)
-        if TRACK not in before or GROUP not in testers.get("googleGroups", []):
+        if TRACK not in before:
+            raise AlphaError("Existing Alpha track is required.")
+        groups = testers.get("googleGroups", [])
+        if tester_mode == "google-group" and GROUP not in groups:
             raise AlphaError("Existing Alpha with Holon Pioneers is required.")
+        if tester_mode == "email-lists" and groups:
+            raise AlphaError("Alpha testers are Google Groups; use google-group mode.")
         releases = before[TRACK].get("releases", [])
         if any(release.get("status") != "completed" for release in releases):
             raise AlphaError("Resolve the existing Alpha draft or rollout before uploading.")
@@ -207,6 +217,10 @@ def main():
     upload.add_argument("metadata", type=Path)
     upload.add_argument("status", choices=("draft", "completed"))
     upload.add_argument("notes")
+    upload.add_argument(
+        "--tester-mode", choices=TESTER_MODES, default="google-group",
+        help="Alpha testers: API-visible Google Group or Console email lists.",
+    )
     args = parser.parse_args()
     if args.command == "prepare":
         name, code = prepare(args.version)
@@ -222,11 +236,19 @@ def main():
         scopes=["https://www.googleapis.com/auth/androidpublisher"],
     )
     with AuthorizedSession(credentials) as session:
-        digest = publish(session, bundle, name, code, args.status, args.notes)
+        digest = publish(
+            session, bundle, name, code, args.status, args.notes, args.tester_mode
+        )
+    tester_note = (
+        "Google Group（API 核验）"
+        if args.tester_mode == "google-group"
+        else "Console 邮件列表（API 不可见；本次未写入 testers）"
+    )
     report = (
         f"## Google Play Alpha\n- 包名：{PACKAGE}\n- 版本：{name} / {code}\n"
         f"- 状态：{args.status}\n- 来源：{subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()}\n"
         f"- AAB SHA-256: {digest}\n"
+        f"- 测试者：{tester_note}\n"
         "仅更新 Alpha；Holon Pioneers 与其他轨道保持不变。\n"
         "API 提交和读回成功；Google 审核及测试者实际可用状态仍需确认。\n"
     )
