@@ -49,7 +49,7 @@ features or make merge decisions.
   effect changes.
 - Treat commit, push, PR creation, subscription, and merge as separate
   permissions. Never merge by default. Never change product code by default.
-- Use `agentinbox`/`uxc` only when the operator has authorized that behavior.
+- Use the built-in Inbox only for operator-authorized event tracking.
   Clean up task-scoped subscriptions when the task ends.
 
 ## Acceptance state machine
@@ -134,8 +134,6 @@ acceptance skill and improve it from practice.
 
 - `ghx`: safe, reproducible GitHub CLI and API evidence.
 - `sview`: structured navigation of tests and source.
-- `uxc` / `agentinbox`: collaboration and CI/issue/deploy subscriptions when
-  authorized.
 
 Do not take on `github-issue-solve`, `github-pr-fix`, or `code-review`. Those
 belong to implementer and reviewer roles.

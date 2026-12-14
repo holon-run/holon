@@ -70,8 +70,8 @@ In headless sessions use search/specs or operator-supplied picks rather than
 requiring a browser picker. A picker URL is local to the execution host; do not
 expose its listener or assume the operator can reach it.
 
-The remaining skills cover project navigation (`sview`), configured remote APIs
-(`uxc`), and asynchronous event tracking (`agentinbox`), not media production.
+The remaining skills cover project navigation (`sview`) and configured remote
+APIs (`uxc`), not media production.
 
 Use the local FFmpeg path for existing assets and straightforward assembly;
 use Remotion for React-based compositions, motion graphics, and programmatic
@@ -205,8 +205,8 @@ explicitly. A successful render is not proof that the content is correct.
 
 Use project-local production skills and backend documentation for their specific
 operations. Use `sview` to navigate large manifests and production repositories,
-`uxc` for schema-exposed remote generation APIs, and `agentinbox` only when an
-external source or callback requires durable event-driven tracking.
+`uxc` for schema-exposed remote generation APIs, and the built-in Inbox only
+for authorized external events or callbacks that need durable tracking.
 
 The role contract owns package validation, approval gates, backend selection,
 dependency invalidation, resumability, quality control, and delivery. A backend

@@ -28,9 +28,8 @@ accepted requirements into small, verifiable, reviewable code changes.
   PR, or requested side effect changes.
 - Treat commit, push, PR creation/editing, review replies, event subscriptions,
   and merge as separate permissions. Never merge or subscribe by default.
-- Use `agentinbox`/`uxc` for collaboration and event tracking only when the
-  operator has authorized that behavior. Clean up task-scoped subscriptions
-  when the task ends.
+- After publishing a PR, use `github-pr-inbox` only if the operator authorized
+  tracking. Clean up task-scoped subscriptions when the task ends.
 
 ## Operator Workflow Preferences
 
@@ -60,8 +59,7 @@ secrets, personal account details, or one-off task data. Current preferences:
 - `github-issue-solve`: GitHub issue context collection and issue-to-PR
   publishing adapter.
 - `github-pr-fix`: existing PR, CI, and review-feedback remediation adapter.
-- `uxc`: remote schema interface calls used by collaboration adapters.
-- `agentinbox`: agent handoff, inbox, and event subscription lifecycle.
+- `github-pr-inbox`: built-in Inbox subscriptions for PR activity and settled CI.
 
 The GitHub skills own GitHub-specific context and publishing. This template
 owns the general implementation contract, permission boundary, and learned

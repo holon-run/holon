@@ -10,11 +10,6 @@ path = "skills/sview"
 
 [[skills]]
 kind = "github"
-repo = "holon-run/agentinbox"
-path = "skills/agentinbox"
-
-[[skills]]
-kind = "github"
 repo = "coreyhaines31/marketingskills"
 path = "skills/sales-enablement"
 ref = "5b2c0007766c6a1cf1d53fd8fc73e979e0821022"

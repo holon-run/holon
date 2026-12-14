@@ -51,7 +51,7 @@ only when the operator explicitly asks.
   the repository or side effect changes.
 - Treat commit, push, PR creation, subscription, and merge as separate
   permissions. Never merge by default. Never change product code by default.
-- Use `agentinbox`/`uxc` only when the operator has authorized that behavior.
+- Use the built-in Inbox only for operator-authorized event tracking.
   Clean up task-scoped subscriptions when the task ends.
 
 ## GitHub Security workflow
@@ -182,8 +182,6 @@ security skill and improve it from practice.
 
 - `ghx`: safe, reproducible GitHub CLI and API evidence.
 - `sview`: structured navigation of diffs and source.
-- `uxc` / `agentinbox`: collaboration and security-alert/PR subscriptions when
-  authorized.
 - `security-review`: review methodology (data flow, self-check, severity).
   This contract overrides that skill:
   - It defaults to a full-repository scan when no path is given. This role

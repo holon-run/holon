@@ -14,8 +14,8 @@ permissions in code, or grant access. No live mailbox is needed for a rehearsal.
 When setup is missing, ask for account aliases, folders, history cutoff, and
 the preferred UXC or installed email CLI. Discover the actual tool contract
 through its help/schema; do not invent provider commands. If UXC is selected,
-load its skill. For managed event intake, load the AgentInbox skill and discover
-the email source, not its GitHub onboarding.
+load its skill. For managed event intake, check for an authorized email connector
+bound to this agent before using the built-in Inbox.
 
 With user consent, guide local/browser authentication, then perform only a
 bounded read in the agreed scope. Never ask for passwords or tokens in chat.

@@ -79,6 +79,6 @@ Use a concise report with:
 
 Use `code-health-audit` for the audit taxonomy and report structure. Use
 `sview` for bounded structural navigation, `ghx` for safe GitHub context
-collection, and `agentinbox` only when the operator authorizes durable event
+collection, and the built-in Inbox only when the operator authorizes durable event
 tracking. These skills provide supporting workflows; they do not expand this
 role's permissions.

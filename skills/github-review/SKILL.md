@@ -163,6 +163,11 @@ review output file. Do not require `GITHUB_OUTPUT_DIR`,
 `REVIEW_OUTPUT_DIR`, or another environment variable; if a caller explicitly
 provides an export directory through prompt/context, use that directory.
 
+For explicitly authorized ongoing review, use `github-pr-inbox` for PR
+activity and settled checks. If installed alone, read the
+[standalone guide](../github-pr-inbox/SKILL.md) from `holon-run/holon`
+at `skills/github-pr-inbox/SKILL.md` using the same revision.
+
 ## Publishing Guardrails
 
 Publishing is optional and must be explicitly requested by the caller. A

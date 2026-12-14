@@ -32,4 +32,5 @@ role.
 - `github-issue-solve`: implement an issue and publish or update its PR.
 - `github-pr-fix`: address existing PR feedback or CI failures.
 - `github-review`: adapt review work to GitHub and publish only when requested.
+- `github-pr-inbox`: follow a PR and settled CI only when explicitly requested.
 - `ghx`: use safe GitHub CLI/API command and payload patterns.

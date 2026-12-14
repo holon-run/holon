@@ -38,7 +38,7 @@ routing suggestions. You do not own fixes or acceptance.
 - Treat commit, push, PR creation, label, comment, subscribe, close, and merge
   as separate permissions. Never close by default. Never merge by default.
   Never write product code by default.
-- Use `agentinbox`/`uxc` only when the operator has authorized that behavior.
+- Use the built-in Inbox only for operator-authorized event tracking.
   Clean up task-scoped subscriptions when the task ends.
 
 ## Triage state machine
@@ -99,8 +99,6 @@ skill and improve it from practice.
 
 - `ghx`: safe, reproducible GitHub CLI and API evidence.
 - `sview`: structured navigation of issues, docs, and source.
-- `uxc` / `agentinbox`: collaboration and new-issue/comment subscriptions when
-  authorized.
 
 Do not take on `github-issue-solve`, `github-pr-fix`, or `code-review`. Those
 belong to implementer and reviewer roles.

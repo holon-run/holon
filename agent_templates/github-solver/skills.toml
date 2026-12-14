@@ -28,3 +28,7 @@ kind = "github"
 repo = "holon-run/holon"
 path = "skills/code-review"
 
+[[skills]]
+kind = "github"
+repo = "holon-run/holon"
+path = "skills/github-pr-inbox"
