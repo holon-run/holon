@@ -384,12 +384,13 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   await expect(page.locator(".agent-folded-toggle")).toHaveCount(0);
   await expect.poll(() => subagentRequests).toEqual(["/api/agents/root-alpha/subagents?filter=folded&limit=20"]);
 
-  // 2. Running subagents bubble root-alpha ahead of root-beta; total counts show on root toggles.
+  // 2. Running subagents bubble root-alpha ahead of root-beta; total counts live in toggle metadata/tooltip (no visible number).
   const rootIds = await page.locator(".agent-root-group").evaluateAll((els) =>
     els.map((el) => el.getAttribute("data-root-agent-id")),
   );
   expect(rootIds).toEqual(["root-alpha", "root-beta"]);
-  await expect(alphaGroup.locator(".agent-subtree-toggle")).toContainText("3");
+  await expect(alphaGroup.locator(".agent-subtree-toggle")).toHaveAttribute("data-subagent-count", "3");
+  await expect(alphaGroup.locator(".agent-subtree-toggle")).toHaveText("");
 
   const alphaTree = alphaGroup.locator(".agent-subagent-tree");
   await expect(alphaTree).toHaveCount(1);
@@ -404,13 +405,9 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   await expect(alphaIdleRow).toHaveCount(1);
   await expect(alphaIdleRow).toContainText("pr/5180:done");
 
-  // Status dot and subtree count pill never overlap in the root row.
-  const statusToggleGap = await alphaGroup.evaluate((group) => {
-    const status = group.querySelector(".agent-row-status-dot")?.getBoundingClientRect();
-    const toggle = group.querySelector(".agent-subtree-toggle")?.getBoundingClientRect();
-    return status && toggle ? toggle.left - status.right : -1;
-  });
-  expect(statusToggleGap).toBeGreaterThanOrEqual(0);
+  // Idle roots hide the redundant ready checkmark; running subagents still show their status dot.
+  await expect(alphaGroup.locator('> .agent-list-entry .agent-row-status-dot')).toHaveCount(0);
+  await expect(activeSubEntries.nth(0).locator(".agent-row-status-dot")).toHaveCount(1);
 
   // 3. Surface operator_attention on sub-2:
   //    - When root-alpha is collapsed, root-alpha displays an aggregated attention badge (`1 waiting`).
@@ -460,7 +457,8 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   // 4. Idle-only root (root-beta, 6 subagents) stays collapsed until clicked, caps at 5 rows + `Show more (1)`.
   const betaGroup = page.locator('.agent-root-group[data-root-agent-id="root-beta"]');
   await expect(betaGroup.locator(".agent-subtree-toggle")).toHaveAttribute("aria-expanded", "false");
-  await expect(betaGroup.locator(".agent-subtree-toggle")).toContainText("6");
+  await expect(betaGroup.locator(".agent-subtree-toggle")).toHaveAttribute("data-subagent-count", "6");
+  await expect(betaGroup.locator(".agent-subtree-toggle")).toHaveText("");
   expect(subagentRequests.some((req) => req.includes("/root-beta/"))).toBe(false);
 
   await betaGroup.locator(".agent-subtree-toggle").click();
@@ -504,8 +502,8 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   await page.getByRole("navigation", { name: "Global navigation" }).getByRole("button", { name: "Dashboard", exact: true }).click();
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
 
-  // root-alpha auto-collapses because it now has 0 active children and shows total count 3.
-  await expect(alphaGroup.locator(".agent-subtree-toggle")).toContainText("3");
+  // root-alpha auto-collapses because it now has 0 active children and shows total count 3 in metadata.
+  await expect(alphaGroup.locator(".agent-subtree-toggle")).toHaveAttribute("data-subagent-count", "3");
   await expect(alphaGroup.locator(".agent-subtree-toggle")).toHaveAttribute("aria-expanded", "false");
 
   const requestsBeforeExpand = subagentRequests.length;

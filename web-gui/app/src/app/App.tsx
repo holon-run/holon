@@ -860,6 +860,7 @@ export function App() {
       : t("app.collapseSubagents", { count: entryOptions?.subagentCount ?? 0 });
     const toggleLabel = childAttentionText ? `${toggleBaseLabel} · ${childAttentionText}` : toggleBaseLabel;
 
+    const showStatusIndicator = status.kind !== "ready";
     return (
       <div
         className={`agent-list-entry${isSubagent ? " is-subagent" : ""}${isSelected ? " is-selected" : ""}${showSubtreeToggle ? " has-subtree-toggle" : ""}`}
@@ -881,10 +882,21 @@ export function App() {
             )
           }
         >
-          <AgentAvatar
-            agentId={agent.id}
-            expression={deriveAgentAvatarExpression(agent, agentStateIsCurrent)}
-          />
+          <span className="agent-avatar-wrap">
+            <AgentAvatar
+              agentId={agent.id}
+              expression={deriveAgentAvatarExpression(agent, agentStateIsCurrent)}
+            />
+            {unreadView && unreadView.count > 0 ? (
+              <span
+                className="agent-row-unread"
+                aria-label={unreadTitle(unreadView.count, t)}
+                title={unreadTitle(unreadView.count, t)}
+              >
+                {formatUnreadBadge(unreadView.count, false)}
+              </span>
+            ) : null}
+          </span>
           <span className="agent-row-main">
             <span className="agent-row-title">
               <strong>{agent.name ?? agent.id}</strong>
@@ -898,18 +910,11 @@ export function App() {
               </span>
             ) : null}
           </span>
-          <span className="agent-row-indicators">
-            {unreadView && unreadView.count > 0 ? (
-              <span
-                className="agent-row-unread"
-                aria-label={unreadTitle(unreadView.count, t)}
-                title={unreadTitle(unreadView.count, t)}
-              >
-                {formatUnreadBadge(unreadView.count, false)}
-              </span>
-            ) : null}
-            <AgentStatusIndicator className="agent-row-status-dot" status={status} />
-          </span>
+          {showStatusIndicator ? (
+            <span className="agent-row-indicators">
+              <AgentStatusIndicator className="agent-row-status-dot" status={status} />
+            </span>
+          ) : null}
         </button>
         {showSubtreeToggle ? (
           <button
@@ -919,6 +924,7 @@ export function App() {
             aria-expanded={!entryOptions?.subtreeCollapsed}
             aria-label={toggleLabel}
             title={toggleLabel}
+            data-subagent-count={entryOptions?.subagentCount ?? 0}
             data-child-attention-count={childAttention?.count}
             data-child-attention-tone={childAttention?.tone}
             onClick={(event) => {
@@ -926,8 +932,7 @@ export function App() {
               entryOptions?.onToggleSubtree?.();
             }}
           >
-            {entryOptions?.subtreeCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-            <span>{entryOptions?.subagentCount ?? 0}</span>
+            {entryOptions?.subtreeCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
             {childAttention ? <span className="agent-subtree-attention-dot" aria-hidden="true" /> : null}
           </button>
         ) : null}
