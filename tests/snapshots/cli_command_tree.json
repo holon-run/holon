@@ -865,7 +865,18 @@
   {
     "path": "config.credentials",
     "positionals": [],
-    "flags": [],
+    "flags": [
+      {
+        "long": "offline",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      }
+    ],
     "aliases": []
   },
   {
