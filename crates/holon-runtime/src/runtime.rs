@@ -2349,6 +2349,8 @@ pub struct SchedulerRecoveryCandidate {
     pub expected_queue_entry: Option<QueueEntryRecord>,
     pub proposed_queue_entry: Option<QueueEntryRecord>,
     pub proposed_commands: Vec<crate::domain::execution_protocol::ExecutionProtocolCommand>,
+    // Apply requires the in-memory audit candidate; serialized diagnostics
+    // are not a replayable repair plan.
     #[serde(skip)]
     offline_dispatch:
         Option<crate::runtime_db::offline_dispatch_repair::OfflineDispatchRepairCandidate>,
@@ -6634,6 +6636,22 @@ impl RuntimeHandle {
                 ));
             }
             command.fault = self.take_terminal_transition_fault();
+            #[cfg(test)]
+            if command.fault == Some(TransitionFaultPoint::TerminalBeginBusy) {
+                use crate::runtime_db::persistence::{
+                    mark_persistence_failure, PersistenceCertainty, PersistenceFailurePhase,
+                };
+                return Err(mark_persistence_failure(
+                    rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        None,
+                    )
+                    .into(),
+                    PersistenceCertainty::DefinitelyNotCommitted,
+                    PersistenceFailurePhase::Begin,
+                    None,
+                ));
+            }
             let completion = prepared_completion
                 .map(|prepared| {
                     let tool_execution = prepared.tool_execution.clone().ok_or_else(|| {
@@ -6954,21 +6972,46 @@ impl RuntimeHandle {
             terminal_execution_open_attempt_id(&self.inner.runtime_db, &record)
         })
         .await?;
-        let materialized_witness = crate::runtime_db::retry_reader_checkout(|| async {
-            terminal_execution_settlement_witness(
-                &self.inner.storage,
-                &self.inner.runtime_db,
-                &record,
-                terminal_transition,
-            )
-        })
-        .await;
         use crate::runtime_db::persistence::{
             persistence_certainty, sqlite_extended_code, PersistenceCertainty, PersistenceFailure,
-            PersistenceFailurePhase,
         };
         use crate::runtime_error::{is_retryable_storage_busy, StorageBusyRetry};
 
+        // This is read-only preparation, not a possibly committed write. Retry
+        // transient failures here, before attempting any terminal mutation.
+        let mut witness_retry = StorageBusyRetry::new();
+        let materialized_witness = loop {
+            let result = crate::runtime_db::retry_reader_checkout(|| async {
+                #[cfg(test)]
+                {
+                    let mut faults = self.inner.terminal_transition_faults.lock().unwrap();
+                    if faults.front() == Some(&TransitionFaultPoint::TerminalWitnessBusy) {
+                        faults.pop_front();
+                        return Err(rusqlite::Error::SqliteFailure(
+                            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                            None,
+                        )
+                        .into());
+                    }
+                }
+                terminal_execution_settlement_witness(
+                    &self.inner.storage,
+                    &self.inner.runtime_db,
+                    &record,
+                    terminal_transition,
+                )
+            })
+            .await;
+            match result {
+                Err(error) if witness_retry.record_attempt_and_should_retry(&error) => {
+                    let delay = witness_retry.next_backoff();
+                    #[cfg(test)]
+                    self.trace_terminal_settlement(TerminalSettlementStep::Backoff(delay));
+                    tokio::time::sleep(delay).await;
+                }
+                other => break other,
+            }
+        };
         let commit_intended = |fence| {
             Box::pin(self.commit_queue_terminal_settlement_with_evidence_inner(
                 record.clone(),
@@ -7055,17 +7098,13 @@ impl RuntimeHandle {
                 return Ok(TerminalSettlementDisposition::Intended);
             }
             let ambiguous = readback == TerminalSettlementReadback::Ambiguous;
-            // Neither a failed BEGIN nor a busy error outside the settlement transaction
-            // proves that this write reached the callback and then rolled back.
-            // A missing execution witness doesn't negate a confirmed rollback.
+            // A failed BEGIN is as safe to retry as a confirmed callback
+            // rollback. Never infer certainty from the SQLite code alone.
             let busy = is_retryable_storage_busy(&error);
             if materialization_failed
                 || !busy
-                || !failure.is_some_and(|failure| {
-                    failure.certainty() == PersistenceCertainty::DefinitelyNotCommitted
-                        && failure.phase() == PersistenceFailurePhase::Callback
-                        && failure.operation() == Some("runtime_db.prepared_input.queue_settle")
-                })
+                || persistence_certainty(&error)
+                    != Some(PersistenceCertainty::DefinitelyNotCommitted)
             {
                 if ambiguous {
                     diagnose("ambiguous_try_fenced_abort");
@@ -7089,7 +7128,10 @@ impl RuntimeHandle {
             })
             .await
             .inspect_err(|_| diagnose("abort_fence_read_failed"))?;
-            if canceled {
+            let settling_abort = record.status == QueueEntryStatus::Aborted
+                && terminal_transition.terminal.kind == TurnTerminalKind::Aborted
+                && terminal_transition.terminal.reason.as_deref() == Some("operator_aborted");
+            if canceled && !settling_abort {
                 diagnose("operator_abort_fenced");
                 return Err(error.context("operator-aborted input fenced terminal settlement"));
             }

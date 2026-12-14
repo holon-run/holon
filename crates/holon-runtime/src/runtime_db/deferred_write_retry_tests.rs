@@ -104,7 +104,7 @@ fn completed_queue_settlement_keeps_deferred_snapshot_fallback_without_replaying
     let fixture = Fixture::new()?;
     for fallback_busy in [false, true] {
         let mut attempts = 0;
-        let result = fixture.db.transaction_for_completed_queue_settlement(
+        let result = fixture.db.transaction_for_runtime_retried_settlement(
             RuntimeDbWriteContext::sync(
                 "runtime_db.prepared_input.queue_settle",
                 "runtime_metadata",

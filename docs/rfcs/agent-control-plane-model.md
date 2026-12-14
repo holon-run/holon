@@ -342,6 +342,11 @@ source/Turn/run, terminal queue claim, and settled attempt/outcome. Its
 session-bound proof is budgeted before decoding and revalidated at Finish;
 an abort is not converted into a recoverable startup interruption.
 
+Online terminal settlement retries transient locks only on proven non-commit.
+If readback is ambiguous, a retry or fallback abort must revalidate the same
+dequeued source, nonterminal Turn, and exact open attempt (or absence of one)
+under the writer lock. Changed evidence or cancellation prevents the fallback.
+
 The offline `debug runtime-db turn-settlement` and `debug scheduler-recovery`
 commands can repair a historical dispatch with a `started` memory checkpoint
 and no execution attempt. Holding the configured exclusive maintenance lock is
@@ -351,7 +356,8 @@ binding, checkpoint, and absence of live ownership in a single write
 transaction. It records the interruption and finishes the checkpoint with its
 original D1 memory settlement in that transaction. Live work and inconsistent
 receipts are refused; this authority is not available to online settlement or
-startup recovery.
+startup recovery. Serialized scheduler-recovery diagnostics are not an apply
+plan; the command applies only its in-memory audit candidate.
 
 Online admission, bootstrap, exact task/wait reentry, and debug recovery must
 all reject the cancelled source and its attached replay lineage. A new explicit

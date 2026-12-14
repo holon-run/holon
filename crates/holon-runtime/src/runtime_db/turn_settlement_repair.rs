@@ -576,10 +576,20 @@ fn inspect_candidate(
     agent_id: &str,
     turn_id: &str,
 ) -> Result<CandidateInspection> {
-    match offline_dispatch_repair::inspect_on(connection, agent_id, turn_id) {
-        Ok(Some(candidate)) => return Ok(CandidateInspection::OfflineDispatch(candidate)),
-        Ok(None) => {}
-        Err(error) => return Ok(skipped_inspection(agent_id, turn_id, error.to_string())),
+    // Route by the same Turn binding as load_snapshot, before evaluating
+    // any predicates specific to a zero-attempt dispatch.
+    let has_attempt: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM execution_protocol_attempts
+         WHERE agent_id = ?1 AND json_extract(payload_json, '$.turn_id') = ?2)",
+        params![agent_id, turn_id],
+        |row| row.get(0),
+    )?;
+    if !has_attempt {
+        match offline_dispatch_repair::inspect_on(connection, agent_id, turn_id) {
+            Ok(Some(candidate)) => return Ok(CandidateInspection::OfflineDispatch(candidate)),
+            Ok(None) => {}
+            Err(error) => return Ok(skipped_inspection(agent_id, turn_id, error.to_string())),
+        }
     }
     let snapshot = match load_snapshot(connection, agent_id, turn_id) {
         Ok(snapshot) => snapshot,

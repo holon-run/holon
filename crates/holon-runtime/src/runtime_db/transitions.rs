@@ -113,6 +113,10 @@ pub(crate) enum TransitionFaultPoint {
     #[cfg(test)]
     BeforeCommitBusy,
     #[cfg(test)]
+    TerminalBeginBusy,
+    #[cfg(test)]
+    TerminalWitnessBusy,
+    #[cfg(test)]
     BeforeCommitIndeterminate,
     #[cfg(test)]
     BeforeCommitStateConflict,

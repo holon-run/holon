@@ -157,15 +157,6 @@ fn inspect(conn: &Connection, agent_id: &str, turn_id: &str) -> Result<Option<Hi
         .context("original dispatch State missing")?;
     let state = decode_agent_state_payload(&state_json)?;
     ensure!(
-        state.id == agent_id
-            && state.status != AgentStatus::AwakeRunning
-            && state_status != "awake_running"
-            && state.current_run_id.is_none()
-            && state.current_turn_id.is_none()
-            && state.current_execution_binding.is_none(),
-        OfflineRepairRefusal::CurrentExecution
-    );
-    ensure!(
         state.turn_index == *turn_index && state.working_memory == start.baseline,
         DispatchMemoryError::BaselineAdvanced
     );
@@ -263,6 +254,27 @@ fn inspect(conn: &Connection, agent_id: &str, turn_id: &str) -> Result<Option<Hi
     )?;
     ensure!(!open, OfflineRepairRefusal::OpenAttempt);
     ensure!(!original_attempt, OfflineRepairRefusal::NonzeroAttempts);
+    // Normal terminal settlement, idle projection, and failure cleanup retain
+    // the historical turn and execution binding while clearing only the run
+    // pointer. Accept exactly that residue as evidence the run ended; any
+    // other live ownership still refuses the repair.
+    ensure!(
+        state.id == agent_id
+            && state.status != AgentStatus::AwakeRunning
+            && state_status != "awake_running"
+            && state.current_run_id.is_none()
+            && state
+                .current_turn_id
+                .as_deref()
+                .is_none_or(|current_turn_id| current_turn_id == turn_id)
+            && state
+                .current_execution_binding
+                .as_ref()
+                .is_none_or(|binding| {
+                    binding.turn_id == turn_id && binding.source_message_id == *message_id
+                }),
+        OfflineRepairRefusal::CurrentExecution
+    );
     let active_task: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM tasks WHERE status IN ('running','cancelling') AND
          (owner_agent_id = ?1 OR parent_agent_id = ?1 OR child_agent_id = ?1 OR last_turn_id = ?2))",
