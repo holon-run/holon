@@ -9,13 +9,13 @@ use holon_config::{
     ConnectorTransportConfigFile,
 };
 use serde_json::{json, Value};
+#[cfg(test)]
+use std::sync::Arc;
 use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
-    sync::Arc,
     time::Duration,
 };
-use tokio::sync::Mutex;
 use uxc_client::{
     jsonrpc::JsonRpcAdapter, openapi::OpenAPIAdapter, ClientAuth, ClientError, ClientProtocol,
     ProtocolAdapter, ServiceInfo, UxcClient, UxcClientOptions,
@@ -33,7 +33,7 @@ pub(super) async fn discover(
     home: &Path,
     id: &str,
     installation: &ConnectorInstanceConfigFile,
-    credential_lock: Arc<Mutex<()>>,
+    credential_lock: super::credentials::CredentialLock,
 ) -> Result<Discovery, McpHostError> {
     installation
         .validate(id)
@@ -109,7 +109,7 @@ pub(super) async fn invoke(
     installation: &ConnectorInstanceConfigFile,
     tool: &str,
     arguments: Value,
-    credential_lock: Arc<Mutex<()>>,
+    credential_lock: super::credentials::CredentialLock,
 ) -> Result<Value, McpHostError> {
     installation
         .validate(id)

@@ -555,7 +555,11 @@ impl AppConfig {
     }
 
     pub fn runtime_db_maintenance_lock_path(&self) -> PathBuf {
-        self.data_dir.join("state").join("runtime-maintenance.lock")
+        Self::maintenance_lock_path_for_home(&self.data_dir)
+    }
+
+    pub fn maintenance_lock_path_for_home(home: &std::path::Path) -> PathBuf {
+        home.join("state").join("runtime-maintenance.lock")
     }
 
     pub fn runtime_db_retention_policy(

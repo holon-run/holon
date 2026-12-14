@@ -97,7 +97,7 @@ configured/default address or an explicit `HOLON_HTTP_ADDR`), provider mutations
 target the responding daemon's config file without requiring it to match the
 CLI's. `config providers list` still reads the CLI's local file.
 
-`providers set/remove/headers` and `credentials set/remove` write through the reachable local daemon and report `applied_via: "daemon_api"` and `reload_generation` in stdout. Reload is asynchronous; removing a provider with no persisted entry returns `not_configured` without scheduling a new reload. When the daemon is unavailable, the commands write offline and report `applied_via: "offline_store"` without `reload_generation`. An API rejection does not trigger an offline write. Credential API writes require a Unix socket or a loopback IP and a daemon using the same config path.
+`providers set/remove/headers` write through the reachable local daemon and report `applied_via: "daemon_api"` and `reload_generation` in stdout. Reload is asynchronous; removing a provider with no persisted entry returns `not_configured` without scheduling a new reload. When the daemon is unavailable, the commands write offline and report `applied_via: "offline_store"` without `reload_generation`. An API rejection does not trigger an offline write.
 
 | Command | Args | Options | Output | Initial stability | Notes |
 |---|---|---|---|---:|---|
@@ -110,16 +110,16 @@ CLI's. `config providers list` still reads the CLI's local file.
 
 ### Credential configuration
 
-When using the daemon, `credentials set/remove` require its config path to match
-the CLI's. The CLI sends credential material only over a Unix socket or loopback
-HTTP. `credentials import` still writes to the offline store and does not
-schedule a reload.
+`credentials set/import/list/remove` require local daemon control access over a Unix socket or loopback IP literal and matching home and config paths. `list` returns redacted metadata only. `import` uses the same PUT as `set`. Online writes wait for reload and report `applied_via: "daemon_api"` and `reload_generation` on success. Reload failure does not imply commit failure. No error triggers offline fallback.
+
+After stopping the daemon, use `holon config credentials --offline <operation>` to acquire the exclusive maintenance lock. Offline writes report `applied_via: "offline_store"` without scheduling a reload or including `reload_generation`. OAuth stays local and operator-only and rejects `--offline`.
 
 | Command | Args | Options | Output | Initial stability | Notes |
 |---|---|---|---|---:|---|
-| `holon config credentials set` | `<PROFILE>` | required `--kind <KIND>`; one of `--stdin` or `--material <MATERIAL>` | JSON `{ "applied_via": ..., "credential": { "profile": ..., "kind": ..., "configured": true } }` | `stable` JSON | Locked by `tests/cli_json_contract.rs`; `--stdin` prompt goes to stderr; raw `--material` is intentionally discouraged for secrets. |
-| `holon config credentials list` | none | none | JSON credential profile list with `profile`, `kind`, and `configured`; credential material is never included | `stable` JSON | Locked by `tests/cli_json_contract.rs`; must not expose credential material. |
-| `holon config credentials remove` | `<PROFILE>` | none | JSON `{ "applied_via": ..., "credential": { "profile": ..., "kind": ..., "configured": false } }` | `stable` JSON | Locked by `tests/cli_json_contract.rs`; missing profiles return `kind: "unknown"` and `configured: false`. |
+| `holon config credentials set` | `<PROFILE>` | `--offline`; required `--kind <KIND>`; `--stdin`, `--material` or structured fields such as `--fields-json-stdin` | JSON `{ "applied_via": ..., "credential": { "profile": ..., "kind": ..., "configured": true } }` | `stable` JSON | Locked by `tests/cli_json_contract.rs`; `--stdin` prompt goes to stderr; raw `--material` is intentionally discouraged for secrets. |
+| `holon config credentials import` | `<PROFILE>` | `--offline`; `--from gh`; `--hostname <HOSTNAME>` | Same as `set`, including `reload_generation` on online success | `experimental` | Imports a `bearer_token` only. |
+| `holon config credentials list` | none | `--offline` | JSON credential profile list with `profile`, `kind`, and `configured`; credential material is never included | `stable` JSON | Locked by `tests/cli_json_contract.rs`; must not expose credential material. |
+| `holon config credentials remove` | `<PROFILE>` | `--offline` | JSON `{ "applied_via": ..., "credential": { "profile": ..., "kind": ..., "configured": false } }` | `stable` JSON | Locked by `tests/cli_json_contract.rs`; missing profiles return `kind: "unknown"` and `configured: false`. |
 
 ### Agent interaction and inspection
 

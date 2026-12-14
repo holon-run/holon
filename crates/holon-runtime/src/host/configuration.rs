@@ -36,23 +36,53 @@ impl RuntimeHost {
     }
 
     pub fn schedule_config_reload(&self) -> Result<u64> {
-        if self.inner.config_reload_closed.load(Ordering::Acquire) {
-            bail!("runtime config reload coordinator is shutting down");
-        }
-        let generation = self
-            .inner
-            .config_reload_requested_generation
-            .fetch_add(1, Ordering::AcqRel)
-            + 1;
+        self.commit_and_schedule_config_reload(|| Ok(()))
+            .map(|(_, generation)| generation)
+    }
+
+    pub async fn update_runtime_credential(
+        &self,
+        profile: &str,
+        entry: Option<holon_config::CredentialProfileFile>,
+    ) -> Result<(holon_config::CredentialProfileStatus, u64)> {
+        let profile = holon_config::normalize_credential_profile_id(profile)?;
+        let path = holon_config::credential_store_path(&self.config().home_dir);
+        let mut pending = self.inner.mcp_host.credential_lock.lock().await;
+        let previous = holon_config::load_credential_store_at(&path)?
+            .profiles
+            .remove(&profile);
+        let (status, generation) = self.commit_and_schedule_config_reload(|| match entry {
+            Some(entry) => holon_config::write_credential_profile_at(&path, &profile, entry),
+            None => holon_config::remove_credential_profile_at(&path, &profile),
+        })?;
+        pending.entry(profile).or_insert((generation, previous)).0 = generation;
+        Ok((status, generation))
+    }
+
+    /// Serialize admission with shutdown before committing; never undo another
+    /// writer's work by restoring a snapshot after a failed scheduling attempt.
+    fn commit_and_schedule_config_reload<T>(
+        &self,
+        commit: impl FnOnce() -> Result<T>,
+    ) -> Result<(T, u64)> {
         let mut handle = self
             .inner
             .config_reload_handle
             .lock()
             .expect("config reload handle lock poisoned");
+        if self.inner.config_reload_closed.load(Ordering::Acquire) {
+            bail!("runtime config reload coordinator is shutting down");
+        }
+        let result = commit()?;
+        self.inner
+            .config_reload_state
+            .store(CONFIG_RELOAD_APPLYING, Ordering::Release);
+        let generation = self
+            .inner
+            .config_reload_requested_generation
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
         if handle.is_none() {
-            if self.inner.config_reload_closed.load(Ordering::Acquire) {
-                bail!("runtime config reload coordinator is shutting down");
-            }
             let host = self.clone();
             *handle = Some(tokio::spawn(async move {
                 host.run_config_reload_coordinator().await;
@@ -60,10 +90,16 @@ impl RuntimeHost {
         }
         drop(handle);
         self.inner.config_reload_notify.notify_one();
-        Ok(generation)
+        Ok((result, generation))
     }
 
     pub fn config_reload_status(&self) -> ConfigReloadStatus {
+        // Never pair a previous failure with a newly admitted generation.
+        let _admission = self
+            .inner
+            .config_reload_handle
+            .lock()
+            .expect("config reload handle lock poisoned");
         let state = match self.inner.config_reload_state.load(Ordering::Acquire) {
             CONFIG_RELOAD_APPLYING => ConfigReloadState::Applying,
             CONFIG_RELOAD_COMPLETED => ConfigReloadState::Completed,
@@ -118,6 +154,12 @@ impl RuntimeHost {
                 match reload_result {
                     Ok(()) => {
                         self.inner
+                            .mcp_host
+                            .credential_lock
+                            .lock()
+                            .await
+                            .retain(|_, (requested, _)| *requested > generation);
+                        self.inner
                             .config_reload_completed_generation
                             .store(generation, Ordering::Release);
                         self.inner
@@ -130,6 +172,19 @@ impl RuntimeHost {
                             .expect("config reload error lock poisoned") = None;
                     }
                     Err(error) => {
+                        let _admission = self
+                            .inner
+                            .config_reload_handle
+                            .lock()
+                            .expect("config reload handle lock poisoned");
+                        if self
+                            .inner
+                            .config_reload_requested_generation
+                            .load(Ordering::Acquire)
+                            > generation
+                        {
+                            continue;
+                        }
                         self.inner
                             .config_reload_state
                             .store(CONFIG_RELOAD_FAILED, Ordering::Release);
@@ -227,16 +282,18 @@ impl RuntimeHost {
     }
 
     pub(super) async fn shutdown_config_reload_coordinator(&self) {
-        self.inner
-            .config_reload_closed
-            .store(true, Ordering::Release);
-        self.inner.config_reload_token.cancel();
-        let handle = self
-            .inner
-            .config_reload_handle
-            .lock()
-            .expect("config reload handle lock poisoned")
-            .take();
+        let handle = {
+            let mut handle = self
+                .inner
+                .config_reload_handle
+                .lock()
+                .expect("config reload handle lock poisoned");
+            self.inner
+                .config_reload_closed
+                .store(true, Ordering::Release);
+            self.inner.config_reload_token.cancel();
+            handle.take()
+        };
         if let Some(handle) = handle {
             let _ = handle.await;
         }

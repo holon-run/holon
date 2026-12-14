@@ -15,8 +15,8 @@
   },
   "embedded_docs": [
     {
-      "chars": 13095,
-      "estimated_tokens": 3274,
+      "chars": 13270,
+      "estimated_tokens": 3318,
       "slug": "cli",
       "title": "Holon CLI Control-Plane Contract"
     },

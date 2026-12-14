@@ -27,12 +27,16 @@ use uxc_mcp::{
 const OAUTH_REFRESH_SKEW_SECONDS: i64 = 60;
 const CREDENTIAL_STORE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
+// Retain the previous live value only until its reload has succeeded.
+pub(crate) type PendingCredentials = HashMap<String, (u64, Option<CredentialProfileFile>)>;
+pub(crate) type CredentialLock = Arc<AsyncMutex<PendingCredentials>>;
+
 /// Host-owned `CredentialProvider` reading and persisting refreshed credentials
 /// strictly in `$HOLON_HOME/credentials.json`.
 pub(crate) struct HolonMcpCredentialProvider {
     store_path: PathBuf,
     profile_id: String,
-    lock: Arc<AsyncMutex<()>>,
+    lock: CredentialLock,
     http: reqwest::Client,
     allow_custom_headers: bool,
 }
@@ -41,7 +45,7 @@ impl HolonMcpCredentialProvider {
     pub(crate) fn new(
         home_dir: &Path,
         profile_id: String,
-        lock: Arc<AsyncMutex<()>>,
+        lock: CredentialLock,
     ) -> Result<Self, McpHostError> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
@@ -57,19 +61,24 @@ impl HolonMcpCredentialProvider {
         })
     }
 
-    async fn load_profile(&self) -> Result<CredentialProfileFile, CredentialError> {
+    async fn load_profile(
+        &self,
+        pending: &PendingCredentials,
+    ) -> Result<CredentialProfileFile, CredentialError> {
         let path = self.store_path.clone();
         let profile_id = self.profile_id.clone();
-        let store = tokio::task::spawn_blocking(move || load_credential_store_at(&path))
-            .await
-            .map_err(|e| CredentialError::Message(format!("credential load task failed: {e}")))?
-            .map_err(|_| {
-                CredentialError::Message("failed to load Holon credential store".into())
-            })?;
-        let profile = store
-            .profiles
-            .get(&profile_id)
-            .cloned()
+        let profile = if let Some((_, active)) = pending.get(&profile_id) {
+            active.clone()
+        } else {
+            let store = tokio::task::spawn_blocking(move || load_credential_store_at(&path))
+                .await
+                .map_err(|e| CredentialError::Message(format!("credential load task failed: {e}")))?
+                .map_err(|_| {
+                    CredentialError::Message("failed to load Holon credential store".into())
+                })?;
+            store.profiles.get(&profile_id).cloned()
+        };
+        let profile = profile
             .filter(CredentialProfileFile::is_configured)
             .ok_or_else(|| {
                 CredentialError::Message(format!(
@@ -207,10 +216,11 @@ impl HolonMcpCredentialProvider {
     /// Load the profile from `$HOLON_HOME/credentials.json` under both in-process
     /// and cross-process locks, refreshing OAuth tokens when required.
     async fn load_and_refresh_profile(&self) -> Result<CredentialProfileFile, CredentialError> {
-        let _guard = self.lock.lock().await;
+        let pending = self.lock.lock().await;
         let _file_lock = self.acquire_store_lock().await?;
-        let mut profile = self.load_profile().await?;
-        if self.maybe_refresh_oauth(&mut profile).await? {
+        let mut profile = self.load_profile(&pending).await?;
+        if !pending.contains_key(&self.profile_id) && self.maybe_refresh_oauth(&mut profile).await?
+        {
             self.persist_profile(profile.clone()).await?;
         }
         Ok(profile)
@@ -227,7 +237,7 @@ pub(super) async fn schema_http_auth(
     home: &Path,
     id: &str,
     installation: &ConnectorInstanceConfigFile,
-    lock: Arc<AsyncMutex<()>>,
+    lock: CredentialLock,
 ) -> Result<uxc_client::ClientAuth, McpHostError> {
     let Some(profile_id) = &installation.credential_profile else {
         return Ok(uxc_client::ClientAuth::Anonymous);
@@ -235,13 +245,15 @@ pub(super) async fn schema_http_auth(
     let mut provider = HolonMcpCredentialProvider::new(home, profile_id.clone(), lock)?;
     // Fail before anonymous schema discovery if the profile is incompatible.
     // The provider then repeats the guard on every load, before any OAuth refresh.
+    let pending = provider.lock.lock().await;
     let profile = provider
-        .load_profile()
+        .load_profile(&pending)
         .await
         .map_err(|_| uxc_mcp::McpError::Authentication)?;
     if !profile.headers.is_empty() {
         return Err(unsupported_connector_credential_headers(id));
     }
+    drop(pending);
     provider.allow_custom_headers = false;
     Ok(uxc_client::ClientAuth::Managed(
         ManagedCredentials::default().with_provider(provider),
@@ -301,9 +313,12 @@ impl CredentialProvider for HolonMcpCredentialProvider {
     }
 
     async fn on_refresh(&self, credentials: &ManagedCredentials) -> Result<(), CredentialError> {
-        let _guard = self.lock.lock().await;
+        let pending = self.lock.lock().await;
         let _file_lock = self.acquire_store_lock().await?;
-        let mut profile = self.load_profile().await?;
+        let mut profile = self.load_profile(&pending).await?;
+        if pending.contains_key(&self.profile_id) {
+            return Err(CredentialError::Message("credential reload pending".into()));
+        }
         if let Some(token) = credentials
             .token
             .as_deref()
@@ -335,7 +350,7 @@ pub(crate) async fn build_connect_options(
     home_dir: &Path,
     installation_id: &str,
     installation: &ConnectorInstanceConfigFile,
-    credential_lock: Arc<AsyncMutex<()>>,
+    credential_lock: CredentialLock,
 ) -> Result<McpConnectOptions, McpHostError> {
     build_connect_options_with_fingerprint(home_dir, installation_id, installation, credential_lock)
         .await
@@ -348,7 +363,7 @@ pub(crate) async fn build_connect_options_with_fingerprint(
     home_dir: &Path,
     installation_id: &str,
     installation: &ConnectorInstanceConfigFile,
-    credential_lock: Arc<AsyncMutex<()>>,
+    credential_lock: CredentialLock,
 ) -> Result<(McpConnectOptions, Option<String>), McpHostError> {
     installation
         .validate(installation_id)

@@ -503,6 +503,15 @@ holon docs models --json         # 输出结构化 JSON（亦可使用 --output 
 
 ### 凭据设置
 
+`holon config credentials set/import/list/remove` 默认要求可访问的本地 daemon、
+有效的控制权限和相同的 home 与配置路径。请使用 Unix socket 或 `127.0.0.1`
+等回环 IP 字面量，不要使用主机名。写入后 CLI 等待运行时重载；若提示已提交
+但未生效，重试前请先核对存储中的 profile 和重载状态。任何错误都不会触发离线回退。
+
+本地维护时先停止 daemon，再显式指定离线模式，例如
+`holon config credentials --offline list`。此模式要求独占维护锁，不触发重载。
+OAuth 仍仅限本地操作员，不接受 `--offline`。
+
 ```bash
 holon config credentials set --kind api_key --stdin deepseek
 # 粘贴密钥，按 Enter，然后按 Ctrl+D
@@ -574,9 +583,8 @@ holon config providers headers set my-proxy --header "X-Custom=value"
 holon config providers headers unset my-proxy --name X-Custom
 ```
 
-当本地 daemon 可达时，`holon config providers` 和 `holon config credentials`
-的写入会通过 daemon 配置 API 应用并热加载，无需重启 daemon；当没有运行中的
-daemon 时，则回退到离线存储。
+本地 daemon 可达时，`holon config providers` 通过 daemon 配置 API 写入并安排
+热加载。没有运行中的 daemon 时，提供商写入会回退到离线存储，凭据命令则不会。
 
 ### HTTP 服务端
 

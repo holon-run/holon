@@ -270,11 +270,13 @@ for supported clients. Prefer a token file over an inline command-line secret.
 
 ### Token Profiles
 
-Store multiple tokens as named credential profiles, then select one by name:
+On a client-only machine, store tokens locally with `--offline`, then select
+one by name. If a local daemon manages this store, omit `--offline` to use
+its control API. The CLI no longer falls back to local files automatically.
 
 ```bash
-holon config credentials set office --kind bearer_token --stdin
-holon config credentials set home --kind bearer_token --stdin
+holon config credentials --offline set office --kind bearer_token --stdin
+holon config credentials --offline set home --kind bearer_token --stdin
 ```
 
 Then connect by profile name:

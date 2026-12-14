@@ -33,10 +33,26 @@ impl LocalConfigClient {
     /// discovered address (including the default); it isn't an explicit
     /// override unless `explicit_http` is provided.
     pub async fn probe(
-        mut config: ConnectionConfig,
+        config: ConnectionConfig,
         explicit_home: bool,
         explicit_http: Option<&OsStr>,
     ) -> Result<Option<(Self, RuntimeConfigReadResponse)>> {
+        let Some(client) = Self::connect(config, explicit_home, explicit_http)? else {
+            return Ok(None);
+        };
+        let result = match client.send(RequestSpec::get(CONFIG_PATH)).await {
+            Ok(body) => client.decode(&body)?,
+            Err(error) if is_local_runtime_absent(&error) => return Ok(None),
+            Err(error) => return Err(client.diagnostic("probe", failure_reason(&error))),
+        };
+        Ok(Some((client, result)))
+    }
+
+    fn connect(
+        mut config: ConnectionConfig,
+        explicit_home: bool,
+        explicit_http: Option<&OsStr>,
+    ) -> Result<Option<Self>> {
         let Some(transport) = select_transport(&config, explicit_home, explicit_http.is_some())?
         else {
             return Ok(None);
@@ -66,6 +82,7 @@ impl LocalConfigClient {
             .connect_timeout(TUI_LOCAL_NETWORK_POLICY.connect_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
+            .retry(reqwest::retry::never())
             .build()
             .with_context(|| {
                 format!(
@@ -84,12 +101,57 @@ impl LocalConfigClient {
             transport,
             endpoint,
         };
-        let result = match client.send(RequestSpec::get(CONFIG_PATH)).await {
-            Ok(body) => client.decode(&body)?,
-            Err(error) if is_local_runtime_absent(&error) => return Ok(None),
-            Err(error) => return Err(client.diagnostic("probe", failure_reason(&error))),
-        };
-        Ok(Some((client, result)))
+        Ok(Some(client))
+    }
+
+    /// Check locality before sending even the control token. No offline fallback, even on 404.
+    pub async fn credentials(
+        config: ConnectionConfig,
+        explicit_home: bool,
+        explicit_http: Option<&OsStr>,
+        caller: Option<String>,
+    ) -> Result<Self> {
+        let mut client = Self::connect(config, explicit_home, explicit_http)?
+            .context("no local daemon endpoint")?;
+        client.check_local_transport()?;
+        client.client = client.client.with_caller_agent_id(caller)?;
+        client.credential_runtime().await?;
+        Ok(client)
+    }
+
+    pub async fn credential_runtime(&self) -> Result<RuntimeConfigReadResponse> {
+        let config: RuntimeConfigReadResponse =
+            self.request("probe", RequestSpec::get(CONFIG_PATH)).await?;
+        if !config.ok
+            || config.config_file_path
+                != holon_config::persisted_config_path(&self.client.config.home_dir)
+        {
+            return Err(anyhow!(
+                "local daemon configuration path does not match the selected credential store"
+            ));
+        }
+        Ok(config)
+    }
+
+    pub async fn list_runtime_credentials(
+        &self,
+    ) -> Result<Vec<holon_config::CredentialProfileStatus>> {
+        #[derive(serde::Deserialize)]
+        struct List {
+            ok: bool,
+            profiles: Vec<holon_config::CredentialProfileStatus>,
+        }
+        self.check_local_transport()?;
+        let list: List = self
+            .request(
+                "credential list",
+                RequestSpec::get("/api/control/runtime/credentials"),
+            )
+            .await?;
+        if !list.ok {
+            return Err(self.diagnostic("credential list", "request rejected"));
+        }
+        Ok(list.profiles)
     }
 
     pub async fn update_runtime_config(
@@ -116,7 +178,7 @@ impl LocalConfigClient {
         profile: &str,
         profile_request: &SetRuntimeCredentialRequest,
     ) -> Result<RuntimeCredentialMutationResponse> {
-        self.request(
+        self.mutate_credential(
             "credential set",
             RequestSpec {
                 method: HttpMethod::Put,
@@ -134,7 +196,7 @@ impl LocalConfigClient {
         &self,
         profile: &str,
     ) -> Result<RuntimeCredentialMutationResponse> {
-        self.request(
+        self.mutate_credential(
             "credential remove",
             RequestSpec {
                 method: HttpMethod::Delete,
@@ -145,7 +207,28 @@ impl LocalConfigClient {
         .await
     }
 
-    fn credential_path(&self, profile: &str) -> Result<String> {
+    async fn mutate_credential(
+        &self,
+        action: &str,
+        request: RequestSpec,
+    ) -> Result<RuntimeCredentialMutationResponse> {
+        let unknown = "credential commit outcome unknown; inspect the store before retrying";
+        let body = self.send(request).await.map_err(|error| {
+            let diagnostic = self.diagnostic(action, failure_reason(&error));
+            if http_status(&error).is_some_and(|s| (400..500).contains(&s)) {
+                diagnostic
+            } else {
+                diagnostic.context(unknown)
+            }
+        })?;
+        let response: RuntimeCredentialMutationResponse = self.decode(&body).context(unknown)?;
+        if !response.ok || response.reload_generation == 0 {
+            return Err(anyhow!(unknown));
+        }
+        Ok(response)
+    }
+
+    fn check_local_transport(&self) -> Result<()> {
         if self.transport == Transport::Http {
             let url = url::Url::parse(&format!("http://{}", self.client.config.http_addr))?;
             if !match url.host() {
@@ -154,10 +237,15 @@ impl LocalConfigClient {
                 _ => false,
             } {
                 return Err(anyhow!(
-                    "credential mutations require a Unix socket or loopback IP address"
+                    "credentials require a Unix socket or loopback IP address"
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn credential_path(&self, profile: &str) -> Result<String> {
+        self.check_local_transport()?;
         let profile = holon_config::normalize_credential_profile_id(profile)?;
         // Encode the whole id as one path segment, including literal slashes.
         // HTTP URL parsers normalize dot segments even when percent-encoded.

@@ -205,11 +205,12 @@ holon daemon start --access tunnel --token-file ~/.holon/remote.token
 
 ### 凭据配置文件（Token Profiles）
 
-可以将多个服务端的 Token 存储为命名的凭据配置文件，方便后续按名称调用：
+纯客户端机器需要显式使用 `--offline` 将 Token 存为本地命名凭据，方便后续按名称调用。
+若本地 daemon 正在管理该存储，请省略 `--offline` 走控制面。CLI 不再自动降级到文件操作。
 
 ```bash
-holon config credentials set office --kind bearer_token --stdin
-holon config credentials set home --kind bearer_token --stdin
+holon config credentials --offline set office --kind bearer_token --stdin
+holon config credentials --offline set home --kind bearer_token --stdin
 ```
 
 随后按 profile 名称直接连接：

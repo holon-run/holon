@@ -51,6 +51,12 @@ use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
 const CONTROL_TOKEN: &str = "mcp-plugin-test-control-token";
 
 fn config_connector_command(home: &Path, base: &str) -> tokio::process::Command {
+    let mut command = config_command(home, base);
+    command.arg("connector");
+    command
+}
+
+fn config_command(home: &Path, base: &str) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_holon"));
     command
         .env_clear()
@@ -63,7 +69,7 @@ fn config_connector_command(home: &Path, base: &str) -> tokio::process::Command 
         )
         .env("HOLON_CONTROL_AUTH_MODE", "required")
         .env("HOLON_CONTROL_TOKEN", CONTROL_TOKEN)
-        .args(["config", "connector"])
+        .arg("config")
         .kill_on_drop(true);
     command
 }
@@ -477,6 +483,119 @@ async fn operator_mcp_crud_and_invalid_edits_are_atomic() -> Result<()> {
     assert_eq!(read(&["remove", "one"]).await?["removed_bindings"], 1);
     assert_eq!(read(&["list"]).await?["instances"], json!([]));
     assert!(!run(&["show", "one"]).await?.status.success());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn credential_import_and_rotation_reach_running_connector() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let state = MockMcpState::default();
+    let (base, server) = spawn_mock_mcp(state.clone()).await?;
+    let fixture = TestConfigBuilder::new()
+        .with_control_auth_mode(ControlAuthMode::Required)
+        .with_control_token(CONTROL_TOKEN)
+        .build();
+    let mut config = fixture.config().clone();
+    let home = config.home_dir.clone();
+    let gh = home.join("gh");
+    std::fs::write(
+        &gh,
+        "#!/bin/sh\nprintf '%s\\n' \"$MOCK_TOKEN\"\nprintf '%s\\n' \"$MOCK_TOKEN\" >&2\n",
+    )?;
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700))?;
+    config.stored_config.connectors.instances.insert("live".into(), serde_json::from_value(json!({
+        "transport":"streamable_http", "url":format!("{base}/mcp"), "credential_profile":"github"
+    }))?);
+    config
+        .stored_config
+        .connectors
+        .bindings
+        .push(ConnectorBindingConfigFile {
+            agent_id: "default".into(),
+            connector_id: "live".into(),
+            events: vec![],
+            tools: vec!["echo".into()],
+        });
+    support::persist_reload_config(&mut config)?;
+    let (host, control, _service) = spawn_server_with_config(config).await?;
+    for token in ["synthetic-first-bearer", "synthetic-second-bearer"] {
+        let output = config_command(&home, &control)
+            .env("PATH", &home)
+            .env("MOCK_TOKEN", token)
+            .args(["credentials", "import", "--from", "gh", "github"])
+            .output()
+            .await?;
+        for channel in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(channel).contains(token));
+        }
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        *state.expected_bearer.lock().unwrap() = Some(token.into());
+        let before = state.upstream_hits.load(Ordering::SeqCst);
+        host.mcp_call_tool("default", "live", "echo", Some(json!({"hello":"world"})))
+            .await?;
+        assert!(state.upstream_hits.load(Ordering::SeqCst) > before);
+    }
+    // Break only the asynchronous reload, after control authorization and PUT.
+    let path = host.config().config_file_path.clone();
+    let valid_config = std::fs::read(&path)?;
+    std::fs::write(&path, "invalid = [")?;
+    let failed = "synthetic-pending-bearer";
+    let output = config_command(&home, &control)
+        .args([
+            "credentials",
+            "set",
+            "github",
+            "--kind",
+            "bearer_token",
+            "--material",
+            failed,
+        ])
+        .output()
+        .await?;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains(failed));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(failed));
+    assert!(stderr.contains("committed but not applied"), "{stderr}");
+    let store = holon::config::credential_store_path(&home);
+    assert!(std::fs::read_to_string(&store)?.contains(failed));
+    // Tool admission also reads the binding file. Repair it without requesting
+    // another reload: the failed generation must still be invisible to MCP.
+    std::fs::write(&path, valid_config)?;
+    let before = state.upstream_hits.load(Ordering::SeqCst);
+    host.mcp_call_tool("default", "live", "echo", Some(json!({"hello":"world"})))
+        .await?;
+    assert!(state.upstream_hits.load(Ordering::SeqCst) > before);
+    let newest = "synthetic-newest-bearer";
+    let output = config_command(&home, &control)
+        .args([
+            "credentials",
+            "set",
+            "github",
+            "--kind",
+            "bearer_token",
+            "--material",
+            newest,
+        ])
+        .output()
+        .await?;
+    assert!(output.status.success());
+    *state.expected_bearer.lock().unwrap() = Some(newest.into());
+    host.mcp_call_tool("default", "live", "echo", Some(json!({"hello":"world"})))
+        .await?;
+    host.shutdown().await?;
+    let snapshot = std::fs::read(&store)?;
+    assert!(host
+        .update_runtime_credential("github", None)
+        .await
+        .is_err());
+    assert!(snapshot == std::fs::read(store)?);
+    server.abort();
     Ok(())
 }
 
