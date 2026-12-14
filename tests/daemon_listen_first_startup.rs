@@ -432,17 +432,24 @@ fn create_active_timer(fixture: &Fixture, agent_id: &str) {
 }
 
 fn wait_readiness(fixture: &mut Fixture, provider: &MockProvider) {
+    let _ = wait_healthy_ready(fixture, provider);
+}
+
+/// Wait until `/health` reports HTTP 200 with both `healthy == true` and
+/// `startup.phase == "ready"`. A 200 response while `reconciling` or
+/// `healthy == false` is explicitly not ready.
+fn wait_healthy_ready(fixture: &mut Fixture, provider: &MockProvider) -> Value {
     let deadline = Instant::now() + DEADLINE;
     loop {
         fixture.assert_alive();
         if let Ok((200, body)) = fixture.probe_json("/health", false) {
-            if body["startup"]["phase"] == "ready" {
-                return;
+            if body["healthy"] == true && body["startup"]["phase"] == "ready" {
+                return body;
             }
         }
         if Instant::now() >= deadline {
             panic!(
-                "daemon never reached ready ({:?} provider hits)\n{}",
+                "daemon never reached healthy+ready ({:?} provider hits)\n{}",
                 provider.hits(),
                 fixture.diagnostics()
             );
@@ -710,4 +717,168 @@ fn listen_first_status_reports_startup_field_while_recovering() {
     }
     // `/health` observed a real starting phase, not ready.
     assert_ne!(observed_phase, "ready", "/health must observe startup");
+}
+
+fn delete_agent_and_wait_completed(fixture: &mut Fixture, agent_id: &str) {
+    let response = fixture
+        .client
+        .delete(format!(
+            "http://{}/api/control/agents/{agent_id}",
+            fixture.address
+        ))
+        .bearer_auth(TOKEN)
+        .json(&json!({}))
+        .send()
+        .expect("delete agent");
+    assert!(
+        response.status().is_success(),
+        "agent {agent_id} deletion rejected: {:?}",
+        response.text()
+    );
+    let deadline = Instant::now() + STARTUP_PROBE_BUDGET;
+    loop {
+        fixture.assert_alive();
+        if let Ok((200, body)) = fixture.probe_json(
+            &format!("/api/control/agents/{agent_id}/delete-status"),
+            true,
+        ) {
+            if body["job"]["status"] == "completed" && body["job"]["phase"] == "finalize" {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "agent {agent_id} deletion never completed\n{}",
+            fixture.diagnostics()
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn stop_serve_gracefully(fixture: &mut Fixture) {
+    if let Some(mut child) = fixture.child.take() {
+        let _ = std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(child.id().to_string())
+            .status();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if child.try_wait().expect("poll serve stop").is_some() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = libc_kill(&mut child);
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let file_type = entry.file_type().unwrap();
+        let name = entry.file_name();
+        // Skip runtime sockets/pid/logs when restoring unconsumed state.
+        if name == "run" || name == "serve.stdout" || name == "serve.stderr" {
+            continue;
+        }
+        let target = dst.join(&name);
+        if file_type.is_dir() {
+            copy_dir_recursive(&entry.path(), &target);
+        } else if file_type.is_file() {
+            fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn listen_first_small_fixture_reconciles_independently_and_second_boot_is_idempotent() {
+    use rusqlite::{Connection, OpenFlags};
+
+    let _lock = server_lock();
+    let provider = MockProvider::start(Duration::ZERO);
+    let mut template = Fixture::new(&provider);
+    template.spawn_serve();
+    wait_healthy_ready(&mut template, &provider);
+
+    // Fixed active obligated agents (default main + 2 named active agents).
+    create_agent(&template, AGENT_ID);
+    create_active_timer(&template, AGENT_ID);
+    for active in ["active-01", "active-02"] {
+        create_agent(&template, active);
+        create_active_timer(&template, active);
+    }
+    // Legally completed deleted historical identities.
+    for deleted in ["deleted-01", "deleted-02"] {
+        create_agent(&template, deleted);
+        delete_agent_and_wait_completed(&mut template, deleted);
+    }
+    stop_serve_gracefully(&mut template);
+
+    // Independently restore the unconsumed template into a fresh isolated home.
+    let mut run = Fixture::new(&provider);
+    copy_dir_recursive(template.home.path(), run.home.path());
+
+    // First boot on restored copy.
+    run.spawn_serve();
+    let ready_body = wait_healthy_ready(&mut run, &provider);
+    assert_eq!(ready_body["healthy"], true, "{ready_body}");
+    assert_eq!(ready_body["startup"]["phase"], "ready", "{ready_body}");
+    let first_logs = run.diagnostics();
+    for marker in [
+        "storage_prepare",
+        "host_init",
+        "durable_reconcile",
+        "startup durable reconciliation completed",
+        "startup agent recovery summary",
+    ] {
+        assert!(
+            first_logs.contains(marker),
+            "first boot logs missing {marker:?}:\n{first_logs}"
+        );
+    }
+    stop_serve_gracefully(&mut run);
+
+    let db_path = run.path("state/runtime.sqlite");
+    let query_counts = |path: &std::path::Path| -> (usize, usize, usize, usize, usize, usize) {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let q = |sql: &str| -> usize { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+        (
+            q("SELECT COUNT(*) FROM agent_identities WHERE status = 'active'"),
+            q("SELECT COUNT(*) FROM agent_identities WHERE status = 'deleted'"),
+            q("SELECT COUNT(*) FROM agent_identity_reservations WHERE reservation_state = 'retired'"),
+            q("SELECT COUNT(*) FROM timers WHERE status = 'active'"),
+            q("SELECT COUNT(*) FROM dispatch_memory_checkpoints WHERE state != 'done'"),
+            q("SELECT COUNT(*) FROM audit_events WHERE kind = 'orphaned_queue_claim_recovered'"),
+        )
+    };
+    let counts_after_first = query_counts(&db_path);
+    assert_eq!(counts_after_first.0, 3, "active identities");
+    assert_eq!(counts_after_first.1, 2, "deleted identities");
+    assert_eq!(counts_after_first.2, 2, "retired reservations");
+    assert_eq!(counts_after_first.3, 3, "active timers");
+    assert_eq!(counts_after_first.4, 0, "unfinished checkpoints");
+
+    // Second boot on the same settled home must be strictly idempotent.
+    run.spawn_serve();
+    let second_ready = wait_healthy_ready(&mut run, &provider);
+    assert_eq!(second_ready["healthy"], true, "{second_ready}");
+    assert_eq!(second_ready["startup"]["phase"], "ready", "{second_ready}");
+    let second_logs = run.diagnostics();
+    assert!(
+        second_logs.contains("interrupted_turns=0")
+            && second_logs.contains("queue_entries_changed=0")
+            && second_logs.contains("invariant_violations=0"),
+        "second boot must reconcile cleanly with zero mutations:\n{second_logs}"
+    );
+    stop_serve_gracefully(&mut run);
+
+    let counts_after_second = query_counts(&db_path);
+    assert_eq!(
+        counts_after_second, counts_after_first,
+        "second boot must preserve counts without duplicate recovery events"
+    );
 }
