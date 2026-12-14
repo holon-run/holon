@@ -56,6 +56,50 @@ impl InboxStore {
         finish_binding(tx, &spec.binding_id)
     }
 
+    /// Create a binding at generation 1 if it does not yet exist, or return the
+    /// existing binding unmodified. Unlike `upsert_binding`, this never
+    /// overwrites an existing binding's policy/config and never reactivates a
+    /// revoked binding.
+    pub fn ensure_binding_if_absent(
+        &mut self,
+        spec: &BindingSpec,
+        now: DateTime<Utc>,
+    ) -> Result<InboxBinding> {
+        if spec.binding_id.is_empty() || spec.owner_agent_id.is_empty() {
+            return Err(InboxError::Invalid(
+                "binding and owner IDs must be nonempty",
+            ));
+        }
+        if spec.quiet_window_ms > i64::MAX as u64 || spec.max_hold_ms > i64::MAX as u64 {
+            return Err(InboxError::Invalid("binding wake window out of range"));
+        }
+        let tx = self.write()?;
+        if let Some(old) = binding(&tx, &spec.binding_id)? {
+            if old.spec.owner_agent_id != spec.owner_agent_id || old.spec.kind != spec.kind {
+                return Err(InboxError::ScopeMismatch);
+            }
+            return Ok(old);
+        }
+        tx.execute(
+            "INSERT INTO inbox_bindings
+                (binding_id,owner_agent_id,kind,notify_policy,quiet_window_ms,max_hold_ms,
+                 status,config_json,created_at,updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)",
+            params![
+                spec.binding_id,
+                spec.owner_agent_id,
+                spec.kind.sql(),
+                spec.notify_policy.sql(),
+                spec.quiet_window_ms,
+                spec.max_hold_ms,
+                spec.status.sql(),
+                spec.config.to_string(),
+                stamp(now)
+            ],
+        )?;
+        finish_binding(tx, &spec.binding_id)
+    }
+
     pub fn get_binding(&self, owner: &str, id: &str) -> Result<Option<InboxBinding>> {
         let binding = binding(&self.conn, id)?;
         match binding {

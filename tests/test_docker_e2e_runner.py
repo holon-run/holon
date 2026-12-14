@@ -1936,7 +1936,9 @@ class DockerE2ERunnerTests(unittest.TestCase):
             actual = []
             for _ in range(scenario.expected_phase()):
                 phase_request = request
-                if name == "scheduler-concurrent" and scenario.phase == 6:
+                if (name == "scheduler-concurrent" and scenario.phase == 6) or (
+                    name == "scheduler-checkpoint" and scenario.phase == 8
+                ):
                     phase_request = {
                         "input": [
                             {

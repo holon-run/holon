@@ -49,10 +49,14 @@ of 10,000 entries or 64 MiB (`429 inbox_backpressure`).
 
 `POST /api/callbacks/wake/:callback_token` is retained as a **deprecated**
 compatibility alias (returns `Deprecation: true` and `202 Accepted`) that routes
-through the Event Inbox ledger and wake bridge. It accepts inbox webhook tokens
-directly and falls back to active legacy `external_triggers` (`wake_hint`) records
-via a compatibility binding. Legacy `POST /api/callbacks/enqueue/:callback_token`
-and `POST /api/webhooks/generic/:agent_id` have been retired.
+through the Event Inbox ledger and `inbox_wake_bridge`. It accepts inbox webhook
+tokens directly and falls back to active legacy `external_triggers` (`wake_hint`)
+records via an isolated, create-if-absent `legacy-callback:{agent_id}` binding.
+Because wake delivery is agent-scoped through `inbox_wake_bridge`, it no longer
+auto-resolves `WaitFor(wake="external")` conditions; the agent inspects the
+inbox event and calls `PickWorkItem(clear_blocker=true, reason=...)` to resume a
+waiting WorkItem. Legacy `POST /api/callbacks/enqueue/:callback_token` and
+`POST /api/webhooks/generic/:agent_id` have been retired.
 
 | Method and route | Status / behavior |
 |---|---|

@@ -1215,8 +1215,11 @@ ID，单独传入其他 `providers.<id>.*` 键仍会失败。
 **`POST /api/callbacks/wake/:callback_token`** — 回调 wake（已废弃兼容别名）
 
 已废弃的兼容别名（返回 `Deprecation: true` 与 `202 Accepted`），统一经由 Event Inbox 投递：
-直接接受收件箱 Webhook token，或回退解析活跃的旧版 `wake_hint` 外部触发器。新集成请改用
-`POST /api/inbox/webhooks/:webhook_token`。旧版 `POST /api/webhooks/generic/:agent_id`
+直接接受收件箱 Webhook token，或回退解析活跃的旧版 `wake_hint` 外部触发器并写入独立的
+create-if-absent 兼容绑定（`legacy-callback:{agent_id}`）。唤醒经由 `inbox_wake_bridge`
+以 agent 级别投递，不再自动解开旧版 `WaitFor(wake="external")` 等待条件；被唤醒的 agent 需检查
+收件箱条目后显式调用 `PickWorkItem(clear_blocker=true, reason=...)` 恢复等待中的 WorkItem。
+新集成请改用 `POST /api/inbox/webhooks/:webhook_token`。旧版 `POST /api/webhooks/generic/:agent_id`
 与 `POST /api/callbacks/enqueue/:callback_token` 已下线移除。
 
 ## 消息结构

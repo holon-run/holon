@@ -552,3 +552,250 @@ pub async fn callback_enqueue_rejects_stopped_public_agent_after_restart() -> Re
     server2.abort();
     Ok(())
 }
+
+pub async fn callback_wake_alias_rejects_token_revoked_during_body_upload() -> Result<()> {
+    use axum::body::{Body, Bytes};
+    use axum::http::{Method, Request, StatusCode};
+    use futures_util::Stream;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context as TaskContext, Poll};
+    use tower::ServiceExt;
+
+    struct PausedBody {
+        first_chunk_polled: Option<tokio::sync::oneshot::Sender<()>>,
+        release: tokio::sync::oneshot::Receiver<()>,
+        emitted_first: bool,
+        done: bool,
+    }
+
+    impl Stream for PausedBody {
+        type Item = Result<Bytes, std::io::Error>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            if self.done {
+                return Poll::Ready(None);
+            }
+            if !self.emitted_first {
+                self.emitted_first = true;
+                if let Some(tx) = self.first_chunk_polled.take() {
+                    let _ = tx.send(());
+                }
+                return Poll::Ready(Some(Ok(Bytes::from_static(b"{\"part\":"))));
+            }
+            match Pin::new(&mut self.release).poll(cx) {
+                Poll::Ready(_) => {
+                    self.done = true;
+                    Poll::Ready(Some(Ok(Bytes::from_static(b"2}"))))
+                }
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    let (host, _base, server) = spawn_server().await?;
+    let runtime = host.default_runtime().await?;
+
+    let capability = runtime
+        .create_external_trigger(
+            "wake before revocation".into(),
+            "agentinbox".into(),
+            ExternalTriggerScope::Agent,
+            CallbackDeliveryMode::WakeHint,
+            None,
+            None,
+        )
+        .await?;
+    let callback_path = callback_path(&capability.trigger_url);
+
+    let (body_started_tx, body_started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let stream = PausedBody {
+        first_chunk_polled: Some(body_started_tx),
+        release: release_rx,
+        emitted_first: false,
+        done: false,
+    };
+
+    let router = http::router(AppState::for_tcp(host.clone()));
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(&callback_path)
+        .header("content-type", "application/json")
+        .body(Body::from_stream(stream))?;
+
+    let response_task = tokio::spawn(async move { router.oneshot(request).await });
+
+    // Wait until the handler has passed the initial token lookup and started reading the body.
+    body_started_rx
+        .await
+        .context("handler never started reading paused body")?;
+
+    // Revoke the legacy callback token while the body upload is paused.
+    runtime
+        .revoke_external_trigger(&capability.external_trigger_id)
+        .await?;
+
+    // Allow the body upload to complete.
+    let _ = release_tx.send(());
+
+    let response = response_task.await??;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // No compatibility binding or inbox entry should have been committed.
+    let status = host
+        .with_inbox(|store| store.agent_status("default"))
+        .await?;
+    assert_eq!(status.unread_count, 0);
+    assert_eq!(status.head_position, 0);
+    let binding = host
+        .with_inbox(|store| store.get_binding("default", "legacy-callback:default"))
+        .await?;
+    assert!(binding.is_none());
+
+    server.abort();
+    Ok(())
+}
+
+pub async fn callback_wake_alias_isolates_operator_legacy_callback_webhook_and_preserves_revocation(
+) -> Result<()> {
+    let (host, base, server) = spawn_server().await?;
+    let runtime = host.default_runtime().await?;
+    let client = reqwest::Client::new();
+
+    // Operator creates a user-managed webhook literally named `legacy-callback`
+    // with a custom quiet window and receive filter.
+    let operator_webhook: serde_json::Value = client
+        .post(format!(
+            "{base}/api/control/agents/default/inbox/webhooks/ensure"
+        ))
+        .json(&serde_json::json!({
+            "name": "legacy-callback",
+            "quiet_window_ms": 45_000,
+            "max_hold_ms": 90_000,
+            "filters": { "receive": { "include": { "event_name": ["operator.only"] } } }
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let operator_binding_id = operator_webhook["binding_id"]
+        .as_str()
+        .context("operator binding_id missing")?
+        .to_string();
+    assert_eq!(operator_binding_id, "webhook:default:legacy-callback");
+
+    let capability = runtime
+        .create_external_trigger(
+            "legacy wake".into(),
+            "agentinbox".into(),
+            ExternalTriggerScope::Agent,
+            CallbackDeliveryMode::WakeHint,
+            None,
+            None,
+        )
+        .await?;
+    let callback_path = callback_path(&capability.trigger_url);
+
+    // Legacy callback uses its isolated compatibility binding and does not
+    // overwrite the operator's `legacy-callback` webhook policy.
+    let first = client
+        .post(format!("{base}{callback_path}"))
+        .json(&serde_json::json!({ "step": 1 }))
+        .send()
+        .await?;
+    assert_eq!(first.status(), reqwest::StatusCode::ACCEPTED);
+    let first_body: serde_json::Value = first.json().await?;
+    assert_eq!(first_body["binding_id"], "legacy-callback:default");
+    assert_eq!(first_body["disposition"], "inserted");
+
+    let operator_after = host
+        .with_inbox({
+            let binding_id = operator_binding_id.clone();
+            move |store| store.get_binding("default", &binding_id)
+        })
+        .await?
+        .context("operator webhook binding missing")?;
+    assert_eq!(operator_after.spec.quiet_window_ms, 45_000);
+    assert_eq!(operator_after.spec.max_hold_ms, 90_000);
+    assert_eq!(
+        operator_after.spec.config,
+        serde_json::json!({ "filters": { "receive": { "include": { "event_name": ["operator.only"] } } } })
+    );
+
+    // Operator revokes their user-managed `legacy-callback` webhook; a legacy
+    // callback must NOT reactivate it.
+    client
+        .post(format!(
+            "{base}/api/control/agents/default/inbox/webhooks/revoke"
+        ))
+        .json(&serde_json::json!({ "name": "legacy-callback" }))
+        .send()
+        .await?
+        .error_for_status()?;
+
+    let second = client
+        .post(format!("{base}{callback_path}"))
+        .json(&serde_json::json!({ "step": 2 }))
+        .send()
+        .await?;
+    assert_eq!(second.status(), reqwest::StatusCode::ACCEPTED);
+
+    let operator_revoked = host
+        .with_inbox({
+            let binding_id = operator_binding_id.clone();
+            move |store| store.get_binding("default", &binding_id)
+        })
+        .await?
+        .context("operator webhook binding missing after revoke")?;
+    assert_eq!(
+        operator_revoked.spec.status,
+        holon_inbox::BindingStatus::Revoked
+    );
+
+    // Revoking the compatibility binding itself must also be respected (never
+    // reactivated by subsequent legacy callbacks).
+    let compat = host
+        .with_inbox(|store| store.get_binding("default", "legacy-callback:default"))
+        .await?
+        .context("compatibility binding missing")?;
+    host.with_inbox(move |store| {
+        store.bump_or_revoke_binding_generation(
+            holon_inbox::BindingScope {
+                owner_agent_id: "default",
+                binding_id: "legacy-callback:default",
+                generation: compat.generation,
+            },
+            holon_inbox::BindingStatus::Revoked,
+            chrono::Utc::now(),
+        )
+    })
+    .await?;
+
+    let third = client
+        .post(format!("{base}{callback_path}"))
+        .json(&serde_json::json!({ "step": 3 }))
+        .send()
+        .await?;
+    assert_eq!(third.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let compat_after = host
+        .with_inbox(|store| store.get_binding("default", "legacy-callback:default"))
+        .await?
+        .context("compatibility binding missing after third request")?;
+    assert_eq!(
+        compat_after.spec.status,
+        holon_inbox::BindingStatus::Revoked
+    );
+    let status = host
+        .with_inbox(|store| store.agent_status("default"))
+        .await?;
+    assert_eq!(status.unread_count, 2);
+
+    server.abort();
+    Ok(())
+}

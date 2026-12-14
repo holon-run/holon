@@ -222,3 +222,71 @@ fn webhook_purge_agent_clears_tokens_and_bindings() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn ensure_binding_if_absent_preserves_existing_policy_and_revocation() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let initial = holon_inbox::BindingSpec {
+        binding_id: "legacy-callback:alice".into(),
+        owner_agent_id: "alice".into(),
+        kind: holon_inbox::BindingKind::ExternalTrigger,
+        notify_policy: NotifyPolicy::Coalesced,
+        quiet_window_ms: 0,
+        max_hold_ms: 0,
+        status: BindingStatus::Active,
+        config: json!({}),
+    };
+    let created = store.ensure_binding_if_absent(&initial, at(0)).unwrap();
+    assert_eq!(created.generation, 1);
+    assert_eq!(created.spec.quiet_window_ms, 0);
+
+    // Operator customizes policy on the existing binding.
+    let customized = holon_inbox::BindingSpec {
+        quiet_window_ms: 30_000,
+        max_hold_ms: 60_000,
+        config: json!({ "filters": { "receive_event_types": ["deploy"] } }),
+        ..initial.clone()
+    };
+    store.upsert_binding(&customized, at(10)).unwrap();
+
+    // Calling ensure_binding_if_absent with defaults must preserve customized policy.
+    let preserved = store.ensure_binding_if_absent(&initial, at(20)).unwrap();
+    assert_eq!(preserved.generation, 1);
+    assert_eq!(preserved.spec.quiet_window_ms, 30_000);
+    assert_eq!(preserved.spec.max_hold_ms, 60_000);
+    assert_eq!(preserved.spec.config, customized.config);
+
+    // Revoking the binding must not be undone by ensure_binding_if_absent.
+    let revoked = store
+        .bump_or_revoke_binding_generation(
+            holon_inbox::BindingScope {
+                owner_agent_id: "alice",
+                binding_id: "legacy-callback:alice",
+                generation: preserved.generation,
+            },
+            BindingStatus::Revoked,
+            at(30),
+        )
+        .unwrap();
+    assert_eq!(revoked.spec.status, BindingStatus::Revoked);
+
+    let still_revoked = store.ensure_binding_if_absent(&initial, at(40)).unwrap();
+    assert_eq!(still_revoked.spec.status, BindingStatus::Revoked);
+    assert_eq!(still_revoked.generation, revoked.generation);
+
+    let err = store
+        .ingest(
+            holon_inbox::BindingScope {
+                owner_agent_id: "alice",
+                binding_id: "legacy-callback:alice",
+                generation: still_revoked.generation,
+            },
+            event(Some("evt-after-revoke")),
+            at(50),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        InboxError::BindingInactive(BindingStatus::Revoked)
+    ));
+}

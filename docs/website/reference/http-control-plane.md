@@ -1348,9 +1348,13 @@ delivery through `inbox_wake_bridge`. Enforces the mounted inbox payload limit
 
 Deprecated compatibility alias (`Deprecation: true`, `202 Accepted`) routed
 through Event Inbox. Accepts inbox webhook tokens directly or falls back to
-active legacy `wake_hint` external triggers. Prefer
-`POST /api/inbox/webhooks/:webhook_token` for new integrations. Legacy
-`POST /api/webhooks/generic/:agent_id` and
+active legacy `wake_hint` external triggers via an isolated, create-if-absent
+`legacy-callback:{agent_id}` compatibility binding. Wake delivery is
+agent-scoped through `inbox_wake_bridge` and does not auto-resolve legacy
+`WaitFor(wake="external")` conditions; the awakened agent inspects the inbox
+entry and explicitly calls `PickWorkItem(clear_blocker=true, reason=...)` to
+resume a waiting WorkItem. Prefer `POST /api/inbox/webhooks/:webhook_token` for
+new integrations. Legacy `POST /api/webhooks/generic/:agent_id` and
 `POST /api/callbacks/enqueue/:callback_token` have been retired.
 
 ## Message shapes

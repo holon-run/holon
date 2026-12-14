@@ -1249,11 +1249,13 @@ class Scenario:
                 ),
             )
         if self.phase == 8:
+            if not self.has_runtime_input("system_tick", "inbox wake"):
+                self.phase += 1
+                return 200, response(
+                    [text_item("Completed deterministic checkpoint WorkItem B.")],
+                    "resp_checkpoint_b_complete",
+                )
             self.phase += 1
-            return 200, response(
-                [text_item("Completed deterministic checkpoint WorkItem B.")],
-                "resp_checkpoint_b_complete",
-            )
         if self.phase == 9:
             return self.call(
                 "PickWorkItem",

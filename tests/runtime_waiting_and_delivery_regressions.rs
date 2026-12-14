@@ -66,6 +66,8 @@ http_async_tests!(
     callback_wake_alias_accepts_inbox_webhook_tokens_directly,
     wake_callback_without_content_type_accepts_binary_body,
     callback_enqueue_rejects_stopped_public_agent_after_restart,
+    callback_wake_alias_rejects_token_revoked_during_body_upload,
+    callback_wake_alias_isolates_operator_legacy_callback_webhook_and_preserves_revocation,
 );
 
 operator_ingress_async_tests!(

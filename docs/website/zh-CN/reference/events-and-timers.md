@@ -39,7 +39,7 @@ order: 39
 
 ## 已废弃的回调兼容路由
 
-`POST /api/callbacks/wake/:callback_token` 作为**已废弃**的兼容别名保留（返回 `Deprecation: true` 与 `202 Accepted`），并统一经由 Event Inbox 账本与唤醒桥投递：它可直接接受 inbox webhook token，也可回退解析活跃的旧版 `external_triggers`（`wake_hint`）记录。旧版 `POST /api/callbacks/enqueue/:callback_token` 与 `POST /api/webhooks/generic/:agent_id` 已下线移除。
+`POST /api/callbacks/wake/:callback_token` 作为**已废弃**的兼容别名保留（返回 `Deprecation: true` 与 `202 Accepted`），并统一经由 Event Inbox 账本与 `inbox_wake_bridge` 投递：它可直接接受 inbox webhook token，也可回退解析活跃的旧版 `external_triggers`（`wake_hint`）记录并写入独立的 create-if-absent 兼容绑定（`legacy-callback:{agent_id}`）。由于 `inbox_wake_bridge` 仅做 agent 级唤醒，该别名不再自动解开 `WaitFor(wake="external")` 等待条件，被唤醒的 agent 需检查收件箱事件并显式调用 `PickWorkItem(clear_blocker=true, reason=...)` 恢复等待中的 WorkItem。旧版 `POST /api/callbacks/enqueue/:callback_token` 与 `POST /api/webhooks/generic/:agent_id` 已下线移除。
 
 | 方法与路由 | 状态 / 行为 |
 |---|---|
