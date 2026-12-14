@@ -18718,6 +18718,185 @@
         ],
         "type": "object"
       },
+      "McpConnectorSessionKillRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "session_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_key"
+        ],
+        "title": "McpConnectorSessionKillRequest",
+        "type": "object"
+      },
+      "McpConnectorSessionKillResponse": {
+        "properties": {
+          "child_pid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "connector_id": {
+            "type": "string"
+          },
+          "killed": {
+            "type": "boolean"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "session_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "connector_id",
+          "session_key",
+          "killed"
+        ],
+        "title": "McpConnectorSessionKillResponse",
+        "type": "object"
+      },
+      "McpConnectorSessionListResponse": {
+        "properties": {
+          "agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "connector_id": {
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "properties": {
+                "agent_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "child_pid": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "connector_id": {
+                  "type": "string"
+                },
+                "exclusive_keys": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "idle": {
+                  "type": "boolean"
+                },
+                "idle_for_secs": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "idle_ttl_secs": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "in_flight": {
+                  "type": "boolean"
+                },
+                "last_activity_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "reuse_count": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "scope": {
+                  "type": "string"
+                },
+                "session_key": {
+                  "type": "string"
+                },
+                "transport": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "session_key",
+                "connector_id",
+                "scope",
+                "transport",
+                "idle",
+                "in_flight",
+                "idle_ttl_secs",
+                "idle_for_secs",
+                "last_activity_at",
+                "reuse_count"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "connector_id",
+          "items"
+        ],
+        "title": "McpConnectorSessionListResponse",
+        "type": "object"
+      },
+      "McpConnectorSessionRestartResponse": {
+        "properties": {
+          "connector_id": {
+            "type": "string"
+          },
+          "evicted_pooled_sessions": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "restarted_subscription_workers": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stopped_subscription_workers": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "connector_id",
+          "evicted_pooled_sessions",
+          "stopped_subscription_workers",
+          "restarted_subscription_workers"
+        ],
+        "title": "McpConnectorSessionRestartResponse",
+        "type": "object"
+      },
       "McpInstallationListResponse": {
         "properties": {
           "agent_id": {
@@ -39600,6 +39779,199 @@
           }
         ],
         "summary": "Set connector instance enabled",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/connectors/{connector_id}/sessions": {
+      "get": {
+        "description": "List active pooled MCP tool sessions for an explicit connector instance across all agents, or filter by an explicit agent_id query parameter. Declared caller context is for audit tracing only and never restricts visibility to self.",
+        "operationId": "listConnectorSessions",
+        "parameters": [
+          {
+            "description": "Connector ID.",
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional explicit agent ID filter for per-agent pooled sessions. Omitting agent_id returns all active sessions for the target connector.",
+            "in": "query",
+            "name": "agent_id",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpConnectorSessionListResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List active connector MCP sessions",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/connectors/{connector_id}/sessions/kill": {
+      "post": {
+        "description": "Evict and close one active pooled MCP tool session matching the exact session_key under the target connector instance. The next tool call rebuilds the session using existing pool logic.",
+        "operationId": "killConnectorSession",
+        "parameters": [
+          {
+            "description": "Connector ID.",
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpConnectorSessionKillRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpConnectorSessionKillResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Kill one connector MCP session",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/connectors/{connector_id}/sessions/restart": {
+      "post": {
+        "description": "Evict all pooled MCP tool sessions and cancel/rebuild all active MCP subscription poll/stream workers for the target connector instance without modifying binding generation, remote checkpoints, or connector configuration.",
+        "operationId": "restartConnectorSessions",
+        "parameters": [
+          {
+            "description": "Connector ID.",
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpConnectorSessionRestartResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Restart all connector MCP sessions",
         "tags": [
           "control"
         ]

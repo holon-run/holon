@@ -20,6 +20,7 @@ use holon_inbox::{
 };
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeMap, time::Duration};
+use tokio::sync::MutexGuard as AsyncMutexGuard;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uxc_mcp::{
@@ -284,6 +285,7 @@ pub(crate) fn spawn_persisted_subscriptions(host: &RuntimeHost) {
 }
 
 pub(crate) async fn cancel_agent_subscriptions(host: &RuntimeHost, agent_id: &str) {
+    let _lifecycle = host.inner.mcp_host.worker_lifecycle_lock.lock().await;
     let handles: Vec<ActiveWorker> = {
         let mut workers = host.inner.mcp_host.workers.lock().unwrap();
         let keys: Vec<String> = workers
@@ -295,25 +297,31 @@ pub(crate) async fn cancel_agent_subscriptions(host: &RuntimeHost, agent_id: &st
             .filter_map(|k| workers.remove(&k))
             .collect()
     };
-    for worker in handles {
+    for worker in &handles {
         worker.cancel.cancel();
+    }
+    for worker in handles {
         let _ = worker.handle.await;
     }
 }
 
 pub(crate) async fn shutdown_all(host: &RuntimeHost) {
     host.inner.mcp_host.shutdown_token.cancel();
+    let _lifecycle = host.inner.mcp_host.worker_lifecycle_lock.lock().await;
     let workers: Vec<ActiveWorker> = {
         let mut guard = host.inner.mcp_host.workers.lock().unwrap();
         guard.drain().map(|(_, worker)| worker).collect()
     };
-    for worker in workers {
+    for worker in &workers {
         worker.cancel.cancel();
+    }
+    for worker in workers {
         let _ = worker.handle.await;
     }
 }
 
 async fn stop_worker(host: &RuntimeHost, binding_id: &str) {
+    let _lifecycle = host.inner.mcp_host.worker_lifecycle_lock.lock().await;
     let worker = {
         let mut workers = host.inner.mcp_host.workers.lock().unwrap();
         workers.remove(binding_id)
@@ -324,15 +332,95 @@ async fn stop_worker(host: &RuntimeHost, binding_id: &str) {
     }
 }
 
-async fn ensure_worker_running(host: &RuntimeHost, binding: InboxBinding) {
+pub(crate) async fn restart_connector_subscriptions_locked(
+    host: &RuntimeHost,
+    connector_id: &str,
+    connector_enabled: bool,
+    lifecycle: &AsyncMutexGuard<'_, ()>,
+) -> Result<(usize, usize), McpHostError> {
+    let removed: Vec<(ActiveWorker, bool)> = {
+        let mut workers = host.inner.mcp_host.workers.lock().unwrap();
+        let keys: Vec<String> = workers
+            .iter()
+            .filter(|(_, w)| w.connector_id == connector_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| {
+                workers.remove(&k).map(|worker| {
+                    let was_active = !worker.handle.is_finished();
+                    (worker, was_active)
+                })
+            })
+            .collect()
+    };
+
+    for (worker, _) in &removed {
+        worker.cancel.cancel();
+    }
+    let mut stopped = 0usize;
+    for (worker, was_active) in removed {
+        let _ = worker.handle.await;
+        if was_active {
+            stopped += 1;
+        }
+    }
+
+    if !connector_enabled || host.inner.mcp_host.shutdown_token.is_cancelled() {
+        return Ok((stopped, 0));
+    }
+
+    let bindings = host
+        .with_inbox(|store| store.list_all_bindings_by_kind(BindingKind::McpSubscription))
+        .await
+        .map_err(McpHostError::Storage)?;
+
+    let mut restarted = 0usize;
+    for binding in bindings {
+        if !matches!(
+            binding.spec.status,
+            BindingStatus::Opening | BindingStatus::Active | BindingStatus::Degraded
+        ) {
+            continue;
+        }
+        let Ok(parsed) =
+            serde_json::from_value::<PersistedMcpSubscriptionConfig>(binding.spec.config.clone())
+        else {
+            continue;
+        };
+        if parsed.connector_id != connector_id {
+            continue;
+        }
+        if ensure_worker_running_locked(host, binding, lifecycle).await {
+            restarted += 1;
+        }
+    }
+
+    Ok((stopped, restarted))
+}
+
+async fn ensure_worker_running(host: &RuntimeHost, binding: InboxBinding) -> bool {
+    let lifecycle = host.inner.mcp_host.worker_lifecycle_lock.lock().await;
+    ensure_worker_running_locked(host, binding, &lifecycle).await
+}
+
+async fn ensure_worker_running_locked(
+    host: &RuntimeHost,
+    binding: InboxBinding,
+    _lifecycle: &AsyncMutexGuard<'_, ()>,
+) -> bool {
     if tokio::runtime::Handle::try_current().is_err() {
-        return;
+        return false;
     }
     if host.inner.mcp_host.shutdown_token.is_cancelled() {
-        return;
+        return false;
     }
     let binding_id = binding.spec.binding_id.clone();
     let owner_agent_id = binding.spec.owner_agent_id.clone();
+    let connector_id =
+        serde_json::from_value::<PersistedMcpSubscriptionConfig>(binding.spec.config.clone())
+            .map(|cfg| cfg.connector_id)
+            .unwrap_or_default();
     let generation = binding.generation;
     let config_snapshot = binding.spec.config.clone();
 
@@ -341,13 +429,13 @@ async fn ensure_worker_running(host: &RuntimeHost, binding: InboxBinding) {
             let mut workers = host.inner.mcp_host.workers.lock().unwrap();
             if let Some(existing) = workers.get(&binding_id) {
                 if existing.generation > generation {
-                    return;
+                    return false;
                 }
                 if existing.generation == generation
                     && existing.config_snapshot == config_snapshot
                     && !existing.handle.is_finished()
                 {
-                    return;
+                    return false;
                 }
                 workers.remove(&binding_id)
             } else {
@@ -361,13 +449,14 @@ async fn ensure_worker_running(host: &RuntimeHost, binding: InboxBinding) {
                     binding_id,
                     ActiveWorker {
                         owner_agent_id,
+                        connector_id,
                         generation,
                         config_snapshot,
                         cancel,
                         handle,
                     },
                 );
-                return;
+                return true;
             }
         };
         if let Some(existing) = existing_to_stop {
@@ -503,6 +592,10 @@ async fn run_poll_worker(
             };
             match McpClient::connect(options).await {
                 Ok(connected) => {
+                    if cancel.is_cancelled() {
+                        let _ = connected.close().await;
+                        break;
+                    }
                     client = Some(connected);
                 }
                 Err(err) => {
@@ -888,7 +981,13 @@ async fn run_stream_worker(
         };
 
         let mut client = match McpClient::connect(options).await {
-            Ok(client) => client,
+            Ok(client) => {
+                if cancel.is_cancelled() {
+                    let _ = client.close().await;
+                    break;
+                }
+                client
+            }
             Err(err) => {
                 record_health_degraded(
                     &host,
@@ -912,7 +1011,14 @@ async fn run_stream_worker(
         stream_params.cursor = current.remote_checkpoint.clone();
 
         let mut handle = match client.open_event_stream(stream_params).await {
-            Ok(handle) => handle,
+            Ok(handle) => {
+                if cancel.is_cancelled() {
+                    let _ = client.close_event_stream(handle).await;
+                    let _ = client.close().await;
+                    break;
+                }
+                handle
+            }
             Err(err) => {
                 let _ = client.close().await;
                 record_health_degraded(
