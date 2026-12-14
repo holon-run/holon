@@ -70,6 +70,8 @@ pub(crate) struct TerminalSettlementFence {
     turn: TurnRecord,
     attempt: Option<crate::domain::execution_protocol::ExecutionAttempt>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pending_command: Option<Box<ToolExecutionRecord>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     abort_intent: Option<crate::runtime_db::current_run_abort::CurrentRunAbortIntent>,
 }
 
@@ -82,7 +84,7 @@ impl TerminalSettlementFence {
         abort_retry: Option<&TurnRecord>,
     ) -> Result<Self> {
         let fence = runtime_db
-            .read_for_preparation(|tx| Self::read_tx(tx, record, turn_id, abort_retry))?;
+            .read_for_preparation(|tx| Self::read_tx(tx, record, turn_id, abort_retry, None))?;
         anyhow::ensure!(
             fence
                 .attempt
@@ -94,11 +96,39 @@ impl TerminalSettlementFence {
         Ok(fence)
     }
 
+    pub(crate) fn for_command_exit(
+        runtime_db: &RuntimeDb,
+        record: &QueueEntryRecord,
+        run_id: &str,
+        attempt_id: &str,
+        pending: &ToolExecutionRecord,
+    ) -> Result<Self> {
+        let turn_id = pending.turn_id.as_deref().context("missing command Turn")?;
+        let fence = runtime_db.read_for_preparation(|tx| {
+            Self::read_tx(tx, record, turn_id, None, Some(&pending.id))
+        })?;
+        anyhow::ensure!(
+            fence.turn.run_id.as_deref() == Some(run_id)
+                && fence.turn.turn_index == pending.turn_index
+                && fence.attempt.as_ref().is_some_and(|attempt| {
+                    // Activation attempts may predate run allocation. The linked
+                    // Turn above must always carry the exact run.
+                    attempt.attempt_id == attempt_id
+                        && attempt.run_id.as_deref().is_none_or(|id| id == run_id)
+                })
+                && pending.status == crate::types::ToolExecutionStatus::Pending
+                && fence.pending_command.as_deref() == Some(pending),
+            "foreground command no longer owns the pending attempt {attempt_id}"
+        );
+        Ok(fence)
+    }
+
     fn read_tx(
         tx: &Transaction<'_>,
         record: &QueueEntryRecord,
         turn_id: &str,
         abort_retry: Option<&TurnRecord>,
+        command_id: Option<&str>,
     ) -> Result<Self> {
         use crate::domain::execution_protocol::ExecutionAttemptState;
         let payload: String = tx.query_row(
@@ -187,6 +217,12 @@ impl TerminalSettlementFence {
             queue,
             turn,
             attempt: attempt.cloned(),
+            pending_command: command_id
+                .map(|id| {
+                    crate::runtime_db::evidence::committed_tool_tx(tx, &record.agent_id, id)
+                        .map(Box::new)
+                })
+                .transpose()?,
             abort_intent,
         })
     }
@@ -207,7 +243,10 @@ impl TerminalSettlementFence {
                         tx,
                         record,
                         &self.turn.turn_id,
-                        self.abort_intent.as_ref().and(command.turn_record.as_ref())
+                        self.abort_intent.as_ref().and(command.turn_record.as_ref()),
+                        self.pending_command
+                            .as_ref()
+                            .map(|pending| pending.id.as_str()),
                     )?,
             "terminal settlement fence changed before settlement"
         );

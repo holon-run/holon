@@ -895,7 +895,8 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             .read_resident_agent(|guard| {
                 guard.state.status != AgentStatus::Stopped
                     && (guard.state.status == AgentStatus::AwakeRunning
-                        || guard.state.current_run_id.is_some())
+                        || guard.state.current_run_id.is_some()
+                        || guard.state.current_turn_id.is_some())
                     && !guard
                         .state
                         .current_run_id
@@ -926,15 +927,52 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         boundary: StaleRunProjectionBoundary,
     ) -> Result<StaleRunProjectionReconciliation> {
         let mut guard = self.runtime.begin_mutation().await?;
-        if guard.state.status == AgentStatus::Stopped
-            || (guard.state.status != AgentStatus::AwakeRunning
-                && guard.state.current_run_id.is_none())
-        {
+        if guard.state.status == AgentStatus::Stopped {
             return Ok(StaleRunProjectionReconciliation::NoChange);
         }
 
         let projected_run_id = guard.state.current_run_id.clone();
         let handle = guard.current_run_abort.as_ref().cloned();
+        // A missing cancellation handle does not prove that the foreground
+        // writer exited. Preserve the dispatch, even if already projected idle.
+        if handle.is_none() {
+            if let Some(turn_id) = guard.state.current_turn_id.clone() {
+                if let Some(pending) = self
+                    .runtime
+                    .storage()
+                    .read_tool_executions_for_turn(&turn_id)?
+                    .into_iter()
+                    .find(|tool| {
+                        tool.status == crate::types::ToolExecutionStatus::Pending
+                            && crate::tool::names::EXTERNAL_COMMAND_TOOLS
+                                .contains(&tool.tool_name.as_str())
+                    })
+                {
+                    let recovery = "Verify executor quiescence, then use startup recovery; do not rerun the command";
+                    let event = AuditEvent::legacy(
+                        "foreground_command_ownership_unknown",
+                        serde_json::json!({
+                            "agent_id": guard.state.id,
+                            "turn_id": turn_id,
+                            "run_id": projected_run_id,
+                            "binding": guard.state.current_execution_binding,
+                            "tool_execution_id": pending.id,
+                            "call_binding": pending.call_binding,
+                            "boundary": boundary.as_str(),
+                            "recovery": recovery,
+                        }),
+                    );
+                    guard.append_original_audit_event(event).await?;
+                    bail!(
+                        "foreground_command_ownership_unknown: turn={turn_id} tool={}; {recovery}",
+                        pending.id
+                    );
+                }
+            }
+        }
+        if guard.state.status != AgentStatus::AwakeRunning && projected_run_id.is_none() {
+            return Ok(StaleRunProjectionReconciliation::NoChange);
+        }
         match (projected_run_id.as_deref(), handle.as_ref()) {
             (Some(projected_run_id), Some(handle)) if handle.run_id == projected_run_id => {
                 return Ok(StaleRunProjectionReconciliation::NoChange);
