@@ -170,20 +170,12 @@ function parseTimestampMs(value: string | null | undefined): number {
   return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
 }
 
-function isRunningAgent(agent: AgentSummary): boolean {
-  const lifecycle = agent.lifecycle.trim().toLowerCase().replace(/[_\s]+/g, "-");
-  if (lifecycle === "booting") return true;
-  return deriveAgentStatusProjection(agent, true).kind === "running";
-}
-
 function isStoppedAgent(agent: AgentSummary): boolean {
   return !agent.operatorAttention && deriveAgentStatusProjection(agent, true).kind === "stopped";
 }
 
 function agentSortTier(agent: AgentSummary): number {
-  if (isRunningAgent(agent)) return 0;
-  if (isStoppedAgent(agent)) return 2;
-  return 1;
+  return isStoppedAgent(agent) ? 1 : 0;
 }
 
 function agentActivityMs(
@@ -196,6 +188,22 @@ function agentActivityMs(
     parseTimestampMs(activity?.briefAt),
     parseTimestampMs(agent.latestBriefAt),
     parseTimestampMs(agent.operatorAttention?.since),
+  );
+}
+
+/**
+ * Only bubble persistent operator-facing signals (attention or direct operator chat)
+ * from active children to their Level 0 root. Ignoring ephemeral child briefs avoids
+ * bouncing the root up right before a subagent folds back into the idle list.
+ */
+function childBubbledActivityMs(
+  child: AgentSummary,
+  activityByAgentId: Readonly<Record<string, AgentRosterActivity>>,
+): number {
+  const activity = activityByAgentId[child.id];
+  return Math.max(
+    parseTimestampMs(activity?.operatorAt),
+    parseTimestampMs(child.operatorAttention?.since),
   );
 }
 
@@ -347,7 +355,8 @@ export function buildSidebarRosterModel(
   orphanSubagents.sort((left, right) => compareAgentsByActivity(left.agent, right.agent, activityByAgentId));
 
   // Build Level 0 root groups with strictly 1-level children (active + on-demand folded),
-  // then rank each root group by its own + active children's highest running/activity priority.
+  // then rank each root group monotonically by recent operator-facing activity/attention
+  // (stopped last; running state stays in-place to avoid list oscillation).
   const rankedRoots: Array<{ group: SidebarRootGroup; tier: number; activityMs: number }> = [];
   for (const root of independentRoots) {
     const allActive = activeByRootId.get(root.id) ?? [];
@@ -386,7 +395,7 @@ export function buildSidebarRosterModel(
     let activityMs = agentActivityMs(root, activityByAgentId);
     for (const child of activeChildren) {
       tier = Math.min(tier, agentSortTier(child.agent));
-      activityMs = Math.max(activityMs, agentActivityMs(child.agent, activityByAgentId));
+      activityMs = Math.max(activityMs, childBubbledActivityMs(child.agent, activityByAgentId));
     }
 
     rankedRoots.push({

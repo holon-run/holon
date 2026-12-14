@@ -45,7 +45,7 @@ function makeFolded(agentId: string, overrides: Partial<SubagentSummary> = {}): 
 }
 
 describe("buildSidebarRosterModel", () => {
-  it("orders Level 0 roots by running first, then recent activity/attention descending, then stopped last, without pinning default", () => {
+  it("orders Level 0 roots monotonically by recent activity/attention descending, then stopped last, without promoting running or pinning default", () => {
     const model = buildSidebarRosterModel(
       [
         makeAgent("default", { latestBriefAt: "2026-12-10T00:00:00Z" }),
@@ -86,17 +86,17 @@ describe("buildSidebarRosterModel", () => {
     );
 
     expect(model.roots.map((g) => g.root.id)).toEqual([
-      "running-now",
       "fresh-attention",
       "recent-idle",
       "default",
+      "running-now",
       "old-attention",
       "never-used",
       "stopped-recent",
     ]);
   });
 
-  it("bubbles a Level 0 root up when its supervised subagent is running or has recent attention, keeping the subagent at Level 1", () => {
+  it("bubbles a Level 0 root up for child attention/operator chat, but keeps roots stable when a subagent only runs or emits an ephemeral brief", () => {
     const quietRoot = makeAgent("root-quiet", { latestBriefAt: "2026-12-13T12:00:00Z" });
     const parentOfRunning = makeAgent("root-with-running-child", {
       latestBriefAt: "2026-12-01T00:00:00Z",
@@ -104,6 +104,7 @@ describe("buildSidebarRosterModel", () => {
     const runningChild = makeAgent("sub-running", {
       lifecycle: "awake-running",
       posture: "active-turn",
+      latestBriefAt: "2026-12-13T15:00:00Z",
       lifecycleAttachment: "supervision_attached",
       directSupervisorAgentId: "root-with-running-child",
       rootSupervisorAgentId: "root-with-running-child",
@@ -131,12 +132,12 @@ describe("buildSidebarRosterModel", () => {
     ]);
 
     expect(model.roots.map((g) => g.root.id)).toEqual([
-      "root-with-running-child",
       "root-with-fresh-attention-child",
       "root-quiet",
+      "root-with-running-child",
     ]);
-    expect(model.roots[0].activeChildren.map((c) => c.agent.id)).toEqual(["sub-running"]);
-    expect(model.roots[1].activeChildren.map((c) => c.agent.id)).toEqual(["sub-attention"]);
+    expect(model.roots[0].activeChildren.map((c) => c.agent.id)).toEqual(["sub-attention"]);
+    expect(model.roots[2].activeChildren.map((c) => c.agent.id)).toEqual(["sub-running"]);
     expect(model.orphanSubagents).toHaveLength(0);
   });
 

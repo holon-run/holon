@@ -18,6 +18,7 @@ interface MutableAgent {
     since: string;
   } | null;
   folded_subagent_count: number;
+  latest_brief_at?: string | null;
   inHotRoster: boolean;
 }
 
@@ -111,6 +112,7 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
         root_supervisor_agent_id: null,
         operator_attention: null,
         folded_subagent_count: 1,
+        latest_brief_at: "2026-12-13T08:00:00Z",
         inHotRoster: true,
       },
     ],
@@ -129,6 +131,7 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
         root_supervisor_agent_id: null,
         operator_attention: null,
         folded_subagent_count: 6,
+        latest_brief_at: "2026-12-13T09:00:00Z",
         inHotRoster: true,
       },
     ],
@@ -262,7 +265,14 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
         agents: hot.map((agent) => ({
           agent: toListEntry(agent),
           event_window: { event_head_seq: 1, oldest_retained_seq: 0 },
-          latest_brief: null,
+          latest_brief: agent.latest_brief_at
+            ? {
+                brief_id: `brief-${agent.id}`,
+                created_at: agent.latest_brief_at,
+                created_event_seq: 1,
+                preview: "Latest update",
+              }
+            : null,
         })),
       }),
     });
@@ -384,11 +394,15 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   await expect(page.locator(".agent-folded-toggle")).toHaveCount(0);
   await expect.poll(() => subagentRequests).toEqual(["/api/agents/root-alpha/subagents?filter=folded&limit=20"]);
 
-  // 2. Running subagents bubble root-alpha ahead of root-beta; total counts live in toggle metadata/tooltip (no visible number).
-  const rootIds = await page.locator(".agent-root-group").evaluateAll((els) =>
-    els.map((el) => el.getAttribute("data-root-agent-id")),
-  );
-  expect(rootIds).toEqual(["root-alpha", "root-beta"]);
+  // 2. Running subagents stay in-place without jumping ahead of a root with a newer brief (root-beta > root-alpha);
+  //    total counts live in toggle metadata/tooltip (no visible number).
+  await expect
+    .poll(() =>
+      page
+        .locator(".agent-root-group")
+        .evaluateAll((els) => els.map((el) => el.getAttribute("data-root-agent-id"))),
+    )
+    .toEqual(["root-beta", "root-alpha"]);
   await expect(alphaGroup.locator(".agent-subtree-toggle")).toHaveAttribute("data-subagent-count", "3");
   await expect(alphaGroup.locator(".agent-subtree-toggle")).toHaveText("");
 
@@ -419,8 +433,17 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   };
   agents.get("sub-2")!.posture = "waiting_for_operator";
   await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(alphaGroup).toBeVisible();
 
   await expect(page.locator(".needs-you-section")).toHaveCount(0);
+  // Fresh child operator_attention (09:10 > root-beta's 09:00) bubbles root-alpha ahead of root-beta.
+  await expect
+    .poll(() =>
+      page
+        .locator(".agent-root-group")
+        .evaluateAll((els) => els.map((el) => el.getAttribute("data-root-agent-id"))),
+    )
+    .toEqual(["root-alpha", "root-beta"]);
   await alphaGroup.locator(".agent-subtree-toggle").click();
   await expect(alphaGroup.locator(".agent-subagent-tree")).toHaveCount(0);
   const alphaToggle = alphaGroup.locator(".agent-subtree-toggle");
@@ -451,6 +474,7 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   agents.get("sub-2")!.operator_attention = null;
   agents.get("sub-2")!.posture = "active_turn";
   await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(alphaGroup).toBeVisible();
   await expect(alphaGroup.locator("[data-attention-tone]")).toHaveCount(0);
   await expect(alphaGroup.locator(".agent-subtree-attention-dot")).toHaveCount(0);
 
