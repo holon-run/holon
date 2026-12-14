@@ -7887,6 +7887,317 @@ async fn agent_scoped_external_trigger_survives_missing_work_item_cleanup() {
     );
 }
 
+// #5301 restores the runtime closure combination coverage dropped in #5294
+// (#5237 §4). Each `case=` row keeps one closure combination so the
+// scheduler-facing contract (outcome, waiting_reason, work_signal shape, and
+// evidence strings) fails loudly if `current_closure_decision` reorders its
+// combination rules or widens timer scope.
+#[derive(Debug, Clone, Copy)]
+enum ClosureScenario {
+    ContinuableCurrent,
+    ContinuableQueuedWithoutActive,
+    ExternalWaitKeepsQueuedRunnable,
+    IgnoresOtherAgentTimers,
+}
+
+/// Expected work signal for a `case=` row. `None` means the decision must
+/// carry no work signal, which is itself part of the contract under test.
+#[derive(Debug, Clone)]
+struct ExpectedSignal {
+    state: WorkItemState,
+    reactivation_mode: WorkReactivationMode,
+}
+
+struct ClosureCase {
+    case: &'static str,
+    scenario: ClosureScenario,
+    outcome: ClosureOutcome,
+    waiting_reason: Option<WaitingReason>,
+    signal: Option<ExpectedSignal>,
+    required_evidence: &'static [&'static str],
+    forbidden_evidence: &'static [&'static str],
+}
+
+fn closure_cases() -> Vec<ClosureCase> {
+    vec![
+        ClosureCase {
+            case: "continuable_current",
+            scenario: ClosureScenario::ContinuableCurrent,
+            outcome: ClosureOutcome::Continuable,
+            waiting_reason: None,
+            signal: Some(ExpectedSignal {
+                state: WorkItemState::Open,
+                reactivation_mode: WorkReactivationMode::ContinueActive,
+            }),
+            required_evidence: &[
+                "runnable_work_present",
+                "work_reactivation_mode=ContinueActive",
+            ],
+            forbidden_evidence: &["work_reactivation_mode=ActivateQueued"],
+        },
+        ClosureCase {
+            case: "continuable_queued_without_active",
+            scenario: ClosureScenario::ContinuableQueuedWithoutActive,
+            outcome: ClosureOutcome::Continuable,
+            waiting_reason: None,
+            signal: Some(ExpectedSignal {
+                state: WorkItemState::Open,
+                reactivation_mode: WorkReactivationMode::ActivateQueued,
+            }),
+            required_evidence: &[
+                "runnable_work_present",
+                "work_reactivation_mode=ActivateQueued",
+            ],
+            forbidden_evidence: &["work_reactivation_mode=ContinueActive"],
+        },
+        ClosureCase {
+            case: "external_wait_keeps_queued_runnable",
+            scenario: ClosureScenario::ExternalWaitKeepsQueuedRunnable,
+            outcome: ClosureOutcome::Continuable,
+            waiting_reason: None,
+            signal: Some(ExpectedSignal {
+                state: WorkItemState::Open,
+                reactivation_mode: WorkReactivationMode::ActivateQueued,
+            }),
+            // The external wait on the current item stays visible as evidence
+            // while runnable queued work still wins the outcome.
+            required_evidence: &[
+                "runnable_work_present",
+                "work_reactivation_mode=ActivateQueued",
+                "work_item_scheduling_state=WaitingExternal",
+            ],
+            forbidden_evidence: &[],
+        },
+        ClosureCase {
+            case: "ignores_other_agent_timers",
+            scenario: ClosureScenario::IgnoresOtherAgentTimers,
+            // Another agent's active timer must neither block this agent's
+            // closure nor leak into its timer evidence.
+            outcome: ClosureOutcome::Completed,
+            waiting_reason: None,
+            signal: None,
+            required_evidence: &[],
+            forbidden_evidence: &["active_timers=1", "active_timers=0"],
+        },
+    ]
+}
+
+#[tokio::test]
+async fn current_closure_decisions_cover_runnable_and_scoped_evidence() {
+    for case in closure_cases() {
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let runtime = RuntimeHandle::new(
+            "default",
+            dir.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            Arc::new(StubProvider::new("tick done")),
+            "default".into(),
+            context_config(),
+        )
+        .unwrap();
+
+        // Each `case=` row builds only the state its combination needs.
+        let expected_work_item_id: Option<String> = match case.scenario {
+            ClosureScenario::ContinuableCurrent => {
+                let active = runtime
+                    .create_work_item(
+                        "continue active runtime cleanup".into(),
+                        Some(WorkItemPlanStatus::Ready),
+                        None,
+                        Vec::new(),
+                    )
+                    .await
+                    .unwrap();
+                let active_id = active.id.clone();
+                runtime.pick_work_item(active_id.clone()).await.unwrap();
+                Some(active_id)
+            }
+            ClosureScenario::ContinuableQueuedWithoutActive => {
+                let queued = runtime
+                    .create_work_item(
+                        "surface queued runtime cleanup".into(),
+                        Some(WorkItemPlanStatus::Ready),
+                        None,
+                        Vec::new(),
+                    )
+                    .await
+                    .unwrap();
+                Some(queued.id.clone())
+            }
+            ClosureScenario::ExternalWaitKeepsQueuedRunnable => {
+                let current = runtime
+                    .create_work_item(
+                        "waiting for external review".into(),
+                        Some(WorkItemPlanStatus::Ready),
+                        None,
+                        Vec::new(),
+                    )
+                    .await
+                    .unwrap();
+                let current_id = current.id.clone();
+                let queued = runtime
+                    .create_work_item(
+                        "queued follow-up work".into(),
+                        Some(WorkItemPlanStatus::Ready),
+                        None,
+                        Vec::new(),
+                    )
+                    .await
+                    .unwrap();
+                runtime.pick_work_item(current_id.clone()).await.unwrap();
+                let now = Utc::now();
+                publish_fixture_wait(
+                    &runtime,
+                    WaitConditionRecord {
+                        id: "wait-current".into(),
+                        agent_id: "default".into(),
+                        work_item_id: Some(current_id.clone()),
+                        status: WaitConditionStatus::Active,
+                        kind: WaitConditionKind::External,
+                        source: Some("github".into()),
+                        subject_ref: Some("pull_request:1".into()),
+                        waiting_for: "wait for current review".into(),
+                        wake_sources: vec![WakeSource::ExternalIngress {
+                            external_trigger_id: Some("trigger-current".into()),
+                        }],
+                        continuation: None,
+                        created_at: now,
+                        updated_at: now,
+                        expires_at: None,
+                        resolved_at: None,
+                        cancelled_at: None,
+                        turn_id: None,
+                        trigger_message_id: None,
+                        triggered_at: None,
+                    },
+                    true,
+                )
+                .await;
+                Some(queued.id.clone())
+            }
+            ClosureScenario::IgnoresOtherAgentTimers => {
+                // Timer scope is a projection concern, so build the decision
+                // through the same `SchedulerProjection` path with a storage
+                // that holds another agent's active timer. A scoped read must
+                // ignore it; only this agent's own active timers may count.
+                let now = Utc::now();
+                let storage = runtime.storage();
+                storage
+                    .append_timer(&TimerRecord {
+                        id: "other-timer".into(),
+                        agent_id: "other".into(),
+                        created_at: now,
+                        duration_ms: 1000,
+                        interval_ms: None,
+                        repeat: false,
+                        status: TimerStatus::Active,
+                        content: holon_domain::TimerContent::default(),
+                        next_fire_at: Some(now),
+                        last_fired_at: None,
+                        fire_count: 0,
+                        paused_remaining_ms: None,
+                        schedule_generation: 0,
+                        calendar: None,
+                    })
+                    .unwrap();
+                let state = AgentState::new("default");
+                let projection =
+                    SchedulerProjection::from_state_with_queue_len_at(&storage, &state, 0, now)
+                        .unwrap();
+                assert_eq!(
+                    projection.active_timers, 0,
+                    "case=ignores_other_agent_timers: the scoped projection must count only this agent's timers"
+                );
+                let closure =
+                    RuntimeHandle::closure_decision_from_projection(&state, &projection, None)
+                        .unwrap();
+                assert_eq!(
+                    closure.outcome, case.outcome,
+                    "case={}: unexpected closure outcome",
+                    case.case
+                );
+                assert_eq!(
+                    closure.waiting_reason, case.waiting_reason,
+                    "case={}: unexpected waiting reason",
+                    case.case
+                );
+                assert!(closure.work_signal.is_none());
+                for forbidden in case.forbidden_evidence {
+                    assert!(
+                        !closure.evidence.iter().any(|item| item == forbidden),
+                        "case={}: unexpected evidence `{forbidden}` in {:?}",
+                        case.case,
+                        closure.evidence
+                    );
+                }
+                continue;
+            }
+        };
+
+        let closure = runtime.current_closure_decision().await.unwrap();
+        assert_eq!(
+            closure.outcome, case.outcome,
+            "case={}: unexpected closure outcome",
+            case.case
+        );
+        assert_eq!(
+            closure.waiting_reason, case.waiting_reason,
+            "case={}: unexpected waiting reason",
+            case.case
+        );
+
+        match case.signal {
+            Some(expected) => {
+                let signal = closure
+                    .work_signal
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("case={}: work signal should exist", case.case));
+                if let Some(expected_id) = expected_work_item_id.as_deref() {
+                    assert_eq!(
+                        signal.work_item_id, expected_id,
+                        "case={}: work signal must target the case work item",
+                        case.case
+                    );
+                }
+                assert_eq!(
+                    signal.state, expected.state,
+                    "case={}: unexpected work signal state",
+                    case.case
+                );
+                assert_eq!(
+                    signal.reactivation_mode, expected.reactivation_mode,
+                    "case={}: unexpected reactivation mode",
+                    case.case
+                );
+            }
+            None => assert!(
+                closure.work_signal.is_none(),
+                "case={}: closure must not carry a work signal",
+                case.case
+            ),
+        }
+
+        for expected in case.required_evidence {
+            assert!(
+                closure.evidence.iter().any(|item| item == expected),
+                "case={}: missing required evidence `{expected}` in {:?}",
+                case.case,
+                closure.evidence
+            );
+        }
+        for forbidden in case.forbidden_evidence {
+            assert!(
+                !closure.evidence.iter().any(|item| item == forbidden),
+                "case={}: unexpected evidence `{forbidden}` in {:?}",
+                case.case,
+                closure.evidence
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn agent_scoped_wake_hint_preserves_external_trigger_provenance() {
     let dir = tempdir().unwrap();
