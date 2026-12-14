@@ -521,7 +521,7 @@ impl SchedulerProjection {
 
     fn waiting_work_item_index<W>(queue: &WorkQueueReadModel<W>) -> Option<usize> {
         queue.items.iter().position(|item| {
-            (item.is_current || item.has_active_waits || item.has_active_task_waits)
+            (item.is_current || item.has_active_waits)
                 && matches!(
                     item.scheduling_state,
                     WorkItemSchedulingState::WaitingOperator

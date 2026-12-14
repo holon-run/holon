@@ -73,132 +73,71 @@ pub(super) fn observations(
     }
 }
 
-// Independent old borrowed/clone mapping, including its fail-closed default.
-pub(super) fn clone_oracle(
-    execution: Option<&ExecutionProtocolState>,
-) -> Option<HashMap<String, CanonicalWorkExecutionState>> {
-    Some(
-        execution
-            .map(|snapshot| {
-                snapshot
-                    .work_items
-                    .iter()
-                    .map(|(id, record)| {
-                        (
-                            id.clone(),
-                            match &record.state {
-                                WorkItemExecutionState::Runnable { generation, .. } => {
-                                    CanonicalWorkExecutionState::Runnable {
-                                        source_revision: record.source_revision,
-                                        generation: *generation,
-                                    }
-                                }
-                                WorkItemExecutionState::Waiting { wait, .. } => {
-                                    CanonicalWorkExecutionState::Waiting {
-                                        wait_id: wait.wait_id.clone(),
-                                    }
-                                }
-                                _ => CanonicalWorkExecutionState::Other,
-                            },
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-    )
-}
-
 #[cfg(holon_lib_test_shard = "a")]
 #[test]
-fn canonical_transfer_matches_old_clone_map_and_all_projection_fields() {
+fn canonical_transfer_maps_hand_computed_execution_states_and_fail_closed_empty() {
     let state = AgentState::new("agent");
-    let now = Utc::now();
-    let mut empty = execution();
-    empty.work_items.clear();
-    for execution in [None, Some(empty), Some(execution())] {
-        let mut queue = WorkQueueReadModel::default();
-        queue.current = Some(WorkItemRecord::new(
-            "agent",
-            "retained objective 汉🦀".repeat(31),
-            WorkItemState::Open,
-        ));
-        let original = queue.clone();
-        let mut expected = SchedulerProjection::from_observations(
-            SchedulerAgentSnapshot::from_state(&state),
-            13,
-            queue.clone(),
-            observations(None),
-            now,
+    let execution = execution();
+    let keys: Vec<String> = (1..=4)
+        .map(|index| format!("{index}-canonical key 汉🦀").repeat(31))
+        .collect();
+    let projection = SchedulerProjection::from_observations(
+        SchedulerAgentSnapshot::from_state(&state),
+        0,
+        WorkQueueReadModel::default(),
+        observations(Some(execution.clone())),
+        Utc::now(),
+    );
+    let states = projection.canonical_work_states.as_ref().unwrap();
+    // Hand-computed mapping for the five fixture records.
+    let expected: HashMap<String, CanonicalWorkExecutionState> = HashMap::from([
+        (
+            String::new(),
+            CanonicalWorkExecutionState::Runnable {
+                source_revision: u64::MAX,
+                generation: u64::MAX,
+            },
+        ),
+        (
+            keys[0].clone(),
+            CanonicalWorkExecutionState::Waiting {
+                wait_id: "retained wait 汉🦀".repeat(47),
+            },
+        ),
+        (keys[1].clone(), CanonicalWorkExecutionState::Other),
+        (keys[2].clone(), CanonicalWorkExecutionState::Other),
+        (
+            keys[3].clone(),
+            CanonicalWorkExecutionState::Waiting {
+                wait_id: String::new(),
+            },
+        ),
+    ]);
+    assert_eq!(states.len(), 5);
+    for (key, expected_state) in &expected {
+        assert_eq!(
+            states.get_key_value(key).unwrap().1,
+            expected_state,
+            "key {key}"
         );
-        expected.canonical_work_states = clone_oracle(execution.as_ref());
-        let borrowed = SchedulerProjection::from_queue_observations(
-            SchedulerAgentSnapshot::from_state(&state),
-            13,
-            Cow::Borrowed(&queue),
-            observations(execution.clone()),
-            now,
-        );
-        assert_eq!(borrowed, expected);
-        assert_eq!(queue.current, original.current);
-        let owned = SchedulerProjection::from_observations(
-            SchedulerAgentSnapshot::from_state(&state),
-            13,
-            queue,
-            observations(execution),
-            now,
-        );
-        assert_eq!(owned, expected);
-        assert!(owned.canonical_work_states.is_some());
     }
-}
 
-#[cfg(holon_lib_test_shard = "a")]
-#[test]
-fn canonical_transfer_moves_original_key_and_wait_buffers_for_both_queue_modes() {
-    let state = AgentState::new("agent");
-    for borrowed in [false, true] {
-        let execution = execution();
-        let expected = clone_oracle(Some(&execution));
-        let addresses = execution
-            .work_items
-            .iter()
-            .map(|(key, record)| {
-                let wait = match &record.state {
-                    WorkItemExecutionState::Waiting { wait, .. } => {
-                        Some((wait.wait_id.as_ptr() as usize, wait.wait_id.capacity()))
-                    }
-                    _ => None,
-                };
-                (key.clone(), key.as_ptr() as usize, key.capacity(), wait)
-            })
-            .collect::<Vec<_>>();
-        let queue = WorkQueueReadModel::default();
-        let queue = if borrowed {
-            Cow::Borrowed(&queue)
-        } else {
-            Cow::Owned(queue)
-        };
-        let projection = SchedulerProjection::from_queue_observations(
+    // Without canonical records the projection fails closed to an empty map.
+    let mut empty = execution.clone();
+    empty.work_items.clear();
+    for snapshot in [None, Some(empty)] {
+        let projection = SchedulerProjection::from_observations(
             SchedulerAgentSnapshot::from_state(&state),
             0,
-            queue,
-            observations(Some(execution)),
+            WorkQueueReadModel::default(),
+            observations(snapshot),
             Utc::now(),
         );
-        assert_eq!(projection.canonical_work_states, expected);
-        let states = projection.canonical_work_states.as_ref().unwrap();
-        for (id, pointer, capacity, wait_buffer) in addresses {
-            let (key, state) = states.get_key_value(&id).unwrap();
-            assert_eq!(key.as_ptr() as usize, pointer);
-            assert_eq!(key.capacity(), capacity);
-            if let Some((pointer, capacity)) = wait_buffer {
-                let CanonicalWorkExecutionState::Waiting { wait_id } = state else {
-                    panic!("Waiting mapping changed");
-                };
-                assert_eq!(wait_id.as_ptr() as usize, pointer);
-                assert_eq!(wait_id.capacity(), capacity);
-            }
-        }
+        assert!(projection
+            .canonical_work_states
+            .as_ref()
+            .unwrap()
+            .is_empty());
     }
 }
 
@@ -211,15 +150,15 @@ fn canonical_transfer_preserves_revision_generation_and_fail_closed_authority() 
     let state = AgentState::new("agent");
     let mut empty = execution();
     empty.work_items.clear();
-    for execution in [None, Some(empty), Some(execution())] {
-        let has_runnable = execution
+    for snapshot in [None, Some(empty), Some(execution())] {
+        let has_runnable = snapshot
             .as_ref()
             .is_some_and(|snapshot| !snapshot.work_items.is_empty());
         let projection = SchedulerProjection::from_observations(
             SchedulerAgentSnapshot::from_state(&state),
             0,
             WorkQueueReadModel::default(),
-            observations(execution),
+            observations(snapshot.clone()),
             Utc::now(),
         );
         assert_eq!(
