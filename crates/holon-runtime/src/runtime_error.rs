@@ -299,6 +299,10 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
         };
     }
 
+    if let Some(tool_error) = error.downcast_ref::<ToolError>() {
+        return descriptor_from_tool_error(tool_error, source_chain);
+    }
+
     if let Some(runtime_error) = error.downcast_ref::<RuntimeError>().or_else(|| {
         error
             .chain()
@@ -309,11 +313,10 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
         return descriptor;
     }
 
-    if let Some(tool_error) = error.downcast_ref::<ToolError>().or_else(|| {
-        error
-            .chain()
-            .find_map(|source| source.downcast_ref::<ToolError>())
-    }) {
+    if let Some(tool_error) = error
+        .chain()
+        .find_map(|source| source.downcast_ref::<ToolError>())
+    {
         return descriptor_from_tool_error(tool_error, source_chain);
     }
 

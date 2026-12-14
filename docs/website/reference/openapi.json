@@ -26407,6 +26407,110 @@
                 "format": "date-time",
                 "type": "string"
               },
+              "initial_input_delivery": {
+                "properties": {
+                  "child_agent_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "child_incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "identity_state": {
+                    "oneOf": [
+                      {
+                        "const": "not_created",
+                        "description": "Proven that no child identity was created for this original parent task.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "created",
+                        "description": "Original child identity and incarnation are confirmed for this parent task.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "unconfirmed",
+                        "description": "Cannot confirm whether a child identity was created or its exact original incarnation.",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "next_step": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "recovery_action": {
+                    "oneOf": [
+                      {
+                        "const": "safe_to_redispatch",
+                        "description": "Safe to redispatch a new task.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "inspect_original_execution",
+                        "description": "Inspect original execution and result; do not redispatch.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "hold_and_recheck",
+                        "description": "Pause redispatch and cleanup based on this judgment; recheck TaskStatus once readable,\n or escalate to an authorized party if it remains unknown.",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "source_message_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "source_turn_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "state": {
+                    "oneOf": [
+                      {
+                        "const": "not_committed",
+                        "description": "Proven not committed and original spawn path has terminated so restart cannot late-deliver.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "committed",
+                        "description": "Persistent commit evidence exists for the original first input (even if already consumed,\n restarted, or after the child identity was deleted/recreated).",
+                        "type": "string"
+                      },
+                      {
+                        "const": "unknown",
+                        "description": "Evidence is insufficient, conflicting, transiently unreadable, or a legacy record cannot be proven.",
+                        "type": "string"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "state",
+                  "identity_state",
+                  "recovery_action",
+                  "reason",
+                  "next_step"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
               "kind": {
                 "type": "string"
               },
@@ -27959,6 +28063,110 @@
             "format": "date-time",
             "type": "string"
           },
+          "initial_input_delivery": {
+            "properties": {
+              "child_agent_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "child_incarnation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "identity_state": {
+                "oneOf": [
+                  {
+                    "const": "not_created",
+                    "description": "Proven that no child identity was created for this original parent task.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "created",
+                    "description": "Original child identity and incarnation are confirmed for this parent task.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unconfirmed",
+                    "description": "Cannot confirm whether a child identity was created or its exact original incarnation.",
+                    "type": "string"
+                  }
+                ]
+              },
+              "next_step": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "recovery_action": {
+                "oneOf": [
+                  {
+                    "const": "safe_to_redispatch",
+                    "description": "Safe to redispatch a new task.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "inspect_original_execution",
+                    "description": "Inspect original execution and result; do not redispatch.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "hold_and_recheck",
+                    "description": "Pause redispatch and cleanup based on this judgment; recheck TaskStatus once readable,\n or escalate to an authorized party if it remains unknown.",
+                    "type": "string"
+                  }
+                ]
+              },
+              "source_message_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_turn_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "state": {
+                "oneOf": [
+                  {
+                    "const": "not_committed",
+                    "description": "Proven not committed and original spawn path has terminated so restart cannot late-deliver.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "committed",
+                    "description": "Persistent commit evidence exists for the original first input (even if already consumed,\n restarted, or after the child identity was deleted/recreated).",
+                    "type": "string"
+                  },
+                  {
+                    "const": "unknown",
+                    "description": "Evidence is insufficient, conflicting, transiently unreadable, or a legacy record cannot be proven.",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "state",
+              "identity_state",
+              "recovery_action",
+              "reason",
+              "next_step"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "kind": {
             "type": "string"
           },
@@ -28622,6 +28830,110 @@
               "created_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "initial_input_delivery": {
+                "properties": {
+                  "child_agent_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "child_incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "identity_state": {
+                    "oneOf": [
+                      {
+                        "const": "not_created",
+                        "description": "Proven that no child identity was created for this original parent task.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "created",
+                        "description": "Original child identity and incarnation are confirmed for this parent task.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "unconfirmed",
+                        "description": "Cannot confirm whether a child identity was created or its exact original incarnation.",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "next_step": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "recovery_action": {
+                    "oneOf": [
+                      {
+                        "const": "safe_to_redispatch",
+                        "description": "Safe to redispatch a new task.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "inspect_original_execution",
+                        "description": "Inspect original execution and result; do not redispatch.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "hold_and_recheck",
+                        "description": "Pause redispatch and cleanup based on this judgment; recheck TaskStatus once readable,\n or escalate to an authorized party if it remains unknown.",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "source_message_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "source_turn_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "state": {
+                    "oneOf": [
+                      {
+                        "const": "not_committed",
+                        "description": "Proven not committed and original spawn path has terminated so restart cannot late-deliver.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "committed",
+                        "description": "Persistent commit evidence exists for the original first input (even if already consumed,\n restarted, or after the child identity was deleted/recreated).",
+                        "type": "string"
+                      },
+                      {
+                        "const": "unknown",
+                        "description": "Evidence is insufficient, conflicting, transiently unreadable, or a legacy record cannot be proven.",
+                        "type": "string"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "state",
+                  "identity_state",
+                  "recovery_action",
+                  "reason",
+                  "next_step"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
               },
               "kind": {
                 "type": "string"

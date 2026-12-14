@@ -53,6 +53,7 @@ impl RuntimeHost {
             )
             .await?;
         let child_agent_id = child_identity.agent_id.clone();
+        let child_incarnation = child_identity.incarnation;
         self.finish_child_task_spawn(
             parent_runtime,
             task,
@@ -65,7 +66,10 @@ impl RuntimeHost {
             child_identity,
         )
         .await
-        .context(ChildTaskSpawnFailure { child_agent_id })
+        .context(ChildTaskSpawnFailure {
+            child_agent_id,
+            child_incarnation,
+        })
     }
 
     #[inline(never)]
@@ -88,6 +92,23 @@ impl RuntimeHost {
                 source.original_spawn_identity_created(&child_identity)?;
                 #[cfg(test)]
                 source.wait_original_spawn_identity_gate_for_test().await?;
+            }
+            #[cfg(test)]
+            {
+                let after_identity = {
+                    let mut slot = self.inner.spawn_child_fault.lock().unwrap();
+                    if matches!(
+                        slot.as_ref(),
+                        Some(SpawnChildFaultForTest::AfterIdentityCreated(_))
+                    ) {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(SpawnChildFaultForTest::AfterIdentityCreated(error)) = after_identity {
+                    return Err(error);
+                }
             }
             let child_runtime = self.get_or_create_agent(&child_identity.agent_id).await?;
             child_runtime
@@ -203,8 +224,41 @@ impl RuntimeHost {
                 .latest_task_record(&task.id)?
                 .context("supervised invocation parent task missing before admission")?;
             #[cfg(test)]
+            {
+                let before_enqueue = {
+                    let mut slot = self.inner.spawn_child_fault.lock().unwrap();
+                    if matches!(
+                        slot.as_ref(),
+                        Some(SpawnChildFaultForTest::BeforeInitialInputCommit(_))
+                    ) {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(SpawnChildFaultForTest::BeforeInitialInputCommit(error)) =
+                    before_enqueue
+                {
+                    return Err(error);
+                }
+            }
+            #[cfg(test)]
             let fault = original_source
-                .and_then(|source| source.take_original_spawn_enqueue_fault_for_test());
+                .and_then(|source| source.take_original_spawn_enqueue_fault_for_test())
+                .or_else(|| {
+                    let mut slot = self.inner.spawn_child_fault.lock().unwrap();
+                    if matches!(
+                        slot.as_ref(),
+                        Some(SpawnChildFaultForTest::AfterInitialInputCommitBeforeReceipt)
+                    ) {
+                        let _ = slot.take();
+                        Some(
+                            crate::runtime_db::transitions::TransitionFaultPoint::BeforeCacheUpdate,
+                        )
+                    } else {
+                        None
+                    }
+                });
             #[cfg(test)]
             let message = match fault {
                 Some(fault) => {

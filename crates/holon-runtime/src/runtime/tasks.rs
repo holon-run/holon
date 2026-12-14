@@ -1069,6 +1069,130 @@ impl RuntimeHandle {
             .await
     }
 
+    pub(super) async fn fail_new_subagent_invocation_task(
+        &self,
+        task: &TaskRecord,
+        error: &anyhow::Error,
+        known_child: Option<(String, u64)>,
+        spawn_terminated_before_identity: bool,
+    ) -> (TaskStatus, crate::types::InitialInputDeliveryJudgment) {
+        use crate::runtime_db::initial_input_delivery::{
+            evaluate_initial_input_delivery, InitialInputJudgmentContext,
+        };
+        let latest = self.runtime_db().tasks().latest(&task.id).ok().flatten();
+        let base = latest.clone().unwrap_or_else(|| task.clone());
+        let mut failed = super::agent_services::failed_invocation_task(&base, error);
+        let detail = failed.detail.get_or_insert_with(|| serde_json::json!({}));
+        if let Some(map) = detail.as_object_mut() {
+            // Preserve any committed fields passed in `task` (for example after spawn succeeded
+            // before monitor registration failed) without overwriting monotone committed bindings.
+            if let Some(incoming) = task.detail.as_ref().and_then(serde_json::Value::as_object) {
+                for key in [
+                    "source_message_id",
+                    "source_turn_id",
+                    "child_agent_id",
+                    "target",
+                    "target_identity_incarnation",
+                    "worktree",
+                    "created_new_subagent",
+                    "execution_driver",
+                    "acp_model",
+                ] {
+                    if !map.contains_key(key) {
+                        if let Some(value) = incoming.get(key) {
+                            map.insert(key.into(), value.clone());
+                        }
+                    }
+                }
+            }
+            if let Some((ref child_id, incarnation)) = known_child {
+                map.entry("child_agent_id".to_string())
+                    .or_insert_with(|| serde_json::json!(child_id));
+                map.entry("target".to_string()).or_insert_with(|| {
+                    serde_json::json!({
+                        "kind": "child_agent",
+                        "agent_id": child_id,
+                        "incarnation": incarnation,
+                    })
+                });
+                map.entry("target_identity_incarnation".to_string())
+                    .or_insert_with(|| serde_json::json!(incarnation));
+            }
+        }
+        let ctx = InitialInputJudgmentContext {
+            known_child: known_child.clone(),
+            spawn_terminated_before_identity,
+            spawn_path_terminated: true,
+        };
+        let judgment = evaluate_initial_input_delivery(self.runtime_db(), &failed, &ctx);
+        if let Some(map) = failed
+            .detail
+            .get_or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+        {
+            if let (Some(ref cid), Some(inc)) =
+                (&judgment.child_agent_id, judgment.child_incarnation)
+            {
+                map.entry("child_agent_id".to_string())
+                    .or_insert_with(|| serde_json::json!(cid));
+                map.entry("target".to_string()).or_insert_with(|| {
+                    serde_json::json!({
+                        "kind": "child_agent",
+                        "agent_id": cid,
+                        "incarnation": inc,
+                    })
+                });
+                map.entry("target_identity_incarnation".to_string())
+                    .or_insert_with(|| serde_json::json!(inc));
+            }
+            if judgment.identity_state == crate::types::InitialInputIdentityState::NotCreated {
+                map.insert("spawn_identity_not_created".into(), serde_json::json!(true));
+            }
+            if let Ok(value) = serde_json::to_value(&judgment) {
+                map.insert("initial_input_delivery".into(), value);
+            }
+        }
+        if is_terminal_task_status(&base.status) {
+            // Task is already terminal (e.g. concurrent cancellation); do not overwrite it.
+            let persisted_judgment = evaluate_initial_input_delivery(
+                self.runtime_db(),
+                &base,
+                &InitialInputJudgmentContext::for_task_status(&base),
+            );
+            return (base.status, persisted_judgment);
+        }
+        match self
+            .persist_task_status_direct(&failed, "task_agent_invocation_failed")
+            .await
+        {
+            Ok(()) => (TaskStatus::Failed, judgment),
+            Err(persist_error) => {
+                tracing::warn!(
+                    task_id = %task.id,
+                    error = %persist_error,
+                    "failed to persist new_subagent failure task transition"
+                );
+                let current = self
+                    .runtime_db()
+                    .tasks()
+                    .latest(&task.id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(base);
+                // If we could not persist Failed (e.g. DB busy), do not claim NotCommitted
+                // while the task remains non-terminal; re-evaluate conservatively.
+                let fallback_ctx = InitialInputJudgmentContext {
+                    known_child,
+                    spawn_terminated_before_identity: false,
+                    spawn_path_terminated: false,
+                };
+                let fallback =
+                    evaluate_initial_input_delivery(self.runtime_db(), &current, &fallback_ctx);
+                (current.status, fallback)
+            }
+        }
+    }
+
     pub(super) async fn ensure_background_tasks_allowed(&self, surface: &str) -> Result<()> {
         let state = self.agent_state().await?;
         crate::system::ensure_background_task_allowed(

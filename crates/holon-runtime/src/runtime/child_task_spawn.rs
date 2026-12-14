@@ -524,6 +524,18 @@ impl RuntimeHandle {
                     if let Some(created) = created_scope.as_ref() {
                         detail["target_identity_incarnation"] =
                             serde_json::json!(created.identity_incarnation);
+                        if detail.get("target").is_none() {
+                            detail["target"] = serde_json::json!({
+                                "kind": "child_agent",
+                                "agent_id": created.agent_id,
+                                "incarnation": created.identity_incarnation,
+                            });
+                        }
+                    } else if child.is_none()
+                        && crate::runtime_db::persistence::persistence_certainty(&error)
+                            != Some(crate::runtime_db::PersistenceCertainty::Indeterminate)
+                    {
+                        detail["spawn_identity_not_created"] = serde_json::json!(true);
                     }
                     let artifact = spawn
                         .worktree_seed

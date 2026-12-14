@@ -79,17 +79,33 @@ impl LifecycleRejection {
                 "agent was deleted",
             ),
         };
-        ToolError::new(kind, message)
-            .with_domain(domain)
-            .with_details(json!({"reason": reason}))
-            .into()
+        let mut tool_error = ToolError::new(kind, message).with_domain(domain);
+        if kind == "agent_cleanup_blocked" {
+            tool_error = tool_error
+                .with_details(json!({
+                    "category": "active_blocker",
+                    "reason": reason,
+                    "blocker": reason,
+                    "unmet_conditions": [reason],
+                }))
+                .with_recovery_hint(
+                    "resolve or wait for the active blocker to clear, then recheck ListSubagents(include_cleanup=true) before retrying DeleteAgent",
+                );
+        } else {
+            tool_error = tool_error.with_details(json!({"reason": reason}));
+        }
+        tool_error.into()
     }
 }
 
 pub fn tool_error_from_anyhow(error: &AnyhowError) -> ToolError {
     if let Some(mut tool_error) = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<ToolError>())
+        .downcast_ref::<ToolError>()
+        .or_else(|| {
+            error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<ToolError>())
+        })
         .cloned()
     {
         if tool_error.source_chain.is_empty() {

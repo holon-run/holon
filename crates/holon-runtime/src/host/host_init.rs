@@ -242,6 +242,8 @@ impl RuntimeHost {
                 #[cfg(test)]
                 spawn_child_error: Mutex::new(None),
                 #[cfg(test)]
+                spawn_child_fault: Mutex::new(None),
+                #[cfg(test)]
                 runtime_constructor_gate: Mutex::new(None),
                 #[cfg(test)]
                 clock_recovery_dispatch_gates: Mutex::new(BTreeMap::new()),

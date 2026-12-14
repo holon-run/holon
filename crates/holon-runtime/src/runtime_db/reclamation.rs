@@ -23,7 +23,20 @@ impl CleanupBlocker {
             Self::RuntimeExecutionOrWake => {
                 crate::tool::error::LifecycleRejection::RuntimeExecutionOrWake.into_error()
             }
-            Self::Other(reason) => anyhow::anyhow!("agent_cleanup_blocked: {reason}"),
+            Self::Other(reason) => crate::tool::ToolError::new(
+                "agent_cleanup_blocked",
+                format!("agent_cleanup_blocked: {reason}"),
+            )
+            .with_domain(crate::runtime_error::RuntimeErrorDomain::Conflict)
+            .with_details(serde_json::json!({
+                "category": "active_blocker",
+                "blocker": reason,
+                "unmet_conditions": [reason],
+            }))
+            .with_recovery_hint(
+                "resolve or wait for the active blocker to clear, then recheck ListSubagents(include_cleanup=true) before retrying DeleteAgent",
+            )
+            .into(),
         }
     }
 }

@@ -11327,6 +11327,18 @@ export interface components {
                 } | null;
                 /** Format: date-time */
                 created_at: string;
+                initial_input_delivery?: {
+                    child_agent_id?: string | null;
+                    /** Format: uint64 */
+                    child_incarnation?: number | null;
+                    identity_state: "not_created" | "created" | "unconfirmed";
+                    next_step: string;
+                    reason: string;
+                    recovery_action: "safe_to_redispatch" | "inspect_original_execution" | "hold_and_recheck";
+                    source_message_id?: string | null;
+                    source_turn_id?: string | null;
+                    state: "not_committed" | "committed" | "unknown";
+                } | null;
                 kind: string;
                 model_resolution?: {
                     policy_notes?: string[];
@@ -11682,6 +11694,18 @@ export interface components {
             } | null;
             /** Format: date-time */
             created_at: string;
+            initial_input_delivery?: {
+                child_agent_id?: string | null;
+                /** Format: uint64 */
+                child_incarnation?: number | null;
+                identity_state: "not_created" | "created" | "unconfirmed";
+                next_step: string;
+                reason: string;
+                recovery_action: "safe_to_redispatch" | "inspect_original_execution" | "hold_and_recheck";
+                source_message_id?: string | null;
+                source_turn_id?: string | null;
+                state: "not_committed" | "committed" | "unknown";
+            } | null;
             kind: string;
             model_resolution?: {
                 policy_notes?: string[];
@@ -11834,6 +11858,18 @@ export interface components {
                 } | null;
                 /** Format: date-time */
                 created_at: string;
+                initial_input_delivery?: {
+                    child_agent_id?: string | null;
+                    /** Format: uint64 */
+                    child_incarnation?: number | null;
+                    identity_state: "not_created" | "created" | "unconfirmed";
+                    next_step: string;
+                    reason: string;
+                    recovery_action: "safe_to_redispatch" | "inspect_original_execution" | "hold_and_recheck";
+                    source_message_id?: string | null;
+                    source_turn_id?: string | null;
+                    state: "not_committed" | "committed" | "unknown";
+                } | null;
                 kind: string;
                 model_resolution?: {
                     policy_notes?: string[];
