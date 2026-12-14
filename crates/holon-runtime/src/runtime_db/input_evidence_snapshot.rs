@@ -3115,8 +3115,10 @@ fn qualified_window_keys(
     // pending or rejected queue sources through the operator window. Exact
     // selected input and independent recovery roots still load by ID.
     let filter = if matches!(selector, InputWindowSelector::TrustedOperator) {
+        // Expose the partial sequence index predicate outside the CASE so
+        // SQLite can walk newest first and stop at the window limit.
         format!(
-            "CASE WHEN EXISTS(
+            "r.message_seq IS NOT NULL AND CASE WHEN EXISTS(
                SELECT 1 FROM queue_entries q WHERE q.message_id=r.evidence_id
                  AND q.status IN ('queued','interrupted','quarantined','withdrawn')
              ) THEN 0 ELSE ({filter}) END"
