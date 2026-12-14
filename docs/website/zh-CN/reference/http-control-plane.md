@@ -803,6 +803,24 @@ Agent。需要标准控制平面认证。对非 ACP Agent 调用或传入格式�
 返回条目元数据及解码后的载荷（`payload_json`、`payload_text` 或 `payload_base64`），
 响应头附带 `Cache-Control: no-store`。
 
+**`GET /api/control/agents/:id/inbox/context`** — 读取锚定的收件箱上下文窗口
+
+必需查询参数 `position`；可选 `before` 与 `after`（`0–50`，默认 `10`）。返回
+`anchor_position`、`scope`（`same_conversation` 或 `anchor_only_no_reliable_key`）、
+`before`（`more`、`retention_truncated`、`natural_end` 或 `uncertain`）与 `after`
+（`more`、`natural_end` 或 `uncertain`）、按位置升序排列的 `entries` 以及
+`retained_floor_position`，并附带 `Cache-Control: no-store`。该接口不会确认条目。
+`position` 处没有已保留条目时返回 `404`。
+
+**`GET /api/control/agents/:id/inbox/lookup`** — 按业务键查找收件箱投递
+
+必须且只能提供 `entity_key` 或 `operation_key` 之一：这是一个 `v1:` 前缀的结构化键，
+编码后最多 `512` 字节；格式非法时返回 `400`。可选 `after_position`（排他游标，默认
+`retained_floor_position`；低于保留下限时返回 `409 gap_detected`）与 `limit`
+（`1–200`，默认 `50`）。按位置升序返回只读投递元数据，包括已确认投递（`entries`、
+`next_after_position`、`has_more` 与 `retained_floor_position`）。查找未命中并不证明
+操作从未发生。
+
 **`POST /api/control/agents/:id/inbox/ack`** — 确认收件箱条目
 
 接收 `{"entry_ids": ["..."]}` 或 `{"through_position": N, "read_next": {...}}`。返回
@@ -819,7 +837,13 @@ Agent。需要标准控制平面认证。对非 ACP Agent 调用或传入格式�
 
 幂等返回或创建指定名称的 Webhook 绑定（`name` 默认 `"default"`，`policy` 默认
 `"coalesced"`，可选 `"coalesced"` 或 `"quiet"`，`quiet_window_ms` 与 `max_hold_ms`
-默认 `0`）。返回 `webhook_url` 与 `token_fingerprint`，附带 `Cache-Control: no-store`。
+默认 `0`）。可传可选的 `filters` 对象，其中 `receive`（保留）与 `wake`（主动唤醒）
+各自是一条可选规则。每条规则可包含可选的 `include` 与 `exclude` 匹配对象，匹配对象可含
+`group_key` 与 `event_name` 字符串数组。匹配为精确匹配，区分大小写且不做裁剪：同一字段
+内的多个值按 OR 组合，匹配对象中出现的字段按 AND 组合，指定字段只有在事件携带对应元数据
+时才匹配，`{}` 匹配所有事件，空数组不匹配任何事件。`exclude` 优先；省略 `include` 时
+允许任何未被排除的事件。省略 `filters` 会清除已有规则。返回 `webhook_url` 与
+`token_fingerprint`，附带 `Cache-Control: no-store`。
 
 **`POST /api/control/agents/:id/inbox/webhooks/rotate`** — 轮换收件箱 Webhook token
 
@@ -851,6 +875,10 @@ Agent 同步启动的前提下将事件写入收件箱，并触发异步唤醒�
 `retire_on_terminal`、`expires_at`、`remote_checkpoint`、`gap_detected`、`last_error`、
 `created_at`、`updated_at`）。
 
+传入 `view=diagnosis` 时只返回健康字段（`binding_id`、`generation`、`status`、
+`has_checkpoint`、`gap_detected` 与 `diagnosis`），不返回标准订阅表示，也绝不包含
+订阅参数、checkpoint token 或 worker 原始错误信息。
+
 **`POST /api/control/agents/:id/inbox/subscriptions`** — 添加或恢复 MCP 收件箱订阅
 
 校验操作者 grant，连接 MCP 服务器核验 `io.modelcontextprotocol/events` 及事件的
@@ -872,14 +900,16 @@ Agent 同步启动的前提下将事件写入收件箱，并触发异步唤醒�
 
 仅 `event_name` 为必填；`connector_id`、`arguments`、`policy`（`coalesced` 或
 `quiet`）、`quiet_window_ms`、`max_hold_ms`、`delivery`（`auto`、`poll` 或 `stream`）、
-`retire_on_terminal`（默认 `true`）与 `ttl_ms`（正毫秒数）均为可选。返回 `ok`、
+`retire_on_terminal`（默认 `true`）、`ttl_ms`（正毫秒数）与 `filters`（`receive`/`wake`
+结构与省略即清除的语义同 `POST .../webhooks/ensure`）均为可选。返回 `ok`、
 `agent_id`、`binding_id`、`connector_id`、`event_name`、`delivery_mode`、`status`、
 `generation`、`start_position` 与 `created`。
 
 **`GET /api/control/agents/:id/inbox/subscriptions/:binding_id`** — 获取 MCP 订阅状态
 
 返回 `{ "ok": true, "subscription": { ... } }`（字段与列表条目一致），不存在时返回
-`404 subscription_not_found`。
+`404 subscription_not_found`。传入 `view=diagnosis` 时只返回上述健康字段，不返回标准
+订阅表示。
 
 **`DELETE /api/control/agents/:id/inbox/subscriptions/:binding_id`** — 移除 MCP 订阅
 

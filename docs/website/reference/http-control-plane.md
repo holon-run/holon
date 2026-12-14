@@ -896,6 +896,28 @@ gap_detected` if `after_position` falls below `retained_floor_position`.
 Returns entry metadata and decoded payload (`payload_json`, `payload_text`, or
 `payload_base64`) with `Cache-Control: no-store`.
 
+**`GET /api/control/agents/:id/inbox/context`** — Read an anchored inbox context window
+
+Requires query parameter `position`; accepts optional `before` and `after`
+(`0–50`, default `10`). Returns `anchor_position`, `scope`
+(`same_conversation` or `anchor_only_no_reliable_key`), `before` (`more`,
+`retention_truncated`, `natural_end`, or `uncertain`) and `after` (`more`,
+`natural_end`, or `uncertain`), `entries` in ascending position order, and
+`retained_floor_position`, with `Cache-Control: no-store`. Does not
+acknowledge entries. Returns `404` when no retained entry exists at
+`position`.
+
+**`GET /api/control/agents/:id/inbox/lookup`** — Look up inbox deliveries by business key
+
+Requires exactly one of `entity_key` or `operation_key`, a structured
+`v1:`-prefixed key of at most `512` encoded bytes; a malformed key returns
+`400`. Accepts optional `after_position` (exclusive cursor, defaulting to
+`retained_floor_position`; a cursor below the floor returns `409 gap_detected`)
+and `limit` (`1–200`, default `50`). Returns read-only delivery metadata in
+ascending position order, including acknowledged deliveries (`entries`,
+`next_after_position`, `has_more`, and `retained_floor_position`). A miss does
+not prove an operation never occurred.
+
 **`POST /api/control/agents/:id/inbox/ack`** — Acknowledge inbox entries
 
 Accepts `{"entry_ids": ["..."]}` or `{"through_position": N, "read_next": {...}}`.
@@ -913,7 +935,15 @@ returned.
 
 Idempotently returns or provisions a named webhook binding (`name` defaults to
 `"default"`, `policy` defaults to `"coalesced"` (`"coalesced"` or `"quiet"`),
-`quiet_window_ms` and `max_hold_ms` default to `0`). Returns `webhook_url` and
+`quiet_window_ms` and `max_hold_ms` default to `0`). Accepts an optional
+`filters` object with optional `receive` (retention) and `wake` (unsolicited
+wake) rules. Each rule accepts optional `include` and `exclude` match objects
+with optional `group_key` and `event_name` string arrays. Matching is exact and
+case-sensitive without trimming: values within a field are ORed, fields present
+in a match object are ANDed, a specified field matches only when the event
+carries that metadata, `{}` matches every event, and an empty array matches
+nothing. `exclude` wins, and omitting `include` allows anything not excluded.
+Omitting `filters` clears existing rules. Returns `webhook_url` and
 `token_fingerprint` with `Cache-Control: no-store`.
 
 **`POST /api/control/agents/:id/inbox/webhooks/rotate`** — Rotate inbox webhook token
@@ -951,7 +981,11 @@ agent's MCP event subscription bindings (`binding_id`, `connector_id`,
 `event_name`, `arguments`, `delivery_mode`, `status`, `generation`,
 `notify_policy`, `quiet_window_ms`, `max_hold_ms`, `retire_on_terminal`,
 `expires_at`, `remote_checkpoint`, `gap_detected`, `last_error`, `created_at`,
-`updated_at`).
+`updated_at`). Pass `view=diagnosis` to return only health fields (`binding_id`,
+`generation`, `status`, `has_checkpoint`, `gap_detected`, and `diagnosis`)
+instead of the standard subscription representation; the diagnostic view never
+includes subscription arguments, checkpoint tokens, or raw worker error
+messages.
 
 **`POST /api/control/agents/:id/inbox/subscriptions`** — Add or resume MCP inbox subscription
 
@@ -976,15 +1010,19 @@ opens or resumes the subscription binding. Request body fields mirror
 
 Only `event_name` is required; `connector_id`, `arguments`, `policy`
 (`coalesced` or `quiet`), `quiet_window_ms`, `max_hold_ms`, `delivery` (`auto`,
-`poll`, or `stream`), `retire_on_terminal` (default `true`), and `ttl_ms`
-(positive milliseconds) are optional. Returns `ok`, `agent_id`, `binding_id`,
-`connector_id`, `event_name`, `delivery_mode`, `status`, `generation`,
-`start_position`, and `created`.
+`poll`, or `stream`), `retire_on_terminal` (default `true`), `ttl_ms`
+(positive milliseconds), and `filters` (same `receive`/`wake` shape and
+omit-to-clear semantics as `POST /api/control/agents/:id/inbox/webhooks/ensure`)
+are optional. Returns `ok`, `agent_id`, `binding_id`, `connector_id`,
+`event_name`, `delivery_mode`, `status`, `generation`, `start_position`, and
+`created`.
 
 **`GET /api/control/agents/:id/inbox/subscriptions/:binding_id`** — Get MCP subscription status
 
 Returns `{ "ok": true, "subscription": { ... } }` with the same fields as the
-list entry, or `404 subscription_not_found`.
+list entry, or `404 subscription_not_found`. Pass `view=diagnosis` to return
+only the health fields listed above instead of the standard subscription
+representation.
 
 **`DELETE /api/control/agents/:id/inbox/subscriptions/:binding_id`** — Remove MCP subscription
 

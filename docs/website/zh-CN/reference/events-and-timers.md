@@ -19,9 +19,11 @@ order: 39
 | `GET /api/control/agents/:agent_id/inbox/status` | 返回收件箱水位线、未读条数与字节数、唤醒重试状态及绑定健康状态 |
 | `GET /api/control/agents/:agent_id/inbox/entries` | 分页读取收件箱条目（`after_position`、`binding_id`、`group_key`、`group_by_key`、`include_acked`、`limit` 1–200 默认 50）；游标低于 `retained_floor_position` 时返回 `409 gap_detected` |
 | `GET /api/control/agents/:agent_id/inbox/entries/:entry_id` | 读取单条条目元数据及解码后的载荷（`Cache-Control: no-store`） |
+| `GET /api/control/agents/:agent_id/inbox/context` | 读取同一已记录的会话中锚点前后各至多 50 条（默认 10 条）相邻条目且不确认；边界返回 `more`、`natural_end`、`retention_truncated`（仅 `before`）或 `uncertain`（`position`、`before`、`after`；`Cache-Control: no-store`；条目缺失或已过期时返回 `404`） |
+| `GET /api/control/agents/:agent_id/inbox/lookup` | 按单个精确的结构化业务键（`entity_key` 或 `operation_key`，可选 `after_position`，`limit` 1–200 默认 50）按位置升序查找已保留的投递元数据（包括已确认条目）；低于保留下限时返回 `409 gap_detected`；未命中不证明操作从未发生 |
 | `POST /api/control/agents/:agent_id/inbox/ack` | 按 `entry_ids` 或 `through_position`（可选附带 `read_next`）确认条目；超过 `head_position` 返回 `409 position_beyond_head` |
 | `GET /api/control/agents/:agent_id/inbox/webhooks` | 列出脱敏后的 Webhook 绑定（`token_fingerprint`、`callback_base_url_is_loopback`） |
-| `POST /api/control/agents/:agent_id/inbox/webhooks/ensure` | 幂等返回或创建命名 Webhook（`name` 默认 `"default"`，`policy` 为 `coalesced` 或 `quiet`，可设 `quiet_window_ms`、`max_hold_ms`；`Cache-Control: no-store`） |
+| `POST /api/control/agents/:agent_id/inbox/webhooks/ensure` | 幂等返回或创建命名 Webhook（`name` 默认 `"default"`，`policy` 为 `coalesced` 或 `quiet`，可设 `quiet_window_ms`、`max_hold_ms`、可选的 `filters`（`receive`/`wake` 规则）；`Cache-Control: no-store`） |
 | `POST /api/control/agents/:agent_id/inbox/webhooks/rotate` | 轮换命名 Webhook token 并返回新 URL（`Cache-Control: no-store`） |
 | `POST /api/control/agents/:agent_id/inbox/webhooks/revoke` | 吊销命名 Webhook 绑定 |
 
@@ -60,10 +62,15 @@ MCP 订阅是第二种 inbox 绑定类型（`mcp_subscription`），底层由操
 
 | 方法与路由 | 契约 |
 |---|---|
-| `GET /api/control/agents/:agent_id/inbox/subscriptions` | 列出归属于该 Agent 的 MCP 事件订阅绑定 |
-| `POST /api/control/agents/:agent_id/inbox/subscriptions` | 校验操作者 grant 与服务器事件描述符，然后幂等地开启或恢复订阅；在接收开启前捕获 `start_position` |
-| `GET /api/control/agents/:agent_id/inbox/subscriptions/:binding_id` | 返回订阅状态、投递模式、checkpoint、健康信息与生命周期元数据 |
+| `GET /api/control/agents/:agent_id/inbox/subscriptions` | 列出归属于该 Agent 的 MCP 事件订阅绑定（`view=diagnosis` 返回健康证据与恢复建议） |
+| `POST /api/control/agents/:agent_id/inbox/subscriptions` | 校验操作者 grant 与服务器事件描述符，然后幂等地开启或恢复订阅；在接收开启前捕获 `start_position`；可选的 `filters` 遵循 Webhook ensure 的契约 |
+| `GET /api/control/agents/:agent_id/inbox/subscriptions/:binding_id` | 返回订阅状态、投递模式、checkpoint、健康信息与生命周期元数据（`view=diagnosis` 返回健康证据与恢复建议） |
 | `DELETE /api/control/agents/:agent_id/inbox/subscriptions/:binding_id` | 围栏保护 `generation`、取消已就绪的等待声明、将绑定标记为 `revoked` 并停止 worker |
+
+Webhook 与 MCP 订阅绑定都支持可选的 `receive` 与 `wake` 规则，作用于 `group_key`
+与 `event_name`。匹配为精确匹配且区分大小写；同一字段内的值按 OR 组合，字段之间按
+AND 组合，`exclude` 优先，省略 `include` 时允许任何未被排除的事件。每条规则只作用于
+自己那一层；省略 `filters` 会清除已有规则。
 
 `start_position` 在事件接收开启前从 Agent 当前 inbox 的 `head_position` 捕获，为调用方
 后续的 `holon inbox read --after <start_position>` 提供无竞态基线。

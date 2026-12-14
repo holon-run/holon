@@ -152,17 +152,21 @@ holon (v0.61.0)
 ├── inbox        Read and acknowledge an agent's inbox
 │   ├── status   Show inbox watermarks, unread totals, and binding health
 │   ├── read     Read one inbox entry or page through entries
+│   ├── context  Read entries around a position in the same recorded conversation
+│   ├── lookup   Look up retained deliveries by one exact business key (read-only)
 │   ├── ack      Acknowledge explicit entry IDs or all entries through a position
 │   ├── webhook  Manage dedicated inbox webhook capability bindings
 │   │   ├── url     Print the capability webhook URL (idempotent ensure)
 │   │   ├── list    List sanitized webhook bindings (no tokens)
 │   │   ├── rotate  Rotate a webhook token and print the new URL
 │   │   └── revoke  Revoke a webhook binding
-│   └── sub      Manage MCP event subscriptions feeding this agent's inbox
-│       ├── add     Open or idempotently resume an MCP event subscription
-│       ├── list    List MCP event subscriptions for this agent
-│       ├── status  Show status and health for one MCP event subscription
-│       └── remove  Remove an MCP event subscription
+│   ├── sub      Manage MCP event subscriptions feeding this agent's inbox
+│   │   ├── add     Open or idempotently resume an MCP event subscription
+│   │   ├── list    List MCP event subscriptions for this agent
+│   │   ├── status  Show status and health for one MCP event subscription
+│   │   ├── doctor  Diagnose MCP event subscription health (read-only)
+│   │   └── remove  Remove an MCP event subscription
+│   └── subscribe  Open or idempotently resume an MCP event subscription (shorthand for sub add)
 ├── connector    Discover and invoke host-managed connector tools (alias: mcp)
 │   ├── list     List connector instances bound to an agent
 │   ├── tools    List exposed tools on a bound connector
@@ -799,16 +803,20 @@ holon inbox status
 holon inbox read --limit 20
 holon inbox read <ENTRY_ID>
 holon inbox read --ack-through 42 --limit 20
+holon inbox context 42 --before 5 --after 5
+holon inbox lookup --operation-key <KEY>
 holon inbox ack --id <ENTRY_ID>
 holon inbox ack --through 42
 holon inbox webhook url --policy coalesced --quiet-window-ms 5000 --max-hold-ms 30000
 holon inbox webhook list
 holon inbox webhook rotate
 holon inbox webhook revoke
-holon inbox sub [--agent ID] add <EVENT_NAME> [--connector ID] [--arg KEY=VALUE]... [--args-json JSON] [--policy coalesced|quiet] [--quiet-window-ms MS] [--max-hold-ms MS] [--delivery auto|poll|stream] [--retire-on-terminal true|false] [--ttl DURATION]
+holon inbox sub [--agent ID] add <EVENT_NAME> [--connector ID] [--arg KEY=VALUE]... [--args-json JSON] [--policy coalesced|quiet] [--quiet-window-ms MS] [--max-hold-ms MS] [--delivery auto|poll|stream] [--retire-on-terminal true|false] [--ttl DURATION] [--receive-filter JSON] [--wake-filter JSON]
 holon inbox sub [--agent ID] list
 holon inbox sub [--agent ID] status <BINDING_ID>
+holon inbox sub [--agent ID] doctor [BINDING_ID]
 holon inbox sub [--agent ID] remove <BINDING_ID>
+holon inbox subscribe <EVENT_NAME> ...
 ```
 
 `holon inbox` reads an agent's persisted inbox ledger and manages dedicated
@@ -826,6 +834,32 @@ max 200), and `--include-acked`. `webhook url|rotate|revoke` default `--name`
 to `"default"`; `url` defaults `--policy` to `coalesced` (`coalesced` or
 `quiet`) and defaults `--quiet-window-ms` and `--max-hold-ms` to `0`.
 
+`context <POSITION>` is read-only. It returns the anchor plus up to `N`
+preceding and following entries from the same recorded conversation (`--before`
+and `--after`, range `0–50`, default `10`), in ascending position order, without
+acknowledging entries. The response contains `anchor_position`, `scope`,
+`before`, `after`, `entries`, and `retained_floor_position`. When the anchor has
+no reliable conversation key, `scope` is `anchor_only_no_reliable_key`, the
+window contains only the anchor, and both boundaries are `uncertain`.
+Otherwise `scope` is `same_conversation`. `before` is `more`,
+`retention_truncated` (the window reached a pruned prefix), `natural_end`, or
+`uncertain`; `after` is `more`, `natural_end`, or `uncertain`. A boundary is
+`uncertain` when a recorded binding gap or an older generation without intact
+history leaves it unproven. A missing or expired anchor returns `404`.
+
+`lookup` requires exactly one of `--entity-key <KEY>` or
+`--operation-key <KEY>`. It is read-only and returns retained delivery metadata
+in ascending position order, including acknowledged entries. `--after <POSITION>`
+defaults to `retained_floor_position`, and `--limit <N>` defaults to `50` (max
+`200`). The response contains `entries`, `next_after_position`, `has_more`, and
+`retained_floor_position`. Business keys are optional structured values
+supplied by trusted event plugins: a `v1:`-prefixed key of at most `512`
+encoded bytes. They are never inferred from payload text, arrival time,
+delivery ID, or subscription name, and malformed keys are rejected. A miss does
+not prove an operation never occurred. The built-in webhook and the current MCP
+decode path do not guarantee business keys, so `lookup` can return an empty
+page even for events that were delivered.
+
 `sub add` opens or idempotently resumes an MCP event subscription. Defaults:
 `--policy coalesced`, `--delivery auto` (prefers `stream`, otherwise `poll`),
 and `--retire-on-terminal true`. `--ttl` accepts positive durations with
@@ -835,9 +869,31 @@ same agent, installation, event name, and canonical arguments is idempotent and
 returns `binding_id`, `connector_id`, `event_name`, `delivery_mode`,
 `status`, `generation`, `start_position`, and `created`. Incoming subscription
 events are written to the agent's inbox and consumed with `holon inbox read`
-and `holon inbox ack`. `sub remove <BINDING_ID>` fences the binding generation
-and cancels armed wait claims before stopping the worker so late events cannot
-be re-admitted after shutdown.
+and `holon inbox ack`. `subscribe` is a top-level shorthand equivalent to
+`sub add` and accepts the same options.
+
+`--receive-filter` and `--wake-filter` on `sub add` (and `webhook url`) each
+accept one JSON object `{"include": {...}, "exclude": {...}}`. A match object
+may contain `group_key` and `event_name` string arrays. Matching is exact,
+case-sensitive, and untrimmed: values within a field are ORed, every field
+present in the match object must match (AND), a specified field matches only
+when the event carries that metadata, `{}` matches every event, and an empty
+array matches nothing. `exclude` takes precedence, and omitting `include`
+allows any event not excluded. `receive` controls retention and `wake` controls
+whether a retained event may trigger an unsolicited wake; an omitted layer has
+no rule. `sub add` and webhook ensure submit the full filter configuration, so
+omitting both flags clears any existing rules.
+
+`sub doctor [BINDING_ID]` runs a read-only health check on one subscription or,
+when `BINDING_ID` is omitted, on all subscriptions for the target agent. It
+prints a human-readable summary by default and structured JSON with `--json`.
+The diagnostic view returns only binding ID, generation, status, checkpoint
+presence, gap state, and diagnosis fields; it never includes subscription
+arguments, checkpoint tokens, or raw worker error messages.
+
+`sub remove <BINDING_ID>` fences the binding generation and cancels armed wait
+claims before stopping the worker so late events cannot be re-admitted after
+shutdown.
 
 ### Connector tools
 
