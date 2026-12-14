@@ -69,6 +69,8 @@ pub(crate) struct TerminalSettlementFence {
     queue: QueueEntryRecord,
     turn: TurnRecord,
     attempt: Option<crate::domain::execution_protocol::ExecutionAttempt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    abort_intent: Option<crate::runtime_db::current_run_abort::CurrentRunAbortIntent>,
 }
 
 impl TerminalSettlementFence {
@@ -77,8 +79,10 @@ impl TerminalSettlementFence {
         record: &QueueEntryRecord,
         turn_id: &str,
         attempt_id: Option<&str>,
+        abort_retry: Option<&TurnRecord>,
     ) -> Result<Self> {
-        let fence = runtime_db.read_for_preparation(|tx| Self::read_tx(tx, record, turn_id))?;
+        let fence = runtime_db
+            .read_for_preparation(|tx| Self::read_tx(tx, record, turn_id, abort_retry))?;
         anyhow::ensure!(
             fence
                 .attempt
@@ -90,7 +94,12 @@ impl TerminalSettlementFence {
         Ok(fence)
     }
 
-    fn read_tx(tx: &Transaction<'_>, record: &QueueEntryRecord, turn_id: &str) -> Result<Self> {
+    fn read_tx(
+        tx: &Transaction<'_>,
+        record: &QueueEntryRecord,
+        turn_id: &str,
+        abort_retry: Option<&TurnRecord>,
+    ) -> Result<Self> {
         use crate::domain::execution_protocol::ExecutionAttemptState;
         let payload: String = tx.query_row(
             "SELECT payload_json FROM queue_entries WHERE message_id = ?1",
@@ -111,12 +120,7 @@ impl TerminalSettlementFence {
                     .trigger
                     .as_ref()
                     .and_then(|trigger| trigger.message_id.as_deref())
-                    == Some(record.message_id.as_str())
-                && !crate::runtime_db::current_run_abort::input_aborted_tx(
-                    tx,
-                    &record.agent_id,
-                    &record.message_id
-                )?,
+                    == Some(record.message_id.as_str()),
             "terminal settlement source or Turn is no longer unsettled"
         );
         let protocol =
@@ -148,10 +152,42 @@ impl TerminalSettlementFence {
                 }),
             "terminal settlement recovery requires no attempt or the exact open attempt"
         );
+        let abort_intent = if let Some(retry) = abort_retry {
+            anyhow::ensure!(
+                attempt.is_none()
+                    && record.status == QueueEntryStatus::Aborted
+                    && retry.agent_id == turn.agent_id
+                    && retry.turn_id == turn.turn_id
+                    && retry.run_id == turn.run_id
+                    && retry.terminal.as_ref().is_some_and(|terminal| {
+                        terminal.kind == crate::types::TurnTerminalKind::Aborted
+                            && terminal.reason.as_deref() == Some("operator_aborted")
+                    }),
+                "terminal settlement requires the original operator abort"
+            );
+            Some(
+                crate::runtime_db::current_run_abort::zero_attempt_abort_intent_tx(
+                    tx,
+                    &turn,
+                    &record.message_id,
+                )?,
+            )
+        } else {
+            anyhow::ensure!(
+                !crate::runtime_db::current_run_abort::input_aborted_tx(
+                    tx,
+                    &record.agent_id,
+                    &record.message_id
+                )?,
+                "operator-aborted input fenced terminal settlement"
+            );
+            None
+        };
         Ok(Self {
             queue,
             turn,
             attempt: attempt.cloned(),
+            abort_intent,
         })
     }
 
@@ -166,7 +202,13 @@ impl TerminalSettlementFence {
                 && command.turn_record.as_ref().is_some_and(|turn| {
                     turn.turn_id == self.turn.turn_id && turn.terminal.is_some()
                 })
-                && *self == Self::read_tx(tx, record, &self.turn.turn_id)?,
+                && *self
+                    == Self::read_tx(
+                        tx,
+                        record,
+                        &self.turn.turn_id,
+                        self.abort_intent.as_ref().and(command.turn_record.as_ref())
+                    )?,
             "terminal settlement fence changed before settlement"
         );
         Ok(())

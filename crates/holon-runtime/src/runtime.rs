@@ -7046,15 +7046,19 @@ impl RuntimeHandle {
         let completed_write = !materialization_failed
             && record.status == QueueEntryStatus::Processed
             && terminal_transition.terminal.kind == TurnTerminalKind::Completed;
-        let capture_fence = || {
-            crate::runtime_db::retry_reader_checkout(|| async {
+        let capture_fence = |retry_abort: bool| {
+            let abort_retry = retry_abort.then_some(&*terminal_transition.turn_record);
+            let record = &record;
+            let attempt_id = execution_witness
+                .as_ref()
+                .map(|witness| witness.attempt_id.as_str());
+            crate::runtime_db::retry_reader_checkout(move || async move {
                 crate::runtime_db::transitions::TerminalSettlementFence::capture(
                     &self.inner.runtime_db,
-                    &record,
+                    record,
                     &terminal_transition.terminal.turn_id,
-                    execution_witness
-                        .as_ref()
-                        .map(|witness| witness.attempt_id.as_str()),
+                    attempt_id,
+                    abort_retry,
                 )
             })
         };
@@ -7141,7 +7145,7 @@ impl RuntimeHandle {
             }
             let fence = if ambiguous {
                 Some(Box::new(
-                    capture_fence()
+                    capture_fence(canceled && settling_abort)
                         .await
                         .inspect_err(|_| diagnose("retry_fence_refused"))?,
                 ))
@@ -7198,7 +7202,7 @@ impl RuntimeHandle {
             return Ok(TerminalSettlementDisposition::Intended);
         }
 
-        let fence = capture_fence().await.with_context(|| {
+        let fence = capture_fence(false).await.with_context(|| {
             format!(
                 "terminal settlement abort was not authorized by durable evidence after: {error}"
             )

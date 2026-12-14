@@ -171,13 +171,7 @@ pub(super) fn persist_intent_tx(
     Ok(())
 }
 
-/// Includes live-input attempts attached to the original physical run. A new
-/// operator submission has a new message identity and is not fenced.
-pub(crate) fn input_aborted_tx(
-    tx: &Transaction<'_>,
-    agent_id: &str,
-    message_id: &str,
-) -> Result<bool> {
+fn identity_incarnation_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<Option<u64>> {
     let incarnation: Option<u64> = tx
         .query_row(
             "SELECT CASE WHEN json_type(payload_json,'$.incarnation') IS NULL THEN 1
@@ -188,10 +182,49 @@ pub(crate) fn input_aborted_tx(
             |row| row.get(0),
         )
         .optional()?;
-    let Some(incarnation) = incarnation else {
+    ensure!(incarnation != Some(0), "invalid agent identity incarnation");
+    Ok(incarnation)
+}
+
+/// A broad input fence (including historical and live-input matches) is
+/// sufficient to reject completion, but cannot authorize an abort retry.
+pub(crate) fn zero_attempt_abort_intent_tx(
+    tx: &Transaction<'_>,
+    turn: &crate::types::TurnRecord,
+    message_id: &str,
+) -> Result<CurrentRunAbortIntent> {
+    let incarnation =
+        identity_incarnation_tx(tx, &turn.agent_id)?.context("missing abort identity")?;
+    let run_id = turn.run_id.as_deref().context("missing aborted run")?;
+    let payload: String = tx.query_row(
+        "SELECT payload_json FROM current_run_abort_intents
+         WHERE agent_id=?1 AND identity_incarnation=?2 AND run_id=?3 AND source_message_id=?4",
+        params![turn.agent_id, incarnation, run_id, message_id],
+        |row| row.get(0),
+    )?;
+    let intent: CurrentRunAbortIntent = serde_json::from_str(&payload)?;
+    ensure!(
+        intent.agent_id == turn.agent_id
+            && intent.identity_incarnation == incarnation
+            && intent.run_id == run_id
+            && intent.source_message_id == message_id
+            && intent.turn_id.as_deref() == Some(turn.turn_id.as_str())
+            && intent.activation_id.is_none(),
+        "terminal settlement abort intent does not match the original Turn"
+    );
+    Ok(intent)
+}
+
+/// Includes live-input attempts attached to the original physical run. A new
+/// operator submission has a new message identity and is not fenced.
+pub(crate) fn input_aborted_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    message_id: &str,
+) -> Result<bool> {
+    let Some(incarnation) = identity_incarnation_tx(tx, agent_id)? else {
         return Ok(false);
     };
-    ensure!(incarnation > 0, "invalid agent identity incarnation");
     let fenced = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM current_run_abort_intents i
          WHERE i.agent_id=?1 AND i.identity_incarnation=?2 AND

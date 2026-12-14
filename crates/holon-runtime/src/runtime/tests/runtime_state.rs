@@ -13055,6 +13055,207 @@ fn seed_same_message_replay_predecessor(runtime: &RuntimeHandle, agent_id: &str,
 
 #[cfg(holon_lib_test_shard = "a")]
 #[tokio::test]
+async fn zero_attempt_operator_abort_terminal_settlement_retries_busy_and_fences_success() {
+    use TerminalSettlementStep::{Backoff, Readback, Write};
+    use TurnTerminalKind::Aborted;
+
+    let home = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let runtime = RuntimeHandle::new(
+        "default",
+        home.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        String::new(),
+        Arc::new(StubProvider::new("unused")),
+        "default".into(),
+        context_config(),
+    )
+    .unwrap();
+    let source = enqueue_terminal_task_result_without_work_item(&runtime).await;
+    let scheduler_executor::RunLoopPoll::Message(scheduled) =
+        scheduler_executor::SchedulerDecisionExecutor::new(&runtime)
+            .poll()
+            .await
+            .unwrap()
+    else {
+        panic!("expected reducer-only dispatch");
+    };
+    assert_eq!(scheduled.message.id, source.id);
+    assert!(scheduled
+        .dispatch_plan
+        .execution_admission_provenance
+        .is_none());
+    let message = start_protocol_settlement_fixture(&runtime, &scheduled).await;
+    let success = terminal_transition_from_started_turn(&runtime, &message);
+    let turn_id = &success.terminal.turn_id;
+    let db = runtime.runtime_db();
+    let mut record = db.queue_entries().latest(&message.id).unwrap().unwrap();
+    let checkpoint = || {
+        db.transaction(|tx| {
+            tx.query_row(
+                "SELECT state FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND turn_id=?2",
+                rusqlite::params![message.agent_id, turn_id],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(Into::into)
+        })
+        .unwrap()
+    };
+    assert_eq!(checkpoint(), "started");
+    runtime
+        .abort_current_run(CurrentRunAbortRequest {
+            run_id: success.turn_record.run_id.clone(),
+            mode: CurrentRunAbortMode::IdleAfterAbort,
+        })
+        .await
+        .unwrap();
+    assert!(db
+        .operator_aborted_input(&message.agent_id, &message.id)
+        .unwrap());
+    finish_claimed_test_run(&runtime).await;
+
+    let mut abort = success.try_clone().unwrap();
+    abort.terminal.kind = Aborted;
+    abort.terminal.reason = Some("operator_aborted".into());
+    abort.terminal.no_brief_reason = Some(TurnNoBriefReason::Aborted);
+    abort.turn_record.set_terminal(&abort.terminal).unwrap();
+    record.status = QueueEntryStatus::Aborted;
+    record.updated_at = Utc::now();
+    assert!(
+        terminal_execution_settlement_witness(runtime.storage(), db, &record, &abort)
+            .unwrap()
+            .is_none()
+    );
+    use crate::runtime_db::transitions::TerminalSettlementFence;
+    assert!(TerminalSettlementFence::capture(db, &record, turn_id, None, None).is_err());
+    assert!(TerminalSettlementFence::capture(
+        db,
+        &record,
+        turn_id,
+        None,
+        Some(&success.turn_record)
+    )
+    .is_err());
+    let fence =
+        TerminalSettlementFence::capture(db, &record, turn_id, None, Some(&abort.turn_record))
+            .unwrap();
+    // Same Turn and source, but a different cancellation lease during backoff.
+    let original = db
+        .transaction(|tx| {
+            let payload: String = tx.query_row(
+                "SELECT payload_json FROM current_run_abort_intents WHERE source_message_id=?1",
+                [&message.id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                tx.execute(
+                    "UPDATE current_run_abort_intents SET payload_json=json_set(
+                payload_json,'$.runtime_lease_id','replacement') WHERE source_message_id=?1",
+                    [&message.id],
+                )?,
+                1
+            );
+            Ok(payload)
+        })
+        .unwrap();
+    let error = Box::pin(
+        runtime.commit_queue_terminal_settlement_with_evidence_inner(
+            record.clone(),
+            Vec::new(),
+            true,
+            Some(&abort),
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(Box::new(fence)),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("terminal settlement fence changed"),
+        "{error:#}"
+    );
+    assert_eq!(checkpoint(), "started");
+    assert_eq!(
+        db.queue_entries()
+            .latest(&message.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        QueueEntryStatus::Dequeued
+    );
+    db.transaction(|tx| {
+        assert_eq!(
+            tx.execute(
+                "UPDATE current_run_abort_intents SET payload_json=?1 WHERE source_message_id=?2",
+                rusqlite::params![original, message.id],
+            )?,
+            1
+        );
+        Ok(())
+    })
+    .unwrap();
+    runtime.inject_next_terminal_transition_fault(TransitionFaultPoint::BeforeCommitBusy);
+    *runtime.inner.terminal_settlement_trace.lock().unwrap() = Some(Vec::new());
+    assert_eq!(
+        Box::pin(runtime.commit_queue_terminal_settlement_resilient(
+            record.clone(),
+            Vec::new(),
+            &abort,
+            None,
+            Vec::new(),
+            Vec::new(),
+            1,
+        ))
+        .await
+        .unwrap(),
+        TerminalSettlementDisposition::Intended
+    );
+    assert_eq!(
+        runtime
+            .inner
+            .terminal_settlement_trace
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap(),
+        vec![
+            Write(Aborted),
+            Readback(TerminalSettlementReadback::Ambiguous),
+            Backoff(std::time::Duration::from_millis(50)),
+            Write(Aborted),
+        ]
+    );
+    assert_eq!(checkpoint(), "done");
+    record.status = QueueEntryStatus::Processed;
+    Box::pin(runtime.commit_queue_terminal_settlement_resilient(
+        record,
+        Vec::new(),
+        &success,
+        None,
+        Vec::new(),
+        Vec::new(),
+        1,
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(
+        db.queue_entries()
+            .latest(&message.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        QueueEntryStatus::Aborted
+    );
+    let retained = runtime.storage().read_turn_by_id(turn_id).unwrap().unwrap();
+    assert_eq!(retained.terminal, abort.turn_record.terminal);
+    assert_eq!(checkpoint(), "done");
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+#[tokio::test]
 async fn zero_attempt_terminal_settlement_retries_or_aborts_and_finishes_checkpoint() {
     use TerminalSettlementStep::{Backoff, Readback, Write};
     use TransitionFaultPoint::{
@@ -16093,11 +16294,16 @@ async fn terminal_settlement_fence_rejects_changed_durable_evidence() {
         let attempt_id = terminal_execution_open_attempt_id(db, &record)
             .unwrap()
             .unwrap();
-        assert!(
-            TerminalSettlementFence::capture(db, &record, turn_id, Some("wrong-attempt")).is_err()
-        );
-        let fence =
-            TerminalSettlementFence::capture(db, &record, turn_id, Some(&attempt_id)).unwrap();
+        assert!(TerminalSettlementFence::capture(
+            db,
+            &record,
+            turn_id,
+            Some("wrong-attempt"),
+            None
+        )
+        .is_err());
+        let fence = TerminalSettlementFence::capture(db, &record, turn_id, Some(&attempt_id), None)
+            .unwrap();
         db.transaction(|tx| {
             match changed {
                 "turn" => upsert_turn_record_tx(tx, &terminal.turn_record)?,

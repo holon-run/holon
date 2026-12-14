@@ -329,6 +329,11 @@ completion cannot replace an already committed terminal decision. This does
 not undo tool side effects, close the WorkItem, or cancel independent tasks,
 waits, timers, or business blockers.
 
+For a dispatch without an attempt, a confirmed rolled-back busy write may
+retry `operator_aborted` only against the original run, Turn, source and
+current incarnation. The writer rechecks the entire captured cancellation
+intent. This exception authorizes neither a completion nor a fallback abort.
+
 The attempt becomes `Settled`, with an owner-specific `Aborted` outcome rather
 than a recoverable `Interrupted` attempt. WorkItem cancellation leaves the
 WorkItem runnable without an input recovery anchor; admitted task-result
