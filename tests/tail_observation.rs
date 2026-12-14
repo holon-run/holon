@@ -89,7 +89,12 @@ async fn active_private_agent_supports_conversation_brief_and_status_reads() -> 
         client.get_agent_compact("default").await?.agent.id,
         "default"
     );
-    assert_eq!(client.agent_status("default").await?.agent.id, "default");
+    // #5336: the status route is checked through the compact detail level;
+    // the deprecated full read model is covered by the deprecation tests.
+    assert_eq!(
+        client.agent_status_compact("default").await?.agent.id,
+        "default"
+    );
     assert_eq!(client.agent_briefs("default", 20).await?.len(), 1);
     assert_eq!(
         client.agent_brief("default", "legacy-brief").await?.text,

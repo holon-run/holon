@@ -95,6 +95,9 @@ holon agent get reviewer --detail full
 ```
 
 查看返回结果中的 `loaded_agents_md.agent_source.path`（不要直接假定固定在 `~/.holon/` 下）。修改保存后，用一次全新的只读调用核验：
+`--detail full` 已弃用（#5336），使用时 stderr 会输出迁移警告；`loaded_agents_md`
+尚无 compact 替代，弃用窗口内路径定位可继续使用 full。见
+[Full status 弃用](/zh-CN/reference/full-status-deprecation.md)。
 
 ```bash
 holon run --agent reviewer "读取你当前的 AGENTS.md，列出常驻职责与审批边界，不要修改任何文件。"

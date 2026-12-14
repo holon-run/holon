@@ -79,6 +79,9 @@ Representative current examples:
   `/api/agents/:id/tasks`, and similar read routes return direct records or arrays.
 - `/api/agents/:id` and `/api/agents/:id/status` return compact `SlimAgentDto`
   projections by default; `?detail=full` returns the complete `AgentSummary`.
+  `detail=full` is deprecated (#5336): it stays the complete `AgentSummary`
+  during the deprecation window and will be removed in a future breaking
+  release. See [Full status deprecation](./full-status-deprecation.md).
 - `/api/control/agents/:id/prompt`, `/api/control/agents/:id/wake`, and
   workspace/model mutation routes return `{ "ok": true, ... }`.
 - `/api/control/agents/:id/tasks`, `/api/control/agents/:id/work-items`, and
@@ -168,7 +171,7 @@ response directly.
 | Method | Path | Inputs | Success response | Stability | Notes |
 |--------|------|--------|------------------|-----------|-------|
 | `GET` | `/api/agents/list` | Auth header when bearer mode is active. | `AgentListEntry[]` | Candidate stable | Lightweight list for selection/navigation. |
-| `GET` | `/api/agents/:agent_id/status` | Path `agent_id`; optional `detail=compact\|full`; auth header when bearer mode is active. | `SlimAgentDto` by default; `AgentSummary` with `detail=full` | Candidate stable | Main read model for one agent. |
+| `GET` | `/api/agents/:agent_id/status` | Path `agent_id`; optional `detail=compact\|full`; auth header when bearer mode is active. | `SlimAgentDto` by default; `AgentSummary` with `detail=full` | Candidate stable (compact); `detail=full` deprecated | Main read model for one agent. `detail=full` is deprecated (#5336) and served unchanged during the deprecation window; see [Full status deprecation](./full-status-deprecation.md). |
 | `GET` | `/api/agents/:agent_id/state` | Path `agent_id`; auth header when bearer mode is active. | `AgentStateSnapshot` | Experimental | Lightweight bootstrap snapshot; omits operator notifications, duplicate execution details, task details, and full work-item internals. |
 | `GET` | `/api/agents/:agent_id/model` | Path `agent_id`; auth header when bearer mode is active. | Model read-state object | Experimental | Returns `.model` without building a full/compact summary or starting an unloaded runtime. |
 | `GET` | `/api/agents/:agent_id/briefs` | Path `agent_id`; query `limit?`. | `BriefRecord[]` | Candidate stable | Defaults to `20`. |
@@ -374,7 +377,7 @@ treated as schema surfaces, not incidental Rust structs:
 
 | Shape | Returned by | Key stability concerns |
 |-------|-------------|------------------------|
-| `SlimAgentDto` / `AgentSummary` | `/api/agents/:id/status` and `/api/agents/:id` (compact by default; `?detail=full` for `AgentSummary`); `/api/agents/:id/state` and agent creation use their documented envelopes. | Identity/profile fields, status enum, model state, workspace fields. |
+| `SlimAgentDto` / `AgentSummary` | `/api/agents/:id/status` and `/api/agents/:id` (compact by default; deprecated `?detail=full` for `AgentSummary`, #5336); `/api/agents/:id/state` and agent creation use their documented envelopes. | Identity/profile fields, status enum, model state, workspace fields. `AgentSummary` is only served by the deprecated full detail level. |
 | `AgentListEntry` | `/api/agents/list` | Keep lightweight; avoid reintroducing heavy runtime/model payloads. |
 | `TaskRecord` | `/api/agents/:id/tasks`, task creation, state snapshot, events | Task kind/status enums, detail truncation, recovery metadata, output references. |
 | `WorkItemRecord` | work-item creation, state snapshot, events | State, plan status, plan artifact, todo list, blockers/recheck timestamps. |

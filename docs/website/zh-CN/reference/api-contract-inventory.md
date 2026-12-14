@@ -75,6 +75,9 @@ order: 25
   `/api/agents/:id/tasks` 等读取路由直接返回记录或数组。
 - `/api/agents/:id` 和 `/api/agents/:id/status` 默认返回 compact 的
   `SlimAgentDto` 投影；`?detail=full` 返回完整的 `AgentSummary`。
+  `detail=full` 已弃用（#5336）：弃用期内仍返回完整 `AgentSummary`，
+  将在后续允许破坏兼容的版本中移除。见
+  [Full status 弃用](./full-status-deprecation.md)。
 - `/api/control/agents/:id/prompt`、`/api/control/agents/:id/wake` 以及
   workspace/model 变更路由返回 `{ "ok": true, ... }`。
 - `/api/control/agents/:id/tasks`、`/api/control/agents/:id/work-items` 和
@@ -161,7 +164,7 @@ order: 25
 | 方法 | 路径 | 输入 | 成功响应 | 稳定性 | 备注 |
 |--------|------|--------|------------------|-----------|-------|
 | `GET` | `/api/agents/list` | bearer 模式下的认证头。 | `AgentListEntry[]` | 候选稳定 | 供选择/导航的轻量列表。 |
-| `GET` | `/api/agents/:agent_id/status` | 路径 `agent_id`；可选 `detail=compact\|full`；bearer 模式下的认证头。 | 默认 `SlimAgentDto`；`detail=full` 时为 `AgentSummary` | 候选稳定 | 单个 agent 的主要读模型。 |
+| `GET` | `/api/agents/:agent_id/status` | 路径 `agent_id`；可选 `detail=compact\|full`；bearer 模式下的认证头。 | 默认 `SlimAgentDto`；`detail=full` 时为 `AgentSummary` | 候选稳定（compact）；`detail=full` 已弃用 | 单个 agent 的主要读模型。`detail=full` 已弃用（#5336），弃用期内按原样返回；见 [Full status 弃用](./full-status-deprecation.md)。 |
 | `GET` | `/api/agents/:agent_id/state` | 路径 `agent_id`；bearer 模式下的认证头。 | `AgentStateSnapshot` | 实验性 | 轻量引导快照；省略 operator 通知、重复执行细节、任务细节和完整工作项内部信息。 |
 | `GET` | `/api/agents/:agent_id/model` | 路径 `agent_id`；bearer 模式下的认证头。 | 模型读取状态对象 | 实验性 | 仅返回 `.model`，不构建完整/紧凑摘要，也不唤醒未加载的运行时。 |
 | `GET` | `/api/agents/:agent_id/briefs` | 路径 `agent_id`；查询 `limit?`。 | `BriefRecord[]` | 候选稳定 | 默认 `20`。 |
@@ -358,7 +361,7 @@ Body 解码规则：
 
 | 形状 | 返回者 | 关键稳定性关注点 |
 |-------|-------------|------------------------|
-| `SlimAgentDto` / `AgentSummary` | `/api/agents/:id/status` 和 `/api/agents/:id`（默认 compact；`?detail=full` 返回 `AgentSummary`）；`/api/agents/:id/state` 和 agent 创建使用各自文档中的 envelope。 | 身份/profile 字段、status 枚举、模型状态、工作区字段。 |
+| `SlimAgentDto` / `AgentSummary` | `/api/agents/:id/status` 和 `/api/agents/:id`（默认 compact；已弃用的 `?detail=full` 返回 `AgentSummary`，#5336）；`/api/agents/:id/state` 和 agent 创建使用各自文档中的 envelope。 | 身份/profile 字段、status 枚举、模型状态、工作区字段。`AgentSummary` 仅由已弃用的 full detail 级别返回。 |
 | `AgentListEntry` | `/api/agents/list` | 保持轻量；避免重新引入沉重的运行时/模型 payload。 |
 | `TaskRecord` | `/api/agents/:id/tasks`、任务创建、状态快照、事件 | 任务 kind/status 枚举、详情截断、恢复元数据、输出引用。 |
 | `WorkItemRecord` | 工作项创建、状态快照、事件 | state、plan status、plan artifact、todo list、blocker/recheck 时间戳。 |

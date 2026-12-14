@@ -100,6 +100,11 @@ Check `loaded_agents_md.agent_source.path` in the output to find the exact `AGEN
 holon run --agent reviewer "Read your current AGENTS.md and list your standing duties and approval boundaries without modifying files."
 ```
 
+`--detail full` is deprecated (#5336) and prints a stderr migration warning;
+`loaded_agents_md` has no compact replacement yet, so this discovery use stays
+on full during the deprecation window. See
+[Full status deprecation](/reference/full-status-deprecation.md).
+
 ## Troubleshooting
 
 - **Old rules still appear:** Start a fresh turn after the edit and verify `loaded_agents_md.agent_source.path` points to the file you updated.

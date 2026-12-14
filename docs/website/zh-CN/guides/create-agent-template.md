@@ -50,6 +50,10 @@ order: 30
    holon agent get test-reader --detail full
    ```
 
+`--detail full` 已弃用（#5336），使用时 stderr 会输出迁移警告；`loaded_agents_md`
+尚无 compact 替代，弃用窗口内模板来源核查可继续使用 full。见
+[Full status 弃用](/zh-CN/reference/full-status-deprecation.md)。
+
 5. 发送测试任务核验证据：
 
    ```bash

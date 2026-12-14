@@ -110,7 +110,10 @@ holon run --agent reviewer-demo "Read your role contract and list your review re
 
 Check `loaded_agents_md.agent_source.path` in `holon agent get ... --detail full`
 and `template-provenance.json` inside that home when auditing which template
-source initialized the agent.
+source initialized the agent. `--detail full` is deprecated (#5336) and prints a
+stderr migration warning; `loaded_agents_md` has no compact replacement yet, so
+this audit use stays on full during the deprecation window. See
+[Full status deprecation](/reference/full-status-deprecation.md).
 
 <a id="when-the-built-in-catalog-is-not-enough"></a>
 

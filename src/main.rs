@@ -7542,7 +7542,9 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
                 AgentDetailArg::Compact => print_json(&serde_json::to_value(
                     client.get_agent_compact(&agent).await?,
                 )?),
+                #[allow(deprecated)] // CLI keeps serving full during the deprecation window (#5336)
                 AgentDetailArg::Full => {
+                    warn_deprecated_agent_detail_full();
                     print_json(&serde_json::to_value(client.get_agent(&agent).await?)?)
                 }
             }
@@ -7555,10 +7557,14 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
                     .agent_status_compact(&agent)
                     .await
                     .and_then(|summary| serde_json::to_value(summary).map_err(Into::into)),
-                AgentDetailArg::Full => client
-                    .agent_status(&agent)
-                    .await
-                    .and_then(|summary| serde_json::to_value(summary).map_err(Into::into)),
+                #[allow(deprecated)] // CLI keeps serving full during the deprecation window (#5336)
+                AgentDetailArg::Full => {
+                    warn_deprecated_agent_detail_full();
+                    client
+                        .agent_status(&agent)
+                        .await
+                        .and_then(|summary| serde_json::to_value(summary).map_err(Into::into))
+                }
             };
             match status {
                 Ok(summary) => print_json(&summary),
@@ -7743,6 +7749,21 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
             handle_agent_trigger(config, AgentTriggerCommands::Rotate { agent }).await
         }
     }
+}
+
+/// Stderr-only deprecation notice for `--detail full` (#5336).
+///
+/// The full `AgentSummary` read model is unbounded on agents with large
+/// history queues. The CLI still serves it during the deprecation window, so
+/// this notice must stay on stderr and leave the JSON stdout untouched.
+fn warn_deprecated_agent_detail_full() {
+    eprintln!(
+        "warning: `--detail full` is deprecated (#5336) and will be removed in a future \
+         breaking release; the full AgentSummary is still returned during the \
+         deprecation window. Prefer the default compact output plus dedicated \
+         queries: `holon agent model get`, agent state, tasks, work-items, \
+         timers, briefs. Migration notes: docs/website/reference/full-status-deprecation.md"
+    );
 }
 
 async fn control_agent_lifecycle(

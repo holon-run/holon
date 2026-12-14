@@ -414,9 +414,19 @@ pub fn resolve_tier_override(
     }
 }
 
+/// Response detail level for `agent status` / `agent get`.
+///
+/// `full` is deprecated (#5336): it is unbounded on agents with large history
+/// queues. It keeps returning the complete `AgentSummary` read model during
+/// the deprecation window and will be removed in a future breaking release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[allow(deprecated)]
 pub enum AgentDetailArg {
+    /// Lightweight status projection; the default and recommended level
     Compact,
+    /// Deprecated (#5336): full AgentSummary read model; use compact plus
+    /// dedicated detail queries instead
+    #[deprecated = "detail=full is deprecated (#5336); use compact plus dedicated queries"]
     Full,
 }
 

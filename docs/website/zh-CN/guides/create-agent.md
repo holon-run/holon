@@ -78,6 +78,9 @@ holon run --agent reviewer-demo "阅读你的角色契约，列出你的审查�
 ```
 
 可通过 `holon agent get ... --detail full` 中的 `loaded_agents_md.agent_source.path` 与同目录下的 `template-provenance.json` 核查初始化来源。
+`--detail full` 已弃用（#5336），使用时 stderr 会输出迁移警告；`loaded_agents_md`
+尚无 compact 替代，弃用窗口内此项核查用途可继续使用 full。见
+[Full status 弃用](/zh-CN/reference/full-status-deprecation.md)。
 
 <a id="when-the-built-in-catalog-is-not-enough"></a>
 

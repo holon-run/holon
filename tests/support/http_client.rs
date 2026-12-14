@@ -219,7 +219,9 @@ pub async fn local_client_over_unix_socket_can_poll_without_http_fallback() -> R
         .iter()
         .all(|agent| agent.identity.agent_id == "default"));
 
-    let status = ready_observer(|| client.agent_status("default")).await?;
+    // #5336: readiness polling uses the compact projection so it never builds
+    // the deprecated full summary read model.
+    let status = ready_observer(|| client.agent_status_compact("default")).await?;
     assert_eq!(status.identity.agent_id, "default");
 
     server.abort();

@@ -93,7 +93,7 @@ Holon 将工作区（Workspace）与 Git Worktree 作为一等公民（First-Cla
 holon workspace attach --agent developer /home/user/src/github.com/my-org/my-app
 
 # 2. 查看 Agent 当前绑定的工作区与执行根详情
-holon agent get developer --detail full
+holon agent get developer
 
 # 3. 当不再需要时解绑工作区
 holon workspace detach --agent developer ws_12345
@@ -101,6 +101,10 @@ holon workspace detach --agent developer ws_12345
 # 4. 退出当前工作区回到 Agent Home
 holon workspace exit --agent developer
 ```
+
+默认 compact 输出已包含 `agent.active_workspace_entry`（工作区、执行根与
+cwd）。原先的 `--detail full` 已弃用（#5336）；见
+[Full status 弃用](/zh-CN/reference/full-status-deprecation.md)。
 
 ## 相关文档
 

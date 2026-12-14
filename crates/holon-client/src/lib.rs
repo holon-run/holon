@@ -616,6 +616,17 @@ impl LocalClient {
             .await
     }
 
+    /// Full `AgentSummary` read model (`GET /agents/{agent_id}/status?detail=full`).
+    ///
+    /// Deprecated (#5336): the full read model is unbounded on agents with
+    /// large history queues. It keeps returning the complete `AgentSummary`
+    /// during the deprecation window and will be removed in a future breaking
+    /// release. Use [`LocalClient::agent_status_compact`] plus dedicated
+    /// detail queries (`agent_model`, `agent_state_snapshot`, agent tasks,
+    /// work items, timers, briefs).
+    #[deprecated(
+        note = "full agent status is deprecated (#5336); use agent_status_compact plus dedicated detail queries"
+    )]
     pub async fn agent_status(&self, agent_id: &str) -> Result<AgentSummary> {
         self.get_json(&format!("/agents/{agent_id}/status?detail=full"))
             .await
@@ -630,6 +641,14 @@ impl LocalClient {
             .await
     }
 
+    /// Full `AgentSummary` read model (`GET /agents/{agent_id}?detail=full`).
+    ///
+    /// Deprecated (#5336): same deprecation contract as
+    /// [`LocalClient::agent_status`]. Use [`LocalClient::get_agent_compact`]
+    /// plus dedicated detail queries during the migration.
+    #[deprecated(
+        note = "full agent read is deprecated (#5336); use get_agent_compact plus dedicated detail queries"
+    )]
     pub async fn get_agent(&self, agent_id: &str) -> Result<AgentSummary> {
         self.get_json(&format!("/agents/{agent_id}?detail=full"))
             .await

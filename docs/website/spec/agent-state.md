@@ -39,7 +39,7 @@ single opaque status field. The key distinction is:
 | **Scheduling posture** | `AgentSchedulingPosture` — derived from queue, WorkItems, tasks, wait state | Scheduler `derive_posture` projection |
 | **Runtime posture** | `RuntimePosture` — Awake or Sleeping | Closure decision at turn end |
 | **Continuation** | `ContinuationResolution` — how the agent was reactivated | Ingress/dispatch at turn start |
-| **User-facing summary** | Compact status / `AgentSummary` | `GetAgent` and default HTTP status / HTTP `detail=full` |
+| **User-facing summary** | Compact status / `AgentSummary` | `GetAgent` and default HTTP status / deprecated HTTP `detail=full` (#5336) |
 
 `AgentSummary` is a **display projection**, not the source of truth for
 scheduling decisions. The scheduler must derive posture from queue, WorkItem,
@@ -192,8 +192,10 @@ projection facts and current turn facts to choose a `ClosureOutcome`,
 
 ## User-facing projection (`AgentSummary`)
 
-`AgentSummary` is returned by explicit HTTP `detail=full` queries. The default HTTP
-status and `GetAgent` return a compact status for one agent. It includes:
+`AgentSummary` is returned by explicit HTTP `detail=full` queries, which are
+deprecated (#5336) and served unchanged during the deprecation window; see
+[Full status deprecation](../reference/full-status-deprecation.md). The
+default HTTP status and `GetAgent` return a compact status for one agent. It includes:
 
 - `identity` — agent identity badge and profile
 - `agent` — core `AgentState` including status, pending count, turn index

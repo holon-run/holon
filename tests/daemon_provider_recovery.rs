@@ -685,6 +685,9 @@ enum StatusProbeFailure {
     Response(String),
 }
 
+/// Intentional `detail=full` exception (#5336): this suite asserts the
+/// full-only `agent.model_override` field. Migrate to compact status plus
+/// `GET /api/agents/{id}/model` when the override assertions move.
 fn agent_status_path() -> String {
     format!("/api/agents/{AGENT_ID}/status?detail=full")
 }
