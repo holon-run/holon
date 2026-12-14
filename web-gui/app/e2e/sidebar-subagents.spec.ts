@@ -396,10 +396,13 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
 
   // 2. Running subagents stay in-place without jumping ahead of a root with a newer brief (root-beta > root-alpha);
   //    total counts live in toggle metadata/tooltip (no visible number).
-  const rootIds = await page.locator(".agent-root-group").evaluateAll((els) =>
-    els.map((el) => el.getAttribute("data-root-agent-id")),
-  );
-  expect(rootIds).toEqual(["root-beta", "root-alpha"]);
+  await expect
+    .poll(() =>
+      page
+        .locator(".agent-root-group")
+        .evaluateAll((els) => els.map((el) => el.getAttribute("data-root-agent-id"))),
+    )
+    .toEqual(["root-beta", "root-alpha"]);
   await expect(alphaGroup.locator(".agent-subtree-toggle")).toHaveAttribute("data-subagent-count", "3");
   await expect(alphaGroup.locator(".agent-subtree-toggle")).toHaveText("");
 
@@ -430,13 +433,17 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   };
   agents.get("sub-2")!.posture = "waiting_for_operator";
   await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(alphaGroup).toBeVisible();
 
   await expect(page.locator(".needs-you-section")).toHaveCount(0);
   // Fresh child operator_attention (09:10 > root-beta's 09:00) bubbles root-alpha ahead of root-beta.
-  const attentionRootIds = await page.locator(".agent-root-group").evaluateAll((els) =>
-    els.map((el) => el.getAttribute("data-root-agent-id")),
-  );
-  expect(attentionRootIds).toEqual(["root-alpha", "root-beta"]);
+  await expect
+    .poll(() =>
+      page
+        .locator(".agent-root-group")
+        .evaluateAll((els) => els.map((el) => el.getAttribute("data-root-agent-id"))),
+    )
+    .toEqual(["root-alpha", "root-beta"]);
   await alphaGroup.locator(".agent-subtree-toggle").click();
   await expect(alphaGroup.locator(".agent-subagent-tree")).toHaveCount(0);
   const alphaToggle = alphaGroup.locator(".agent-subtree-toggle");
@@ -467,6 +474,7 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   agents.get("sub-2")!.operator_attention = null;
   agents.get("sub-2")!.posture = "active_turn";
   await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(alphaGroup).toBeVisible();
   await expect(alphaGroup.locator("[data-attention-tone]")).toHaveCount(0);
   await expect(alphaGroup.locator(".agent-subtree-attention-dot")).toHaveCount(0);
 
