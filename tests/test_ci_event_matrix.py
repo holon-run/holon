@@ -431,6 +431,14 @@ exit "$STATUS"
         self.assertEqual(runner, "ubuntu-22.04")
         self.assertIn(runner, field(steps("rust-build")["Restore Rust build cache"], "key", 10))
 
+    def test_dev_supervision_probe_does_not_request_full_matrix_reports(self):
+        probe = command(steps("rust-build")["Verify PR image child supervision"])
+        self.assertIn("--case scheduler-spawn-agent-supervision", probe)
+        self.assertNotIn("--scheduler-matrix", probe)
+        full = command(steps("scheduler-e2e-required")["Run deterministic scheduler E2E"])
+        self.assertIn("--scheduler-matrix", full)
+        self.assertNotIn("--case ", full)
+
     def test_scheduler_uses_one_same_run_image(self):
         build = steps("rust-build")
         scheduler = steps("scheduler-e2e-required")

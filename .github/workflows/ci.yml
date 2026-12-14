@@ -1154,7 +1154,7 @@ jobs:
         run: |
           python3 scripts/docker-e2e.py --image holon:ci-pr --skip-build \
             --profile scheduler-required --case scheduler-spawn-agent-supervision \
-            --scheduler-matrix --timeout 120 --evidence-dir target/docker-e2e/pr-supervision
+            --timeout 120 --evidence-dir target/docker-e2e/pr-supervision
 
       - name: Export PR scheduler image
         if: github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.docker != 'true'
