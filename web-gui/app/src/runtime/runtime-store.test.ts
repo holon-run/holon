@@ -1296,6 +1296,129 @@ describe("agent snapshot merging", () => {
       attachedWorkspaces: cached.attachedWorkspaces,
     });
   });
+
+  it("backfills legacy list entries only from reliable same-agent same-incarnation state with known drivers", () => {
+    const acpModel = {
+      source: "agent" as const,
+      current_model: "gemini-2.5-pro",
+      choices: [],
+    };
+    const legacyList = agentSummary({
+      id: "agent-a",
+      incarnation: 2,
+      model: "",
+      executionDriver: undefined,
+      acpModel: undefined,
+    });
+    const matchingAcpState = agentSummary({
+      id: "agent-a",
+      incarnation: 2,
+      executionDriver: { kind: "acp", harnessProfile: "antigravity" },
+      acpModel,
+    });
+    expect(mergeBootstrapAgentState(legacyList, matchingAcpState)).toMatchObject({
+      executionDriver: { kind: "acp", harnessProfile: "antigravity" },
+      acpModel,
+    });
+
+    const matchingNativeState = agentSummary({
+      id: "agent-a",
+      incarnation: 2,
+      model: "openai@default/gpt-5.4",
+      modelSelection: "openai@default/gpt-5.4",
+      modelSource: "agent_override",
+      executionDriver: { kind: "native" },
+    });
+    expect(mergeBootstrapAgentState(legacyList, matchingNativeState)).toMatchObject({
+      executionDriver: { kind: "native" },
+      model: "openai@default/gpt-5.4",
+      modelSource: "agent_override",
+      acpModel: undefined,
+    });
+
+    // Stale incarnation must never merge into the new incarnation.
+    const staleIncarnationState = agentSummary({
+      id: "agent-a",
+      incarnation: 1,
+      executionDriver: { kind: "acp", harnessProfile: "antigravity" },
+      acpModel,
+    });
+    const staleMerged = mergeBootstrapAgentState(legacyList, staleIncarnationState);
+    expect(staleMerged.executionDriver).toBeUndefined();
+    expect(staleMerged.acpModel).toBeUndefined();
+
+    // Different agent id must never merge.
+    const otherAgentState = agentSummary({
+      id: "agent-b",
+      incarnation: 2,
+      executionDriver: { kind: "acp", harnessProfile: "antigravity" },
+      acpModel,
+    });
+    expect(mergeBootstrapAgentState(legacyList, otherAgentState).executionDriver).toBeUndefined();
+
+    // Unknown cached driver must not backfill a legacy list entry.
+    const unknownCachedState = agentSummary({
+      id: "agent-a",
+      incarnation: 2,
+      executionDriver: { kind: "future_v3" },
+      acpModel,
+    });
+    const unknownCachedMerged = mergeBootstrapAgentState(legacyList, unknownCachedState);
+    expect(unknownCachedMerged.executionDriver).toBeUndefined();
+    expect(unknownCachedMerged.acpModel).toBeUndefined();
+  });
+
+  it("never overwrites explicit unknown drivers or splices acpModel across drivers or ACP profiles", () => {
+    const cachedAcpModel = {
+      source: "agent" as const,
+      current_model: "gemini-2.5-pro",
+      choices: [],
+    };
+    const cachedAcp = agentSummary({
+      id: "agent-a",
+      incarnation: 1,
+      executionDriver: { kind: "acp", harnessProfile: "antigravity" },
+      acpModel: cachedAcpModel,
+    });
+
+    // Explicit unknown driver must stay untouched and ignore cached ACP data.
+    const explicitUnknown = agentSummary({
+      id: "agent-a",
+      incarnation: 1,
+      executionDriver: { kind: "future_v3" },
+      acpModel: undefined,
+    });
+    const unknownMerged = mergeBootstrapAgentState(explicitUnknown, cachedAcp);
+    expect(unknownMerged.executionDriver).toEqual({ kind: "future_v3" });
+    expect(unknownMerged.acpModel).toBeUndefined();
+
+    // Explicit native driver must never inherit cached acpModel.
+    const explicitNative = agentSummary({
+      id: "agent-a",
+      incarnation: 1,
+      executionDriver: { kind: "native" },
+      acpModel: undefined,
+    });
+    expect(mergeBootstrapAgentState(explicitNative, cachedAcp).acpModel).toBeUndefined();
+
+    // Different ACP profile must not inherit cached acpModel.
+    const differentProfileAcp = agentSummary({
+      id: "agent-a",
+      incarnation: 1,
+      executionDriver: { kind: "acp", harnessProfile: "claude-code" },
+      acpModel: undefined,
+    });
+    expect(mergeBootstrapAgentState(differentProfileAcp, cachedAcp).acpModel).toBeUndefined();
+
+    // Matching ACP profile preserves cached acpModel when list omits it.
+    const sameProfileAcp = agentSummary({
+      id: "agent-a",
+      incarnation: 1,
+      executionDriver: { kind: "acp", harnessProfile: "antigravity" },
+      acpModel: undefined,
+    });
+    expect(mergeBootstrapAgentState(sameProfileAcp, cachedAcp).acpModel).toEqual(cachedAcpModel);
+  });
 });
 
 describe("resume session reset", () => {

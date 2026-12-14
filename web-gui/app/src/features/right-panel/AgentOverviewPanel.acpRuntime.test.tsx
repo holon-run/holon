@@ -172,4 +172,28 @@ describe("AgentOverviewPanel Identity & Runtime ACP model and driver display", (
     expect(facts.Model).toBe("Harness default");
     expect(facts.Model).not.toContain("gpt-5.4");
   });
+
+  it("shows localized Unknown for missing or unrecognized drivers without echoing raw kind", async () => {
+    await renderAgent({ executionDriver: undefined, model: "openai@default/gpt-5.4" });
+    expect(inspectorFactMap()).toMatchObject({
+      Driver: "Unknown",
+      Model: "openai/gpt-5.4",
+    });
+
+    await renderAgent({ executionDriver: undefined, model: "" });
+    expect(inspectorFactMap()).toMatchObject({
+      Driver: "Unknown",
+      Model: "Unknown",
+    });
+
+    await renderAgent({
+      executionDriver: { kind: "future_driver" },
+      model: "",
+      acpModel: { source: "agent", current_model: "gemini-2.5-pro", choices: [] },
+    });
+    const facts = inspectorFactMap();
+    expect(facts.Driver).toBe("Unknown");
+    expect(facts.Driver).not.toContain("future_driver");
+    expect(facts.Model).toBe("Unknown");
+  });
 });

@@ -192,9 +192,70 @@ function createLiveAgentDetail(agent: AgentSummary | undefined): AgentDetail | n
   };
 }
 
+function isKnownExecutionDriverKind(kind: string | undefined): kind is "native" | "acp" {
+  return kind === "native" || kind === "acp";
+}
+
+function normalizedExecutionHarnessProfile(
+  driver: AgentSummary["executionDriver"],
+): string | undefined {
+  const profile = driver?.harnessProfile?.trim();
+  return profile ? profile : undefined;
+}
+
+function hasMatchingBootstrapIdentity(
+  httpAgent: AgentSummary,
+  cachedAgent: AgentSummary,
+): boolean {
+  if (httpAgent.id !== cachedAgent.id) return false;
+  if (httpAgent.incarnation != null || cachedAgent.incarnation != null) {
+    return httpAgent.incarnation === cachedAgent.incarnation;
+  }
+  return true;
+}
+
 export function mergeBootstrapAgentState(httpAgent: AgentSummary, cachedAgent: AgentSummary): AgentSummary {
+  if (!hasMatchingBootstrapIdentity(httpAgent, cachedAgent)) {
+    return httpAgent;
+  }
+  const httpDriver = httpAgent.executionDriver;
+  const cachedDriver = cachedAgent.executionDriver;
+  const executionDriver =
+    httpDriver != null
+      ? httpDriver
+      : isKnownExecutionDriverKind(cachedDriver?.kind)
+        ? cachedDriver
+        : undefined;
+  const cachedMatchesAcpProfile =
+    cachedDriver?.kind === "acp"
+    && (httpDriver == null
+      || (httpDriver.kind === "acp"
+        && normalizedExecutionHarnessProfile(httpDriver)
+          === normalizedExecutionHarnessProfile(cachedDriver)));
+  const acpModel =
+    executionDriver?.kind === "acp"
+      ? (httpDriver?.kind === "acp" ? httpAgent.acpModel : undefined)
+        ?? (cachedMatchesAcpProfile ? cachedAgent.acpModel : undefined)
+      : undefined;
+  const backfillNativeModelGroup =
+    httpDriver == null
+    && cachedDriver?.kind === "native"
+    && !httpAgent.model.trim()
+    && Boolean(cachedAgent.model.trim());
+
   return {
     ...httpAgent,
+    ...(backfillNativeModelGroup
+      ? {
+          model: cachedAgent.model,
+          modelSource: cachedAgent.modelSource,
+          modelSelection: cachedAgent.modelSelection,
+          runtimeDefaultModel: cachedAgent.runtimeDefaultModel,
+          modelReasoningEffort: cachedAgent.modelReasoningEffort,
+          modelServiceTier: cachedAgent.modelServiceTier,
+          modelServiceTierOverride: cachedAgent.modelServiceTierOverride,
+        }
+      : {}),
     currentWork: cachedAgent.workItems !== undefined ? cachedAgent.currentWork : httpAgent.currentWork,
     workItems: cachedAgent.workItems ?? httpAgent.workItems,
     activeWorkItemCount: httpAgent.activeWorkItemCount ?? cachedAgent.activeWorkItemCount,
@@ -212,8 +273,8 @@ export function mergeBootstrapAgentState(httpAgent: AgentSummary, cachedAgent: A
     attachedWorkspaces: httpAgent.attachedWorkspaces?.length
       ? httpAgent.attachedWorkspaces
       : cachedAgent.attachedWorkspaces,
-    executionDriver: httpAgent.executionDriver ?? cachedAgent.executionDriver,
-    acpModel: httpAgent.acpModel ?? cachedAgent.acpModel,
+    executionDriver,
+    acpModel,
   };
 }
 
@@ -235,7 +296,7 @@ function cachedAgentsByIdFromState(state: RuntimeStoreState): Record<string, Age
   const agentsById: Record<string, AgentSummary> = Object.fromEntries(state.bootstrap.agents.map((agent) => [agent.id, agent]));
   for (const session of Object.values(state.sessionsByAgentId)) {
     const agent = session.detail?.agent;
-    if (!agent) continue;
+    if (!agent || session.detail?.source === "fixture") continue;
     agentsById[agent.id] = agentsById[agent.id] ? mergeBootstrapAgentState(agentsById[agent.id], agent) : agent;
   }
   return agentsById;

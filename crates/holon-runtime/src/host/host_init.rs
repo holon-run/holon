@@ -358,6 +358,8 @@ impl RuntimeHost {
                 startup_cold_publication_error: AtomicBool::new(false),
                 #[cfg(any(test, feature = "http-test-support"))]
                 parent_deletion_admission_hook: Mutex::new(None),
+                #[cfg(any(test, feature = "http-test-support"))]
+                detail_native_model_summary_fault: Mutex::new(None),
                 runtime_recovery_tx,
                 runtime_recovery_rx: Mutex::new(Some(runtime_recovery_rx)),
                 runtime_recovery_token: CancellationToken::new(),

@@ -740,6 +740,602 @@ async fn runtime_model_projected_across_list_snapshot_detail_and_state_without_a
     Ok(())
 }
 
+#[tokio::test]
+async fn detail_degrades_only_on_native_model_summary_error_and_preserves_other_errors(
+) -> Result<()> {
+    let (_home, host) = super::tests::control_token_test_host();
+    let native_ok = "detail-native-ok";
+    let native_unlisted = "detail-native-unlisted";
+    let private_sub = "detail-private-sub";
+    let corrupt_state = "detail-corrupt-state";
+
+    host.runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&override_fixture_state(native_ok))?;
+    host.append_agent_identity(&named_identity(native_ok))?;
+
+    // Uncataloged model route: try_route_service_tier returns Ok(None), which is
+    // a normal path and must NOT trigger degradation.
+    let mut unlisted_state = override_fixture_state(native_unlisted);
+    let unlisted_route = crate::config::ModelRouteRef::parse("custom@missing/unlisted-model")?;
+    unlisted_state.model_override = Some(unlisted_route.clone());
+    unlisted_state.last_requested_model = Some(unlisted_route.clone());
+    unlisted_state.last_active_model = Some(unlisted_route);
+    host.runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&unlisted_state)?;
+    host.append_agent_identity(&named_identity(native_unlisted))?;
+
+    let private_identity = AgentIdentityRecord::new(
+        private_sub,
+        AgentKind::Child,
+        crate::types::AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some(native_ok.to_string()),
+        None,
+    );
+    host.runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&override_fixture_state(private_sub))?;
+    host.append_agent_identity(&private_identity)?;
+
+    host.runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&override_fixture_state(corrupt_state))?;
+    host.append_agent_identity(&named_identity(corrupt_state))?;
+    {
+        let conn = rusqlite::Connection::open(host.runtime_db().path())?;
+        conn.execute(
+            "UPDATE agent_states SET payload_json = '{invalid-json' WHERE agent_id = ?1",
+            [corrupt_state],
+        )?;
+    }
+
+    let app = router(AppState::for_tcp(host.clone()));
+
+    // 1. Normal native summary success on both shared detail APIs and HTTP control endpoint.
+    let pub_ok = host.public_agent_detail(native_ok)?;
+    let op_ok = host.operator_agent_detail(native_ok)?;
+    assert_eq!(pub_ok.runtime_model, op_ok.runtime_model);
+    assert_eq!(
+        op_ok.runtime_model.as_ref().map(|rm| rm.kind.as_str()),
+        Some("native")
+    );
+    let (status, body) = get(
+        app.clone(),
+        &format!("/api/control/agents/{native_ok}/detail"),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let ok_json: Value = serde_json::from_slice(&body)?;
+    assert_eq!(ok_json["runtime_model"]["kind"], "native");
+    assert_eq!(
+        ok_json["runtime_model"]["native"]["effective_model"],
+        "openai@default/gpt-5.4"
+    );
+
+    // 2. Normal catalog route miss (Ok(None)) still returns full native runtime_model.
+    let (status, body) = get(
+        app.clone(),
+        &format!("/api/control/agents/{native_unlisted}/detail"),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let unlisted_json: Value = serde_json::from_slice(&body)?;
+    assert_eq!(unlisted_json["runtime_model"]["kind"], "native");
+    assert_eq!(
+        unlisted_json["runtime_model"]["native"]["effective_model"],
+        "custom@missing/unlisted-model"
+    );
+
+    // 3. Controlled fault in native summary degrades detail to 200 with omitted runtime_model.
+    host.set_detail_native_model_summary_fault(Some("injected native summary failure".into()));
+
+    let degraded_pub = host.public_agent_detail(native_ok)?;
+    assert_eq!(degraded_pub.identity.agent_id, native_ok);
+    assert_eq!(
+        degraded_pub
+            .execution_driver
+            .as_ref()
+            .map(|driver| driver.kind),
+        Some(crate::types::AgentExecutionDriverKind::Native)
+    );
+    assert!(degraded_pub.runtime_model.is_none());
+
+    let degraded_op = host.operator_agent_detail(native_ok)?;
+    assert!(degraded_op.runtime_model.is_none());
+
+    let (status, body) = get(
+        app.clone(),
+        &format!("/api/control/agents/{native_ok}/detail"),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let degraded_json: Value = serde_json::from_slice(&body)?;
+    assert_eq!(degraded_json["identity"]["agent_id"], native_ok);
+    assert_eq!(degraded_json["canonical_relations"]["agent_id"], native_ok);
+    assert_eq!(degraded_json["execution_driver"]["kind"], "native");
+    assert!(
+        degraded_json.get("runtime_model").is_none(),
+        "degraded detail must omit runtime_model instead of returning a fake model: {degraded_json}"
+    );
+
+    // 4. Other errors must NOT degrade even while the native summary fault is armed.
+    let (unauth_status, _) = get(
+        app.clone(),
+        &format!("/api/control/agents/{native_ok}/detail"),
+        false,
+    )
+    .await;
+    assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
+
+    let (missing_status, _) = get(
+        app.clone(),
+        "/api/control/agents/missing-agent/detail",
+        true,
+    )
+    .await;
+    assert_eq!(missing_status, StatusCode::NOT_FOUND);
+
+    assert!(matches!(
+        host.public_agent_detail(private_sub),
+        Err(crate::host::PublicAgentError::Private { .. })
+    ));
+
+    assert!(matches!(
+        host.operator_agent_detail(corrupt_state),
+        Err(crate::host::PublicAgentError::Runtime(_))
+    ));
+    let (corrupt_status, _) = get(
+        app.clone(),
+        &format!("/api/control/agents/{corrupt_state}/detail"),
+        true,
+    )
+    .await;
+    assert_eq!(corrupt_status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Clearing the fault restores runtime_model on detail.
+    host.set_detail_native_model_summary_fault(None);
+    let restored = host.operator_agent_detail(native_ok)?;
+    assert_eq!(
+        restored.runtime_model.as_ref().map(|rm| rm.kind.as_str()),
+        Some("native")
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_model_covers_tree_live_overlay_profile_default_no_acp_and_multi_profile_isolation(
+) -> Result<()> {
+    use crate::{
+        config::{AppConfig, ControlAuthMode},
+        provider::StubProvider,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let write_mock_script = |dir: &std::path::Path,
+                             name: &str,
+                             model_id: &str,
+                             model_label: &str|
+     -> Result<std::path::PathBuf> {
+        let script_path = dir.join(name);
+        std::fs::write(
+            &script_path,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{}}, "agentInfo": {{"name": "mock", "version": "0.1"}}}}}}
+    elif method == "session/new":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessionId": "probe-1",
+                "configOptions": [{{
+                    "id": "model",
+                    "type": "select",
+                    "category": "model",
+                    "currentValue": "{model_id}",
+                    "options": [{{"value": "{model_id}", "name": "{model_label}"}}],
+                }}],
+            }},
+        }}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32601, "message": "unused"}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#
+            ),
+        )?;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
+        Ok(script_path)
+    };
+
+    let home = tempfile::tempdir()?;
+    let agy_script = write_mock_script(home.path(), "mock-agy.py", "agy-cached-1", "AGY Cached 1")?;
+    let config_json = json!({
+        "model": {"default": "openai/gpt-5.4"},
+        "runtime": {
+            "acp": {
+                "profiles": {
+                    "antigravity": {
+                        "program": agy_script.to_string_lossy(),
+                        "model": "agy-profile-default"
+                    },
+                    "custom-profile": {
+                        "model": "custom-profile-default"
+                    }
+                }
+            }
+        }
+    });
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::to_string(&config_json)?,
+    )?;
+    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    config.control_token = Some("secret".into());
+    config.control_auth_mode = ControlAuthMode::Required;
+    let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
+
+    let acp_agy = "multi-acp-agy";
+    let acp_custom = "multi-acp-custom";
+    let acp_unconfigured = "multi-acp-unconfigured";
+    let native_dual = "multi-native-dual";
+
+    let mut agy_state = override_fixture_state(acp_agy);
+    agy_state.status = crate::types::AgentStatus::AwakeIdle;
+    agy_state.execution_driver.kind = crate::types::AgentExecutionDriverKind::Acp;
+    agy_state.execution_driver.harness_profile = Some("antigravity".into());
+    host.runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&agy_state)?;
+    host.append_agent_identity(&named_identity(acp_agy))?;
+
+    let mut custom_state = override_fixture_state(acp_custom);
+    custom_state.execution_driver.kind = crate::types::AgentExecutionDriverKind::Acp;
+    custom_state.execution_driver.harness_profile = Some("custom-profile".into());
+    host.runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&custom_state)?;
+    host.append_agent_identity(&named_identity(acp_custom))?;
+
+    let mut uncfg_state = override_fixture_state(acp_unconfigured);
+    uncfg_state.execution_driver.kind = crate::types::AgentExecutionDriverKind::Acp;
+    uncfg_state.execution_driver.harness_profile = None;
+    host.runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&uncfg_state)?;
+    host.append_agent_identity(&named_identity(acp_unconfigured))?;
+
+    host.runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&override_fixture_state(native_dual))?;
+    host.append_agent_identity(&named_identity(native_dual))?;
+
+    // Populate profile-scoped cache for the builtin antigravity profile.
+    host.refresh_operator_acp_model_choices(acp_agy).await?;
+
+    let app_state = AppState::for_tcp(host.clone());
+    let app = router(app_state.clone());
+    let assert_native_dual_write_consistent =
+        |surface: &str, legacy_model: &Value, runtime_native: &Value| {
+            for field in [
+                "source",
+                "effective_model",
+                "runtime_default_model",
+                "requested_model",
+                "active_model",
+                "effective_fallback_models",
+                "fallback_active",
+                "override_reasoning_effort",
+                "override_service_tier",
+                "effective_service_tier",
+            ] {
+                assert_eq!(
+                runtime_native.get(field),
+                legacy_model.get(field),
+                "native dual-write mismatch on {surface} field `{field}`: runtime_model.native={runtime_native} vs model={legacy_model}"
+            );
+            }
+        };
+    let find_tree_agent = |tree: &Value, agent_id: &str| -> Value {
+        fn visit(nodes: &[Value], target: &str) -> Option<Value> {
+            for node in nodes {
+                if node["agent"]["identity"]["agent_id"] == target {
+                    return Some(node["agent"].clone());
+                }
+                if let Some(children) = node.get("children").and_then(Value::as_array) {
+                    if let Some(found) = visit(children, target) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        visit(
+            tree["roots"].as_array().expect("tree roots array"),
+            agent_id,
+        )
+        .unwrap_or_else(|| panic!("agent {agent_id} missing from /api/control/agents/tree"))
+    };
+
+    // --- Cold checks across /list, /snapshot, /tree, /detail, /state ---
+    let (status, body) = get(app.clone(), "/api/agents/list", true).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let list: Value = serde_json::from_slice(&body)?;
+    let list_agents = list.as_array().unwrap();
+
+    let (status, body) = get(app.clone(), "/api/agents/snapshot", true).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let snapshot: Value = serde_json::from_slice(&body)?;
+    let snap_agents = snapshot["agents"].as_array().unwrap();
+
+    let (status, body) = get(app.clone(), "/api/control/agents/tree", true).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let tree: Value = serde_json::from_slice(&body)?;
+
+    // Native dual-write consistency across list, snapshot, tree, and state.
+    let native_list = list_agents
+        .iter()
+        .find(|entry| entry["identity"]["agent_id"] == native_dual)
+        .expect("native in list");
+    assert_native_dual_write_consistent(
+        "list",
+        &native_list["model"],
+        &native_list["runtime_model"]["native"],
+    );
+    let native_snap = snap_agents
+        .iter()
+        .find(|entry| entry["agent"]["identity"]["agent_id"] == native_dual)
+        .expect("native in snapshot");
+    assert_native_dual_write_consistent(
+        "snapshot",
+        &native_snap["agent"]["model"],
+        &native_snap["agent"]["runtime_model"]["native"],
+    );
+    let native_tree = find_tree_agent(&tree, native_dual);
+    assert_native_dual_write_consistent(
+        "tree",
+        &native_tree["model"],
+        &native_tree["runtime_model"]["native"],
+    );
+    let (status, body) = get(
+        app.clone(),
+        &format!("/api/agents/{native_dual}/state"),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let native_state: Value = serde_json::from_slice(&body)?;
+    assert_native_dual_write_consistent(
+        "state",
+        &native_state["agent"]["model"],
+        &native_state["agent"]["runtime_model"]["native"],
+    );
+
+    // Profile default + multi-profile cache isolation on cold /tree, /list, /snapshot, /detail, /state.
+    for (agent_id, expected_default, expected_choice_id) in [
+        (acp_agy, "agy-profile-default", Some("agy-cached-1")),
+        (acp_custom, "custom-profile-default", None),
+    ] {
+        let tree_entry = find_tree_agent(&tree, agent_id);
+        let list_entry = list_agents
+            .iter()
+            .find(|entry| entry["identity"]["agent_id"] == agent_id)
+            .unwrap();
+        let snap_entry = snap_agents
+            .iter()
+            .find(|entry| entry["agent"]["identity"]["agent_id"] == agent_id)
+            .unwrap();
+        let (status, body) = get(
+            app.clone(),
+            &format!("/api/control/agents/{agent_id}/detail"),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let detail: Value = serde_json::from_slice(&body)?;
+        let (status, body) = get(app.clone(), &format!("/api/agents/{agent_id}/state"), true).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let state_json: Value = serde_json::from_slice(&body)?;
+
+        for (surface, acp_view) in [
+            ("tree", &tree_entry["runtime_model"]["acp"]),
+            ("list", &list_entry["runtime_model"]["acp"]),
+            ("snapshot", &snap_entry["agent"]["runtime_model"]["acp"]),
+            ("detail", &detail["runtime_model"]["acp"]),
+            ("state", &state_json["agent"]["runtime_model"]["acp"]),
+        ] {
+            assert_eq!(acp_view["source"], json!("profile"), "{surface}:{agent_id}");
+            assert_eq!(
+                acp_view["requested_model"],
+                json!(expected_default),
+                "{surface}:{agent_id}"
+            );
+            if let Some(choice_id) = expected_choice_id {
+                assert_eq!(
+                    acp_view["choices_source"],
+                    json!("cached"),
+                    "{surface}:{agent_id}"
+                );
+                assert_eq!(
+                    acp_view["choices"][0]["id"],
+                    json!(choice_id),
+                    "{surface}:{agent_id}"
+                );
+            } else {
+                assert!(
+                    acp_view.get("choices_source").is_none(),
+                    "{surface}:{agent_id} must not inherit another profile's cache"
+                );
+                assert_eq!(acp_view["choices"], json!([]), "{surface}:{agent_id}");
+            }
+        }
+    }
+
+    // Unconfigured ACP agent (missing profile) stays clean across /tree, /list, /detail, /state.
+    let uncfg_tree = find_tree_agent(&tree, acp_unconfigured);
+    assert_eq!(uncfg_tree["runtime_model"]["kind"], "acp");
+    assert_eq!(uncfg_tree["runtime_model"]["acp"]["source"], "harness");
+    assert!(uncfg_tree["runtime_model"]["acp"]["requested_model"].is_null());
+    assert_eq!(uncfg_tree["runtime_model"]["acp"]["choices"], json!([]));
+    assert!(uncfg_tree["runtime_model"]["acp"]
+        .get("choices_source")
+        .is_none());
+
+    // --- Loaded live overlay across /list, /snapshot, /tree, /detail, /state ---
+    let loaded_agy = host.get_or_create_agent(acp_agy).await?;
+    loaded_agy.wait_for_bootstrap().await?;
+    assert!(host.try_get_loaded_runtime(acp_agy).await.is_some());
+    loaded_agy.set_acp_live_model_for_test(
+        Some("live-gemini-4".into()),
+        vec![crate::types::AcpModelChoice {
+            id: "live-gemini-4".into(),
+            name: "Live Gemini 4".into(),
+        }],
+    );
+    app_state.projection_gate.invalidate_agent(acp_agy);
+
+    let (status, body) = get(app.clone(), "/api/agents/list", true).await;
+    assert_eq!(status, StatusCode::OK);
+    let list_live: Value = serde_json::from_slice(&body)?;
+    let agy_list_live = list_live
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["identity"]["agent_id"] == acp_agy)
+        .unwrap();
+
+    let (status, body) = get(app.clone(), "/api/agents/snapshot", true).await;
+    assert_eq!(status, StatusCode::OK);
+    let snap_live: Value = serde_json::from_slice(&body)?;
+    let agy_snap_live = snap_live["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["agent"]["identity"]["agent_id"] == acp_agy)
+        .unwrap();
+
+    let (status, body) = get(app.clone(), "/api/control/agents/tree", true).await;
+    assert_eq!(status, StatusCode::OK);
+    let tree_live: Value = serde_json::from_slice(&body)?;
+    let agy_tree_live = find_tree_agent(&tree_live, acp_agy);
+    let custom_tree_still_cold = find_tree_agent(&tree_live, acp_custom);
+
+    let (status, body) = get(
+        app.clone(),
+        &format!("/api/control/agents/{acp_agy}/detail"),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let agy_detail_live: Value = serde_json::from_slice(&body)?;
+
+    let (status, body) = get(app.clone(), &format!("/api/agents/{acp_agy}/state"), true).await;
+    assert_eq!(status, StatusCode::OK);
+    let agy_state_live: Value = serde_json::from_slice(&body)?;
+
+    for (surface, acp_view) in [
+        ("list", &agy_list_live["runtime_model"]["acp"]),
+        ("snapshot", &agy_snap_live["agent"]["runtime_model"]["acp"]),
+        ("tree", &agy_tree_live["runtime_model"]["acp"]),
+        ("detail", &agy_detail_live["runtime_model"]["acp"]),
+        ("state", &agy_state_live["agent"]["runtime_model"]["acp"]),
+    ] {
+        assert_eq!(
+            acp_view["current_model"],
+            json!("live-gemini-4"),
+            "live overlay missing on {surface}"
+        );
+        assert_eq!(
+            acp_view["choices_source"],
+            json!("live"),
+            "live choices_source missing on {surface}"
+        );
+        assert_eq!(
+            acp_view["choices"][0]["id"],
+            json!("live-gemini-4"),
+            "live choices missing on {surface}"
+        );
+    }
+
+    // Sibling ACP profile remains cold and isolated from antigravity's live overlay.
+    assert_eq!(
+        custom_tree_still_cold["runtime_model"]["acp"]["source"],
+        json!("profile")
+    );
+    assert_eq!(
+        custom_tree_still_cold["runtime_model"]["acp"]["requested_model"],
+        json!("custom-profile-default")
+    );
+    assert_eq!(
+        custom_tree_still_cold["runtime_model"]["acp"]["choices"],
+        json!([])
+    );
+    assert!(host.try_get_loaded_runtime(acp_custom).await.is_none());
+
+    // --- No ACP configuration at all in host config ---
+    let (_no_acp_home, no_acp_host) = super::tests::control_token_test_host();
+    let no_acp_agent = "acp-without-host-config";
+    let mut no_acp_state = override_fixture_state(no_acp_agent);
+    no_acp_state.execution_driver.kind = crate::types::AgentExecutionDriverKind::Acp;
+    no_acp_state.execution_driver.harness_profile = Some("unknown-profile".into());
+    no_acp_host
+        .runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&no_acp_state)?;
+    no_acp_host.append_agent_identity(&named_identity(no_acp_agent))?;
+    let no_acp_app = router(AppState::for_tcp(no_acp_host.clone()));
+    for route in [
+        "/api/agents/list".to_string(),
+        "/api/agents/snapshot".to_string(),
+        "/api/control/agents/tree".to_string(),
+        format!("/api/control/agents/{no_acp_agent}/detail"),
+        format!("/api/agents/{no_acp_agent}/state"),
+    ] {
+        let (status, body) = get(no_acp_app.clone(), &route, true).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "route {route} failed without ACP config: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    let (status, body) = get(
+        no_acp_app,
+        &format!("/api/control/agents/{no_acp_agent}/detail"),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let no_acp_detail: Value = serde_json::from_slice(&body)?;
+    assert_eq!(no_acp_detail["runtime_model"]["kind"], "acp");
+    assert_eq!(no_acp_detail["runtime_model"]["acp"]["source"], "harness");
+    assert!(no_acp_detail["runtime_model"]["acp"]["requested_model"].is_null());
+    assert_eq!(no_acp_detail["runtime_model"]["acp"]["choices"], json!([]));
+    assert!(no_acp_detail["runtime_model"]["acp"]
+        .get("choices_source")
+        .is_none());
+
+    drop(loaded_agy);
+    host.shutdown().await?;
+    Ok(())
+}
+
 /// Counts `holon::agent_summary` events, which every full or compact summary
 /// build emits. Zero events during a model read is deterministic evidence that
 /// no summary builder ran.

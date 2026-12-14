@@ -976,6 +976,31 @@ impl RuntimeHost {
             .map_err(PublicAgentError::Runtime)
     }
 
+    #[cfg(any(test, feature = "http-test-support"))]
+    pub fn set_detail_native_model_summary_fault(&self, message: Option<String>) {
+        *self.inner.detail_native_model_summary_fault.lock().unwrap() = message;
+    }
+
+    fn build_detail_native_model_summary(
+        &self,
+        state: &AgentState,
+    ) -> Result<crate::types::AgentListModelSummary> {
+        #[cfg(any(test, feature = "http-test-support"))]
+        if let Some(message) = self
+            .inner
+            .detail_native_model_summary_fault
+            .lock()
+            .unwrap()
+            .clone()
+        {
+            return Err(anyhow!("{message}"));
+        }
+        crate::runtime::try_agent_model_list_summary_for_catalog(
+            self.inner.registry.model_catalog().as_ref(),
+            state,
+        )
+    }
+
     pub(super) fn agent_detail_from_identity(
         &self,
         identity: AgentIdentityRecord,
@@ -1044,13 +1069,17 @@ impl RuntimeHost {
                 };
                 Some(holon_domain::RuntimeModelView::acp(acp_model))
             }
-            Some(state) => {
-                let model = crate::runtime::try_agent_model_list_summary_for_catalog(
-                    self.inner.registry.model_catalog().as_ref(),
-                    state,
-                )?;
-                Some(holon_domain::RuntimeModelView::native((&model).into()))
-            }
+            Some(state) => match self.build_detail_native_model_summary(state) {
+                Ok(model) => Some(holon_domain::RuntimeModelView::native((&model).into())),
+                Err(error) => {
+                    tracing::warn!(
+                        agent_id = %identity.agent_id,
+                        error = %error,
+                        "omitting runtime_model from agent detail after native model summary failure"
+                    );
+                    None
+                }
+            },
             None => None,
         };
         Ok(AgentDetail {
