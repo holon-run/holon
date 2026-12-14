@@ -862,6 +862,9 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         }
         let release_condition = match reason {
             "in_flight_business" => "wait for live execution, tasks, and claims to settle",
+            "live_task_result_admission" => {
+                "wait for the result activation and parent turn to finish; if idle, reconcile missing or conflicting terminal evidence at startup"
+            }
             "projection_claim_evidence_conflict" => {
                 "reconcile the current claim and settlement evidence"
             }

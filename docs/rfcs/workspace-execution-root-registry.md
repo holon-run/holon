@@ -167,6 +167,14 @@ unreadable path, or uncertain claim evidence does not authorize fallback.
 The switch releases only the holder's matching occupancy; it neither archives
 the original root nor changes Git, registry generation, or cleanup rules.
 
+A `caller_admitted` result is historical for this check only if its activation
+is settled or interrupted and any referenced parent turn is terminal. Missing
+or conflicting evidence fails closed. This never clears an independent queue
+claim, open attempt, or running or cancelling task. Startup retires stranded
+admissions anchored to terminal parents as `invalid_or_stale`, recording the
+activation and count in the same transaction. It leaves mixed activation
+batches, scheduled or paused recovery, and replayable sources to their owners.
+
 Automatic fallback does not pause dispatch or change queue admission. Original
 inputs keep their priorities and authority. The model context in fallback
 AgentHome identifies the missing directory and asks the agent to revalidate

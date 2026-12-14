@@ -214,6 +214,11 @@ impl RuntimeDb {
             let preflight = started.elapsed();
             let mut terminal_sources = StartupTerminalLookups::default();
             let phase = std::time::Instant::now();
+            // Inspect the original evidence, before crash recovery can turn an
+            // open activation or parent into an interrupted replay source.
+            let historical_admissions_settled = reconcile_historical_admissions_tx(
+                tx, recovery_agent_ids_json, recovered_at, task_metadata.as_mut(),
+            )?;
             let mut queue_recovery =
                 reconcile_orphaned_dequeued_claims_tx(tx, recovery_agent_ids_json, recovered_at)?;
             let aborted_recovery =
@@ -278,6 +283,7 @@ impl RuntimeDb {
                 .map(|record| (record.message_id.clone(), record))
                 .collect::<BTreeMap<_, _>>();
             let mut report = StartupRuntimeRecoveryReport {
+                historical_admissions_settled,
                 recovered_queue_agent_ids: queue_recovery.recovered_agents,
                 queue_entries_changed: queue_recovery.changed,
                 ..StartupRuntimeRecoveryReport::default()
@@ -749,6 +755,7 @@ impl RuntimeDb {
                 active_turns_recovered = report.interrupted_turns,
                 open_attempts_recovered = report.interrupted_execution_attempts,
                 interrupted_attempts_finalized = report.interrupted_attempts_finalized,
+                historical_admissions_settled = report.historical_admissions_settled,
                 invariant_violations = report.invariant_violations.len(),
                 "startup runtime recovery transaction phases"
             );
@@ -1910,9 +1917,87 @@ fn apply_startup_execution_command_tx(
     }
 }
 
-/// Shared activation settlement helper for startup recovery phases so both
-/// open-attempt abort settlement and interrupted-replay finalization advance
-/// `task_result_settlements` through one entrypoint.
+/// Retire stranded admissions before startup changes any live evidence.
+fn reconcile_historical_admissions_tx(
+    tx: &Transaction<'_>,
+    recovery_agent_ids_json: Option<&str>,
+    recovered_at: chrono::DateTime<Utc>,
+    mut task_metadata: Option<&mut db::task_snapshot::StartupTaskMetadataProof<'_, '_, '_>>,
+) -> Result<usize> {
+    use db::task_result_settlement::ADMISSION_EVIDENCE_SQL;
+
+    // The metadata-aware writer settles an entire activation. Never select
+    // one by a single stale member of a mixed batch. Leave scheduled probes,
+    // paused recovery and replayable queue sources to their existing owners.
+    let candidates = {
+        let mut statement = tx.prepare(&format!(
+            "WITH admissions AS ({ADMISSION_EVIDENCE_SQL}
+               AND (?1 IS NULL OR s.agent_id IN (SELECT value FROM json_each(?1))))
+             SELECT agent_id, activation_id, COUNT(*) FROM admissions r
+             GROUP BY agent_id, activation_id
+             HAVING MIN(historical = 1 AND parent_turn_id IS NOT NULL
+                        AND next_recheck_at IS NULL AND recovery_paused_at IS NULL
+                        AND NOT EXISTS (
+                            SELECT 1 FROM tasks k WHERE k.owner_agent_id = r.agent_id
+                              AND k.task_id = r.task_id AND k.status IN ('running','cancelling'))
+                        AND NOT EXISTS (
+                            SELECT 1 FROM queue_entries q WHERE q.agent_id = r.agent_id
+                              AND q.message_id IN (
+                                  r.message_id,
+                                  json_extract(r.attempt_payload, '$.source_message_id'),
+                                  json_extract(r.attempt_source, '$.message_id'),
+                                  json_extract(r.attempt_source, '$.result_message_id'),
+                                  json_extract(r.attempt_source, '$.trigger_message_id'))
+                              AND q.status IN ('queued','dequeued','interrupted'))) = 1"
+        ))?;
+        let rows = statement.query_map([recovery_agent_ids_json], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, usize>(2)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let disposition = db::TaskResultSettlementDisposition::InvalidOrStale;
+    let mut total = 0;
+    for (agent, activation, expected) in candidates {
+        let count = settle_startup_activation_tx(
+            tx,
+            &agent,
+            &activation,
+            disposition,
+            recovered_at,
+            task_metadata.as_deref_mut(),
+        )?;
+        anyhow::ensure!(count == expected, "historical admission batch changed");
+        append_audit_event_tx(
+            tx,
+            Some(&agent),
+            &AuditEvent {
+                id: format!("audit:startup-historical-admission:{agent}:{activation}"),
+                event_seq: 0,
+                event_log_epoch: String::new(),
+                created_at: recovered_at,
+                kind: "startup_historical_admission_settled".into(),
+                contract_version: crate::runtime_event::LEGACY_RUNTIME_EVENT_CONTRACT_VERSION,
+                payload_schema: crate::runtime_event::LEGACY_PAYLOAD_SCHEMA.to_string(),
+                payload_schema_version: 1,
+                data: serde_json::json!({
+                    "agent_id": agent,
+                    "attempt_id": activation,
+                    "settlement_disposition": disposition.as_str(),
+                    "settled_settlements": count,
+                    "reason": "startup_recovery/historical_caller_admitted",
+                }),
+            },
+        )?;
+        total += count;
+    }
+    Ok(total)
+}
+
+/// Share the metadata-aware settlement path across startup recovery phases.
 fn settle_startup_activation_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
