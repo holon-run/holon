@@ -224,6 +224,24 @@ holon inbox sub --agent main add example.events \
 
 当一条终态事件提交写入（`_meta["io.holon.inbox"].lifecycle.terminal` 为 `true`）或 TTL 到期时，宿主会停止该 worker，并将 binding 状态转为 `paused`，同时保留已提交的 inbox 条目。
 
+**过滤保留的事件与唤醒：** 在 `sub add` 上传入 `--receive-filter` 和/或
+`--wake-filter`，可以缩小订阅保留哪些事件，以及哪些已保留事件可以触发主动唤醒。两个
+参数各接受一个 JSON 对象 `{"include": {...}, "exclude": {...}}`，匹配对象可包含
+`group_key` 与 `event_name` 字符串数组。匹配为精确匹配，区分大小写且不做裁剪：同一
+字段内的多个值按 OR 组合，匹配对象中出现的每个字段都必须命中（AND），指定字段只有在
+事件携带对应元数据时才匹配，`{}` 匹配所有事件，空数组不匹配任何事件。`exclude` 优先；
+省略 `include` 时允许任何未被排除的事件。省略某一层表示该层不设规则。
+
+```bash
+holon inbox sub --agent main add example.events \
+  --connector team-events \
+  --receive-filter '{"include":{"group_key":["example-release"]},"exclude":{"event_name":["example.preview"]}}' \
+  --wake-filter '{"include":{"event_name":["example.completed"]}}'
+```
+
+`sub add` 提交的是完整过滤配置（ensure 语义），因此后续调用若同时省略
+`--receive-filter` 与 `--wake-filter`，会清除已有规则。
+
 查看活跃订阅及其状态：
 
 ```bash
@@ -240,6 +258,21 @@ holon inbox status --agent main
 holon inbox read --agent main --after <START_POSITION> --limit 20
 holon inbox read --agent main <ENTRY_ID>
 holon inbox ack --agent main --through <POSITION>
+```
+
+如需在不确认条目的前提下读取同一已记录会话中某个位置周围的条目，可读取锚定上下文
+窗口，并检查响应中的 `scope`、`before` 与 `after`，判断窗口边界是否可靠：
+
+```bash
+holon inbox context --agent main <POSITION>
+```
+
+如需对单条订阅或该 Agent 的全部订阅执行只读健康检查（传入 `--json` 可获取结构化
+输出），可使用 `sub doctor`：
+
+```bash
+holon inbox sub --agent main doctor <BINDING_ID>
+holon inbox sub --agent main doctor --json
 ```
 
 服务器可在 `_meta["io.holon.inbox"]` 下附带建议性提示（`subject`、`groupKey`、`summary`、`wakeClass` 以及 `lifecycle.terminal`）。在 `--policy coalesced` 策略下，`wakeClass`（`immediate`、`windowed` 或 `record_only`）用于指导唤醒合并；在 `--policy quiet` 策略下，无论插件提示为何，所有非主动请求的唤醒都会被抑制。

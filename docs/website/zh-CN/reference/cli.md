@@ -148,17 +148,21 @@ holon (v0.61.0)
 ├── inbox        读取并确认 Agent 的收件箱条目
 │   ├── status   显示收件箱水位线、未读总量与绑定健康状态
 │   ├── read     读取单条收件箱条目或分页浏览条目
+│   ├── context  读取同一已记录会话中某个位置前后的条目
+│   ├── lookup   按单个精确业务键查找已保留的投递（只读）
 │   ├── ack      按条目 ID 或位置上限确认条目
 │   ├── webhook  管理专用收件箱 Webhook 能力绑定
 │   │   ├── url     输出 Webhook 能力 URL（幂等确保存在）
 │   │   ├── list    列出脱敏后的 Webhook 绑定（不含 token）
 │   │   ├── rotate  轮换 Webhook token 并输出新 URL
 │   │   └── revoke  吊销 Webhook 绑定
-│   └── sub      管理向该 Agent 收件箱投递事件的 MCP 事件订阅
-│       ├── add     开启或幂等恢复一条 MCP 事件订阅
-│       ├── list    列出该 Agent 的 MCP 事件订阅
-│       ├── status  显示单条 MCP 事件订阅的状态与健康信息
-│       └── remove  移除一条 MCP 事件订阅
+│   ├── sub      管理向该 Agent 收件箱投递事件的 MCP 事件订阅
+│   │   ├── add     开启或幂等恢复一条 MCP 事件订阅
+│   │   ├── list    列出该 Agent 的 MCP 事件订阅
+│   │   ├── status  显示单条 MCP 事件订阅的状态与健康信息
+│   │   ├── doctor  只读诊断 MCP 事件订阅的健康状况
+│   │   └── remove  移除一条 MCP 事件订阅
+│   └── subscribe 开启或幂等恢复一条 MCP 事件订阅（`sub add` 的快捷写法）
 ├── connector    发现并调用由宿主托管的连接器工具（别名：mcp）
 │   ├── list     列出绑定到 Agent 的连接器实例
 │   ├── tools    列出已绑定连接器上暴露的工具
@@ -667,16 +671,20 @@ holon inbox status
 holon inbox read --limit 20
 holon inbox read <ENTRY_ID>
 holon inbox read --ack-through 42 --limit 20
+holon inbox context 42 --before 5 --after 5
+holon inbox lookup --operation-key <KEY>
 holon inbox ack --id <ENTRY_ID>
 holon inbox ack --through 42
 holon inbox webhook url --policy coalesced --quiet-window-ms 5000 --max-hold-ms 30000
 holon inbox webhook list
 holon inbox webhook rotate
 holon inbox webhook revoke
-holon inbox sub [--agent ID] add <EVENT_NAME> [--connector ID] [--arg KEY=VALUE]... [--args-json JSON] [--policy coalesced|quiet] [--quiet-window-ms MS] [--max-hold-ms MS] [--delivery auto|poll|stream] [--retire-on-terminal true|false] [--ttl DURATION]
+holon inbox sub [--agent ID] add <EVENT_NAME> [--connector ID] [--arg KEY=VALUE]... [--args-json JSON] [--policy coalesced|quiet] [--quiet-window-ms MS] [--max-hold-ms MS] [--delivery auto|poll|stream] [--retire-on-terminal true|false] [--ttl DURATION] [--receive-filter JSON] [--wake-filter JSON]
 holon inbox sub [--agent ID] list
 holon inbox sub [--agent ID] status <BINDING_ID>
+holon inbox sub [--agent ID] doctor [BINDING_ID]
 holon inbox sub [--agent ID] remove <BINDING_ID>
+holon inbox subscribe <EVENT_NAME> ...
 ```
 
 `holon inbox` 用于读取 Agent 的持久化收件箱账本，并管理专用收件箱 Webhook 绑定与 MCP 事件订阅。
@@ -692,6 +700,25 @@ Agent。显式目标优先；`webhook` 子命令要求目标 Agent 具备
 `"default"`；`url` 的 `--policy` 默认为 `coalesced`（可选 `coalesced` 或
 `quiet`），`--quiet-window-ms` 与 `--max-hold-ms` 默认为 `0`。
 
+`context <POSITION>` 为只读命令，返回锚点以及同一已记录的会话中前后各至多 `N` 条相邻
+条目（`--before` 与 `--after`，范围 `0–50`，默认 `10`），按位置升序排列，且不会确认
+条目。响应包含 `anchor_position`、`scope`、`before`、`after`、`entries` 与
+`retained_floor_position`。当锚点没有可靠的会话键时，`scope` 为
+`anchor_only_no_reliable_key`，窗口只包含锚点，两侧边界均为 `uncertain`。否则 `scope`
+为 `same_conversation`：`before` 取值为 `more`、`retention_truncated`（窗口到达已裁剪
+的前缀）、`natural_end` 或 `uncertain`，`after` 取值为 `more`、`natural_end` 或
+`uncertain`。边界为 `uncertain` 表示 binding 存在已记录的间隙，或旧 generation 缺少
+完整历史。锚点不存在或已过期时返回 `404`。
+
+`lookup` 要求 `--entity-key <KEY>` 与 `--operation-key <KEY>` 二者恰好提供一个。该命令
+为只读，按位置升序返回已保留的投递元数据，包括已确认条目。`--after <POSITION>` 默认为
+`retained_floor_position`，`--limit <N>` 默认为 `50`（上限 `200`）。响应包含 `entries`、
+`next_after_position`、`has_more` 与 `retained_floor_position`。业务键由受信任的事件
+插件提供，是可选的 `v1:` 前缀结构化值，编码后最多 `512` 字节；运行时绝不会从载荷文本、
+到达时间、投递 ID 或订阅名称推断业务键，格式非法的键会被拒绝。查找未命中并不证明操作
+从未发生。内建 Webhook 与当前 MCP 解码路径不保证提供业务键，因此即使事件已经投递，
+`lookup` 也可能返回空页。
+
 `sub add` 用于开启或幂等恢复一条 MCP 事件订阅。默认值为 `--policy coalesced`、
 `--delivery auto`（优先选择 `stream`，否则使用 `poll`）与 `--retire-on-terminal true`。
 `--ttl` 接受带 `ms`、`s`、`m`、`h` 或 `d` 后缀的正时长（例如 `500ms`、`30s`、
@@ -699,7 +726,23 @@ Agent。显式目标优先；`webhook` 子命令要求目标 Agent 具备
 规范化参数重复执行 `sub add` 具有幂等性，返回 `binding_id`、`connector_id`、
 `event_name`、`delivery_mode`、`status`、`generation`、`start_position` 与 `created`。
 订阅收到的事件会写入 Agent 的收件箱，可通过 `holon inbox read` 与 `holon inbox ack`
-消费。`sub remove <BINDING_ID>` 会先围栏保护 binding 的 `generation` 并取消已就绪的
+消费。`subscribe` 是等效于 `sub add` 的顶层快捷命令，接受相同选项。
+
+`sub add`（以及 `webhook url`）上的 `--receive-filter` 与 `--wake-filter` 各接受一个
+JSON 对象 `{"include": {...}, "exclude": {...}}`。匹配对象可包含 `group_key` 与
+`event_name` 字符串数组。匹配为精确匹配，区分大小写且不做裁剪：同一字段内的多个值按
+OR 组合，匹配对象中出现的每个字段都必须命中（AND），指定字段只有在事件携带对应元数据
+时才匹配，`{}` 匹配所有事件，空数组不匹配任何事件。`exclude` 优先；省略 `include` 时
+允许任何未被排除的事件。`receive` 控制是否保留事件，`wake` 控制已保留事件是否可以触发
+主动唤醒；省略某一层表示该层不设规则。`sub add` 与 Webhook ensure 提交的是完整过滤
+配置，因此省略这两个参数会清除已有规则。
+
+`sub doctor [BINDING_ID]` 对单条订阅执行只读健康检查；省略 `BINDING_ID` 时检查目标
+Agent 的所有订阅。默认输出人类可读摘要，使用 `--json` 时输出结构化 JSON。诊断视图只
+返回 binding ID、generation、状态、checkpoint 是否存在、间隙状态与诊断字段，绝不包含
+订阅参数、checkpoint token 或 worker 原始错误信息。
+
+`sub remove <BINDING_ID>` 会先围栏保护 binding 的 `generation` 并取消已就绪的
 等待声明，再停止 worker，防止关闭后仍有迟到事件被重新写入。
 
 <a id="connector-tools"></a>

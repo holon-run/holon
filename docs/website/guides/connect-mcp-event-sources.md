@@ -365,6 +365,28 @@ When a terminal event commits (`_meta["io.holon.inbox"].lifecycle.terminal` is
 `true`) or the TTL expires, the host stops the worker and transitions the
 binding to `paused` while retaining already committed inbox entries.
 
+**Filter retained events and wakes:** Pass `--receive-filter` and/or
+`--wake-filter` to `sub add` to narrow which events a subscription retains or
+which retained events may trigger an unsolicited wake. Each flag accepts a JSON
+object `{"include": {...}, "exclude": {...}}`, and each match object may contain
+`group_key` and `event_name` string arrays. Matching is exact, case-sensitive,
+and untrimmed: values within a field are ORed, every field present must match
+(AND), a specified field matches only when the event carries that metadata,
+`{}` matches every event, and an empty array matches nothing. `exclude` takes
+precedence, and omitting `include` allows any event not excluded. An omitted
+layer has no rule.
+
+```bash
+holon inbox sub --agent main add example.events \
+  --connector team-events \
+  --receive-filter '{"include":{"group_key":["example-release"]},"exclude":{"event_name":["example.preview"]}}' \
+  --wake-filter '{"include":{"event_name":["example.completed"]}}'
+```
+
+Because `sub add` submits the full filter configuration (ensure semantics),
+omitting both `--receive-filter` and `--wake-filter` on a later call clears any
+existing rules.
+
 Inspect active subscriptions with:
 
 ```bash
@@ -383,6 +405,23 @@ holon inbox status --agent main
 holon inbox read --agent main --after <START_POSITION> --limit 20
 holon inbox read --agent main <ENTRY_ID>
 holon inbox ack --agent main --through <POSITION>
+```
+
+To read surrounding entries in the same recorded conversation without
+acknowledging them, fetch an anchored context window around a position and check
+`scope`, `before`, and `after` in the response to see whether the window
+boundaries are reliable:
+
+```bash
+holon inbox context --agent main <POSITION>
+```
+
+To run a read-only health check on one subscription or all subscriptions on the
+agent (pass `--json` for structured output), use `sub doctor`:
+
+```bash
+holon inbox sub --agent main doctor <BINDING_ID>
+holon inbox sub --agent main doctor --json
 ```
 
 Servers may include advisory hints under `_meta["io.holon.inbox"]` (`subject`,

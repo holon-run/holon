@@ -22,9 +22,11 @@ coalescing, and inbox read/ack consumption:
 | `GET /api/control/agents/:agent_id/inbox/status` | Return inbox watermarks, unread counts/bytes, wake retry state, and binding health |
 | `GET /api/control/agents/:agent_id/inbox/entries` | Page inbox entries (`after_position`, `binding_id`, `group_key`, `group_by_key`, `include_acked`, `limit` 1–200 default 50); returns `409 gap_detected` below `retained_floor_position` |
 | `GET /api/control/agents/:agent_id/inbox/entries/:entry_id` | Read one entry's metadata and decoded payload (`Cache-Control: no-store`) |
+| `GET /api/control/agents/:agent_id/inbox/context` | Read the anchor and up to 50 (default 10) preceding/following entries in the same recorded conversation without acknowledging; boundaries report `more`, `natural_end`, `retention_truncated` (`before` only), or `uncertain` (`position`, `before`, `after`; `Cache-Control: no-store`; `404` when missing or expired) |
+| `GET /api/control/agents/:agent_id/inbox/lookup` | Look up retained delivery metadata (including acknowledged entries) in ascending position order by one exact, structured business key (`entity_key` or `operation_key`, optional `after_position`, `limit` 1–200 default 50); `409 gap_detected` below the floor; a miss does not prove an operation never occurred |
 | `POST /api/control/agents/:agent_id/inbox/ack` | Acknowledge `entry_ids` or `through_position` (optionally with `read_next`); returns `409 position_beyond_head` above `head_position` |
 | `GET /api/control/agents/:agent_id/inbox/webhooks` | List sanitized webhook bindings (`token_fingerprint`, `callback_base_url_is_loopback`) |
-| `POST /api/control/agents/:agent_id/inbox/webhooks/ensure` | Idempotently return or provision a named webhook (`name` default `"default"`, `policy`: `coalesced` or `quiet`, `quiet_window_ms`, `max_hold_ms`; `Cache-Control: no-store`) |
+| `POST /api/control/agents/:agent_id/inbox/webhooks/ensure` | Idempotently return or provision a named webhook (`name` default `"default"`, `policy`: `coalesced` or `quiet`, `quiet_window_ms`, `max_hold_ms`, optional `filters` (`receive`/`wake` rules); `Cache-Control: no-store`) |
 | `POST /api/control/agents/:agent_id/inbox/webhooks/rotate` | Rotate the named webhook token and return the new URL (`Cache-Control: no-store`) |
 | `POST /api/control/agents/:agent_id/inbox/webhooks/revoke` | Revoke the named webhook binding |
 
@@ -82,10 +84,16 @@ the remote checkpoint atomically into the agent's inbox.
 
 | Method and route | Contract |
 |---|---|
-| `GET /api/control/agents/:agent_id/inbox/subscriptions` | List MCP event subscription bindings owned by the agent |
-| `POST /api/control/agents/:agent_id/inbox/subscriptions` | Validate operator grants and server event descriptor, then idempotently open or resume a subscription; captures `start_position` before intake opens |
-| `GET /api/control/agents/:agent_id/inbox/subscriptions/:binding_id` | Return subscription status, delivery mode, checkpoint, health, and lifecycle metadata |
+| `GET /api/control/agents/:agent_id/inbox/subscriptions` | List MCP event subscription bindings owned by the agent (`view=diagnosis` for health evidence and recovery guidance) |
+| `POST /api/control/agents/:agent_id/inbox/subscriptions` | Validate operator grants and server event descriptor, then idempotently open or resume a subscription; captures `start_position` before intake opens; optional `filters` follow the webhook ensure contract |
+| `GET /api/control/agents/:agent_id/inbox/subscriptions/:binding_id` | Return subscription status, delivery mode, checkpoint, health, and lifecycle metadata (`view=diagnosis` for health evidence and recovery guidance) |
 | `DELETE /api/control/agents/:agent_id/inbox/subscriptions/:binding_id` | Fence `generation`, cancel armed wait claims, mark the binding `revoked`, and stop the worker |
+
+Both webhook and MCP subscription bindings accept optional `receive` and `wake`
+rules over `group_key` and `event_name`. Matching is exact and case-sensitive;
+values within a field are ORed, fields are ANDed, `exclude` wins, and omitting
+`include` allows anything not excluded. Each rule applies only to its own
+layer, and omitting `filters` clears existing rules.
 
 `start_position` is captured from the agent's current inbox `head_position`
 before intake opens, giving callers a race-free baseline for subsequent
