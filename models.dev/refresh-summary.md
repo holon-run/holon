@@ -1,7 +1,7 @@
 # models.dev refresh summary
 
-- Supplement models: 71 (drafted this run: 10, retained: 61, removed: 1)
-- Deferred candidates: 140 (not auto-drafted; see below)
+- Supplement models: 76 (drafted this run: 15, retained: 61, removed: 1)
+- Deferred candidates: 131 (not auto-drafted; see below)
 - Mapped providers without auto-supplement (aggregators etc.): 9
 
 ## Auto-drafted supplement models
@@ -9,10 +9,15 @@
 - `dashscope/mindlab/macaron-v1.1-coding-venti` — Macaron V1.1 Coding Venti (context 1048576, reasoning true, image input true)
 - `dashscope/mindlab/macaron-v1.1-venti` — Macaron V1.1 Venti (context 1048576, reasoning true, image input false)
 - `dashscope/mindlab/macaron-v1.1-venti-pro` — Macaron V1.1 Venti Pro (context 1048576, reasoning true, image input true)
+- `minimax/DeepSeek-Flash` — DeepSeek V4.1 Flash 1214 (context 1000000, reasoning true, image input true)
+- `minimax/MiniMax-M4-Highspeed` — MiniMax-M4-Highspeed (context 1000000, reasoning true, image input true)
 - `openai/gpt-6-astra-healthcare` — GPT-6 Astra Healthcare (context 1050000, reasoning true, image input true)
+- `openai/gpt-6-luna-healthcare` — GPT-6 Luna Healthcare (context 1050000, reasoning true, image input true)
 - `openai/gpt-6.1-sol-healthcare` — GPT-6.1 Sol Healthcare (context 1050000, reasoning true, image input true)
+- `openai/gpt-6.1-terra-healthcare` — GPT-6.1 Terra Healthcare (context 1050000, reasoning true, image input true)
 - `openai/gpt-6.2-astra-healthcare` — GPT-6.2 Astra Healthcare (context 1050000, reasoning true, image input true)
 - `openai/gpt-6.2-sol-healthcare` — GPT-6.2 Sol Healthcare (context 1050000, reasoning true, image input true)
+- `openai/gpt-6.3-astra-healthcare` — GPT-6.3 Astra Healthcare (context 1050000, reasoning true, image input true)
 - `stepfun/step-5` — Step 5 (context 1000000, reasoning true, image input true)
 - `volcengine/glm-5-4-261123` — GLM-5.4 (context 1048576, reasoning true, image input true)
 - `volcengine/kimi-k3-1-pro-261024` — Kimi K3.1 Pro (context 1048576, reasoning true, image input true)
@@ -63,11 +68,11 @@
 - `gemini/gemini-3-flash-preview` — ReleaseOutsideWindow (release 2025-12-17)
 - `gemini/gemini-3.1-flash-live-preview` — ReleaseOutsideWindow (release 2026-03-26)
 - `gemini/gemini-3.1-flash-tts-preview` — NotTextOutput (release 2026-04-15)
-- … and 100 more (see `holon models-dev audit`)
+- … and 91 more (see `holon models-dev audit`)
 
 ## Route metadata review (offline)
 
-Routes: 588; unknown context: 214; unknown output ceiling: 236.
+Routes: 593; unknown context: 214; unknown output ceiling: 236.
 Runtime output policy is not output capacity. Existing builtin fields are not automatically overwritten.
 
 | Route | Upstream source | Fields requiring review |

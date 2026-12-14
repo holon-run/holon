@@ -1627,8 +1627,12 @@ fn borrowed_reasoning_effort_options(
             &["none", "minimal", "low", "medium", "high", "xhigh", "max"][..]
         }
         ("deepseek", _) => &["low", "high", "max"][..],
-        ("minimax" | "minimax-cn", "MiniMax-M3.1-Flash") => {
-            &["low", "medium", "high", "xhigh", "max"][..]
+        (
+            "minimax" | "minimax-cn",
+            "MiniMax-M3.1-Flash" | "MiniMax-M4" | "MiniMax-M4-Highspeed",
+        ) => &["low", "medium", "high", "xhigh", "max"][..],
+        ("minimax" | "minimax-cn", "DeepSeek-Flash") => {
+            &["none", "low", "medium", "high", "xhigh", "max"][..]
         }
         ("minimax" | "minimax-cn", "MiniMax-M3.1-Flash-Preview")
             if endpoint.is_some_and(|endpoint| endpoint.as_str() == "m-plan") =>

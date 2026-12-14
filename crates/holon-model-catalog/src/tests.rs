@@ -1530,6 +1530,10 @@ fn stepfun_plan_shares_canonical_models_with_exact_routes() {
     );
 
     for route_ref in [
+        "stepfun@default/step-5",
+        "stepfun@plan/step-5",
+        "stepfun@default/step-5-preview",
+        "stepfun@plan/step-5-preview",
         "stepfun@default/step-3.7-flash",
         "stepfun@default/step-3.5-flash-2603",
         "stepfun@default/step-3.5-flash",
@@ -1602,7 +1606,13 @@ fn minimax_catalog_tracks_current_anthropic_models_and_modalities() {
             .iter()
             .map(|entry| entry.model_ref.model.as_str())
             .collect::<Vec<_>>(),
-        vec!["MiniMax-M3", "MiniMax-M3.1-Flash"]
+        vec![
+            "DeepSeek-Flash",
+            "MiniMax-M3",
+            "MiniMax-M3.1-Flash",
+            "MiniMax-M4",
+            "MiniMax-M4-Highspeed"
+        ]
     );
 
     let m3 = catalog
@@ -1614,6 +1624,43 @@ fn minimax_catalog_tracks_current_anthropic_models_and_modalities() {
     assert!(m3.capabilities.supports_reasoning);
     assert!(m3.capabilities.image_input);
     assert!(!m3.reasoning_effort_options.contains(&"max".into()));
+}
+
+#[test]
+fn minimax_m4_and_deepseek_respect_region_plan_and_reasoning_contracts() {
+    let catalog = curated_catalog();
+    for provider in ["minimax", "minimax-cn"] {
+        for (model, default, ceiling, plan, toggle) in [
+            ("MiniMax-M4", 131_072, 262_144, true, false),
+            ("MiniMax-M4-Highspeed", 131_072, 262_144, false, false),
+            ("DeepSeek-Flash", 65_536, 393_216, true, true),
+        ] {
+            let id = ModelRef::parse(&format!("{provider}/{model}")).unwrap();
+            let metadata = catalog.get(&id).unwrap();
+            assert_eq!(metadata.context_window_tokens, Some(1_000_000));
+            assert_eq!(metadata.default_max_output_tokens, Some(default));
+            assert_eq!(metadata.max_output_tokens_upper_limit, Some(ceiling));
+            assert!(metadata.capabilities.image_input && metadata.capabilities.supports_reasoning);
+            for endpoint in ["default", "m-plan"] {
+                let route =
+                    ModelRouteRef::parse(&format!("{provider}@{endpoint}/{model}")).unwrap();
+                let eligible = endpoint == "default" || plan;
+                assert_eq!(catalog.get_route(&route).is_some(), eligible, "{route:?}");
+                if eligible {
+                    let policy = catalog.resolve_route_policy(
+                        &route,
+                        &HashMap::new(),
+                        &HashMap::new(),
+                        None,
+                        &base_context(),
+                        8192,
+                    );
+                    assert!(policy.validate_reasoning_effort("max").is_ok());
+                    assert_eq!(policy.validate_reasoning_effort("none").is_ok(), toggle);
+                }
+            }
+        }
+    }
 }
 
 #[test]

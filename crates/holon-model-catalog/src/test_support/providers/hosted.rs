@@ -579,25 +579,31 @@ pub(super) fn early_entries() -> Vec<BuiltInModelMetadata> {
     ]
 }
 
-fn minimax_m31_model(provider: &str) -> BuiltInModelMetadata {
-    let mut entry = catalog_model(
-        provider,
-        "MiniMax-M3.1-Flash",
-        "MiniMax M3.1 Flash",
-        1_000_000,
-        131_072,
-        true,
-        true,
-    );
-    entry.description = "MiniMax M3.1 Flash supports general API access; M Plan and existing Token Plan access use separate subscription credentials.".into();
-    entry.max_output_tokens_upper_limit = Some(524_288);
-    entry.reasoning_effort_options = vec![
-        "low".into(),
-        "medium".into(),
-        "high".into(),
-        "xhigh".into(),
-        "max".into(),
-    ];
+fn minimax_effort_model(provider: &str, model: &str) -> BuiltInModelMetadata {
+    let (name, default_output, max_output, description) = match model {
+        "MiniMax-M3.1-Flash" => (
+            "MiniMax M3.1 Flash", 131_072, 524_288,
+            "MiniMax M3.1 Flash supports general API access; M Plan and existing Token Plan access use separate subscription credentials.",
+        ),
+        "MiniMax-M4" => (
+            "MiniMax M4", 131_072, 262_144,
+            "MiniMax M4 with adaptive reasoning, available via the API and M Plan.",
+        ),
+        "MiniMax-M4-Highspeed" => (
+            "MiniMax M4 Highspeed", 131_072, 262_144,
+            "High-speed MiniMax M4 for pay-as-you-go API access only.",
+        ),
+        "DeepSeek-Flash" => (
+            "DeepSeek V4.1 Flash", 65_536, 393_216,
+            "DeepSeek V4.1 Flash via MiniMax API or M Plan; default output assumes thinking enabled at high effort.",
+        ),
+        _ => unreachable!("unknown MiniMax effort model"),
+    };
+    let mut entry = catalog_model(provider, model, name, 1_000_000, default_output, true, true);
+    entry.description = description.into();
+    entry.max_output_tokens_upper_limit = Some(max_output);
+    entry.reasoning_effort_options =
+        reasoning_effort_options(&entry.model_ref, None, &entry.capabilities);
     entry
 }
 
@@ -656,7 +662,12 @@ pub(super) fn route_definitions() -> Vec<BuiltInModelRouteDefinition> {
         for (endpoint, legacy_provider, model) in [
             ("default", provider, "MiniMax-M3"),
             ("default", provider, "MiniMax-M3.1-Flash"),
+            ("default", provider, "MiniMax-M4"),
+            ("default", provider, "MiniMax-M4-Highspeed"),
+            ("default", provider, "DeepSeek-Flash"),
             ("m-plan", subscription_provider, "MiniMax-M3.1-Flash"),
+            ("m-plan", subscription_provider, "MiniMax-M4"),
+            ("m-plan", subscription_provider, "DeepSeek-Flash"),
             (
                 "m-plan",
                 subscription_provider,
@@ -668,8 +679,7 @@ pub(super) fn route_definitions() -> Vec<BuiltInModelRouteDefinition> {
                 model_ref: ModelRef::new(provider_id(provider), model),
                 endpoint: ProviderEndpointId::parse(endpoint).expect("valid endpoint"),
                 policy: BuiltInModelRoutePolicy {
-                    // M3/M3.1 do not support explicit cache_control. The legacy
-                    // Preview ID forwards to M3.1; implicit caching is separate.
+                    // Use passive caching; do not inject explicit cache_control.
                     cache_capabilities: Some(ModelRouteCacheCapabilities {
                         cache_control: Some(false),
                     }),
@@ -683,8 +693,14 @@ pub(super) fn route_definitions() -> Vec<BuiltInModelRouteDefinition> {
 
 pub(super) fn middle_entries() -> Vec<BuiltInModelMetadata> {
     vec![
-        minimax_m31_model("minimax"),
-        minimax_m31_model("minimax-cn"),
+        minimax_effort_model("minimax", "MiniMax-M3.1-Flash"),
+        minimax_effort_model("minimax-cn", "MiniMax-M3.1-Flash"),
+        minimax_effort_model("minimax", "MiniMax-M4"),
+        minimax_effort_model("minimax-cn", "MiniMax-M4"),
+        minimax_effort_model("minimax", "MiniMax-M4-Highspeed"),
+        minimax_effort_model("minimax-cn", "MiniMax-M4-Highspeed"),
+        minimax_effort_model("minimax", "DeepSeek-Flash"),
+        minimax_effort_model("minimax-cn", "DeepSeek-Flash"),
         minimax_m3_model("minimax"),
         minimax_m3_model("minimax-cn"),
         minimax_m_plan_model("minimax-m-plan"),

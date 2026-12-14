@@ -2250,9 +2250,15 @@ fn anthropic_reasoning_controls_provider_model_routing_cases() {
         assert!(output_config.is_none());
     }
 
-    // case: MiniMax M3.1 Flash variants send exact effort without budget tokens.
+    // MiniMax models send exact effort without budget tokens.
     for provider in ["minimax", "minimax-cn"] {
-        for model in ["MiniMax-M3.1-Flash-Preview", "MiniMax-M3.1-Flash"] {
+        for model in [
+            "MiniMax-M3.1-Flash-Preview",
+            "MiniMax-M3.1-Flash",
+            "MiniMax-M4",
+            "MiniMax-M4-Highspeed",
+            "DeepSeek-Flash",
+        ] {
             for effort in ["low", "medium", "high", "xhigh", "max"] {
                 let (thinking, output_config) =
                     anthropic_reasoning_controls(provider, model, true, Some(effort), 1024)
@@ -2268,6 +2274,17 @@ fn anthropic_reasoning_controls_provider_model_routing_cases() {
             assert!(thinking.is_none());
             assert!(output_config.is_none());
             for effort in ["none", "off", "disabled", "minimal", "unknown"] {
+                if model == "DeepSeek-Flash" && effort == "none" {
+                    let (thinking, config) =
+                        anthropic_reasoning_controls(provider, model, true, Some(effort), 16384)
+                            .unwrap();
+                    assert!(thinking.is_none());
+                    assert_eq!(
+                        serde_json::to_value(config).unwrap(),
+                        json!({"effort": "none"})
+                    );
+                    continue;
+                }
                 assert!(
                     anthropic_reasoning_controls(provider, model, true, Some(effort), 16384,)
                         .is_err()

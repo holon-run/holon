@@ -2728,6 +2728,35 @@
       "source": "conservative_builtin"
     },
     {
+      "model_ref": "minimax-cn/DeepSeek-Flash",
+      "display_name": "DeepSeek V4.1 Flash",
+      "description": "DeepSeek V4.1 Flash via MiniMax API or M Plan; default output assumes thinking enabled at high effort.",
+      "context_window_tokens": 1000000,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": 65536,
+      "max_output_tokens_upper_limit": 393216,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "source": "built_in_catalog"
+    },
+    {
       "model_ref": "minimax-cn/MiniMax-M3",
       "display_name": "MiniMax M3",
       "description": "Holon built-in runtime metadata for the minimax-cn/MiniMax-M3 compatible provider model.",
@@ -2805,6 +2834,91 @@
       "source": "built_in_catalog"
     },
     {
+      "model_ref": "minimax-cn/MiniMax-M4",
+      "display_name": "MiniMax M4",
+      "description": "MiniMax M4 with adaptive reasoning, available via the API and M Plan.",
+      "context_window_tokens": 1000000,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": 131072,
+      "max_output_tokens_upper_limit": 262144,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "source": "built_in_catalog"
+    },
+    {
+      "model_ref": "minimax-cn/MiniMax-M4-Highspeed",
+      "display_name": "MiniMax M4 Highspeed",
+      "description": "High-speed MiniMax M4 for pay-as-you-go API access only.",
+      "context_window_tokens": 1000000,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": 131072,
+      "max_output_tokens_upper_limit": 262144,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "source": "built_in_catalog"
+    },
+    {
+      "model_ref": "minimax/DeepSeek-Flash",
+      "display_name": "DeepSeek V4.1 Flash",
+      "description": "DeepSeek V4.1 Flash via MiniMax API or M Plan; default output assumes thinking enabled at high effort.",
+      "context_window_tokens": 1000000,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": 65536,
+      "max_output_tokens_upper_limit": 393216,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "source": "built_in_catalog"
+    },
+    {
       "model_ref": "minimax/MiniMax-M3",
       "display_name": "MiniMax M3",
       "description": "Holon built-in runtime metadata for the minimax/MiniMax-M3 compatible provider model.",
@@ -2862,6 +2976,62 @@
       "auto_compact_token_limit": null,
       "default_max_output_tokens": null,
       "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "source": "built_in_catalog"
+    },
+    {
+      "model_ref": "minimax/MiniMax-M4",
+      "display_name": "MiniMax M4",
+      "description": "MiniMax M4 with adaptive reasoning, available via the API and M Plan.",
+      "context_window_tokens": 1000000,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": 131072,
+      "max_output_tokens_upper_limit": 262144,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "source": "built_in_catalog"
+    },
+    {
+      "model_ref": "minimax/MiniMax-M4-Highspeed",
+      "display_name": "MiniMax M4 Highspeed",
+      "description": "High-speed MiniMax M4 for pay-as-you-go API access only.",
+      "context_window_tokens": 1000000,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": 131072,
+      "max_output_tokens_upper_limit": 262144,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -9243,6 +9413,19 @@
       }
     },
     {
+      "route_ref": "minimax-cn@default/DeepSeek-Flash",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
       "route_ref": "minimax-cn@default/MiniMax-M3",
       "policy": {
         "cache_capabilities": {
@@ -9257,6 +9440,45 @@
     },
     {
       "route_ref": "minimax-cn@default/MiniMax-M3.1-Flash",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "minimax-cn@default/MiniMax-M4",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "minimax-cn@default/MiniMax-M4-Highspeed",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "minimax-cn@m-plan/DeepSeek-Flash",
       "policy": {
         "cache_capabilities": {
           "cache_control": false
@@ -9295,6 +9517,32 @@
       }
     },
     {
+      "route_ref": "minimax-cn@m-plan/MiniMax-M4",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "minimax@default/DeepSeek-Flash",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
       "route_ref": "minimax@default/MiniMax-M3",
       "policy": {
         "cache_capabilities": {
@@ -9321,6 +9569,45 @@
       }
     },
     {
+      "route_ref": "minimax@default/MiniMax-M4",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "minimax@default/MiniMax-M4-Highspeed",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "minimax@m-plan/DeepSeek-Flash",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
       "route_ref": "minimax@m-plan/MiniMax-M3.1-Flash",
       "policy": {
         "cache_capabilities": {
@@ -9335,6 +9622,19 @@
     },
     {
       "route_ref": "minimax@m-plan/MiniMax-M3.1-Flash-Preview",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "minimax@m-plan/MiniMax-M4",
       "policy": {
         "cache_capabilities": {
           "cache_control": false
@@ -13588,6 +13888,10 @@
       "target": "dashscope/qwen3.7-max"
     },
     {
+      "alias": "minimax-cn-m-plan/DeepSeek-Flash",
+      "target": "minimax-cn/DeepSeek-Flash"
+    },
+    {
       "alias": "minimax-cn-m-plan/MiniMax-M3.1-Flash",
       "target": "minimax-cn/MiniMax-M3.1-Flash"
     },
@@ -13596,12 +13900,24 @@
       "target": "minimax-cn/MiniMax-M3.1-Flash-Preview"
     },
     {
+      "alias": "minimax-cn-m-plan/MiniMax-M4",
+      "target": "minimax-cn/MiniMax-M4"
+    },
+    {
+      "alias": "minimax-m-plan/DeepSeek-Flash",
+      "target": "minimax/DeepSeek-Flash"
+    },
+    {
       "alias": "minimax-m-plan/MiniMax-M3.1-Flash",
       "target": "minimax/MiniMax-M3.1-Flash"
     },
     {
       "alias": "minimax-m-plan/MiniMax-M3.1-Flash-Preview",
       "target": "minimax/MiniMax-M3.1-Flash-Preview"
+    },
+    {
+      "alias": "minimax-m-plan/MiniMax-M4",
+      "target": "minimax/MiniMax-M4"
     },
     {
       "alias": "mistral/devstral-medium-latest",
@@ -14854,6 +15170,10 @@
       "route_ref": "kilocode@default/kilo-auto/small"
     },
     {
+      "model_ref": "minimax-cn/DeepSeek-Flash",
+      "route_ref": "minimax-cn@default/DeepSeek-Flash"
+    },
+    {
       "model_ref": "minimax-cn/MiniMax-M3",
       "route_ref": "minimax-cn@default/MiniMax-M3"
     },
@@ -14866,6 +15186,18 @@
       "route_ref": "minimax-cn@m-plan/MiniMax-M3.1-Flash-Preview"
     },
     {
+      "model_ref": "minimax-cn/MiniMax-M4",
+      "route_ref": "minimax-cn@default/MiniMax-M4"
+    },
+    {
+      "model_ref": "minimax-cn/MiniMax-M4-Highspeed",
+      "route_ref": "minimax-cn@default/MiniMax-M4-Highspeed"
+    },
+    {
+      "model_ref": "minimax/DeepSeek-Flash",
+      "route_ref": "minimax@default/DeepSeek-Flash"
+    },
+    {
       "model_ref": "minimax/MiniMax-M3",
       "route_ref": "minimax@default/MiniMax-M3"
     },
@@ -14876,6 +15208,14 @@
     {
       "model_ref": "minimax/MiniMax-M3.1-Flash-Preview",
       "route_ref": "minimax@m-plan/MiniMax-M3.1-Flash-Preview"
+    },
+    {
+      "model_ref": "minimax/MiniMax-M4",
+      "route_ref": "minimax@default/MiniMax-M4"
+    },
+    {
+      "model_ref": "minimax/MiniMax-M4-Highspeed",
+      "route_ref": "minimax@default/MiniMax-M4-Highspeed"
     },
     {
       "model_ref": "mistral/codestral-latest",

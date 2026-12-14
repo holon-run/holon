@@ -397,16 +397,23 @@ fn anthropic_reasoning_controls<'a>(
         ));
     }
     if matches!(route_provider, "minimax" | "minimax-cn")
-        && matches!(model, "MiniMax-M3.1-Flash-Preview" | "MiniMax-M3.1-Flash")
+        && matches!(
+            model,
+            "MiniMax-M3.1-Flash-Preview"
+                | "MiniMax-M3.1-Flash"
+                | "MiniMax-M4"
+                | "MiniMax-M4-Highspeed"
+                | "DeepSeek-Flash"
+        )
     {
         if let Some(effort) = reasoning_effort {
-            if !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") {
-                return Err(anyhow!(
-                    "{model} requires thinking; reasoning effort must be low, medium, high, xhigh, or max"
-                ));
+            if !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max")
+                && !(model == "DeepSeek-Flash" && effort == "none")
+            {
+                return Err(anyhow!("Unsupported MiniMax reasoning effort for {model}"));
             }
         }
-        // MiniMax always thinks for this model; depth is not a token budget.
+        // MiniMax accepts depth, not a budget. Only DeepSeek-Flash permits none.
         return Ok((
             None,
             reasoning_effort.map(|effort| OutputConfigRequest { effort }),

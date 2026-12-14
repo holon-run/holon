@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "upstream_revision": "52ebbfcc4bd94f029517c195da9d5666531e51dd38395bb48d9d078bcff2cb5f",
-  "adapter_version": "0.64.0 (1fc6288f4)",
+  "upstream_revision": "99929d0f601b00af98e9b3621758d81cea94c45f0f16d4006722afdea921344d",
+  "adapter_version": "0.64.0 (9dbd91ccde41)",
   "models": [
     {
       "model_ref": "anthropic/claude-fable-5-1",
@@ -770,34 +770,6 @@
       "source": "models_dev_supplement"
     },
     {
-      "model_ref": "minimax/MiniMax-M4",
-      "display_name": "MiniMax-M4",
-      "description": "MiniMax flagship natively multimodal model for long-horizon coding and agentic tasks",
-      "context_window_tokens": 1000000,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 950000,
-      "default_max_output_tokens": 262144,
-      "max_output_tokens_upper_limit": 262144,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": true,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "reasoning_effort_options": [
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max"
-      ],
-      "source": "models_dev_supplement"
-    },
-    {
       "model_ref": "mistral/mistral-large-4",
       "display_name": "Mistral Large 4",
       "description": "Mistral's 1T-parameter multimodal MoE for reasoning, coding, and agentic work",
@@ -1325,6 +1297,34 @@
       "source": "models_dev_supplement"
     },
     {
+      "model_ref": "stepfun/step-5",
+      "display_name": "Step 5",
+      "description": "StepFun's flagship model for agentic work, coding and professional tasks, with native text, image and video input and a 1M-token context window",
+      "context_window_tokens": 1000000,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 950000,
+      "default_max_output_tokens": 65536,
+      "max_output_tokens_upper_limit": 65536,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "source": "models_dev_supplement"
+    },
+    {
       "model_ref": "stepfun/step-5-preview",
       "display_name": "Step 5 Preview",
       "description": "StepFun's next-generation flagship base model for coding and professional knowledge work, with native text, image, and video input and a 1M-token context window",
@@ -1679,6 +1679,7 @@
     "dashscope@token-plan/kimi-k3",
     "dashscope@token-plan/qwen3.7-flash",
     "dashscope@token-plan/qwen3.8-omni-flash",
+    "stepfun@plan/step-5",
     "stepfun@plan/step-5-preview",
     "volcengine@plan/deepseek-v4-flash-ga-260731",
     "volcengine@plan/deepseek-v4-pro-ga-260813",
