@@ -262,14 +262,13 @@ impl RuntimeHandle {
             .await?
         };
         if let Some(binding) = self.acp_driver_binding().await? {
-            return self
-                .settle_acp_interactive_turn(
-                    message,
-                    &binding,
-                    trace_context.as_ref(),
-                    current_input_notice,
-                )
-                .await;
+            return Box::pin(self.settle_acp_interactive_turn(
+                message,
+                &binding,
+                trace_context.as_ref(),
+                current_input_notice,
+            ))
+            .await;
         }
         #[cfg(all(test, holon_lib_test_shard = "d"))]
         self.check_operator_dispatch_reader_failure(false)?;

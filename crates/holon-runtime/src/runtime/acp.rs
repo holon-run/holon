@@ -3609,12 +3609,11 @@ impl super::RuntimeHandle {
             interaction,
         ));
         let previous_state = self.agent_state().await?;
-        let control_env = self
-            .resolve_acp_control_env(agent_id, turn.authority_class)
-            .await?;
-        let acquired = self
-            .acquire_acp_session(&profile, binding, execution, gate, &control_env)
-            .await?;
+        let control_env =
+            Box::pin(self.resolve_acp_control_env(agent_id, turn.authority_class)).await?;
+        let acquired =
+            Box::pin(self.acquire_acp_session(&profile, binding, execution, gate, &control_env))
+                .await?;
         let AcpSessionAcquire {
             mut session,
             rebuilt_session,
