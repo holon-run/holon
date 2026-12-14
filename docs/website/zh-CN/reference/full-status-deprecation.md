@@ -81,5 +81,8 @@ full agent status 读模型已弃用（#5336）。在历史队列规模大的 ag
 仓库自身的生产消费方已完成迁移：tail 命令与 TUI 使用 compact 投影，web GUI 读取专用路由。
 测试套件中的就绪观察者与 startup-readiness 基准均轮询 compact status。仓内仍使用
 `detail=full` 的读取均为有意保留：弃用契约测试需要验证 full 窗口行为，
-`tests/daemon_provider_recovery.rs` 断言 full 独有的 `agent.model_override` 字段。CLI 的
-`--detail full` 路径本身作为弃用窗口入口保留。
+`tests/daemon_provider_recovery.rs` 断言 full 独有的 `agent.model_override` 字段，
+model-override 测试组（`tests/support/http_control.rs`、
+`crates/holon-http-api/src/http/agent_model_tests.rs`）同样断言 full 独有的
+`agent.model_override` / `model` 字段。CLI 的 `--detail full` 路径本身作为
+弃用窗口入口保留。

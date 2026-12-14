@@ -98,7 +98,10 @@ The repository's own production consumers already migrated: the tail command
 and TUI use the compact projection, and the web GUI reads dedicated routes.
 Readiness observers in the test suite and the startup-readiness benchmark
 poll compact status. Remaining in-repo `detail=full` reads are intentional:
-the deprecation-contract tests exercise the full window, and
+the deprecation-contract tests exercise the full window,
 `tests/daemon_provider_recovery.rs` asserts the full-only
-`agent.model_override` field. The CLI `--detail full` path itself remains as
-the deprecation-window entry point.
+`agent.model_override` field, and the model-override suites
+(`tests/support/http_control.rs`,
+`crates/holon-http-api/src/http/agent_model_tests.rs`) assert the full-only
+`agent.model_override` / `model` fields. The CLI `--detail full` path itself
+remains as the deprecation-window entry point.
