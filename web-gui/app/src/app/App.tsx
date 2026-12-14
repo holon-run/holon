@@ -16,7 +16,6 @@ import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import {
   ArrowLeft,
-  Boxes,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -24,7 +23,6 @@ import {
   Check,
   Folder,
   LayoutDashboard,
-  LayoutTemplate,
   LoaderCircle,
   LogOut,
   Menu,
@@ -104,9 +102,12 @@ const primaryGlobalRoutes: Array<{ key: RouteKey; activeRoutes: RouteKey[]; labe
 ];
 
 const secondaryGlobalRoutes: Array<{ key: RouteKey; activeRoutes: RouteKey[]; labelKey: string; icon: LucideIcon }> = [
-  { key: "skills", activeRoutes: ["skills", "skillDetail"], labelKey: "nav.skills", icon: Boxes },
-  { key: "templates", activeRoutes: ["templates", "templateDetail"], labelKey: "nav.templates", icon: LayoutTemplate },
-  { key: "settings", activeRoutes: ["settings"], labelKey: "nav.settings", icon: SettingsIcon },
+  {
+    key: "settings",
+    activeRoutes: ["settings", "skills", "skillDetail", "templates", "templateDetail"],
+    labelKey: "nav.settings",
+    icon: SettingsIcon,
+  },
 ];
 
 const APP_WINDOW_TITLE = "Holon";
@@ -581,6 +582,25 @@ export function App() {
         return;
       }
       setAgentNavigation(null);
+      if (nextRoute.route === "skills") {
+        rememberSettingsTab("skills");
+        setActiveSettingsTab("skills");
+        setRoute("settings");
+        replaceBrowserRoute("settings", undefined, undefined, { tab: "skills" });
+        return;
+      }
+      if (nextRoute.route === "templates") {
+        rememberSettingsTab("templates");
+        setActiveSettingsTab("templates");
+        setRoute("settings");
+        replaceBrowserRoute("settings", undefined, undefined, { tab: "templates" });
+        return;
+      }
+      if (nextRoute.route === "settings") {
+        setActiveSettingsTab(readSettingsTab(window.location.search));
+        setRoute("settings");
+        return;
+      }
       if (nextRoute.route === "skillDetail" && nextRoute.skillId) {
         openSkill(nextRoute.skillId, nextRoute.agentId);
         return;
@@ -622,9 +642,9 @@ export function App() {
   }, [refreshRuntimeConfig, route, runtimeConfig.surface, runtimeConfigLoading]);
 
   useEffect(() => {
-    if (route !== "skills") return;
+    if (route !== "skills" && !(route === "settings" && activeSettingsTab === "skills")) return;
     void refreshSkillCatalog({ force: false });
-  }, [refreshSkillCatalog, route, skillCatalogContext]);
+  }, [activeSettingsTab, refreshSkillCatalog, route, skillCatalogContext]);
 
   useEffect(() => {
     if (route !== "skillDetail" || !selectedSkillId || skillDetailLoading || skillDetail) return;
@@ -632,9 +652,13 @@ export function App() {
   }, [refreshSkillDetail, route, selectedSkillAgentId, selectedSkillId, skillDetail, skillDetailLoading]);
 
   useEffect(() => {
-    if ((route !== "templates" && route !== "templateDetail") || templateCatalogLoading || templateCatalog.source !== "fixture") return;
+    const viewingTemplates =
+      route === "templates"
+      || route === "templateDetail"
+      || (route === "settings" && activeSettingsTab === "templates");
+    if (!viewingTemplates || templateCatalogLoading || templateCatalog.source !== "fixture") return;
     void refreshTemplateCatalog();
-  }, [refreshTemplateCatalog, route, templateCatalog.source, templateCatalogLoading]);
+  }, [activeSettingsTab, refreshTemplateCatalog, route, templateCatalog.source, templateCatalogLoading]);
 
   useEffect(() => {
     if (route !== "templateDetail" || !selectedTemplateId || templateDetailLoading || templateDetail) return;
@@ -663,7 +687,29 @@ export function App() {
     return () => window.removeEventListener("resize", closeForDesktop);
   }, []);
 
+  function openSettingsTab(tab: SettingsTabKey, options?: { replace?: boolean }) {
+    if (route === "search") searchRouteQuery.current = searchQueryForLocation(window.location);
+    rememberSettingsTab(tab);
+    setActiveSettingsTab(tab);
+    setAgentNavigation(null);
+    setMobileNavOpen(false);
+    setRoute("settings");
+    if (options?.replace) {
+      replaceBrowserRoute("settings", undefined, undefined, { tab });
+    } else {
+      pushBrowserRoute("settings", undefined, undefined, { tab });
+    }
+  }
+
   function navigateRoute(nextRoute: RouteKey) {
+    if (nextRoute === "skills") {
+      openSettingsTab("skills");
+      return;
+    }
+    if (nextRoute === "templates") {
+      openSettingsTab("templates");
+      return;
+    }
     if (route === "search") searchRouteQuery.current = searchQueryForLocation(window.location);
     setAgentNavigation(null);
     setMobileNavOpen(false);
@@ -1245,7 +1291,8 @@ export function App() {
                   title={t(item.labelKey)}
                   onClick={() => navigateRoute(item.key)}
                 >
-                  <item.icon size={16} />
+                  <item.icon size={15} />
+                  <strong>{t(item.labelKey)}</strong>
                 </button>
               );
             })}
@@ -1542,47 +1589,14 @@ export function App() {
             onOpenAgent={navigateAgent}
           />
         ) : null}
-        {route === "skills" ? (
-          <SkillsPage
-            catalog={skillCatalog}
-            loading={skillCatalogLoading}
-            error={skillCatalogError}
-            installJobs={skillInstallJobs}
-            onRefresh={refreshSkillCatalog}
-            onUpdateSkill={updateSkillCatalog}
-            onDismissJob={dismissSkillJob}
-            onAddSkill={addSkillToCatalog}
-            onRemoveSkill={removeSkillFromCatalog}
-            onOpenSkill={navigateSkill}
-          />
-        ) : null}
         {route === "skillDetail" ? (
           <SkillDetailPage
             skillId={selectedSkillId}
             detail={skillDetail}
             loading={skillDetailLoading}
             error={skillDetailError}
-            onBack={() => navigateRoute("skills")}
+            onBack={() => openSettingsTab("skills")}
             onRefresh={() => refreshSkillDetail(selectedSkillId, selectedSkillAgentId || undefined)}
-          />
-        ) : null}
-        {route === "templates" ? (
-          <TemplatesPage
-            catalog={templateCatalog}
-            loading={templateCatalogLoading}
-           syncInProgress={templateSyncInProgress}
-           syncMessage={templateSyncMessage}
-            error={templateCatalogError}
-            onRefresh={refreshTemplateCatalog}
-            onSyncSources={syncTemplateRemoteSources}
-            onInstallTemplate={installTemplate}
-            onRemoveTemplate={removeTemplate}
-            onOpenTemplate={navigateTemplate}
-            onCreateAgent={(template) => { setCreateAgentTemplate(template); setShowCreateAgentModal(true); }}
-            onAddRemoteSource={addTemplateRemoteSource}
-            onRemoveRemoteSource={removeTemplateRemoteSource}
-           onDismissDiagnostics={dismissTemplateDiagnostics}
-           onDismissError={dismissTemplateError}
           />
         ) : null}
         {route === "templateDetail" ? (
@@ -1591,13 +1605,13 @@ export function App() {
             detail={templateDetail}
             loading={templateDetailLoading}
             error={templateDetailError}
-            onBack={() => navigateRoute("templates")}
+            onBack={() => openSettingsTab("templates")}
             onRefresh={() => refreshTemplateDetail(selectedTemplateId)}
             onRemoveTemplate={removeTemplate}
-           onCreateAgent={(template) => { setCreateAgentTemplate(template); setShowCreateAgentModal(true); }}
+            onCreateAgent={(template) => { setCreateAgentTemplate(template); setShowCreateAgentModal(true); }}
           />
         ) : null}
-        {route === "settings" ? (
+        {route === "settings" || route === "skills" || route === "templates" ? (
           <SettingsPage
             connection={bootstrap.connection}
             modelCatalog={modelCatalog}
@@ -1623,7 +1637,45 @@ export function App() {
             codexDeviceLogin={codexDeviceLogin}
             onStartCodexDeviceLogin={startCodexDeviceLogin}
             onClearCodexDeviceLogin={clearCodexDeviceLogin}
+            activeTab={route === "skills" ? "skills" : route === "templates" ? "templates" : activeSettingsTab}
             onActiveTabChange={setActiveSettingsTab}
+            skillsCount={skillCatalog.source === "http" ? skillCatalog.catalog.length : undefined}
+            templatesCount={templateCatalog.source === "http" ? templateCatalog.catalog.length : undefined}
+            skillsSection={
+              <SkillsPage
+                embedded
+                catalog={skillCatalog}
+                loading={skillCatalogLoading}
+                error={skillCatalogError}
+                installJobs={skillInstallJobs}
+                onRefresh={refreshSkillCatalog}
+                onUpdateSkill={updateSkillCatalog}
+                onDismissJob={dismissSkillJob}
+                onAddSkill={addSkillToCatalog}
+                onRemoveSkill={removeSkillFromCatalog}
+                onOpenSkill={navigateSkill}
+              />
+            }
+            templatesSection={
+              <TemplatesPage
+                embedded
+                catalog={templateCatalog}
+                loading={templateCatalogLoading}
+                syncInProgress={templateSyncInProgress}
+                syncMessage={templateSyncMessage}
+                error={templateCatalogError}
+                onRefresh={refreshTemplateCatalog}
+                onSyncSources={syncTemplateRemoteSources}
+                onInstallTemplate={installTemplate}
+                onRemoveTemplate={removeTemplate}
+                onOpenTemplate={navigateTemplate}
+                onCreateAgent={(template) => { setCreateAgentTemplate(template); setShowCreateAgentModal(true); }}
+                onAddRemoteSource={addTemplateRemoteSource}
+                onRemoveRemoteSource={removeTemplateRemoteSource}
+                onDismissDiagnostics={dismissTemplateDiagnostics}
+                onDismissError={dismissTemplateError}
+              />
+            }
           />
         ) : null}
       </main>
@@ -1677,11 +1729,7 @@ export function App() {
             void disableAgentSkill(selectedAgent.id, name);
           }}
           onOpenSkill={(skillId) => navigateSkill(skillId, selectedAgent.id)}
-          onOpenConnectorSettings={() => {
-            rememberSettingsTab("connectors");
-            setActiveSettingsTab("connectors");
-            navigateRoute("settings");
-          }}
+          onOpenConnectorSettings={() => openSettingsTab("connectors")}
           onShowAgentOverview={showAgentOverview}
           onNavigateBack={navigateBack}
           onSelectView={restoreRightPanelView}
