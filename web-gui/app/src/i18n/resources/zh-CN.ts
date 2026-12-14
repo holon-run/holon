@@ -1913,9 +1913,7 @@ const zh: Record<string, any> = {
     start: "启动",
     delete: "删除",
     deleteConfirmTitle: "删除智能体",
-    deleteConfirmPrompt: "输入 {{id}} 以确认删除。此操作不可撤销。",
-    deleteConfirmLabel: "输入智能体 ID 以确认",
-    cascadePrivateChildren: "同时删除私有子智能体",
+    deleteConfirmPrompt: "确认删除「{{name}}」及其受监督子智能体？此操作不可撤销。",
     // 转世（删除后重建）
     incarnationBadge: "第 {{value}} 代身份",
     incarnationTitle:

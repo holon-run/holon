@@ -1912,9 +1912,7 @@ const en = {
     start: "Start",
     delete: "Delete",
     deleteConfirmTitle: "Delete agent",
-    deleteConfirmPrompt: "Type {{id}} to confirm deletion. This cannot be undone.",
-    deleteConfirmLabel: "Type agent ID to confirm",
-    cascadePrivateChildren: "Also delete private child agents",
+    deleteConfirmPrompt: "Delete {{name}} and its supervised subagents? This cannot be undone.",
     // Incarnation
     incarnationBadge: "Incarnation {{value}}",
     incarnationTitle:

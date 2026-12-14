@@ -55,7 +55,7 @@ interface RightSidePanelProps {
   onBrowseFiles: (location: import("../../runtime/types").WorkspaceFileLocation) => void;
   onOpenPlanFile?: (location: import("../../runtime/types").WorkspaceFileLocation) => void;
   onControlAgent?: (action: AgentControlAction) => Promise<void>;
-  onDeleteAgent?: (cascadePrivateChildren: boolean) => Promise<void>;
+  onDeleteAgent?: () => Promise<void>;
   onRenameAgent?: (name: string) => Promise<void>;
   onClose: () => void;
 }

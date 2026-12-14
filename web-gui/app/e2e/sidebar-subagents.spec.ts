@@ -207,6 +207,47 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   ]);
 
   const subagentRequests: string[] = [];
+  const deleteRequests: Array<{ agentId: string; body: unknown }> = [];
+
+  await page.route("**/api/control/agents/*", async (route) => {
+    if (route.request().method() !== "DELETE") {
+      await route.fallback();
+      return;
+    }
+    const url = new URL(route.request().url());
+    const match = url.pathname.match(/\/api\/control\/agents\/([^/]+)$/);
+    const agentId = match ? decodeURIComponent(match[1]) : "";
+    const target = agents.get(agentId);
+    const body = route.request().postDataJSON();
+    deleteRequests.push({ agentId, body });
+    if (target) {
+      agents.delete(agentId);
+      if (target.root_supervisor_agent_id) {
+        const root = agents.get(target.root_supervisor_agent_id);
+        if (root && !target.inHotRoster && root.folded_subagent_count > 0) {
+          root.folded_subagent_count -= 1;
+        }
+      }
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ok: true,
+        created: true,
+        identity: { agent_id: agentId, status: "deleting" },
+        job: {
+          deletion_id: `del-${agentId}`,
+          status: "completed",
+          phase: "completed",
+          attempts: 1,
+          created_at: "2026-12-13T10:00:00Z",
+          updated_at: "2026-12-13T10:00:01Z",
+          completed_at: "2026-12-13T10:00:01Z",
+        },
+      }),
+    });
+  });
 
   await page.route("**/api/agents/snapshot", async (route) => {
     const hot = [...agents.values()].filter((agent) => agent.inHotRoster);
@@ -474,4 +515,27 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   await expect(alphaGroup.locator(".agent-subagent-tree")).toContainText("pr/5182:lead");
   await expect(alphaGroup.locator(".agent-subagent-tree")).toContainText("test:runner");
   await expect(alphaGroup.locator(".agent-subagent-tree")).toContainText("pr/5182:folded/check");
+
+  // 7. Folded/idle subagents expose Manage agent with 1-click delete confirmation (no name typing or cascade checkbox),
+  //    defaulting to cascade_supervised_children: true.
+  await alphaGroup.locator(".agent-folded-row").filter({ hasText: "pr/5182:folded/check" }).click();
+  await expect(page).toHaveURL(/\/agents\/sub-folded-1\/conversation/);
+  if (!(await page.locator(".side-panel").isVisible())) {
+    await page.getByRole("button", { name: "Context side panel", exact: true }).click();
+  }
+  const manageSummary = page.locator(".side-panel summary").filter({ hasText: "Manage agent" });
+  await expect(manageSummary).toBeVisible();
+  await manageSummary.click();
+  await page.locator(".side-panel .lifecycle-delete").click();
+
+  const deleteDialog = page.locator(".side-panel .delete-confirm");
+  await expect(deleteDialog).toBeVisible();
+  await expect(deleteDialog.locator("input")).toHaveCount(0);
+  await deleteDialog.getByRole("button", { name: "Delete", exact: true }).click();
+
+  await expect.poll(() => deleteRequests).toEqual([
+    { agentId: "sub-folded-1", body: { cascade_supervised_children: true } },
+  ]);
+  await expect(alphaGroup.locator(".agent-folded-row")).toHaveCount(2);
+  await expect(alphaGroup.locator(".agent-subagent-tree")).not.toContainText("pr/5182:folded/check");
 });
