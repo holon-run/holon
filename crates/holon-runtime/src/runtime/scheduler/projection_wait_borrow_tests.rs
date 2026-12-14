@@ -78,6 +78,12 @@ fn wait_intent_counts_follow_hand_computed_selection_rules() {
             None,
             now,
         ),
+        wait(
+            WaitConditionKind::System,
+            WaitConditionStatus::Active,
+            None,
+            now,
+        ),
         // Unowned task waits never count as agent-level waiting intents.
         wait(
             WaitConditionKind::Task,
@@ -93,9 +99,9 @@ fn wait_intent_counts_follow_hand_computed_selection_rules() {
         observations(&waits),
         now,
     );
-    // Hand-computed: 5 total; 2 work-owned; 2 agent-level (Operator + Timer),
+    // Hand-computed: 6 total; 2 work-owned; 3 agent-level (Operator + Timer + System),
     // with the unowned Task wait excluded from agent intents.
-    assert_eq!(counts(&borrowed), (5, 2, 2));
+    assert_eq!(counts(&borrowed), (6, 2, 3));
 
     // Duplicate records are still counted, not deduplicated.
     let mut duplicated = waits.clone();
@@ -107,7 +113,7 @@ fn wait_intent_counts_follow_hand_computed_selection_rules() {
         observations(&duplicated),
         now,
     );
-    assert_eq!(counts(&duplicated), (6, 3, 2));
+    assert_eq!(counts(&duplicated), (7, 3, 3));
 
     // The owned adapter reaches the same counts for the same observations.
     let owned = SchedulerProjection::from_observations(

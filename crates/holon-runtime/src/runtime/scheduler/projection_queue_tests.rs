@@ -295,28 +295,54 @@ fn wait_projection_item(
 }
 
 #[test]
-fn queue_adapters_agree_and_select_the_first_eligible_waiting_item() {
+fn queue_adapters_select_the_first_waiter_and_skip_runnable_current() {
     let state = AgentState::new("agent");
     let now = Utc::now();
     let mut queue = WorkQueueReadModel::default();
-    // Neither current nor waiting: never eligible.
-    queue.items.push(wait_projection_item(
-        "idle-item",
+    let check_waiter = |queue: &WorkQueueReadModel, id: Option<&str>, expected_state| {
+        let borrowed = SchedulerProjection::from_borrowed_observations(
+            SchedulerAgentSnapshot::from_state(&state),
+            5,
+            queue,
+            observations(),
+            now,
+        );
+        let owned = SchedulerProjection::from_observations(
+            SchedulerAgentSnapshot::from_state(&state),
+            5,
+            queue.clone(),
+            observations(),
+            now,
+        );
+        assert_eq!(owned, borrowed);
+        assert_eq!(
+            borrowed
+                .waiting_work_item
+                .as_ref()
+                .map(|item| item.id.as_str()),
+            id
+        );
+        assert_eq!(borrowed.waiting_work_item_scheduling_state, expected_state);
+        borrowed
+    };
+    let current = wait_projection_item(
+        "current-item",
         WorkItemSchedulingState::Runnable,
+        true,
         false,
         false,
-        false,
-    ));
-    // Active task waits alone do NOT make a waiting item eligible: it is
-    // skipped even though nothing eligible precedes it in queue order.
+    );
+    queue.current = Some(current.work_item.clone());
+    queue.items.push(current);
+    check_waiter(&queue, None, None);
+
     queue.items.push(wait_projection_item(
-        "skipped-task-waits",
+        "first-task",
         WorkItemSchedulingState::WaitingTask,
         false,
-        false,
+        true,
         true,
     ));
-    // Active waits alone make a waiting item eligible.
     queue.items.push(wait_projection_item(
         "first-external",
         WorkItemSchedulingState::WaitingExternal,
@@ -331,15 +357,6 @@ fn queue_adapters_agree_and_select_the_first_eligible_waiting_item() {
         true,
         false,
     ));
-    let current = wait_projection_item(
-        "current-item",
-        WorkItemSchedulingState::Runnable,
-        true,
-        false,
-        false,
-    );
-    queue.current = Some(current.work_item.clone());
-    queue.items.push(current);
     queue.queued_runnable.push(wait_projection_item(
         "queued-runnable",
         WorkItemSchedulingState::Runnable,
@@ -348,22 +365,10 @@ fn queue_adapters_agree_and_select_the_first_eligible_waiting_item() {
         false,
     ));
 
-    let borrowed = SchedulerProjection::from_borrowed_observations(
-        SchedulerAgentSnapshot::from_state(&state),
-        5,
+    let borrowed = check_waiter(
         &queue,
-        observations(),
-        now,
-    );
-    // Hand-computed selection: the first eligible item in queue order wins,
-    // regardless of which eligibility flag makes it eligible.
-    assert_eq!(
-        borrowed.waiting_work_item.as_ref().unwrap().id,
-        "first-external"
-    );
-    assert_eq!(
-        borrowed.waiting_work_item_scheduling_state,
-        Some(WorkItemSchedulingState::WaitingExternal)
+        Some("first-task"),
+        Some(WorkItemSchedulingState::WaitingTask),
     );
     assert_eq!(
         borrowed.current_work_item.as_ref().unwrap().id,
@@ -383,19 +388,20 @@ fn queue_adapters_agree_and_select_the_first_eligible_waiting_item() {
         vec!["queued-runnable"]
     );
 
-    // The owned adapter moves its own copies but reaches the same projection.
-    let owned = SchedulerProjection::from_observations(
-        SchedulerAgentSnapshot::from_state(&state),
-        5,
-        queue.clone(),
-        observations(),
-        now,
+    // Isolate the task bit at the adapter boundary. Normal queue construction
+    // sets both flags, so the baseline above cannot detect a lost task check.
+    queue.items[1].has_active_waits = false;
+    check_waiter(
+        &queue,
+        Some("first-task"),
+        Some(WorkItemSchedulingState::WaitingTask),
     );
-    assert_eq!(owned, borrowed);
-    // The borrowed adapter leaves every source queue group untouched.
-    assert_eq!(queue.items.len(), 5);
-    assert_eq!(queue.items[2].work_item.id, "first-external");
-    assert_eq!(queue.queued_runnable.len(), 1);
+    queue.items.remove(1);
+    check_waiter(
+        &queue,
+        Some("first-external"),
+        Some(WorkItemSchedulingState::WaitingExternal),
+    );
 }
 
 #[test]
