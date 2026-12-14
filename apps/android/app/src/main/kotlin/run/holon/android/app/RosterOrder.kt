@@ -8,39 +8,41 @@ import run.holon.android.sdk.AgentSummary
 // Keep in sync with web-gui/app/src/app/sidebar-roster.ts.
 internal data class RankedAgent(
     val agent: AgentSummary,
-    val tier: Int,
+    val stoppedLast: Boolean,
     val activity: Instant,
+    val parentActivity: Instant,
 ) {
     val label = agent.displayName.trim().ifEmpty { agent.id }.lowercase()
 
-    // The highest tier and newest activity may come from different children.
+    // A child's final brief should not lift its parent just before the child folds away.
     fun withChildren(active: List<RankedAgent>): RankedAgent =
         if (active.isEmpty()) this else copy(
-            tier = minOf(tier, active.minOf { it.tier }),
-            activity = maxOf(activity, active.maxOf { it.activity }),
+            stoppedLast = stoppedLast && active.all { it.stoppedLast },
+            activity = maxOf(activity, active.maxOf { it.parentActivity }),
         )
 }
 
 internal fun rosterOrder(): Comparator<RankedAgent> {
     val collator = Collator.getInstance()
-    return compareBy<RankedAgent> { it.tier }
+    return compareBy<RankedAgent> { it.stoppedLast }
         .thenByDescending { it.activity }
         .thenBy(collator) { it.label }
         .thenBy(collator) { it.agent.id }
 }
 
+private fun rosterTime(value: String?): Instant =
+    activityTime(value)?.truncatedTo(ChronoUnit.MILLIS) ?: Instant.MIN
+
 internal fun HolonUiState.rankedAgents(): List<RankedAgent> =
     agents.map { agent ->
-        val status = agent.statusPresentation().kind
-        val tier = when {
-            agent.runtimeStatus.trim().equals("booting", ignoreCase = true) || status == AgentStatusKind.Running -> 0
-            status == AgentStatusKind.Stopped && agent.operatorAttentionKind == null -> 2
-            else -> 1
-        }
-        val activity = listOfNotNull(
-            activityTime(agent.latestBrief?.createdAt),
-            activityTime(operatorPreviews[agent.id]?.createdAt),
-            activityTime(agent.operatorAttentionSince),
-        ).maxOrNull()?.truncatedTo(ChronoUnit.MILLIS) ?: Instant.MIN
-        RankedAgent(agent, tier, activity)
+        val operatorActivity = maxOf(
+            rosterTime(operatorPreviews[agent.id]?.createdAt),
+            rosterTime(agent.operatorAttentionSince),
+        )
+        RankedAgent(
+            agent = agent,
+            stoppedLast = agent.operatorAttentionKind == null && agent.statusPresentation().kind == AgentStatusKind.Stopped,
+            activity = maxOf(operatorActivity, rosterTime(agent.latestBrief?.createdAt)),
+            parentActivity = operatorActivity,
+        )
     }.sortedWith(rosterOrder())
