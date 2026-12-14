@@ -2496,7 +2496,7 @@ pub(crate) async fn probe_acp_profile_models(
     execution: &EffectiveExecution,
     cancel: tokio_util::sync::CancellationToken,
     timeout: Duration,
-) -> Result<Vec<holon_domain::AcpModelChoice>> {
+) -> Result<super::acp_model::AcpModelProbeObservation> {
     let mut profile = resolve_profile(config, binding, execution)?;
     // Probe is strictly read-only and never executes prompts or tools.
     profile.dangerously_skip_permissions = false;
@@ -2619,16 +2619,20 @@ pub(crate) async fn probe_acp_profile_models(
                     stderr_tail.snapshot(),
                 )
             })?;
-            Ok::<_, anyhow::Error>(
-                session
-                    .model_choices()
-                    .into_iter()
-                    .map(|choice| holon_domain::AcpModelChoice {
-                        id: choice.id,
-                        name: choice.name,
-                    })
-                    .collect::<Vec<_>>(),
-            )
+            let choices: Vec<holon_domain::AcpModelChoice> = session
+                .model_choices()
+                .into_iter()
+                .map(|choice| holon_domain::AcpModelChoice {
+                    id: choice.id,
+                    name: choice.name,
+                })
+                .collect();
+            let observation = if !choices.is_empty() || session.has_model_advertisement() {
+                super::acp_model::AcpModelProbeObservation::Advertised(choices)
+            } else {
+                super::acp_model::AcpModelProbeObservation::NotAdvertised
+            };
+            Ok::<_, anyhow::Error>(observation)
         }) => match outcome {
             Ok(inner) => inner,
             Err(_) => Err(anyhow!(

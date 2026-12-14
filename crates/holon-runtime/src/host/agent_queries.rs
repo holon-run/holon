@@ -871,18 +871,31 @@ impl RuntimeHost {
             .inner
             .acp_model_refresh
             .run_single_flight(cache_key, move |cancel| async move {
-                let choices = crate::runtime::probe_acp_profile_models(
+                match crate::runtime::probe_acp_profile_models(
                     &acp_config,
                     &binding,
                     &execution,
                     cancel,
                     timeout,
                 )
-                .await?;
-                runtime_db
-                    .save_acp_profile_model_choices(probe_key, choices.clone())
-                    .await?;
-                Ok(choices)
+                .await?
+                {
+                    crate::runtime::acp_model::AcpModelProbeObservation::Advertised(choices) => {
+                        runtime_db
+                            .save_acp_profile_model_choices(probe_key, choices.clone())
+                            .await?;
+                        Ok(choices)
+                    }
+                    crate::runtime::acp_model::AcpModelProbeObservation::NotAdvertised => {
+                        // Harness omitted model advertisements on session/new;
+                        // preserve any existing cached choices instead of
+                        // treating omission as revocation.
+                        Ok(runtime_db
+                            .acp_profile_model_choices(&probe_key)
+                            .await?
+                            .unwrap_or_default())
+                    }
+                }
             })
             .await
             .map_err(|message| AcpModelRefreshError::ProbeFailed { message })?;

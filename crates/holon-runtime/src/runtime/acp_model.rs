@@ -3,7 +3,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use holon_acp::harness::SandboxMode;
 use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
-use tokio::sync::{watch, Mutex as AsyncMutex};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::RuntimeHandle;
@@ -61,6 +61,12 @@ pub(crate) struct AcpModelCacheKey {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AcpModelProbeObservation {
+    Advertised(Vec<AcpModelChoice>),
+    NotAdvertised,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcpModelRefreshOutcome {
     pub agent_id: String,
     pub profile: String,
@@ -100,7 +106,7 @@ impl std::error::Error for AcpModelRefreshError {}
 /// flight's cancellation token fires so the probe reaps its child process group.
 #[derive(Clone, Default)]
 pub(crate) struct AcpModelRefreshCoordinator {
-    inflight: Arc<AsyncMutex<HashMap<AcpModelCacheKey, Arc<RefreshFlight>>>>,
+    inflight: Arc<Mutex<HashMap<AcpModelCacheKey, Arc<RefreshFlight>>>>,
 }
 
 struct RefreshFlight {
@@ -123,6 +129,29 @@ impl Drop for WaiterGuard {
     }
 }
 
+struct FlightCleanupGuard {
+    inflight: Arc<Mutex<HashMap<AcpModelCacheKey, Arc<RefreshFlight>>>>,
+    key: AcpModelCacheKey,
+    flight: Arc<RefreshFlight>,
+}
+
+impl Drop for FlightCleanupGuard {
+    fn drop(&mut self) {
+        if self.flight.tx.borrow().is_none() {
+            let _ = self.flight.tx.send(Some(Err(
+                "ACP model refresh terminated unexpectedly".to_string()
+            )));
+        }
+        let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.flight))
+        {
+            guard.remove(&self.key);
+        }
+    }
+}
+
 impl AcpModelRefreshCoordinator {
     pub(crate) async fn run_single_flight<F, Fut>(
         &self,
@@ -134,7 +163,7 @@ impl AcpModelRefreshCoordinator {
         Fut: std::future::Future<Output = Result<Vec<AcpModelChoice>>> + Send + 'static,
     {
         let (flight, mut rx) = {
-            let mut guard = self.inflight.lock().await;
+            let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard
                 .get(&key)
                 .filter(|flight| !flight.cancel.is_cancelled())
@@ -151,21 +180,17 @@ impl AcpModelRefreshCoordinator {
                     waiters: AtomicUsize::new(1),
                 });
                 guard.insert(key.clone(), flight.clone());
-                let inflight = self.inflight.clone();
-                let task_flight = flight.clone();
-                let task_key = key.clone();
+                let cleanup = FlightCleanupGuard {
+                    inflight: self.inflight.clone(),
+                    key,
+                    flight: flight.clone(),
+                };
                 tokio::spawn(async move {
-                    let result = probe(task_flight.cancel.clone())
+                    let cleanup = cleanup;
+                    let result = probe(cleanup.flight.cancel.clone())
                         .await
                         .map_err(|error| error.to_string());
-                    let _ = task_flight.tx.send(Some(result));
-                    let mut guard = inflight.lock().await;
-                    if guard
-                        .get(&task_key)
-                        .is_some_and(|current| Arc::ptr_eq(current, &task_flight))
-                    {
-                        guard.remove(&task_key);
-                    }
+                    let _ = cleanup.flight.tx.send(Some(result));
                 });
                 (flight, rx)
             }
@@ -410,6 +435,15 @@ impl RuntimeDb {
             Ok((request, cached))
         })
         .await
+    }
+
+    pub(crate) async fn acp_profile_model_choices(
+        &self,
+        key: &AcpModelCacheKey,
+    ) -> Result<Option<Vec<AcpModelChoice>>> {
+        let key = key.clone();
+        self.with_read_async(move |db| read_cached_choices(db, &key))
+            .await
     }
 
     pub(crate) async fn save_acp_profile_model_choices(
