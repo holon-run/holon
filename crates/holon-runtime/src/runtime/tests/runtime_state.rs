@@ -2690,10 +2690,12 @@ async fn provider_recovery_work_item_scoped_request_pins_source_outside_owner_wi
         ),
         "scoped projection must actually be adopted"
     );
-    assert!(!events.iter().any(|event| event
-        .data
-        .to_string()
-        .contains("provider_projection_capability_unavailable")));
+    assert!(!events.iter().any(|event| {
+        event
+            .data
+            .to_string()
+            .contains("provider_projection_capability_unavailable")
+    }));
     assert_eq!(
         runtime.latest_work_item(&other.id).await.unwrap().unwrap(),
         other_before
@@ -12851,24 +12853,9 @@ async fn exact_task_rejoin_claim_is_atomic_and_restart_safe() {
     );
 }
 
-#[cfg(holon_lib_test_shard = "a")]
-#[tokio::test]
-async fn terminal_task_result_without_work_item_is_canonical_reducer_only() {
-    let dir = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let runtime = RuntimeHandle::new(
-        "default",
-        dir.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        Arc::new(CountingProvider {
-            calls: Mutex::new(0),
-            reply: "unused",
-        }),
-        "default".into(),
-        context_config(),
-    )
-    .unwrap();
+async fn enqueue_terminal_task_result_without_work_item(
+    runtime: &RuntimeHandle,
+) -> MessageEnvelope {
     runtime
         .persist_task_transition(
             &TaskRecord {
@@ -12899,7 +12886,28 @@ async fn terminal_task_result_without_work_item_is_canonical_reducer_only() {
         "task_status": "completed",
         "task_result_id": "result-without-work-item",
     }));
-    let message = runtime.enqueue(message).await.unwrap();
+    runtime.enqueue(message).await.unwrap()
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+#[tokio::test]
+async fn terminal_task_result_without_work_item_is_canonical_reducer_only() {
+    let dir = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let runtime = RuntimeHandle::new(
+        "default",
+        dir.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        "http://127.0.0.1:7878".into(),
+        Arc::new(CountingProvider {
+            calls: Mutex::new(0),
+            reply: "unused",
+        }),
+        "default".into(),
+        context_config(),
+    )
+    .unwrap();
+    let message = enqueue_terminal_task_result_without_work_item(&runtime).await;
     assert!(message.work_item_id.is_none());
     assert_eq!(
         scheduler::canonical_activation_candidate(
@@ -12949,6 +12957,163 @@ async fn terminal_task_result_without_work_item_is_canonical_reducer_only() {
             .map(|entry| entry.status),
         Some(QueueEntryStatus::Dequeued)
     );
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+#[tokio::test]
+async fn zero_attempt_terminal_settlement_retries_or_aborts_and_finishes_checkpoint() {
+    use TerminalSettlementStep::{Backoff, Readback, Write};
+    use TransitionFaultPoint::{BeforeCommit, BeforeCommitBusy};
+    use TurnTerminalKind::{Aborted, Completed};
+
+    for (fault, disposition, expected_kind, queue_status, last_step) in [
+        (
+            BeforeCommitBusy,
+            TerminalSettlementDisposition::Intended,
+            Completed,
+            QueueEntryStatus::Processed,
+            Write(Completed),
+        ),
+        (
+            BeforeCommit,
+            TerminalSettlementDisposition::AbortedFallback,
+            Aborted,
+            QueueEntryStatus::Aborted,
+            Write(Aborted),
+        ),
+    ] {
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let runtime = RuntimeHandle::new(
+            "default",
+            home.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+            String::new(),
+            Arc::new(StubProvider::new("unused")),
+            "default".into(),
+            context_config(),
+        )
+        .unwrap();
+        let source = enqueue_terminal_task_result_without_work_item(&runtime).await;
+        let scheduler_executor::RunLoopPoll::Message(scheduled) =
+            scheduler_executor::SchedulerDecisionExecutor::new(&runtime)
+                .poll()
+                .await
+                .unwrap()
+        else {
+            panic!("expected reducer-only dispatch");
+        };
+        assert_eq!(scheduled.message.id, source.id);
+        assert!(scheduled
+            .dispatch_plan
+            .execution_admission_provenance
+            .is_none());
+        let message = start_protocol_settlement_fixture(&runtime, &scheduled).await;
+        finish_claimed_test_run(&runtime).await;
+        let terminal = terminal_transition_from_started_turn(&runtime, &message);
+        let record = QueueEntryRecord {
+            message_id: message.id.clone(),
+            agent_id: message.agent_id.clone(),
+            priority: message.priority.clone(),
+            status: QueueEntryStatus::Processed,
+            created_at: message.created_at,
+            updated_at: Utc::now(),
+        };
+        assert!(terminal_execution_settlement_witness(
+            runtime.storage(),
+            runtime.runtime_db(),
+            &record,
+            &terminal,
+        )
+        .unwrap()
+        .is_none());
+        let checkpoint = || {
+            runtime.runtime_db().transaction(|tx| {
+                tx.query_row(
+                    "SELECT state FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND turn_id=?2",
+                    rusqlite::params![message.agent_id, terminal.terminal.turn_id],
+                    |row| row.get::<_, String>(0),
+                ).map_err(Into::into)
+            }).unwrap()
+        };
+        assert_eq!(checkpoint(), "started");
+        runtime
+            .inner
+            .terminal_transition_faults
+            .lock()
+            .unwrap()
+            .push_back(fault);
+        *runtime.inner.terminal_settlement_trace.lock().unwrap() = Some(Vec::new());
+        assert_eq!(
+            runtime
+                .commit_queue_terminal_settlement_resilient(
+                    record,
+                    Vec::new(),
+                    &terminal,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    1,
+                )
+                .await
+                .unwrap(),
+            disposition
+        );
+        let mut steps = vec![
+            Write(Completed),
+            Readback(TerminalSettlementReadback::Ambiguous),
+        ];
+        if fault == BeforeCommitBusy {
+            steps.push(Backoff(std::time::Duration::from_millis(50)));
+        }
+        steps.push(last_step);
+        assert_eq!(
+            runtime
+                .inner
+                .terminal_settlement_trace
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap(),
+            steps
+        );
+        assert_eq!(checkpoint(), "done");
+        assert_eq!(
+            runtime
+                .runtime_db()
+                .queue_entries()
+                .latest(&message.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            queue_status,
+        );
+        assert_eq!(
+            runtime
+                .storage()
+                .read_turn_by_id(&terminal.terminal.turn_id)
+                .unwrap()
+                .unwrap()
+                .terminal
+                .unwrap()
+                .kind,
+            expected_kind
+        );
+        drop(scheduled);
+        let next = runtime
+            .enqueue(trusted_operator_prompt(None, "next input"))
+            .await
+            .unwrap();
+        let scheduler_executor::RunLoopPoll::Message(scheduled) =
+            scheduler_executor::SchedulerDecisionExecutor::new(&runtime)
+                .poll()
+                .await
+                .unwrap()
+        else {
+            panic!("next input must be claimable after settlement");
+        };
+        assert_eq!(scheduled.message.id, next.id);
+    }
 }
 
 #[cfg(holon_lib_test_shard = "a")]
@@ -26511,8 +26676,11 @@ fn d5_q1_retry_processing(
             return;
         }
         assert_eq!(retry.unwrap(), (turn.clone(), index));
-        assert_eq!(d5_q1_start_observation(&processing_runtime,&turn,&scheduled.message.id),before,
-                "same dispatch retry must preserve State, queue, Start, receipts and turn_started count");
+        assert_eq!(
+            d5_q1_start_observation(&processing_runtime, &turn, &scheduled.message.id),
+            before,
+            "same dispatch retry must preserve State, queue, Start, receipts and turn_started count"
+        );
         let state = processing_runtime.agent_state().await.unwrap();
         assert_eq!(
             state.current_execution_binding.as_ref().unwrap().turn_id,

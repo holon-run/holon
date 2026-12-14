@@ -2349,6 +2349,9 @@ pub struct SchedulerRecoveryCandidate {
     pub expected_queue_entry: Option<QueueEntryRecord>,
     pub proposed_queue_entry: Option<QueueEntryRecord>,
     pub proposed_commands: Vec<crate::domain::execution_protocol::ExecutionProtocolCommand>,
+    #[serde(skip)]
+    offline_dispatch:
+        Option<crate::runtime_db::offline_dispatch_repair::OfflineDispatchRepairCandidate>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -2577,6 +2580,7 @@ pub fn scheduler_recovery_report(
                     expected_queue_entry: None,
                     proposed_queue_entry: None,
                     proposed_commands: Vec::new(),
+                    offline_dispatch: None,
                 });
                 continue;
             };
@@ -2632,6 +2636,7 @@ pub fn scheduler_recovery_report(
                     expected_queue_entry: Some(entry),
                     proposed_queue_entry: Some(proposed),
                     proposed_commands: transition.commands,
+                    offline_dispatch: None,
                 });
             } else if entry.status == QueueEntryStatus::Dequeued {
                 let mut proposed = entry.clone();
@@ -2657,6 +2662,7 @@ pub fn scheduler_recovery_report(
                     expected_queue_entry: Some(entry),
                     proposed_queue_entry: Some(proposed),
                     proposed_commands: Vec::new(),
+                    offline_dispatch: None,
                 });
             }
         }
@@ -2675,20 +2681,65 @@ pub fn scheduler_recovery_report(
         {
             continue;
         }
+        let inspection = (|| {
+            let connection = runtime_db.connection()?;
+            // This CLI also supports schemas predating dispatch checkpoints.
+            let has_checkpoints: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                               WHERE type = 'table' AND name = 'dispatch_memory_checkpoints')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_checkpoints {
+                return Ok(None);
+            }
+            let mut query = connection.prepare(
+                "SELECT turn_id FROM dispatch_memory_checkpoints
+                 WHERE agent_id = ?1 AND source_message_id = ?2 AND state = 'started'
+                 LIMIT 2",
+            )?;
+            let turns = query
+                .query_map(rusqlite::params![agent_id, entry.message_id], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            match turns.as_slice() {
+                [turn_id] => crate::runtime_db::offline_dispatch_repair::inspect_on(
+                    &connection,
+                    agent_id,
+                    turn_id,
+                ),
+                [] => Ok(None),
+                _ => Err(anyhow!("original dispatch checkpoint is ambiguous")),
+            }
+        })();
+        let (offline_dispatch, reason) = match inspection {
+            Ok(Some(candidate)) if candidate.message_id == entry.message_id => {
+                (Some(candidate), "zero_attempt_orphan_offline_repair".into())
+            }
+            Ok(Some(_)) => (None, "original_dispatch_source_mismatch".into()),
+            Ok(None) => (None, "execution_attempt_missing".into()),
+            Err(error) => (None, error.to_string()),
+        };
         candidates.push(SchedulerRecoveryCandidate {
             kind: SchedulerRecoveryCandidateKind::DequeuedClaim,
             message_id: entry.message_id.clone(),
             activation_id: scheduler_executor::canonical_activation_id(&entry.message_id),
             work_item_id: None,
             queue_status: entry.status.clone(),
-            terminal_turn_id: None,
-            eligible: false,
-            reason: "execution_attempt_missing".into(),
-            target_queue_status: None,
+            terminal_turn_id: offline_dispatch
+                .as_ref()
+                .map(|candidate| candidate.turn_id.clone()),
+            eligible: offline_dispatch.is_some(),
+            reason,
+            target_queue_status: offline_dispatch
+                .as_ref()
+                .map(|_| QueueEntryStatus::Interrupted),
             evidence: vec!["queue_status=dequeued".into()],
             expected_queue_entry: Some(entry.clone()),
             proposed_queue_entry: None,
             proposed_commands: Vec::new(),
+            offline_dispatch,
         });
     }
     candidates.sort_by(|left, right| left.message_id.cmp(&right.message_id));
@@ -2828,10 +2879,33 @@ fn apply_scheduler_recovery_plan_with_options(
     task_result_fault: Option<crate::runtime_db::transitions::TransitionFaultPoint>,
     maintenance: Option<&crate::runtime_db::OfflineInputMaintenance<'_>>,
 ) -> Result<(usize, Option<std::path::PathBuf>)> {
+    let offline_dispatches = report
+        .candidates
+        .iter()
+        .filter_map(|candidate| {
+            if candidate.eligible {
+                candidate.offline_dispatch.as_ref()
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    if !offline_dispatches.is_empty() {
+        anyhow::ensure!(
+            maintenance.is_some(),
+            "zero-attempt repair requires exclusive offline maintenance"
+        );
+        anyhow::ensure!(
+            offline_dispatches
+                .iter()
+                .all(|candidate| candidate.agent_id == agent_id),
+            "zero-attempt repair belongs to a different agent"
+        );
+    }
     let recoveries = report
         .candidates
         .iter()
-        .filter(|candidate| candidate.eligible)
+        .filter(|candidate| candidate.eligible && candidate.offline_dispatch.is_none())
         .filter_map(|candidate| {
             Some((
                 candidate,
@@ -2859,7 +2933,8 @@ fn apply_scheduler_recovery_plan_with_options(
             ))
         })
         .collect::<Vec<_>>();
-    if recoveries.is_empty()
+    if offline_dispatches.is_empty()
+        && recoveries.is_empty()
         && continuation_reconciliation.is_empty()
         && task_result_claim_recovery.is_empty()
     {
@@ -2872,6 +2947,18 @@ fn apply_scheduler_recovery_plan_with_options(
         SchedulerRecoveryBackupPolicy::SkipApproved => None,
     };
     let mut applied = false;
+    for candidate in offline_dispatches {
+        let maintenance =
+            maintenance.context("zero-attempt repair requires exclusive offline maintenance")?;
+        applied |= runtime_db.transaction(|tx| {
+            crate::runtime_db::offline_dispatch_repair::apply_tx(
+                tx,
+                runtime_db,
+                maintenance,
+                candidate,
+            )
+        })?;
+    }
     for (candidate, expected_entry, proposed_entry) in recoveries {
         let Some(current_entry) = runtime_db
             .queue_entries()
@@ -6059,6 +6146,7 @@ impl RuntimeHandle {
             transcript_entries,
             brief_evidence,
             provider_pause,
+            None,
         ))
     }
 
@@ -6072,6 +6160,9 @@ impl RuntimeHandle {
         transcript_entries: Vec<TranscriptEntry>,
         brief_evidence: Vec<BriefRecord>,
         provider_pause: Option<&provider_admission::ProviderPauseSettlement<'_>>,
+        terminal_settlement_fence: Option<
+            Box<crate::runtime_db::transitions::TerminalSettlementFence>,
+        >,
     ) -> Result<bool> {
         #[cfg(test)]
         {
@@ -6290,6 +6381,10 @@ impl RuntimeHandle {
                     .runtime_db
                     .operator_aborted_input(&record.agent_id, &record.message_id)?
             {
+                anyhow::ensure!(
+                    terminal_settlement_fence.is_none(),
+                    "operator abort won the terminal settlement fence"
+                );
                 let mut terminal = terminal_transition
                     .context("cancelled producer settlement requires its Turn")?
                     .terminal
@@ -6619,6 +6714,7 @@ impl RuntimeHandle {
             {
                 mutation.attach_plan_preparation(preparation.clone())?;
             }
+            prepared.terminal_settlement_fence = terminal_settlement_fence.clone();
             let commit = mutation
                 .commit_prepared_queue(crate::ids::audit_event_id(), prepared)
                 .await;
@@ -6871,10 +6967,10 @@ impl RuntimeHandle {
             persistence_certainty, sqlite_extended_code, PersistenceCertainty, PersistenceFailure,
             PersistenceFailurePhase,
         };
-        use crate::runtime_error::StorageBusyRetry;
+        use crate::runtime_error::{is_retryable_storage_busy, StorageBusyRetry};
 
-        let commit_intended = || {
-            self.commit_queue_terminal_settlement_with_evidence(
+        let commit_intended = |fence| {
+            Box::pin(self.commit_queue_terminal_settlement_with_evidence_inner(
                 record.clone(),
                 audit_events.clone(),
                 true,
@@ -6883,7 +6979,8 @@ impl RuntimeHandle {
                 transcript_entries.clone(),
                 brief_evidence.clone(),
                 None,
-            )
+                fence,
+            ))
         };
         let (mut error, execution_witness, materialization_failed) = match materialized_witness {
             Ok(materialized_witness) => {
@@ -6892,7 +6989,7 @@ impl RuntimeHandle {
                         .clone()
                         .map(TerminalExecutionSettlementWitness::unmaterialized)
                 });
-                let Err(error) = commit_intended().await else {
+                let Err(error) = commit_intended(None).await else {
                     return Ok(TerminalSettlementDisposition::Intended);
                 };
                 (error, execution_witness, false)
@@ -6906,8 +7003,20 @@ impl RuntimeHandle {
         let completed_write = !materialization_failed
             && record.status == QueueEntryStatus::Processed
             && terminal_transition.terminal.kind == TurnTerminalKind::Completed;
+        let capture_fence = || {
+            crate::runtime_db::retry_reader_checkout(|| async {
+                crate::runtime_db::transitions::TerminalSettlementFence::capture(
+                    &self.inner.runtime_db,
+                    &record,
+                    &terminal_transition.terminal.turn_id,
+                    execution_witness
+                        .as_ref()
+                        .map(|witness| witness.attempt_id.as_str()),
+                )
+            })
+        };
         let mut busy_retry = StorageBusyRetry::new();
-        loop {
+        let ambiguous = loop {
             let failure = error.downcast_ref::<PersistenceFailure>();
             let sqlite_code = sqlite_extended_code(&error);
             let phase = failure.map(|failure| failure.phase().as_str());
@@ -6941,38 +7050,37 @@ impl RuntimeHandle {
             .inspect_err(|_| diagnose("readback_failed"))?;
             #[cfg(test)]
             self.trace_terminal_settlement(TerminalSettlementStep::Readback(readback));
-            match readback {
-                TerminalSettlementReadback::Committed => {
-                    diagnose("already_committed");
-                    return Ok(TerminalSettlementDisposition::Intended);
-                }
-                TerminalSettlementReadback::Ambiguous => {
-                    diagnose("ambiguous");
-                    return Err(error.context(
-                        "terminal settlement outcome is ambiguous; fenced abort was not attempted",
-                    ));
-                }
-                TerminalSettlementReadback::NotCommitted => {}
+            if readback == TerminalSettlementReadback::Committed {
+                diagnose("already_committed");
+                return Ok(TerminalSettlementDisposition::Intended);
             }
-            if !completed_write {
-                break;
-            }
-            if persistence_certainty(&error) == Some(PersistenceCertainty::Indeterminate) {
-                diagnose("indeterminate");
-                return Err(error.context("terminal settlement persistence was indeterminate"));
-            }
-            if sqlite_code != Some(rusqlite::ffi::SQLITE_BUSY) {
-                break;
-            }
+            let ambiguous = readback == TerminalSettlementReadback::Ambiguous;
             // Neither a failed BEGIN nor a busy error outside the settlement transaction
             // proves that this write reached the callback and then rolled back.
-            if !failure.is_some_and(|failure| {
-                failure.certainty() == PersistenceCertainty::DefinitelyNotCommitted
-                    && failure.phase() == PersistenceFailurePhase::Callback
-                    && failure.operation() == Some("runtime_db.prepared_input.queue_settle")
-            }) {
-                diagnose("rollback_unconfirmed");
-                return Err(error.context("terminal settlement BUSY rollback was not confirmed"));
+            // A missing execution witness doesn't negate a confirmed rollback.
+            let busy = is_retryable_storage_busy(&error);
+            if materialization_failed
+                || !busy
+                || !failure.is_some_and(|failure| {
+                    failure.certainty() == PersistenceCertainty::DefinitelyNotCommitted
+                        && failure.phase() == PersistenceFailurePhase::Callback
+                        && failure.operation() == Some("runtime_db.prepared_input.queue_settle")
+                })
+            {
+                if ambiguous {
+                    diagnose("ambiguous_try_fenced_abort");
+                } else if completed_write
+                    && persistence_certainty(&error) == Some(PersistenceCertainty::Indeterminate)
+                {
+                    diagnose("indeterminate");
+                    return Err(error.context("terminal settlement persistence was indeterminate"));
+                } else if completed_write && busy && sqlite_code.is_some() {
+                    diagnose("rollback_unconfirmed");
+                    return Err(
+                        error.context("terminal settlement BUSY rollback was not confirmed")
+                    );
+                }
+                break ambiguous;
             }
             let canceled = crate::runtime_db::retry_reader_checkout(|| async {
                 self.inner
@@ -6987,8 +7095,17 @@ impl RuntimeHandle {
             }
             if !busy_retry.record_attempt_and_should_retry(&error) {
                 diagnose("busy_exhausted");
-                break;
+                break ambiguous;
             }
+            let fence = if ambiguous {
+                Some(Box::new(
+                    capture_fence()
+                        .await
+                        .inspect_err(|_| diagnose("retry_fence_refused"))?,
+                ))
+            } else {
+                None
+            };
 
             diagnose("retrying");
             // The failed mutation and readback are both out of scope before backoff.
@@ -6996,7 +7113,7 @@ impl RuntimeHandle {
             #[cfg(test)]
             self.trace_terminal_settlement(TerminalSettlementStep::Backoff(delay));
             tokio::time::sleep(delay).await;
-            match commit_intended().await {
+            match commit_intended(fence).await {
                 Ok(_) => {
                     tracing::warn!(
                         message_id = %record.message_id,
@@ -7011,11 +7128,13 @@ impl RuntimeHandle {
                 }
                 Err(next_error) => error = next_error,
             }
-        }
+        };
 
-        if (busy_retry.attempts() == 0 && crate::runtime_db::is_reader_checkout_pressure(&error))
-            || (!materialization_failed
-                && terminal_transition.terminal.kind != TurnTerminalKind::Completed)
+        if !ambiguous
+            && busy_retry.attempts() == 0
+            && (crate::runtime_db::is_reader_checkout_pressure(&error)
+                || (!materialization_failed
+                    && terminal_transition.terminal.kind != TurnTerminalKind::Completed))
         {
             self.commit_queue_terminal_settlement_with_evidence(
                 record,
@@ -7036,6 +7155,12 @@ impl RuntimeHandle {
             })?;
             return Ok(TerminalSettlementDisposition::Intended);
         }
+
+        let fence = capture_fence().await.with_context(|| {
+            format!(
+                "terminal settlement abort was not authorized by durable evidence after: {error}"
+            )
+        })?;
 
         let message_id = record.message_id.clone();
         let failure_summary = Self::summarize_runtime_failure_error(&error);
@@ -7075,7 +7200,7 @@ impl RuntimeHandle {
                 daemon_pid: Some(std::process::id()),
             }),
         };
-        self.commit_queue_terminal_settlement_with_evidence(
+        let applied = Box::pin(self.commit_queue_terminal_settlement_with_evidence_inner(
             QueueEntryRecord {
                 status: QueueEntryStatus::Aborted,
                 updated_at: Utc::now(),
@@ -7089,7 +7214,11 @@ impl RuntimeHandle {
                         "turn_id": fallback_transition.terminal.turn_id,
                         "failed_terminal_kind": terminal_transition.terminal.kind,
                         "error": failure_summary,
-                        "recovery": "aborted_confirmed_uncommitted_settlement",
+                        "recovery": if ambiguous {
+                            "aborted_ambiguous_settlement_with_exact_fence"
+                        } else {
+                            "aborted_confirmed_uncommitted_settlement"
+                        },
                     }),
                 ),
                 AuditEvent::legacy(
@@ -7107,11 +7236,13 @@ impl RuntimeHandle {
             Vec::new(),
             Vec::new(),
             None,
-        )
+            Some(Box::new(fence)),
+        ))
         .await
         .with_context(|| {
-            format!("failed to abort confirmed-uncommitted terminal settlement after: {error}")
+            format!("failed to commit fenced terminal settlement abort after: {error}")
         })?;
+        anyhow::ensure!(applied, "fenced terminal settlement abort did not apply");
         Ok(TerminalSettlementDisposition::AbortedFallback)
     }
 

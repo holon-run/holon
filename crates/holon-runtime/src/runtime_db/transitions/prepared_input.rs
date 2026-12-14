@@ -62,11 +62,116 @@ mod task_status_metadata;
 #[path = "prepared_task_stop_result.rs"]
 mod task_stop_result;
 
+/// Exact source, nonterminal Turn and execution baseline for an online
+/// recovery write. Capture on the read side; recheck under the settlement writer.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct TerminalSettlementFence {
+    queue: QueueEntryRecord,
+    turn: TurnRecord,
+    attempt: Option<crate::domain::execution_protocol::ExecutionAttempt>,
+}
+
+impl TerminalSettlementFence {
+    pub(crate) fn capture(
+        runtime_db: &RuntimeDb,
+        record: &QueueEntryRecord,
+        turn_id: &str,
+        attempt_id: Option<&str>,
+    ) -> Result<Self> {
+        let fence = runtime_db.read_for_preparation(|tx| Self::read_tx(tx, record, turn_id))?;
+        anyhow::ensure!(
+            fence
+                .attempt
+                .as_ref()
+                .map(|attempt| attempt.attempt_id.as_str())
+                == attempt_id,
+            "terminal settlement execution binding changed"
+        );
+        Ok(fence)
+    }
+
+    fn read_tx(tx: &Transaction<'_>, record: &QueueEntryRecord, turn_id: &str) -> Result<Self> {
+        use crate::domain::execution_protocol::ExecutionAttemptState;
+        let payload: String = tx.query_row(
+            "SELECT payload_json FROM queue_entries WHERE message_id = ?1",
+            [&record.message_id],
+            |row| row.get(0),
+        )?;
+        let queue = repositories::decode_queue_entry_payload(&payload)?;
+        let turn = holon_storage::turn::context_turn_by_id_on(tx, Some(&record.agent_id), turn_id)?
+            .context("terminal settlement recovery requires the original Turn")?;
+        anyhow::ensure!(
+            queue.status == QueueEntryStatus::Dequeued
+                && queue.agent_id == record.agent_id
+                && queue.message_id == record.message_id
+                && queue.created_at == record.created_at
+                && queue.priority == record.priority
+                && turn.terminal.is_none()
+                && turn
+                    .trigger
+                    .as_ref()
+                    .and_then(|trigger| trigger.message_id.as_deref())
+                    == Some(record.message_id.as_str())
+                && !crate::runtime_db::current_run_abort::input_aborted_tx(
+                    tx,
+                    &record.agent_id,
+                    &record.message_id
+                )?,
+            "terminal settlement source or Turn is no longer unsettled"
+        );
+        let protocol =
+            execution_protocol_repository::context_execution_protocol_on(tx, &record.agent_id)?;
+        let mut attempts = protocol
+            .as_ref()
+            .into_iter()
+            .flat_map(|state| state.attempts.values())
+            .filter(|attempt| {
+                attempt.turn_id.as_deref() == Some(turn_id)
+                    || attempt.source_message_id.as_deref() == Some(record.message_id.as_str())
+            });
+        let attempt = attempts.next();
+        anyhow::ensure!(
+            attempts.next().is_none()
+                && attempt.is_none_or(|attempt| {
+                    attempt.state == ExecutionAttemptState::Open
+                        && attempt.terminal_outcome_id.is_none()
+                        && attempt.turn_id.as_deref() == Some(turn_id)
+                        && attempt.source_message_id.as_deref() == Some(record.message_id.as_str())
+                }),
+            "terminal settlement recovery requires no attempt or the exact open attempt"
+        );
+        Ok(Self {
+            queue,
+            turn,
+            attempt: attempt.cloned(),
+        })
+    }
+
+    fn validate_tx(&self, tx: &Transaction<'_>, command: &QueueTransitionCommand) -> Result<()> {
+        let record = match &command.mutation {
+            QueueMutation::Upsert(record)
+            | QueueMutation::SettleWithProviderRecovery { record, .. } => record,
+            _ => anyhow::bail!("terminal settlement fence requires the original queue mutation"),
+        };
+        anyhow::ensure!(
+            command.operation == QueueOperation::Settle
+                && command.turn_record.as_ref().is_some_and(|turn| {
+                    turn.turn_id == self.turn.turn_id && turn.terminal.is_some()
+                })
+                && *self == Self::read_tx(tx, record, &self.turn.turn_id)?,
+            "terminal settlement fence changed before settlement"
+        );
+        Ok(())
+    }
+}
+
 /// Every argument of the original queue transaction is frozen before its owner
 /// ticket begins. No field is inferred from a callback or the current database.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct PreparedQueueTransition {
     pub command: QueueTransitionCommand,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_settlement_fence: Option<Box<TerminalSettlementFence>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     // Keep the per-message proof out of the shared transition enum's stack footprint.
     pub claim_source: Option<Box<crate::runtime_db::queue_source::PreparedQueueClaimSource>>,
@@ -93,6 +198,7 @@ impl PreparedQueueTransition {
     pub(crate) fn new(command: QueueTransitionCommand) -> Self {
         Self {
             command,
+            terminal_settlement_fence: None,
             claim_source: None,
             supervised_invocation: None,
             execution_protocol: Default::default(),
@@ -2701,6 +2807,11 @@ impl RuntimeTransitionRepository<'_> {
             return Ok(PreparedTransitionValidation::Replayed {
                 receipt: Box::new(receipt),
             });
+        }
+        if let InputTransitionCommand::Queue(queue) = prepared.command.as_ref() {
+            if let Some(fence) = queue.terminal_settlement_fence.as_deref() {
+                fence.validate_tx(tx, &queue.command)?;
+            }
         }
         // Exact replay above is legal after later dispatches. A new claim
         // or StartedTurn must first finish the prior actual phase.

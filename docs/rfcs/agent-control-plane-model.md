@@ -342,6 +342,17 @@ source/Turn/run, terminal queue claim, and settled attempt/outcome. Its
 session-bound proof is budgeted before decoding and revalidated at Finish;
 an abort is not converted into a recoverable startup interruption.
 
+The offline `debug runtime-db turn-settlement` and `debug scheduler-recovery`
+commands can repair a historical dispatch with a `started` memory checkpoint
+and no execution attempt. Holding the configured exclusive maintenance lock is
+necessary but is not evidence that a specific dispatch ended. The repair
+revalidates the original identity/incarnation, Turn/run, source and queue
+binding, checkpoint, and absence of live ownership in a single write
+transaction. It records the interruption and finishes the checkpoint with its
+original D1 memory settlement in that transaction. Live work and inconsistent
+receipts are refused; this authority is not available to online settlement or
+startup recovery.
+
 Online admission, bootstrap, exact task/wait reentry, and debug recovery must
 all reject the cancelled source and its attached replay lineage. A new explicit
 submission has a new message identity and remains eligible. Historical

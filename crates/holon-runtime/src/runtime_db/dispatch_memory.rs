@@ -909,6 +909,8 @@ pub(crate) use automatic::{
 
 #[path = "dispatch_memory_binding.rs"]
 mod binding;
+#[path = "offline_zero_attempt_repair.rs"]
+pub(crate) mod offline_repair;
 #[path = "dispatch_memory_retired.rs"]
 mod retired;
 #[cfg(test)]

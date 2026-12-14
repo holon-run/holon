@@ -26,7 +26,7 @@ impl<'a> OfflineInputMaintenance<'a> {
             _lease: lease,
         })
     }
-    fn validate_database(&self, db: &RuntimeDb) -> Result<()> {
+    pub(in crate::runtime_db) fn validate_database(&self, db: &RuntimeDb) -> Result<()> {
         ensure!(
             self.database == db.path(),
             "offline input maintenance database mismatch"
