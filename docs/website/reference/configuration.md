@@ -1149,7 +1149,7 @@ Agents using the `acp` execution driver run model turns inside an external harne
 | --- | --- | --- | --- |
 | `runtime.acp.default_harness_profile` | string | unset (`antigravity`) | Default harness profile used when an ACP-driven agent does not specify one |
 | `runtime.acp.interaction_timeout_ms` | positive_integer | `120000` | Maximum wait for an operator permission or elicitation reply in `interactive` mode before rejecting; `0` is rejected |
-| `runtime.acp.idle_retirement_ms` | positive_integer | `60000` | Idle timeout in milliseconds before a resident ACP harness process is retired; `0` is rejected |
+| `runtime.acp.idle_retirement_ms` | positive_integer | `60000` | Idle timeout in milliseconds before a resident ACP harness process is retired (`1`–`86400000`, i.e., up to 24 hours); `0` and larger values are rejected |
 | `runtime.acp.profiles.<name>.program` | string | profile default (`agy` for `antigravity`) | Executable name or absolute path for the harness process |
 | `runtime.acp.profiles.<name>.args` | string_list | `[]` | Arguments prepended before the profile's default arguments |
 | `runtime.acp.profiles.<name>.sandbox` | string | `"full_access"` for `antigravity` | Sandbox mode override: `read_only`, `workspace_write`, or `full_access`. `antigravity` defaults to `full_access` (no `--sandbox` flag); opting into `--sandbox` enables terminal-only restrictions that block `holon.sock`, loopback callbacks, and external network access |

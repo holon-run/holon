@@ -184,9 +184,26 @@ fn idle_retirement_ms_and_profile_log_file_are_validated_optional_leaves() {
     assert!(super::set_config_key(&mut config, idle_leaf, "0").is_err());
     assert!(super::set_config_key(&mut config, idle_leaf, "-5").is_err());
     assert!(super::set_config_key(&mut config, idle_leaf, "abc").is_err());
+    assert!(super::set_config_key(
+        &mut config,
+        idle_leaf,
+        &(crate::MAX_ACP_IDLE_RETIREMENT_MS + 1).to_string()
+    )
+    .is_err());
+    assert!(super::set_config_key(&mut config, idle_leaf, &u64::MAX.to_string()).is_err());
     assert_eq!(
         super::get_config_key(&config, idle_leaf).unwrap(),
         json!(180_000)
+    );
+    super::set_config_key(
+        &mut config,
+        idle_leaf,
+        &crate::MAX_ACP_IDLE_RETIREMENT_MS.to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        config.runtime.acp.idle_retirement().as_millis(),
+        u128::from(crate::MAX_ACP_IDLE_RETIREMENT_MS)
     );
     super::unset_config_key(&mut config, idle_leaf).unwrap();
     assert_eq!(
@@ -194,6 +211,17 @@ fn idle_retirement_ms_and_profile_log_file_are_validated_optional_leaves() {
         Value::Null
     );
     assert_eq!(config.runtime.acp.idle_retirement().as_millis(), 60_000);
+
+    // Hand-edited config.json must enforce the exact same 1..=MAX_ACP_IDLE_RETIREMENT_MS bounds on load.
+    assert!(serde_json::from_str::<HolonConfigFile>(
+        r#"{"runtime":{"acp":{"idle_retirement_ms":0}}}"#
+    )
+    .is_err());
+    assert!(serde_json::from_str::<HolonConfigFile>(&format!(
+        r#"{{"runtime":{{"acp":{{"idle_retirement_ms":{}}}}}}}"#,
+        crate::MAX_ACP_IDLE_RETIREMENT_MS + 1
+    ))
+    .is_err());
 
     assert_eq!(
         super::get_config_key(&config, log_leaf).unwrap(),
@@ -376,8 +404,13 @@ impl Key<'_> {
                         Value::String(value) => value.parse::<u64>().ok(),
                         value => value.as_u64(),
                     }
-                    .filter(|value| *value > 0)
-                    .ok_or_else(|| anyhow!("{key} requires a positive integer"))?,
+                    .filter(|value| *value > 0 && *value <= crate::MAX_ACP_IDLE_RETIREMENT_MS)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "{key} requires a positive integer between 1 and {}",
+                            crate::MAX_ACP_IDLE_RETIREMENT_MS
+                        )
+                    })?,
                 );
             }
             Self::ProfileField(name, field) => {

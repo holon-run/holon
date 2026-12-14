@@ -735,6 +735,26 @@ pub struct OtlpExporterConfigFile {
 ///
 /// The profile overrides are declarative: they never carry credentials, and
 /// the harness process still receives only allowlisted environment variables.
+pub const DEFAULT_ACP_IDLE_RETIREMENT_MS: u64 = 60_000;
+pub const MAX_ACP_IDLE_RETIREMENT_MS: u64 = 24 * 60 * 60 * 1_000;
+
+fn deserialize_optional_acp_idle_retirement_ms<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<u64>::deserialize(deserializer)?;
+    if let Some(ms) = value {
+        if ms == 0 || ms > MAX_ACP_IDLE_RETIREMENT_MS {
+            return Err(D::Error::custom(format!(
+                "runtime.acp.idle_retirement_ms must be between 1 and {MAX_ACP_IDLE_RETIREMENT_MS}"
+            )));
+        }
+    }
+    Ok(value)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AcpConfigFile {
     /// Harness profile used when an ACP-driven agent does not name one.
@@ -744,8 +764,13 @@ pub struct AcpConfigFile {
     /// answer before the driver applies its unattended fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interaction_timeout_ms: Option<u64>,
-    /// How long an idle resident ACP harness process is kept alive before retirement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// How long an idle resident ACP harness process is kept alive before retirement
+    /// (`1..=MAX_ACP_IDLE_RETIREMENT_MS`, defaults to 60s).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_acp_idle_retirement_ms"
+    )]
     pub idle_retirement_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, AcpHarnessProfileConfigFile>,
@@ -789,9 +814,13 @@ impl AcpConfigFile {
         std::time::Duration::from_millis(self.interaction_timeout_ms.unwrap_or(120_000))
     }
 
-    /// Effective resident session idle retirement timeout (defaults to 60s).
+    /// Effective resident session idle retirement timeout (defaults to 60s, clamped to `1..=24h`).
     pub fn idle_retirement(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.idle_retirement_ms.unwrap_or(60_000))
+        let ms = match self.idle_retirement_ms {
+            Some(0) | None => DEFAULT_ACP_IDLE_RETIREMENT_MS,
+            Some(ms) => ms.min(MAX_ACP_IDLE_RETIREMENT_MS),
+        };
+        std::time::Duration::from_millis(ms)
     }
 }
 

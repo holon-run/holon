@@ -978,7 +978,7 @@ holon config credentials set --kind bearer_token --stdin team-events
 | --- | --- | --- | --- |
 | `runtime.acp.default_harness_profile` | string | 未设置（`antigravity`） | 当 ACP 驱动的 Agent 未指定 profile 时使用的默认配置 |
 | `runtime.acp.interaction_timeout_ms` | positive_integer | `120000` | `interactive` 模式下等待操作者权限或表单回复的最长时间（毫秒），超时后自动拒绝；不允许设为 `0` |
-| `runtime.acp.idle_retirement_ms` | positive_integer | `60000` | 常驻 ACP 托管进程空闲回收超时时间（毫秒）；不允许设为 `0` |
+| `runtime.acp.idle_retirement_ms` | positive_integer | `60000` | 常驻 ACP 托管进程空闲回收超时时间（毫秒，允许范围 `1`–`86400000`，最高 24 小时）；`0` 及超上限值会被拒绝 |
 | `runtime.acp.profiles.<name>.program` | string | profile 默认值（`antigravity` 为 `agy`） | 托管进程的可执行文件名或绝对路径 |
 | `runtime.acp.profiles.<name>.args` | string_list | `[]` | 放在 profile 默认参数之前的额外命令行参数 |
 | `runtime.acp.profiles.<name>.sandbox` | string | `antigravity` 默认 `"full_access"` | 沙箱模式覆盖项：`read_only`、`workspace_write` 或 `full_access`。`antigravity` 默认不传 `--sandbox`；显式开启 `--sandbox` 仅提供终端沙箱，会阻断 `holon.sock`、本机 loopback 回调与外部网络 |
