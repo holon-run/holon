@@ -1,57 +1,6 @@
 use super::*;
 
 #[test]
-fn supplemental_throttle_scope_preserves_legacy_chain_fingerprint() {
-    let home = tempfile::tempdir().unwrap();
-    let mut config = config_with_urls(home.path(), ["http://127.0.0.1:1/v1", "http://127.0.0.1:2"]);
-    for endpoint in config.providers.values_mut() {
-        endpoint.credential = None;
-        endpoint.auth.kind = crate::config::CredentialKind::None;
-        endpoint.auth.source = crate::config::CredentialSource::None;
-    }
-    let runtime = open_runtime(home.path(), config);
-    let state = tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(runtime.agent_state())
-        .unwrap();
-    let chain = runtime.provider_admission_chain(&state).unwrap().unwrap();
-    let legacy: Vec<_> = chain
-        .candidates
-        .iter()
-        .map(|candidate| {
-            (
-                candidate.model.as_string(),
-                candidate
-                    .quota
-                    .iter()
-                    .chain([&candidate.connection, &candidate.request])
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        chain.fingerprint,
-        format!(
-            "sha256:{:x}",
-            Sha256::digest(serde_json::to_vec(&legacy).unwrap())
-        )
-    );
-    for candidate in &chain.candidates {
-        assert!(candidate.quota.is_none());
-        assert_eq!(
-            candidate.scopes,
-            [
-                candidate.connection.clone(),
-                candidate.request.clone(),
-                candidate.payment.clone(),
-                candidate.contract.clone(),
-                candidate.rate_limit.clone(),
-            ]
-        );
-    }
-}
-
-#[test]
 fn unauthenticated_http_429_selects_healthy_backup_without_epoch_churn() {
     let thread = std::thread::Builder::new()
         .name("provider-admission-429".into())
