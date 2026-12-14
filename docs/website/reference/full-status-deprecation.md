@@ -50,18 +50,18 @@ signals, never payload changes:
 | `identity` | compact `identity` |
 | `agent.status`, `agent.pending`, `agent.current_run_id` | compact `agent.*` — equivalent for running, pending, and idle judgments |
 | `scheduling_posture`, `lifecycle`, `active_task_count` | compact fields |
-| `model` | `GET /agents/{id}/model` (identical object; CLI: `holon agent model`) |
+| `model` | `GET /agents/{id}/model` (identical object; CLI: `holon agent model get`) |
 | active tasks | `GET /agents/{id}/tasks` |
 | work items | `GET /agents/{id}/work-items` |
 | timers | `GET /agents/{id}/timers` |
 | `recent_brief_count`, recent briefs | `GET /agents/{id}/briefs?limit=N` (bounded) |
 | transcript | `GET /agents/{id}/transcript` |
 | `skills` | `GET /agents/{id}/skills` |
-| `active_wait_conditions` | `GET /agents/{id}/state` → `waits` |
+| `active_wait_conditions` | `GET /agents/{id}/state` → `waits` (slim subset: no `waiting_for`, `wake_sources` derivation, or continuation payloads) |
 | `active_external_triggers` | `GET /agents/{id}/state` → `external_triggers` |
-| `active_workspace_occupancy`, `execution` workspace data | `GET /agents/{id}/state` → `workspace` |
-| `active_children` | compact `active_children` |
-| `closure` | compact `closure` |
+| `execution` workspace data | `GET /agents/{id}/state` → `workspace` (slim workspace list) |
+| `active_children` | `GET /agents/{id}/subagents`; CLI: `holon agent list --parent <id>` (compact `active_children` is always empty) |
+| `closure` | compact `closure` (subset: no `work_signal` / `evidence` details) |
 | `provider_cooldown_wait` | compact `agent.provider_cooldown_wait` |
 | queue dispositions behind the summary build | `GET /control/agents/{id}/queue/dispositions` (paginated, control auth) |
 | `recent_operator_notifications` | `GET /notifications/recent` (recipient inbox; control auth) |
@@ -71,6 +71,9 @@ signals, never payload changes:
 
 - `token_usage` — cumulative input/output tokens, model rounds, and last-turn
   usage. No dedicated query exists at deprecation time.
+- `active_workspace_occupancy` — occupancy records (`holder_agent_id`,
+  `access_mode`, `acquired_at`, …) have no dedicated query at deprecation
+  time; the state route's `workspace` block only lists slim workspaces.
 - `loaded_agents_md` — the AGENTS.md provenance view. Inspect the agent's
   workspace files (and `template-provenance.json`) instead.
 - Exact `recent_brief_count` / `recent_event_count` totals — the replacement
@@ -93,5 +96,9 @@ HTTP/CLI compatibility. At removal:
 
 The repository's own production consumers already migrated: the tail command
 and TUI use the compact projection, and the web GUI reads dedicated routes.
-Readiness observers in the test suite poll compact status. The CLI `--detail
-full` path itself remains as the deprecation-window entry point.
+Readiness observers in the test suite and the startup-readiness benchmark
+poll compact status. Remaining in-repo `detail=full` reads are intentional:
+the deprecation-contract tests exercise the full window, and
+`tests/daemon_provider_recovery.rs` asserts the full-only
+`agent.model_override` field. The CLI `--detail full` path itself remains as
+the deprecation-window entry point.

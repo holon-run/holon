@@ -41,18 +41,18 @@ full agent status 读模型已弃用（#5336）。在历史队列规模大的 ag
 | `identity` | compact `identity` |
 | `agent.status`、`agent.pending`、`agent.current_run_id` | compact `agent.*` ——运行、待办、空闲判断等价 |
 | `scheduling_posture`、`lifecycle`、`active_task_count` | compact 同名字段 |
-| `model` | `GET /agents/{id}/model`（与 full 的 model 对象一致；CLI：`holon agent model`） |
+| `model` | `GET /agents/{id}/model`（与 full 的 model 对象一致；CLI：`holon agent model get`） |
 | 活动任务 | `GET /agents/{id}/tasks` |
 | 工作项 | `GET /agents/{id}/work-items` |
 | 定时器 | `GET /agents/{id}/timers` |
 | `recent_brief_count`、最近 brief | `GET /agents/{id}/briefs?limit=N`（有界） |
 | transcript | `GET /agents/{id}/transcript` |
 | `skills` | `GET /agents/{id}/skills` |
-| `active_wait_conditions` | `GET /agents/{id}/state` → `waits` |
+| `active_wait_conditions` | `GET /agents/{id}/state` → `waits`（精简子集：无 `waiting_for`、完整 `wake_sources` 派生与 continuation 载荷） |
 | `active_external_triggers` | `GET /agents/{id}/state` → `external_triggers` |
-| `active_workspace_occupancy`、`execution` 工作区数据 | `GET /agents/{id}/state` → `workspace` |
-| `active_children` | compact `active_children` |
-| `closure` | compact `closure` |
+| `execution` 工作区数据 | `GET /agents/{id}/state` → `workspace`（精简工作区列表） |
+| `active_children` | `GET /agents/{id}/subagents`；CLI：`holon agent list --parent <id>`（compact 的 `active_children` 恒为空） |
+| `closure` | compact `closure`（子集：无 `work_signal` / `evidence` 细节） |
 | `provider_cooldown_wait` | compact `agent.provider_cooldown_wait` |
 | summary 构建背后的队列处置数据 | `GET /control/agents/{id}/queue/dispositions`（分页，control 权限） |
 | `recent_operator_notifications` | `GET /notifications/recent`（收件人 inbox；control 权限） |
@@ -61,6 +61,8 @@ full agent status 读模型已弃用（#5336）。在历史队列规模大的 ag
 ## 尚无专用替代的字段
 
 - `token_usage`——累计输入/输出 token、模型轮次与最近一轮用量。弃用时尚无专用查询。
+- `active_workspace_occupancy`——占用记录（`holder_agent_id`、`access_mode`、`acquired_at` 等）
+  在弃用时点没有专用查询；state 路由的 `workspace` 块只提供精简工作区列表。
 - `loaded_agents_md`——AGENTS.md 来源视图。请改为检查 agent 工作区文件（及
   `template-provenance.json`）。
 - 精确的 `recent_brief_count` / `recent_event_count` 总数——替代列表与分页是有界窗口，不是计数器。
@@ -77,5 +79,7 @@ full agent status 读模型已弃用（#5336）。在历史队列规模大的 ag
 ## 仓内消费方状态
 
 仓库自身的生产消费方已完成迁移：tail 命令与 TUI 使用 compact 投影，web GUI 读取专用路由。
-测试套件中的就绪观察者改为轮询 compact status。CLI 的 `--detail full` 路径本身作为弃用窗口
-入口保留。
+测试套件中的就绪观察者与 startup-readiness 基准均轮询 compact status。仓内仍使用
+`detail=full` 的读取均为有意保留：弃用契约测试需要验证 full 窗口行为，
+`tests/daemon_provider_recovery.rs` 断言 full 独有的 `agent.model_override` 字段。CLI 的
+`--detail full` 路径本身作为弃用窗口入口保留。

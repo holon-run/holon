@@ -63,9 +63,11 @@ fn named_identity(agent_id: &str) -> AgentIdentityRecord {
     )
 }
 
-/// Counts `holon::agent_summary` events, which only the full summary build
-/// emits. Zero events during a default or compact read is deterministic
-/// evidence that no full summary builder ran.
+/// Counts `holon::agent_summary` events. The deprecated full branch logs
+/// them (handler entry/completion), and the loaded summary build emits its
+/// own; a cold `local_agent_summary` read has no direct event. Zero events
+/// during a default or compact read therefore proves the full branch was
+/// never entered, rather than directly tracing every builder invocation.
 #[derive(Clone, Default)]
 struct SummaryEvents(Arc<AtomicU64>);
 

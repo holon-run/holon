@@ -241,7 +241,10 @@ pub async fn status_default(
         agent_id,
         state,
         headers,
-        "/agents/{agent_id}/status",
+        // Attribute default-agent alias reads to the actual route (`/status`)
+        // so deprecation warnings and traces do not misattribute them to the
+        // parametric status path.
+        "/status",
         query.detail,
     )
     .await
@@ -322,12 +325,13 @@ async fn agent_summary(
     );
     // Deprecation signal (#5336): full summaries are unbounded on agents with
     // large history queues. The response contract is unchanged; only the log
-    // makes the deprecated usage visible to operators.
+    // makes the deprecated usage visible to operators. Logged as "requested"
+    // before the read so a failed read still surfaces the deprecated call.
     tracing::warn!(
         target: "holon::http",
         route,
         agent_id = %agent_id,
-        "deprecated detail=full agent summary served; use compact plus dedicated detail queries (#5336)"
+        "deprecated detail=full agent summary requested; use compact plus dedicated detail queries (#5336)"
     );
     let agent = state
         .host

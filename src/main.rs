@@ -7751,8 +7751,8 @@ fn warn_deprecated_agent_detail_full() {
         "warning: `--detail full` is deprecated (#5336) and will be removed in a future \
          breaking release; the full AgentSummary is still returned during the \
          deprecation window. Prefer the default compact output plus dedicated \
-         queries: `holon agent model`, agent state, tasks, work-items, timers, \
-         briefs. Migration notes: docs/website/reference/full-status-deprecation.md"
+         queries: `holon agent model get`, agent state, tasks, work-items, \
+         timers, briefs. Migration notes: docs/website/reference/full-status-deprecation.md"
     );
 }
 

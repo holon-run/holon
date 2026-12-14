@@ -489,10 +489,12 @@ def _wait_post_ready_settle_http(
         all_idle = True
         for agent_id in agent_ids:
             try:
+                # Idle judgment only needs status/pending/current_run_id,
+                # which the default compact read carries (#5336).
                 st, body = fx.http_json(
                     base_url,
                     "GET",
-                    f"/api/agents/{agent_id}/status?detail=full",
+                    f"/api/agents/{agent_id}/status",
                     bearer=True,
                     timeout=5.0,
                 )

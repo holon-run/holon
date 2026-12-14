@@ -37,7 +37,7 @@ Agent 状态**派生**自权威运行时记录，而不是存成单个不透明�
 | **调度姿态** | `AgentSchedulingPosture` — 由队列、WorkItem、任务和等待状态派生 | 调度器 `derive_posture` 投影 |
 | **运行时姿态** | `RuntimePosture` — Awake 或 Sleeping | 轮次结束时的 closure 决策 |
 | **延续** | `ContinuationResolution` — Agent 如何被重新激活 | 轮次开始时的 ingress/dispatch |
-| **面向用户的摘要** | 轻量状态 / `AgentSummary` | `GetAgent` 和默认 HTTP 状态查询 / HTTP `detail=full` |
+| **面向用户的摘要** | 轻量状态 / `AgentSummary` | `GetAgent` 和默认 HTTP 状态查询 / 已弃用的 HTTP `detail=full`（#5336） |
 
 `AgentSummary` 是**展示投影**，不是调度决策的事实来源。调度器必须从队列、
 WorkItem、任务和等待状态派生姿态，而不能读取摘要字段。
@@ -171,7 +171,9 @@ Closure 推导与展示姿态相互独立。它使用调度器投影事实和当
 
 ## 面向用户的投影（`AgentSummary`）
 
-`AgentSummary` 由显式 HTTP `detail=full` 查询返回。HTTP 默认状态查询和 `GetAgent` 返回单个 Agent 的轻量状态。
+`AgentSummary` 由显式 HTTP `detail=full` 查询返回；该查询已弃用（#5336），弃用窗口内契约保持
+不变，参见 [Full status 弃用](../reference/full-status-deprecation.md)。HTTP 默认状态查询和
+`GetAgent` 返回单个 Agent 的轻量状态。
 它包含：
 
 - `identity` — Agent 身份徽标和 profile
