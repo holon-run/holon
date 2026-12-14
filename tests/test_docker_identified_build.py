@@ -146,6 +146,7 @@ class IdentifiedBuildTests(unittest.TestCase):
             dockerfile = (context / "Dockerfile").read_text()
             self.assertNotIn("cargo build", dockerfile)
             self.assertIn("USER holon", dockerfile)
+            self.assertIn("ENV RUST_MIN_STACK=16777216", dockerfile)
             self.assertIn("COPY --from=rust-builder /tmp/holon /usr/local/bin/holon", dockerfile)
 
     def test_documented_script_entrypoint_prepares_the_build_context(self):

@@ -186,6 +186,46 @@ def runtime_test_group(path):
     return None
 
 
+def build_checks(paths):
+    """Keep independent feature checks on their integration surfaces and shared inputs."""
+    shared = not paths or os.environ.get("CI_FORCE_FULL") == "true" or any(
+        PurePosixPath(path).name in {"Cargo.toml", "Cargo.lock", "build.rs", "Makefile",
+                                    "rust-toolchain", "rust-toolchain.toml"}
+        or path.startswith((".cargo/", ".github/workflows/", "scripts/ci_"))
+        for path in paths
+    )
+    onnx = ("crates/decision-core/", "crates/decision-local-onnx/",
+            "crates/holon-runtime/src/runtime/decision_")
+    recovery = ("crates/holon-runtime/src/runtime.rs",
+                "crates/holon-runtime/src/runtime/recovery_acceptance",
+                "crates/holon-runtime/src/runtime/task_result_recovery",
+                "crates/holon-runtime/src/runtime/scheduler_executor",
+                "crates/holon-runtime/src/runtime/task_state_reducer",
+                "crates/holon-runtime/src/runtime_db/task_result_settlement",
+                "scripts/docker-task-result-recovery", "scripts/docker_e2e/task_recovery")
+    return {
+        "strict_targets": shared,
+        "check_onnx": shared or any(path.startswith(onnx) for path in paths),
+        "check_recovery": shared or any(path.startswith(recovery) for path in paths),
+    }
+
+
+def check_diagnostics(lines):
+    """Forward Cargo diagnostics, blocking compiler warnings while leaving Clippy advisory."""
+    failed = False
+    for line in lines:
+        record = json.loads(line)
+        if record["reason"] != "compiler-message":
+            continue
+        message = record["message"]
+        print(message.get("rendered") or message["message"], file=sys.stderr)
+        code = (message.get("code") or {}).get("code", "")
+        if message["level"] == "warning" and not code.startswith("clippy::"):
+            failed = True
+    if failed:
+        sys.exit("Rust compiler warnings in all-target Clippy check")
+
+
 def plan_outputs(paths, manifests, dependency_graph):
     rust_paths = [
         path for path in map(PurePosixPath, paths) if rust_input(path)
@@ -219,6 +259,7 @@ def plan_outputs(paths, manifests, dependency_graph):
     if any(path.startswith("web-gui/") for path in paths):
         tests_only = False
     return {
+        **build_checks(paths),
         "root": root,
         "crates": crates,
         "crate_tests_only": tests_only,
@@ -449,13 +490,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="action", required=True)
     subcommands.add_parser("scheduled")
+    subcommands.add_parser("check-diagnostics")
     plan_parser = subcommands.add_parser("plan")
     plan_parser.add_argument("base")
     run_parser = subcommands.add_parser("run")
     run_parser.add_argument("mode", choices=["check", "test"])
     subcommands.add_parser("run-local", help="test all independent crates or filter with CRATES")
     args = parser.parse_args()
-    if args.action == "scheduled":
+    if args.action == "check-diagnostics":
+        check_diagnostics(sys.stdin)
+    elif args.action == "scheduled":
         scheduled()
     elif args.action == "plan":
         plan(args.base)

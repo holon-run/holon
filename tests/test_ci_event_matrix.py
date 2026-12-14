@@ -121,9 +121,6 @@ class CiEventMatrixTests(unittest.TestCase):
         self.assertTrue({"e2e-scheduler", "task-result-controlled-required"} <= opt_in)
         for job, step_name in (
             ("rust-build", "Build application binaries"),
-            ("rust-build", "Check complete test crate with warnings denied"),
-            ("rust-build", "Check with local-onnx feature"),
-            ("rust-build", "Check controlled recovery acceptance feature"),
             ("rust-lint", "Clippy"),
         ):
             expression = field(steps(job)[step_name], "if", 8)
@@ -170,6 +167,52 @@ class CiEventMatrixTests(unittest.TestCase):
                          "make conversation-sdk-ci")
         self.assertIn("holon-web-retrieval/Cargo.toml -- --check",
                       command(steps("rust-lint")["Check independent crate formatting"]))
+
+    def test_shared_and_feature_checks_have_independent_pr_gates(self):
+        for name, flag in (
+            ("Check complete test crate with warnings denied", "strict_targets"),
+            ("Check with local-onnx feature", "check_onnx"),
+            ("Check controlled recovery acceptance feature", "check_recovery"),
+        ):
+            expression = field(steps("rust-build")[name], "if", 8)
+            root = {"rust", "root_rust"}
+            with self.subTest(name=name):
+                self.assertFalse(condition(expression, "pull_request", root))
+                self.assertTrue(condition(expression, "pull_request", root | {flag}))
+                self.assertFalse(condition(expression, "push", root | {flag}))
+                self.assertTrue(condition(expression, "schedule"))
+                self.assertTrue(condition(expression, "workflow_dispatch"))
+                self.assertEqual(condition(expression, "pull_request", root, {"recovery-acceptance"}),
+                                 flag == "check_recovery")
+
+    def test_all_target_lint_propagates_cargo_and_compiler_failures(self):
+        script = command(steps("rust-lint")["Clippy"])
+        with tempfile.TemporaryDirectory() as directory:
+            cargo = Path(directory, "cargo")
+            cargo.write_text("""#!/bin/bash
+echo "$@" >> "$LOG"
+echo "$DIAGNOSTIC"
+exit "$STATUS"
+""")
+            cargo.chmod(0o755)
+            for status, code, success in ((0, "clippy::too_many_arguments", True),
+                                          (0, "unused_imports", False), (1, "clippy::style", False)):
+                log = Path(directory, "log")
+                log.write_text("")
+                diagnostic = {"reason": "compiler-message", "message": {
+                    "level": "warning", "code": {"code": code}, "rendered": "example lint"}}
+                result = self.run_shell(script, ROOT, {
+                    "PATH": f"{directory}:{os.environ['PATH']}", "LOG": str(log),
+                    "STATUS": str(status), "DIAGNOSTIC": json.dumps(diagnostic),
+                    "CI_CLI_ONLY": "false",
+                })
+                self.assertIn("example lint", result.stderr)
+                self.assertEqual(result.returncode == 0, success)
+                if success:
+                    commands = log.read_text().splitlines()
+                    self.assertEqual(len(commands), 2)
+                    self.assertTrue(all("--all-targets" in call for call in commands))
+                    self.assertIn(RUNTIME_MANIFEST, commands[1])
 
     def test_focused_rust_checks_keep_their_event_gates(self):
         cli = {"rust", "root_rust", "cli_only"}
@@ -387,6 +430,14 @@ class CiEventMatrixTests(unittest.TestCase):
         runner = field(JOBS["rust-build"], "runs-on", 4)
         self.assertEqual(runner, "ubuntu-22.04")
         self.assertIn(runner, field(steps("rust-build")["Restore Rust build cache"], "key", 10))
+
+    def test_dev_supervision_probe_does_not_request_full_matrix_reports(self):
+        probe = command(steps("rust-build")["Verify PR image child supervision"])
+        self.assertIn("--case scheduler-spawn-agent-supervision", probe)
+        self.assertNotIn("--scheduler-matrix", probe)
+        full = command(steps("scheduler-e2e-required")["Run deterministic scheduler E2E"])
+        self.assertIn("--scheduler-matrix", full)
+        self.assertNotIn("--case ", full)
 
     def test_scheduler_uses_one_same_run_image(self):
         build = steps("rust-build")

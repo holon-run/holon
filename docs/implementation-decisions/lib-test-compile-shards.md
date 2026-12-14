@@ -55,8 +55,10 @@ uses the complete application test targets. CI logs its elapsed time and peak RS
 
 The two library test jobs own all five groups. Root PR builds link the
 application binaries and let test jobs link their own test targets.
-PRs with the full root scope also check the explicit `all` selector with
-`cargo check --locked --all-targets` in both crates under `-D warnings`.
+For root PRs outside the CLI-only scope, Clippy checks all targets in both
+packages with the explicit `all` selector. Rust compiler warnings fail the job.
+Clippy suggestions stay advisory. Shared build inputs, explicit Full, daily and
+manual runs also invoke `cargo check --locked --all-targets` under `-D warnings`.
 Main pushes type-check application binaries. Daily and manual sweeps keep
 the staged all-target build with `lib-a` covering group `c`. Intermediate Rust
 sweeps execute the test matrix and concurrent tests only.
