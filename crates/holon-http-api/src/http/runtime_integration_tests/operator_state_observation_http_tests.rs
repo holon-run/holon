@@ -222,3 +222,160 @@ async fn state_http_observes_unknown_original_commit_outcome_without_resolving_i
     host.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_http_keeps_parent_200_across_delete_agent_and_background_cleanup() -> Result<()> {
+    let (_home, host, parent) = crate::runtime::http_test_support::host_backed_test_runtime().await;
+    parent.wait_for_bootstrap().await?;
+    parent.await_initial_resources().await;
+    let run_loop = parent.pause_run_loop_for_monitor_test().await;
+    let refresh = parent.hold_resource_refresh_for_test().await?;
+    let app = crate::http::router(crate::http::AppState::for_unix(host.clone()));
+    let parent_id = parent.instance_agent_id().to_string();
+
+    let assert_parent_http_200 =
+        |stage: &str, (status, body): &(StatusCode, Value), expected_obs: &Value| {
+            assert_eq!(*status, StatusCode::OK, "{stage}: {body}");
+            assert_eq!(body["observation"], *expected_obs, "{stage}: {body}");
+        };
+
+    let (status, initial_body) = state_response(&app, &parent_id).await?;
+    assert_eq!(status, StatusCode::OK, "{initial_body}");
+    let expected_obs = initial_body["observation"].clone();
+    assert_eq!(expected_obs["status"], "current");
+
+    // 1. Single loaded child deletion with admission paused before SQL ACK and before reconcile.
+    let child = fixture::seed_supervised_ephemeral_child(&host, &parent_id, "http-del-child-0")?;
+    let loaded_child = host.get_or_create_agent(&child.agent_id).await?;
+    loaded_child.wait_for_bootstrap().await?;
+    loaded_child.await_initial_resources().await;
+    let child_loop = loaded_child.pause_run_loop_for_monitor_test().await;
+    assert_eq!(
+        state_response(&app, &child.agent_id).await?.0,
+        StatusCode::OK
+    );
+
+    let hook = crate::host::ParentDeletionAdmissionHook::pause_before_sql_and_after_ack();
+    host.install_parent_deletion_admission_hook_for_test(hook.clone());
+    let delete_parent = parent.clone();
+    let delete_child_id = child.agent_id.clone();
+    let delete_incarnation = child.incarnation;
+    let delete_task = tokio::spawn(async move {
+        fixture::execute_delete_agent_tool(&delete_parent, &delete_child_id, delete_incarnation)
+            .await
+    });
+
+    // In-admission (before SQL commit): parent HTTP 200; loaded child HTTP 503.
+    tokio::time::timeout(Duration::from_secs(5), hook.wait_before_sql()).await?;
+    assert_parent_http_200(
+        "in_admission_before_sql",
+        &state_response(&app, &parent_id).await?,
+        &expected_obs,
+    );
+    assert_reconciliation_pending(&state_response(&app, &child.agent_id).await?);
+    hook.release_before_sql();
+
+    // Post-ACK (before reconcile): parent HTTP 200; loaded child HTTP 503.
+    tokio::time::timeout(Duration::from_secs(5), hook.wait_after_ack()).await?;
+    assert_parent_http_200(
+        "post_ack_before_reconcile",
+        &state_response(&app, &parent_id).await?,
+        &expected_obs,
+    );
+    assert_reconciliation_pending(&state_response(&app, &child.agent_id).await?);
+    hook.release_after_ack();
+
+    // Post-reconcile (before background deletion): parent HTTP 200.
+    assert!(delete_task.await??);
+    assert_parent_http_200(
+        "post_reconcile_single",
+        &state_response(&app, &parent_id).await?,
+        &expected_obs,
+    );
+    drop(child_loop);
+
+    // 2. Consecutive batch DeleteAgent calls + background deletion + task gaps + completion.
+    let mut all_child_ids = vec![child.agent_id];
+    for idx in 1..4 {
+        let next = fixture::seed_supervised_ephemeral_child(
+            &host,
+            &parent_id,
+            &format!("http-del-child-{idx}"),
+        )?;
+        assert!(
+            fixture::execute_delete_agent_tool(&parent, &next.agent_id, next.incarnation).await?
+        );
+        assert_parent_http_200(
+            &format!("after_batch_admit_{idx}"),
+            &state_response(&app, &parent_id).await?,
+            &expected_obs,
+        );
+        all_child_ids.push(next.agent_id);
+    }
+
+    for (idx, child_id) in all_child_ids.iter().enumerate() {
+        let job_host = host.clone();
+        let job_child_id = child_id.clone();
+        let job_task = tokio::spawn(async move {
+            fixture::execute_deletion_job_for_agent(&job_host, &job_child_id).await
+        });
+        assert_parent_http_200(
+            &format!("during_bg_job_{idx}"),
+            &state_response(&app, &parent_id).await?,
+            &expected_obs,
+        );
+        job_task.await??;
+        assert_parent_http_200(
+            &format!("after_bg_job_gap_{idx}"),
+            &state_response(&app, &parent_id).await?,
+            &expected_obs,
+        );
+    }
+
+    assert_parent_http_200(
+        "after_all_bg_jobs_complete",
+        &state_response(&app, &parent_id).await?,
+        &expected_obs,
+    );
+
+    // 3. Genuine parent identity change (rename) still returns 503 while pending,
+    //    recovers to 200 on rollback / unknown-rollback reconciliation, and leaves
+    //    first read immediately 200 with updated identity after rename_agent.
+    let before_identity = host.agent_identity_record(&parent_id)?.unwrap();
+    let parent_owner = fixture::mutation_owner(&parent).clone();
+    {
+        let mut reservation = parent_owner.reserve().await?;
+        reservation.begin_identity_rename(
+            crate::ids::audit_event_id(),
+            std::sync::Arc::new(before_identity.clone()),
+        )?;
+        assert_reconciliation_pending(&state_response(&app, &parent_id).await?);
+    }
+    // Dropped without commit (unknown rename outcome): remains 503 until reconciled.
+    assert_reconciliation_pending(&state_response(&app, &parent_id).await?);
+    let reservations = fixture::reserve_mutation_scopes(
+        &host,
+        &[(parent_id.clone(), fixture::identity_incarnation(&parent))],
+    )
+    .await?;
+    drop(reservations);
+    assert_parent_http_200(
+        "after_unknown_rename_rollback_reconcile",
+        &state_response(&app, &parent_id).await?,
+        &expected_obs,
+    );
+
+    host.rename_agent(&parent_id, "HTTP Renamed Parent", "operator", None)
+        .await?;
+    let (status, renamed_body) = state_response(&app, &parent_id).await?;
+    assert_eq!(status, StatusCode::OK, "{renamed_body}");
+    assert_eq!(renamed_body["observation"]["status"], "current");
+    assert_eq!(
+        renamed_body["agent"]["identity"]["name"],
+        "HTTP Renamed Parent"
+    );
+
+    drop((refresh, run_loop));
+    host.shutdown().await?;
+    Ok(())
+}

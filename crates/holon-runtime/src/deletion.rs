@@ -134,8 +134,36 @@ impl RuntimeHost {
         scopes: Vec<String>,
         persist: impl FnOnce(&RuntimeHost) -> Result<(T, AgentIdentityRecord)> + Send + 'static,
     ) -> Result<T> {
-        self.commit_deletion_metadata(agent_id, expected_incarnation, scopes, false, persist)
-            .await
+        self.commit_deletion_metadata(
+            agent_id,
+            expected_incarnation,
+            scopes,
+            Vec::new(),
+            false,
+            persist,
+        )
+        .await
+    }
+
+    /// Reserve `validation_scopes` alongside `agent_id` in sorted order for
+    /// serialization and transaction validation, while admitting only `agent_id`
+    /// into the metadata identity-change ACK group.
+    async fn commit_deletion_identity_metadata_with_validation_scopes<T: Send + 'static>(
+        &self,
+        agent_id: String,
+        expected_incarnation: Option<u64>,
+        validation_scopes: Vec<String>,
+        persist: impl FnOnce(&RuntimeHost) -> Result<(T, AgentIdentityRecord)> + Send + 'static,
+    ) -> Result<T> {
+        self.commit_deletion_metadata(
+            agent_id,
+            expected_incarnation,
+            Vec::new(),
+            validation_scopes,
+            false,
+            persist,
+        )
+        .await
     }
 
     async fn commit_deletion_metadata<T: Send + 'static>(
@@ -143,29 +171,41 @@ impl RuntimeHost {
         agent_id: String,
         expected_incarnation: Option<u64>,
         mut scopes: Vec<String>,
+        validation_scopes: Vec<String>,
         require_unloaded: bool,
         persist: impl FnOnce(&RuntimeHost) -> Result<(T, AgentIdentityRecord)> + Send + 'static,
     ) -> Result<T> {
+        let mut all_scopes = scopes.clone();
+        all_scopes.extend(validation_scopes);
+        all_scopes.push(agent_id.clone());
+        all_scopes.sort();
+        all_scopes.dedup();
         scopes.push(agent_id.clone());
         scopes.sort();
         scopes.dedup();
+        let target_only_ack = scopes.len() == 1 && all_scopes.len() > 1;
         let host = self.clone();
         self.run_owned_external_mutation(async move {
             let bootstrap_lock = host.agent_bootstrap_lock(&agent_id);
             let _bootstrap = bootstrap_lock.lock().await;
             let mut reservations = host
-                .reserve_agent_mutations(&scopes)
+                .reserve_agent_mutations(&all_scopes)
                 .await
                 .map_err(deletion_reconciliation_error)?;
             let _home_guard = host.inner.agent_home_cleanup_lock.lock().await;
-            let mut facts = host.external_identity_facts(&reservations)?;
             let target = reservations
                 .iter()
                 .position(|reservation| reservation.agent_id() == agent_id)
                 .context("deletion target owner is missing")?;
+            let (ack_reservations, target_in_ack) = if target_only_ack {
+                (&mut reservations[target..target + 1], 0)
+            } else {
+                (&mut reservations[..], target)
+            };
+            let mut facts = host.external_identity_facts(ack_reservations)?;
             if let Some(expected_incarnation) = expected_incarnation {
                 anyhow::ensure!(
-                    facts[target]
+                    facts[target_in_ack]
                         .identity
                         .as_ref()
                         .is_some_and(|identity| { identity.incarnation == expected_incarnation }),
@@ -184,9 +224,9 @@ impl RuntimeHost {
             // those views. A rejected SQL attempt retains the original root.
             let mut committed_value = None;
             let result = host
-                .commit_external_metadata(&mut reservations, crate::ids::audit_event_id(), || {
+                .commit_external_metadata(ack_reservations, crate::ids::audit_event_id(), || {
                     let (value, identity) = persist(&host)?;
-                    facts[target].identity = Some(Arc::new(identity));
+                    facts[target_in_ack].identity = Some(Arc::new(identity));
                     committed_value = Some(value);
                     Ok(((), facts))
                 })
@@ -196,7 +236,7 @@ impl RuntimeHost {
                 Err(error) if committed_value.is_some() => {
                     // Install the exact ACK in this scope; never repeat the phase SQL.
                     if host
-                        .reconcile_external_mutations(&mut reservations)
+                        .reconcile_external_mutations(ack_reservations)
                         .await
                         .is_ok()
                     {
@@ -730,7 +770,7 @@ impl RuntimeHost {
                     let target = identity.clone();
                     let parent_agent_id = supervision.supervisor_agent_id.clone();
                     let command_task_id = task_id.to_string();
-                    match self.commit_deletion_identity_metadata(
+                    match self.commit_deletion_identity_metadata_with_validation_scopes(
                         target.agent_id.clone(),
                         Some(target.incarnation),
                         vec![parent_agent_id.clone()],
@@ -2121,7 +2161,7 @@ impl RuntimeHost {
             let child_id = child.agent_id.clone();
             let requested_by = parent_job.requested_by.clone();
             let (_, child_job, _) = self
-                .commit_deletion_identity_metadata(
+                .commit_deletion_identity_metadata_with_validation_scopes(
                     child_id.clone(),
                     Some(child.incarnation),
                     vec![parent_agent_id.to_string()],

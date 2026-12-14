@@ -373,3 +373,66 @@ pub async fn reserve_mutation_scopes(
 ) -> Result<Vec<super::mutation_owner::MutationReservation>> {
     host.reserve_mutation_scopes(scopes).await
 }
+
+#[cfg(feature = "http-test-support")]
+pub fn seed_supervised_ephemeral_child(
+    host: &RuntimeHost,
+    parent_id: &str,
+    child_id: &str,
+) -> Result<crate::types::AgentIdentityRecord> {
+    use crate::types::{
+        AgentIdentityRecord, AgentKind, AgentOwnership, AgentProfilePreset, AgentState,
+        AgentStatus, AgentVisibility,
+    };
+
+    let task_id = format!("task-{child_id}");
+    let child = AgentIdentityRecord::new(
+        child_id,
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some(parent_id.to_owned()),
+        Some(task_id.clone()),
+    );
+    let relations = crate::runtime_db::agent_relations::supervised_creation_records(
+        &child, parent_id, &task_id, None,
+    );
+    host.runtime_db()
+        .agent_identities()
+        .create_with_relations(&child, &relations)?;
+    host.cache_agent_identity(&child)?;
+    let mut state = AgentState::new(child_id.to_owned());
+    state.status = AgentStatus::AwakeIdle;
+    host.runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&state)?;
+    Ok(child)
+}
+
+#[cfg(feature = "http-test-support")]
+pub async fn execute_delete_agent_tool(
+    parent: &RuntimeHandle,
+    child_id: &str,
+    incarnation: u64,
+) -> Result<bool> {
+    let outcome = crate::tool::tools::delete_agent::execute(
+        parent,
+        &serde_json::json!({
+            "agent_id": child_id,
+            "incarnation": incarnation,
+        }),
+    )
+    .await?;
+    Ok(!outcome.is_error())
+}
+
+#[cfg(feature = "http-test-support")]
+pub async fn execute_deletion_job_for_agent(host: &RuntimeHost, agent_id: &str) -> Result<()> {
+    let job = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(agent_id)?
+        .ok_or_else(|| anyhow::anyhow!("missing deletion job for {agent_id}"))?;
+    host.execute_deletion_job(job).await
+}
