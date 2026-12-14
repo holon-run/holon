@@ -232,8 +232,61 @@ pub async fn invoke_agent_receipt_projects_child_supervision_boundary() -> Resul
     Ok(())
 }
 
+struct HeldChildProvider {
+    recording: RecordingPromptProvider,
+    first: std::sync::atomic::AtomicBool,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl HeldChildProvider {
+    fn new(replies: &[&str]) -> Self {
+        Self {
+            recording: RecordingPromptProvider::new(replies),
+            first: std::sync::atomic::AtomicBool::new(true),
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }
+    }
+
+    async fn wait_for_first_turn_started(&self, timeout: Duration) -> Result<()> {
+        tokio::time::timeout(timeout, self.started.notified())
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out waiting for held child turn to start"))
+    }
+
+    fn release_first_turn(&self) {
+        self.release.notify_one();
+    }
+}
+
+#[async_trait]
+impl AgentProvider for HeldChildProvider {
+    async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
+        let first = self.first.swap(false, std::sync::atomic::Ordering::AcqRel);
+        let response = self.recording.complete_turn(request).await?;
+        if first {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+        Ok(response)
+    }
+}
+
+struct ReleaseFirstTurnGuard(Arc<HeldChildProvider>);
+
+impl Drop for ReleaseFirstTurnGuard {
+    fn drop(&mut self) {
+        self.0.release_first_turn();
+    }
+}
+
 pub async fn subagent_task_updates_parent_state_and_child_summary_during_lifecycle() -> Result<()> {
-    let host = RuntimeHost::new_with_provider(test_config(), Arc::new(DelegatedBoundaryProvider))?;
+    let provider = Arc::new(HeldChildProvider::new(&[
+        "slow child result",
+        "parent handled child result",
+    ]));
+    let host = RuntimeHost::new_with_provider(test_config(), provider.clone())?;
     let runtime = host.default_runtime().await?;
 
     let task = runtime
@@ -244,6 +297,7 @@ pub async fn subagent_task_updates_parent_state_and_child_summary_during_lifecyc
             holon::types::ChildAgentWorkspaceMode::Inherit,
         )
         .await?;
+    let release_guard = ReleaseFirstTurnGuard(provider.clone());
 
     let state = runtime.agent_state().await?;
     assert_ne!(state.status, AgentStatus::AwaitingTask);
@@ -254,30 +308,47 @@ pub async fn subagent_task_updates_parent_state_and_child_summary_during_lifecyc
         .any(|record| record.id == task.id
             && record.wait_policy() == holon::types::TaskWaitPolicy::Background));
 
-    let mut saw_child_summary = false;
-    for _ in 0..20 {
-        let summary = ready_agent_summary(&runtime).await?;
-        if let Some(child) = summary.active_children.iter().find(|child| {
-            child.identity.delegated_from_task_id.as_deref() == Some(task.id.as_str())
-        }) {
-            if matches!(child.observability.phase, ChildAgentPhase::Running) {
-                saw_child_summary = true;
-                assert_eq!(child.identity.kind, AgentKind::Child);
-                assert_eq!(child.identity.parent_agent_id.as_deref(), Some("default"));
-                assert_eq!(
-                    child.identity.delegated_from_task_id.as_deref(),
-                    Some(task.id.as_str())
-                );
-                assert!(child.observability.last_result_brief.is_none());
-                break;
-            }
-        }
-        sleep(Duration::from_millis(50)).await;
+    if let Err(error) = provider
+        .wait_for_first_turn_started(Duration::from_secs(10))
+        .await
+    {
+        return Err(error.context(format!(
+            "child did not reach provider; data_dir={:?}; task={:?}; parent={:?}",
+            runtime.storage().data_dir(),
+            runtime.task_status_snapshot(&task.id).await,
+            runtime.agent_summary().await,
+        )));
     }
-    assert!(
-        saw_child_summary,
-        "expected child agent summary while delegated task runs"
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let running_child = loop {
+        let summary = ready_agent_summary(&runtime).await?;
+        if let Some(child) = summary
+            .active_children
+            .iter()
+            .find(|child| {
+                child.identity.delegated_from_task_id.as_deref() == Some(task.id.as_str())
+                    && matches!(child.observability.phase, ChildAgentPhase::Running)
+            })
+            .cloned()
+        {
+            break Some(child);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break None;
+        }
+        sleep(Duration::from_millis(20)).await;
+    };
+    let child = running_child.expect("expected child agent summary while delegated task runs");
+    assert_eq!(child.identity.kind, AgentKind::Child);
+    assert_eq!(child.identity.parent_agent_id.as_deref(), Some("default"));
+    assert_eq!(
+        child.identity.delegated_from_task_id.as_deref(),
+        Some(task.id.as_str())
     );
+    assert!(child.observability.last_result_brief.is_none());
+
+    drop(release_guard);
 
     eventually_for(Duration::from_secs(30), || {
         let tasks = runtime.storage().latest_task_records()?;
@@ -302,30 +373,7 @@ pub async fn subagent_task_updates_parent_state_and_child_summary_during_lifecyc
 }
 
 pub async fn parent_continues_processing_while_private_child_runs() -> Result<()> {
-    struct HeldChildProvider {
-        recording: RecordingPromptProvider,
-        first: std::sync::atomic::AtomicBool,
-        release: tokio::sync::Notify,
-    }
-    #[async_trait]
-    impl AgentProvider for HeldChildProvider {
-        async fn complete_turn(
-            &self,
-            request: ProviderTurnRequest,
-        ) -> Result<ProviderTurnResponse> {
-            let first = self.first.swap(false, std::sync::atomic::Ordering::AcqRel);
-            let response = self.recording.complete_turn(request).await?;
-            if first {
-                self.release.notified().await;
-            }
-            Ok(response)
-        }
-    }
-    let provider = Arc::new(HeldChildProvider {
-        recording: RecordingPromptProvider::new(&["child result", "parent handled"]),
-        first: std::sync::atomic::AtomicBool::new(true),
-        release: tokio::sync::Notify::new(),
-    });
+    let provider = Arc::new(HeldChildProvider::new(&["child result", "parent handled"]));
     let host = RuntimeHost::new_with_provider(test_config(), provider.clone())?;
     let runtime = host.default_runtime().await?;
 
