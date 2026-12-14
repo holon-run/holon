@@ -127,12 +127,18 @@ scope (agent, workspace, or user), and source.
 
 #### Disable a skill for an agent
 
-`holon skills disable <name> [--agent <id>]` removes agent-level enablement.
+`holon skills disable <name> [--agent <id>]` uninstalls a skill installed locally in the target agent's skills directory.
+
+Workspace-discovered skills and shared user-library (`user_global`) skills are not managed by `disable`:
+
+- If `<name>` is not installed in the target agent's local skills directory but is effectively discovered from `workspace` or `user_global`, the command exits non-zero and the HTTP endpoint returns `409 Conflict` with error code `skill_not_agent_installed`, identifying the actual source and leaving files unchanged. Inspect active sources with `holon skills list [--agent <id>]`. For workspace skills no longer needed by the project, ask a project maintainer to remove them; for shared user-library skills, use `holon skills remove <name>`. To restrict usage for only one agent without changing shared files, document that constraint in that agent's `AGENTS.md` (note: this does not revoke service access).
+- If `<name>` has neither a local installation nor an effective discovery source, the endpoint returns `404 Not Found` (`skill_not_found`); invalid names return `400 Bad Request` (`invalid_skill_name`); duplicate installations across distinct local roots under AgentHome return `409 Conflict` (`ambiguous_skill_installation`) without deleting either copy.
+- If a unique local installation is removed and another source (such as `workspace` or `user_global`) still provides `<name>`, the response sets `still_effective: true` and reports the remaining effective source instead of claiming the name is completely disabled.
 
 > **Compatibility aliases:** `holon skills install` and
-> `holon skills uninstall` are still accepted but map to the new
-> add/enable and remove/disable model. Prefer the new commands for
-> clarity.
+> `holon skills uninstall` are still accepted (`uninstall` follows the same
+> agent-local semantics and error contract as `disable`). Prefer the new
+> commands for clarity.
 
 ### Skill `uses` shorthand
 
@@ -170,7 +176,7 @@ internally. It also accepts `owner/repo/path#ref` as a compatible input.
 | Library | `holon skills reconcile [name]` | Reconcile with lock file |
 | Agent | `holon skills list [--agent]` | List enabled skills |
 | Agent | `holon skills enable <name>` | Enable for an agent |
-| Agent | `holon skills disable <name>` | Disable for an agent |
+| Agent | `holon skills disable <name>` | Uninstall an agent-local skill installation |
 
 > **Note:** The `--builtin` flag and `kind = "builtin"` in template manifests
 > have been removed in v0.26.0. Official Holon skills are referenced the same
@@ -199,7 +205,7 @@ The HTTP control plane separates library and agent operations:
 |--------|------|---------|
 | `GET` | `/agents/:agent_id/skills` | List agent skills |
 | `POST` | `/control/agents/:agent_id/skills/enable` | Enable for agent |
-| `POST` | `/control/agents/:agent_id/skills/disable` | Disable for agent |
+| `POST` | `/control/agents/:agent_id/skills/disable` | Uninstall agent-local skill installation |
 
 > **Deprecated:** `POST /api/control/agents/:agent_id/skills/install` and
 > `POST /api/control/agents/:agent_id/skills/uninstall` remain for

@@ -37310,7 +37310,7 @@
     },
     "/api/control/agents/{agent_id}/skills/disable": {
       "post": {
-        "description": "Disable a skill for an agent.",
+        "description": "Uninstall an agent-local skill installation for an agent. Does not manage workspace or shared user-library skills (returns 409 skill_not_agent_installed when only provided by those sources) and reports any remaining effective source after removal.",
         "operationId": "disableSkill",
         "parameters": [
           {
@@ -37514,7 +37514,7 @@
     },
     "/api/control/agents/{agent_id}/skills/uninstall": {
       "post": {
-        "description": "Compatibility alias for disabling an agent skill.",
+        "description": "Compatibility alias for /skills/disable (uninstalls an agent-local skill installation with the same error and remaining-source contract).",
         "operationId": "uninstallSkill",
         "parameters": [
           {

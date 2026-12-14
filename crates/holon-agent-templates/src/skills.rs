@@ -1571,13 +1571,18 @@ fn is_repo_root_skill_path(path: &str) -> bool {
 }
 
 /// Validate that a skill name is a single path component with no traversal.
-fn validate_skill_name(name: &str) -> Result<()> {
-    if name.is_empty()
+fn is_valid_skill_name(name: &str) -> bool {
+    !(name.is_empty()
         || name.contains(std::path::is_separator)
+        || name.contains('\\')
+        || name.contains('\0')
         || name == "."
         || name == ".."
-        || name.contains("..")
-    {
+        || name.contains(".."))
+}
+
+fn validate_skill_name(name: &str) -> Result<()> {
+    if !is_valid_skill_name(name) {
         bail!(
             "invalid skill name '{}': must be a single path component without traversal",
             name
@@ -1938,42 +1943,522 @@ fn read_install_metadata(
     serde_json::from_slice(&content).ok()
 }
 
-pub fn uninstall_skill(agent_home: &Path, name: &str) -> Result<()> {
-    validate_skill_name(name)?;
-    let mut matches = Vec::new();
-    for skills_root in existing_skill_roots(Some(agent_home), &SKILL_ROOT_SUFFIXES) {
-        let destination = skills_root.join(name);
-        if let Ok(meta) = fs::symlink_metadata(&destination) {
-            matches.push((destination, meta));
-        }
-    }
-    let [(destination, meta)] = matches.as_slice() else {
-        if matches.is_empty() {
-            bail!(
-                "skill '{}' is not installed in agent skills directory",
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveSkillSource {
+    pub scope: SkillScope,
+    pub skill_id: String,
+    pub name: String,
+    pub skill_dir: String,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSkillUninstallOutcome {
+    pub removed_path: PathBuf,
+    pub remaining_effective_source: Option<EffectiveSkillSource>,
+    pub remaining_sources: Vec<EffectiveSkillSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillUninstallError {
+    InvalidName {
+        name: String,
+    },
+    NotFound {
+        name: String,
+    },
+    NotAgentInstalled {
+        name: String,
+        effective_source: EffectiveSkillSource,
+        sources: Vec<EffectiveSkillSource>,
+    },
+    AmbiguousLocalRoots {
+        name: String,
+        destinations: Vec<PathBuf>,
+    },
+    InvalidLocalInstallation {
+        name: String,
+        destination: PathBuf,
+    },
+}
+
+impl std::fmt::Display for SkillUninstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidName { name } => write!(
+                f,
+                "invalid skill name '{}': must be a single path component without traversal",
                 name
-            );
+            ),
+            Self::NotFound { name } => write!(
+                f,
+                "skill '{}' is not installed in agent skills directory and has no effective discovery source",
+                name
+            ),
+            Self::NotAgentInstalled {
+                name,
+                effective_source,
+                ..
+            } => write!(
+                f,
+                "skill '{}' is not installed in agent skills directory; it is provided by {} ({})",
+                name,
+                skill_scope_label(effective_source.scope),
+                effective_source.path.display()
+            ),
+            Self::AmbiguousLocalRoots { name, destinations } => write!(
+                f,
+                "skill '{}' is installed in multiple agent skill roots: {}; remove the duplicate directories manually",
+                name,
+                destinations
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::InvalidLocalInstallation { name, destination } => write!(
+                f,
+                "directory '{}' for skill '{}' does not appear to be a skill installation (missing {})",
+                destination.display(),
+                name,
+                SKILL_ENTRYPOINT
+            ),
         }
-        bail!(
-            "skill '{}' is installed in multiple agent skill roots: {}; remove the duplicate directories manually",
-            name,
-            matches
-                .iter()
-                .map(|(path, _)| path.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    };
-    // Verify this looks like a skill installation by checking for SKILL_ENTRYPOINT.
-    if !destination.join(SKILL_ENTRYPOINT).exists() && !meta.is_symlink() {
-        bail!(
-            "directory '{}' does not appear to be a skill installation (missing {})",
-            destination.display(),
-            SKILL_ENTRYPOINT
-        );
     }
-    crate::templates::remove_materialized_skill_destination(&destination)?;
+}
+
+impl std::error::Error for SkillUninstallError {}
+
+fn skill_scope_label(scope: SkillScope) -> &'static str {
+    match scope {
+        SkillScope::Workspace => "workspace",
+        SkillScope::Agent => "agent",
+        SkillScope::UserGlobal => "user",
+    }
+}
+
+fn is_absent_path_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+fn read_to_string_strict(
+    io: Option<&'static dyn PackageIo>,
+    path: &Path,
+) -> std::io::Result<String> {
+    match io {
+        Some(io) => io.read_to_string(path),
+        None => fs::read_to_string(path),
+    }
+}
+
+fn read_dir_entries_strict(
+    io: Option<&'static dyn PackageIo>,
+    root: &Path,
+) -> std::io::Result<Vec<fs::DirEntry>> {
+    match io {
+        Some(io) => crate::read_dir(io, root, |read_dir| {
+            read_dir.collect::<std::io::Result<Vec<_>>>()
+        })?,
+        None => fs::read_dir(root)?.collect::<std::io::Result<Vec<_>>>(),
+    }
+}
+
+fn probe_existing_skill_roots_strict(
+    base: &Path,
+    suffixes: &[&str],
+) -> std::io::Result<Vec<(PathBuf, PathBuf)>> {
+    let mut seen = BTreeSet::new();
+    let mut roots = Vec::new();
+    for suffix in suffixes {
+        let candidate = base.join(suffix);
+        let meta = match fs::metadata(&candidate) {
+            Ok(meta) => meta,
+            Err(error) if is_absent_path_error(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let identity = fs::canonicalize(&candidate)?;
+        if seen.insert(identity.clone()) {
+            roots.push((candidate, identity));
+        }
+    }
+    Ok(roots)
+}
+
+fn same_directory_strict(left: &Path, right: &Path) -> std::io::Result<bool> {
+    if left == right {
+        return Ok(true);
+    }
+    let left_canonical = match fs::canonicalize(left) {
+        Ok(path) => path,
+        Err(error) if is_absent_path_error(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let right_canonical = match fs::canonicalize(right) {
+        Ok(path) => path,
+        Err(error) if is_absent_path_error(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(left_canonical == right_canonical)
+}
+
+fn probe_workspace_effective_roots_strict(
+    workspace_anchor: &Path,
+    agent_home: &Path,
+) -> std::io::Result<Vec<(SkillRootRegistration, PathBuf)>> {
+    let mut identities = BTreeMap::<PathBuf, usize>::new();
+    let mut roots: Vec<(SkillRootRegistration, PathBuf)> = Vec::new();
+    let anchor_is_agent_home = same_directory_strict(workspace_anchor, agent_home)?;
+
+    for suffix in SKILL_ROOT_SUFFIXES {
+        let path = workspace_anchor.join(suffix);
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if is_absent_path_error(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let identity = fs::canonicalize(&path)?;
+        let is_bare = suffix == "skills";
+        if let Some(&index) = identities.get(&identity) {
+            if !is_bare {
+                roots[index].0.standalone_workspace_skills = false;
+            }
+            continue;
+        }
+        identities.insert(identity.clone(), roots.len());
+        let mut root = skill_root_registration(SkillRootSourceKind::Workspace, None, path);
+        root.standalone_workspace_skills = is_bare && !anchor_is_agent_home;
+        roots.push((root, identity));
+    }
+
+    roots.retain(|(root, _)| !root.standalone_workspace_skills);
+    Ok(roots)
+}
+
+struct LocalSkillMatch {
+    destination: PathBuf,
+    canonical_root: PathBuf,
+    is_symlink: bool,
+    has_entrypoint: bool,
+    frontmatter_name: Option<String>,
+}
+
+fn find_local_skill_matches_strict(
+    io: Option<&'static dyn PackageIo>,
+    agent_home: &Path,
+    name: &str,
+) -> Result<Vec<LocalSkillMatch>> {
+    let mut matches = Vec::new();
+    for (skills_root, canonical_root) in
+        probe_existing_skill_roots_strict(agent_home, &SKILL_ROOT_SUFFIXES)?
+    {
+        let mut children = read_dir_entries_strict(io, &skills_root)?;
+        children.sort_by_key(|entry| entry.path());
+        for child in children {
+            let child_path = child.path();
+            let dir_name = child.file_name().to_string_lossy().to_string();
+            let meta = fs::symlink_metadata(&child_path)?;
+            let is_symlink = meta.file_type().is_symlink();
+            let is_dir_or_link = meta.is_dir() || is_symlink;
+            let skill_md = child_path.join(SKILL_ENTRYPOINT);
+
+            if dir_name == name {
+                let (has_entrypoint, frontmatter_name) = if is_dir_or_link {
+                    match fs::metadata(&skill_md) {
+                        Ok(entry_meta) if entry_meta.is_file() => {
+                            let content = read_to_string_strict(io, &skill_md)?;
+                            let parsed = parse_skill_metadata(&content);
+                            (true, parsed.name)
+                        }
+                        Ok(_) => (false, None),
+                        Err(error) if is_absent_path_error(&error) => (false, None),
+                        Err(error) => return Err(error.into()),
+                    }
+                } else {
+                    (false, None)
+                };
+                matches.push(LocalSkillMatch {
+                    destination: child_path,
+                    canonical_root: canonical_root.clone(),
+                    is_symlink,
+                    has_entrypoint,
+                    frontmatter_name,
+                });
+                continue;
+            }
+
+            if !is_dir_or_link {
+                continue;
+            }
+            match fs::metadata(&skill_md) {
+                Ok(entry_meta) if entry_meta.is_file() => {
+                    let content = read_to_string_strict(io, &skill_md)?;
+                    let parsed = parse_skill_metadata(&content);
+                    if parsed.name.as_deref() == Some(name) {
+                        matches.push(LocalSkillMatch {
+                            destination: child_path,
+                            canonical_root: canonical_root.clone(),
+                            is_symlink,
+                            has_entrypoint: true,
+                            frontmatter_name: parsed.name,
+                        });
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if is_absent_path_error(&error) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(matches)
+}
+
+fn scan_effective_root_matches_strict(
+    io: &'static dyn PackageIo,
+    scope: SkillScope,
+    root: &Path,
+    root_id: &str,
+    requested_name: &str,
+    alias_name: Option<&str>,
+) -> Result<Vec<SkillCatalogEntry>> {
+    let mut entries = Vec::new();
+    let mut children = read_dir_entries_strict(Some(io), root)?;
+    children.sort_by_key(|entry| entry.path());
+    for child in children {
+        let file_type = child.file_type()?;
+        if !file_type.is_dir() && !file_type.is_symlink() {
+            continue;
+        }
+        let skill_dir = child.file_name().to_string_lossy().to_string();
+        let skill_path = child.path().join(SKILL_ENTRYPOINT);
+        let entry_meta = match fs::metadata(&skill_path) {
+            Ok(meta) => meta,
+            Err(error) if is_absent_path_error(&error) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !entry_meta.is_file() {
+            continue;
+        }
+        let content = io.read_to_string(&skill_path)?;
+        let parsed = parse_skill_metadata(&content);
+        let name = parsed.name.unwrap_or_else(|| skill_dir.clone());
+        let matches_requested = name == requested_name
+            || skill_dir == requested_name
+            || alias_name.is_some_and(|alias| name == alias || skill_dir == alias);
+        if !matches_requested {
+            continue;
+        }
+        let description = parsed
+            .description
+            .unwrap_or_else(|| first_body_paragraph(&content));
+        entries.push(SkillCatalogEntry {
+            skill_id: format!("{root_id}:{skill_dir}"),
+            root_id: root_id.to_string(),
+            skill_dir,
+            name,
+            description,
+            path: skill_path,
+            scope,
+        });
+    }
+    Ok(entries)
+}
+
+fn collect_effective_non_agent_sources_strict(
+    io: &'static dyn PackageIo,
+    visibility: SkillVisibility,
+    user_home: Option<&Path>,
+    agent_home: &Path,
+    workspace_anchor: Option<&Path>,
+    excluded_canonical_roots: &[PathBuf],
+    requested_name: &str,
+    alias_name: Option<&str>,
+) -> Result<Vec<EffectiveSkillSource>> {
+    let mut candidates = Vec::new();
+
+    if let Some(anchor) = workspace_anchor {
+        for (root, canonical_root) in probe_workspace_effective_roots_strict(anchor, agent_home)? {
+            if excluded_canonical_roots.contains(&canonical_root) {
+                continue;
+            }
+            let root_id = skill_root_id(&root);
+            candidates.extend(scan_effective_root_matches_strict(
+                io,
+                SkillScope::Workspace,
+                &root.root_path,
+                &root_id,
+                requested_name,
+                alias_name,
+            )?);
+        }
+    }
+
+    if matches!(visibility, SkillVisibility::DefaultAgent) {
+        if let Some(user_home) = user_home {
+            for (root_path, canonical_root) in
+                probe_existing_skill_roots_strict(user_home, &COMPAT_SKILL_ROOT_SUFFIXES)?
+            {
+                if excluded_canonical_roots.contains(&canonical_root) {
+                    continue;
+                }
+                let registration =
+                    skill_root_registration(SkillRootSourceKind::UserGlobal, None, root_path);
+                let root_id = skill_root_id(&registration);
+                candidates.extend(scan_effective_root_matches_strict(
+                    io,
+                    SkillScope::UserGlobal,
+                    &registration.root_path,
+                    &root_id,
+                    requested_name,
+                    alias_name,
+                )?);
+            }
+        }
+    }
+
+    // Keep the winning candidate per scope (Workspace first, then UserGlobal).
+    let mut winning_workspace: Option<SkillCatalogEntry> = None;
+    let mut winning_user: Option<SkillCatalogEntry> = None;
+    for entry in candidates {
+        let slot = match entry.scope {
+            SkillScope::Workspace => &mut winning_workspace,
+            SkillScope::UserGlobal => &mut winning_user,
+            SkillScope::Agent => continue,
+        };
+        if slot
+            .as_ref()
+            .is_none_or(|existing| skill_wins_catalog_selection(&entry, existing))
+        {
+            *slot = Some(entry);
+        }
+    }
+
+    let mut sources = Vec::new();
+    for entry in winning_workspace.into_iter().chain(winning_user) {
+        sources.push(EffectiveSkillSource {
+            scope: entry.scope,
+            skill_id: entry.skill_id,
+            name: entry.name,
+            skill_dir: entry.skill_dir,
+            path: entry.path,
+        });
+    }
+    Ok(sources)
+}
+
+pub fn uninstall_skill(agent_home: &Path, name: &str) -> Result<()> {
+    if !is_valid_skill_name(name) {
+        return Err(SkillUninstallError::InvalidName {
+            name: name.to_string(),
+        }
+        .into());
+    }
+    let matches = find_local_skill_matches_strict(None, agent_home, name)?;
+    let [matched] = matches.as_slice() else {
+        if matches.is_empty() {
+            return Err(SkillUninstallError::NotFound {
+                name: name.to_string(),
+            }
+            .into());
+        }
+        return Err(SkillUninstallError::AmbiguousLocalRoots {
+            name: name.to_string(),
+            destinations: matches.into_iter().map(|entry| entry.destination).collect(),
+        }
+        .into());
+    };
+    if !matched.has_entrypoint && !matched.is_symlink {
+        return Err(SkillUninstallError::InvalidLocalInstallation {
+            name: name.to_string(),
+            destination: matched.destination.clone(),
+        }
+        .into());
+    }
+    crate::templates::remove_materialized_skill_destination(&matched.destination)?;
     Ok(())
+}
+
+pub fn uninstall_agent_skill_with_context(
+    io: &'static dyn PackageIo,
+    visibility: SkillVisibility,
+    user_home: Option<&Path>,
+    agent_home: &Path,
+    workspace_anchor: Option<&Path>,
+    name: &str,
+) -> Result<AgentSkillUninstallOutcome> {
+    if !is_valid_skill_name(name) {
+        return Err(SkillUninstallError::InvalidName {
+            name: name.to_string(),
+        }
+        .into());
+    }
+    let matches = find_local_skill_matches_strict(Some(io), agent_home, name)?;
+    let [matched] = matches.as_slice() else {
+        if matches.is_empty() {
+            let sources = collect_effective_non_agent_sources_strict(
+                io,
+                visibility,
+                user_home,
+                agent_home,
+                workspace_anchor,
+                &[],
+                name,
+                None,
+            )?;
+            if let Some(effective_source) = sources.first().cloned() {
+                return Err(SkillUninstallError::NotAgentInstalled {
+                    name: name.to_string(),
+                    effective_source,
+                    sources,
+                }
+                .into());
+            }
+            return Err(SkillUninstallError::NotFound {
+                name: name.to_string(),
+            }
+            .into());
+        }
+        return Err(SkillUninstallError::AmbiguousLocalRoots {
+            name: name.to_string(),
+            destinations: matches.into_iter().map(|entry| entry.destination).collect(),
+        }
+        .into());
+    };
+    if !matched.has_entrypoint && !matched.is_symlink {
+        return Err(SkillUninstallError::InvalidLocalInstallation {
+            name: name.to_string(),
+            destination: matched.destination.clone(),
+        }
+        .into());
+    }
+
+    // Inspect remaining non-agent effective sources before mutating disk so
+    // any read/permission failure aborts without partial removal.
+    let remaining_sources = collect_effective_non_agent_sources_strict(
+        io,
+        visibility,
+        user_home,
+        agent_home,
+        workspace_anchor,
+        std::slice::from_ref(&matched.canonical_root),
+        name,
+        matched.frontmatter_name.as_deref(),
+    )?;
+
+    crate::templates::remove_materialized_skill_destination(&matched.destination)?;
+    Ok(AgentSkillUninstallOutcome {
+        removed_path: matched.destination.clone(),
+        remaining_effective_source: remaining_sources.first().cloned(),
+        remaining_sources,
+    })
 }
 
 pub fn remove_library_skill(
@@ -1993,6 +2478,24 @@ pub fn remove_library_skill(
 
 pub fn disable_agent_skill(agent_home: &Path, name: &str) -> Result<()> {
     uninstall_skill(agent_home, name)
+}
+
+pub fn disable_agent_skill_with_context(
+    io: &'static dyn PackageIo,
+    visibility: SkillVisibility,
+    user_home: Option<&Path>,
+    agent_home: &Path,
+    workspace_anchor: Option<&Path>,
+    name: &str,
+) -> Result<AgentSkillUninstallOutcome> {
+    uninstall_agent_skill_with_context(
+        io,
+        visibility,
+        user_home,
+        agent_home,
+        workspace_anchor,
+        name,
+    )
 }
 
 fn remove_skill_from_roots(base: &Path, name: &str, suffixes: &[&str], label: &str) -> Result<()> {

@@ -1974,3 +1974,390 @@ fn reconcile_remains_local_only_and_update_preserves_remote_source_semantics() {
         Some("new-hash")
     );
 }
+
+#[test]
+fn uninstall_with_context_classifies_invalid_missing_workspace_user_and_distribution_only() {
+    let dir = tempdir().unwrap();
+    let user_home = dir.path().join("user");
+    let agent_home = dir.path().join("agent");
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&agent_home).unwrap();
+
+    // Workspace curated skill.
+    let ws_skill = workspace.join(".agents/skills/ws-only");
+    fs::create_dir_all(&ws_skill).unwrap();
+    fs::write(
+        ws_skill.join(SKILL_ENTRYPOINT),
+        "---\nname: ws-only\n---\nws",
+    )
+    .unwrap();
+
+    // Bare workspace distribution-only skill (not discovered).
+    let dist_skill = workspace.join("skills/dist-only");
+    fs::create_dir_all(&dist_skill).unwrap();
+    fs::write(
+        dist_skill.join(SKILL_ENTRYPOINT),
+        "---\nname: dist-only\n---\ndist",
+    )
+    .unwrap();
+
+    // User-global skill.
+    let user_skill = user_home.join(".agents/skills/user-only");
+    fs::create_dir_all(&user_skill).unwrap();
+    fs::write(
+        user_skill.join(SKILL_ENTRYPOINT),
+        "---\nname: user-only\n---\nuser",
+    )
+    .unwrap();
+
+    // Invalid names -> InvalidName.
+    for invalid in ["", ".", "..", "../escape", "a/b", "a\\b", "a\0b"] {
+        let err = uninstall_agent_skill_with_context(
+            &crate::TestIo,
+            SkillVisibility::DefaultAgent,
+            Some(&user_home),
+            &agent_home,
+            Some(&workspace),
+            invalid,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<SkillUninstallError>(),
+                Some(SkillUninstallError::InvalidName { .. })
+            ),
+            "expected InvalidName for {invalid:?}, got {err:?}"
+        );
+    }
+
+    // Workspace-only skill -> NotAgentInstalled(Workspace).
+    let err = uninstall_agent_skill_with_context(
+        &crate::TestIo,
+        SkillVisibility::DefaultAgent,
+        Some(&user_home),
+        &agent_home,
+        Some(&workspace),
+        "ws-only",
+    )
+    .unwrap_err();
+    match err.downcast_ref::<SkillUninstallError>() {
+        Some(SkillUninstallError::NotAgentInstalled {
+            effective_source, ..
+        }) => {
+            assert_eq!(effective_source.scope, SkillScope::Workspace);
+            assert_eq!(effective_source.path, ws_skill.join(SKILL_ENTRYPOINT));
+        }
+        other => panic!("expected NotAgentInstalled(Workspace), got {other:?}"),
+    }
+    assert!(ws_skill.join(SKILL_ENTRYPOINT).is_file());
+
+    // User-global-only on DefaultAgent -> NotAgentInstalled(UserGlobal).
+    let err = uninstall_agent_skill_with_context(
+        &crate::TestIo,
+        SkillVisibility::DefaultAgent,
+        Some(&user_home),
+        &agent_home,
+        Some(&workspace),
+        "user-only",
+    )
+    .unwrap_err();
+    match err.downcast_ref::<SkillUninstallError>() {
+        Some(SkillUninstallError::NotAgentInstalled {
+            effective_source, ..
+        }) => {
+            assert_eq!(effective_source.scope, SkillScope::UserGlobal);
+            assert_eq!(effective_source.path, user_skill.join(SKILL_ENTRYPOINT));
+        }
+        other => panic!("expected NotAgentInstalled(UserGlobal), got {other:?}"),
+    }
+
+    // User-global-only on NonDefaultAgent -> NotFound (user library not auto-discovered).
+    let err = uninstall_agent_skill_with_context(
+        &crate::TestIo,
+        SkillVisibility::NonDefaultAgent,
+        Some(&user_home),
+        &agent_home,
+        Some(&workspace),
+        "user-only",
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<SkillUninstallError>(),
+        Some(SkillUninstallError::NotFound { .. })
+    ));
+
+    // Distribution-only bare `workspace/skills/dist-only` -> NotFound.
+    let err = uninstall_agent_skill_with_context(
+        &crate::TestIo,
+        SkillVisibility::DefaultAgent,
+        Some(&user_home),
+        &agent_home,
+        Some(&workspace),
+        "dist-only",
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<SkillUninstallError>(),
+        Some(SkillUninstallError::NotFound { .. })
+    ));
+
+    // Completely absent -> NotFound.
+    let err = uninstall_agent_skill_with_context(
+        &crate::TestIo,
+        SkillVisibility::DefaultAgent,
+        Some(&user_home),
+        &agent_home,
+        Some(&workspace),
+        "nonexistent",
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<SkillUninstallError>(),
+        Some(SkillUninstallError::NotFound { .. })
+    ));
+}
+
+#[test]
+fn uninstall_with_context_handles_shadowing_fallback_and_root_aliases() {
+    let dir = tempdir().unwrap();
+    let user_home = dir.path().join("user");
+    let agent_home = dir.path().join("agent");
+    let workspace = dir.path().join("workspace");
+
+    // 1. Workspace shadows Agent local -> still removes local copy and reports Workspace remaining.
+    let ws_shared = workspace.join(".agents/skills/shared");
+    let agent_shared = agent_home.join("skills/shared");
+    fs::create_dir_all(&ws_shared).unwrap();
+    fs::create_dir_all(&agent_shared).unwrap();
+    fs::write(
+        ws_shared.join(SKILL_ENTRYPOINT),
+        "---\nname: shared\n---\nws",
+    )
+    .unwrap();
+    fs::write(
+        agent_shared.join(SKILL_ENTRYPOINT),
+        "---\nname: shared\n---\nagent",
+    )
+    .unwrap();
+
+    let outcome = uninstall_agent_skill_with_context(
+        &crate::TestIo,
+        SkillVisibility::DefaultAgent,
+        Some(&user_home),
+        &agent_home,
+        Some(&workspace),
+        "shared",
+    )
+    .unwrap();
+    assert_eq!(outcome.removed_path, agent_shared);
+    assert!(!agent_shared.exists());
+    assert!(ws_shared.join(SKILL_ENTRYPOINT).is_file());
+    assert_eq!(
+        outcome
+            .remaining_effective_source
+            .as_ref()
+            .map(|source| source.scope),
+        Some(SkillScope::Workspace)
+    );
+
+    // 2. Agent local shadows UserGlobal -> fallback reports UserGlobal for DefaultAgent.
+    let user_fallback = user_home.join(".agents/skills/fallback");
+    let agent_fallback = agent_home.join("skills/fallback");
+    fs::create_dir_all(&user_fallback).unwrap();
+    fs::create_dir_all(&agent_fallback).unwrap();
+    fs::write(
+        user_fallback.join(SKILL_ENTRYPOINT),
+        "---\nname: fallback\n---\nuser",
+    )
+    .unwrap();
+    fs::write(
+        agent_fallback.join(SKILL_ENTRYPOINT),
+        "---\nname: fallback\n---\nagent",
+    )
+    .unwrap();
+
+    let outcome = uninstall_agent_skill_with_context(
+        &crate::TestIo,
+        SkillVisibility::DefaultAgent,
+        Some(&user_home),
+        &agent_home,
+        Some(&workspace),
+        "fallback",
+    )
+    .unwrap();
+    assert!(!agent_fallback.exists());
+    assert!(user_fallback.join(SKILL_ENTRYPOINT).is_file());
+    assert_eq!(
+        outcome
+            .remaining_effective_source
+            .as_ref()
+            .map(|source| source.scope),
+        Some(SkillScope::UserGlobal)
+    );
+
+    // 3. AgentHome root alias (`.agents/skills -> ../skills`) counts as one local root.
+    let aliased_local = agent_home.join("skills/aliased");
+    fs::create_dir_all(&aliased_local).unwrap();
+    fs::write(
+        aliased_local.join(SKILL_ENTRYPOINT),
+        "---\nname: aliased\n---\nlocal",
+    )
+    .unwrap();
+    fs::create_dir_all(agent_home.join(".agents")).unwrap();
+    create_symlink(Path::new("../skills"), &agent_home.join(".agents/skills")).unwrap();
+
+    let outcome = uninstall_agent_skill_with_context(
+        &crate::TestIo,
+        SkillVisibility::NonDefaultAgent,
+        Some(&user_home),
+        &agent_home,
+        Some(&workspace),
+        "aliased",
+    )
+    .unwrap();
+    assert!(!aliased_local.exists());
+    assert!(outcome.remaining_effective_source.is_none());
+
+    // 4. Workspace whole-root alias (`.agents/skills -> ../skills`) enables bare `skills/` discovery.
+    let ws_alias_root = dir.path().join("workspace-aliased");
+    let bare_ws_skill = ws_alias_root.join("skills/curated-bare");
+    fs::create_dir_all(&bare_ws_skill).unwrap();
+    fs::write(
+        bare_ws_skill.join(SKILL_ENTRYPOINT),
+        "---\nname: curated-bare\n---\nws",
+    )
+    .unwrap();
+    fs::create_dir_all(ws_alias_root.join(".agents")).unwrap();
+    create_symlink(
+        Path::new("../skills"),
+        &ws_alias_root.join(".agents/skills"),
+    )
+    .unwrap();
+
+    let err = uninstall_agent_skill_with_context(
+        &crate::TestIo,
+        SkillVisibility::NonDefaultAgent,
+        Some(&user_home),
+        &agent_home,
+        Some(&ws_alias_root),
+        "curated-bare",
+    )
+    .unwrap_err();
+    match err.downcast_ref::<SkillUninstallError>() {
+        Some(SkillUninstallError::NotAgentInstalled {
+            effective_source, ..
+        }) => {
+            assert_eq!(effective_source.scope, SkillScope::Workspace);
+        }
+        other => panic!("expected NotAgentInstalled(Workspace), got {other:?}"),
+    }
+}
+
+#[test]
+fn uninstall_with_context_rejects_ambiguous_and_non_skill_entries() {
+    let dir = tempdir().unwrap();
+    let agent_home = dir.path().join("agent");
+    for root in ["skills", ".codex/skills"] {
+        let skill_dir = agent_home.join(root).join("dup");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(skill_dir.join(SKILL_ENTRYPOINT), "# dup").unwrap();
+    }
+    let err = uninstall_agent_skill_with_context(
+        &crate::TestIo,
+        SkillVisibility::NonDefaultAgent,
+        None,
+        &agent_home,
+        None,
+        "dup",
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<SkillUninstallError>(),
+        Some(SkillUninstallError::AmbiguousLocalRoots { .. })
+    ));
+    assert!(agent_home.join("skills/dup").exists());
+    assert!(agent_home.join(".codex/skills/dup").exists());
+
+    // Directory without SKILL.md (and not a symlink) must be rejected without deletion.
+    let non_skill = agent_home.join("skills/not-a-skill");
+    fs::create_dir_all(&non_skill).unwrap();
+    fs::write(non_skill.join("notes.txt"), "keep").unwrap();
+    let err = uninstall_agent_skill_with_context(
+        &crate::TestIo,
+        SkillVisibility::NonDefaultAgent,
+        None,
+        &agent_home,
+        None,
+        "not-a-skill",
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<SkillUninstallError>(),
+        Some(SkillUninstallError::InvalidLocalInstallation { .. })
+    ));
+    assert!(non_skill.join("notes.txt").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_with_context_propagates_permission_errors_without_misclassification() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct ModeGuard(PathBuf, u32);
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let agent_home = dir.path().join("agent");
+    let workspace = dir.path().join("workspace");
+
+    // Case 1: unreadable agent skill root must not be misreported as NotFound / NotAgentInstalled.
+    let agent_skills_root = agent_home.join("skills");
+    fs::create_dir_all(&agent_skills_root).unwrap();
+    let ws_skill = workspace.join(".agents/skills/demo");
+    fs::create_dir_all(&ws_skill).unwrap();
+    fs::write(ws_skill.join(SKILL_ENTRYPOINT), "---\nname: demo\n---\nws").unwrap();
+
+    fs::set_permissions(&agent_skills_root, fs::Permissions::from_mode(0o000)).unwrap();
+    let _guard1 = ModeGuard(agent_skills_root.clone(), 0o755);
+    if fs::read_dir(&agent_skills_root).is_ok() {
+        // Running as root or on a filesystem that ignores chmod 000.
+        return;
+    }
+    let err = uninstall_agent_skill_with_context(
+        &crate::TestIo,
+        SkillVisibility::NonDefaultAgent,
+        None,
+        &agent_home,
+        Some(&workspace),
+        "demo",
+    )
+    .unwrap_err();
+    assert!(
+        err.downcast_ref::<SkillUninstallError>().is_none(),
+        "permission error in agent skills root must not become a domain NotFound/Conflict error: {err:?}"
+    );
+    drop(_guard1);
+
+    // Case 2: unreadable workspace skill root must not be misreported as NotFound.
+    let ws_skills_root = workspace.join(".agents/skills");
+    fs::set_permissions(&ws_skills_root, fs::Permissions::from_mode(0o000)).unwrap();
+    let _guard2 = ModeGuard(ws_skills_root.clone(), 0o755);
+    let err = uninstall_agent_skill_with_context(
+        &crate::TestIo,
+        SkillVisibility::NonDefaultAgent,
+        None,
+        &agent_home,
+        Some(&workspace),
+        "demo",
+    )
+    .unwrap_err();
+    assert!(
+        err.downcast_ref::<SkillUninstallError>().is_none(),
+        "permission error in workspace skills root must not become NotFound: {err:?}"
+    );
+    drop(_guard2);
+}

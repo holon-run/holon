@@ -1,6 +1,14 @@
 use super::*;
 use crate::types::AgentLifecycleAttachment;
 
+#[derive(Debug, Clone)]
+pub struct AgentSkillDiscoveryContext {
+    pub visibility: crate::skills::SkillVisibility,
+    pub user_home: Option<PathBuf>,
+    pub agent_home: PathBuf,
+    pub workspace_anchor: Option<PathBuf>,
+}
+
 /// Pure evaluation of persistent-independent eligibility from pre-fetched
 /// canonical `LifecycleAttachment` and `Durability` axes (falling back to
 /// legacy `ownership()` / `durability` when canonical rows are absent).
@@ -207,6 +215,30 @@ impl RuntimeHost {
         self.operator_agent_skills_view_for_state(&identity_view, &state)
             .await
             .map_err(PublicAgentError::Runtime)
+    }
+
+    pub fn operator_agent_skill_discovery_context(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<AgentSkillDiscoveryContext, PublicAgentError> {
+        let identity = self.active_agent_identity(agent_id)?;
+        let identity_view =
+            AgentIdentityView::from_record(&identity, &self.config().default_agent_id);
+        let storage = self
+            .agent_storage_read_only(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        let state = storage
+            .read_agent()
+            .map_err(PublicAgentError::Runtime)?
+            .unwrap_or_else(|| AgentState::new(agent_id));
+        Ok(AgentSkillDiscoveryContext {
+            visibility: skill_visibility(&identity_view),
+            user_home: self.config().user_home_dir.clone(),
+            agent_home: self.agent_data_dir(agent_id),
+            workspace_anchor: state
+                .active_workspace_entry
+                .map(|entry| entry.execution_root),
+        })
     }
 
     pub(super) async fn operator_agent_skills_view_for_state(
