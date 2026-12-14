@@ -6,8 +6,8 @@ use std::ffi::OsString;
 
 use crate::diagnostics::attribution;
 use crate::system::{
-    CaptureSpec, ProcessHost, ProcessPurpose, ProcessRequest, ProgramInvocation, StdioSpec,
-    WorkspaceView,
+    CaptureSpec, ProcessEnvPolicy, ProcessHost, ProcessPurpose, ProcessRequest, ProgramInvocation,
+    StdioSpec, WorkspaceView,
 };
 use crate::tool::error::LifecycleRejection;
 use crate::types::{
@@ -1813,6 +1813,7 @@ impl RuntimeHandle {
                     },
                     cwd,
                     env: Vec::new(),
+                    env_policy: ProcessEnvPolicy::default(),
                     stdin: StdioSpec::Null,
                     tty: false,
                     capture: CaptureSpec::BOTH,

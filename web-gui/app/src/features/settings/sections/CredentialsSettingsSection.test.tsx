@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import "../../../i18n";
+import { createRuntimeClient } from "../../../runtime/client";
 import type { ConnectorSummary, CredentialStoreState } from "../../../runtime/types";
 import { CredentialsSettingsSection } from "./CredentialsSettingsSection";
 
@@ -51,7 +52,12 @@ afterEach(() => {
 describe("CredentialsSettingsSection", () => {
   it("renders non-secret metadata and warns before deleting a referenced credential", async () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-    const onDelete = vi.fn(async () => undefined);
+    const fetchMock = vi.fn<typeof fetch>();
+    const client = createRuntimeClient({
+      mode: "remote",
+      baseUrl: "https://runtime.example",
+      fetchImpl: fetchMock,
+    });
 
     const container = document.createElement("div");
     document.body.appendChild(container);
@@ -66,7 +72,7 @@ describe("CredentialsSettingsSection", () => {
             connectors={connectors}
             onRefreshCredentialStore={async () => undefined}
             onSetCredential={async () => undefined}
-            onDeleteCredential={onDelete}
+            onDeleteCredential={async (profile) => { await client.deleteCredential(profile); }}
           />,
         );
       });
@@ -86,16 +92,26 @@ describe("CredentialsSettingsSection", () => {
       });
 
       expect(container.textContent).toContain("still referenced by connector(s): github-mcp");
+      expect(fetchMock).not.toHaveBeenCalled();
 
       // Confirm deletion inside modal
       const confirmButtons = Array.from(container.querySelectorAll<HTMLButtonElement>(".modal-actions button")).filter((btn) =>
         btn.textContent?.includes("Delete"),
       );
       expect(confirmButtons.length).toBe(1);
-      await act(async () => {
-        confirmButtons[0].click();
-      });
-      expect(onDelete).toHaveBeenCalledWith("github-pat");
+      const path = "https://runtime.example/api/control/runtime/credentials/github-pat";
+      fetchMock.mockResolvedValueOnce(Response.json({ error: "profile in use" }, { status: 409 }));
+      await act(async () => confirmButtons[0].click());
+      expect(fetchMock).toHaveBeenNthCalledWith(1, path, expect.objectContaining({ method: "DELETE" }));
+      expect(container.textContent).toContain("profile in use");
+      expect(container.textContent).toContain("still referenced by connector(s): github-mcp");
+
+      fetchMock.mockResolvedValueOnce(Response.json({ reload_generation: 2 }));
+      await act(async () => confirmButtons[0].click());
+      expect(fetchMock).toHaveBeenNthCalledWith(2, path, expect.objectContaining({ method: "DELETE" }));
+      expect(container.textContent).toContain("Credential profile github-pat deleted.");
+      expect(container.textContent).not.toContain("still referenced by connector(s)");
+      expect(container.textContent).not.toContain("profile in use");
     } finally {
       await act(async () => root.unmount());
       container.remove();

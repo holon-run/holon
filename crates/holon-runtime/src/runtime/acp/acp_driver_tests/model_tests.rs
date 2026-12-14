@@ -251,12 +251,20 @@ async fn rejected_or_unsupported_model_never_prompts_the_harness() {
         let (_home, workspace, runtime) = acp_continuity_runtime();
         runtime.set_acp_config_for_test(config(Some(model)));
         let peer = install_test_peer(&runtime, peer_config(behavior)).await;
-        let metadata =
-            AcpTurnMetadata::resolve(Some("turn-acp-test"), 0, None, None, None).unwrap();
+        let metadata = AcpTurnMetadata::resolve(
+            Some("turn-acp-test"),
+            0,
+            None,
+            None,
+            None,
+            crate::types::AuthorityClass::OperatorInstruction,
+        )
+        .unwrap();
         let error = runtime
             .run_acp_turn(
                 "default",
                 "must not prompt",
+                &[],
                 &execution(workspace.path(), true),
                 &antigravity_binding(),
                 &metadata,

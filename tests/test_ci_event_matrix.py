@@ -60,6 +60,7 @@ def condition(expression, event, changed=(), labels=(), docker="success"):
     expression = expression.replace("github.event.action", "'synchronize'").replace("github.event.label.name", "''")
     expression = expression.replace("github.event_name", repr(event))
     expression = expression.replace("needs.docker.result", repr(docker))
+    expression = expression.replace("needs.rust-build.result", repr("success"))
     expression = re.sub(
         r"needs.changes.outputs.(\w+)",
         lambda m: repr(
@@ -97,6 +98,15 @@ class CiEventMatrixTests(unittest.TestCase):
         )
         self.assertEqual(selected("push"), {"changes"})
 
+    def test_main_image_skip_preserves_other_checks(self):
+        self.assertIn("skip_main_image: ${{ steps.image.outputs.skip }}", JOBS["changes"])
+        step = steps("changes")["Check main image inputs"]
+        self.assertEqual(field(step, "if", 8), "github.event_name == 'push'")
+        self.assertIn('main-image "$PUSH_BASE"', step)
+        for scope in ({"web"}, {"rust", "root_rust"}, {"docker", "rust", "root_rust"}):
+            self.assertEqual(selected("push", scope | {"skip_main_image"}),
+                             selected("push", scope) - {"docker"})
+
     def test_pr_and_full_sweep_coverage(self):
         rust = {
             "changes", "conversation-sdk", "rust-lint", "rust-build",
@@ -120,9 +130,6 @@ class CiEventMatrixTests(unittest.TestCase):
         self.assertTrue({"e2e-scheduler", "task-result-controlled-required"} <= opt_in)
         for job, step_name in (
             ("rust-build", "Build application binaries"),
-            ("rust-build", "Check complete test crate with warnings denied"),
-            ("rust-build", "Check with local-onnx feature"),
-            ("rust-build", "Check controlled recovery acceptance feature"),
             ("rust-lint", "Clippy"),
         ):
             expression = field(steps(job)[step_name], "if", 8)
@@ -169,6 +176,52 @@ class CiEventMatrixTests(unittest.TestCase):
                          "make conversation-sdk-ci")
         self.assertIn("holon-web-retrieval/Cargo.toml -- --check",
                       command(steps("rust-lint")["Check independent crate formatting"]))
+
+    def test_shared_and_feature_checks_have_independent_pr_gates(self):
+        for name, flag in (
+            ("Check complete test crate with warnings denied", "strict_targets"),
+            ("Check with local-onnx feature", "check_onnx"),
+            ("Check controlled recovery acceptance feature", "check_recovery"),
+        ):
+            expression = field(steps("rust-build")[name], "if", 8)
+            root = {"rust", "root_rust"}
+            with self.subTest(name=name):
+                self.assertFalse(condition(expression, "pull_request", root))
+                self.assertTrue(condition(expression, "pull_request", root | {flag}))
+                self.assertFalse(condition(expression, "push", root | {flag}))
+                self.assertTrue(condition(expression, "schedule"))
+                self.assertTrue(condition(expression, "workflow_dispatch"))
+                self.assertEqual(condition(expression, "pull_request", root, {"recovery-acceptance"}),
+                                 flag == "check_recovery")
+
+    def test_all_target_lint_propagates_cargo_and_compiler_failures(self):
+        script = command(steps("rust-lint")["Clippy"])
+        with tempfile.TemporaryDirectory() as directory:
+            cargo = Path(directory, "cargo")
+            cargo.write_text("""#!/bin/bash
+echo "$@" >> "$LOG"
+echo "$DIAGNOSTIC"
+exit "$STATUS"
+""")
+            cargo.chmod(0o755)
+            for status, code, success in ((0, "clippy::too_many_arguments", True),
+                                          (0, "unused_imports", False), (1, "clippy::style", False)):
+                log = Path(directory, "log")
+                log.write_text("")
+                diagnostic = {"reason": "compiler-message", "message": {
+                    "level": "warning", "code": {"code": code}, "rendered": "example lint"}}
+                result = self.run_shell(script, ROOT, {
+                    "PATH": f"{directory}:{os.environ['PATH']}", "LOG": str(log),
+                    "STATUS": str(status), "DIAGNOSTIC": json.dumps(diagnostic),
+                    "CI_CLI_ONLY": "false",
+                })
+                self.assertIn("example lint", result.stderr)
+                self.assertEqual(result.returncode == 0, success)
+                if success:
+                    commands = log.read_text().splitlines()
+                    self.assertEqual(len(commands), 2)
+                    self.assertTrue(all("--all-targets" in call for call in commands))
+                    self.assertIn(RUNTIME_MANIFEST, commands[1])
 
     def test_focused_rust_checks_keep_their_event_gates(self):
         cli = {"rust", "root_rust", "cli_only"}
@@ -286,7 +339,7 @@ class CiEventMatrixTests(unittest.TestCase):
                         self.assertFalse(condition(field(step, "if", 8), event, changed))
                         bins = steps("rust-build")["Build application binaries"]
                         self.assertTrue(condition(field(bins, "if", 8), event, changed))
-                        self.assertEqual(command(bins), "cargo build --locked --bins")
+                        self.assertIn("cargo build --locked --bins --features holon-server/embed-assets", command(bins))
                         continue
                     self.assertTrue(condition(field(step, "if", 8), event, changed))
                     self.assertFalse(condition(
@@ -342,10 +395,11 @@ class CiEventMatrixTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(log.exists())
 
-    def test_only_scheduled_main_writes_test_caches(self):
+    def test_only_full_main_runs_write_test_caches(self):
         cache = steps("rust-test")["Restore test shard build cache"]
         writers = field(cache, "save-if", 10)
         self.assertIn("github.event_name == 'schedule'", writers)
+        self.assertIn("github.event_name == 'workflow_dispatch'", writers)
         self.assertIn("github.ref == 'refs/heads/main'", writers)
         self.assertIn('["lib-b","misc","crates"]', writers)
         self.assertNotIn("pull_request", writers)
@@ -353,6 +407,69 @@ class CiEventMatrixTests(unittest.TestCase):
         concurrent = steps("rust-concurrent")["Restore concurrent test build cache"]
         self.assertIn(field(concurrent, "shared-key", 10), field(cache, "shared-key", 10))
         self.assertEqual(field(concurrent, "save-if", 10), "false")
+
+    def test_cold_standalone_restore_uses_the_root_test_cache_read_only(self):
+        shard = steps("rust-test")
+        check = shard["Check standalone dependency cache"]
+        self.assertEqual(field(check, "if", 8),
+                         "matrix.shard == 'crates' && steps.rust-cache.outputs.cache-hit != 'true'")
+        fallback = shard["Restore root test dependencies on a cold standalone build"]
+        self.assertEqual(field(fallback, "if", 8), "steps.standalone-cache.outputs.cold == 'true'")
+        self.assertEqual(field(fallback, "save-if", 10), "false")
+        root = steps("rust-concurrent")["Restore concurrent test build cache"]
+        for key in ("prefix-key", "shared-key", "env-vars", "cache-bin"):
+            self.assertEqual(field(fallback, key, 10), field(root, key, 10))
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory, "outputs")
+            for restored in (False, True):
+                if restored:
+                    Path(directory, "target/debug/deps").mkdir(parents=True)
+                output.write_text("")
+                result = self.run_shell(command(check), directory, {"GITHUB_OUTPUT": str(output)})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output.read_text(), "" if restored else "cold=true\n")
+
+    def test_pr_builds_only_read_shared_docker_cache(self):
+        for job in ("docker", "e2e-scheduler"):
+            self.assertIn("cache-from: type=gha,scope=holon-docker", JOBS[job])
+            self.assertIn("cache-to: ${{ github.event_name != 'pull_request' && "
+                          "'type=gha,mode=max,scope=holon-docker' || '' }}", JOBS[job])
+
+    def test_pr_binary_cache_tracks_linux_abi_baseline(self):
+        runner = field(JOBS["rust-build"], "runs-on", 4)
+        self.assertEqual(runner, "ubuntu-22.04")
+        self.assertIn(runner, field(steps("rust-build")["Restore Rust build cache"], "key", 10))
+
+    def test_dev_supervision_probe_does_not_request_full_matrix_reports(self):
+        probe = command(steps("rust-build")["Verify PR image child supervision"])
+        self.assertIn("--case scheduler-spawn-agent-supervision", probe)
+        self.assertNotIn("--scheduler-matrix", probe)
+        full = command(steps("scheduler-e2e-required")["Run deterministic scheduler E2E"])
+        self.assertIn("--scheduler-matrix", full)
+        self.assertNotIn("--case ", full)
+
+    def test_scheduler_uses_one_same_run_image(self):
+        build = steps("rust-build")
+        scheduler = steps("scheduler-e2e-required")
+        self.assertIn("      - rust-build", JOBS["scheduler-e2e-required"])
+        self.assertNotIn("docker/build-push-action", JOBS["scheduler-e2e-required"])
+        for event, changed, docker, prebuilt in (
+            ("pull_request", {"root_rust"}, "skipped", True),
+            ("pull_request", {"root_rust", "docker"}, "success", False),
+            ("pull_request", {"docker"}, "success", False),
+            ("schedule", set(), "success", False),
+            ("workflow_dispatch", set(), "success", False),
+        ):
+            with self.subTest(event=event, changed=changed):
+                for name in ("Export PR scheduler image", "Upload PR scheduler image"):
+                    self.assertEqual(condition(field(build[name], "if", 8), event, changed), prebuilt)
+                for name in ("Download PR scheduler image", "Load PR scheduler image"):
+                    self.assertEqual(condition(field(scheduler[name], "if", 8), event, changed,
+                                               docker=docker), prebuilt)
+                self.assertEqual(condition(field(scheduler["Load shared image"], "if", 8),
+                                           event, changed, docker=docker), not prebuilt)
+        self.assertEqual(field(build["Upload PR scheduler image"], "name", 10),
+                         field(scheduler["Download PR scheduler image"], "name", 10))
 
     def test_beta_reads_the_library_shard_cache_with_the_same_profile(self):
         release = (ROOT / ".github/workflows/release-e2e.yml").read_text()

@@ -599,6 +599,7 @@ pub(crate) struct StartupRuntimeRecoveryReport {
     pub daemon_restart_turns: usize,
     pub interrupted_execution_attempts: usize,
     pub interrupted_attempts_finalized: usize,
+    pub historical_admissions_settled: usize,
     pub work_item_source_revisions_reconciled: usize,
     pub invariant_violations: Vec<StartupRecoveryInvariantViolation>,
 }

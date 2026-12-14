@@ -41,19 +41,17 @@ fn exact_continuations_cooling_pause_retains_source_and_blocker_across_restart()
 }
 
 #[test]
-fn exact_task_result_interrupted_recovery_replay_preserves_wait_and_task_owner() {
-    run_continuation_dispatch(
-        ContinuationDispatch::TaskResult,
-        ContinuationDispatchFault::HttpFailureInterruptedReplay,
-    );
-}
-
-#[test]
-fn exact_timer_wait_interrupted_recovery_replay_preserves_wait() {
-    run_continuation_dispatch(
-        ContinuationDispatch::TimerWait,
-        ContinuationDispatchFault::HttpFailureInterruptedReplay,
-    );
+fn exact_interrupted_recovery_replay_preserves_wait_and_task_owner() {
+    for (case, kind) in [
+        ("task_result", ContinuationDispatch::TaskResult),
+        ("timer_wait", ContinuationDispatch::TimerWait),
+    ] {
+        run_continuation_dispatch_labeled(
+            case,
+            kind,
+            ContinuationDispatchFault::HttpFailureInterruptedReplay,
+        );
+    }
 }
 
 #[test]
@@ -694,56 +692,38 @@ enum RecoveryAuthorityChange {
 }
 
 #[test]
-fn exact_task_result_continuation_dispatches_with_canonical_fences() {
-    run_continuation_dispatch(
-        ContinuationDispatch::TaskResult,
-        ContinuationDispatchFault::None,
-    );
+fn exact_continuation_dispatches_with_canonical_fences() {
+    for (case, kind) in [
+        ("task_result", ContinuationDispatch::TaskResult),
+        ("timer", ContinuationDispatch::Timer),
+        ("timer_wait", ContinuationDispatch::TimerWait),
+    ] {
+        run_continuation_dispatch_labeled(case, kind, ContinuationDispatchFault::None);
+    }
 }
 
 #[test]
-fn direct_timer_continuation_dispatches_with_canonical_fences() {
-    run_continuation_dispatch(ContinuationDispatch::Timer, ContinuationDispatchFault::None);
+fn exact_provider_recovery_preserves_business_blocker_and_task_owner() {
+    for (case, kind) in [
+        ("task_result", ContinuationDispatch::TaskResult),
+        ("timer_wait", ContinuationDispatch::TimerWait),
+    ] {
+        run_continuation_dispatch_labeled(case, kind, ContinuationDispatchFault::HttpFailure);
+    }
 }
 
 #[test]
-fn exact_timer_wait_continuation_dispatches_with_canonical_fences() {
-    run_continuation_dispatch(
-        ContinuationDispatch::TimerWait,
-        ContinuationDispatchFault::None,
-    );
-}
-
-#[test]
-fn exact_task_result_provider_recovery_preserves_business_blocker_and_task_owner() {
-    run_continuation_dispatch(
-        ContinuationDispatch::TaskResult,
-        ContinuationDispatchFault::HttpFailure,
-    );
-}
-
-#[test]
-fn exact_timer_wait_provider_recovery_preserves_business_blocker() {
-    run_continuation_dispatch(
-        ContinuationDispatch::TimerWait,
-        ContinuationDispatchFault::HttpFailure,
-    );
-}
-
-#[test]
-fn exact_task_result_second_provider_hop_preserves_wait_generation() {
-    run_continuation_dispatch(
-        ContinuationDispatch::TaskResult,
-        ContinuationDispatchFault::HttpFailureSecondHop,
-    );
-}
-
-#[test]
-fn exact_timer_wait_second_provider_hop_preserves_wait_generation() {
-    run_continuation_dispatch(
-        ContinuationDispatch::TimerWait,
-        ContinuationDispatchFault::HttpFailureSecondHop,
-    );
+fn exact_second_provider_hop_preserves_wait_generation() {
+    for (case, kind) in [
+        ("task_result", ContinuationDispatch::TaskResult),
+        ("timer_wait", ContinuationDispatch::TimerWait),
+    ] {
+        run_continuation_dispatch_labeled(
+            case,
+            kind,
+            ContinuationDispatchFault::HttpFailureSecondHop,
+        );
+    }
 }
 
 #[test]
@@ -756,6 +736,26 @@ fn exact_task_result_local_dispatch_rejection_preserves_settlement_obligation() 
 
 fn run_continuation_dispatch(kind: ContinuationDispatch, fault: ContinuationDispatchFault) {
     run_continuation_dispatch_with_fence(kind, fault, None);
+}
+
+/// Delegate one matrix row to the runner, but re-panic with the row's
+/// `case=` label so a failing row is identifiable in the test output.
+fn run_continuation_dispatch_labeled(
+    case: &'static str,
+    kind: ContinuationDispatch,
+    fault: ContinuationDispatchFault,
+) {
+    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_continuation_dispatch(kind, fault)
+    }));
+    if let Err(panic) = attempt {
+        let detail = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&'static str>().copied())
+            .unwrap_or("panic without a message");
+        std::panic::resume_unwind(Box::new(format!("case={case}: {detail}")));
+    }
 }
 
 fn run_continuation_dispatch_with_fence(
@@ -2306,35 +2306,6 @@ async fn scarce_operator_probe_skips_auxiliary_until_usable_model_response() {
     admission.after_request(Ok(Some(&response))).unwrap();
     assert!(admission.allows_auxiliary_dispatch().unwrap());
     assert_eq!(admission.episode().unwrap().total_requests, 1);
-}
-
-#[tokio::test]
-async fn unknown_http_attempts_and_a_denied_retry_never_refill_the_budget() {
-    let (_home, runtime) = runtime();
-    runtime.enqueue(operator()).await.unwrap();
-    let RunLoopPoll::Message(scheduled) = SchedulerDecisionExecutor::new(&runtime)
-        .poll()
-        .await
-        .unwrap()
-    else {
-        panic!("healthy input")
-    };
-    let admission = scheduled.dispatch_plan.provider_admission.unwrap();
-    admission.before_dispatch().unwrap();
-    for _ in 0..3 {
-        let error = admission.before_dispatch().unwrap_err();
-        assert!(matches!(
-            dispatch_denial(&error).map(|denial| denial.0),
-            Some(LocalDispatchDenial::UnknownDispatch)
-        ));
-    }
-    admission
-        .after_response(&Err(anyhow!("guard rejected a repeated quota scope")))
-        .unwrap();
-    let episode = admission.episode().unwrap();
-    assert_eq!(episode.total_requests, 1);
-    assert_eq!(episode.request_count, 1);
-    assert_ne!(episode.state, ProviderRecoveryBudgetState::Resolved);
 }
 
 #[tokio::test]

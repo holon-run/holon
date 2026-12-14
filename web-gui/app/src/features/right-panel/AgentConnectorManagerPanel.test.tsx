@@ -30,6 +30,101 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe("AgentConnectorManagerPanel", () => {
+  it.each(["Edit scope", "Add direct override"])(
+    "%s retries a rejected grant and refreshes the agent's effective tools and events",
+    async (action) => {
+      const inherited = action === "Add direct override";
+      const agent = "https://runtime.example/api/control/agents/agent-1";
+      const path = `${agent}/connectors/github/binding`;
+      const grants = { tools: ["list_issues"], events: [{ event_name: "issue_opened" }] };
+      let updated = false;
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === `${agent}/inbox/subscriptions`) return jsonResponse({ items: [] });
+        if (url === `${agent}/connectors`) {
+          return jsonResponse({
+            items: [{
+              connector_id: "github",
+              transport: "stdio",
+              granted_tools: updated ? ["list_issues"] : ["*"],
+              granted_events: updated ? ["issue_opened"] : [],
+            }],
+          });
+        }
+        if (url === "https://runtime.example/api/control/connectors/github") {
+          const original = { agent_id: inherited ? "*" : "agent-1", tools: ["*"], events: [] };
+          const direct = { agent_id: "agent-1", ...grants };
+          return jsonResponse({
+            instance: { connector_id: "github", transport: "stdio", enabled: true },
+            definition: { transport: "stdio", program: "bridge-server" },
+            bindings: updated ? (inherited ? [original, direct] : [direct]) : [original],
+            catalog: { synced: true, tools: [{ name: "list_issues" }], events: [{ name: "issue_opened" }] },
+          });
+        }
+        if (url === path && init?.method === "PUT") {
+          updated = true;
+          return jsonResponse({ agent_id: "agent-1", connector_id: "github", bound: true });
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+      const container = document.body.appendChild(document.createElement("div"));
+      const root = createRoot(container);
+      async function click(text: string) {
+        const button = Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.trim() === text);
+        expect(button, text).toBeDefined();
+        await act(async () => button!.click());
+      }
+      function input(text: string) {
+        const label = Array.from(container.querySelectorAll("label")).find((l) => l.textContent?.trim() === text);
+        return label!.querySelector("input")!;
+      }
+      try {
+        await act(async () => root.render(<AgentConnectorManagerPanel agentId="agent-1" connection={connection} />));
+        if (inherited) {
+          expect(container.textContent).toContain("Inherited (*)");
+          expect(container.textContent).not.toContain("Unbind");
+        }
+        fetchMock.mockClear();
+        await click(action);
+        expect(input("All tools (*)").checked).toBe(true);
+        await act(async () => input("Selected tools").click());
+        await click("Save binding");
+        expect(container.textContent).toContain("Select at least one tool or event scope.");
+        expect(fetchMock).not.toHaveBeenCalled();
+
+        await act(async () => input("list_issues").click());
+        await act(async () => input("issue_opened").click());
+        fetchMock.mockResolvedValueOnce(jsonResponse({ error: "grant rejected" }, 400));
+        await click("Save binding");
+        expect(container.textContent).toContain("grant rejected");
+        expect(input("list_issues").checked).toBe(true);
+        expect(input("issue_opened").checked).toBe(true);
+        await click("Save binding");
+        const writes = fetchMock.mock.calls.filter(([, init]) => init?.method === "PUT");
+        expect(writes).toHaveLength(2);
+        for (const [url, init] of writes) {
+          expect(url).toBe(path);
+          expect(JSON.parse(String(init?.body))).toEqual(grants);
+        }
+        expect(container.textContent).toContain("Updated binding for github.");
+        expect(container.textContent).toContain("Tools: list_issues · Events: issue_opened");
+        expect(container.textContent).not.toContain("Save binding");
+        expect(container.textContent).not.toContain("grant rejected");
+        expect(container.textContent).toContain("Direct");
+        if (inherited) expect(container.textContent).toContain("Inherited (*)");
+        await click("Edit scope");
+        expect(input("Selected tools").checked).toBe(true);
+        expect(input("list_issues").checked).toBe(true);
+        expect(input("issue_opened").checked).toBe(true);
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    },
+  );
+
   it("classifies direct vs wildcard bindings and maps subscription status tones", () => {
     expect(subscriptionStatusTone("active")).toBe("success");
     expect(subscriptionStatusTone("degraded")).toBe("danger");
@@ -226,6 +321,27 @@ describe("AgentConnectorManagerPanel", () => {
       ).toBe(true);
       expect(container.textContent).toContain("reply_issue");
       expect(container.textContent).toContain("Post a comment on an issue");
+
+      const sync = Array.from(container.querySelectorAll(".agent-connector-card"))
+        .find((card) => card.querySelector("code")?.textContent === "github")!;
+      const syncButton = Array.from(sync.querySelectorAll("button")).find((b) => b.textContent?.trim() === "Sync")!;
+      const syncPath = "https://runtime.example/api/control/agents/agent-1/connectors/github/sync";
+      fetchMock.mockClear();
+      fetchMock.mockResolvedValueOnce(jsonResponse({ error: "catalog unavailable" }, 400));
+      await act(async () => syncButton.click());
+      expect(fetchMock).toHaveBeenCalledExactlyOnceWith(syncPath, expect.objectContaining({ method: "POST" }));
+      expect(container.textContent).toContain("catalog unavailable");
+
+      fetchMock.mockResolvedValueOnce(jsonResponse({
+        instances: [{ connector_id: "github", synced: true, skipped_operations: { write: "unsupported" } }],
+      }));
+      await act(async () => syncButton.click());
+      expect(fetchMock).toHaveBeenNthCalledWith(2, syncPath, expect.objectContaining({ method: "POST" }));
+      expect(fetchMock).toHaveBeenCalledWith(
+        "https://runtime.example/api/control/agents/agent-1/connectors", expect.anything(),
+      );
+      expect(container.textContent).toContain("Synced github (1 skipped).");
+      expect(container.textContent).not.toContain("catalog unavailable");
 
       // Unbind direct binding fires DELETE
       await act(async () => {

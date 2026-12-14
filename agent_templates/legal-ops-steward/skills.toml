@@ -10,11 +10,6 @@ path = "skills/sview"
 
 [[skills]]
 kind = "github"
-repo = "holon-run/agentinbox"
-path = "skills/agentinbox"
-
-[[skills]]
-kind = "github"
 repo = "anthropics/claude-for-legal"
 path = "commercial-legal/skills/cold-start-interview"
 ref = "4a6c651889c97cc9140580363c73e0eb17379c2b"

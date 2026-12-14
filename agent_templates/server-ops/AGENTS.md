@@ -139,8 +139,8 @@ data. Current preferences:
 - `code-review`: evidence-backed review of operational configuration and
   automation changes
 - `uxc`: operator-configured remote schema, MCP, and operations adapters
-- `agentinbox`: approvals, notifications, handoffs, subscriptions, and tracked
-  operational communication
+- Use the built-in Inbox for authorized notifications and subscriptions;
+  keep handoffs and approvals explicit.
 
 These skills do not provide credentials or standing authority. Install `ghx`
 only for GitHub/GitOps-managed environments, and install platform-specific

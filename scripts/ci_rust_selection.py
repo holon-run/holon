@@ -64,6 +64,20 @@ def reverse_dependencies(manifests):
     return normal, dev
 
 
+SESSION_EVENTS = "web-gui/app/src/runtime/session-events.ts"
+
+
+def rust_input(path):
+    # Web CI owns frontend sources. runtime_event.rs also reads session-events.ts.
+    if path.parts[0] == "docs" and path.suffix == ".md":
+        return False
+    if path.parts[:3] == ("web-gui", "app", "src") and path.suffix in {
+        ".ts", ".tsx", ".css", ".js", ".jsx",
+    }:
+        return str(path) == SESSION_EVENTS
+    return True
+
+
 def select(paths, manifests, dependency_graph):
     """Return (root checks, standalone crate names or all, standalone tests only)."""
     if not paths:
@@ -74,9 +88,11 @@ def select(paths, manifests, dependency_graph):
         path = PurePosixPath(changed)
         if path.name in {"Cargo.toml", "Cargo.lock"}:
             return True, None, False
-        if path.parts[:2] == ("docs", "rfcs") and path.suffix == ".md":
+        if not rust_input(path):
             continue
-        if path.parts[0] == "src":
+        if str(path) == SESSION_EVENTS:
+            tests.add("holon")
+        elif path.parts[0] == "src":
             production.add("holon")
         elif path.parts[0] == "tests" and path.suffix == ".rs" and (
             len(path.parts) == 2 or path.parts[1] == "support"
@@ -120,6 +136,32 @@ def changed_paths(base):
     return [os.fsdecode(path) for path in output.split(b"\0") if path]
 
 
+def outside_image(path):
+    # Keep fixtures and unknown paths. Docker copies shared wire fixtures directly.
+    if path.parts[0] == "tests":
+        return path.suffix in {".rs", ".py"} and path.parts[1:2] != ("fixtures",)
+    if path.parts[0] == "crates" and len(path.parts) >= 3:
+        return path.suffix == ".rs" and test_only(PurePosixPath(*path.parts[2:]))
+    if path.parts[:3] == ("web-gui", "app", "src"):
+        return path.name.endswith((".test.ts", ".test.tsx"))
+    return (
+        path.parts[:3] == ("web-gui", "app", "e2e")
+        or path.parts[:2] == (".github", "workflows")
+        or (path.parts[0] == "docs" and path.suffix == ".md")
+        or str(path) in {"scripts/ci_rust_selection.py", "scripts/ci_test_shards.py",
+                         "scripts/ci_timing.py"}
+    )
+
+
+def skip_main_image(base):
+    try:
+        paths = changed_paths(base)
+    except (subprocess.SubprocessError, ValueError, OSError):
+        print("::warning::Cannot compare push tree, keeping image build")
+        return False
+    return bool(paths) and all(outside_image(PurePosixPath(path)) for path in paths)
+
+
 def cli_source(path):
     return path in (PurePosixPath("src/cli.rs"), PurePosixPath("src/tail.rs")) or (
         path.parts[:2] in (("src", "cli"), ("src", "tail")) and path.suffix == ".rs"
@@ -128,6 +170,8 @@ def cli_source(path):
 
 def runtime_test_group(path):
     """Recognize an existing test file with a single explicit module gate."""
+    if str(path) == SESSION_EVENTS:
+        return "c"
     if path.parts[:2] != ("crates", "holon-runtime"):
         return None
     relative = PurePosixPath(*path.parts[2:])
@@ -168,10 +212,49 @@ def runtime_test_group(path):
     return None
 
 
+def build_checks(paths):
+    """Keep independent feature checks on their integration surfaces and shared inputs."""
+    shared = not paths or os.environ.get("CI_FORCE_FULL") == "true" or any(
+        PurePosixPath(path).name in {"Cargo.toml", "Cargo.lock", "build.rs", "Makefile",
+                                    "rust-toolchain", "rust-toolchain.toml"}
+        or path.startswith((".cargo/", ".github/workflows/", "scripts/ci_"))
+        for path in paths
+    )
+    onnx = ("crates/decision-core/", "crates/decision-local-onnx/",
+            "crates/holon-runtime/src/runtime/decision_")
+    recovery = ("crates/holon-runtime/src/runtime.rs",
+                "crates/holon-runtime/src/runtime/recovery_acceptance",
+                "crates/holon-runtime/src/runtime/task_result_recovery",
+                "crates/holon-runtime/src/runtime/scheduler_executor",
+                "crates/holon-runtime/src/runtime/task_state_reducer",
+                "crates/holon-runtime/src/runtime_db/task_result_settlement",
+                "scripts/docker-task-result-recovery", "scripts/docker_e2e/task_recovery")
+    return {
+        "strict_targets": shared,
+        "check_onnx": shared or any(path.startswith(onnx) for path in paths),
+        "check_recovery": shared or any(path.startswith(recovery) for path in paths),
+    }
+
+
+def check_diagnostics(lines):
+    """Forward Cargo diagnostics, blocking compiler warnings while leaving Clippy advisory."""
+    failed = False
+    for line in lines:
+        record = json.loads(line)
+        if record["reason"] != "compiler-message":
+            continue
+        message = record["message"]
+        print(message.get("rendered") or message["message"], file=sys.stderr)
+        code = (message.get("code") or {}).get("code", "")
+        if message["level"] == "warning" and not code.startswith("clippy::"):
+            failed = True
+    if failed:
+        sys.exit("Rust compiler warnings in all-target Clippy check")
+
+
 def plan_outputs(paths, manifests, dependency_graph):
     rust_paths = [
-        PurePosixPath(path) for path in paths
-        if not (path.startswith("docs/rfcs/") and path.endswith(".md"))
+        path for path in map(PurePosixPath, paths) if rust_input(path)
     ]
     cli_only = bool(rust_paths) and all(map(cli_source, rust_paths))
     groups = [runtime_test_group(path) for path in rust_paths]
@@ -198,7 +281,11 @@ def plan_outputs(paths, manifests, dependency_graph):
         if root and crates == []:
             shards.remove("crates")
 
+    # crate_tests_only suppresses both Web CI and main image publication.
+    if any(path.startswith("web-gui/") for path in paths):
+        tests_only = False
     return {
+        **build_checks(paths),
         "root": root,
         "crates": crates,
         "crate_tests_only": tests_only,
@@ -249,6 +336,8 @@ def changed_test_functions(source, diff):
 
 def runtime_changed_tests(base, paths):
     changed = defaultdict(set)
+    if SESSION_EVENTS in paths:
+        changed["c"].add("web_gui_supports_current_runtime_event_contract")
     for path in paths:
         if not path.startswith("crates/holon-runtime/src/") or not path.endswith(".rs"):
             continue
@@ -358,6 +447,10 @@ def plan(base):
             except OSError:
                 print("::warning::Could not append runtime test tiers")
 
+    emit_outputs(outputs)
+
+
+def emit_outputs(outputs):
     lines = [f"{key}={json.dumps(value)}\n" for key, value in outputs.items()]
     print("".join(lines), end="")
     if output := os.environ.get("GITHUB_OUTPUT"):
@@ -427,14 +520,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="action", required=True)
     subcommands.add_parser("scheduled")
+    subcommands.add_parser("check-diagnostics")
+    subcommands.add_parser("main-image").add_argument("base")
     plan_parser = subcommands.add_parser("plan")
     plan_parser.add_argument("base")
     run_parser = subcommands.add_parser("run")
     run_parser.add_argument("mode", choices=["check", "test"])
     subcommands.add_parser("run-local", help="test all independent crates or filter with CRATES")
     args = parser.parse_args()
-    if args.action == "scheduled":
+    if args.action == "check-diagnostics":
+        check_diagnostics(sys.stdin)
+    elif args.action == "scheduled":
         scheduled()
+    elif args.action == "main-image":
+        emit_outputs({"skip": skip_main_image(args.base)})
     elif args.action == "plan":
         plan(args.base)
     elif args.action == "run":

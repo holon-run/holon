@@ -10,6 +10,7 @@ import type { TaskSummary, TaskTargetRef } from "../../runtime/types";
 import { ArrowLeft, Minimize2, X } from "lucide-react";
 import { ActivityInspectorPanel, activityInspectorTitle } from "../inspector/ActivityInspectorPanel";
 import { AgentConnectorManagerPanel } from "./AgentConnectorManagerPanel";
+import { AgentWebhookManagerPanel } from "./AgentWebhookManagerPanel";
 import { AgentOverviewPanel, AgentSkillManagerPanel, ToolExecutionDetailPanel, WorkItemDetailPanel } from "./AgentOverviewPanel";
 import { TaskDetailPanel } from "./TaskDetailPanel";
 import { FileBrowserPanel, type FileBrowserSnapshot, type FileRevision } from "./FileBrowserPanel";
@@ -54,7 +55,7 @@ interface RightSidePanelProps {
   onBrowseFiles: (location: import("../../runtime/types").WorkspaceFileLocation) => void;
   onOpenPlanFile?: (location: import("../../runtime/types").WorkspaceFileLocation) => void;
   onControlAgent?: (action: AgentControlAction) => Promise<void>;
-  onDeleteAgent?: (cascadePrivateChildren: boolean) => Promise<void>;
+  onDeleteAgent?: () => Promise<void>;
   onRenameAgent?: (name: string) => Promise<void>;
   onClose: () => void;
 }
@@ -208,6 +209,7 @@ export function RightSidePanel({
 
   const [showSkillManager, setShowSkillManager] = useState(false);
   const [showConnectorManager, setShowConnectorManager] = useState(false);
+  const [showWebhookManager, setShowWebhookManager] = useState(false);
   const [showRuntimeTrace, setShowRuntimeTrace] = useState(false);
   useSyncExternalStore(subscribeRuntimeTrace, getRuntimeTraceRevision, getRuntimeTraceRevision);
   const runtimeTraceEnabled = isRuntimeTraceEnabled();
@@ -285,9 +287,10 @@ export function RightSidePanel({
   };
   const skillManagerActive = activeView.kind === "agent_overview" && showSkillManager;
   const connectorManagerActive = activeView.kind === "agent_overview" && showConnectorManager;
+  const webhookManagerActive = activeView.kind === "agent_overview" && showWebhookManager;
   const runtimeTraceActive = activeView.kind === "agent_overview" && showRuntimeTrace && runtimeTraceEnabled;
   const isDetailView = activeView.kind !== "agent_overview" && activeView.kind !== "file_browser";
-  const isOverviewRoot = activeView.kind === "agent_overview" && !skillManagerActive && !connectorManagerActive && !runtimeTraceActive;
+  const isOverviewRoot = activeView.kind === "agent_overview" && !skillManagerActive && !connectorManagerActive && !webhookManagerActive && !runtimeTraceActive;
   const title =
     runtimeTraceActive
       ? t("runtimeTrace.title")
@@ -295,6 +298,8 @@ export function RightSidePanel({
       ? t("rightPanel.manageSkills")
       : connectorManagerActive
       ? t("rightPanel.connectors.managerTitle")
+      : webhookManagerActive
+      ? t("rightPanel.webhooks.managerTitle")
       : activeView.kind === "activity_inspector"
       ? activityInspectorTitle(activeView.activity)
       : activeView.kind === "work_item_detail"
@@ -339,6 +344,7 @@ export function RightSidePanel({
   useEffect(() => {
     setShowSkillManager(false);
     setShowConnectorManager(false);
+    setShowWebhookManager(false);
     setShowRuntimeTrace(false);
   }, [agent.id, activeView.kind]);
 
@@ -348,13 +354,21 @@ export function RightSidePanel({
 
   const openSkillManager = () => {
     setShowConnectorManager(false);
+    setShowWebhookManager(false);
     setShowSkillManager(true);
     onRefreshAvailableSkills({ force: false });
   };
 
   const openConnectorManager = () => {
     setShowSkillManager(false);
+    setShowWebhookManager(false);
     setShowConnectorManager(true);
+  };
+
+  const openWebhookManager = () => {
+    setShowSkillManager(false);
+    setShowConnectorManager(false);
+    setShowWebhookManager(true);
   };
 
   return (
@@ -375,6 +389,7 @@ export function RightSidePanel({
               onClick={() => {
                 setShowSkillManager(false);
                 setShowConnectorManager(false);
+                setShowWebhookManager(false);
                 setShowRuntimeTrace(false);
                 onShowAgentOverview();
               }}
@@ -388,6 +403,8 @@ export function RightSidePanel({
               disabled={!lastFile.current && !workspaces.length}
               onClick={() => {
                 setShowSkillManager(false);
+                setShowConnectorManager(false);
+                setShowWebhookManager(false);
                 setShowRuntimeTrace(false);
                 openFiles();
               }}
@@ -415,6 +432,8 @@ export function RightSidePanel({
                 aria-label={t("runtimeTrace.open")}
                 onClick={() => {
                   setShowSkillManager(false);
+                  setShowConnectorManager(false);
+                  setShowWebhookManager(false);
                   setShowRuntimeTrace((current) => !current);
                 }}
               >
@@ -446,6 +465,7 @@ export function RightSidePanel({
               onClick={() => {
                 setShowSkillManager(false);
                 setShowConnectorManager(false);
+                setShowWebhookManager(false);
                 setShowRuntimeTrace(false);
                 if (activeView.kind === "file_browser" && fileBackAction.current) fileBackAction.current();
                 else onNavigateBack();
@@ -483,6 +503,11 @@ export function RightSidePanel({
             agentId={agent.id}
             connection={connection}
             onOpenConnectorSettings={onOpenConnectorSettings}
+          />
+        ) : webhookManagerActive ? (
+          <AgentWebhookManagerPanel
+            agentId={agent.id}
+            connection={connection}
           />
         ) : activeView.kind === "activity_inspector" ? (
           <ActivityInspectorPanel activity={activeView.activity} detailState={activeView.detailState} />
@@ -613,6 +638,7 @@ export function RightSidePanel({
             onOpenSkillManager={openSkillManager}
             connection={connection}
             onOpenConnectorManager={openConnectorManager}
+            onOpenWebhookManager={openWebhookManager}
             onOpenConnectorSettings={onOpenConnectorSettings}
             onBrowseFiles={onBrowseFiles}
             onControlAgent={onControlAgent}

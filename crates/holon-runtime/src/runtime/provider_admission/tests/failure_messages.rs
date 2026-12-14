@@ -65,6 +65,10 @@ fn local_dispatch_failure_messages_use_typed_reasons_without_changing_diagnostic
             LocalDispatchDenial::Reservation(ProviderRecoveryDispatchDenial::BudgetExhausted),
             "A local safety check blocked this model send.",
         ),
+        (
+            LocalDispatchDenial::UnknownDispatch,
+            "A previous model request has an unknown outcome. This send was blocked.",
+        ),
     ] {
         let error =
             rejection(Some(denial), "execution_reentry").context("private diagnostic detail");
@@ -95,45 +99,56 @@ fn local_dispatch_failure_messages_use_typed_reasons_without_changing_diagnostic
 }
 
 #[test]
-fn local_dispatch_failure_messages_do_not_promise_uncommitted_recovery() {
-    for disposition in ["pause_requested", "", "unknown"] {
-        let error = rejection(
+fn local_dispatch_failure_summary_follows_recovery_disposition() {
+    const COOLING_CHECK: &str = "The model channel is cooling down. This send was blocked. Check the diagnostics for recovery status.";
+    const CONTINUE_REENTRY: &str = "The model request could not continue. The WorkItem re-enters the queue automatically after this pre-IO stop; persistent conflicts pause it until the blocker is cleared.";
+    const CONTINUE_CHECK: &str =
+        "The model request could not continue. Check the diagnostics for recovery status.";
+    for (case, denial, disposition, expected) in [
+        (
+            "cooling_pause_requested",
             Some(LocalDispatchDenial::ScopeCooling {
                 not_before: Utc::now() + Duration::minutes(10),
             }),
-            disposition,
-        );
+            "pause_requested",
+            COOLING_CHECK,
+        ),
+        (
+            "cooling_unset",
+            Some(LocalDispatchDenial::ScopeCooling {
+                not_before: Utc::now() + Duration::minutes(10),
+            }),
+            "",
+            COOLING_CHECK,
+        ),
+        (
+            "cooling_unknown",
+            Some(LocalDispatchDenial::ScopeCooling {
+                not_before: Utc::now() + Duration::minutes(10),
+            }),
+            "unknown",
+            COOLING_CHECK,
+        ),
+        (
+            "no_evidence_reentry",
+            None,
+            "execution_reentry",
+            CONTINUE_REENTRY,
+        ),
+        (
+            "no_evidence_pause_requested",
+            None,
+            "pause_requested",
+            CONTINUE_CHECK,
+        ),
+        ("no_evidence_unset", None, "", CONTINUE_CHECK),
+        ("no_evidence_unknown", None, "unknown", CONTINUE_CHECK),
+    ] {
+        let error = rejection(denial, disposition);
         assert_eq!(
             RuntimeHandle::concise_runtime_failure_text(&operator(), &error),
-            "The model channel is cooling down. This send was blocked. Check the diagnostics for recovery status."
-        );
-    }
-}
-
-#[test]
-fn unknown_dispatch_failure_promises_only_work_item_reentry() {
-    for denial in [LocalDispatchDenial::UnknownDispatch] {
-        let error = rejection(Some(denial), "execution_reentry");
-        let summary = RuntimeHandle::concise_runtime_failure_text(&operator(), &error);
-        assert!(summary.contains("unknown outcome"));
-        assert!(summary.contains("re-enters the queue"));
-        assert!(summary.contains("blocker is cleared"));
-        assert!(!summary.contains("Automatic recovery has stopped"));
-    }
-}
-
-#[test]
-fn local_dispatch_failure_messages_without_typed_evidence_are_conservative() {
-    for disposition in ["execution_reentry", "pause_requested", "", "unknown"] {
-        let error = rejection(None, disposition);
-        let expected = if disposition == "execution_reentry" {
-            "The model request could not continue. The WorkItem re-enters the queue automatically after this pre-IO stop; persistent conflicts pause it until the blocker is cleared."
-        } else {
-            "The model request could not continue. Check the diagnostics for recovery status."
-        };
-        assert_eq!(
-            RuntimeHandle::concise_runtime_failure_text(&operator(), &error),
-            expected
+            expected,
+            "case={case}"
         );
     }
 }
@@ -153,13 +168,11 @@ fn provider_io_failure_message_is_not_reclassified_from_error_text() {
 }
 
 fn scope_already_attempted_rejection(
+    denial: LocalDispatchDenial,
     safe_context: &[(&str, &str)],
     disposition: &str,
 ) -> anyhow::Error {
-    let diagnostic = anyhow::Error::new(DispatchDeferred(
-        LocalDispatchDenial::Dispatch(ProviderRecoveryDispatchDenial::ScopeAlreadyAttempted),
-        None,
-    ));
+    let diagnostic = anyhow::Error::new(DispatchDeferred(denial, None));
     let mut runtime_error = RuntimeError::new(
         RuntimeErrorDomain::Conflict,
         "provider_dispatch_rejected",
@@ -173,97 +186,115 @@ fn scope_already_attempted_rejection(
 }
 
 #[test]
-fn scope_already_attempted_summary_explains_provider_credential_failure() {
-    let error = scope_already_attempted_rejection(
-        &[
-            ("cause_code", "auth_error"),
-            ("model_ref", "openai-codex@default/gpt-6.2-sol"),
-            ("next_retry_at", "2026-11-19T07:46:00Z"),
-            ("status", "401"),
-        ],
-        "execution_reentry",
+fn scope_already_attempted_summary_matches_retained_cause_and_rejection_surface() {
+    const AUTH: &[(&str, &str)] = &[
+        ("cause_code", "auth_error"),
+        ("model_ref", "openai-codex@default/gpt-6.2-sol"),
+        ("next_retry_at", "2026-11-19T07:46:00Z"),
+        ("status", "401"),
+    ];
+    const GENERIC: &[(&str, &str)] = &[
+        ("cause_code", "rate_limited"),
+        ("model_ref", "route-a"),
+        ("next_retry_at", "2026-11-19T09:00:00Z"),
+    ];
+    const GENERIC_429: &[(&str, &str)] = &[
+        ("cause_code", "rate_limited"),
+        ("model_ref", "route-a"),
+        ("status", "429"),
+    ];
+    const NO_EVIDENCE: &[(&str, &str)] = &[];
+    const STOPPED_BY_ADMISSION: &str =
+        "This model request was stopped by local admission before any provider request was sent.";
+    type SummaryRow<'a> = (
+        &'a str,
+        LocalDispatchDenial,
+        &'a [(&'a str, &'a str)],
+        Option<&'a str>,
+        &'a [&'a str],
+        &'a [&'a str],
     );
-    let summary = RuntimeHandle::concise_runtime_failure_text(&operator(), &error);
-    assert!(!summary.contains("local safety check"));
-    assert!(summary.contains("rejected the credential"));
-    assert!(summary.contains("openai-codex@default/gpt-6.2-sol"));
-    assert!(summary.contains("2026-11-19T07:46:00Z"));
-    assert!(summary.contains("HTTP 401"));
-    assert!(summary.contains("before any provider request was sent"));
-    // The misleading local-blocker direction must be gone too.
-    assert!(!summary.contains("blocker is cleared"));
-}
-
-#[test]
-fn scope_already_attempted_summary_reports_generic_cause_without_credential_claim() {
-    let error = scope_already_attempted_rejection(
-        &[
-            ("cause_code", "rate_limited"),
-            ("model_ref", "route-a"),
-            ("next_retry_at", "2026-11-19T09:00:00Z"),
-        ],
-        "execution_reentry",
-    );
-    let summary = RuntimeHandle::concise_runtime_failure_text(&operator(), &error);
-    assert!(!summary.contains("local safety check"));
-    assert!(!summary.contains("credential"));
-    assert!(summary.contains("cause: rate_limited"));
-    assert!(summary.contains("route-a"));
-    assert!(summary.contains("2026-11-19T09:00:00Z"));
-}
-
-#[test]
-fn scope_already_attempted_summary_degrades_without_inventing_retry_time() {
-    let error = scope_already_attempted_rejection(&[], "execution_reentry");
-    let summary = RuntimeHandle::concise_runtime_failure_text(&operator(), &error);
-    assert!(!summary.contains("local safety check"));
-    // Without retained evidence a same-scope repeat may not infer a channel
-    // failure or promise a cooldown window.
-    assert!(summary.contains("stopped by local admission"));
-    assert!(summary.contains("before any provider request was sent"));
-    assert!(!summary.contains("already failed"));
-    assert!(!summary.contains("cooling down"));
-    // No retry time was supplied, so none may be fabricated.
-    assert!(!summary.contains("retry after"));
-    assert!(!summary.contains("asked to retry"));
-    assert!(!summary.contains("blocker is cleared"));
-}
-
-#[test]
-fn scope_already_attempted_summary_matches_for_both_rejection_surfaces() {
-    for surface in ["dispatch", "reservation"] {
-        let denial = if surface == "dispatch" {
-            LocalDispatchDenial::Dispatch(ProviderRecoveryDispatchDenial::ScopeAlreadyAttempted)
-        } else {
-            LocalDispatchDenial::Reservation(ProviderRecoveryDispatchDenial::ScopeAlreadyAttempted)
-        };
-        let diagnostic = anyhow::Error::new(DispatchDeferred(denial, None));
-        let error = diagnostic.context(
-            RuntimeError::new(
-                RuntimeErrorDomain::Conflict,
-                "provider_dispatch_rejected",
-                "Local provider dispatch admission rejected this send before IO.",
-            )
-            .with_safe_context("recovery_disposition", "execution_reentry"),
-        );
-        assert_eq!(
-            RuntimeHandle::concise_runtime_failure_text(&operator(), &error),
-            "This model request was stopped by local admission before any provider request was sent."
-        );
-        // Adding unrelated cause fields for another scope's cooldown is not
-        // evidence for this rejection, so those fields are still honoured only
-        // when they name the repeated scope's cause.
-        let explained = scope_already_attempted_rejection(
+    let rows: [SummaryRow<'_>; 6] = [
+        (
+            "dispatch_auth",
+            LocalDispatchDenial::Dispatch(ProviderRecoveryDispatchDenial::ScopeAlreadyAttempted),
+            AUTH,
+            None,
             &[
-                ("cause_code", "rate_limited"),
-                ("model_ref", "route-a"),
-                ("status", "429"),
+                "rejected the credential",
+                "openai-codex@default/gpt-6.2-sol",
+                "2026-11-19T07:46:00Z",
+                "HTTP 401",
+                "before any provider request was sent",
             ],
-            "execution_reentry",
-        );
-        let summary = RuntimeHandle::concise_runtime_failure_text(&operator(), &explained);
-        assert!(summary.contains("cause: rate_limited"));
-        assert!(summary.contains("HTTP 429"));
-        assert!(!summary.contains("cooling down"));
+            &["local safety check", "blocker is cleared"],
+        ),
+        (
+            "dispatch_generic",
+            LocalDispatchDenial::Dispatch(ProviderRecoveryDispatchDenial::ScopeAlreadyAttempted),
+            GENERIC,
+            None,
+            &["cause: rate_limited", "route-a", "2026-11-19T09:00:00Z"],
+            &["local safety check", "credential"],
+        ),
+        (
+            "dispatch_no_evidence",
+            LocalDispatchDenial::Dispatch(ProviderRecoveryDispatchDenial::ScopeAlreadyAttempted),
+            NO_EVIDENCE,
+            Some(STOPPED_BY_ADMISSION),
+            &[],
+            &[],
+        ),
+        (
+            "reservation_auth",
+            LocalDispatchDenial::Reservation(ProviderRecoveryDispatchDenial::ScopeAlreadyAttempted),
+            AUTH,
+            None,
+            &[
+                "rejected the credential",
+                "openai-codex@default/gpt-6.2-sol",
+                "HTTP 401",
+                "before any provider request was sent",
+            ],
+            &["local safety check", "blocker is cleared"],
+        ),
+        (
+            "reservation_generic",
+            LocalDispatchDenial::Reservation(ProviderRecoveryDispatchDenial::ScopeAlreadyAttempted),
+            GENERIC_429,
+            None,
+            &["cause: rate_limited", "HTTP 429"],
+            &["cooling down"],
+        ),
+        (
+            "reservation_no_evidence",
+            LocalDispatchDenial::Reservation(ProviderRecoveryDispatchDenial::ScopeAlreadyAttempted),
+            NO_EVIDENCE,
+            Some(STOPPED_BY_ADMISSION),
+            &[],
+            &[],
+        ),
+    ];
+    for (case, denial, evidence, exact, contains, omits) in rows {
+        // Without retained evidence a same-scope repeat may not infer a
+        // channel failure, promise a cooldown window, or fall back to the
+        // misleading local-blocker direction.
+        let error = scope_already_attempted_rejection(denial, evidence, "execution_reentry");
+        let summary = RuntimeHandle::concise_runtime_failure_text(&operator(), &error);
+        if let Some(exact) = exact {
+            assert_eq!(summary, exact, "case={case}");
+        }
+        for fragment in contains {
+            assert!(
+                summary.contains(fragment),
+                "case={case}: missing {fragment}"
+            );
+        }
+        for fragment in omits {
+            assert!(
+                !summary.contains(fragment),
+                "case={case}: unexpected {fragment}"
+            );
+        }
     }
 }

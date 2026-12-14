@@ -40,14 +40,15 @@ Tools are grouped by capability family for authority gating:
 | `AuthorityExpanding` | `AttachWorkspace`, `DetachWorkspace`, `RemoveWorktree` | Public named agents |
 | `Web` | `WebFetch`, `WebSearch`, `XSearch` | All profiles |
 | `AgentCreation` | `CreateAgent`, `InvokeAgent`, `DeleteAgent`, `ListSubagents` | Public named agents |
-| `ExternalTrigger` | `CreateExternalTrigger`, `CancelExternalTrigger` | All profiles |
+| `ExternalTrigger` | _(no model-facing tools; capability gate for Event Inbox webhooks and legacy trigger routes)_ | All profiles |
 
 Operator notification records, delivery callbacks, and UI rendering remain
 runtime-owned capabilities. They are not part of the model-facing tool
 inventory; `NotifyOperator` is intentionally absent from the built-in tool
-registry and machine-readable schema inventory. The `ExternalTrigger` tools
-follow the same pattern today: they are dispatchable in the registry but kept
-out of the model-facing surface.
+registry and machine-readable schema inventory. The legacy
+`CreateExternalTrigger` and `CancelExternalTrigger` tools have been retired in
+favor of Event Inbox webhooks (`holon inbox webhook`) and MCP event
+subscriptions (`holon inbox sub`).
 
 ## Complete tool listing
 

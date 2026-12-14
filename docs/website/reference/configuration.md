@@ -1149,14 +1149,16 @@ Agents using the `acp` execution driver run model turns inside an external harne
 | --- | --- | --- | --- |
 | `runtime.acp.default_harness_profile` | string | unset (`antigravity`) | Default harness profile used when an ACP-driven agent does not specify one |
 | `runtime.acp.interaction_timeout_ms` | positive_integer | `120000` | Maximum wait for an operator permission or elicitation reply in `interactive` mode before rejecting; `0` is rejected |
+| `runtime.acp.idle_retirement_ms` | positive_integer | `60000` | Idle timeout in milliseconds before a resident ACP harness process is retired (`1`–`86400000`, i.e., up to 24 hours); `0` and larger values are rejected |
 | `runtime.acp.profiles.<name>.program` | string | profile default (`agy` for `antigravity`) | Executable name or absolute path for the harness process |
 | `runtime.acp.profiles.<name>.args` | string_list | `[]` | Arguments prepended before the profile's default arguments |
-| `runtime.acp.profiles.<name>.sandbox` | string | profile default | Sandbox mode override: `read_only`, `workspace_write`, or `full_access` |
+| `runtime.acp.profiles.<name>.sandbox` | string | `"full_access"` for `antigravity` | Sandbox mode override: `read_only`, `workspace_write`, or `full_access`. `antigravity` defaults to `full_access` (no `--sandbox` flag); opting into `--sandbox` enables terminal-only restrictions that block `holon.sock`, loopback callbacks, and external network access |
 | `runtime.acp.profiles.<name>.env` | object | `{}` | Extra environment variables injected alongside the allowlisted host environment |
 | `runtime.acp.profiles.<name>.role` | string | unset | Role text delivered through the harness persona channel |
 | `runtime.acp.profiles.<name>.model` | string | unset (harness chooses) | Harness model ID for new, loaded, and resumed sessions |
 | `runtime.acp.profiles.<name>.thinking_level` | string | unset (harness chooses) | Harness thinking level (`low`, `medium`, `high`, `extra`, or `max`) sent only via ACP session `_meta`; changing it rebuilds the resident session |
 | `runtime.acp.profiles.<name>.mode` | string | unset (harness chooses) | Non-empty harness-defined execution mode sent only via ACP session `_meta`; changing it rebuilds the resident session |
+| `runtime.acp.profiles.<name>.log_file` | string | unset | Optional non-empty log file path forwarded to the harness launch command for diagnostics; changing it rebuilds the resident session |
 | `runtime.acp.profiles.<name>.permission_mode` | string | `"unattended"` | `unattended` applies static workspace rules immediately; `interactive` routes permissions and elicitation prompts through the [HTTP Control Plane](/reference/http-control-plane.md) |
 | `runtime.acp.profiles.<name>.disable_telemetry` | boolean | `true` | Suppress the harness' own upstream telemetry by passing the profile's telemetry flag; set `false` to restore upstream telemetry. Profiles that declare no telemetry flag are unchanged |
 | `runtime.acp.profiles.<name>.dangerously_skip_permissions` | boolean | `true` for `unattended`, `false` for `interactive` | Pass the profile-declared permission-bypass flag (`--dangerously-skip-permissions` for `antigravity`). `interactive` defaults to `false` because the flag also auto-approves every permission request and would bypass operator approval; an explicit value always wins, and `false` restores the static permission gate. Each turn that opens the gate records one `acp_permission_gate_disabled` audit event |

@@ -156,7 +156,6 @@ class TemplateCatalogTests(unittest.TestCase):
             {(skill["repo"], skill["path"]) for skill in declarations},
             {("holon-run/holon", "skills/email-workflow"),
              ("holon-run/uxc", "skills/uxc"),
-             ("holon-run/agentinbox", "skills/agentinbox"),
              ("holon-run/sview", "skills/sview")},
         )
         self.assertTrue((repo / "skills/email-workflow/SKILL.md").is_file())

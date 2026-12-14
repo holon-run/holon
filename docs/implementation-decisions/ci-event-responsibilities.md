@@ -21,11 +21,51 @@ from platform results.
 | Web | `make web` (including API, App and Conversation SDK builds) | `make web-ci` |
 | Conversation SDK | `npm ci && npm run build` | `make conversation-sdk-ci` |
 | Android | Existing APK/AAB tasks, without unit tests | Existing tooling/unit/screenshot/lint and packaging gates |
-| Docker | Existing image build | Image build, smoke and E2E validation |
+| Docker | Publish for image inputs | Image build, smoke and E2E validation |
+
+On main, skip Docker only when the entire push is known to affect tests,
+CI orchestration or Markdown documentation. These commits have no new
+`main-<sha>` tag and leave `latest` unchanged. Keep shared fixtures, manifests,
+mixed production changes and unavailable diffs on the existing build path.
+Each push still has a CI result for Beta Train. PR Docker validation is unchanged.
 
 The main-push check catches compilation failures but cannot establish logical
 correctness. The daily all-target build still links tests and benchmarks.
 Beta retains its candidate-specific runtime and E2E checks.
+
+## Avoid repeating all-target checks on the scheduler path
+
+Rust build produces the scheduler image. The separate Rust lint job checks
+both application and runtime targets in parallel. For ordinary root PRs its
+Cargo JSON stream distinguishes compiler warnings from advisory Clippy lints.
+Both Cargo failures and compiler warnings fail the check. A Clippy invocation
+can differ from rustc under conditional compilation, so keep the independent
+strict pass for shared build inputs, explicit Full and platform sweeps.
+
+The [selector](../../scripts/ci_rust_selection.py) enables the ONNX check for
+decision-core, decision-local-onnx and decision integration changes. Recovery
+checks cover the runtime entry point, recovery controller, scheduler executor,
+task reducer and settlement paths. The recovery-acceptance label also opts
+root PRs into the feature check. Shared inputs, explicit Full and platform
+sweeps exercise both features. Indirect changes outside these paths rely on
+those wider runs. The intermediate six-hour Rust runs cover tests only.
+
+## Scheduler acceptance images
+
+For PRs that build the application without a dedicated Docker job, Rust build
+packages its own binary into the final stage of the production Dockerfile.
+Use the release Linux runner baseline for glibc compatibility. Build Web and
+App SDK assets first and enable `holon-server/embed-assets` so debug builds can
+serve them outside the checkout. The binary must report the clean PR merge
+revision and pass container readiness before artifact upload. Only this
+dev image sets a 16 MiB Rust worker stack. The unoptimized child supervision
+path exhausted the default Tokio worker stack on #5313. Docker-scoped root
+PRs exercise that case on the dev image as well as running release E2E.
+
+Scheduler E2E consumes that image from the same run. Its scheduler, lifecycle
+and task-result tests and revision checks remain mandatory. This uses a dev
+profile for ordinary PR feedback. Docker-scoped PRs, daily and manual full
+sweeps retain the separate release image. No PR image is published.
 
 Verification:
 

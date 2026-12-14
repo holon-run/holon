@@ -39,12 +39,12 @@ schema/分发对齐，以及结果信封约定。
 | `AuthorityExpanding` | `AttachWorkspace`、`DetachWorkspace`、`RemoveWorktree` | 公有具名 Agent |
 | `Web` | `WebFetch`、`WebSearch`、`XSearch` | 所有 profile |
 | `AgentCreation` | `CreateAgent`、`InvokeAgent`、`DeleteAgent`、`ListSubagents` | 公有具名 Agent |
-| `ExternalTrigger` | `CreateExternalTrigger`、`CancelExternalTrigger` | 所有 profile |
+| `ExternalTrigger` | _（无面向模型工具；用于 Event Inbox Webhook 与旧触发器路由的能力门控）_ | 所有 profile |
 
 操作者通知记录、投递回调和 UI 渲染仍是运行时拥有的能力。它们不属于面向模型的
 工具清单；`NotifyOperator` 有意不出现在内置工具注册表和机器可读 schema 清单中。
-`ExternalTrigger` 工具目前遵循同样的模式：它们在注册表中可分发，但不在面向模型的
-接口中。
+旧版 `CreateExternalTrigger` 与 `CancelExternalTrigger` 工具已退役，统一改由
+Event Inbox Webhook（`holon inbox webhook`）与 MCP 事件订阅（`holon inbox sub`）管理。
 
 ## 完整工具列表
 

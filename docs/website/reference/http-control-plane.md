@@ -82,10 +82,9 @@ trusting caller-supplied provenance fields.
 | Ingress class | Routes | Auth boundary | Origin/trust/authority | Priority | Supported posture |
 |---------------|--------|---------------|------------------------|----------|-------------------|
 | Public enqueue | `POST /api/enqueue`, `POST /api/agents/:id/enqueue` | Bearer token in bearer mode; local process boundary in local mode. | Caller may provide only channel or webhook origin. Caller-provided `trust` is rejected. Channel origins become untrusted external evidence; webhook origins become integration signals. Runtime-owned kinds such as `system_tick` and `callback_event` are rejected. | `next`, `normal`, or `background`; `interject` is rejected. | Candidate stable external ingress for non-operator evidence. |
-| Callback capability | `POST /api/callbacks/wake/:callback_token`, `POST /api/callbacks/enqueue/:callback_token` | Capability token in the URL path resolves to an active external trigger and matching delivery mode. Do not log, repeat, or publish full callback URLs. | Delivery is admitted as an external-trigger capability and an integration signal. Wake callbacks enqueue runtime-owned inspection ticks; callback payload text is untrusted evidence for the agent to inspect. | Runtime-selected by delivery mode; callers do not choose queue priority. | Capability surface for durable external systems that need to wake or notify an agent. |
+| Inbox webhook capability | `POST /api/inbox/webhooks/:webhook_token` (and deprecated alias `POST /api/callbacks/wake/:callback_token`) | Capability token in the URL path resolves to an active inbox webhook (or legacy active `wake_hint` external trigger on the alias). Do not log, repeat, or publish full webhook URLs. | Delivery commits to the agent's Event Inbox as an integration signal and schedules wake delivery asynchronously via `inbox_wake_bridge`; payloads remain untrusted external evidence. | Caller does not choose queue priority. | Capability surface for durable external systems that need to deliver webhook events or wake an agent. |
 | Operator transport binding | `POST /api/control/agents/:id/operator-bindings` | Control-plane auth. Delivery credentials are stored on the binding and redacted from audit events. | Creates or updates the binding that later authorizes remote operator ingress. | N/A. | Experimental operator adapter setup surface. |
 | Operator transport ingress | `POST /api/control/agents/:id/operator-ingress` | Control-plane auth plus active binding, matching target agent, matching operator actor, and matching provider when supplied. | Enqueues a `trusted_operator` `operator_prompt` with `operator_instruction` authority and remote-operator transport metadata. | Always `interject`. | Experimental authenticated operator adapter ingress. |
-| Generic webhook compatibility | `POST /api/webhooks/generic/:agent_id` | Bearer token in bearer mode; local process boundary in local mode. | Converts JSON payload into a trusted-integration webhook event with `generic_webhook` origin. Callers cannot set origin, trust, or priority through this route. | Always `normal`. | Internal/debug compatibility route; prefer public enqueue or a dedicated capability callback for new external integrations. |
 
 ## Endpoint reference
 
@@ -413,16 +412,6 @@ Response:
 ```
 
 **`POST /api/enqueue`** (no agent in path) — Enqueue to default agent.
-
-**`POST /api/webhooks/generic/:agent_id`** — Generic webhook compatibility
-
-Accepts a JSON payload and converts it to a `webhook_event` from
-`generic_webhook`. This route is kept for local/debug compatibility and simple
-trusted integration tests. It requires the bearer token when bearer mode is
-enabled, but unlike public enqueue it does not let callers provide explicit
-origin/trust/priority fields. New integrations should usually use public
-enqueue for external evidence or a callback capability when the integration
-needs a secret URL.
 
 
 ### Control plane (authenticated)
@@ -1348,19 +1337,25 @@ Reveals the specified file or directory in the **daemon host's** macOS Finder, n
 
 ### Webhooks & callbacks
 
-**`POST /api/webhooks/generic/:agent_id`** — Generic webhook
+**`POST /api/inbox/webhooks/:webhook_token`** — Inbox webhook ingress
 
-Accepts arbitrary JSON payloads and enqueues them as `WebhookEvent` messages
-to the named agent. Useful for GitHub webhooks, CI notifications, and external
-service integrations.
+Accepts arbitrary webhook payloads for a provisioned inbox webhook binding,
+commits them to the agent's Event Inbox (`202 Accepted`), and schedules wake
+delivery through `inbox_wake_bridge`. Enforces the mounted inbox payload limit
+(default 256 KB).
 
-**`POST /api/callbacks/enqueue/:callback_token`** — Callback enqueue
+**`POST /api/callbacks/wake/:callback_token`** — Callback wake (deprecated alias)
 
-Receives enqueue callbacks from registered callback URLs. Body limit: 256 KB.
-
-**`POST /api/callbacks/wake/:callback_token`** — Callback wake
-
-Receives wake callbacks from registered callback URLs.
+Deprecated compatibility alias (`Deprecation: true`, `202 Accepted`) routed
+through Event Inbox. Accepts inbox webhook tokens directly or falls back to
+active legacy `wake_hint` external triggers via an isolated, create-if-absent
+`legacy-callback:{agent_id}` compatibility binding. Wake delivery is
+agent-scoped through `inbox_wake_bridge` and does not auto-resolve legacy
+`WaitFor(wake="external")` conditions; the awakened agent inspects the inbox
+entry and explicitly calls `PickWorkItem(clear_blocker=true, reason=...)` to
+resume a waiting WorkItem. Prefer `POST /api/inbox/webhooks/:webhook_token` for
+new integrations. Legacy `POST /api/webhooks/generic/:agent_id` and
+`POST /api/callbacks/enqueue/:callback_token` have been retired.
 
 ## Message shapes
 
@@ -1460,8 +1455,8 @@ curl -X POST http://127.0.0.1:7878/api/control/agents/main/prompt \
   -H "Content-Type: application/json" \
   -d '{"text": "Run cargo check"}'
 
-# Enqueue via webhook (public)
-curl -X POST http://127.0.0.1:7878/api/webhooks/generic/main \
+# Deliver an event via a provisioned inbox webhook
+curl -X POST "http://127.0.0.1:7878/api/inbox/webhooks/$WEBHOOK_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"event": "ci-complete", "status": "success"}'
 

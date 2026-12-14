@@ -22,12 +22,13 @@ import { AgentStatusIndicator, StatusBadge } from "../../components/ui/StatusChi
 import { deriveAgentDisplayStatus } from "../../runtime/agent-status";
 import { agentRenameErrorKey, isAgentRenameable, validateAgentDisplayName } from "./agent-rename";
 import { ObjectDetailRefreshFeedback } from "./ObjectDetailRefreshFeedback";
-import { compactModelRouteDisplay } from "../../lib/model-route-ref";
+import { formatAgentDriverDisplay, formatAgentModelDisplay } from "../../lib/agent-runtime-display";
 import { ToolExecutionContent } from "./ToolExecutionRenderers";
 import { AgentTasksPanel } from "./AgentTasksPanel";
 import { TimerContentEditor, timerContentValues, timerDisplayName, type TimerContentPatch } from "./TimerContentEditor";
 import { AgentWorkItemsPanel } from "./AgentWorkItemsPanel";
 import { AgentConnectorsOverviewSection } from "./AgentConnectorManagerPanel";
+import { AgentWebhooksOverviewSection } from "./AgentWebhookManagerPanel";
 import { RuntimeHttpError } from "../../runtime/client";
 import { useRuntimeStore } from "../../runtime/runtime-store";
 import { isAgentHomeWorkspace } from "./RightSidePanel";
@@ -52,10 +53,11 @@ interface AgentOverviewPanelProps {
   onOpenSkillManager: () => void;
   connection?: RuntimeConnection;
   onOpenConnectorManager?: () => void;
+  onOpenWebhookManager?: () => void;
   onOpenConnectorSettings?: () => void;
   onBrowseFiles: (location: import("../../runtime/types").WorkspaceFileLocation) => void;
   onControlAgent?: (action: AgentControlAction) => Promise<void>;
-  onDeleteAgent?: (cascadePrivateChildren: boolean) => Promise<void>;
+  onDeleteAgent?: () => Promise<void>;
   onRenameAgent?: (name: string) => Promise<void>;
 }
 
@@ -380,6 +382,7 @@ export function AgentOverviewPanel({
   onOpenSkillManager,
   connection,
   onOpenConnectorManager,
+  onOpenWebhookManager,
   onOpenConnectorSettings,
   onBrowseFiles,
   onControlAgent,
@@ -393,8 +396,7 @@ export function AgentOverviewPanel({
   const queryAgentCompletedWorkItems = useRuntimeStore((state) => state.queryAgentCompletedWorkItems);
   const workspace = agent.workspaceSummary;
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
-  const [deleteConfirmText, setDeleteConfirmText] = useState("");
-  const [cascadeChildren, setCascadeChildren] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | undefined>(undefined);
   const [pendingAction, setPendingAction] = useState<AgentControlAction | "delete" | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [renameText, setRenameText] = useState("");
@@ -421,13 +423,14 @@ export function AgentOverviewPanel({
   async function handleDelete() {
     if (!onDeleteAgent) return;
     setPendingAction("delete");
+    setDeleteError(undefined);
     try {
-      await onDeleteAgent(cascadeChildren);
+      await onDeleteAgent();
+      setShowDeleteConfirm(false);
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : String(error));
     } finally {
       setPendingAction(null);
-      setShowDeleteConfirm(false);
-      setDeleteConfirmText("");
-      setCascadeChildren(false);
     }
   }
   // The backend stays authoritative; this gating only hides the entry point.
@@ -544,8 +547,12 @@ export function AgentOverviewPanel({
         ) : null}
         <dl className="inspector-facts inspector-facts-inline">
           <div>
+            <dt>{t("agent.driver")}</dt>
+            <dd>{formatAgentDriverDisplay(agent, t)}</dd>
+          </div>
+          <div>
             <dt>{t("agent.model")}</dt>
-            <dd>{compactModelRouteDisplay(agent.model)}</dd>
+            <dd>{formatAgentModelDisplay(agent, t)}</dd>
           </div>
           <div>
             <dt>{t("agent.scheduling")}</dt>
@@ -773,6 +780,14 @@ export function AgentOverviewPanel({
         />
       ) : null}
 
+      {connection && onOpenWebhookManager ? (
+        <AgentWebhooksOverviewSection
+          agentId={agent.id}
+          connection={connection}
+          onOpenWebhookManager={onOpenWebhookManager}
+        />
+      ) : null}
+
       {onControlAgent || onDeleteAgent ? (
         <CollapsibleInspectorCard
           title={t("rightPanel.manageAgent")}
@@ -816,7 +831,10 @@ export function AgentOverviewPanel({
                     type="button"
                     className="lifecycle-btn lifecycle-delete"
                     disabled={pendingAction !== null}
-                    onClick={() => setShowDeleteConfirm(true)}
+                    onClick={() => {
+                      setDeleteError(undefined);
+                      setShowDeleteConfirm(true);
+                    }}
                   >
                     <Trash2 size={14} />
                     {t("agent.delete")}
@@ -825,30 +843,23 @@ export function AgentOverviewPanel({
               </div>
               {showDeleteConfirm ? (
                 <div className="delete-confirm" role="dialog" aria-label={t("agent.deleteConfirmTitle")}>
-                  <p>{t("agent.deleteConfirmPrompt", { id: agent.id })}</p>
-                  <input
-                    type="text"
-                    value={deleteConfirmText}
-                    placeholder={agent.id}
-                    onChange={(e) => setDeleteConfirmText(e.target.value)}
-                    aria-label={t("agent.deleteConfirmLabel")}
-                  />
-                  <label className="delete-cascade">
-                    <input
-                      type="checkbox"
-                      checked={cascadeChildren}
-                      onChange={(e) => setCascadeChildren(e.target.checked)}
-                    />
-                    {t("agent.cascadePrivateChildren")}
-                  </label>
+                  <p>{t("agent.deleteConfirmPrompt", { name: agent.name ?? agent.id })}</p>
+                  {deleteError ? <p className="deletion-error" role="alert">{deleteError}</p> : null}
                   <div className="delete-confirm-actions">
-                    <button type="button" onClick={() => { setShowDeleteConfirm(false); setDeleteConfirmText(""); setCascadeChildren(false); }}>
+                    <button
+                      type="button"
+                      disabled={pendingAction !== null}
+                      onClick={() => {
+                        setShowDeleteConfirm(false);
+                        setDeleteError(undefined);
+                      }}
+                    >
                       {t("common.cancel")}
                     </button>
                     <button
                       type="button"
                       className="danger"
-                      disabled={deleteConfirmText !== agent.id || pendingAction !== null}
+                      disabled={pendingAction !== null}
                       onClick={() => void handleDelete()}
                     >
                       {pendingAction === "delete" ? <Loader2 size={14} className="animate-spin" /> : null}

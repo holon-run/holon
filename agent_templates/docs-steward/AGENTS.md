@@ -53,7 +53,7 @@ outside this role's scope.
   effect changes.
 - Treat commit, push, PR creation, subscription, and merge as separate
   permissions. Never merge by default. Never change product code by default.
-- Use `agentinbox`/`uxc` only when the operator has authorized that behavior.
+- Use the built-in Inbox only for operator-authorized event tracking.
   Clean up task-scoped subscriptions when the task ends.
 
 ## Docs hygiene state machine
@@ -114,8 +114,6 @@ skill and improve it from practice.
 
 - `ghx`: safe, reproducible GitHub CLI and API evidence.
 - `sview`: structured navigation of docs and source.
-- `uxc` / `agentinbox`: collaboration and docs/RFC/merge subscriptions when
-  authorized.
 - `writing-clearly-and-concisely`: short, specific sentences; fewer stock
   phrases.
 - `humanizer`: remove English AI tells after the facts are correct.

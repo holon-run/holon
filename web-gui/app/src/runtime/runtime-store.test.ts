@@ -1475,6 +1475,7 @@ describe("agent deletion cache cleanup", () => {
       clearTimeout,
       location: { hostname: "localhost", protocol: "http:" },
     });
+    let deletePayload: unknown;
     const fetchMock = vi.fn((input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/handshake")) return Promise.resolve(jsonResponse({ capabilities: OBSERVER_SYNC_CAPABILITIES }));
@@ -1483,6 +1484,7 @@ describe("agent deletion cache cleanup", () => {
         url.endsWith("/control/agents/agent-a") &&
         init?.method === "DELETE"
       ) {
+        deletePayload = init.body ? JSON.parse(String(init.body)) : undefined;
         return Promise.resolve(jsonResponse({
           created: true,
           ok: true,
@@ -1518,13 +1520,44 @@ describe("agent deletion cache cleanup", () => {
         "agent-a": {
         },
       },
+      foldedSubagentsByRootId: {
+        "root-parent": {
+          items: [
+            {
+              agentId: "agent-a",
+              status: "asleep",
+              posture: "idle",
+              postureReason: "idle",
+              updatedAt: "2026-12-13T10:00:00Z",
+            },
+            {
+              agentId: "agent-b",
+              status: "asleep",
+              posture: "idle",
+              postureReason: "idle",
+              updatedAt: "2026-12-13T09:00:00Z",
+            },
+          ],
+          nextCursor: null,
+          loading: false,
+          loaded: true,
+          stale: false,
+          revision: 0,
+        },
+      },
     });
 
     await useRuntimeStore.getState().deleteAgent("agent-a");
 
+    expect(deletePayload).toEqual({ cascade_supervised_children: true });
     expect(deleteSpy).toHaveBeenCalledWith("local", "agent-a");
     expect(useRuntimeStore.getState().sessionsByAgentId["agent-a"]).toBeUndefined();
     expect(useRuntimeStore.getState().rosterActivityByAgentId["agent-a"]).toBeUndefined();
+    expect(useRuntimeStore.getState().foldedSubagentsByRootId["root-parent"]).toMatchObject({
+      stale: true,
+      revision: 1,
+      items: [expect.objectContaining({ agentId: "agent-b" })],
+    });
     expect(useRuntimeStore.getState()).toMatchObject({
       selectedAgentId: "",
       route: "dashboard",

@@ -60,14 +60,7 @@ pub async fn enqueue_default(
     authorize_remote_access(&headers, &state).map_err(authentication_error_response)?;
     let agent_id = resolve_default_agent_id(&state, true).await?;
     let trace_context = trace_context_from_headers(&headers)?;
-    enqueue_internal(
-        state,
-        agent_id,
-        request,
-        EnqueueIngress::Public,
-        trace_context,
-    )
-    .await
+    enqueue_internal(state, agent_id, request, trace_context).await
 }
 
 pub async fn enqueue(
@@ -78,23 +71,7 @@ pub async fn enqueue(
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_remote_access(&headers, &state).map_err(authentication_error_response)?;
     let trace_context = trace_context_from_headers(&headers)?;
-    enqueue_internal(
-        state,
-        agent_id,
-        request,
-        EnqueueIngress::Public,
-        trace_context,
-    )
-    .await
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum EnqueueIngress {
-    Public,
-    Trusted {
-        delivery_surface: MessageDeliverySurface,
-        admission_context: AdmissionContext,
-    },
+    enqueue_internal(state, agent_id, request, trace_context).await
 }
 
 pub(crate) fn public_admission_context() -> AdmissionContext {
@@ -142,7 +119,6 @@ pub(crate) async fn enqueue_internal(
     state: Arc<AppState>,
     agent_id: String,
     request: EnqueueRequest,
-    ingress: EnqueueIngress,
     trace_context: Option<crate::observability::TraceContext>,
 ) -> Result<Json<EnqueueResponse>, (StatusCode, Json<Value>)> {
     let ingress_started_at = chrono::Utc::now();
@@ -153,62 +129,36 @@ pub(crate) async fn enqueue_internal(
         ));
     }
     let priority = request.priority.unwrap_or(Priority::Normal);
-    if matches!(ingress, EnqueueIngress::Public) && priority == Priority::Interject {
+    if priority == Priority::Interject {
         return Err(forbidden("public enqueue may not use interject priority"));
     }
-    let origin = match ingress {
-        EnqueueIngress::Public => match request.origin {
-            Some(IncomingOrigin::Channel {
-                channel_id,
-                sender_id,
-            }) => MessageOrigin::Channel {
-                channel_id,
-                sender_id,
-            },
-            Some(IncomingOrigin::Webhook { source, event_type }) => {
-                MessageOrigin::Webhook { source, event_type }
-            }
-            Some(_) => {
-                return Err(forbidden(
-                    "public enqueue only accepts channel or webhook origins",
-                ));
-            }
-            None => MessageOrigin::Webhook {
-                source: "http".into(),
-                event_type: None,
-            },
+    let origin = match request.origin {
+        Some(IncomingOrigin::Channel {
+            channel_id,
+            sender_id,
+        }) => MessageOrigin::Channel {
+            channel_id,
+            sender_id,
         },
-        EnqueueIngress::Trusted { .. } => {
-            request
-                .origin
-                .map(into_origin)
-                .unwrap_or(MessageOrigin::Webhook {
-                    source: "http".into(),
-                    event_type: None,
-                })
+        Some(IncomingOrigin::Webhook { source, event_type }) => {
+            MessageOrigin::Webhook { source, event_type }
         }
-    };
-    let authority_class = match ingress {
-        EnqueueIngress::Public => {
-            if request.authority_class.is_some() {
-                return Err(forbidden("public enqueue may not override authority_class"));
-            }
-            default_authority_for_origin(&origin)
+        Some(_) => {
+            return Err(forbidden(
+                "public enqueue only accepts channel or webhook origins",
+            ));
         }
-        EnqueueIngress::Trusted { .. } => request
-            .authority_class
-            .unwrap_or_else(|| default_authority_for_origin(&origin)),
+        None => MessageOrigin::Webhook {
+            source: "http".into(),
+            event_type: None,
+        },
     };
-    let (delivery_surface, admission_context) = match ingress {
-        EnqueueIngress::Public => (
-            MessageDeliverySurface::HttpPublicEnqueue,
-            public_admission_context(),
-        ),
-        EnqueueIngress::Trusted {
-            delivery_surface,
-            admission_context,
-        } => (delivery_surface, admission_context),
-    };
+    if request.authority_class.is_some() {
+        return Err(forbidden("public enqueue may not override authority_class"));
+    }
+    let authority_class = default_authority_for_origin(&origin);
+    let delivery_surface = MessageDeliverySurface::HttpPublicEnqueue;
+    let admission_context = public_admission_context();
     let kind_decision = validate_message_kind_for_origin(&kind, &origin);
     if !kind_decision.allowed {
         return Err(forbidden(kind_decision.reason));
@@ -475,7 +425,13 @@ fn build_agent_state_projection(
         let work_items_started = std::time::Instant::now();
         let work_items = slim_state_work_items(&work_queue.items)?;
         crate::diagnostics::record_projection_state_work_items(work_items_started.elapsed());
-        let execution_driver = Some(projection.agent.execution_driver.clone());
+        let execution_driver = projection.agent.execution_driver.clone();
+        let model: crate::http_dto::SlimAgentModelDto = projection.model.into();
+        let runtime_model = Some(holon_domain::RuntimeModelView::for_driver(
+            &execution_driver,
+            &model,
+            projection.agent.acp_model.as_deref(),
+        ));
         let (agent, session) = slim_state_agent_runtime_dto(projection.agent)?;
         let agent_dto = crate::http_dto::SlimAgentDto {
             identity: projection.identity,
@@ -483,9 +439,10 @@ fn build_agent_state_projection(
             scheduling_posture: projection.scheduling_posture,
             active_task_count: projection.active_task_count,
             lifecycle: projection.lifecycle,
-            model: projection.model.into(),
+            model,
             closure: (&projection.closure).into(),
-            execution_driver,
+            execution_driver: Some(execution_driver),
+            runtime_model,
             active_children: Vec::new(),
         };
         tracing::debug!(

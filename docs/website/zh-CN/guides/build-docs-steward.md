@@ -27,7 +27,6 @@ order: 87
 `docs-steward` 模板预置了文档管家的角色契约（`AGENTS.md`）及所需技能：
 - `ghx`：GitHub CLI 工具集成，用于查询已合入的 PR、读取 Issue 及提交纯文档 PR；
 - `sview`：结构化查看代码、符号表与文档目录，无需全量读取大文件或执行大面积终端扫描；
-- `agentinbox`：持久化事件订阅，用于监听仓库代码变更与 PR 事件；
 - `writing-clearly-and-concisely`、`humanizer` 与 `humanizer-zh`：技术写作风格指南与中英文档双语镜像同步；
 - `mermaid-diagrams`：经过校验的架构图与工作流图生成技能。
 
@@ -75,16 +74,18 @@ Agent 执行以下动作：
 
 你可以在 GitHub 或 Web GUI 中直接审查该 PR，无需离开当前工作环境。
 
-### 5. 配置事件订阅实现长效持续跟进
+### 5. 跟进特定 PR，实现持续同步
 
-为了让文档管家持续跟进后续的代码演进，在对话中配置事件订阅：
+当你希望 `docs-steward` 在提交文档更新后继续跟进某条 PR 或 release PR，先给 Agent 绑定 GitHub MCP connector（见[连接 MCP 事件源与工具](./connect-mcp-event-sources.md)），再在对话中授权它用内置 Inbox 跟进：
 
-> "请使用 `agentinbox` 配置事件订阅，持续监听本仓库已合并的 Pull Request。当有影响 `src/` 或 `crates/` 的 PR 合入时，自动唤醒并执行文档漂移核查。"
+> "请用内置 Inbox 和已绑定的 GitHub MCP connector 跟进 `<owner/repo>` 的 PR #142，收集审阅动态与 CI 收敛结果，直到它合并或关闭。如果 connector 绑定或凭证缺失，请直接告诉我。"
 
-Agent 将配置 GitHub 事件订阅。后续当新的代码合入主干时：
-- Holon 收到 Webhook 事件并精准唤醒该 `docs-steward` Agent；
-- Agent 创建跟踪 WorkItem，核验用户可见契约或 CLI 选项是否发生变化，必要时输出待办简报或起草 PR；
-- 在没有新事件到达的静默期间，Agent 处于休眠挂起状态，不消耗任何模型 Token。
+绑定 GitHub MCP connector 后：
+- Agent 会检查 connector 绑定和现有收件箱订阅，只补缺失的单 PR 订阅（`github.pr.activity` 与 `github.pr.checks_settled`），在审阅评论或 CI 收敛结果到达时被唤醒；
+- 处理完一批后，按条 ACK 已处理的收件箱条目，并在 PR 合并或关闭后 retire 或移除临时订阅；
+- 没有事件时保持空闲，不消耗模型 Token。
+
+内置 GitHub MCP 的 PR 跟踪按单条 PR 生效，不是模板自带的仓库级监听器。如果希望 `docs-steward` 在仓库任意 PR 合入时自动唤醒，需要配置单独授权的 external event source（见[连接外部事件与 Webhook](./connect-external-events.md)），或安排周期性的文档漂移巡检（见[安排 Agent 定时任务](./schedule-agent-work.md)）。
 
 ## 验收与自检
 

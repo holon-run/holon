@@ -109,6 +109,8 @@ pub(crate) struct AgentListProjection {
     model_override_service_tier: Option<ServiceTier>,
     last_requested_model: Option<ModelRouteRef>,
     last_active_model: Option<ModelRouteRef>,
+    execution_driver: crate::types::AgentExecutionDriver,
+    acp_last_confirmed_model: Option<String>,
     loaded_posture: AgentPostureProjection,
     // When both modes agree, share the loaded value.
     cold_posture: Option<AgentPostureProjection>,
@@ -149,6 +151,11 @@ impl AgentListProjection {
             model_override_service_tier: state.model_override_service_tier,
             last_requested_model: state.last_requested_model.clone(),
             last_active_model: state.last_active_model.clone(),
+            execution_driver: state.execution_driver.clone(),
+            acp_last_confirmed_model: state
+                .acp_session_state
+                .as_ref()
+                .and_then(|session| session.current_model.clone()),
             loaded_posture,
             cold_posture,
             roster_meta,
@@ -188,6 +195,14 @@ impl AgentListProjection {
 
     pub(crate) fn roster_meta(&self) -> &AgentListRosterMeta {
         &self.roster_meta
+    }
+
+    pub(crate) fn execution_driver(&self) -> &crate::types::AgentExecutionDriver {
+        &self.execution_driver
+    }
+
+    pub(crate) fn acp_last_confirmed_model(&self) -> Option<&str> {
+        self.acp_last_confirmed_model.as_deref()
     }
 
     pub(crate) fn effective_posture(&self, loaded: bool) -> &AgentPostureProjection {
@@ -246,6 +261,7 @@ impl AgentListProjection {
         loaded: bool,
         catalog: impl Into<ModelListCatalog<'a>>,
         default_agent_id: &str,
+        acp_model: Option<holon_domain::AcpModelView>,
     ) -> Result<AgentListEntry> {
         let posture = self.effective_posture(loaded);
         let model = try_agent_model_list_summary_for_fields(
@@ -258,6 +274,11 @@ impl AgentListProjection {
                 last_active_model: self.last_active_model.as_ref(),
             },
         )?;
+        let runtime_model = holon_domain::RuntimeModelView::for_driver(
+            &self.execution_driver,
+            &holon_domain::SlimAgentModelDto::from(&model),
+            acp_model.as_ref(),
+        );
         Ok(AgentListEntry {
             roster: AgentRosterMembership {
                 lifecycle_attachment: self.roster_meta.effective_attachment(identity),
@@ -278,6 +299,8 @@ impl AgentListProjection {
             current_run_id: self.current_run_id.clone(),
             waiting_reason: self.waiting_reason,
             model,
+            execution_driver: Some(self.execution_driver.clone()),
+            runtime_model: Some(runtime_model),
             active_workspace_entry: self.workspace.clone(),
             attached_workspaces: self.attached_workspaces.clone(),
         })

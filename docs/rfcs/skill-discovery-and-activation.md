@@ -21,15 +21,22 @@ Phase-1 skill behavior should be:
 
 ## Discovery Roots
 
-Agent and workspace discovery search these roots in declaration order:
+Agent-scope discovery searches these roots under `agent_home`, in declaration
+order:
 
 - `skills`
 - `.agents/skills`
 - `.codex/skills`
 - `.claude/skills`
 
-User-global discovery remains limited to the three hidden compatibility roots
-and does not search a bare `~/skills` directory.
+Workspace-scope discovery is limited to the three hidden compatibility roots:
+
+- `.agents/skills`
+- `.codex/skills`
+- `.claude/skills`
+
+User-global discovery likewise remains limited to the three hidden
+compatibility roots and does not search a bare `~/skills` directory.
 
 Discovery searches agent scope and workspace scope separately. Within one
 scope, discovery considers all physically distinct roots. If multiple
@@ -53,15 +60,26 @@ removed from the worktree must not reappear from the canonical checkout, and an
 untracked canonical skill must not leak into the worktree. Skill discovery
 should not drift with shell cwd.
 
-When any of `.agents/skills`, `.codex/skills`, or `.claude/skills` produces a
-discoverable entry, a distinct bare `skills/` root is available only as an
-install source. This filter applies before name precedence and also governs
-attachments and the projection of existing activations. A whole-root alias
-retains curated visibility without changing its existing root or skill IDs.
-The filter does not apply when AgentHome is the current execution root.
-The agent skills list API reports the excluded `skills/` root with reason
-`curated_roots_present` in `catalog_only_roots`; the diagnostic is not shown
-to the model and does not register anything in the Skill Library.
+A distinct bare `skills/` root at the workspace root is a distribution
+library, not a discovery source: it is available only for explicit installs
+and never contributes discoverable skills, regardless of whether the hidden
+roots contain valid entries. This filter applies before name precedence and
+also governs attachments and the projection of existing activations, so a
+distribution skill cannot shadow a same-name skill from another source until
+it is explicitly installed. A whole-root alias retains curated visibility
+without changing its existing root or skill IDs. The filter does not apply
+when AgentHome is the current execution root. The agent skills list API
+reports the excluded `skills/` root with reason `distribution_library` in
+`catalog_only_roots`; the diagnostic is not shown to the model and does not
+register anything in the Skill Library.
+
+This is a compatibility change. Repositories that relied on the previous
+implicit fallback — where a bare `skills/` directory was still discovered
+while the hidden roots yielded no valid entries — should move the skills they
+want discovered into `.agents/skills/`, or link the whole root (or an
+individual skill) from one of the hidden roots. Generic role capabilities can
+instead be distributed through role templates or imported explicitly with
+`holon skills add` and `holon skills enable`.
 
 Skills created or changed during a turn become available on the next runtime
 skill-view or prompt-context build; Holon does not mutate an already-built

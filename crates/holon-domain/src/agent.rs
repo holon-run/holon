@@ -573,6 +573,9 @@ pub struct AgentDetail {
     /// native-driver interpretation for older payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_driver: Option<crate::AgentExecutionDriver>,
+    /// Unified driver-aware runtime model view; omitted for older payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_model: Option<crate::wire::RuntimeModelView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -1422,6 +1425,12 @@ pub struct AgentListEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_reason: Option<WaitingReason>,
     pub model: AgentListModelSummary,
+    /// Configuration-level execution driver; omitted for older payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_driver: Option<crate::AgentExecutionDriver>,
+    /// Unified driver-aware runtime model view; omitted for older payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_model: Option<crate::wire::RuntimeModelView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_workspace_entry: Option<ActiveWorkspaceEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1460,6 +1469,13 @@ pub struct OperatorAttentionProjection {
 
 impl AgentListEntry {
     pub fn from_summary(summary: &AgentSummary) -> Self {
+        let model: AgentListModelSummary = (&summary.model).into();
+        let slim_model = crate::wire::SlimAgentModelDto::from(&model);
+        let runtime_model = Some(crate::wire::RuntimeModelView::for_driver(
+            &summary.agent.execution_driver,
+            &slim_model,
+            summary.agent.acp_model.as_deref(),
+        ));
         Self {
             roster: AgentRosterMembership::default(),
             observation: None,
@@ -1470,7 +1486,9 @@ impl AgentListEntry {
             pending: summary.agent.pending,
             current_run_id: summary.agent.current_run_id.clone(),
             waiting_reason: summary.closure.waiting_reason,
-            model: (&summary.model).into(),
+            model,
+            execution_driver: Some(summary.agent.execution_driver.clone()),
+            runtime_model,
             active_workspace_entry: summary
                 .agent
                 .active_workspace_entry
@@ -1485,6 +1503,12 @@ impl AgentListEntry {
         agent.status = self.status;
         agent.pending = self.pending;
         agent.current_run_id = self.current_run_id;
+        if let Some(driver) = self.execution_driver {
+            agent.execution_driver = driver;
+        }
+        if let Some(acp_model) = self.runtime_model.and_then(|view| view.acp) {
+            agent.acp_model = Some(Box::new(acp_model));
+        }
         agent.active_workspace_entry = self.active_workspace_entry.clone();
         agent.attached_workspaces = self
             .attached_workspaces

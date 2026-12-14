@@ -518,3 +518,151 @@ async fn acp_launch_in_isolated_process() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn acp_subagent_cli_commands_default_to_own_agent_over_unix_socket() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let out_dir = fixture.path("cli-out");
+    let probe = fixture.path("acp-cli-probe.sh");
+    fs::write(
+        &probe,
+        "set -eu\n\
+         mkdir -p \"$ACP_CLI_OUT_DIR\"\n\
+         env > \"$ACP_CLI_OUT_DIR/env.txt\"\n\
+         \"$ACP_HOLON_BIN\" context > \"$ACP_CLI_OUT_DIR/context.json\"\n\
+         \"$ACP_HOLON_BIN\" inbox status > \"$ACP_CLI_OUT_DIR/inbox_status.json\"\n\
+         \"$ACP_HOLON_BIN\" connector list > \"$ACP_CLI_OUT_DIR/connector_list.json\"\n\
+         touch \"$ACP_CLI_OUT_DIR/done\"\n",
+    )?;
+    fixture.seed(json!({
+        "model":{"default":"openai/gpt-5.4","fallbacks":[]},
+        "providers":{"openai":{
+            "transport":"openai_responses",
+            "base_url":"http://127.0.0.1:0/v1",
+            "auth":{"source":"none","kind":"none"}
+        }},
+        "runtime":{"acp":{"profiles":{"antigravity":{
+            "program":"/bin/sh",
+            "args":[probe],
+            "env":{
+                "ACP_HOLON_BIN": env!("CARGO_BIN_EXE_holon"),
+                "ACP_CLI_OUT_DIR": out_dir
+            }
+        }}}}
+    }))?;
+
+    let mut config = AppConfig::load_with_home(Some(fixture.0.path().to_path_buf()))?;
+    config.user_home_dir = Some(fixture.0.path().to_path_buf());
+    config.workspace_dir = fixture.path("workspace");
+    config.socket_path = fixture.path("run/holon.sock");
+    config.default_agent_id = "fixture-parent".into();
+    // Configure a daemon control token to prove the ACP subprocess never
+    // receives HOLON_CONTROL_TOKEN yet still reaches the local Unix socket.
+    config.control_token = Some("daemon-secret-token".into());
+
+    let expected_home = config.home_dir.to_string_lossy().into_owned();
+    let expected_socket = config.socket_path.to_string_lossy().into_owned();
+    let host = RuntimeHost::new(config.clone())?;
+    let listener = tokio::net::UnixListener::bind(&config.socket_path)?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let unix_router = router(AppState::for_unix(host.clone()));
+    let server = tokio::spawn(async move {
+        let _ = holon::http::serve_unix(listener, unix_router, shutdown_rx).await;
+    });
+
+    let parent = host.default_runtime().await?;
+    let resolution = parent
+        .resolve_agent_model_request("InvokeAgent", None)
+        .await?;
+    let child = parent
+        .agent_invocation_service()
+        .invoke_with_execution_driver(
+            InvokeAgentRequest {
+                target: InvokeAgentTarget::NewSubagent {
+                    template: None,
+                    name: Some("acp-cli-worker".into()),
+                    workspace_mode: ChildAgentWorkspaceMode::Inherit,
+                    model_resolution: Some(resolution),
+                },
+                message: "verify holon cli identity".into(),
+                authority_class: AuthorityClass::OperatorInstruction,
+            },
+            Some(AgentExecutionDriver {
+                kind: AgentExecutionDriverKind::Acp,
+                harness_profile: Some("antigravity".into()),
+                role: None,
+            }),
+            None,
+        )
+        .await?;
+
+    let done_marker = out_dir.join("done");
+    let finished = tokio::time::timeout(Duration::from_secs(30), async {
+        while !done_marker.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+
+    let _ = shutdown_tx.send(true);
+    let _ = server.await;
+    host.shutdown().await?;
+
+    finished.context("waiting for ACP probe script to run holon CLI commands")?;
+
+    let env_map: std::collections::BTreeMap<String, String> =
+        fs::read_to_string(out_dir.join("env.txt"))?
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+    let child_id = child.agent_id.as_str();
+    assert_ne!(child_id, "fixture-parent");
+    assert_eq!(env_map.get("HOLON_RUNTIME").map(String::as_str), Some("1"));
+    assert_eq!(
+        env_map.get("HOLON_HOME").map(String::as_str),
+        Some(expected_home.as_str())
+    );
+    assert_eq!(
+        env_map.get("HOLON_SOCKET_PATH").map(String::as_str),
+        Some(expected_socket.as_str())
+    );
+    assert_eq!(
+        env_map.get("HOLON_AGENT_ID").map(String::as_str),
+        Some(child_id)
+    );
+    assert_eq!(
+        env_map.get("HOLON_CALLER_AGENT_ID").map(String::as_str),
+        Some(child_id)
+    );
+    assert_eq!(
+        env_map
+            .get("HOLON_CALLER_AUTHORITY_CLASS")
+            .map(String::as_str),
+        Some("operator_instruction")
+    );
+    assert!(!env_map.contains_key("HOLON_CONTROL_TOKEN"));
+    assert!(!env_map.contains_key("HOLON_CONTROL_AUTH_MODE"));
+    assert!(!env_map.contains_key("HOLON_EXTERNAL_TRIGGER_URL"));
+    assert!(!env_map.contains_key("HOLON_CALLER_SOURCE_TURN_ID"));
+
+    let context_json: Value =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("context.json"))?)?;
+    assert_eq!(context_json["mode"], "agent");
+    assert_eq!(context_json["context"]["caller_agent_id"], child_id);
+    assert_eq!(
+        context_json["context"]["inherited_authority_class"],
+        "operator_instruction"
+    );
+
+    let inbox_json: Value =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("inbox_status.json"))?)?;
+    assert_eq!(inbox_json["head_position"], 0);
+    assert_eq!(inbox_json["unread_count"], 0);
+
+    let connector_json: Value =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("connector_list.json"))?)?;
+    assert_eq!(connector_json["ok"], true);
+    assert_eq!(connector_json["agent_id"], child_id);
+    Ok(())
+}

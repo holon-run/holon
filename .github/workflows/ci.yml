@@ -149,7 +149,11 @@ jobs:
       full_sweep: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '40 2 * * *' }}
       rust_sweep: ${{ steps.cadence.outputs.rust_sweep }}
       docker: ${{ steps.filter.outputs.docker }}
+      skip_main_image: ${{ steps.image.outputs.skip }}
       rust: ${{ steps.filter.outputs.rust }}
+      strict_targets: ${{ steps.rust-selection.outputs.strict_targets }}
+      check_onnx: ${{ steps.rust-selection.outputs.check_onnx }}
+      check_recovery: ${{ steps.rust-selection.outputs.check_recovery }}
       root_rust: ${{ steps.rust-selection.outputs.root || steps.filter.outputs.rust }}
       rust_crates: ${{ steps.rust-selection.outputs.crates }}
       crate_tests_only: ${{ steps.rust-selection.outputs.crate_tests_only }}
@@ -203,6 +207,7 @@ jobs:
               - '.github/workflows/e2e-scheduler-nightly.yml'
               - '.github/workflows/release-e2e.yml'
             rust:
+              - 'web-gui/app/src/runtime/session-events.ts'
               - '.github/workflows/ci.yml'
               - 'src/**'
               - 'tests/**'
@@ -332,6 +337,13 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'build.rs'
+
+      - name: Check main image inputs
+        id: image
+        if: github.event_name == 'push'
+        env:
+          PUSH_BASE: ${{ github.event.before }}
+        run: python3 scripts/ci_rust_selection.py main-image "$PUSH_BASE"
 
       - name: Select Rust test packages
         id: rust-selection
@@ -851,7 +863,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     needs: changes
-    if: needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.docker == 'true' || (github.event_name == 'push' && (needs.changes.outputs.root_rust == 'true' || (needs.changes.outputs.web == 'true' && needs.changes.outputs.crate_tests_only != 'true')))
+    if: needs.changes.outputs.full_sweep == 'true' || (needs.changes.outputs.skip_main_image != 'true' && (needs.changes.outputs.docker == 'true' || (github.event_name == 'push' && (needs.changes.outputs.root_rust == 'true' || (needs.changes.outputs.web == 'true' && needs.changes.outputs.crate_tests_only != 'true')))))
     permissions:
       contents: read
       packages: write
@@ -882,7 +894,7 @@ jobs:
           tags: holon:ci
           labels: org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=holon-docker
-          cache-to: type=gha,mode=max,scope=holon-docker
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=holon-docker' || '' }}
 
       - name: Smoke test image
         if: github.event_name != 'push'
@@ -1066,7 +1078,12 @@ jobs:
           if [[ "$CI_CLI_ONLY" == true ]]; then
             cargo clippy --locked --lib --bins
           else
-            make lint
+            set -eo pipefail
+            export CARGO_TARGET_DIR="$PWD/target" HOLON_LIB_TEST_SHARD=all
+            for manifest in Cargo.toml crates/holon-runtime/Cargo.toml; do
+              cargo clippy --locked --manifest-path "$manifest" --all-targets --message-format=json |
+                python3 scripts/ci_rust_selection.py check-diagnostics
+            done
           fi
         env:
           RUSTFLAGS: ""
@@ -1078,7 +1095,8 @@ jobs:
     name: Rust build
     needs: changes
     if: needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true' || (github.event_name == 'push' && needs.changes.outputs.rust == 'true' && needs.changes.outputs.runtime_tests_only != 'true')
-    runs-on: ubuntu-latest
+    # Match the release Linux ABI floor so the binary runs on Debian bookworm.
+    runs-on: ubuntu-22.04
     timeout-minutes: 90
     env:
       RUSTFLAGS: -D warnings
@@ -1100,7 +1118,8 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           prefix-key: v1-rust
-          key: ci-rust
+          # runner.os alone cannot distinguish incompatible glibc versions in native archives.
+          key: ci-rust-ubuntu-22.04
           env-vars: RUSTFLAGS
           cache-bin: false
           save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
@@ -1115,15 +1134,54 @@ jobs:
           # Scheduled and manual runs already compile c in lib-a.
           SKIP_RUNTIME_LIBTEST_BUILD: '1'
 
-      - name: Build application binaries
-        # PR test jobs already link the test targets. Still type-check all targets below.
+      - name: Set up Node.js for embedded assets
         if: github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true'
-        run: cargo build --locked --bins
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
 
-      # No CI job runs the default complete test crate; keep that selector
-      # warning-free. See docs/implementation-decisions/lib-test-compile-shards.md.
+      - name: Build application binaries
+        if: github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true'
+        run: |
+          set -euo pipefail
+          git config --local core.abbrev 12
+          make web
+          test -s web-gui/app/dist/index.html
+          test -s packages/app-sdk/dist/holon.js
+          cargo build --locked --bins --features holon-server/embed-assets
+
+      # Smoke-test this path on workflow PRs too, even when Docker supplies the release image.
+      - name: Package PR binary for scheduler acceptance
+        if: github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true'
+        run: bash scripts/docker_e2e/package_pr_image.sh
+
+      # On Docker-scoped PRs the downstream scheduler tests the release image.
+      # Exercise the stack-sensitive case on the dev binary as well.
+      - name: Verify PR image child supervision
+        if: github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.docker == 'true'
+        run: |
+          python3 scripts/docker-e2e.py --image holon:ci-pr --skip-build \
+            --profile scheduler-required --case scheduler-spawn-agent-supervision \
+            --timeout 120 --evidence-dir target/docker-e2e/pr-supervision
+
+      - name: Export PR scheduler image
+        if: github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.docker != 'true'
+        run: docker image save --output target/holon-pr.tar holon:ci-pr
+
+      - name: Upload PR scheduler image
+        if: github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.docker != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-holon-pr-image
+          path: target/holon-pr.tar
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      # Ordinary PRs check both complete target sets in Rust lint. Keep a
+      # separate rustc pass for shared build inputs, explicit Full and daily CI.
       - name: Check complete test crate with warnings denied
-        if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || (needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.cli_only != 'true'))
+        if: needs.changes.outputs.full_sweep == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.strict_targets == 'true')
         run: |
           cargo check --locked --all-targets
           cargo check --locked --manifest-path crates/holon-runtime/Cargo.toml --target-dir target --all-targets
@@ -1133,11 +1191,11 @@ jobs:
       # Release binaries build with --features local-onnx (see release.yml);
       # keep the feature-gated path compiling on CI.
       - name: Check with local-onnx feature
-        if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true')
+        if: needs.changes.outputs.full_sweep == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.check_onnx == 'true')
         run: cargo check --locked --features local-onnx
 
       - name: Check controlled recovery acceptance feature
-        if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true')
+        if: needs.changes.outputs.full_sweep == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && (needs.changes.outputs.check_recovery == 'true' || contains(github.event.pull_request.labels.*.name, 'recovery-acceptance')))
         run: cargo check --locked --features recovery-acceptance
 
       - name: Check main application
@@ -1200,8 +1258,28 @@ jobs:
           shared-key: ${{ matrix.shard == 'crates' && 'ci-independent' || 'ci-rust-rust-test' }}
           env-vars: RUSTFLAGS CI_CRATE_INPUTS
           cache-bin: false
-          # One scheduled writer per cache family. lib-b also builds the application.
-          save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' && contains(fromJSON('["lib-b","misc","crates"]'), matrix.shard) }}
+          # Only trusted full runs publish shared test caches.
+          save-if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && contains(fromJSON('["lib-b","misc","crates"]'), matrix.shard) }}
+
+      # A fallback hit also reports cache-hit=false. Never overlay a restored target.
+      - name: Check standalone dependency cache
+        id: standalone-cache
+        if: matrix.shard == 'crates' && steps.rust-cache.outputs.cache-hit != 'true'
+        run: |
+          if [[ ! -d target/debug/deps ]]; then
+            echo "cold=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore root test dependencies on a cold standalone build
+        if: steps.standalone-cache.outputs.cold == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          prefix-key: v1-rust
+          shared-key: ci-rust-rust-test
+          env-vars: RUSTFLAGS
+          cache-bin: false
+          save-if: false
+          # The dedicated cache remains the only writer on this shard.
 
       - name: Set up Node.js for App SDK tests
         if: matrix.shard == 'misc'
@@ -1328,7 +1406,7 @@ jobs:
           push: false
           tags: holon:e2e
           cache-from: type=gha,scope=holon-docker
-          cache-to: type=gha,mode=max,scope=holon-docker
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=holon-docker' || '' }}
 
       - name: Prepare provider configuration
         env:
@@ -1458,7 +1536,8 @@ jobs:
     needs:
       - changes
       - docker
-    if: always() && github.event_name != 'push' && (needs.docker.result == 'success' || needs.docker.result == 'skipped') && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.docker == 'true' || needs.changes.outputs.root_rust == 'true')
+      - rust-build
+    if: always() && github.event_name != 'push' && (needs.docker.result == 'success' || (needs.docker.result == 'skipped' && needs.rust-build.result == 'success')) && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.docker == 'true' || needs.changes.outputs.root_rust == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -1477,25 +1556,18 @@ jobs:
           docker image load --input target/holon-ci.tar
           docker image tag holon:ci holon:scheduler-required
 
-      - name: Set up Docker Buildx
+      - name: Download PR scheduler image
         if: needs.docker.result == 'skipped'
-        uses: docker/setup-buildx-action@v4
-
-      - name: Prepare revision-bearing acceptance context
-        if: needs.docker.result == 'skipped'
-        run: python3 scripts/prepare-identified-docker-context.py --destination "$RUNNER_TEMP/holon-identified"
-
-      - name: Build image
-        if: needs.docker.result == 'skipped'
-        uses: docker/build-push-action@v7
+        uses: actions/download-artifact@v4
         with:
-          context: ${{ runner.temp }}/holon-identified/context
-          file: ${{ runner.temp }}/holon-identified/Dockerfile
-          load: true
-          push: false
-          tags: holon:scheduler-required
-          cache-from: type=gha,scope=holon-docker
-          cache-to: type=gha,mode=max,scope=holon-docker
+          name: ci-holon-pr-image
+          path: target
+
+      - name: Load PR scheduler image
+        if: needs.docker.result == 'skipped'
+        run: |
+          docker image load --input target/holon-pr.tar
+          docker image tag holon:ci-pr holon:scheduler-required
 
       - name: Run deterministic scheduler E2E
         run: |

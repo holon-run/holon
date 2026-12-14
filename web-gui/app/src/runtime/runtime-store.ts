@@ -212,6 +212,8 @@ export function mergeBootstrapAgentState(httpAgent: AgentSummary, cachedAgent: A
     attachedWorkspaces: httpAgent.attachedWorkspaces?.length
       ? httpAgent.attachedWorkspaces
       : cachedAgent.attachedWorkspaces,
+    executionDriver: httpAgent.executionDriver ?? cachedAgent.executionDriver,
+    acpModel: httpAgent.acpModel ?? cachedAgent.acpModel,
   };
 }
 
@@ -470,7 +472,7 @@ export interface RuntimeStoreState {
   setAgentModel: (agentId: string | undefined, model: string, reasoningEffort?: string, serviceTier?: string) => Promise<void>;
   clearAgentModel: (agentId: string | undefined) => Promise<void>;
   controlAgent: (agentId: string | undefined, action: AgentControlAction) => Promise<void>;
-  deleteAgent: (agentId: string | undefined, cascadePrivateChildren?: boolean) => Promise<void>;
+  deleteAgent: (agentId: string | undefined, cascadeSupervisedChildren?: boolean) => Promise<void>;
   renameAgent: (agentId: string | undefined, name: string) => Promise<void>;
   loadFoldedSubagents: (rootAgentId: string, options?: { append?: boolean; refresh?: boolean; limit?: number }) => Promise<void>;
   clearFoldedSubagentsForRoot: (rootAgentId: string) => void;
@@ -3971,11 +3973,11 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
       return { foldedSubagentsByRootId: next };
     });
   },
-  deleteAgent: async (agentId, cascadePrivateChildren = false) => {
+  deleteAgent: async (agentId, cascadeSupervisedChildren = true) => {
     if (!agentId) return;
     const request = captureClientRequest();
     try {
-      await request.client.deleteAgent(agentId, cascadePrivateChildren);
+      await request.client.deleteAgent(agentId, cascadeSupervisedChildren);
       if (!isCurrentClientRequest(request)) return;
       await agentSessionRepository.deleteCachedSession(agentId);
       set((state) => {
@@ -3987,9 +3989,30 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
           currentRemoteKey(runtimeConnectionConfig),
           rosterActivityByAgentId,
         );
+        let foldedChanged = false;
+        const nextFolded: Record<string, FoldedSubagentsState> = {};
+        for (const [rootId, entry] of Object.entries(state.foldedSubagentsByRootId)) {
+          if (rootId === agentId) {
+            foldedChanged = true;
+            continue;
+          }
+          const filteredItems = entry.items.filter((item) => item.agentId !== agentId);
+          if (filteredItems.length !== entry.items.length) {
+            foldedChanged = true;
+            nextFolded[rootId] = {
+              ...entry,
+              items: filteredItems,
+              stale: true,
+              revision: (entry.revision ?? 0) + 1,
+            };
+          } else {
+            nextFolded[rootId] = entry;
+          }
+        }
         return {
           sessionsByAgentId,
           rosterActivityByAgentId,
+          ...(foldedChanged ? { foldedSubagentsByRootId: nextFolded } : {}),
         };
       });
       if (get().discovery.mode === "authoritative") {

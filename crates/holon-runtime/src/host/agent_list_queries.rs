@@ -45,8 +45,14 @@ fn agent_list_entry_from_snapshot_facts<'a>(
     default_agent_id: &str,
     scheduling_posture: crate::types::AgentPostureProjection,
     attached_workspaces: Vec<crate::types::AgentListWorkspaceEntry>,
+    acp_model: Option<holon_domain::AcpModelView>,
 ) -> Result<AgentListEntry> {
     let model = crate::runtime::try_agent_model_list_summary_for_catalog(catalog, &agent)?;
+    let runtime_model = holon_domain::RuntimeModelView::for_driver(
+        &agent.execution_driver,
+        &holon_domain::SlimAgentModelDto::from(&model),
+        acp_model.as_ref().or(agent.acp_model.as_deref()),
+    );
     let waiting_reason = crate::runtime::lightweight_agent_list_waiting_reason(&agent);
     Ok(AgentListEntry {
         roster: Default::default(),
@@ -59,6 +65,8 @@ fn agent_list_entry_from_snapshot_facts<'a>(
         current_run_id: agent.current_run_id,
         waiting_reason,
         model,
+        execution_driver: Some(agent.execution_driver),
+        runtime_model: Some(runtime_model),
         active_workspace_entry: agent
             .active_workspace_entry
             .map(crate::types::ActiveWorkspaceEntry::without_projection_metadata),
@@ -245,6 +253,31 @@ impl RuntimeHost {
             .inner
             .runtime_db
             .agent_secondary_workspace_list_entries(&agent);
+        let list_model: crate::types::AgentListModelSummary = (&model).into();
+        let acp_model = if !agent.execution_driver.is_native() {
+            let request = self
+                .runtime_db()
+                .acp_model_request_scoped(&identity.agent_id, identity.incarnation)
+                .unwrap_or_default();
+            let last_confirmed = agent
+                .acp_session_state
+                .as_ref()
+                .and_then(|session| session.current_model.clone());
+            Some(crate::runtime::acp_model::build_model_view(
+                &agent.execution_driver,
+                last_confirmed,
+                &self.config().stored_config.runtime.acp,
+                request,
+                None,
+            ))
+        } else {
+            None
+        };
+        let runtime_model = holon_domain::RuntimeModelView::for_driver(
+            &agent.execution_driver,
+            &holon_domain::SlimAgentModelDto::from(&list_model),
+            acp_model.as_ref(),
+        );
         AgentListEntry {
             roster: Default::default(),
             observation: None,
@@ -255,7 +288,9 @@ impl RuntimeHost {
             pending: agent.pending,
             current_run_id: agent.current_run_id,
             waiting_reason,
-            model: (&model).into(),
+            model: list_model,
+            execution_driver: Some(agent.execution_driver),
+            runtime_model: Some(runtime_model),
             active_workspace_entry: agent
                 .active_workspace_entry
                 .map(crate::types::ActiveWorkspaceEntry::without_projection_metadata),
@@ -308,6 +343,29 @@ impl RuntimeHost {
             .inner
             .runtime_db
             .agent_secondary_workspace_list_entries(&agent);
+        let acp_model = if !agent.execution_driver.is_native() {
+            let request = self
+                .runtime_db()
+                .acp_model_request_scoped(&identity.agent_id, identity.incarnation)?;
+            let last_confirmed = agent
+                .acp_session_state
+                .as_ref()
+                .and_then(|session| session.current_model.clone());
+            Some(crate::runtime::acp_model::build_model_view(
+                &agent.execution_driver,
+                last_confirmed,
+                &self.config().stored_config.runtime.acp,
+                request,
+                None,
+            ))
+        } else {
+            None
+        };
+        let runtime_model = holon_domain::RuntimeModelView::for_driver(
+            &agent.execution_driver,
+            &holon_domain::SlimAgentModelDto::from(&model),
+            acp_model.as_ref(),
+        );
         Ok(AgentListEntry {
             roster: Default::default(),
             observation: None,
@@ -322,6 +380,8 @@ impl RuntimeHost {
             current_run_id: agent.current_run_id,
             waiting_reason,
             model,
+            execution_driver: Some(agent.execution_driver),
+            runtime_model: Some(runtime_model),
             active_workspace_entry: agent
                 .active_workspace_entry
                 .map(crate::types::ActiveWorkspaceEntry::without_projection_metadata),
@@ -380,6 +440,42 @@ impl RuntimeHost {
                     .filter(|id| seen.insert(*id))
                     .filter_map(|id| workspaces.get(id).cloned().map(Into::into))
                     .collect();
+                let acp_model = if !member.state.execution_driver.is_native() {
+                    let request = crate::runtime::acp_model::read_request(
+                        tx,
+                        &member.identity.agent_id,
+                        member.identity.incarnation,
+                    )?;
+                    let last_confirmed = member
+                        .state
+                        .acp_session_state
+                        .as_ref()
+                        .and_then(|session| session.current_model.clone());
+                    let loaded_runtime = self.inner.runtimes.try_read().ok().and_then(|registry| {
+                        registry
+                            .agents
+                            .get(&member.identity.agent_id)
+                            .filter(|entry| entry.accepts_host_access())
+                            .map(|entry| entry.runtime.clone())
+                    });
+                    Some(if let Some(runtime) = loaded_runtime {
+                        runtime.live_acp_model_view(
+                            &member.state.execution_driver,
+                            last_confirmed,
+                            request,
+                        )
+                    } else {
+                        crate::runtime::acp_model::build_model_view(
+                            &member.state.execution_driver,
+                            last_confirmed,
+                            &config.stored_config.runtime.acp,
+                            request,
+                            None,
+                        )
+                    })
+                } else {
+                    None
+                };
                 let mut agent = agent_list_entry_from_snapshot_facts(
                     member.identity,
                     member.state,
@@ -387,6 +483,7 @@ impl RuntimeHost {
                     &config.default_agent_id,
                     member.posture,
                     attached_workspaces,
+                    acp_model,
                 )?;
                 agent.roster = member.membership;
                 agents.push(AgentRosterEntryData {
@@ -683,6 +780,22 @@ impl RuntimeHost {
         };
         let scheduling_posture = read_models.agent_posture_for_snapshot(&agent)?;
         let attached_workspaces = db.agent_secondary_workspace_list_entries(&agent);
+        let acp_model = if !agent.execution_driver.is_native() {
+            let request = db.acp_model_request_scoped(&identity.agent_id, identity.incarnation)?;
+            let last_confirmed = agent
+                .acp_session_state
+                .as_ref()
+                .and_then(|session| session.current_model.clone());
+            Some(crate::runtime::acp_model::build_model_view(
+                &agent.execution_driver,
+                last_confirmed,
+                &self.config().stored_config.runtime.acp,
+                request,
+                None,
+            ))
+        } else {
+            None
+        };
         agent_list_entry_from_snapshot_facts(
             identity,
             agent,
@@ -690,6 +803,7 @@ impl RuntimeHost {
             &self.config().default_agent_id,
             scheduling_posture,
             attached_workspaces,
+            acp_model,
         )
     }
 

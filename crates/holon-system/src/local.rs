@@ -16,9 +16,9 @@ use tokio::{
 use super::{
     file::FileHost,
     process::{ProcessHost, ProcessNotStarted, ProcessOutput, RunningProcess},
-    DirEntry, EditOptions, EffectiveExecution, FileContent, FileRead, FileStat, ProcessRequest,
-    ProcessResult, ProgramInvocation, RemoveOptions, RunningProcessExitStatus, StdioSpec,
-    StopSignal, WorkspaceView, WriteOptions,
+    DirEntry, EditOptions, EffectiveExecution, FileContent, FileRead, FileStat, ProcessEnvPolicy,
+    ProcessRequest, ProcessResult, ProgramInvocation, RemoveOptions, RunningProcessExitStatus,
+    StdioSpec, StopSignal, WorkspaceView, WriteOptions,
 };
 
 #[derive(Debug, Default)]
@@ -166,6 +166,17 @@ impl LocalSystem {
         Self::spawn_in_new_process_group(&mut command)?;
         #[cfg(windows)]
         let _ = command;
+        match &req.env_policy {
+            ProcessEnvPolicy::Inherit => {}
+            ProcessEnvPolicy::Exclusive => {
+                command.env_clear();
+            }
+            ProcessEnvPolicy::InheritStripped { remove } => {
+                for key in remove {
+                    command.env_remove(key);
+                }
+            }
+        }
         for (key, value) in &req.env {
             command.env(key, value);
         }
@@ -213,6 +224,15 @@ impl LocalSystem {
             }
         };
         command.cwd(cwd.as_os_str());
+        match &req.env_policy {
+            ProcessEnvPolicy::Inherit => {}
+            ProcessEnvPolicy::Exclusive => command.env_clear(),
+            ProcessEnvPolicy::InheritStripped { remove } => {
+                for key in remove {
+                    command.env_remove(key);
+                }
+            }
+        }
         for (key, value) in &req.env {
             command.env(key, value);
         }

@@ -43,17 +43,16 @@ order: 25
 | Unix socket 客户端回退 | 存在配置的 Unix socket 时，`LocalClient` 先尝试它，再回退到 HTTP。 | 对本地客户端为候选稳定；未记录为通用的远程 API |
 | Bearer 认证 | 当 `require_control_token` 为 true 时，读取路由和 `/api/control/*` 路由要求 `Authorization: Bearer <token>`。 | 候选稳定 |
 | 本地模式 | 不需要 control token 时，服务端信任本地进程边界。 | 候选稳定，但应绑定到明确的部署指引 |
-| 回调能力令牌 | `/api/callbacks/*/:callback_token` 路由通过把令牌解析为外部触发器记录来认证。 | 能力 |
+| Webhook / 回调能力令牌 | `/api/inbox/webhooks/:webhook_token`（以及已废弃兼容别名 `/api/callbacks/wake/:callback_token`）通过在 `inbox.db`（或兼容别名回退到旧版 `external_triggers`）中解析能力令牌完成认证。 | 能力 |
 
 ### 入口信任/认证边界
 
 | 入口类别 | 路由 | 认证边界 | 运行时来源 | 优先级策略 | 稳定性 |
 |---------------|--------|---------------|--------------------|-----------------|-----------|
 | 公共 enqueue | `/api/enqueue`、`/api/agents/:agent_id/enqueue` | bearer 模式下用 Bearer token；local 模式下用本地进程边界。 | 只接受 channel 或 webhook 来源。调用方提供的 `trust` 会被拒绝。channel 来源成为不可信的外部证据；webhook 来源成为集成信号。运行时自有的消息类型会被拒绝。 | 允许 `next`、`normal` 和 `background`；拒绝 `interject`。 | 候选稳定 |
-| 回调能力 | `/api/callbacks/wake/:callback_token`、`/api/callbacks/enqueue/:callback_token` | 路径中的能力令牌必须解析为一个活跃的外部触发器，并与路由的投递模式匹配。完整回调 URL 属于机密。 | 作为外部触发器能力和集成信号被接纳。wake 模式发出运行时自有的检查 tick，而不是把 payload 当作 operator 指令信任。 | 调用方不选择队列优先级。 | 能力 |
+| 收件箱 Webhook 能力 | `/api/inbox/webhooks/:webhook_token`（以及已废弃别名 `/api/callbacks/wake/:callback_token`） | 路径中的能力令牌必须解析为活跃的收件箱 Webhook（或兼容别名下的活跃旧版 `wake_hint` 外部触发器）。完整 URL 属于机密。 | 作为集成信号写入 Agent 的 Event Inbox，并通过 `inbox_wake_bridge` 异步调度唤醒；载荷始终属于不可信外部证据。 | 调用方不选择队列优先级。 | 能力 |
 | Operator 传输绑定 | `/api/control/agents/:agent_id/operator-bindings` | 控制平面认证。输入的投递 Bearer token 会被校验，并在审计事件中脱敏。 | 记录远程 operator 入口和投递回调所使用的绑定。 | 不适用。 | 实验性 |
 | Operator 传输入口 | `/api/control/agents/:agent_id/operator-ingress` | 控制平面认证，外加活跃绑定、匹配的 agent、匹配的 actor，以及（在提供时）匹配的 provider。 | 入队一条带 `operator_instruction` 权威和远程 operator 传输元数据的可信 operator 提示。 | 始终为 `interject`。 | 实验性 |
-| 通用 webhook 兼容 | `/api/webhooks/generic/:agent_id` | bearer 模式下用 Bearer token；local 模式下用本地进程边界。 | 把 JSON payload 转换为来自 `generic_webhook` 的可信集成 webhook 事件；整个 body 就是 payload，因此路由忽略调用方提供的来源信息。 | 始终为 `normal`。 | 内部/调试 |
 
 ### 通用 JSON 与响应行为
 
@@ -225,7 +224,6 @@ SSE 连接，而不是跨越隐藏的间隙继续；客户端从每个 agent 最
 |--------|------|--------|------------------|-----------|-------|
 | `POST` | `/api/enqueue` | `EnqueueRequest`；bearer 模式下的认证头。 | `{ ok, agent_id, message_id }` | 候选稳定 | 入队到默认 agent。 |
 | `POST` | `/api/agents/:agent_id/enqueue` | 路径 `agent_id`；`EnqueueRequest`；bearer 模式下的认证头。 | `{ ok, agent_id, message_id }` | 候选稳定 | 公共调用方不得设置 `trust` 或 `interject` 优先级。 |
-| `POST` | `/api/webhooks/generic/:agent_id` | 路径 `agent_id`；JSON payload；bearer 模式下的认证头。 | `{ ok, agent_id, message_id }` | 内部/调试 | 把 payload 转换为可信集成 webhook 事件的兼容/调试路由。新集成应优先使用公共 enqueue 或回调能力。 |
 
 `EnqueueRequest` 字段：
 
@@ -333,14 +331,14 @@ Skill 管理把库操作和 agent 启用分开：
 | `POST` | `/api/control/agents/:agent_id/skills/install` | `{ kind }` | `{ ok, agent_id, skill_name }` | 已废弃 | add/enable 的兼容别名。 |
 | `POST` | `/api/control/agents/:agent_id/skills/uninstall` | `{ name }` | `{ ok, agent_id, skill_name }` | 已废弃 | remove/disable 的兼容别名。 |
 
-### 回调能力入口
+### Webhook 与已废弃回调能力入口
 
 | 方法 | 路径 | 输入 | 成功响应 | 稳定性 | 备注 |
 |--------|------|--------|------------------|-----------|-------|
-| `POST` | `/api/callbacks/enqueue/:callback_token` | 路径中的能力令牌；任意 body；`Content-Type` 指导 body 解码。 | `{ ok, ...CallbackDeliveryResult }` | 能力 | 令牌必须解析为投递模式为 enqueue 的活跃外部触发器。 |
-| `POST` | `/api/callbacks/wake/:callback_token` | 路径中的能力令牌；任意 body；`Content-Type` 指导 body 解码。 | `{ ok, ...CallbackDeliveryResult }` | 能力 | 令牌必须解析为投递模式为 wake 的活跃外部触发器。 |
-| `GET` | `/api/control/agents/:agent_id/external-triggers` | 路径 `agent_id`；查询 `limit?`、`cursor?`、`fingerprint?`；控制平面认证。 | `{ items, next_cursor? }` | 实验性 | 列出保留的活跃及已吊销触发器，附 16 位十六进制 `token_fingerprint`；不返回 token 与回调 URL。 |
-| `POST` | `/api/control/agents/:agent_id/external-triggers/:external_trigger_id/reveal` | 路径 `agent_id`、`external_trigger_id`；与 `ensure` 使用相同的控制面准入规则。 | `{ external_trigger_id, delivery_mode, token, trigger_url }` | 实验性 | 返回 `Cache-Control: no-store`；不可用时返回 `409 trigger_not_active` 或 `409 token_unavailable`。 |
+| `POST` | `/api/inbox/webhooks/:webhook_token` | 路径中的能力令牌；任意 body；可选标准 webhook/去重请求头。 | `202 Accepted` `{ ok, binding_id, disposition, entry_id?, position? }` | 能力 | 基于 Event Inbox（`inbox.db`）与 `inbox_wake_bridge` 的主 Webhook 入口。 |
+| `POST` | `/api/callbacks/wake/:callback_token` | 路径中的能力令牌；任意 body。 | `202 Accepted`（`Deprecation: true`）`{ ok, binding_id, disposition, entry_id?, position? }` | 已废弃 | 经由 Event Inbox 投递的兼容别名；直接支持 inbox webhook token，也可回退解析活跃的旧版 `wake_hint` 外部触发器。 |
+| `GET` | `/api/control/agents/:agent_id/external-triggers` | 路径 `agent_id`；查询 `limit?`、`cursor?`、`fingerprint?`；控制平面认证。 | `{ items, next_cursor? }` | 已废弃 | 列出保留的活跃及已吊销旧版触发器，附 16 位十六进制 `token_fingerprint`；不返回 token 与回调 URL。请改用 `/api/control/agents/:agent_id/inbox/webhooks`。 |
+| `POST` | `/api/control/agents/:agent_id/external-triggers/:external_trigger_id/reveal` | 路径 `agent_id`、`external_trigger_id`；与 `ensure` 使用相同的控制面准入规则。 | `{ external_trigger_id, delivery_mode, token, trigger_url }` | 已废弃 | 返回 `Cache-Control: no-store`；不可用时返回 `409 trigger_not_active` 或 `409 token_unavailable`。 |
 
 Body 解码规则：
 

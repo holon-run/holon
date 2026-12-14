@@ -345,14 +345,19 @@ fn startup_recovery_requires_unique_attachment_before_checking_terminal() -> Res
     Ok(())
 }
 
-fn insert_admitted_replay_settlement(db: &RuntimeDb, now: chrono::DateTime<Utc>) -> Result<()> {
+fn insert_admitted_replay_settlement(
+    db: &RuntimeDb,
+    now: chrono::DateTime<Utc>,
+    message_id: &str,
+    next_recheck_at: Option<chrono::DateTime<Utc>>,
+) -> Result<()> {
     let record = crate::runtime_db::task_result_settlement::TaskResultSettlementRecord {
         source_projection: None,
         reply_projection: None,
         result_identity: "result:task-execution:1".into(),
         agent_id: "agent-a".into(),
         task_id: "task-execution".into(),
-        message_id: "message-execution".into(),
+        message_id: message_id.into(),
         work_item_id: Some("work-execution".into()),
         rejoin_generation: 1,
         source: crate::domain::execution_protocol::TaskRejoinSource::ParentTurn {
@@ -368,7 +373,7 @@ fn insert_admitted_replay_settlement(db: &RuntimeDb, now: chrono::DateTime<Utc>)
         settled_at: None,
         deferred_reason: None,
         deferred_at: None,
-        next_recheck_at: Some(now - chrono::Duration::hours(1)),
+        next_recheck_at,
         recovery_epoch: 0,
         recovery_attempts: 0,
         last_recovery_root_attempt_id: None,
@@ -599,7 +604,12 @@ fn startup_recovery_finalizes_poisoned_interrupted_replay_pair() -> Result<()> {
         "turn-execution",
         TurnTerminalKind::Aborted,
     ))?;
-    insert_admitted_replay_settlement(&db, now)?;
+    insert_admitted_replay_settlement(
+        &db,
+        now,
+        "message-execution",
+        Some(now - chrono::Duration::hours(1)),
+    )?;
 
     // One startup both interrupts the open attempt for the aborted source
     // and finalizes the poisoned pair instead of leaving a replay anchor
@@ -660,13 +670,10 @@ fn startup_recovery_finalizes_poisoned_interrupted_replay_pair() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn startup_recovery_finalizes_completed_replay_pair_as_processed() -> Result<()> {
-    let (_dir, db) = runtime_db()?;
+fn seed_completed_replay_pair(db: &RuntimeDb, now: chrono::DateTime<Utc>) -> Result<()> {
     db.agent_states()
         .upsert_for_fixture(&AgentState::new("agent-a"))?;
     db.agent_identities().upsert(&active_agent("agent-a"))?;
-    let now = Utc::now();
     let admission = execution_admission("message-execution", "attempt-execution", "work-execution");
     db.transitions().commit_queue_with_execution_protocol(
         &QueueTransitionCommand {
@@ -706,7 +713,108 @@ fn startup_recovery_finalizes_completed_replay_pair_as_processed() -> Result<()>
         "turn-execution",
         TurnTerminalKind::Completed,
     ))?;
-    insert_admitted_replay_settlement(&db, now)?;
+    Ok(())
+}
+
+#[test]
+fn startup_reconciles_historical_admission_once_across_restarts() -> Result<()> {
+    use crate::runtime_db::task_result_settlement::{
+        TaskResultSettlementDisposition as Disposition, TaskResultSettlementState as State,
+    };
+    let (dir, db) = runtime_db()?;
+    let now = Utc::now();
+    seed_completed_replay_pair(&db, now)?;
+    // Reproduce a legacy admission left behind by a finished activation.
+    assert_eq!(
+        db.recover_interrupted_runtime_state_at_startup()?
+            .interrupted_attempts_finalized,
+        1
+    );
+    let result_id = "message-task-result";
+    insert_admitted_replay_settlement(&db, now, result_id, None)?;
+    let mut parent = TurnRecord::new("agent-a", "turn-parent", 1);
+    db.turn_records().upsert(&parent)?;
+    assert_eq!(
+        db.recover_interrupted_runtime_state_at_startup()?
+            .historical_admissions_settled,
+        0
+    );
+    assert_eq!(
+        db.task_result_settlements()
+            .latest_for_message(result_id)?
+            .unwrap()
+            .state,
+        State::CallerAdmitted
+    );
+    parent.terminal = Some(TurnTerminalSummary {
+        kind: TurnTerminalKind::Interrupted,
+        reason: None,
+        no_brief_reason: None,
+        completed_at: now,
+        duration_ms: 5,
+    });
+    db.turn_records().upsert(&parent)?;
+    // The trigger is processed, but the result itself is still queued.
+    let mut source = QueueEntryRecord {
+        message_id: result_id.into(),
+        agent_id: "agent-a".into(),
+        priority: Priority::Normal,
+        status: QueueEntryStatus::Queued,
+        created_at: now,
+        updated_at: now,
+    };
+    db.queue_entries().upsert(&source)?;
+    assert_eq!(
+        db.recover_interrupted_runtime_state_at_startup()?
+            .historical_admissions_settled,
+        0
+    );
+    source.status = QueueEntryStatus::Dequeued;
+    db.queue_entries().upsert(&source)?;
+    source.status = QueueEntryStatus::Processed;
+    db.queue_entries().upsert(&source)?;
+    drop(db);
+    for expected in [1, 0] {
+        let db = RuntimeDb::open_and_migrate(
+            dir.path().join("state/runtime.sqlite"),
+            dir.path().join("state/runtime.lock"),
+        )?;
+        let report = db.recover_interrupted_runtime_state_at_startup()?;
+        assert_eq!(report.historical_admissions_settled, expected);
+        let record = db
+            .task_result_settlements()
+            .latest_for_message(result_id)?
+            .unwrap();
+        assert_eq!(record.state, State::Settled);
+        assert_eq!(record.disposition, Some(Disposition::InvalidOrStale));
+        assert!(record.settled_at.is_some());
+        let events = db.audit_events().recent(Some("agent-a"), 20)?;
+        let mut audits = events
+            .iter()
+            .filter(|e| e.kind == "startup_historical_admission_settled");
+        let audit = audits.next().expect("historical repair audit");
+        assert_eq!(audit.data["attempt_id"], "attempt-execution");
+        assert_eq!(audit.data["settled_settlements"], 1);
+        assert_eq!(
+            audit.data["settlement_disposition"],
+            Disposition::InvalidOrStale.as_str()
+        );
+        assert!(audits.next().is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn startup_recovery_finalizes_completed_replay_pair_as_processed() -> Result<()> {
+    let (_dir, db) = runtime_db()?;
+    let now = Utc::now();
+    seed_completed_replay_pair(&db, now)?;
+    insert_admitted_replay_settlement(
+        &db,
+        now,
+        "message-execution",
+        Some(now - chrono::Duration::hours(1)),
+    )?;
 
     let report = db.recover_interrupted_runtime_state_at_startup()?;
     assert_eq!(report.interrupted_attempts_finalized, 1);

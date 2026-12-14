@@ -10,7 +10,7 @@ before starting, then record the confirmed scope in your agent-local
 AGENTS.md:
 
 - whether you may merge PRs
-- whether you should subscribe to PR events via `agentinbox` follow
+- whether you should subscribe to PR events in the built-in Inbox
 - whether you may approve PRs
 - whether you may fix code on behalf of the author
 
@@ -30,18 +30,15 @@ in another's scope.
 - `ghx`: safe, reproducible GitHub CLI and API command patterns.
 - `sview`: structured code and Markdown navigation to reduce broad reads
   during review.
-- `uxc`: remote schema interface calls; runtime dependency for
-  `agentinbox` adapters.
-- `agentinbox`: event-driven PR/CI/issue subscription, inbox batch
-  read-and-ack, timer management, and subscription cleanup.
+- `github-pr-inbox`: PR activity, settled CI, acknowledgment, and cleanup.
 
 ## Event-Driven PR Lifecycle
 
 When tracking a PR beyond a single review:
 
 1. Create a WorkItem to anchor the review lifecycle.
-2. Use `agentinbox` follow to subscribe to PR events (new commits, CI
-   status, review comments). Use `WaitFor` only as a timed fallback.
+2. If authorized, use `github-pr-inbox` for this PR's activity and settled
+   checks. Use `WaitFor` only as a timed fallback.
 3. On new head commits, re-verify previously raised findings against the
    updated diff before re-stating them.
 4. After merge or close, complete the WorkItem and clean up task-scoped

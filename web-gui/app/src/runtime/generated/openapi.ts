@@ -1061,26 +1061,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/callbacks/enqueue/{callback_token}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Callback enqueue ingress
-         * @description Capability-token callback ingress for enqueue delivery. The token is a secret path segment and examples intentionally use a placeholder.
-         */
-        post: operations["callbackEnqueue"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/callbacks/wake/{callback_token}": {
         parameters: {
             query?: never;
@@ -1091,8 +1071,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Callback wake ingress
-         * @description Capability-token callback ingress for wake delivery. The token is a secret path segment and examples intentionally use a placeholder.
+         * Callback wake ingress (deprecated)
+         * @description Deprecated compatibility alias for /api/inbox/webhooks/{webhook_token}. Resolves inbox webhook tokens first and falls back to active legacy external triggers, committing events into the Event Inbox ledger and returning Deprecation: true.
          */
         post: operations["callbackWake"];
         delete?: never;
@@ -3689,26 +3669,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/webhooks/generic/{agent_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Generic webhook
-         * @description Convert an arbitrary JSON webhook body into a trusted integration message.
-         */
-        post: operations["genericWebhook"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/workspaces/{workspace_id}/files": {
         parameters: {
             query?: never;
@@ -3781,6 +3741,23 @@ export interface components {
         AckDeadLetterRequest: {
             /** Format: uint64 */
             identity_incarnation: number;
+        };
+        /** @enum {string} */
+        AcpModelAttempt: "pending" | "accepted" | "confirmed" | "failed";
+        AcpModelChoice: {
+            id: string;
+            name: string;
+        };
+        /** @enum {string} */
+        AcpModelSource: "agent" | "profile" | "harness";
+        AcpModelView: {
+            attempt?: components["schemas"]["AcpModelAttempt"] | null;
+            choices: components["schemas"]["AcpModelChoice"][];
+            current_model?: string | null;
+            failure?: string | null;
+            last_confirmed_model?: string | null;
+            requested_model?: string | null;
+            source: components["schemas"]["AcpModelSource"];
         };
         ActiveWorkspaceEntry: {
             access_mode: components["schemas"]["WorkspaceAccessMode"];
@@ -4460,6 +4437,47 @@ export interface components {
                 revision: number;
             }[];
             name?: string | null;
+            /** @description Unified driver-aware runtime model view; omitted for older payloads. */
+            runtime_model?: {
+                acp?: {
+                    /** @enum {string|null} */
+                    attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                    choices: {
+                        id: string;
+                        name: string;
+                    }[];
+                    current_model?: string | null;
+                    failure?: string | null;
+                    last_confirmed_model?: string | null;
+                    requested_model?: string | null;
+                    /** @enum {string} */
+                    source: "agent" | "profile" | "harness";
+                } | null;
+                kind: string;
+                native?: {
+                    active_model?: string | null;
+                    effective_fallback_models?: string[];
+                    effective_model: string;
+                    /**
+                     * @description User preference; adapters own wire values such as Codex's `priority`.
+                     * @enum {string|null}
+                     */
+                    effective_service_tier?: "default" | "fast" | "ultrafast" | null;
+                    /** @default false */
+                    fallback_active: boolean;
+                    override_model?: string | null;
+                    override_reasoning_effort?: string | null;
+                    /**
+                     * @description User preference; adapters own wire values such as Codex's `priority`.
+                     * @enum {string|null}
+                     */
+                    override_service_tier?: "default" | "fast" | "ultrafast" | null;
+                    requested_model?: string | null;
+                    runtime_default_model: string;
+                    /** @enum {string} */
+                    source: "runtime_default" | "agent_override";
+                } | null;
+            } | null;
             /** Format: date-time */
             updated_at: string;
         };
@@ -4476,6 +4494,28 @@ export interface components {
              */
             oldest_retained_seq: number;
         };
+        /**
+         * @description Driver selection and its ACP harness binding.
+         *
+         *      Driver selection is configuration, not protocol: callers never address a
+         *      harness session or process directly.
+         */
+        AgentExecutionDriver: {
+            /** @description ACP harness profile name; falls back to the runtime default profile. */
+            harness_profile?: string | null;
+            /** @default native */
+            kind: components["schemas"]["AgentExecutionDriverKind"];
+            /** @description Role text delivered through the negotiated persona channel. */
+            role?: string | null;
+        };
+        /**
+         * @description Which execution engine owns an agent's inner turn loop.
+         *
+         *      `native` keeps Holon's own provider turn. `acp` hands the inner loop to an
+         *      external ACP harness process that the runtime supervises.
+         * @enum {string}
+         */
+        AgentExecutionDriverKind: "native" | "acp";
         /** @description Identifies one canonical record for hydration termination (tombstone) or batch resolution (reference). */
         AgentHydrationKey: {
             record_id: string;
@@ -4527,6 +4567,8 @@ export interface components {
             attached_workspaces?: components["schemas"]["AgentListWorkspaceEntry"][];
             current_run_id?: string | null;
             direct_supervisor_agent_id?: string | null;
+            /** @description Configuration-level execution driver; omitted for older payloads. */
+            execution_driver?: components["schemas"]["AgentExecutionDriver"] | null;
             /**
              * Format: uint
              * @default 0
@@ -4550,6 +4592,8 @@ export interface components {
              */
             pending: number;
             root_supervisor_agent_id?: string | null;
+            /** @description Unified driver-aware runtime model view; omitted for older payloads. */
+            runtime_model?: components["schemas"]["RuntimeModelView"] | null;
             /**
              * @default {
              *       "posture": "unknown",
@@ -4977,6 +5021,47 @@ export interface components {
                     /** @enum {string} */
                     source: "runtime_default" | "agent_override";
                 };
+                /** @description Unified driver-aware runtime model view; omitted for older payloads. */
+                runtime_model?: {
+                    acp?: {
+                        /** @enum {string|null} */
+                        attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                        choices: {
+                            id: string;
+                            name: string;
+                        }[];
+                        current_model?: string | null;
+                        failure?: string | null;
+                        last_confirmed_model?: string | null;
+                        requested_model?: string | null;
+                        /** @enum {string} */
+                        source: "agent" | "profile" | "harness";
+                    } | null;
+                    kind: string;
+                    native?: {
+                        active_model?: string | null;
+                        effective_fallback_models?: string[];
+                        effective_model: string;
+                        /**
+                         * @description User preference; adapters own wire values such as Codex's `priority`.
+                         * @enum {string|null}
+                         */
+                        effective_service_tier?: "default" | "fast" | "ultrafast" | null;
+                        /** @default false */
+                        fallback_active: boolean;
+                        override_model?: string | null;
+                        override_reasoning_effort?: string | null;
+                        /**
+                         * @description User preference; adapters own wire values such as Codex's `priority`.
+                         * @enum {string|null}
+                         */
+                        override_service_tier?: "default" | "fast" | "ultrafast" | null;
+                        requested_model?: string | null;
+                        runtime_default_model: string;
+                        /** @enum {string} */
+                        source: "runtime_default" | "agent_override";
+                    } | null;
+                } | null;
                 /**
                  * @default {
                  *       "posture": "unknown",
@@ -5263,6 +5348,22 @@ export interface components {
                 }[];
                 current_run_id?: string | null;
                 direct_supervisor_agent_id?: string | null;
+                /** @description Configuration-level execution driver; omitted for older payloads. */
+                execution_driver?: {
+                    /** @description ACP harness profile name; falls back to the runtime default profile. */
+                    harness_profile?: string | null;
+                    /**
+                     * @description Which execution engine owns an agent's inner turn loop.
+                     *
+                     *      `native` keeps Holon's own provider turn. `acp` hands the inner loop to an
+                     *      external ACP harness process that the runtime supervises.
+                     * @default native
+                     * @enum {string}
+                     */
+                    kind: "native" | "acp";
+                    /** @description Role text delivered through the negotiated persona channel. */
+                    role?: string | null;
+                } | null;
                 /**
                  * Format: uint
                  * @default 0
@@ -5355,6 +5456,47 @@ export interface components {
                  */
                 pending: number;
                 root_supervisor_agent_id?: string | null;
+                /** @description Unified driver-aware runtime model view; omitted for older payloads. */
+                runtime_model?: {
+                    acp?: {
+                        /** @enum {string|null} */
+                        attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                        choices: {
+                            id: string;
+                            name: string;
+                        }[];
+                        current_model?: string | null;
+                        failure?: string | null;
+                        last_confirmed_model?: string | null;
+                        requested_model?: string | null;
+                        /** @enum {string} */
+                        source: "agent" | "profile" | "harness";
+                    } | null;
+                    kind: string;
+                    native?: {
+                        active_model?: string | null;
+                        effective_fallback_models?: string[];
+                        effective_model: string;
+                        /**
+                         * @description User preference; adapters own wire values such as Codex's `priority`.
+                         * @enum {string|null}
+                         */
+                        effective_service_tier?: "default" | "fast" | "ultrafast" | null;
+                        /** @default false */
+                        fallback_active: boolean;
+                        override_model?: string | null;
+                        override_reasoning_effort?: string | null;
+                        /**
+                         * @description User preference; adapters own wire values such as Codex's `priority`.
+                         * @enum {string|null}
+                         */
+                        override_service_tier?: "default" | "fast" | "ultrafast" | null;
+                        requested_model?: string | null;
+                        runtime_default_model: string;
+                        /** @enum {string} */
+                        source: "runtime_default" | "agent_override";
+                    } | null;
+                } | null;
                 /**
                  * @default {
                  *       "posture": "unknown",
@@ -5513,6 +5655,22 @@ export interface components {
                     }[];
                     current_run_id?: string | null;
                     direct_supervisor_agent_id?: string | null;
+                    /** @description Configuration-level execution driver; omitted for older payloads. */
+                    execution_driver?: {
+                        /** @description ACP harness profile name; falls back to the runtime default profile. */
+                        harness_profile?: string | null;
+                        /**
+                         * @description Which execution engine owns an agent's inner turn loop.
+                         *
+                         *      `native` keeps Holon's own provider turn. `acp` hands the inner loop to an
+                         *      external ACP harness process that the runtime supervises.
+                         * @default native
+                         * @enum {string}
+                         */
+                        kind: "native" | "acp";
+                        /** @description Role text delivered through the negotiated persona channel. */
+                        role?: string | null;
+                    } | null;
                     /**
                      * Format: uint
                      * @default 0
@@ -5605,6 +5763,47 @@ export interface components {
                      */
                     pending: number;
                     root_supervisor_agent_id?: string | null;
+                    /** @description Unified driver-aware runtime model view; omitted for older payloads. */
+                    runtime_model?: {
+                        acp?: {
+                            /** @enum {string|null} */
+                            attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                            choices: {
+                                id: string;
+                                name: string;
+                            }[];
+                            current_model?: string | null;
+                            failure?: string | null;
+                            last_confirmed_model?: string | null;
+                            requested_model?: string | null;
+                            /** @enum {string} */
+                            source: "agent" | "profile" | "harness";
+                        } | null;
+                        kind: string;
+                        native?: {
+                            active_model?: string | null;
+                            effective_fallback_models?: string[];
+                            effective_model: string;
+                            /**
+                             * @description User preference; adapters own wire values such as Codex's `priority`.
+                             * @enum {string|null}
+                             */
+                            effective_service_tier?: "default" | "fast" | "ultrafast" | null;
+                            /** @default false */
+                            fallback_active: boolean;
+                            override_model?: string | null;
+                            override_reasoning_effort?: string | null;
+                            /**
+                             * @description User preference; adapters own wire values such as Codex's `priority`.
+                             * @enum {string|null}
+                             */
+                            override_service_tier?: "default" | "fast" | "ultrafast" | null;
+                            requested_model?: string | null;
+                            runtime_default_model: string;
+                            /** @enum {string} */
+                            source: "runtime_default" | "agent_override";
+                        } | null;
+                    } | null;
                     /**
                      * @default {
                      *       "posture": "unknown",
@@ -10539,6 +10738,18 @@ export interface components {
         };
         /** @enum {string} */
         RuntimeErrorDomain: "runtime" | "storage" | "policy" | "io" | "conflict" | "not_found" | "validation" | "provider" | "tool" | "task" | "http" | "unknown";
+        /**
+         * @description Unified driver-aware runtime model view exposed on agent list, detail, and state DTOs.
+         *
+         *      Uses an explicit `kind` string discriminator with optional typed payloads so
+         *      older OpenAPI/Kotlin/Swift/TypeScript clients ignore unknown future driver kinds
+         *      without failing deserialization.
+         */
+        RuntimeModelView: {
+            acp?: components["schemas"]["AcpModelView"] | null;
+            kind: string;
+            native?: components["schemas"]["SlimAgentModelDto"] | null;
+        };
         /** SchedulerRepairInspection */
         SchedulerRepairInspection: {
             active_waits: {
@@ -10868,6 +11079,20 @@ export interface components {
             material: string;
             password?: string | null;
             username?: string | null;
+        };
+        SlimAgentModelDto: {
+            active_model?: string | null;
+            effective_fallback_models?: string[];
+            effective_model: string;
+            effective_service_tier?: components["schemas"]["ServiceTier"] | null;
+            /** @default false */
+            fallback_active: boolean;
+            override_model?: string | null;
+            override_reasoning_effort?: string | null;
+            override_service_tier?: components["schemas"]["ServiceTier"] | null;
+            requested_model?: string | null;
+            runtime_default_model: string;
+            source: components["schemas"]["AgentModelSource"];
         };
         /** SlimTaskDto */
         SlimTaskDto: {
@@ -14313,51 +14538,6 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
-        responses: {
-            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["JsonValue"];
-                };
-            };
-            /** @description Client error JSON response. */
-            "4XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Server error JSON response. */
-            "5XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    callbackEnqueue: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Opaque callback capability token. This is a secret and must not be exposed in examples. */
-                callback_token: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CallbackBody"];
-            };
-        };
         responses: {
             /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
             200: {
@@ -20362,51 +20542,6 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
-        responses: {
-            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["JsonValue"];
-                };
-            };
-            /** @description Client error JSON response. */
-            "4XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Server error JSON response. */
-            "5XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    genericWebhook: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Agent id. */
-                agent_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["GenericJsonPayload"];
-            };
-        };
         responses: {
             /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
             200: {

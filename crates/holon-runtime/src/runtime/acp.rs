@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{anyhow, ensure, Context, Result};
 use holon_acp::harness::{AcpHarnessSpec, LaunchRequest, SandboxMode};
@@ -34,7 +34,7 @@ use crate::system::process::{
     RegisteredProcessGroupProbe, RegisteredProcessGroupQuiescence, RunningProcess,
 };
 use crate::system::{
-    CaptureSpec, EffectiveExecution, ProcessHost, ProcessPurpose, ProcessRequest,
+    CaptureSpec, EffectiveExecution, ProcessEnvPolicy, ProcessHost, ProcessPurpose, ProcessRequest,
     ProgramInvocation, StdioSpec, StopSignal,
 };
 use crate::types::{AuthorityClass, ToolExecutionRecord, ToolExecutionStatus, TranscriptEntry};
@@ -50,8 +50,61 @@ const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long to wait for the process group to report itself empty.
 const PROCESS_GROUP_QUIESCENCE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Resident ACP sessions are retired after a bounded idle period.
-const ACP_IDLE_RETIREMENT: Duration = Duration::from_secs(60);
+const ACP_STDERR_TAIL_MAX_BYTES: usize = 16 * 1024;
+const ACP_STDERR_SETTLE_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Bounded ring buffer retaining the trailing bytes written to a harness process's stderr.
+#[derive(Clone, Default)]
+struct BoundedStderrTail {
+    bytes: Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
+    eof: Arc<std::sync::atomic::AtomicBool>,
+    eof_notify: Arc<tokio::sync::Notify>,
+}
+
+impl BoundedStderrTail {
+    fn push(&self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut buf = self.bytes.lock().unwrap_or_else(|err| err.into_inner());
+        if chunk.len() >= ACP_STDERR_TAIL_MAX_BYTES {
+            buf.clear();
+            buf.extend(&chunk[chunk.len() - ACP_STDERR_TAIL_MAX_BYTES..]);
+            return;
+        }
+        let total = buf.len() + chunk.len();
+        if total > ACP_STDERR_TAIL_MAX_BYTES {
+            buf.drain(..(total - ACP_STDERR_TAIL_MAX_BYTES));
+        }
+        buf.extend(chunk);
+    }
+
+    fn mark_eof(&self) {
+        self.eof.store(true, std::sync::atomic::Ordering::Release);
+        self.eof_notify.notify_waiters();
+    }
+
+    fn snapshot(&self) -> Option<String> {
+        let buf = self.bytes.lock().unwrap_or_else(|err| err.into_inner());
+        if buf.is_empty() {
+            return None;
+        }
+        let bytes: Vec<u8> = buf.iter().copied().collect();
+        let text = String::from_utf8_lossy(&bytes);
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    async fn snapshot_settled(&self) -> Option<String> {
+        if !self.eof.load(std::sync::atomic::Ordering::Acquire) {
+            let notified = self.eof_notify.notified();
+            if !self.eof.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = tokio::time::timeout(ACP_STDERR_SETTLE_TIMEOUT, notified).await;
+            }
+        }
+        self.snapshot()
+    }
+}
 
 /// Harness binding resolved for one ACP-driven agent.
 #[derive(Debug, Clone)]
@@ -1247,6 +1300,7 @@ pub(crate) struct AcpTurnMetadata {
     pub(crate) turn_id: String,
     pub(crate) turn_index: u64,
     pub(crate) work_item_id: Option<String>,
+    pub(crate) authority_class: crate::types::AuthorityClass,
 }
 
 impl AcpTurnMetadata {
@@ -1261,6 +1315,7 @@ impl AcpTurnMetadata {
         execution_work_item_id: Option<Option<&str>>,
         current_turn_work_item_id: Option<&str>,
         current_work_item_id: Option<&str>,
+        authority_class: crate::types::AuthorityClass,
     ) -> Result<Self> {
         let turn_id = current_turn_id
             .map(str::trim)
@@ -1281,6 +1336,7 @@ impl AcpTurnMetadata {
             turn_id,
             turn_index,
             work_item_id,
+            authority_class,
         })
     }
 }
@@ -1325,6 +1381,66 @@ fn acp_assistant_round_entry(
     }
 }
 
+const ACP_TOOL_SUMMARY_MAX_CHARS: usize = 200;
+const ACP_TOOL_PAYLOAD_MAX_BYTES: usize = 16 * 1024;
+const ACP_TOOL_PAYLOAD_PREVIEW_CHARS: usize = 4000;
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for ch in text.chars().take(max_chars) {
+        out.push(ch);
+    }
+    out
+}
+
+fn acp_tool_name(kind: Option<&str>) -> String {
+    match kind {
+        Some(
+            kind @ ("read" | "edit" | "delete" | "move" | "search" | "execute" | "think" | "fetch"
+            | "switch_mode"),
+        ) => format!("ACP tool ({kind})"),
+        _ => "ACP tool".to_string(),
+    }
+}
+
+fn acp_tool_payload_name(extra: &Map<String, Value>) -> Option<String> {
+    extra
+        .get("toolName")
+        .or_else(|| extra.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| truncate_chars(name, ACP_TOOL_SUMMARY_MAX_CHARS))
+}
+
+fn acp_tool_summary(
+    title: Option<&str>,
+    payload_name: Option<&str>,
+    fallback_tool_name: &str,
+) -> String {
+    title
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(|title| truncate_chars(title, ACP_TOOL_SUMMARY_MAX_CHARS))
+        .or_else(|| payload_name.map(|name| truncate_chars(name, ACP_TOOL_SUMMARY_MAX_CHARS)))
+        .unwrap_or_else(|| fallback_tool_name.to_string())
+}
+
+fn bound_acp_tool_payload(value: &Value) -> Value {
+    let serialized = match serde_json::to_string(value) {
+        Ok(serialized) => serialized,
+        Err(_) => return Value::Null,
+    };
+    if serialized.len() <= ACP_TOOL_PAYLOAD_MAX_BYTES {
+        return value.clone();
+    }
+    json!({
+        "truncated": true,
+        "original_bytes": serialized.len(),
+        "preview": truncate_chars(&serialized, ACP_TOOL_PAYLOAD_PREVIEW_CHARS),
+    })
+}
+
 /// Live activity uses the same transcript and tool sources as the conversation
 /// feed. The assistant row becomes the settled round; the tool rows are only
 /// observations, never Holon dispatches.
@@ -1360,7 +1476,7 @@ impl AcpLiveProgress {
         turn: &AcpTurnMetadata,
         update: &SessionUpdate,
     ) -> Result<bool> {
-        let (call_id, kind, status) = match update {
+        let (call_id, kind, status, title, payload_name, raw_input, raw_output) = match update {
             SessionUpdate::AgentMessageChunk { content } => {
                 if let Some(text) = content.as_text() {
                     // Bound live writes to the conversation preview; settled
@@ -1390,48 +1506,96 @@ impl AcpLiveProgress {
                         .as_ref()
                         .unwrap_or(&ToolCallStatus::Pending),
                 ),
+                tool_call.title.as_deref(),
+                acp_tool_payload_name(&tool_call.extra),
+                tool_call.raw_input.as_ref(),
+                tool_call.raw_output.as_ref().or(tool_call.content.as_ref()),
             ),
             SessionUpdate::ToolCallUpdate { tool_call_update } => (
                 &tool_call_update.tool_call_id,
                 tool_call_update.kind.as_deref(),
                 tool_call_update.status.as_ref(),
+                tool_call_update.title.as_deref(),
+                acp_tool_payload_name(&tool_call_update.extra),
+                tool_call_update.raw_input.as_ref(),
+                tool_call_update
+                    .raw_output
+                    .as_ref()
+                    .or(tool_call_update.content.as_ref()),
             ),
             _ => return Ok(false),
         };
         let status = match status {
             Some(ToolCallStatus::Pending | ToolCallStatus::InProgress) => {
                 // Pending is reserved for native external-command attempts.
-                ToolExecutionStatus::Deferred
+                Some(ToolExecutionStatus::Deferred)
             }
-            Some(ToolCallStatus::Completed) => ToolExecutionStatus::Success,
-            Some(ToolCallStatus::Failed) => ToolExecutionStatus::Error,
-            Some(ToolCallStatus::Unknown) | None => return Ok(false),
+            Some(ToolCallStatus::Completed) => Some(ToolExecutionStatus::Success),
+            Some(ToolCallStatus::Failed) => Some(ToolExecutionStatus::Error),
+            Some(ToolCallStatus::Unknown) | None => None,
         };
         if call_id.is_empty() {
             return Ok(false);
         }
         let now = runtime.now();
         if let Some(record) = self.tools.get_mut(call_id) {
-            if record.status == status
-                || (status == ToolExecutionStatus::Deferred && record.completed_at.is_some())
+            if matches!(status, Some(ToolExecutionStatus::Deferred))
+                && record.completed_at.is_some()
             {
                 return Ok(false);
             }
-            record.status = status;
-            record.completed_at = Some(now);
+            let mut changed = false;
+            if let Some(next_status) = status {
+                if record.status != next_status {
+                    record.status = next_status;
+                    if record.status != ToolExecutionStatus::Deferred {
+                        record.completed_at = Some(now);
+                        record.duration_ms = now
+                            .signed_duration_since(record.created_at)
+                            .num_milliseconds()
+                            .max(0) as u64;
+                    }
+                    changed = true;
+                }
+            }
+            if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
+                let next_summary = truncate_chars(title, ACP_TOOL_SUMMARY_MAX_CHARS);
+                if record.summary != next_summary {
+                    record.summary = next_summary;
+                    changed = true;
+                }
+            } else if let Some(name) = payload_name.as_deref() {
+                if record.summary == record.tool_name && record.summary != name {
+                    record.summary = name.to_string();
+                    changed = true;
+                }
+            }
+            if let Some(input) = raw_input {
+                let bounded = bound_acp_tool_payload(input);
+                if record.input != bounded {
+                    record.input = bounded;
+                    changed = true;
+                }
+            }
+            if let Some(output) = raw_output {
+                let bounded = bound_acp_tool_payload(output);
+                if record.output != bounded {
+                    record.output = bounded;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return Ok(false);
+            }
             runtime.persist_tool_execution_evidence(record).await?;
             return Ok(true);
         }
 
-        // Free-form titles and payloads can contain commands, arguments or
-        // results. Only a recognized kind enters the public activity.
-        let tool_name = match kind {
-            Some(
-                kind @ ("read" | "edit" | "delete" | "move" | "search" | "execute" | "think"
-                | "fetch" | "switch_mode"),
-            ) => format!("ACP tool ({kind})"),
-            _ => "ACP tool".to_string(),
+        let Some(status) = status else {
+            return Ok(false);
         };
+        let tool_name = acp_tool_name(kind);
+        let summary = acp_tool_summary(title, payload_name.as_deref(), &tool_name);
         let record = ToolExecutionRecord {
             id: crate::ids::tool_execution_id(),
             agent_id: self.assistant.agent_id.clone(),
@@ -1444,9 +1608,11 @@ impl AcpLiveProgress {
             duration_ms: 0,
             authority_class: AuthorityClass::ExternalEvidence,
             status,
-            input: Value::Null,
-            output: Value::Null,
-            summary: "Tool observed via ACP".into(),
+            input: raw_input.map(bound_acp_tool_payload).unwrap_or(Value::Null),
+            output: raw_output
+                .map(bound_acp_tool_payload)
+                .unwrap_or(Value::Null),
+            summary,
             call_binding: None,
             invocation_surface: Some("acp".into()),
         };
@@ -1477,9 +1643,15 @@ fn project_updates(updates: &[SessionUpdate]) -> AcpTurnProjection {
             }
             SessionUpdate::AgentThoughtChunk { content } => {
                 if let Some(text) = content.as_text() {
-                    projection.blocks.push(ModelBlock::ReasoningText {
-                        text: text.to_string(),
-                    });
+                    if let Some(ModelBlock::ReasoningText { text: previous }) =
+                        projection.blocks.last_mut()
+                    {
+                        previous.push_str(text);
+                    } else {
+                        projection.blocks.push(ModelBlock::ReasoningText {
+                            text: text.to_string(),
+                        });
+                    }
                 }
             }
             SessionUpdate::ToolCall { tool_call } => {
@@ -1627,6 +1799,8 @@ struct ResolvedProfile {
     interaction_timeout: Duration,
     /// Whether the launch suppresses the harness' own upstream telemetry.
     disable_telemetry: bool,
+    /// Optional harness log file path passed via `LaunchRequest.log_file`.
+    log_file: Option<String>,
     /// Whether the launch may pass the profile's declared permission-bypass
     /// flag. The static gate still rejects any undeclared bypass argument.
     dangerously_skip_permissions: bool,
@@ -1710,7 +1884,7 @@ fn resolve_profile(
 
     let sandbox = match overrides.and_then(|profile| profile.sandbox.clone()) {
         Some(value) => parse_sandbox_mode(&value)?,
-        None => default_sandbox_mode(execution),
+        None => default_sandbox_mode(&binding.profile, execution),
     };
 
     let mut env = spec.filter_env(&current_process_env());
@@ -1728,6 +1902,19 @@ fn resolve_profile(
             "ACP interaction_timeout_ms must be greater than zero"
         ));
     }
+    if let Some(idle_ms) = config.idle_retirement_ms {
+        ensure!(
+            idle_ms > 0 && idle_ms <= crate::config::MAX_ACP_IDLE_RETIREMENT_MS,
+            "ACP idle_retirement_ms must be between 1 and {}",
+            crate::config::MAX_ACP_IDLE_RETIREMENT_MS
+        );
+    }
+    let log_file = overrides.and_then(|profile| profile.log_file.clone());
+    ensure!(
+        log_file.as_ref().is_none_or(|path| !path.trim().is_empty()),
+        "runtime.acp.profiles.{}.log_file requires a non-empty log file path",
+        binding.profile
+    );
 
     // Telemetry is suppressed by default for profiles that declare the flag.
     let disable_telemetry = config.disable_telemetry(&binding.profile);
@@ -1754,13 +1941,22 @@ fn resolve_profile(
         permission_mode,
         interaction_timeout,
         disable_telemetry,
+        log_file,
         dangerously_skip_permissions,
         permission_bypass_source,
     })
 }
 
 /// The sandbox mode implied by the bound execution scope.
-fn default_sandbox_mode(execution: &EffectiveExecution) -> SandboxMode {
+///
+/// Antigravity's `--sandbox` only restricts terminal commands and blocks
+/// Holon's local control socket (`holon.sock`) and loopback callbacks, so
+/// `antigravity` defaults to `FullAccess` and keeps `--sandbox` opt-in via
+/// `runtime.acp.profiles.antigravity.sandbox`.
+fn default_sandbox_mode(profile_name: &str, execution: &EffectiveExecution) -> SandboxMode {
+    if profile_name == holon_acp::antigravity::NAME {
+        return SandboxMode::FullAccess;
+    }
     match execution.workspace.access_mode() {
         Some(crate::system::WorkspaceAccessMode::SharedRead) => SandboxMode::ReadOnly,
         Some(crate::system::WorkspaceAccessMode::ExclusiveWrite) => SandboxMode::WorkspaceWrite,
@@ -1798,6 +1994,117 @@ fn harness_env(env: &BTreeMap<String, String>) -> Vec<(String, String)> {
     env.iter()
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect()
+}
+
+/// Base system variables a cleared Windows environment still needs.
+///
+/// The harness runs with `ProcessEnvPolicy::Exclusive`, so on Windows the
+/// allowlisted profile environment alone would miss variables every child
+/// process startup path relies on (`CreateProcess` semantics keep a few keys
+/// required for system paths and shell resolution).
+/// `PATH` is included because Windows commonly spells it `Path`, which
+/// case-sensitive allowlist matching drops; without it the harness loses
+/// executable lookup paths.
+#[cfg(windows)]
+const WINDOWS_SYSTEM_ENV: &[&str] = &[
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "PATH",
+];
+
+/// Non-sensitive Holon identity and control-plane deployment environment
+/// injected into an ACP harness process on top of `ProcessEnvPolicy::Exclusive` (#5267).
+///
+/// All values come strictly from the current agent, current turn authority, and
+/// runtime deployment config — never inherited from host `HOLON_*` variables.
+/// Secrets (`HOLON_CONTROL_TOKEN`, `HOLON_CONTROL_AUTH_MODE`) and per-turn
+/// provenance (`HOLON_CALLER_SOURCE_*`) are never included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AcpControlEnv {
+    agent_id: String,
+    agent_home: PathBuf,
+    authority_class: crate::types::AuthorityClass,
+    external_trigger_url: Option<String>,
+    deployment_env: Vec<(String, String)>,
+}
+
+fn is_holon_env_key(key: &str) -> bool {
+    key.as_bytes()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"HOLON_"))
+}
+
+fn is_allowed_acp_deployment_env_key(key: &str) -> bool {
+    matches!(key, "HOLON_HOME" | "HOLON_SOCKET_PATH" | "HOLON_HTTP_ADDR")
+}
+
+impl AcpControlEnv {
+    fn to_env_pairs(&self) -> Result<Vec<(String, String)>> {
+        let authority_class = serde_json::to_string(&self.authority_class)?
+            .trim_matches('"')
+            .to_string();
+        let mut pairs = Vec::with_capacity(7 + self.deployment_env.len());
+        pairs.push(("HOLON_RUNTIME".to_string(), "1".to_string()));
+        for (key, value) in &self.deployment_env {
+            if is_allowed_acp_deployment_env_key(key) && !value.trim().is_empty() {
+                pairs.push((key.clone(), value.clone()));
+            }
+        }
+        pairs.push(("HOLON_AGENT_ID".to_string(), self.agent_id.clone()));
+        pairs.push((
+            "HOLON_AGENT_HOME".to_string(),
+            self.agent_home.to_string_lossy().into_owned(),
+        ));
+        pairs.push((
+            crate::types::HOLON_CALLER_AGENT_ID_ENV.to_string(),
+            self.agent_id.clone(),
+        ));
+        pairs.push((
+            crate::types::HOLON_CALLER_AUTHORITY_CLASS_ENV.to_string(),
+            authority_class,
+        ));
+        if let Some(trigger_url) = self.external_trigger_url.as_ref() {
+            pairs.push((
+                "HOLON_EXTERNAL_TRIGGER_URL".to_string(),
+                trigger_url.clone(),
+            ));
+        }
+        Ok(pairs)
+    }
+}
+
+/// The final environment the harness process is launched with.
+///
+/// The result replaces the host environment entirely; any stray `HOLON_*`
+/// entries from profile overrides are stripped before the runtime injects the
+/// exact non-sensitive control-plane identity for this agent and turn. On
+/// Windows, base system variables required by `CreateProcess` are preserved.
+fn harness_launch_env(
+    mut env: Vec<(String, String)>,
+    control_env: &AcpControlEnv,
+) -> Result<Vec<(String, String)>> {
+    env.retain(|(name, _)| !is_holon_env_key(name));
+    env.extend(control_env.to_env_pairs()?);
+    #[cfg(windows)]
+    {
+        for key in WINDOWS_SYSTEM_ENV {
+            // Windows environment names are case-insensitive: a profile
+            // override spelled differently still counts as present, so the
+            // appended host entry cannot overwrite it.
+            if env.iter().any(|(name, _)| name.eq_ignore_ascii_case(key)) {
+                continue;
+            }
+            if let Ok(value) = std::env::var(key) {
+                env.push((key.to_string(), value));
+            }
+        }
+    }
+    Ok(env)
 }
 
 /// Prompt text handed to the harness for one delegated turn.
@@ -1881,7 +2188,7 @@ fn launch_request(
         // `--agent` may only reference a pre-existing named agent. The runtime
         // never materializes a temporary `agent.md` inside a managed worktree.
         agent: None,
-        log_file: None,
+        log_file: profile.log_file.clone(),
         disable_telemetry: profile.disable_telemetry,
         dangerously_skip_permissions: profile.dangerously_skip_permissions,
     };
@@ -1929,19 +2236,72 @@ fn ensure_permission_gate_preserved(
 /// methods the peer advertised, and carries the harness' own recovery hint.
 /// Provider credential wording never applies here.
 fn acp_client_error(harness: &str, operation: &'static str, error: AcpError) -> anyhow::Error {
+    acp_client_error_with_stderr(harness, operation, error, None)
+}
+
+/// Keep the trailing portion of sanitized stderr lines inside the 512-char
+/// `sanitize_runtime_error_text` operator-message budget while leaving room for
+/// the operation and harness prefix.
+const ACP_STDERR_OPERATOR_MAX_CHARS: usize = 360;
+
+fn format_stderr_tail_for_operator(tail: &str) -> Option<String> {
+    let lines: Vec<String> = tail
+        .lines()
+        .map(holon_domain::sanitize_runtime_error_text)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.join(" | ");
+    let char_count = joined.chars().count();
+    if char_count <= ACP_STDERR_OPERATOR_MAX_CHARS {
+        return Some(joined);
+    }
+    let skip = char_count.saturating_sub(ACP_STDERR_OPERATOR_MAX_CHARS.saturating_sub(1));
+    let mut bounded = String::with_capacity(ACP_STDERR_OPERATOR_MAX_CHARS + 4);
+    bounded.push('…');
+    bounded.extend(joined.chars().skip(skip));
+    Some(bounded)
+}
+
+fn acp_client_error_with_stderr(
+    harness: &str,
+    operation: &'static str,
+    error: AcpError,
+    stderr_tail: Option<String>,
+) -> anyhow::Error {
     if error.is_authentication_required() {
         return acp_authentication_error(harness, operation, &error).into();
     }
-    anyhow!(error).context(operation)
+    match stderr_tail
+        .as_deref()
+        .and_then(format_stderr_tail_for_operator)
+    {
+        Some(inline) => {
+            tracing::warn!(
+                harness,
+                operation,
+                stderr_tail = %inline,
+                error = %error,
+                "ACP harness operation failed"
+            );
+            anyhow!(error).context(format!(
+                "{operation} (ACP harness `{harness}` stderr tail: {inline})"
+            ))
+        }
+        None => anyhow!(error).context(operation),
+    }
 }
 
 fn acp_session_error(
     profile: &ResolvedProfile,
     operation: &'static str,
     error: AcpError,
+    stderr_tail: Option<String>,
 ) -> anyhow::Error {
     let hint = error.to_string();
-    let error = acp_client_error(&profile.spec.name, operation, error);
+    let error = acp_client_error_with_stderr(&profile.spec.name, operation, error, stderr_tail);
     match &profile.session_options.model {
         Some(model) => error.context(format!(
             "{operation}: ACP harness `{}` could not establish model `{model}`: {hint}",
@@ -2018,14 +2378,17 @@ async fn spawn_harness(
     profile: &ResolvedProfile,
     execution: &EffectiveExecution,
     gate: Arc<AcpPermissionGate>,
+    control_env: &AcpControlEnv,
 ) -> Result<SpawnedHarness> {
-    #[cfg(test)]
-    if let Some(harness) = runtime.test_acp_harness(gate.clone()).await {
-        return Ok(harness);
-    }
     let (request, env) = launch_request(profile, execution)?;
     let launch = profile.spec.build_launch(&request);
     ensure_permission_gate_preserved(&launch, profile)?;
+    let env = harness_launch_env(env, control_env)?;
+
+    #[cfg(test)]
+    if let Some(harness) = runtime.test_acp_harness(gate.clone(), env.clone()).await {
+        return Ok(harness);
+    }
 
     let system = runtime.system();
     let scope = super::resident_input_evidence::InputEvidenceScope {
@@ -2048,6 +2411,7 @@ async fn spawn_harness(
                 },
                 cwd: Some(execution.workspace.execution_root().to_path_buf()),
                 env,
+                env_policy: ProcessEnvPolicy::Exclusive,
                 stdin: StdioSpec::Piped,
                 tty: false,
                 capture: CaptureSpec::BOTH,
@@ -2068,17 +2432,22 @@ async fn spawn_harness(
     let stdin = process
         .take_stdin()
         .ok_or_else(|| anyhow!("ACP harness stdin is not available"))?;
+    let stderr_tail = BoundedStderrTail::default();
     if let Some(stderr) = process.take_stderr() {
+        let tail = stderr_tail.clone();
         tokio::spawn(async move {
             let mut stderr = stderr;
             let mut buffer = [0u8; 1024];
             loop {
                 match tokio::io::AsyncReadExt::read(&mut stderr, &mut buffer).await {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => {}
+                    Ok(read) => tail.push(&buffer[..read]),
                 }
             }
+            tail.mark_eof();
         });
+    } else {
+        stderr_tail.mark_eof();
     }
     let process = Arc::new(tokio::sync::Mutex::new(process));
     let client = Arc::new(AcpClient::from_split(
@@ -2090,6 +2459,7 @@ async fn spawn_harness(
         client,
         process,
         group,
+        stderr_tail,
     })
 }
 
@@ -2107,17 +2477,20 @@ pub(crate) struct AcpTestHarness {
 #[cfg(test)]
 impl From<AcpTestHarness> for SpawnedHarness {
     fn from(harness: AcpTestHarness) -> Self {
+        let stderr_tail = BoundedStderrTail::default();
+        stderr_tail.mark_eof();
         Self {
             client: harness.client,
             process: harness.process,
             group: harness.group,
+            stderr_tail,
         }
     }
 }
 
 #[cfg(test)]
 pub(crate) type AcpTestHarnessFactory =
-    Arc<dyn Fn(Arc<dyn AcpClientHandler>) -> AcpTestHarness + Send + Sync>;
+    Arc<dyn Fn(Arc<dyn AcpClientHandler>, Vec<(String, String)>) -> AcpTestHarness + Send + Sync>;
 
 /// A resident harness process and its bridged ACP client.
 pub(crate) struct AcpResidentSession {
@@ -2142,10 +2515,24 @@ pub(crate) struct AcpResidentSession {
     bound_dangerously_skip_permissions: bool,
     bound_thinking_level: Option<holon_acp::harness::ThinkingLevel>,
     bound_mode: Option<String>,
+    prompt_capabilities: holon_acp::protocol::PromptCapabilities,
+    bound_sandbox: SandboxMode,
+    bound_log_file: Option<String>,
+    /// Controlled Holon identity and trigger URL bound into the resident
+    /// process environment; changes to authority class or default trigger URL
+    /// force a rebuild before the next turn.
+    bound_control_env: AcpControlEnv,
+    stderr_tail: BoundedStderrTail,
     model_info: holon_acp::SessionInfo,
     accepted_model: Option<String>,
     model_attempt: Option<super::acp_model::ModelAttempt>,
-    pub(crate) last_used: Instant,
+    pub(crate) last_used: tokio::time::Instant,
+}
+
+enum AcpIdleRetirementStep {
+    Stop,
+    Sleep(Duration),
+    Retire(Box<AcpResidentSession>),
 }
 
 /// Whether a resident harness process is still running.
@@ -2159,6 +2546,7 @@ struct SpawnedHarness {
     client: Arc<AcpClient>,
     process: Arc<tokio::sync::Mutex<Box<dyn RunningProcess>>>,
     group: Option<Arc<dyn RegisteredProcessGroupProbe>>,
+    stderr_tail: BoundedStderrTail,
 }
 
 struct AcpSessionAcquire {
@@ -2265,6 +2653,137 @@ fn bounded_recovery_summary(state: &crate::types::AgentState) -> Option<String> 
         .map(|text| text.chars().take(2048).collect())
 }
 
+const ACP_INLINE_IMAGE_MAX_BYTES: u64 = 5 * 1024 * 1024;
+const ACP_INLINE_IMAGE_TOTAL_MAX_BYTES: u64 = 15 * 1024 * 1024;
+
+fn allowed_acp_image_mime_type(raw: Option<&str>) -> Option<&'static str> {
+    let media_type = raw?
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match media_type.as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/webp" => Some("image/webp"),
+        "image/gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+/// Resolve an attachment relative path strictly inside `<agent_home>/media/inbox/`.
+///
+/// Rejects absolute paths, `..` traversal, `.` tricks, non-inbox paths, and
+/// symlinks resolving outside `<agent_home>/media/inbox/`.
+fn resolve_confined_inbox_attachment(
+    agent_home: &std::path::Path,
+    relative_path: &str,
+) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+
+    let rel = std::path::Path::new(relative_path);
+    if relative_path.trim().is_empty() || rel.is_absolute() {
+        return None;
+    }
+    let mut components = rel.components();
+    let first = components.next()?;
+    let second = components.next()?;
+    if first != Component::Normal(std::ffi::OsStr::new("media"))
+        || second != Component::Normal(std::ffi::OsStr::new("inbox"))
+    {
+        return None;
+    }
+    let mut has_leaf = false;
+    for component in components {
+        match component {
+            Component::Normal(_) => has_leaf = true,
+            _ => return None,
+        }
+    }
+    if !has_leaf {
+        return None;
+    }
+
+    let inbox_root = std::fs::canonicalize(agent_home.join("media").join("inbox")).ok()?;
+    let candidate = std::fs::canonicalize(agent_home.join(rel)).ok()?;
+    if !candidate.starts_with(&inbox_root) || !candidate.is_file() {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn attachment_file_uri(path: &std::path::Path) -> String {
+    url::Url::from_file_path(path)
+        .map(|url| url.to_string())
+        .unwrap_or_else(|_| format!("file://{}", path.display()))
+}
+
+fn build_acp_prompt_blocks(
+    agent_home: &std::path::Path,
+    handoff: String,
+    attachments: &[super::agent_message_delivery::MaterializedPromptAttachment],
+    prompt_capabilities: &holon_acp::protocol::PromptCapabilities,
+    max_image_bytes: u64,
+    max_total_image_bytes: u64,
+) -> Vec<ContentBlock> {
+    use base64::Engine as _;
+
+    let mut blocks = vec![ContentBlock::text(handoff)];
+    let mut inline_bytes_used: u64 = 0;
+
+    for attachment in attachments {
+        let Some(resolved) =
+            resolve_confined_inbox_attachment(agent_home, &attachment.relative_path)
+        else {
+            continue;
+        };
+
+        if attachment.kind == "image" && prompt_capabilities.image {
+            if let Some(mime_type) = allowed_acp_image_mime_type(attachment.media_type.as_deref()) {
+                let within_metadata_limit = std::fs::metadata(&resolved)
+                    .ok()
+                    .map(|meta| meta.len())
+                    .is_some_and(|len| {
+                        len <= max_image_bytes
+                            && inline_bytes_used.saturating_add(len) <= max_total_image_bytes
+                    });
+                if within_metadata_limit {
+                    if let Ok(bytes) = std::fs::read(&resolved) {
+                        let byte_len = bytes.len() as u64;
+                        if byte_len <= max_image_bytes
+                            && inline_bytes_used.saturating_add(byte_len) <= max_total_image_bytes
+                        {
+                            inline_bytes_used = inline_bytes_used.saturating_add(byte_len);
+                            blocks.push(ContentBlock::Image {
+                                data: base64::engine::general_purpose::STANDARD.encode(bytes),
+                                mime_type: mime_type.to_string(),
+                            });
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        let name = attachment
+            .name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| {
+                resolved
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            });
+        blocks.push(ContentBlock::ResourceLink {
+            uri: attachment_file_uri(&resolved),
+            name,
+        });
+    }
+
+    blocks
+}
+
 fn recovery_handoff_prompt(prompt: &str, role: Option<&str>, summary: Option<&str>) -> String {
     let mut handoff = String::new();
     if let Some(summary) = summary.filter(|summary| !summary.is_empty()) {
@@ -2290,9 +2809,13 @@ impl super::RuntimeHandle {
         self.inner.config_snapshot.store(Arc::new(snapshot));
     }
 
-    async fn test_acp_harness(&self, gate: Arc<AcpPermissionGate>) -> Option<SpawnedHarness> {
+    async fn test_acp_harness(
+        &self,
+        gate: Arc<AcpPermissionGate>,
+        env: Vec<(String, String)>,
+    ) -> Option<SpawnedHarness> {
         let factory = self.inner.acp_test_harness.lock().await.clone()?;
-        Some(factory(gate as Arc<dyn AcpClientHandler>).into())
+        Some(factory(gate as Arc<dyn AcpClientHandler>, env).into())
     }
 }
 
@@ -2424,12 +2947,41 @@ impl super::RuntimeHandle {
         Ok(())
     }
 
+    /// Resolve the non-sensitive Holon identity and deployment environment for
+    /// one ACP turn using a read-only external-trigger lookup.
+    async fn resolve_acp_control_env(
+        &self,
+        agent_id: &str,
+        authority_class: crate::types::AuthorityClass,
+    ) -> Result<AcpControlEnv> {
+        let (_, trigger) = self.acquire_command_trigger_read(agent_id).await?;
+        let deployment_env = self
+            .inner
+            .config_snapshot
+            .load()
+            .deployment_env
+            .iter()
+            .filter(|(key, value)| {
+                is_allowed_acp_deployment_env_key(key) && !value.trim().is_empty()
+            })
+            .cloned()
+            .collect();
+        Ok(AcpControlEnv {
+            agent_id: agent_id.to_owned(),
+            agent_home: self.agent_home().to_path_buf(),
+            authority_class,
+            external_trigger_url: trigger.url,
+            deployment_env,
+        })
+    }
+
     async fn acquire_acp_session(
         &self,
         profile: &ResolvedProfile,
         binding: &AcpDriverBinding,
         execution: &EffectiveExecution,
         gate: Arc<AcpPermissionGate>,
+        control_env: &AcpControlEnv,
     ) -> Result<AcpSessionAcquire> {
         let (bound_execution_root, bound_additional_dirs) = execution_binding(execution);
         if let Some(resident) = self.inner.acp_session.lock().await.take() {
@@ -2448,6 +3000,9 @@ impl super::RuntimeHandle {
                     == profile.dangerously_skip_permissions
                 && resident.bound_thinking_level == profile.session_options.thinking_level
                 && resident.bound_mode == profile.session_options.mode
+                && resident.bound_sandbox == profile.sandbox
+                && resident.bound_log_file == profile.log_file
+                && resident.bound_control_env == *control_env
                 && acp_resident_is_alive(&resident).await
             {
                 #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -2482,11 +3037,12 @@ impl super::RuntimeHandle {
             self.clear_acp_session_state().await?;
         }
 
-        let spawned = spawn_harness(self, profile, execution, gate.clone()).await?;
+        let spawned = spawn_harness(self, profile, execution, gate.clone(), control_env).await?;
         let SpawnedHarness {
             client,
             process,
             group,
+            stderr_tail,
         } = spawned;
         #[cfg(all(test, holon_lib_test_shard = "a"))]
         real_agy_smoke::observe_spawn(self, &process, group.as_ref());
@@ -2502,10 +3058,12 @@ impl super::RuntimeHandle {
             Ok(handshake) => handshake,
             Err(error) => {
                 reap_process(&process, group.as_ref()).await;
-                return Err(acp_client_error(
+                let stderr = stderr_tail.snapshot_settled().await;
+                return Err(acp_client_error_with_stderr(
                     &profile.spec.name,
                     "ACP initialize failed",
                     error,
+                    stderr,
                 ));
             }
         };
@@ -2543,12 +3101,22 @@ impl super::RuntimeHandle {
                             "resume_session_not_found",
                         )
                         .await?;
-                        client
+                        match client
                             .new_session(session_new_params(execution, profile, &handshake))
                             .await
-                            .map_err(|error| {
-                                acp_session_error(profile, "ACP session/new failed", error)
-                            })?
+                        {
+                            Ok(session) => session,
+                            Err(error) => {
+                                reap_process(&process, group.as_ref()).await;
+                                let stderr = stderr_tail.snapshot_settled().await;
+                                return Err(acp_session_error(
+                                    profile,
+                                    "ACP session/new failed",
+                                    error,
+                                    stderr,
+                                ));
+                            }
+                        }
                     }
                     Err(AcpError::UnsupportedByPeer { .. }) if handshake.supports_load() => {
                         #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -2583,21 +3151,33 @@ impl super::RuntimeHandle {
                                     "load_session_not_found",
                                 )
                                 .await?;
-                                client
+                                match client
                                     .new_session(session_new_params(execution, profile, &handshake))
                                     .await
-                                    .map_err(|error| {
-                                        acp_session_error(profile, "ACP session/new failed", error)
-                                    })?
+                                {
+                                    Ok(session) => session,
+                                    Err(error) => {
+                                        reap_process(&process, group.as_ref()).await;
+                                        let stderr = stderr_tail.snapshot_settled().await;
+                                        return Err(acp_session_error(
+                                            profile,
+                                            "ACP session/new failed",
+                                            error,
+                                            stderr,
+                                        ));
+                                    }
+                                }
                             }
                             Err(error) => {
                                 #[cfg(all(test, holon_lib_test_shard = "a"))]
                                 observe_session_path(self, SessionPath::LoadFailed);
                                 reap_process(&process, group.as_ref()).await;
+                                let stderr = stderr_tail.snapshot_settled().await;
                                 return Err(acp_session_error(
                                     profile,
                                     "ACP session/load failed",
                                     error,
+                                    stderr,
                                 ));
                             }
                         }
@@ -2606,10 +3186,12 @@ impl super::RuntimeHandle {
                         #[cfg(all(test, holon_lib_test_shard = "a"))]
                         observe_session_path(self, SessionPath::ResumeFailed);
                         reap_process(&process, group.as_ref()).await;
+                        let stderr = stderr_tail.snapshot_settled().await;
                         return Err(acp_session_error(
                             profile,
                             "ACP session/resume failed",
                             error,
+                            stderr,
                         ));
                     }
                 }
@@ -2644,18 +3226,34 @@ impl super::RuntimeHandle {
                             "load_session_not_found",
                         )
                         .await?;
-                        client
+                        match client
                             .new_session(session_new_params(execution, profile, &handshake))
                             .await
-                            .map_err(|error| {
-                                acp_session_error(profile, "ACP session/new failed", error)
-                            })?
+                        {
+                            Ok(session) => session,
+                            Err(error) => {
+                                reap_process(&process, group.as_ref()).await;
+                                let stderr = stderr_tail.snapshot_settled().await;
+                                return Err(acp_session_error(
+                                    profile,
+                                    "ACP session/new failed",
+                                    error,
+                                    stderr,
+                                ));
+                            }
+                        }
                     }
                     Err(error) => {
                         #[cfg(all(test, holon_lib_test_shard = "a"))]
                         observe_session_path(self, SessionPath::LoadFailed);
                         reap_process(&process, group.as_ref()).await;
-                        return Err(acp_session_error(profile, "ACP session/load failed", error));
+                        let stderr = stderr_tail.snapshot_settled().await;
+                        return Err(acp_session_error(
+                            profile,
+                            "ACP session/load failed",
+                            error,
+                            stderr,
+                        ));
                     }
                 }
             } else {
@@ -2669,10 +3267,22 @@ impl super::RuntimeHandle {
                     "peer_session_unsupported",
                 )
                 .await?;
-                client
+                match client
                     .new_session(session_new_params(execution, profile, &handshake))
                     .await
-                    .map_err(|error| acp_session_error(profile, "ACP session/new failed", error))?
+                {
+                    Ok(session) => session,
+                    Err(error) => {
+                        reap_process(&process, group.as_ref()).await;
+                        let stderr = stderr_tail.snapshot_settled().await;
+                        return Err(acp_session_error(
+                            profile,
+                            "ACP session/new failed",
+                            error,
+                            stderr,
+                        ));
+                    }
+                }
             }
         } else {
             #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -2684,10 +3294,22 @@ impl super::RuntimeHandle {
                     SessionPath::NewNoPersistedSession
                 },
             );
-            client
+            match client
                 .new_session(session_new_params(execution, profile, &handshake))
                 .await
-                .map_err(|error| acp_session_error(profile, "ACP session/new failed", error))?
+            {
+                Ok(session) => session,
+                Err(error) => {
+                    reap_process(&process, group.as_ref()).await;
+                    let stderr = stderr_tail.snapshot_settled().await;
+                    return Err(acp_session_error(
+                        profile,
+                        "ACP session/new failed",
+                        error,
+                        stderr,
+                    ));
+                }
+            }
         };
 
         let current_model = session.current_model_id().map(str::to_owned);
@@ -2727,6 +3349,10 @@ impl super::RuntimeHandle {
         let bound_dangerously_skip_permissions = profile.dangerously_skip_permissions;
         let bound_thinking_level = profile.session_options.thinking_level;
         let bound_mode = profile.session_options.mode.clone();
+        let prompt_capabilities = handshake.agent_capabilities.prompt_capabilities.clone();
+        let bound_sandbox = profile.sandbox;
+        let bound_log_file = profile.log_file.clone();
+        let bound_control_env = control_env.clone();
         Ok(AcpSessionAcquire {
             session: AcpResidentSession {
                 client,
@@ -2744,10 +3370,15 @@ impl super::RuntimeHandle {
                 bound_dangerously_skip_permissions,
                 bound_thinking_level,
                 bound_mode,
+                prompt_capabilities,
+                bound_sandbox,
+                bound_log_file,
+                bound_control_env,
+                stderr_tail,
                 model_info: session,
                 accepted_model: None,
                 model_attempt: None,
-                last_used: Instant::now(),
+                last_used: tokio::time::Instant::now(),
             },
             new_session,
             rebuilt_session,
@@ -2761,9 +3392,10 @@ impl super::RuntimeHandle {
 
     async fn store_acp_session(&self, mut session: AcpResidentSession) {
         let session_id = session.session_id.clone();
-        session.last_used = Instant::now();
+        let stored_at = tokio::time::Instant::now();
+        session.last_used = stored_at;
         *self.inner.acp_session.lock().await = Some(Box::new(session));
-        self.schedule_acp_idle_retirement(session_id);
+        self.schedule_acp_idle_retirement(session_id, stored_at);
     }
 
     fn publish_live_acp_model(&self, session: &AcpResidentSession) {
@@ -2837,6 +3469,7 @@ impl super::RuntimeHandle {
                         profile,
                         "ACP model selection failed",
                         error,
+                        session.stderr_tail.snapshot(),
                     )),
                 ),
             }
@@ -2868,34 +3501,62 @@ impl super::RuntimeHandle {
         Ok(())
     }
 
-    fn schedule_acp_idle_retirement(&self, session_id: String) {
+    fn acp_idle_retirement(&self) -> Duration {
+        self.inner.config_snapshot.load().acp.idle_retirement()
+    }
+
+    fn schedule_acp_idle_retirement(
+        &self,
+        session_id: String,
+        expected_last_used: tokio::time::Instant,
+    ) {
         let runtime = Arc::downgrade(&self.inner);
         tokio::spawn(async move {
-            tokio::time::sleep(ACP_IDLE_RETIREMENT).await;
-            let Some(inner) = runtime.upgrade() else {
-                return;
-            };
-            let runtime = super::RuntimeHandle { inner };
-            runtime.retire_acp_session_if_idle(&session_id).await;
+            loop {
+                let sleep_for = {
+                    let Some(inner) = runtime.upgrade() else {
+                        return;
+                    };
+                    let runtime = super::RuntimeHandle { inner };
+                    match runtime
+                        .step_acp_idle_retirement(&session_id, expected_last_used)
+                        .await
+                    {
+                        AcpIdleRetirementStep::Stop => return,
+                        AcpIdleRetirementStep::Retire(resident) => {
+                            reap_process(&resident.process, resident.group.as_ref()).await;
+                            return;
+                        }
+                        AcpIdleRetirementStep::Sleep(remaining) => remaining,
+                    }
+                };
+                tokio::time::sleep(sleep_for).await;
+            }
         });
     }
 
-    async fn retire_acp_session_if_idle(&self, expected_session_id: &str) {
-        let resident = {
-            let mut slot = self.inner.acp_session.lock().await;
-            let retire = slot.as_ref().is_some_and(|session| {
-                session.session_id == expected_session_id
-                    && session.last_used.elapsed() >= ACP_IDLE_RETIREMENT
-            });
-            if retire {
-                self.clear_live_acp_model();
-                slot.take()
-            } else {
-                None
-            }
+    async fn step_acp_idle_retirement(
+        &self,
+        expected_session_id: &str,
+        expected_last_used: tokio::time::Instant,
+    ) -> AcpIdleRetirementStep {
+        let idle_retirement = self.acp_idle_retirement();
+        let mut slot = self.inner.acp_session.lock().await;
+        let Some(session) = slot.as_ref() else {
+            return AcpIdleRetirementStep::Stop;
         };
-        if let Some(resident) = resident {
-            reap_process(&resident.process, resident.group.as_ref()).await;
+        if session.session_id != expected_session_id || session.last_used != expected_last_used {
+            return AcpIdleRetirementStep::Stop;
+        }
+        let remaining = idle_retirement.saturating_sub(session.last_used.elapsed());
+        if remaining.is_zero() {
+            self.clear_live_acp_model();
+            match slot.take() {
+                Some(resident) => AcpIdleRetirementStep::Retire(resident),
+                None => AcpIdleRetirementStep::Stop,
+            }
+        } else {
+            AcpIdleRetirementStep::Sleep(remaining)
         }
     }
 
@@ -2914,10 +3575,12 @@ impl super::RuntimeHandle {
     ///
     /// The turn is bounded: the harness answers with a single terminal message
     /// per `session/prompt`, and the driver settles the turn with that text.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_acp_turn(
         &self,
         agent_id: &str,
         prompt: &str,
+        attachments: &[super::agent_message_delivery::MaterializedPromptAttachment],
         execution: &EffectiveExecution,
         binding: &AcpDriverBinding,
         turn: &AcpTurnMetadata,
@@ -2948,9 +3611,11 @@ impl super::RuntimeHandle {
             interaction,
         ));
         let previous_state = self.agent_state().await?;
-        let acquired = self
-            .acquire_acp_session(&profile, binding, execution, gate)
-            .await?;
+        let control_env =
+            Box::pin(self.resolve_acp_control_env(agent_id, turn.authority_class)).await?;
+        let acquired =
+            Box::pin(self.acquire_acp_session(&profile, binding, execution, gate, &control_env))
+                .await?;
         let AcpSessionAcquire {
             mut session,
             rebuilt_session,
@@ -2988,8 +3653,19 @@ impl super::RuntimeHandle {
             // waiting for an update or result, not while writing activity.
             let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
             let outcome = {
+                let prompt_blocks = build_acp_prompt_blocks(
+                    &self.agent_home(),
+                    handoff,
+                    attachments,
+                    &session.prompt_capabilities,
+                    ACP_INLINE_IMAGE_MAX_BYTES,
+                    ACP_INLINE_IMAGE_TOTAL_MAX_BYTES,
+                );
                 let prompt_future = session.client.prompt(
-                    PromptParams::text(session_id.clone(), handoff),
+                    PromptParams {
+                        session_id: session_id.clone(),
+                        prompt: prompt_blocks,
+                    },
                     move |update| {
                         let _ = send.send(update.clone());
                     },
@@ -3101,15 +3777,17 @@ impl super::RuntimeHandle {
                         return Err(error);
                     }
                 }
-                session.last_used = Instant::now();
+                session.last_used = tokio::time::Instant::now();
                 self.store_acp_session(session).await;
             }
             Outcome::Settled(Err(error)) => {
                 self.clear_live_acp_model();
-                return Err(acp_client_error(
+                let stderr = session.stderr_tail.snapshot_settled().await;
+                return Err(acp_client_error_with_stderr(
                     &profile.spec.name,
                     "ACP session/prompt failed",
                     error,
+                    stderr,
                 ));
             }
             Outcome::Cancelled => {
@@ -3597,10 +4275,12 @@ mod acp_driver_tests {
         handshakes: usize,
         methods: Vec<String>,
         prompts: Vec<(String, String)>,
+        prompt_blocks: Vec<Vec<Value>>,
         new_sessions: Vec<String>,
         new_session_system_prompts: Vec<Option<String>>,
         resumed_sessions: Vec<String>,
         session_meta: Vec<(String, Value)>,
+        spawn_envs: Vec<std::collections::BTreeMap<String, String>>,
     }
 
     /// What the mock peer observed across every connection it served.
@@ -3630,12 +4310,20 @@ mod acp_driver_tests {
             self.state.lock().unwrap().prompts.clone()
         }
 
+        fn prompt_blocks(&self) -> Vec<Vec<Value>> {
+            self.state.lock().unwrap().prompt_blocks.clone()
+        }
+
         fn new_sessions(&self) -> Vec<String> {
             self.state.lock().unwrap().new_sessions.clone()
         }
 
         fn resumed_sessions(&self) -> Vec<String> {
             self.state.lock().unwrap().resumed_sessions.clone()
+        }
+
+        fn spawn_envs(&self) -> Vec<std::collections::BTreeMap<String, String>> {
+            self.state.lock().unwrap().spawn_envs.clone()
         }
 
         fn session_meta(&self) -> Vec<(String, Value)> {
@@ -3757,7 +4445,7 @@ mod acp_driver_tests {
         exited_processes: usize,
         gates: Option<Arc<TestPromptGates>>,
     ) -> Arc<TestPeerLog> {
-        install_test_peer_full(runtime, config, exited_processes, gates, None).await
+        install_test_peer_full(runtime, config, exited_processes, gates, None, false).await
     }
 
     async fn install_test_peer_with_system_prompt(
@@ -3765,7 +4453,25 @@ mod acp_driver_tests {
         config: TestPeerConfig,
         system_prompt_capability: Option<Value>,
     ) -> Arc<TestPeerLog> {
-        install_test_peer_full(runtime, config, 0, None, system_prompt_capability).await
+        install_test_peer_full(runtime, config, 0, None, system_prompt_capability, false).await
+    }
+
+    async fn install_test_peer_with_image_cap(
+        runtime: &RuntimeHandle,
+        config: TestPeerConfig,
+        exited_processes: usize,
+        gates: Option<Arc<TestPromptGates>>,
+        prompt_image_cap: bool,
+    ) -> Arc<TestPeerLog> {
+        install_test_peer_full(
+            runtime,
+            config,
+            exited_processes,
+            gates,
+            None,
+            prompt_image_cap,
+        )
+        .await
     }
 
     async fn install_test_peer_full(
@@ -3774,13 +4480,20 @@ mod acp_driver_tests {
         exited_processes: usize,
         gates: Option<Arc<TestPromptGates>>,
         system_prompt_capability: Option<Value>,
+        prompt_image_cap: bool,
     ) -> Arc<TestPeerLog> {
         let log = Arc::new(TestPeerLog::default());
         let factory_log = Arc::clone(&log);
         let config = Arc::new(config);
         let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         runtime
-            .install_acp_test_harness(Arc::new(move |handler| {
+            .install_acp_test_harness(Arc::new(move |handler, env| {
+                factory_log
+                    .state
+                    .lock()
+                    .unwrap()
+                    .spawn_envs
+                    .push(env.into_iter().collect());
                 let (client_io, server_io) = tokio::io::duplex(64 * 1024);
                 tokio::spawn(run_test_peer(
                     server_io,
@@ -3788,6 +4501,7 @@ mod acp_driver_tests {
                     Arc::clone(&factory_log),
                     gates.clone(),
                     system_prompt_capability.clone(),
+                    prompt_image_cap,
                 ));
                 let client = AcpClient::new(client_io, handler);
                 let client = if matches!(config.model_behavior, TestPeerModelBehavior::ModelTimeout)
@@ -3851,6 +4565,7 @@ mod acp_driver_tests {
         log: Arc<TestPeerLog>,
         gates: Option<Arc<TestPromptGates>>,
         system_prompt_capability: Option<Value>,
+        prompt_image_cap: bool,
     ) {
         let (read_half, mut write_half) = tokio::io::split(stream);
         let mut lines = BufReader::new(read_half).lines();
@@ -3894,6 +4609,9 @@ mod acp_driver_tests {
                         "protocolVersion": 1,
                         "agentCapabilities": {
                             "loadSession": config.supports_load,
+                            "promptCapabilities": {
+                                "image": prompt_image_cap,
+                            },
                             "sessionCapabilities": session_caps,
                         },
                         "authMethods": [],
@@ -4068,9 +4786,16 @@ mod acp_driver_tests {
                     }
                     let session_id = param_session_id(&params);
                     let text = prompt_text(&params);
+                    let blocks = params
+                        .as_ref()
+                        .and_then(|value| value.get("prompt"))
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
                     let round = {
                         let mut state = log.state.lock().unwrap();
                         state.prompts.push((session_id.clone(), text));
+                        state.prompt_blocks.push(blocks);
                         state.prompts.len()
                     };
                     write_peer_frame(
@@ -4272,6 +4997,8 @@ mod acp_driver_tests {
         assert_eq!(started.summary, "ACP tool (execute) · deferred");
         let turn_id = active();
 
+        // Advance wall clock briefly so terminal duration_ms is observably non-zero.
+        tokio::time::sleep(Duration::from_millis(15)).await;
         gates.finish_tool.notify_one();
         let (completed, tool_checkpoint) = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -4346,18 +5073,161 @@ mod acp_driver_tests {
             })
             .collect();
         assert_eq!(tools, [&completed]);
-        assert!(!serde_json::to_string(&detail).unwrap().contains("PRIVATE_"));
+        assert!(!serde_json::to_string(&detail)
+            .unwrap()
+            .contains("PRIVATE_THOUGHT"));
+        assert!(!briefs[0].text.contains("PRIVATE_THOUGHT"));
+
+        let persisted_tools = runtime
+            .runtime_db()
+            .evidence()
+            .tool_executions_for_turn("default", &turn_id)
+            .unwrap();
+        assert_eq!(persisted_tools.len(), 1);
+        assert_eq!(persisted_tools[0].summary, "PRIVATE_TITLE");
+        assert_eq!(persisted_tools[0].input, json!({"secret": "PRIVATE_INPUT"}));
+        assert_eq!(
+            persisted_tools[0].output,
+            json!({"secret": "PRIVATE_OUTPUT"})
+        );
+        assert!(
+            persisted_tools[0].duration_ms > 0,
+            "terminal ACP tool execution must compute duration_ms"
+        );
         runtime.control(ControlAction::Stop).await.unwrap();
         runner.await.unwrap().unwrap();
     }
 
+    #[tokio::test]
+    async fn acp_live_progress_falls_back_to_tool_name_and_bounds_large_payloads() {
+        let (_home, _workspace, runtime) = acp_continuity_runtime();
+        let turn = AcpTurnMetadata::resolve(
+            Some("turn-acp-tools"),
+            1,
+            None,
+            None,
+            None,
+            crate::types::AuthorityClass::OperatorInstruction,
+        )
+        .unwrap();
+        let mut live = AcpLiveProgress::new("default", "sess-tools", &turn);
+
+        // 1. Missing title with explicit payload toolName falls back to toolName,
+        // and oversized rawInput is bounded rather than dropped or overflowing.
+        let large_text = "x".repeat(ACP_TOOL_PAYLOAD_MAX_BYTES + 2048);
+        let mut extra = Map::new();
+        extra.insert("toolName".into(), json!("read_file"));
+        assert!(live
+            .record(
+                &runtime,
+                &turn,
+                &SessionUpdate::ToolCall {
+                    tool_call: ToolCall {
+                        tool_call_id: "call-1".into(),
+                        title: Some("   ".into()),
+                        kind: Some("read".into()),
+                        status: Some(ToolCallStatus::InProgress),
+                        raw_input: Some(json!({ "blob": large_text })),
+                        extra,
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap());
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(live
+            .record(
+                &runtime,
+                &turn,
+                &SessionUpdate::ToolCallUpdate {
+                    tool_call_update: ToolCallUpdate {
+                        tool_call_id: "call-1".into(),
+                        title: Some("Read README.md".into()),
+                        status: Some(ToolCallStatus::Completed),
+                        content: Some(json!({ "lines": 42 })),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap());
+
+        // 2. Missing both title and payload toolName falls back to `ACP tool (<kind>)`.
+        assert!(live
+            .record(
+                &runtime,
+                &turn,
+                &SessionUpdate::ToolCall {
+                    tool_call: ToolCall {
+                        tool_call_id: "call-2".into(),
+                        title: None,
+                        kind: Some("execute".into()),
+                        status: Some(ToolCallStatus::Completed),
+                        raw_input: Some(json!({ "cmd": "ls" })),
+                        raw_output: Some(json!({ "stdout": "ok" })),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap());
+
+        let persisted = runtime
+            .runtime_db()
+            .evidence()
+            .tool_executions_for_turn("default", &turn.turn_id)
+            .unwrap();
+        assert_eq!(persisted.len(), 2);
+
+        let first = persisted
+            .iter()
+            .find(|record| record.tool_name == "ACP tool (read)")
+            .expect("read tool");
+        assert_eq!(first.summary, "Read README.md");
+        assert_eq!(first.input["truncated"], json!(true));
+        assert!(
+            first.input["original_bytes"].as_u64().unwrap() > ACP_TOOL_PAYLOAD_MAX_BYTES as u64
+        );
+        assert_eq!(first.output, json!({ "lines": 42 }));
+        assert!(first.duration_ms > 0);
+
+        let second = persisted
+            .iter()
+            .find(|record| record.tool_name == "ACP tool (execute)")
+            .expect("execute tool");
+        assert_eq!(second.summary, "ACP tool (execute)");
+        assert_ne!(second.summary, "Tool observed via ACP");
+        assert_eq!(second.input, json!({ "cmd": "ls" }));
+        assert_eq!(second.output, json!({ "stdout": "ok" }));
+    }
+
     async fn turn(runtime: &RuntimeHandle, execution: &EffectiveExecution, prompt: &str) -> String {
-        let turn = AcpTurnMetadata::resolve(Some("turn-acp-test"), 0, None, None, None)
-            .expect("turn metadata");
+        turn_with_authority(
+            runtime,
+            execution,
+            prompt,
+            crate::types::AuthorityClass::OperatorInstruction,
+        )
+        .await
+    }
+
+    async fn turn_with_authority(
+        runtime: &RuntimeHandle,
+        execution: &EffectiveExecution,
+        prompt: &str,
+        authority_class: crate::types::AuthorityClass,
+    ) -> String {
+        let agent_id = runtime.agent_id().await.expect("agent id");
+        let turn =
+            AcpTurnMetadata::resolve(Some("turn-acp-test"), 0, None, None, None, authority_class)
+                .expect("turn metadata");
         runtime
             .run_acp_turn(
-                "default",
+                &agent_id,
                 prompt,
+                &[],
                 execution,
                 &antigravity_binding(),
                 &turn,
@@ -4396,6 +5266,416 @@ mod acp_driver_tests {
         config
     }
 
+    // --- spawn_harness exclusive-environment integration (#4937 AC2) ---
+
+    /// Host keys simulating a polluted `holon serve` environment.
+    const HARNESS_HOST_POLLUTION: &[&str] = &[
+        "HOLON_AGENT_ID",
+        "HOLON_AGENT_HOME",
+        "HOLON_CALLER_AGENT_ID",
+        "HOLON_CALLER_SOURCE_TURN_ID",
+        "HOLON_CALLER_SOURCE_TASK_ID",
+        "HOLON_CALLER_SOURCE_WORK_ITEM_ID",
+        "HOLON_CALLER_SOURCE_ACTIVATION_ID",
+        "HOLON_CALLER_AUTHORITY_CLASS",
+        "HOLON_CONTROL_TOKEN",
+        "HOLON_CONTROL_AUTH_MODE",
+        "HOLON_EXTERNAL_TRIGGER_URL",
+        "HOLON_EXTERNAL_TRIGGER_SCOPE",
+        "HOLON_EXTERNAL_TRIGGER_DELIVERY_MODE",
+        "HOLON_RUNTIME",
+        "NON_ALLOWLIST_MARKER",
+    ];
+
+    struct HarnessEnvGuard {
+        snapshots: Vec<(String, Option<std::ffi::OsString>)>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    /// Pollutes the host environment with the full set of `HOLON_*` keys a
+    /// long-lived `holon serve` process may carry, restoring originals on drop.
+    /// Uses the crate-wide env lock so other env-mutating tests cannot
+    /// observe this pollution concurrently.
+    fn pollute_harness_host_env() -> HarnessEnvGuard {
+        let lock = crate::test_env::lock_env();
+        let mut snapshots = Vec::new();
+        for key in HARNESS_HOST_POLLUTION {
+            snapshots.push((key.to_string(), std::env::var_os(key)));
+            std::env::set_var(key, "host-polluted");
+        }
+        HarnessEnvGuard {
+            snapshots,
+            _lock: lock,
+        }
+    }
+
+    impl Drop for HarnessEnvGuard {
+        fn drop(&mut self) {
+            for (key, original) in &self.snapshots {
+                match original {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_harness_runs_with_exclusive_allowlisted_environment() {
+        let (home, workspace) = (tempdir().unwrap(), tempdir().unwrap());
+        let runtime = RuntimeHandle::new(
+            "agent-a",
+            home.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            Arc::new(StubProvider::new("done")),
+            "default".into(),
+            ContextConfig::default(),
+        )
+        .unwrap();
+        let dir = tempdir().unwrap();
+        let exec = execution(dir.path(), true);
+
+        // A stand-in harness that dumps its own environment to a file. It
+        // never speaks the ACP protocol; spawn_harness only launches the
+        // process and bridges stdio, so the dump is observable after exit.
+        let env_out = dir.path().join("harness-env.txt");
+        let script = dir.path().join("mock-harness.sh");
+        std::fs::write(&script, "#!/bin/sh\nenv > \"$MOCK_HARNESS_ENV_OUT\"\n")
+            .expect("write mock harness");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod mock harness");
+        }
+
+        let mut overrides = crate::config::AcpHarnessProfileConfigFile::default();
+        overrides.program = Some(script.to_string_lossy().into_owned());
+        let mut profile_env = std::collections::BTreeMap::new();
+        profile_env.insert(
+            "MOCK_HARNESS_ENV_OUT".to_string(),
+            env_out.to_string_lossy().into_owned(),
+        );
+        // Even a profile-level HOLON_* override must not leak forbidden secrets
+        // or spoof caller identity.
+        profile_env.insert(
+            "HOLON_CONTROL_TOKEN".to_string(),
+            "profile-sneak".to_string(),
+        );
+        profile_env.insert("HOLON_AGENT_ID".to_string(), "spoofed-agent".to_string());
+        overrides.env = Some(profile_env);
+        let mut config = crate::config::AcpConfigFile::default();
+        config
+            .profiles
+            .insert(holon_acp::antigravity::NAME.to_string(), overrides);
+
+        let _guard = pollute_harness_host_env();
+
+        let profile = resolve_profile(&config, &antigravity_binding(), &exec).expect("profile");
+        let gate = Arc::new(unattended_gate(&exec));
+        let control_env = runtime
+            .resolve_acp_control_env("agent-a", crate::types::AuthorityClass::OperatorInstruction)
+            .await
+            .expect("resolve control env without trigger");
+        let spawned = spawn_harness(&runtime, &profile, &exec, gate.clone(), &control_env)
+            .await
+            .expect("spawned harness");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !env_out.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "mock harness never dumped its environment"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = spawned.process.lock().await.wait().await;
+
+        let parse_dump = |path: &std::path::Path| -> std::collections::BTreeMap<String, String> {
+            std::fs::read_to_string(path)
+                .expect("harness env dump")
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect()
+        };
+        let seen = parse_dump(&env_out);
+
+        assert_eq!(seen.get("HOLON_RUNTIME").map(String::as_str), Some("1"));
+        assert_eq!(
+            seen.get("HOLON_HOME").map(String::as_str),
+            Some(home.path().to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            seen.get("HOLON_AGENT_ID").map(String::as_str),
+            Some("agent-a")
+        );
+        assert_eq!(
+            seen.get("HOLON_AGENT_HOME").map(String::as_str),
+            Some(runtime.agent_home().to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            seen.get("HOLON_CALLER_AGENT_ID").map(String::as_str),
+            Some("agent-a")
+        );
+        assert_eq!(
+            seen.get("HOLON_CALLER_AUTHORITY_CLASS").map(String::as_str),
+            Some("operator_instruction")
+        );
+        assert!(
+            !seen.contains_key("HOLON_EXTERNAL_TRIGGER_URL"),
+            "missing default trigger must not inject HOLON_EXTERNAL_TRIGGER_URL: {seen:?}"
+        );
+        assert!(
+            runtime.latest_external_triggers().await.unwrap().is_empty(),
+            "spawn_harness must not implicitly create an external trigger"
+        );
+        for forbidden in [
+            "HOLON_CONTROL_TOKEN",
+            "HOLON_CONTROL_AUTH_MODE",
+            "HOLON_EXTERNAL_TRIGGER_SCOPE",
+            "HOLON_EXTERNAL_TRIGGER_DELIVERY_MODE",
+            "HOLON_CALLER_SOURCE_TURN_ID",
+            "HOLON_CALLER_SOURCE_TASK_ID",
+            "HOLON_CALLER_SOURCE_WORK_ITEM_ID",
+            "HOLON_CALLER_SOURCE_ACTIVATION_ID",
+            "NON_ALLOWLIST_MARKER",
+        ] {
+            assert!(
+                !seen.contains_key(forbidden),
+                "forbidden host/profile key `{forbidden}` leaked: {seen:?}"
+            );
+        }
+        for (key, value) in &seen {
+            assert_ne!(
+                value, "host-polluted",
+                "host pollution value leaked under `{key}`: {seen:?}"
+            );
+            assert_ne!(
+                value, "profile-sneak",
+                "profile-forged HOLON_CONTROL_TOKEN leaked under `{key}`: {seen:?}"
+            );
+            assert_ne!(
+                value, "spoofed-agent",
+                "profile-forged HOLON_AGENT_ID leaked under `{key}`: {seen:?}"
+            );
+        }
+        assert!(
+            seen.contains_key("PATH"),
+            "allowlisted PATH missing from harness environment: {seen:?}"
+        );
+        assert_eq!(
+            seen.get("MOCK_HARNESS_ENV_OUT").map(String::as_str),
+            Some(env_out.to_string_lossy().as_ref()),
+            "profile env override missing: {seen:?}"
+        );
+
+        // Once the agent has an active default external trigger, spawn_harness
+        // injects its exact URL without leaking scope or delivery-mode keys.
+        let trigger = runtime
+            .default_external_trigger(crate::types::CallbackDeliveryMode::WakeHint)
+            .await
+            .expect("create default trigger");
+        std::fs::remove_file(&env_out).unwrap();
+        let control_env_with_trigger = runtime
+            .resolve_acp_control_env("agent-a", crate::types::AuthorityClass::IntegrationSignal)
+            .await
+            .expect("resolve control env with trigger");
+        let spawned = spawn_harness(&runtime, &profile, &exec, gate, &control_env_with_trigger)
+            .await
+            .expect("spawned harness with trigger");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !env_out.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "mock harness never dumped its second environment"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = spawned.process.lock().await.wait().await;
+        let seen_with_trigger = parse_dump(&env_out);
+        assert_eq!(
+            seen_with_trigger
+                .get("HOLON_EXTERNAL_TRIGGER_URL")
+                .map(String::as_str),
+            Some(trigger.trigger_url.as_str())
+        );
+        assert_eq!(
+            seen_with_trigger
+                .get("HOLON_CALLER_AUTHORITY_CLASS")
+                .map(String::as_str),
+            Some("integration_signal")
+        );
+        assert!(!seen_with_trigger.contains_key("HOLON_EXTERNAL_TRIGGER_SCOPE"));
+        assert!(!seen_with_trigger.contains_key("HOLON_EXTERNAL_TRIGGER_DELIVERY_MODE"));
+        assert!(!seen_with_trigger.contains_key("HOLON_CONTROL_TOKEN"));
+
+        // Non-HOLON Unicode env keys whose 6th byte falls inside a multibyte char must not panic.
+        assert!(!is_holon_env_key("ABCDEé"));
+        assert!(is_holon_env_key("holon_agent_id"));
+        assert!(is_holon_env_key("HOLON_CONTROL_TOKEN"));
+
+        // Empty or whitespace-only deployment env values must be omitted rather than
+        // injected as blank overrides.
+        let env_with_blanks = AcpControlEnv {
+            agent_id: "agent-a".to_string(),
+            agent_home: runtime.agent_home().to_path_buf(),
+            authority_class: crate::types::AuthorityClass::OperatorInstruction,
+            external_trigger_url: None,
+            deployment_env: vec![
+                (
+                    "HOLON_HOME".to_string(),
+                    home.path().to_string_lossy().into_owned(),
+                ),
+                ("HOLON_SOCKET_PATH".to_string(), String::new()),
+                ("HOLON_HTTP_ADDR".to_string(), "   ".to_string()),
+            ],
+        };
+        let pairs: std::collections::BTreeMap<String, String> = env_with_blanks
+            .to_env_pairs()
+            .expect("env pairs")
+            .into_iter()
+            .collect();
+        assert!(pairs.contains_key("HOLON_HOME"));
+        assert!(!pairs.contains_key("HOLON_SOCKET_PATH"));
+        assert!(!pairs.contains_key("HOLON_HTTP_ADDR"));
+    }
+
+    #[tokio::test]
+    async fn resident_session_rebuilds_when_authority_class_or_default_trigger_changes() {
+        let (home, workspace) = (tempdir().unwrap(), tempdir().unwrap());
+        let runtime = RuntimeHandle::new(
+            "agent-a",
+            home.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            Arc::new(StubProvider::new("done")),
+            "default".into(),
+            ContextConfig::default(),
+        )
+        .unwrap();
+        let peer = install_test_peer(
+            &runtime,
+            TestPeerConfig {
+                supports_resume: true,
+                supports_load: false,
+                resume_missing: false,
+                prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
+            },
+        )
+        .await;
+        let root = tempdir().unwrap();
+        let exec = execution(root.path(), true);
+
+        // Turns 1 & 2 share identical authority_class and absent trigger -> reuse resident.
+        turn_with_authority(
+            &runtime,
+            &exec,
+            "turn-1",
+            crate::types::AuthorityClass::OperatorInstruction,
+        )
+        .await;
+        turn_with_authority(
+            &runtime,
+            &exec,
+            "turn-2",
+            crate::types::AuthorityClass::OperatorInstruction,
+        )
+        .await;
+        assert_eq!(peer.handshakes(), 1);
+        let envs = peer.spawn_envs();
+        assert_eq!(envs.len(), 1);
+        assert_eq!(
+            envs[0]
+                .get("HOLON_CALLER_AUTHORITY_CLASS")
+                .map(String::as_str),
+            Some("operator_instruction")
+        );
+        assert!(!envs[0].contains_key("HOLON_EXTERNAL_TRIGGER_URL"));
+
+        // Turn 3 drops authority to ExternalEvidence -> rebuild resident and resume session.
+        turn_with_authority(
+            &runtime,
+            &exec,
+            "turn-3",
+            crate::types::AuthorityClass::ExternalEvidence,
+        )
+        .await;
+        assert_eq!(peer.handshakes(), 2);
+        assert_eq!(peer.method_count("session/resume"), 1);
+        let envs = peer.spawn_envs();
+        assert_eq!(
+            envs[1]
+                .get("HOLON_CALLER_AUTHORITY_CLASS")
+                .map(String::as_str),
+            Some("external_evidence")
+        );
+
+        // Creating a default external trigger -> rebuild resident with the new URL.
+        let trigger_1 = runtime
+            .default_external_trigger(crate::types::CallbackDeliveryMode::WakeHint)
+            .await
+            .expect("create default trigger");
+        turn_with_authority(
+            &runtime,
+            &exec,
+            "turn-4",
+            crate::types::AuthorityClass::ExternalEvidence,
+        )
+        .await;
+        assert_eq!(peer.handshakes(), 3);
+        assert_eq!(peer.method_count("session/resume"), 2);
+        let envs = peer.spawn_envs();
+        assert_eq!(
+            envs[2]
+                .get("HOLON_EXTERNAL_TRIGGER_URL")
+                .map(String::as_str),
+            Some(trigger_1.trigger_url.as_str())
+        );
+
+        // Rotating the default external trigger -> rebuild resident with the rotated URL.
+        let trigger_2 = runtime
+            .reset_external_trigger()
+            .await
+            .expect("rotate default trigger");
+        assert_ne!(trigger_1.trigger_url, trigger_2.trigger_url);
+        turn_with_authority(
+            &runtime,
+            &exec,
+            "turn-5",
+            crate::types::AuthorityClass::ExternalEvidence,
+        )
+        .await;
+        assert_eq!(peer.handshakes(), 4);
+        assert_eq!(peer.method_count("session/resume"), 3);
+        let envs = peer.spawn_envs();
+        assert_eq!(
+            envs[3]
+                .get("HOLON_EXTERNAL_TRIGGER_URL")
+                .map(String::as_str),
+            Some(trigger_2.trigger_url.as_str())
+        );
+
+        // Revoking the default external trigger -> rebuild resident and remove the URL.
+        runtime
+            .revoke_external_trigger(&trigger_2.external_trigger_id)
+            .await
+            .expect("revoke default trigger");
+        turn_with_authority(
+            &runtime,
+            &exec,
+            "turn-6",
+            crate::types::AuthorityClass::ExternalEvidence,
+        )
+        .await;
+        assert_eq!(peer.handshakes(), 5);
+        assert_eq!(peer.method_count("session/resume"), 4);
+        let envs = peer.spawn_envs();
+        assert!(!envs[4].contains_key("HOLON_EXTERNAL_TRIGGER_URL"));
+    }
+
     #[test]
     fn launch_defaults_disable_telemetry_and_open_the_permission_gate() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4415,12 +5695,52 @@ mod acp_driver_tests {
 
         let (request, _env) = launch_request(&profile, &exec).expect("launch request");
         let launch = profile.spec.build_launch(&request);
+        assert_eq!(profile.sandbox, SandboxMode::FullAccess);
+        assert!(!launch.args.iter().any(|arg| arg == "--sandbox"));
         assert!(launch.args.iter().any(|arg| arg == "--disable-telemetry"));
         assert!(launch
             .args
             .iter()
             .any(|arg| arg == "--dangerously-skip-permissions"));
         ensure_permission_gate_preserved(&launch, &profile).expect("declared bypass is admitted");
+    }
+
+    #[test]
+    fn antigravity_sandbox_defaults_to_full_access_and_remains_opt_in() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for writable in [false, true] {
+            let exec = execution(dir.path(), writable);
+            let profile = resolve_profile(
+                &crate::config::AcpConfigFile::default(),
+                &antigravity_binding(),
+                &exec,
+            )
+            .expect("profile");
+            assert_eq!(profile.sandbox, SandboxMode::FullAccess);
+            let (request, _env) = launch_request(&profile, &exec).expect("launch request");
+            let launch = profile.spec.build_launch(&request);
+            assert!(
+                !launch.args.iter().any(|arg| arg == "--sandbox"),
+                "writable={writable} should not pass --sandbox by default"
+            );
+        }
+
+        for mode in ["workspace_write", "read_only"] {
+            let exec = execution(dir.path(), true);
+            let mut overrides = crate::config::AcpHarnessProfileConfigFile::default();
+            overrides.sandbox = Some(mode.into());
+            let mut config = crate::config::AcpConfigFile::default();
+            config
+                .profiles
+                .insert(holon_acp::antigravity::NAME.into(), overrides);
+            let profile = resolve_profile(&config, &antigravity_binding(), &exec).expect("profile");
+            let (request, _env) = launch_request(&profile, &exec).expect("launch request");
+            let launch = profile.spec.build_launch(&request);
+            assert!(
+                launch.args.iter().any(|arg| arg == "--sandbox"),
+                "explicit sandbox={mode} should opt in to --sandbox"
+            );
+        }
     }
 
     #[test]
@@ -4561,13 +5881,21 @@ mod acp_driver_tests {
         .await;
         let root = tempdir().unwrap();
         let exec = execution(root.path(), true);
-        let turn_metadata = AcpTurnMetadata::resolve(Some("turn-acp-test"), 0, None, None, None)
-            .expect("turn metadata");
+        let turn_metadata = AcpTurnMetadata::resolve(
+            Some("turn-acp-test"),
+            0,
+            None,
+            None,
+            None,
+            crate::types::AuthorityClass::OperatorInstruction,
+        )
+        .expect("turn metadata");
 
         let outcome = runtime
             .run_acp_turn(
                 "default",
                 "authenticate me",
+                &[],
                 &exec,
                 &antigravity_binding(),
                 &turn_metadata,
@@ -4860,6 +6188,49 @@ mod acp_driver_tests {
             peer.handshakes(),
             2,
             "a switched launch decision must not reuse the old process"
+        );
+        assert_eq!(peer.method_count("session/resume"), 1);
+        assert_eq!(peer.prompts()[1].0, persisted.resume_session_id);
+    }
+
+    #[tokio::test]
+    async fn hot_config_reload_switching_sandbox_rebuilds_resident_and_resumes() {
+        let (_home, _workspace, runtime) = acp_continuity_runtime();
+        let peer = install_test_peer(
+            &runtime,
+            TestPeerConfig {
+                supports_resume: true,
+                supports_load: false,
+                resume_missing: false,
+                prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
+            },
+        )
+        .await;
+        let root = tempdir().unwrap();
+        let exec = execution(root.path(), true);
+
+        turn(&runtime, &exec, "first request").await;
+        let persisted = runtime
+            .agent_state()
+            .await
+            .unwrap()
+            .acp_session_state
+            .expect("session state is persisted");
+
+        let mut overrides = crate::config::AcpHarnessProfileConfigFile::default();
+        overrides.sandbox = Some("workspace_write".into());
+        let mut config = crate::config::AcpConfigFile::default();
+        config
+            .profiles
+            .insert(holon_acp::antigravity::NAME.into(), overrides);
+        runtime.set_acp_config_for_test(config);
+        turn(&runtime, &exec, "second request").await;
+
+        assert_eq!(
+            peer.handshakes(),
+            2,
+            "switching sandbox config must rebuild the resident process"
         );
         assert_eq!(peer.method_count("session/resume"), 1);
         assert_eq!(peer.prompts()[1].0, persisted.resume_session_id);
@@ -5449,8 +6820,15 @@ mod acp_driver_tests {
     }
 
     fn acp_turn_metadata() -> AcpTurnMetadata {
-        AcpTurnMetadata::resolve(Some("turn-acp"), 3, Some(Some("work-item-acp")), None, None)
-            .expect("turn metadata")
+        AcpTurnMetadata::resolve(
+            Some("turn-acp"),
+            3,
+            Some(Some("work-item-acp")),
+            None,
+            None,
+            crate::types::AuthorityClass::OperatorInstruction,
+        )
+        .expect("turn metadata")
     }
 
     #[test]
@@ -5486,8 +6864,15 @@ mod acp_driver_tests {
     #[test]
     fn acp_turn_metadata_requires_an_assigned_turn_id() {
         for missing in [None, Some(""), Some("   ")] {
-            let error = AcpTurnMetadata::resolve(missing, 0, None, None, None)
-                .expect_err("an unassigned ACP turn must fail fast");
+            let error = AcpTurnMetadata::resolve(
+                missing,
+                0,
+                None,
+                None,
+                None,
+                crate::types::AuthorityClass::OperatorInstruction,
+            )
+            .expect_err("an unassigned ACP turn must fail fast");
             assert!(
                 error.to_string().contains("current_turn_id"),
                 "unexpected error: {error}"
@@ -5498,9 +6883,16 @@ mod acp_driver_tests {
     #[test]
     fn acp_turn_metadata_work_item_precedence_matches_turn_record() {
         let resolve = |execution, turn, agent| {
-            AcpTurnMetadata::resolve(Some("turn-acp"), 1, execution, turn, agent)
-                .expect("turn metadata")
-                .work_item_id
+            AcpTurnMetadata::resolve(
+                Some("turn-acp"),
+                1,
+                execution,
+                turn,
+                agent,
+                crate::types::AuthorityClass::OperatorInstruction,
+            )
+            .expect("turn metadata")
+            .work_item_id
         };
         assert_eq!(
             resolve(Some(Some("execution")), Some("turn"), Some("agent")).as_deref(),
@@ -5634,5 +7026,505 @@ mod acp_driver_tests {
         assert_eq!(meta[2].0, "session/resume");
         assert_eq!(meta[2].1["_meta.thinkingLevel"], "Medium");
         assert_eq!(meta[2].1["_meta.mode"], "review");
+    }
+
+    #[tokio::test]
+    async fn multimodal_attachments_send_image_blocks_when_supported_and_degrade_safely() {
+        use super::super::agent_message_delivery::MaterializedPromptAttachment;
+        use base64::Engine as _;
+
+        let (_home, workspace, runtime) = acp_continuity_runtime();
+        let inbox = runtime.agent_home().join("media").join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-image-bytes";
+        std::fs::write(inbox.join("shot.png"), png_bytes).unwrap();
+        std::fs::write(inbox.join("doc.txt"), b"plain doc").unwrap();
+
+        let outside_dir = tempdir().unwrap();
+        let outside_secret = outside_dir.path().join("secret.png");
+        std::fs::write(&outside_secret, b"TOP_SECRET").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_secret, inbox.join("escape.png")).unwrap();
+
+        let attachments = vec![
+            MaterializedPromptAttachment {
+                kind: "image".into(),
+                relative_path: "media/inbox/shot.png".into(),
+                media_type: Some("image/png".into()),
+                name: Some("shot.png".into()),
+            },
+            MaterializedPromptAttachment {
+                kind: "file".into(),
+                relative_path: "media/inbox/doc.txt".into(),
+                media_type: Some("text/plain".into()),
+                name: Some("doc.txt".into()),
+            },
+            MaterializedPromptAttachment {
+                kind: "image".into(),
+                relative_path: "media/inbox/../../outside.png".into(),
+                media_type: Some("image/png".into()),
+                name: Some("traversal.png".into()),
+            },
+            MaterializedPromptAttachment {
+                kind: "image".into(),
+                relative_path: outside_secret.to_string_lossy().into_owned(),
+                media_type: Some("image/png".into()),
+                name: Some("abs.png".into()),
+            },
+            MaterializedPromptAttachment {
+                kind: "image".into(),
+                relative_path: "media/inbox/escape.png".into(),
+                media_type: Some("image/png".into()),
+                name: Some("escape.png".into()),
+            },
+        ];
+
+        // 1. Peer advertises promptCapabilities.image = true
+        let peer_with_image = install_test_peer_with_image_cap(
+            &runtime,
+            TestPeerConfig {
+                supports_resume: true,
+                supports_load: false,
+                resume_missing: false,
+                prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
+            },
+            0,
+            None,
+            true,
+        )
+        .await;
+        let exec = execution(workspace.path(), true);
+        let meta = acp_turn_metadata();
+        runtime
+            .run_acp_turn(
+                "default",
+                "inspect image",
+                &attachments,
+                &exec,
+                &antigravity_binding(),
+                &meta,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let blocks = &peer_with_image.prompt_blocks()[0];
+        assert_eq!(
+            blocks.len(),
+            3,
+            "expected text + valid image + valid file link, ignoring all forged paths: {blocks:?}"
+        );
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["mimeType"], "image/png");
+        assert_eq!(
+            blocks[1]["data"],
+            base64::engine::general_purpose::STANDARD.encode(png_bytes)
+        );
+        assert_eq!(blocks[2]["type"], "resource_link");
+        assert_eq!(blocks[2]["name"], "doc.txt");
+        assert!(blocks[2]["uri"].as_str().unwrap().starts_with("file://"));
+
+        // 2. Peer does NOT advertise promptCapabilities.image
+        let (_home2, workspace2, runtime2) = acp_continuity_runtime();
+        let inbox2 = runtime2.agent_home().join("media").join("inbox");
+        std::fs::create_dir_all(&inbox2).unwrap();
+        std::fs::write(inbox2.join("shot.png"), png_bytes).unwrap();
+        let peer_no_image = install_test_peer_with_image_cap(
+            &runtime2,
+            TestPeerConfig {
+                supports_resume: true,
+                supports_load: false,
+                resume_missing: false,
+                prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
+            },
+            0,
+            None,
+            false,
+        )
+        .await;
+        let exec2 = execution(workspace2.path(), true);
+        runtime2
+            .run_acp_turn(
+                "default",
+                "inspect image without cap",
+                &[MaterializedPromptAttachment {
+                    kind: "image".into(),
+                    relative_path: "media/inbox/shot.png".into(),
+                    media_type: Some("image/png".into()),
+                    name: Some("shot.png".into()),
+                }],
+                &exec2,
+                &antigravity_binding(),
+                &meta,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let blocks2 = &peer_no_image.prompt_blocks()[0];
+        assert_eq!(blocks2.len(), 2, "{blocks2:?}");
+        assert_eq!(blocks2[0]["type"], "text");
+        assert_eq!(blocks2[1]["type"], "resource_link");
+        assert_eq!(blocks2[1]["name"], "shot.png");
+    }
+
+    #[test]
+    fn oversized_acp_image_degrades_to_resource_link_without_failing() {
+        use super::super::agent_message_delivery::MaterializedPromptAttachment;
+
+        let home = tempdir().unwrap();
+        let inbox = home.path().join("media").join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(inbox.join("small.png"), b"12345").unwrap();
+        std::fs::write(inbox.join("big.png"), b"0123456789abcdef").unwrap();
+
+        let caps = holon_acp::protocol::PromptCapabilities {
+            image: true,
+            ..Default::default()
+        };
+        let blocks = build_acp_prompt_blocks(
+            home.path(),
+            "check size budget".into(),
+            &[
+                MaterializedPromptAttachment {
+                    kind: "image".into(),
+                    relative_path: "media/inbox/big.png".into(),
+                    media_type: Some("image/png".into()),
+                    name: Some("big.png".into()),
+                },
+                MaterializedPromptAttachment {
+                    kind: "image".into(),
+                    relative_path: "media/inbox/small.png".into(),
+                    media_type: Some("image/png".into()),
+                    name: Some("small.png".into()),
+                },
+            ],
+            &caps,
+            8,
+            10,
+        );
+
+        assert_eq!(blocks.len(), 3);
+        assert!(matches!(&blocks[0], ContentBlock::Text { .. }));
+        assert!(
+            matches!(&blocks[1], ContentBlock::ResourceLink { name: Some(name), .. } if name == "big.png"),
+            "oversized image must degrade to resource_link: {:?}",
+            blocks[1]
+        );
+        assert!(
+            matches!(&blocks[2], ContentBlock::Image { mime_type, .. } if mime_type == "image/png"),
+            "subsequent within-budget image must still inline: {:?}",
+            blocks[2]
+        );
+    }
+
+    #[test]
+    fn bounded_stderr_tail_caps_at_16kib_keeping_trailing_bytes() {
+        let tail = BoundedStderrTail::default();
+        assert_eq!(tail.snapshot(), None);
+
+        let head = vec![b'a'; 10_000];
+        let mid = vec![b'b'; ACP_STDERR_TAIL_MAX_BYTES];
+        let end = b"FINAL_STDERR_LINE\n";
+        tail.push(&head);
+        tail.push(&mid);
+        tail.push(end);
+
+        let captured = tail.snapshot().expect("stderr tail");
+        assert!(
+            captured.len() <= ACP_STDERR_TAIL_MAX_BYTES,
+            "captured {} > {}",
+            captured.len(),
+            ACP_STDERR_TAIL_MAX_BYTES
+        );
+        assert!(captured.ends_with("FINAL_STDERR_LINE"));
+        assert!(!captured.contains('a'), "oldest bytes must be evicted");
+
+        // Single chunk larger than 16 KiB keeps only the trailing 16 KiB.
+        let mut oversized = vec![b'X'; ACP_STDERR_TAIL_MAX_BYTES + 128];
+        oversized.extend_from_slice(b"TAIL_MARKER");
+        tail.push(&oversized);
+        let captured = tail.snapshot().expect("oversized stderr tail");
+        assert_eq!(captured.len(), ACP_STDERR_TAIL_MAX_BYTES);
+        assert!(captured.ends_with("TAIL_MARKER"));
+
+        // Non-auth errors carry single-line sanitized stderr tail through describe_runtime_error;
+        // sensitive lines are redacted while trailing diagnostic lines remain visible.
+        let non_auth = acp_client_error_with_stderr(
+            "antigravity",
+            "ACP initialize failed",
+            AcpError::Closed,
+            Some(
+                "booting harness\nAuthorization: Bearer top-secret-token\nboom from stderr".into(),
+            ),
+        );
+        let non_auth_desc = crate::runtime_error::describe_runtime_error(&non_auth);
+        assert!(
+            non_auth_desc.operator_message.contains("boom from stderr"),
+            "stderr tail must survive operator_message sanitization: {}",
+            non_auth_desc.operator_message
+        );
+        assert!(
+            !non_auth_desc.operator_message.contains("top-secret-token"),
+            "sensitive tokens in stderr must be redacted: {}",
+            non_auth_desc.operator_message
+        );
+
+        let auth = acp_client_error_with_stderr(
+            "antigravity",
+            "ACP initialize failed",
+            AcpError::AuthenticationRequired {
+                message: "login required".into(),
+                auth_methods: vec!["oauth".into()],
+            },
+            Some("ignored stderr".into()),
+        );
+        let auth_desc = crate::runtime_error::describe_runtime_error(&auth);
+        assert!(!auth_desc.operator_message.contains("ignored stderr"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failing_harness_process_attaches_stderr_tail_to_error() {
+        let (_home, workspace, runtime) = acp_continuity_runtime();
+        let mut config = crate::config::AcpConfigFile::default();
+        config.profiles.insert(
+            "antigravity".into(),
+            crate::config::AcpHarnessProfileConfigFile {
+                program: Some("/bin/sh".into()),
+                args: Some(vec![
+                    "-c".into(),
+                    "echo 'starting harness' >&2; echo 'Authorization: Bearer secret-xyz' >&2; echo 'HARNESS_BOOT_DIAGNOSTIC_ERR' >&2; exit 1".into(),
+                    "--".into(),
+                ]),
+                ..Default::default()
+            },
+        );
+        runtime.set_acp_config_for_test(config);
+
+        let exec = execution(workspace.path(), true);
+        let meta = acp_turn_metadata();
+        let error = runtime
+            .run_acp_turn(
+                "default",
+                "hello",
+                &[],
+                &exec,
+                &antigravity_binding(),
+                &meta,
+                CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("failing child process must return error");
+        let descriptor = crate::runtime_error::describe_runtime_error(&error);
+        assert!(
+            descriptor
+                .operator_message
+                .contains("HARNESS_BOOT_DIAGNOSTIC_ERR"),
+            "expected stderr tail in sanitized operator_message: {}",
+            descriptor.operator_message
+        );
+        assert!(
+            !descriptor.operator_message.contains("secret-xyz"),
+            "sensitive line in stderr must be redacted: {}",
+            descriptor.operator_message
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_idle_retirement_ms_retires_resident_session_at_new_threshold() {
+        let (_home, _workspace, runtime) = acp_continuity_runtime();
+        let mut config = crate::config::AcpConfigFile::default();
+        config.idle_retirement_ms = Some(50);
+        runtime.set_acp_config_for_test(config);
+
+        let gates = Arc::new(TestPromptGates::default());
+        let peer = install_test_peer_with_gates(
+            &runtime,
+            TestPeerConfig {
+                supports_resume: true,
+                supports_load: false,
+                resume_missing: false,
+                prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
+            },
+            0,
+            Some(gates.clone()),
+        )
+        .await;
+        let root = tempdir().unwrap();
+        let exec = execution(root.path(), true);
+
+        tokio::time::pause();
+
+        // 1. Complete turn 1 and confirm retirement fires at configured 50ms threshold.
+        gates.finish_tool.notify_one();
+        gates.finish_prompt.notify_one();
+        turn(&runtime, &exec, "first").await;
+        assert_eq!(peer.handshakes(), 1);
+        assert!(runtime.inner.acp_session.lock().await.is_some());
+
+        tokio::time::advance(Duration::from_millis(60)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            runtime.inner.acp_session.lock().await.is_none(),
+            "resident session should retire after configured idle_retirement_ms"
+        );
+
+        // 2. Turn 2 resumes the persisted session; increasing idle_retirement_ms while idle
+        // reschedules the timer instead of leaving the resident session alive forever.
+        gates.finish_tool.notify_one();
+        gates.finish_prompt.notify_one();
+        turn(&runtime, &exec, "second").await;
+        assert_eq!(peer.handshakes(), 2);
+        assert_eq!(peer.method_count("session/resume"), 1);
+
+        let mut extended = crate::config::AcpConfigFile::default();
+        extended.idle_retirement_ms = Some(200);
+        runtime.set_acp_config_for_test(extended);
+
+        tokio::time::advance(Duration::from_millis(60)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            runtime.inner.acp_session.lock().await.is_some(),
+            "resident session must remain alive after hot-reloading to a longer threshold"
+        );
+
+        tokio::time::advance(Duration::from_millis(160)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            runtime.inner.acp_session.lock().await.is_none(),
+            "rescheduled timer must retire resident session once the extended threshold elapses"
+        );
+
+        // 3. An active turn holding the session out of the slot must never be retired mid-turn.
+        let mut short = crate::config::AcpConfigFile::default();
+        short.idle_retirement_ms = Some(50);
+        runtime.set_acp_config_for_test(short);
+        gates.finish_tool.notify_one();
+        gates.finish_prompt.notify_one();
+        turn(&runtime, &exec, "third").await;
+        assert_eq!(peer.handshakes(), 3);
+
+        let rt = runtime.clone();
+        let exec_active = exec.clone();
+        let active_turn = tokio::spawn(async move {
+            turn(&rt, &exec_active, "fourth-in-flight").await;
+        });
+        while peer.prompts().len() < 4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            peer.handshakes(),
+            3,
+            "active turn must reuse the resident session before timer fires"
+        );
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+        gates.finish_tool.notify_one();
+        gates.finish_prompt.notify_one();
+        active_turn.await.unwrap();
+        assert_eq!(
+            peer.handshakes(),
+            3,
+            "active turn must complete on the same resident session without being retired mid-turn"
+        );
+        assert!(
+            runtime.inner.acp_session.lock().await.is_some(),
+            "resident session must be stored back after the active turn settles"
+        );
+    }
+
+    #[tokio::test]
+    async fn profile_log_file_is_forwarded_to_launch_request_and_rebuilds_resident_on_reload() {
+        let (_home, _workspace, runtime) = acp_continuity_runtime();
+        let root = tempdir().unwrap();
+        let exec = execution(root.path(), true);
+
+        let mut config = crate::config::AcpConfigFile::default();
+        config.profiles.insert(
+            "antigravity".into(),
+            crate::config::AcpHarnessProfileConfigFile {
+                log_file: Some("/tmp/agy-a.log".into()),
+                ..Default::default()
+            },
+        );
+        let resolved = resolve_profile(&config, &antigravity_binding(), &exec).unwrap();
+        let (request, _) = launch_request(&resolved, &exec).unwrap();
+        assert_eq!(request.log_file.as_deref(), Some("/tmp/agy-a.log"));
+
+        runtime.set_acp_config_for_test(config.clone());
+        let peer = install_test_peer(
+            &runtime,
+            TestPeerConfig {
+                supports_resume: true,
+                supports_load: false,
+                resume_missing: false,
+                prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
+            },
+        )
+        .await;
+
+        turn(&runtime, &exec, "first").await;
+        turn(&runtime, &exec, "second").await;
+        assert_eq!(peer.handshakes(), 1);
+
+        config.profiles.get_mut("antigravity").unwrap().log_file = Some("/tmp/agy-b.log".into());
+        runtime.set_acp_config_for_test(config);
+        turn(&runtime, &exec, "third").await;
+        assert_eq!(
+            peer.handshakes(),
+            2,
+            "hot-reloading log_file must rebuild the resident session"
+        );
+    }
+
+    #[test]
+    fn project_updates_coalesces_consecutive_thought_chunks_and_splits_across_other_blocks() {
+        let updates = vec![
+            SessionUpdate::AgentThoughtChunk {
+                content: ContentBlock::text("step 1; "),
+            },
+            SessionUpdate::AgentThoughtChunk {
+                content: ContentBlock::text("step 2"),
+            },
+            SessionUpdate::ToolCall {
+                tool_call: ToolCall {
+                    tool_call_id: "t1".into(),
+                    title: Some("read".into()),
+                    kind: Some("read".into()),
+                    status: Some(ToolCallStatus::InProgress),
+                    ..Default::default()
+                },
+            },
+            SessionUpdate::AgentThoughtChunk {
+                content: ContentBlock::text("after "),
+            },
+            SessionUpdate::AgentThoughtChunk {
+                content: ContentBlock::text("tool"),
+            },
+        ];
+        let projection = project_updates(&updates);
+        assert_eq!(projection.blocks.len(), 3);
+        assert!(
+            matches!(&projection.blocks[0], ModelBlock::ReasoningText { text } if text == "step 1; step 2"),
+            "unexpected first block: {:?}",
+            projection.blocks[0]
+        );
+        assert!(
+            matches!(&projection.blocks[1], ModelBlock::ProviderToolUse { .. }),
+            "unexpected middle block: {:?}",
+            projection.blocks[1]
+        );
+        assert!(
+            matches!(&projection.blocks[2], ModelBlock::ReasoningText { text } if text == "after tool"),
+            "unexpected third block: {:?}",
+            projection.blocks[2]
+        );
     }
 }

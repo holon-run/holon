@@ -345,6 +345,130 @@ async fn parent_cleanup_protects_active_work_and_home_artifacts() {
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
+async fn parent_cleanup_recovers_only_consumed_sleep_deadlines() {
+    use crate::types::{
+        AdmissionContext, MessageDeliverySurface, TurnRecord, TurnTerminalSummary,
+        TurnTriggerSummary,
+    };
+
+    let (_home, host) = test_host();
+    let parent = host.default_runtime().await.unwrap();
+    let now = Utc::now();
+    let old = now - chrono::Duration::weeks(4);
+    for (id, deadline, recoverable) in [
+        ("clean", None, true),
+        ("residue", Some(old), true),
+        ("unconsumed", Some(old + chrono::Duration::days(1)), false),
+        ("future", Some(now + chrono::Duration::days(1)), false),
+        ("unknown", Some(old), false),
+        ("not-admitted", Some(old), false),
+    ] {
+        let child = retained_cleanup_fixture(&host, id);
+        let mut state = host
+            .runtime_db()
+            .agent_states()
+            .latest(id)
+            .unwrap()
+            .unwrap();
+        state.status = AgentStatus::Asleep;
+        state.sleeping_until = deadline;
+        state.turn_index = 1;
+        state.last_turn_terminal = Some(TurnTerminalRecord {
+            turn_id: format!("settled-{id}"),
+            turn_index: 1,
+            kind: TurnTerminalKind::Completed,
+            reason: None,
+            last_assistant_message: None,
+            no_brief_reason: None,
+            checkpoint: None,
+            completed_at: now,
+            duration_ms: 4,
+        });
+        let terminal = state.last_turn_terminal.as_ref().unwrap();
+        let mut turn = TurnRecord::new(id, &terminal.turn_id, 1);
+        turn.created_at = now - chrono::Duration::days(27);
+        turn.terminal = Some(TurnTerminalSummary::from_terminal(terminal));
+        if id != "unknown" {
+            let mut tick = MessageEnvelope::new(
+                id,
+                MessageKind::SystemTick,
+                MessageOrigin::System {
+                    subsystem: "sleep_duration".into(),
+                },
+                AuthorityClass::RuntimeInstruction,
+                Priority::Next,
+                MessageBody::Text {
+                    text: "sleep duration elapsed".into(),
+                },
+            )
+            .with_admission(
+                MessageDeliverySurface::RuntimeSystem,
+                AdmissionContext::RuntimeOwned,
+            );
+            tick.created_at = old;
+            tick.metadata = Some(serde_json::json!({"sleep_wait":{"sleeping_until":old}}));
+            turn.trigger = Some(TurnTriggerSummary::from_message(&tick));
+            if id != "not-admitted" {
+                turn.input_message_ids.push(tick.id.clone());
+            }
+            host.runtime_db().messages().upsert(&tick).unwrap();
+        }
+        host.runtime_db().turn_records().upsert(&turn).unwrap();
+        host.runtime_db()
+            .agent_states()
+            .upsert_for_fixture(&state)
+            .unwrap();
+        for recovered in [false, true] {
+            if recovered {
+                let runtime = host.get_or_create_agent(id).await.unwrap();
+                runtime.wait_for_bootstrap().await.unwrap();
+            }
+            let blocked = deadline.is_some() && !(recovered && recoverable);
+            let listed = ready_observer(|| parent.list_subagents(None, None, true)).await;
+            let diagnostic = listed
+                .subagents
+                .iter()
+                .find(|row| row.agent_id == id)
+                .unwrap()
+                .cleanup
+                .as_ref()
+                .unwrap();
+            assert_eq!(
+                diagnostic.blocker.as_deref(),
+                blocked.then_some("runtime_execution_or_wake"),
+                "{id} recovered={recovered}"
+            );
+            if blocked {
+                let error = host
+                    .begin_parent_agent_deletion(&parent, id, child.incarnation)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("runtime_execution_or_wake"),
+                    "{error}"
+                );
+                assert_eq!(
+                    host.runtime_db()
+                        .agent_states()
+                        .latest(id)
+                        .unwrap()
+                        .unwrap()
+                        .sleeping_until,
+                    deadline
+                );
+            } else if recovered {
+                let job = host
+                    .begin_parent_agent_deletion(&parent, id, child.incarnation)
+                    .await
+                    .unwrap();
+                host.execute_deletion_job(job).await.unwrap();
+            }
+        }
+    }
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
 async fn parent_cleanup_allows_historical_failure_without_cancelling_live_work() {
     let (_home, host) = test_host();
     let parent = host.default_runtime().await.unwrap();
@@ -1428,6 +1552,17 @@ async fn parent_cleanup_exits_runtime_and_preserves_parent_result() {
         "a suppressed result must not be recorded as delivered to the model"
     );
     let state = old.agent_state().await.unwrap();
+    assert_eq!(state.sleeping_until, None, "command result settled");
+    let listed = ready_observer(|| parent.list_subagents(None, None, true)).await;
+    let diagnostic = listed
+        .subagents
+        .iter()
+        .find(|row| row.agent_id == created.agent_id)
+        .unwrap()
+        .cleanup
+        .as_ref()
+        .unwrap();
+    assert_eq!(diagnostic.blocker, None);
     assert_eq!(
         state.last_turn_terminal.unwrap().reason.as_deref(),
         Some("reducer_only/parent_turn_already_delivered")

@@ -107,111 +107,128 @@ async fn quarantine_callback_routes_preserve_auth_and_do_not_enqueue() {
     };
     use tower::ServiceExt;
 
-    // New default ingress is wake-only; seed a valid legacy record for enqueue.
-    for (mode, correct_path, wrong_path) in [
-        (CallbackDeliveryMode::WakeHint, "wake", "enqueue"),
-        (CallbackDeliveryMode::EnqueueMessage, "enqueue", "wake"),
-    ] {
-        let (_home, host) = test_host();
-        let agent_id = host.config().default_agent_id.clone();
-        let token = match mode {
-            CallbackDeliveryMode::WakeHint => {
-                let runtime = host.default_runtime().await.unwrap();
-                let capability = runtime.default_external_trigger(mode).await.unwrap();
-                capability
-                    .trigger_url
-                    .rsplit('/')
-                    .next()
-                    .unwrap()
-                    .to_owned()
-            }
-            CallbackDeliveryMode::EnqueueMessage => {
-                let record = ExternalTriggerRecord {
-                    external_trigger_id: crate::ids::external_trigger_id(),
-                    target_agent_id: agent_id.clone(),
-                    scope: ExternalTriggerScope::Agent,
-                    delivery_mode: mode,
-                    token_hash: String::new(),
-                    token: None,
-                    status: ExternalTriggerStatus::Active,
-                    created_at: Utc::now(),
-                    revoked_at: None,
-                    last_delivered_at: None,
-                    delivery_count: 0,
-                };
-                fixture::seed_callback_fixture(host.runtime_db(), record).unwrap()
-            }
-        };
-        let host = restart_fixture_host(host).await;
-        assert!(!host.bootstrap_mode_active());
-        fixture::inject_constructor_error(
-            &host,
-            &agent_id,
-            anyhow!("synthetic callback internal detail"),
-        );
-        let pending = || -> usize {
-            host.runtime_db()
-                .connection()
-                .unwrap()
-                .query_row("SELECT COUNT(*) FROM queue_entries", [], |row| row.get(0))
-                .unwrap()
-        };
-        let baseline = pending();
-        let app = crate::http::router(crate::http::AppState::for_tcp(host.clone()));
-        for (case, (path, credential, status)) in [
-            (correct_path, "invalid", StatusCode::FORBIDDEN),
-            (wrong_path, token.as_str(), StatusCode::FORBIDDEN),
-            (
-                correct_path,
-                token.as_str(),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            ),
-            (
-                correct_path,
-                token.as_str(),
-                StatusCode::SERVICE_UNAVAILABLE,
-            ),
-            (correct_path, "invalid", StatusCode::FORBIDDEN),
-            (
-                correct_path,
-                token.as_str(),
-                StatusCode::SERVICE_UNAVAILABLE,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if case == 3 {
-                reject_constructor(&host, &agent_id);
-            }
-            let request = Request::post(format!("/api/callbacks/{path}/{credential}"))
+    let (_home, host) = test_host();
+    let agent_id = host.config().default_agent_id.clone();
+    let wake_token = {
+        let runtime = host.default_runtime().await.unwrap();
+        let capability = runtime
+            .default_external_trigger(CallbackDeliveryMode::WakeHint)
+            .await
+            .unwrap();
+        capability
+            .trigger_url
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+
+    let host = restart_fixture_host(host).await;
+    assert!(!host.bootstrap_mode_active());
+    fixture::inject_constructor_error(
+        &host,
+        &agent_id,
+        anyhow!("synthetic callback internal detail"),
+    );
+    reject_constructor(&host, &agent_id);
+
+    let pending = || -> usize {
+        host.runtime_db()
+            .connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM queue_entries", [], |row| row.get(0))
+            .unwrap()
+    };
+    let baseline = pending();
+    let app = crate::http::router(crate::http::AppState::for_tcp(host.clone()));
+
+    // Invalid wake token is still rejected before touching runtime or inbox.
+    let invalid_response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/callbacks/wake/invalid")
                 .body(Body::empty())
-                .unwrap();
-            let response = app.clone().oneshot(request).await.unwrap();
-            let actual = response.status();
-            let body = to_bytes(response.into_body(), 4096).await.unwrap();
-            let envelope: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(
-                actual, status,
-                "mode {correct_path}, case {case}, error {:?}",
-                envelope["error"]
-            );
-            if status == StatusCode::SERVICE_UNAVAILABLE {
-                let body = std::str::from_utf8(&body).unwrap();
-                assert!(body.contains("agent_quarantined"));
-                assert!(!body.contains(&token));
-                assert!(!body.contains(&agent_id));
-            } else if status == StatusCode::INTERNAL_SERVER_ERROR {
-                let body = std::str::from_utf8(&body).unwrap();
-                assert!(body.contains("callback_internal_error"));
-                assert!(!body.contains("agent_quarantined"));
-                assert!(!body.contains("synthetic callback internal detail"));
-                assert!(!body.contains(&token));
-                assert!(!body.contains(&agent_id));
-            }
-            assert!(host.try_get_loaded_runtime(&agent_id).await.is_none());
-            assert_eq!(pending(), baseline);
-        }
-        host.shutdown().await.unwrap();
-    }
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_response.status(), StatusCode::FORBIDDEN);
+
+    // Retired enqueue route returns 404.
+    let retired_response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/callbacks/enqueue/{wake_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retired_response.status(), StatusCode::NOT_FOUND);
+
+    // Valid wake token commits to inbox.db without activating the quarantined runtime
+    // or writing directly into queue_entries.
+    let wake_response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/callbacks/wake/{wake_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wake_response.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        wake_response
+            .headers()
+            .get("deprecation")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    let body = to_bytes(wake_response.into_body(), 4096).await.unwrap();
+    let body_text = std::str::from_utf8(&body).unwrap();
+    assert!(!body_text.contains(&wake_token));
+    assert!(!body_text.contains("synthetic callback internal detail"));
+    assert!(host.try_get_loaded_runtime(&agent_id).await.is_none());
+    assert_eq!(pending(), baseline);
+    host.shutdown().await.unwrap();
+
+    // Seeded legacy enqueue-mode token sent to /callbacks/wake is rejected as mode mismatch.
+    let (_home2, host2) = test_host();
+    let agent_id2 = host2.config().default_agent_id.clone();
+    let enqueue_token = {
+        let record = ExternalTriggerRecord {
+            external_trigger_id: crate::ids::external_trigger_id(),
+            target_agent_id: agent_id2.clone(),
+            scope: ExternalTriggerScope::Agent,
+            delivery_mode: CallbackDeliveryMode::EnqueueMessage,
+            token_hash: String::new(),
+            token: None,
+            status: ExternalTriggerStatus::Active,
+            created_at: Utc::now(),
+            revoked_at: None,
+            last_delivered_at: None,
+            delivery_count: 0,
+        };
+        fixture::seed_callback_fixture(host2.runtime_db(), record).unwrap()
+    };
+    let host2 = restart_fixture_host(host2).await;
+    fixture::inject_constructor_error(
+        &host2,
+        &agent_id2,
+        anyhow!("synthetic callback internal detail"),
+    );
+    reject_constructor(&host2, &agent_id2);
+    let app2 = crate::http::router(crate::http::AppState::for_tcp(host2.clone()));
+    let mismatch_response = app2
+        .oneshot(
+            Request::post(format!("/api/callbacks/wake/{enqueue_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mismatch_response.status(), StatusCode::FORBIDDEN);
+    assert!(host2.try_get_loaded_runtime(&agent_id2).await.is_none());
+    host2.shutdown().await.unwrap();
 }

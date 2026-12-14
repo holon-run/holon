@@ -14,6 +14,58 @@ from unittest.mock import patch
 from scripts import ci_rust_selection as selection
 
 
+class MainImageTests(unittest.TestCase):
+    def test_skip_only_when_every_change_is_outside_image(self):
+        paths = [
+            ".github/workflows/ci.yml", "docs/testing/core-test-tiers.md",
+            "scripts/ci_rust_selection.py", "tests/test_ci_event_matrix.py",
+            "tests/support/start.rs", "crates/holon-runtime/src/runtime/tests/acp.rs",
+            "web-gui/app/e2e/sidebar.spec.ts", "web-gui/app/src/sidebar.test.tsx",
+        ]
+        with patch.object(selection, "changed_paths", return_value=paths):
+            self.assertTrue(selection.skip_main_image("base"))
+        for path in (
+            "tests/fixtures/client-wire/task-result-inputs.json",
+            "tests/fixtures/agent-status-display.json", "Cargo.lock", "Dockerfile",
+            "web-gui/app/src/sidebar.tsx", "crates/holon-config/src/schema/acp.rs",
+            "crates/holon-runtime/src/test_support.rs", "unknown",
+        ):
+            with self.subTest(path=path), patch.object(
+                selection, "changed_paths", return_value=paths + [path]
+            ):
+                self.assertFalse(selection.skip_main_image("base"))
+
+    def test_main_image_cli_appends_only_the_decision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "outputs"
+            output.write_text("existing=true\n")
+            env = dict(os.environ, GIT_DIR=str(root / ".git"), GIT_WORK_TREE=directory,
+                       GITHUB_OUTPUT=str(output))
+
+            def git(*args):
+                run(["git", "-c", "user.name=CI", "-c", "user.email=ci@example.org",
+                     "-c", "commit.gpgsign=false", *args], cwd=root, env=env,
+                    capture_output=True, check=True)
+
+            git("init")
+            git("commit", "--allow-empty", "-m", "base")
+            (root / "scripts").mkdir()
+            (root / "scripts/ci_rust_selection.py").touch()
+            git("add", "scripts")
+            git("commit", "-m", "CI update")
+            for base in ("HEAD^", "0" * 40):
+                result = run([sys.executable, selection.__file__, "main-image", base],
+                             env=env, capture_output=True, text=True, check=True)
+            self.assertIn("::warning::", result.stdout)
+            self.assertEqual(output.read_text(), "existing=true\nskip=true\nskip=false\n")
+
+    def test_uncertain_push_keeps_image(self):
+        self.assertFalse(selection.skip_main_image("0" * 40))
+        with patch.object(selection, "changed_paths", return_value=[]):
+            self.assertFalse(selection.skip_main_image("base"))
+
+
 class RustSelectionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -240,6 +292,30 @@ async fn second() {
         self.assertEqual(list(selection.changed_test_functions(source, diff)), [])
         self.assertEqual(list(selection.changed_test_functions(source, "@@ -7 +7 @@")), ["second"])
 
+    def test_feature_check_scope(self):
+        for paths in ([], ["Cargo.lock"], ["crates/holon-runtime/Cargo.toml"],
+                      ["scripts/ci_rust_selection.py"], [".github/workflows/ci.yml"]):
+            self.assertTrue(all(selection.build_checks(paths).values()))
+        with patch.dict(os.environ, CI_FORCE_FULL="true"):
+            self.assertTrue(all(selection.build_checks(["src/cli.rs"]).values()))
+        self.assertFalse(any(selection.build_checks(["crates/holon-runtime/src/runtime/acp.rs"]).values()))
+        for path, key in (
+            ("crates/decision-core/src/lib.rs", "check_onnx"),
+            ("crates/decision-local-onnx/src/lib.rs", "check_onnx"),
+            ("crates/holon-runtime/src/runtime/recovery_acceptance.rs", "check_recovery"),
+            ("crates/holon-runtime/src/runtime_db/task_result_settlement.rs", "check_recovery"),
+        ):
+            flags = selection.build_checks([path])
+            self.assertEqual([name for name, enabled in flags.items() if enabled], [key])
+
+    def test_every_feature_gate_in_the_runtime_is_covered(self):
+        for file in (selection.ROOT / "crates/holon-runtime/src").rglob("*.rs"):
+            source = file.read_text(encoding="utf-8")
+            for feature, key in (("local-onnx", "check_onnx"), ("recovery-acceptance", "check_recovery")):
+                if f'feature = "{feature}"' in source:
+                    path = file.relative_to(selection.ROOT).as_posix()
+                    self.assertTrue(selection.build_checks([path])[key], path)
+
     def test_only_pr_plan_exports_core_groups(self):
         paths = ["crates/holon-runtime/src/runtime/agent_summary_read.rs"]
         for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
@@ -330,6 +406,38 @@ async fn second() {
             (True, ["holon-http-api", "holon-memory-index"], False),
         )
 
+    def test_website_markdown_preserves_acp_dependency_selection(self):
+        # PR #5295 includes both language versions of the configuration guide.
+        rust = ("crates/holon-config/src/file.rs", "crates/holon-config/src/schema/acp.rs",
+                "crates/holon-runtime/src/runtime/acp.rs")
+        plan = self.plan(*rust)
+        self.assertIn("holon-config", plan["crates"])
+        self.assertNotEqual(plan["crates"], sorted(self.manifests))
+        self.assertEqual(self.plan(*rust, "docs/website/reference/configuration.md",
+                                   "docs/website/zh-CN/reference/configuration.md"), plan)
+
+    def test_web_sources_preserve_web_checks_and_narrow_rust_owners(self):
+        web = "web-gui/app/src/app/App.tsx"
+        isolated = "crates/holon-tui/src/tui/composer/tests.rs"
+        runtime = "crates/holon-runtime/src/runtime/tests/scheduler.rs"
+        mixed = self.plan(isolated, web)
+        self.assertEqual(mixed["crates"], ["holon-tui"])
+        self.assertFalse(mixed["crate_tests_only"])
+        self.assertFalse(self.plan(runtime, web)["crate_tests_only"])
+        self.assertEqual(self.plan(runtime, web)["runtime_test_groups"], ["a"])
+        self.assertEqual(self.plan("src/cli.rs", web, "docs/testing/README.md"),
+                         self.plan("src/cli.rs"))
+
+    def test_embedded_event_contract_keeps_its_rust_test(self):
+        path = "web-gui/app/src/runtime/session-events.ts"
+        plan = self.plan(path)
+        self.assertEqual(plan["runtime_test_groups"], ["c"])
+        self.assertEqual(plan["rust_test_shards"], ["lib-a"])
+        self.assertFalse(plan["crate_tests_only"])
+        self.assertEqual(selection.runtime_changed_tests("HEAD", [path]),
+                         {"c": ["web_gui_supports_current_runtime_event_contract"]})
+        self.assertIn("c", self.plan(path, "src/cli.rs")["runtime_test_groups"])
+
     def test_rfc_does_not_change_isolated_test_selection(self):
         rfc = "docs/rfcs/tui-command-surface.md"
         tui_test = "crates/holon-tui/src/tui/composer/tests.rs"
@@ -349,6 +457,9 @@ async fn second() {
             ("tests/common/mod.rs",),
             ("tests/test_ci_rust_selection.py",),
             ("docs/website/reference/openapi.json",),
+            ("docs/website/assets/logo.png",),
+            ("web-gui/app/dist/index.html",),
+            ("web-gui/app/src/runtime/fixture.json",),
             ("crates/deleted-crate/src/lib.rs",),
             (".github/workflows/ci.yml", "crates/holon-tui/src/tui/composer/tests.rs"),
         ):

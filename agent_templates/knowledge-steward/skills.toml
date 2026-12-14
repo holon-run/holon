@@ -15,11 +15,6 @@ path = "skills/sview"
 
 [[skills]]
 kind = "github"
-repo = "holon-run/agentinbox"
-path = "skills/agentinbox"
-
-[[skills]]
-kind = "github"
 repo = "anthropics/knowledge-work-plugins"
 path = "enterprise-search/skills/knowledge-synthesis"
 ref = "ae1513ea94dcb74a7f1505ddcf3b0ec3fab327f1"

@@ -107,6 +107,7 @@ impl RetainedStartupRecoveryReport {
         add!(daemon_restart_turns);
         add!(interrupted_execution_attempts);
         add!(interrupted_attempts_finalized);
+        add!(historical_admissions_settled);
         add!(work_item_source_revisions_reconciled);
         self.report
             .invariant_violations

@@ -24,6 +24,7 @@
 package run.holon.client.wire.generated.models
 
 import run.holon.client.wire.generated.models.ActiveWorkspaceEntry
+import run.holon.client.wire.generated.models.AgentExecutionDriver
 import run.holon.client.wire.generated.models.AgentIdentityView
 import run.holon.client.wire.generated.models.AgentLifecycleAttachment
 import run.holon.client.wire.generated.models.AgentLifecycleHint
@@ -33,6 +34,7 @@ import run.holon.client.wire.generated.models.AgentListWorkspaceEntry
 import run.holon.client.wire.generated.models.AgentPostureProjection
 import run.holon.client.wire.generated.models.AgentStatus
 import run.holon.client.wire.generated.models.OperatorAttentionProjection
+import run.holon.client.wire.generated.models.RuntimeModelView
 import run.holon.client.wire.generated.models.WaitingReason
 
 import kotlinx.serialization.Serializable
@@ -49,6 +51,7 @@ import kotlinx.serialization.Contextual
  * @param attachedWorkspaces
  * @param currentRunId
  * @param directSupervisorAgentId
+ * @param executionDriver Configuration-level execution driver; omitted for older payloads.
  * @param foldedSubagentCount
  * @param lifecycle
  * @param lifecycleAttachment
@@ -56,6 +59,7 @@ import kotlinx.serialization.Contextual
  * @param operatorAttention
  * @param pending
  * @param rootSupervisorAgentId
+ * @param runtimeModel Unified driver-aware runtime model view; omitted for older payloads.
  * @param schedulingPosture
  * @param waitingReason
  */
@@ -84,6 +88,10 @@ data class AgentListEntry (
     @SerialName(value = "direct_supervisor_agent_id")
     val directSupervisorAgentId: kotlin.String? = null,
 
+    /* Configuration-level execution driver; omitted for older payloads. */
+    @SerialName(value = "execution_driver")
+    val executionDriver: AgentExecutionDriver? = null,
+
     @SerialName(value = "folded_subagent_count")
     val foldedSubagentCount: kotlin.Int? = 0,
 
@@ -104,6 +112,10 @@ data class AgentListEntry (
 
     @SerialName(value = "root_supervisor_agent_id")
     val rootSupervisorAgentId: kotlin.String? = null,
+
+    /* Unified driver-aware runtime model view; omitted for older payloads. */
+    @SerialName(value = "runtime_model")
+    val runtimeModel: RuntimeModelView? = null,
 
     @SerialName(value = "scheduling_posture")
     val schedulingPosture: AgentPostureProjection? = null,

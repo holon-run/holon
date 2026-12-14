@@ -286,17 +286,17 @@ incarnation。`--expected-incarnation` 不能与 `--cascade-supervised-children`
 显示名可以重复，也可以包含 `/`、`\` 和 `:`；改名不会改变 Agent ID。
 
 ```bash
-holon agent trigger status --agent reviewer
-holon agent trigger url --agent reviewer
-holon agent trigger rotate --agent reviewer
-holon agent trigger revoke --agent reviewer
+holon inbox webhook --agent reviewer list
+holon inbox webhook --agent reviewer url --name default
+holon inbox webhook --agent reviewer rotate --name default
+holon inbox webhook --agent reviewer revoke --name default
 ```
 
-`holon agent trigger status` 会输出脱敏后的元数据（含
-`callback_base_url_is_loopback`），不会触发创建；`url` 获取或按需创建默认
-`wake_hint` URL 且不轮换密钥；`rotate` 替换现有默认凭据；`revoke` 禁用该触发器
-（传入 `--id <TRIGGER_ID>` 可吊销指定触发器；在 Agent 模式下省略 `--agent` 即操作自身）。`holon agent reset-callback`
-仍作为兼容命令保留。
+请使用 `holon inbox webhook`（`list`、`url`、`rotate`、`revoke`）查看、创建、
+轮换或吊销 Event Inbox Webhook URL（`--agent <ID>` 位于子命令之前，在 Agent
+模式下省略即操作自身；`--name` 默认为 `default`）。旧版 `holon agent trigger`
+（`status`/`url`/`rotate`/`revoke`）与 `holon agent reset-callback` 仍作为
+已废弃的兼容别名保留。
 
 ### 模型选择
 

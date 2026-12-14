@@ -565,6 +565,48 @@ class Scenario:
                     "callback", "docker-e2e:deterministic"
                 )
             return self.call("WaitFor", args)
+        if wake == "external":
+            if self.phase == 3:
+                return self.call(
+                    "PickWorkItem",
+                    {
+                        "work_item_id": wid,
+                        "clear_blocker": True,
+                        "reason": "external inbox wake received",
+                    },
+                )
+            if self.phase == 4:
+                self.phase += 1
+                return 200, response(
+                    [text_item("Resumed waiting WorkItem after external inbox wake.")],
+                    "resp_external_inbox_wake_resumed",
+                )
+            if self.phase == 5:
+                return self.call(
+                    "GetWorkItem", {"work_item_id": wid, "include_todo_list": True}
+                )
+            if self.phase == 6:
+                return self.call(
+                    "UpdateWorkItem",
+                    {
+                        "work_item_id": wid,
+                        "todo_list": [
+                            {"text": f"{todo_prefix}-wait", "state": "completed"},
+                            {"text": f"{todo_prefix}-complete", "state": "completed"},
+                        ],
+                    },
+                )
+            if self.phase == 7:
+                completion = self.markers.get(f"{marker_key}_complete") or self.markers[
+                    marker_key
+                ].replace(
+                    f"SCHEDULER-{marker_key.upper()}-WAIT-",
+                    f"SCHEDULER-{marker_key.upper()}-COMPLETE-",
+                )
+                return self.call("CompleteWorkItem", {"work_item_id": wid}, completion)
+            return 409, {
+                "error": {"type": "transcript_exhausted", "message": str(self.phase)}
+            }
         if self.phase == 3:
             return self.call(
                 "GetWorkItem", {"work_item_id": wid, "include_todo_list": True}
@@ -640,7 +682,7 @@ class Scenario:
                     "delivery": "silent",
                 },
             )
-        if self.phase in {4, 6}:
+        if self.phase == 4:
             return self.call(
                 "GetWorkItem",
                 {"work_item_id": wid, "include_todo_list": True},
@@ -657,7 +699,27 @@ class Scenario:
                     "delivery": "silent",
                 },
             )
+        if self.phase == 6:
+            return self.call(
+                "PickWorkItem",
+                {
+                    "work_item_id": wid,
+                    "clear_blocker": True,
+                    "reason": "external inbox wake received",
+                },
+            )
         if self.phase == 7:
+            self.phase += 1
+            return 200, response(
+                [text_item("Resumed task-wait WorkItem after external inbox wake.")],
+                "resp_task_wait_external_resumed",
+            )
+        if self.phase == 8:
+            return self.call(
+                "GetWorkItem",
+                {"work_item_id": wid, "include_todo_list": True},
+            )
+        if self.phase == 9:
             return self.call(
                 "UpdateWorkItem",
                 {
@@ -668,7 +730,7 @@ class Scenario:
                     ],
                 },
             )
-        if self.phase == 8:
+        if self.phase == 10:
             return self.call(
                 "CompleteWorkItem",
                 {"work_item_id": wid},
@@ -759,8 +821,7 @@ class Scenario:
                 self.markers.get("concurrent_complete_b", "concurrent-complete-b"),
             )
         if self.phase == 6:
-            marker = self.markers.get("concurrent_a", "SCHEDULER-CONCURRENT-A")
-            if not self.has_runtime_input("system_tick", marker):
+            if not self.has_runtime_input("system_tick", "inbox wake"):
                 self.phase += 1
                 return 200, response(
                     [text_item("Completed deterministic concurrent WorkItem B.")],
@@ -769,10 +830,25 @@ class Scenario:
             self.phase += 1
         if self.phase == 7:
             return self.call(
+                "PickWorkItem",
+                {
+                    "work_item_id": self.work_ids[0],
+                    "clear_blocker": True,
+                    "reason": "external inbox wake received",
+                },
+            )
+        if self.phase == 8:
+            self.phase += 1
+            return 200, response(
+                [text_item("Resumed deterministic concurrent WorkItem A after inbox wake.")],
+                "resp_concurrent_a_resumed",
+            )
+        if self.phase == 9:
+            return self.call(
                 "GetWorkItem",
                 {"work_item_id": self.work_ids[0], "include_todo_list": True},
             )
-        if self.phase == 8:
+        if self.phase == 10:
             return self.call(
                 "UpdateWorkItem",
                 {
@@ -783,7 +859,7 @@ class Scenario:
                     ],
                 },
             )
-        if self.phase == 9:
+        if self.phase == 11:
             return self.call(
                 "CompleteWorkItem",
                 {"work_item_id": self.work_ids[0]},
@@ -1173,17 +1249,34 @@ class Scenario:
                 ),
             )
         if self.phase == 8:
+            if not self.has_runtime_input("system_tick", "inbox wake"):
+                self.phase += 1
+                return 200, response(
+                    [text_item("Completed deterministic checkpoint WorkItem B.")],
+                    "resp_checkpoint_b_complete",
+                )
+            self.phase += 1
+        if self.phase == 9:
+            return self.call(
+                "PickWorkItem",
+                {
+                    "work_item_id": self.work_ids[0],
+                    "clear_blocker": True,
+                    "reason": "external inbox wake received",
+                },
+            )
+        if self.phase == 10:
             self.phase += 1
             return 200, response(
-                [text_item("Completed deterministic checkpoint WorkItem B.")],
-                "resp_checkpoint_b_complete",
+                [text_item("Resumed deterministic checkpoint WorkItem A after inbox wake.")],
+                "resp_checkpoint_a_resumed",
             )
-        if self.phase == 9:
+        if self.phase == 11:
             return self.call(
                 "GetWorkItem",
                 {"work_item_id": self.work_ids[0], "include_todo_list": True},
             )
-        if self.phase == 10:
+        if self.phase == 12:
             return self.call(
                 "UpdateWorkItem",
                 {
@@ -1194,7 +1287,7 @@ class Scenario:
                     ],
                 },
             )
-        if self.phase == 11:
+        if self.phase == 13:
             return self.call(
                 "CompleteWorkItem",
                 {"work_item_id": self.work_ids[0]},
@@ -1292,17 +1385,17 @@ class Scenario:
             "runtime-shared-credential-delete": 21,
             "runtime-upgrade-v030": 6,
             "runtime-upgrade-interrupted-schema47": 0,
-            "scheduler-task-wait": 9,
+            "scheduler-task-wait": 11,
             "scheduler-provider-retry": 2,
             "scheduler-multi": 11,
-            "scheduler-external": 6,
+            "scheduler-external": 8,
             "scheduler-operator": 6,
-            "scheduler-concurrent": 10,
+            "scheduler-concurrent": 12,
             "scheduler-interject": 11,
             "scheduler-compaction": 9,
             "scheduler-worktree": 11,
             "scheduler-spawn": 6,
-            "scheduler-checkpoint": 12,
+            "scheduler-checkpoint": 14,
             "scheduler-timer-admission": 11,
         }[self.name]
 

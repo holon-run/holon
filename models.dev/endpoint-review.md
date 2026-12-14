@@ -9,6 +9,53 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-14 incremental review
+
+The December 14 Beijing cycle pinned the live `models.dev` payload
+(SHA-256 `6f0cd9c7cb8a`, 6,951,624 bytes, sampled **December 13, 2026
+20:31 UTC**) against main `1927bc5ee`. The pinned refresh (with
+`--supplement-path`) reported 13 drafted, 61 retained, 1 removed, 131
+deferred. **No route changes were adopted this cycle**; the single removal
+(`openai/gpt-realtime-2.1`, MissingUpstream) was rejected for the seventh
+consecutive cycle (the OpenAI API model index, re-verified via a
+parent-side fetch and an independent Group B fetch, still lists
+GPT-Realtime-2.1 and 2.1 mini) and the refresh products restored to
+HEAD, leaving the coverage baseline at 579 routes (validate: 1081
+models, stale=0).
+
+Declined: the thirteen drafted candidates repeat the multi-cycle declined
+classes (3 macaron v1.1, 7 openai healthcare, stepfun step-5, volcengine
+dated internal ids `glm-5-4-261123` and `kimi-k3-1-pro-261024` aliasing
+already-routed models) with no new official listing evidence.
+
+Independent evidence re-sampling (Group A 2026-12-13 21:21 UTC; Group B
+re-collected 21:38–21:40 UTC after its first run settled without delivering
+the evidence archive; both read-only, archived under the cycle evidence
+directories) confirmed: the Tencent Token Plan page still labels
+`deepseek/deepseek-v4-pro` "scheduled to go offline 2026-12-10" four days
+past that date with no executed-offline marker anywhere on the Tencent
+pages, and both Tencent providers in the pinned payload still list the
+deepseek-v4-pro family, so the in-book routes are retained and rechecked
+next cycle (removal requires an executed-offline marker or an upstream
+payload removal); the Alibaba Model Studio page no longer shows
+`deepseek-v4-flash-0731` while the payload alibaba-cn provider still
+lists it — a cross-source inconsistency recorded for follow-up, not an
+adopted change; hy-mt3, MiniMax M4, glm-5.4, and Xiaomi Token Plan
+listings are unchanged; MiniMax M2.7 stays off the Tencent providers per
+announcement 2511 while the MiniMax coding-plan payload still carries it
+(no in-book official-endpoint route affected). Group B found no model
+changes on any of the ten reachable sources (the only byte-level Codex
+page diff is an Astro build artifact; the model slug set is identical),
+and noted the opencode console listing MiniMax M2.5 in both its current
+and deprecated tables — a contradictory upstream signal flagged for
+upstream review with no in-book impact (Holon's official minimax
+endpoints route M3/M3.1/M4 only). Mistral and Venice were unreachable
+for the seventh consecutive cycle, this time with the local DoH resolver
+itself reset; opencode-limits stayed 404 (second consecutive day).
+Forward schedule unchanged: Tencent Hy3 goes offline 2026-12-30; the
+OpenAI Codex gpt-5.6-sol/terra picker auto-switch lands 2026-12-23; Kimi
+K2.7 Code 2027-01-07.
+
 ## 2026-12-13 incremental review
 
 The December 13 Beijing cycle pinned the live `models.dev` payload

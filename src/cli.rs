@@ -1900,12 +1900,12 @@ pub enum AgentCommands {
         #[command(subcommand)]
         command: AgentTimezoneCommands,
     },
-    /// Reset the external trigger callback for an agent (revoke old token + generate new)
+    /// [deprecated] Reset the external trigger callback for an agent; use `holon inbox webhook rotate` instead
     ResetCallback {
         #[arg(long)]
         agent: Option<String>,
     },
-    /// Manage an agent's external trigger ingress (url/status/rotate/revoke)
+    /// [deprecated] Manage legacy external trigger ingress; use `holon inbox webhook` instead
     Trigger {
         #[command(subcommand)]
         command: AgentTriggerCommands,

@@ -328,6 +328,10 @@ pub(super) struct ConfigSnapshot {
     pub decision_tool_timeout_ms: u64,
     pub decision_tool_min_confidence: f32,
     pub acp: crate::config::AcpConfigFile,
+    /// Runtime-effective deployment keys (`HOLON_HOME`, `HOLON_SOCKET_PATH`,
+    /// `HOLON_HTTP_ADDR`) injected into command-task environments so a nested
+    /// `holon` CLI reaches this runtime even with a non-default home (#4937).
+    pub deployment_env: Vec<(String, String)>,
 }
 
 impl ConfigSnapshot {
@@ -360,6 +364,7 @@ impl ConfigSnapshot {
             provider_reconfig,
             default_tool_output_tokens: config.default_tool_output_tokens as u64,
             max_tool_output_tokens: config.max_tool_output_tokens as u64,
+            deployment_env: deployment_env_from_config(config),
             command_task_output_policy: crate::types::CommandTaskOutputPolicy {
                 retention_bytes: config.command_task_output_retention_bytes,
                 execution_quota_bytes: config.command_task_output_quota_bytes,
@@ -398,6 +403,25 @@ impl ConfigSnapshot {
             acp: config.stored_config.runtime.acp.clone(),
         })
     }
+}
+
+/// Deployment keys resolved from the effective runtime config.
+///
+/// These values describe where this runtime stores state and listens; they
+/// are deployment facts, not per-turn identity, so command-task children get
+/// them injected explicitly after host `HOLON_*` keys are stripped.
+fn deployment_env_from_config(config: &AppConfig) -> Vec<(String, String)> {
+    vec![
+        (
+            "HOLON_HOME".to_string(),
+            config.home_dir.to_string_lossy().into_owned(),
+        ),
+        (
+            "HOLON_SOCKET_PATH".to_string(),
+            config.socket_path.to_string_lossy().into_owned(),
+        ),
+        ("HOLON_HTTP_ADDR".to_string(), config.http_addr.clone()),
+    ]
 }
 
 pub(super) struct ModelDiscoveryRefreshGuard {
@@ -785,6 +809,15 @@ impl RuntimeHandle {
                 .as_ref()
                 .map(|reconfig| reconfig.config.stored_config.runtime.acp.clone())
                 .unwrap_or_default(),
+            deployment_env: provider_reconfig
+                .as_ref()
+                .map(|reconfig| deployment_env_from_config(&reconfig.config))
+                .unwrap_or_else(|| {
+                    vec![(
+                        "HOLON_HOME".to_string(),
+                        data_dir.to_string_lossy().into_owned(),
+                    )]
+                }),
         });
         let runtime_db = match runtime_db {
             Some(runtime_db) => runtime_db,

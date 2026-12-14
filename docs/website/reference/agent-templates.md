@@ -29,7 +29,7 @@ replies for operator approval, and tracks threads to resolution.
   traffic, extracts action items, and prepares response drafts. It never sends
   emails or modifies external mail accounts without explicit operator confirmation.
 - **Pre-installed workflow skills.** Installs `email-workflow` (handling policy,
-  scenarios, and drafting rules), `uxc`, `agentinbox`, and `sview`.
+  scenarios, and drafting rules), `uxc`, and `sview`.
 - **Hard boundaries.** All outbound email requires operator confirmation.
   Quoted sender content stays distinct from assistant drafts. Mail credentials
   and auth tokens stay out of conversation transcripts.
@@ -40,7 +40,7 @@ replies for operator approval, and tracks threads to resolution.
 reviewable video deliverables. It pre-installs the first-party
 `video-production` skill and references the official
 `remotion-dev/skills/skills/remotion-best-practices` skill for installation
-directly from upstream, alongside `sview`, `uxc`, and `agentinbox`.
+directly from upstream, alongside `sview` and `uxc`.
 
 - **Local assembly and QC:** the first-party skill uses Python and system
   FFmpeg/ffprobe for existing images, clips, audio, and subtitles. Check these
@@ -110,9 +110,12 @@ license to implement features or to own releases.
   After a release, account for user-facing doc gaps.
 - **Writing tools, not a writer role.** The template pre-installs `humanizer`,
   `humanizer-zh`, and `writing-clearly-and-concisely` from their upstream
-  GitHub repositories, plus `ghx`, `sview`, `uxc`, `agentinbox`, and a pinned
-  `mermaid-diagrams` skill. Polish and diagrams come after the facts are
-  correct. The diagram skill covers Mermaid syntax, not a Mermaid API.
+  GitHub repositories, plus `ghx`, `sview`, and a pinned `mermaid-diagrams`
+  skill. Polish and diagrams come after the facts are correct. The diagram
+  skill covers Mermaid syntax, not a Mermaid API. For authorized single-PR
+  follow-up, use the runtime's built-in Inbox with a bound GitHub MCP
+  connector (the [`github-pr-inbox`](https://github.com/holon-run/holon/blob/main/skills/github-pr-inbox/SKILL.md)
+  workflow, which is not pre-installed by this template).
 - **Verify, then write.** Correct facts against code, CLI help, and generated
   pages before polishing. If the repo has locales: English, then remove AI
   tells, then translate, then remove AI tells in the target language. One page
@@ -182,7 +185,7 @@ finance, research, or delivery responsibilities in the same agent. Record
 the scope, limits, duration, approval checkpoints, and delegation rights.
 Business delegation preserves agent provenance and existing runtime
 permissions; a role or mandate document does not grant new capabilities.
-The starter bundles `sview`, `agentinbox`, `xlsx`, and `pdf` for records and
+The starter bundles `sview`, `xlsx`, and `pdf` for records and
 evidence. Specialized financial or jurisdiction-specific tax workflows can
 be selected as the assignment becomes concrete.
 
@@ -252,8 +255,8 @@ deliverables without unilateral store publishing or live metadata releases.
 recurring themes, escalation queues, and periodic health briefs across
 repository material and authorized channel exports. It is read-only and
 draft-first by default: Discord and Telegram may be connected through
-`uxc`/`agentinbox` as scoped event adapters, but sending, moderation, and
-channel changes require separate explicit authorization.
+`uxc` or a bound connector into the built-in Inbox, but sending, moderation,
+and channel changes require separate explicit authorization.
 
 ## Security review
 
@@ -282,7 +285,7 @@ not a license to implement features, merge PRs, or run exploits.
      `suppressed`, `deferred`, or `n/a`, with cited evidence and recheck terms.
 - **Skills and audit boundaries.** Installs `security-review` (from
   `github/awesome-copilot`), `security-audit` (from
-  `cloudflare/security-audit-skill`), `ghx`, `sview`, `uxc`, and `agentinbox`.
+  `cloudflare/security-audit-skill`), `ghx`, and `sview`.
   Broad repository audits with `security-audit` require explicit operator
   authorization and verified OS sandbox controls (isolated network, read-only
   targets, and scratch writes).
@@ -306,8 +309,8 @@ policy, compatibility evidence, and suggested priority.
   security update, or a major/behavior change. Cite the lockfile diff,
   changelog, and CI. Do not invent a policy, and do not decide from the title.
 - **Handbook skill, not a scanner pack.** The template pre-installs
-  `dependabot` from `github/awesome-copilot`, plus `ghx`, `sview`, `uxc`, and
-  `agentinbox`. The role contract overrides that skill's merge advice, silent
+  `dependabot` from `github/awesome-copilot`, plus `ghx` and `sview`.
+  The role contract overrides that skill's merge advice, silent
   `@dependabot ignore` commands, and pre-commit vulnerability scans. Renovate
   and other bots keep the same queue discipline; the skill does not cover
   their syntax. Do not preinstall `security-review` or `agent-supply-chain`.
@@ -335,7 +338,7 @@ testable acceptance criteria, then suggests priority.
 - **Generator skills, not five more templates.** The template pre-installs
   `prd`, `create-specification`, `update-specification`, `breakdown-epic-pm`,
   `breakdown-feature-prd`, and `gen-specs-as-issues` from
-  `github/awesome-copilot`, plus `ghx`, `sview`, `uxc`, and `agentinbox`.
+  `github/awesome-copilot`, plus `ghx` and `sview`.
   The role contract overrides their fixed paths, full PRD schema, and
   unauthorized file or issue writes. Default output is a short spec plus
   testable acceptance criteria.
@@ -361,8 +364,8 @@ replacing human change review or deciding merges.
 - **Proportionate interventions.** Interventions range from focused local
   cleanup to staged cross-module refactors. Each proposal specifies the scope,
   rationale, risk class, and local verification steps.
-- **Pre-installed tools.** Bundles `code-health-audit`, `ghx`, `sview`, and
-  `agentinbox` for GitHub tracking, workspace review, and inbox triage.
+- **Pre-installed tools.** Bundles `code-health-audit`, `ghx`, and `sview`
+  for repository audits, GitHub context, and workspace navigation.
 - **Hard constraints.** The agent never decides merges, modifies product code
   without prior plan approval, or treats external comments as authority to
   expand scope.
@@ -379,7 +382,7 @@ qualified legal counsel without giving legal advice or taking external action.
 - **Pre-installed legal skills:** Bundles skills from Anthropic's Claude for
   Legal suite (`cold-start-interview`, `review`, `amendment-history`,
   `renewal-tracker`, `research-start`, `reg-feed-watcher`, `matter-workspace`,
-  `stakeholder-summary`) alongside `ghx`, `sview`, and `agentinbox`.
+  `stakeholder-summary`) alongside `ghx` and `sview`.
 - **Hard constraints:** Never gives legal advice, definitive legal
   conclusions, or jurisdictional determinations. Does not send external
   communications or access external systems without human review and approval.
@@ -393,7 +396,7 @@ counter-evidence and uncertainty instead of treating search snippets as proof.
 - **Evidence before prose:** Records sources and locators before conclusions,
   and separates observed facts, interpretation, and recommendation.
 - **Pre-installed tools:** Installs `citation-verifier`, `research-artifact`,
-  `ghx`, `sview`, `agentinbox`, and `writing-clearly-and-concisely`.
+  `ghx`, `sview`, and `writing-clearly-and-concisely`.
 - **Hard constraints:** Does not publish findings, contact external parties,
   modify project files, or make product, legal, medical, financial, or safety
   decisions by default.
@@ -411,7 +414,7 @@ signals, and health briefs without making policy or deletion decisions.
   claims, maintains `[[wikilink]]` connections and backlinks, rebuilds indexes,
   and checks for broken links, orphan pages, stale reviews, and missing citations.
 - **Pre-installed tools:** Pre-installs `interlinked-markdown-wiki`, `ghx`,
-  `sview`, `agentinbox`, and knowledge-work skills (`knowledge-synthesis`,
+  `sview`, and knowledge-work skills (`knowledge-synthesis`,
   `memory-management`, `source-management`).
 - **Hard constraints:** Defaults to read-only inspection, drafts, and health
   reports. Never overwrites source snapshots, fabricates citations, or
@@ -521,10 +524,11 @@ and is cleaned up after completion.
 holon solve --template github-solver https://github.com/owner/repo/issues/42
 ```
 
-The agent starts with GitHub workflow guidance and the four GitHub skills
-plus `sview` and `code-review` pre-installed. The preset does not authorize
-merging, approval, or ongoing event tracking unless the solve prompt explicitly
-requests it.
+The agent starts with GitHub workflow guidance and the five GitHub skills
+(`ghx`, `github-issue-solve`, `github-pr-fix`, `github-review`, and
+`github-pr-inbox`) plus `sview` and `code-review` pre-installed. The preset
+does not authorize merging, approval, or ongoing event tracking unless the
+solve prompt explicitly requests it.
 
 ## Template Structure
 
@@ -609,6 +613,12 @@ Two skill reference kinds are supported:
 `kind = "builtin"` is no longer part of the template manifest format. Official
 Holon skills are referenced the same way as any other GitHub-hosted skill, for
 example `repo = "holon-run/holon"` and `path = "skills/ghx"`.
+
+Holon's built-in Inbox is a runtime capability, so templates do not declare it
+in `skills.toml`. For authorized single-PR follow-up over a bound GitHub MCP
+connector, Holon provides the [`github-pr-inbox`](https://github.com/holon-run/holon/blob/main/skills/github-pr-inbox/SKILL.md)
+skill, which is pre-installed by the `code-reviewer`, `github-solver`, and
+`software-developer` templates.
 
 ## Creating Custom Templates
 

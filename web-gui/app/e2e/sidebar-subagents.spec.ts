@@ -207,6 +207,47 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   ]);
 
   const subagentRequests: string[] = [];
+  const deleteRequests: Array<{ agentId: string; body: unknown }> = [];
+
+  await page.route("**/api/control/agents/*", async (route) => {
+    if (route.request().method() !== "DELETE") {
+      await route.fallback();
+      return;
+    }
+    const url = new URL(route.request().url());
+    const match = url.pathname.match(/\/api\/control\/agents\/([^/]+)$/);
+    const agentId = match ? decodeURIComponent(match[1]) : "";
+    const target = agents.get(agentId);
+    const body = route.request().postDataJSON();
+    deleteRequests.push({ agentId, body });
+    if (target) {
+      agents.delete(agentId);
+      if (target.root_supervisor_agent_id) {
+        const root = agents.get(target.root_supervisor_agent_id);
+        if (root && !target.inHotRoster && root.folded_subagent_count > 0) {
+          root.folded_subagent_count -= 1;
+        }
+      }
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ok: true,
+        created: true,
+        identity: { agent_id: agentId, status: "deleting" },
+        job: {
+          deletion_id: `del-${agentId}`,
+          status: "completed",
+          phase: "completed",
+          attempts: 1,
+          created_at: "2026-12-13T10:00:00Z",
+          updated_at: "2026-12-13T10:00:01Z",
+          completed_at: "2026-12-13T10:00:01Z",
+        },
+      }),
+    });
+  });
 
   await page.route("**/api/agents/snapshot", async (route) => {
     const hot = [...agents.values()].filter((agent) => agent.inHotRoster);
@@ -343,12 +384,13 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   await expect(page.locator(".agent-folded-toggle")).toHaveCount(0);
   await expect.poll(() => subagentRequests).toEqual(["/api/agents/root-alpha/subagents?filter=folded&limit=20"]);
 
-  // 2. Running subagents bubble root-alpha ahead of root-beta; total counts show on root toggles.
+  // 2. Running subagents bubble root-alpha ahead of root-beta; total counts live in toggle metadata/tooltip (no visible number).
   const rootIds = await page.locator(".agent-root-group").evaluateAll((els) =>
     els.map((el) => el.getAttribute("data-root-agent-id")),
   );
   expect(rootIds).toEqual(["root-alpha", "root-beta"]);
-  await expect(alphaGroup.locator(".agent-subtree-toggle")).toContainText("3");
+  await expect(alphaGroup.locator(".agent-subtree-toggle")).toHaveAttribute("data-subagent-count", "3");
+  await expect(alphaGroup.locator(".agent-subtree-toggle")).toHaveText("");
 
   const alphaTree = alphaGroup.locator(".agent-subagent-tree");
   await expect(alphaTree).toHaveCount(1);
@@ -363,13 +405,9 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   await expect(alphaIdleRow).toHaveCount(1);
   await expect(alphaIdleRow).toContainText("pr/5180:done");
 
-  // Status dot and subtree count pill never overlap in the root row.
-  const statusToggleGap = await alphaGroup.evaluate((group) => {
-    const status = group.querySelector(".agent-row-status-dot")?.getBoundingClientRect();
-    const toggle = group.querySelector(".agent-subtree-toggle")?.getBoundingClientRect();
-    return status && toggle ? toggle.left - status.right : -1;
-  });
-  expect(statusToggleGap).toBeGreaterThanOrEqual(0);
+  // Idle roots hide the redundant ready checkmark; running subagents still show their status dot.
+  await expect(alphaGroup.locator('> .agent-list-entry .agent-row-status-dot')).toHaveCount(0);
+  await expect(activeSubEntries.nth(0).locator(".agent-row-status-dot")).toHaveCount(1);
 
   // 3. Surface operator_attention on sub-2:
   //    - When root-alpha is collapsed, root-alpha displays an aggregated attention badge (`1 waiting`).
@@ -385,17 +423,23 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   await expect(page.locator(".needs-you-section")).toHaveCount(0);
   await alphaGroup.locator(".agent-subtree-toggle").click();
   await expect(alphaGroup.locator(".agent-subagent-tree")).toHaveCount(0);
-  const alphaRootEntry = alphaGroup.locator('> .agent-list-entry[data-subagent-depth="0"]');
-  await expect(alphaRootEntry.locator(".needs-you-badge")).toHaveText("1 waiting");
+  const alphaToggle = alphaGroup.locator(".agent-subtree-toggle");
+  await expect(alphaToggle).toHaveAttribute("data-child-attention-count", "1");
+  await expect(alphaToggle).toHaveAttribute("data-child-attention-tone", "attention");
+  await expect(alphaToggle).toHaveAttribute("aria-label", /1 waiting/);
+  await expect(alphaToggle.locator(".agent-subtree-attention-dot")).toHaveCount(1);
+  await expect(alphaGroup.locator(".needs-you-badge")).toHaveCount(0);
 
-  await alphaGroup.locator(".agent-subtree-toggle").click();
-  await expect(alphaRootEntry.locator(".needs-you-badge")).toHaveCount(0);
+  await alphaToggle.click();
+  await expect(alphaToggle.locator(".agent-subtree-attention-dot")).toHaveCount(0);
   const sub2Entry = alphaGroup.locator('.agent-subagent-tree .agent-list-entry[data-subagent-depth="1"]').filter({
     hasText: "test:runner",
   });
   await expect(sub2Entry).toHaveCount(1);
-  await expect(sub2Entry.locator(".needs-you-badge")).toHaveText("Waiting for you");
+  await expect(sub2Entry).toHaveAttribute("data-attention-tone", "attention");
+  await expect(sub2Entry.locator(".agent-row-meta.is-attention.tone-attention")).toContainText("Approve deploy");
   await expect(sub2Entry).toContainText("via pr/5182:lead");
+  await expect(sub2Entry.locator(".needs-you-badge")).toHaveCount(0);
 
   // Clicking the Level 1 attention subagent opens its conversation directly with back-to-parent header.
   await sub2Entry.locator(".agent-row").click();
@@ -403,16 +447,18 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   await expect(page.getByRole("link", { name: "Back to parent agent", exact: true })).toBeVisible();
   await expect(page.locator(".composer textarea")).toBeEnabled();
 
-  // Clearing operator_attention removes the inline badge completely.
+  // Clearing operator_attention removes the attention tone completely.
   agents.get("sub-2")!.operator_attention = null;
   agents.get("sub-2")!.posture = "active_turn";
   await page.reload({ waitUntil: "domcontentloaded" });
-  await expect(alphaGroup.locator(".needs-you-badge")).toHaveCount(0);
+  await expect(alphaGroup.locator("[data-attention-tone]")).toHaveCount(0);
+  await expect(alphaGroup.locator(".agent-subtree-attention-dot")).toHaveCount(0);
 
   // 4. Idle-only root (root-beta, 6 subagents) stays collapsed until clicked, caps at 5 rows + `Show more (1)`.
   const betaGroup = page.locator('.agent-root-group[data-root-agent-id="root-beta"]');
   await expect(betaGroup.locator(".agent-subtree-toggle")).toHaveAttribute("aria-expanded", "false");
-  await expect(betaGroup.locator(".agent-subtree-toggle")).toContainText("6");
+  await expect(betaGroup.locator(".agent-subtree-toggle")).toHaveAttribute("data-subagent-count", "6");
+  await expect(betaGroup.locator(".agent-subtree-toggle")).toHaveText("");
   expect(subagentRequests.some((req) => req.includes("/root-beta/"))).toBe(false);
 
   await betaGroup.locator(".agent-subtree-toggle").click();
@@ -456,8 +502,8 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   await page.getByRole("navigation", { name: "Global navigation" }).getByRole("button", { name: "Dashboard", exact: true }).click();
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
 
-  // root-alpha auto-collapses because it now has 0 active children and shows total count 3.
-  await expect(alphaGroup.locator(".agent-subtree-toggle")).toContainText("3");
+  // root-alpha auto-collapses because it now has 0 active children and shows total count 3 in metadata.
+  await expect(alphaGroup.locator(".agent-subtree-toggle")).toHaveAttribute("data-subagent-count", "3");
   await expect(alphaGroup.locator(".agent-subtree-toggle")).toHaveAttribute("aria-expanded", "false");
 
   const requestsBeforeExpand = subagentRequests.length;
@@ -467,4 +513,27 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   await expect(alphaGroup.locator(".agent-subagent-tree")).toContainText("pr/5182:lead");
   await expect(alphaGroup.locator(".agent-subagent-tree")).toContainText("test:runner");
   await expect(alphaGroup.locator(".agent-subagent-tree")).toContainText("pr/5182:folded/check");
+
+  // 7. Folded/idle subagents expose Manage agent with 1-click delete confirmation (no name typing or cascade checkbox),
+  //    defaulting to cascade_supervised_children: true.
+  await alphaGroup.locator(".agent-folded-row").filter({ hasText: "pr/5182:folded/check" }).click();
+  await expect(page).toHaveURL(/\/agents\/sub-folded-1\/conversation/);
+  if (!(await page.locator(".side-panel").isVisible())) {
+    await page.getByRole("button", { name: "Context side panel", exact: true }).click();
+  }
+  const manageSummary = page.locator(".side-panel summary").filter({ hasText: "Manage agent" });
+  await expect(manageSummary).toBeVisible();
+  await manageSummary.click();
+  await page.locator(".side-panel .lifecycle-delete").click();
+
+  const deleteDialog = page.locator(".side-panel .delete-confirm");
+  await expect(deleteDialog).toBeVisible();
+  await expect(deleteDialog.locator("input")).toHaveCount(0);
+  await deleteDialog.getByRole("button", { name: "Delete", exact: true }).click();
+
+  await expect.poll(() => deleteRequests).toEqual([
+    { agentId: "sub-folded-1", body: { cascade_supervised_children: true } },
+  ]);
+  await expect(alphaGroup.locator(".agent-folded-row")).toHaveCount(2);
+  await expect(alphaGroup.locator(".agent-subagent-tree")).not.toContainText("pr/5182:folded/check");
 });

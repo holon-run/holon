@@ -4,6 +4,7 @@ import { AGENT_AVATAR_VERSION, type AgentAvatarExpression } from "../lib/agent-a
 import type { ConversationSummaryResponse } from "@holon/conversation-sdk";
 import type { components } from "./generated/openapi";
 import type {
+  AcpModelView,
   AddSkillInput,
   AgentDetail,
   AgentLifecycleAttachment,
@@ -12,6 +13,10 @@ import type {
   AgentConnectorSummary,
   AgentConnectorToolSummary,
   AgentInboxSubscriptionSummary,
+  AgentInboxWebhookEnsureInput,
+  AgentInboxWebhookEnsureResult,
+  AgentInboxWebhookListResult,
+  AgentInboxWebhookRevokeResult,
   AgentDeletionResult,
   AgentDeletionStatus,
   AgentTemplateCatalogDiagnostic,
@@ -199,6 +204,22 @@ async function fetchAgentState(
   return projectAgent({ identity: state.agent?.identity ?? { agent_id: agentId } }, state);
 }
 
+interface AgentListModelDto {
+  source?: "runtime_default" | "agent_override";
+  effective_model?: string;
+  runtime_default_model?: string;
+  active_model?: string | null;
+  override_reasoning_effort?: string | null;
+  override_service_tier?: string | null;
+  effective_service_tier?: string | null;
+}
+
+interface AgentRuntimeModelDto {
+  kind: string;
+  native?: AgentListModelDto | null;
+  acp?: AcpModelView | null;
+}
+
 interface AgentListEntryDto {
   identity?: {
     agent_id?: string;
@@ -216,15 +237,13 @@ interface AgentListEntryDto {
   pending?: number;
   current_run_id?: string | null;
   waiting_reason?: unknown;
-  model?: {
-    source?: "runtime_default" | "agent_override";
-    effective_model?: string;
-    runtime_default_model?: string;
-    active_model?: string | null;
-    override_reasoning_effort?: string | null;
-    override_service_tier?: string | null;
-    effective_service_tier?: string | null;
-  };
+  model?: AgentListModelDto;
+  execution_driver?: {
+    kind: "native" | "acp";
+    harness_profile?: string | null;
+    role?: string | null;
+  } | null;
+  runtime_model?: AgentRuntimeModelDto | null;
   active_workspace_entry?: {
     workspace_id?: string;
     workspace_alias?: string | null;
@@ -550,6 +569,9 @@ type ConnectorBindingRemoveDto = components["schemas"]["ConnectorBindingRemoveRe
 type AgentConnectorListDto = components["schemas"]["McpInstallationListResponse"];
 type AgentConnectorToolListDto = components["schemas"]["McpToolListResponse"];
 type InboxSubscriptionListDto = components["schemas"]["InboxMcpSubscriptionListResponse"];
+type InboxWebhookListDto = components["schemas"]["InboxWebhookListResponse"];
+type InboxWebhookEnsureDto = components["schemas"]["InboxWebhookEnsureResponse"];
+type InboxWebhookRevokeDto = components["schemas"]["InboxWebhookRevokeResponse"];
 
 function mapConnectorSummary(dto: ConnectorDefinitionListDto["instances"][number]): ConnectorSummary {
   return {
@@ -1920,6 +1942,122 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         expiresAt: item.expires_at ?? null,
       }));
     },
+    async listAgentInboxWebhooks(agentId: string): Promise<AgentInboxWebhookListResult> {
+      if (!baseUrl) {
+        return { agentId, callbackBaseUrlIsLoopback: false, items: [] };
+      }
+      const response = await getJson<InboxWebhookListDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/inbox/webhooks`,
+        { headers: requestHeaders, timeoutMs: USER_ACTION_TIMEOUT_MS },
+      );
+      return {
+        agentId: response.agent_id,
+        callbackBaseUrlIsLoopback: response.callback_base_url_is_loopback,
+        items: (response.items ?? []).map((item) => ({
+          bindingId: item.binding_id,
+          webhookName: item.webhook_name,
+          status: item.status,
+          generation: item.generation,
+          notifyPolicy: item.notify_policy,
+          quietWindowMs: item.quiet_window_ms,
+          maxHoldMs: item.max_hold_ms,
+          tokenFingerprint: item.token_fingerprint,
+          callbackBaseUrlIsLoopback: item.callback_base_url_is_loopback,
+          gapDetected: item.gap_detected,
+          lastError: item.last_error ?? null,
+        })),
+      };
+    },
+    async ensureAgentInboxWebhook(
+      agentId: string,
+      input: AgentInboxWebhookEnsureInput = {},
+    ): Promise<AgentInboxWebhookEnsureResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const payload: Record<string, unknown> = {};
+      if (input.name !== undefined && input.name !== null && input.name.trim() !== "") {
+        payload.name = input.name.trim();
+      }
+      if (input.policy !== undefined && input.policy !== null) {
+        payload.policy = input.policy;
+      }
+      if (input.quietWindowMs !== undefined && input.quietWindowMs !== null) {
+        payload.quiet_window_ms = input.quietWindowMs;
+      }
+      if (input.maxHoldMs !== undefined && input.maxHoldMs !== null) {
+        payload.max_hold_ms = input.maxHoldMs;
+      }
+      const response = await postJson<InboxWebhookEnsureDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/inbox/webhooks/ensure`,
+        payload,
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return {
+        agentId: response.agent_id,
+        bindingId: response.binding_id,
+        webhookName: response.webhook_name,
+        status: response.status,
+        generation: response.generation,
+        rotated: response.rotated,
+        tokenFingerprint: response.token_fingerprint,
+        webhookUrl: response.webhook_url,
+      };
+    },
+    async rotateAgentInboxWebhook(
+      agentId: string,
+      name: string,
+    ): Promise<AgentInboxWebhookEnsureResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<InboxWebhookEnsureDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/inbox/webhooks/rotate`,
+        { name },
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return {
+        agentId: response.agent_id,
+        bindingId: response.binding_id,
+        webhookName: response.webhook_name,
+        status: response.status,
+        generation: response.generation,
+        rotated: response.rotated,
+        tokenFingerprint: response.token_fingerprint,
+        webhookUrl: response.webhook_url,
+      };
+    },
+    async revokeAgentInboxWebhook(
+      agentId: string,
+      name: string,
+    ): Promise<AgentInboxWebhookRevokeResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<InboxWebhookRevokeDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/agents/${encodeURIComponent(agentId)}/inbox/webhooks/revoke`,
+        { name },
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return {
+        agentId: response.agent_id,
+        bindingId: response.binding_id,
+        webhookName: response.webhook_name,
+        status: response.status,
+        generation: response.generation,
+      };
+    },
     async startCodexDeviceLogin(providerId = "openai-codex"): Promise<CodexDeviceLoginResponse> {
       if (!baseUrl) {
         throw new Error("Holon API base URL is not configured.");
@@ -2076,7 +2214,7 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
       );
     },
-    async deleteAgent(agentId: string, cascadePrivateChildren = false): Promise<AgentDeletionResult> {
+    async deleteAgent(agentId: string, cascadeSupervisedChildren = true): Promise<AgentDeletionResult> {
       if (!baseUrl) {
         throw new Error("Holon API base URL is not configured.");
       }
@@ -2084,7 +2222,7 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         fetchImpl,
         baseUrl,
         `/control/agents/${encodeURIComponent(agentId)}`,
-        { cascade_private_children: cascadePrivateChildren },
+        { cascade_supervised_children: cascadeSupervisedChildren },
         requestHeaders,
       );
       return projectDeletionResult(response);
@@ -2952,13 +3090,21 @@ function projectAgent(entry: AgentListEntryDto, state?: AgentStateDto, brief?: B
   const modelSource = state?.agent?.model?.source ?? entry.model?.source;
   const serviceTierModel = state?.agent?.model ?? entry.model;
   const modelReasoningEffort = state?.agent?.model?.override_reasoning_effort ?? entry.model?.override_reasoning_effort ?? undefined;
-  const executionDriver = state?.agent?.execution_driver
+  const rawExecutionDriver = state?.agent?.execution_driver ?? entry.execution_driver ?? undefined;
+  const runtimeModel = state?.agent?.runtime_model ?? entry.runtime_model ?? undefined;
+  const executionDriver = rawExecutionDriver
     ? {
-      kind: state.agent.execution_driver.kind,
-      harnessProfile: state.agent.execution_driver.harness_profile ?? undefined,
-      role: state.agent.execution_driver.role ?? undefined,
+      kind: rawExecutionDriver.kind,
+      harnessProfile: rawExecutionDriver.harness_profile ?? undefined,
+      role: rawExecutionDriver.role ?? undefined,
     }
-    : undefined;
+    : runtimeModel?.kind === "acp"
+      ? { kind: "acp" as const }
+      : undefined;
+  const acpModel =
+    (runtimeModel?.kind === "acp" ? runtimeModel.acp : undefined)
+    ?? state?.agent?.agent?.acp_model
+    ?? undefined;
   const lifecycle = stringifyLifecycle(state?.agent?.lifecycle ?? entry.lifecycle ?? status);
   const lifecycleHint = state?.agent?.lifecycle ?? (typeof entry.lifecycle === "object" ? entry.lifecycle : undefined);
   const currentRunId = state?.session?.current_run_id ?? entry.current_run_id ?? null;
@@ -2994,7 +3140,7 @@ function projectAgent(entry: AgentListEntryDto, state?: AgentStateDto, brief?: B
     modelServiceTier: serviceTierModel?.effective_service_tier ?? undefined,
     modelServiceTierOverride: serviceTierModel?.override_service_tier ?? undefined,
     executionDriver,
-    acpModel: state?.agent?.agent?.acp_model ?? undefined,
+    acpModel,
     footer: `${lifecycle} · ${posture}`,
     acceptsInput: lifecycleHint?.accepts_external_messages !== false,
     inputDisabledReason: typeof lifecycleHint?.operator_hint === "string" ? lifecycleHint.operator_hint : undefined,

@@ -114,12 +114,11 @@ class ChiefOfStaffTemplateTests(unittest.TestCase):
         path = template / "skills.toml"
         VALIDATOR["validate_skills"](path)
         skills = VALIDATOR["load_toml"](path)["skills"]
-        self.assertEqual(len(skills), 4)
+        self.assertEqual(len(skills), 3)
         self.assertEqual(
             {(skill["repo"], skill["path"]) for skill in skills},
             {
                 ("holon-run/sview", "skills/sview"),
-                ("holon-run/agentinbox", "skills/agentinbox"),
                 ("holon-run/holon", "skills/xlsx"),
                 ("holon-run/holon", "skills/pdf"),
             },

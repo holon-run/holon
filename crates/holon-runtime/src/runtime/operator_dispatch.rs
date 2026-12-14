@@ -262,14 +262,13 @@ impl RuntimeHandle {
             .await?
         };
         if let Some(binding) = self.acp_driver_binding().await? {
-            return self
-                .settle_acp_interactive_turn(
-                    message,
-                    &binding,
-                    trace_context.as_ref(),
-                    current_input_notice,
-                )
-                .await;
+            return Box::pin(self.settle_acp_interactive_turn(
+                message,
+                &binding,
+                trace_context.as_ref(),
+                current_input_notice,
+            ))
+            .await;
         }
         #[cfg(all(test, holon_lib_test_shard = "d"))]
         self.check_operator_dispatch_reader_failure(false)?;
@@ -596,16 +595,21 @@ impl RuntimeHandle {
                 .map(|binding| binding.work_item_id.as_deref()),
             state.current_turn_work_item_id.as_deref(),
             state.current_work_item_id.as_deref(),
+            message.effective_authority_class(),
         )?;
         let abort = self.current_run_abort_token().await;
         let cancel = abort
             .as_ref()
             .map(|snapshot| snapshot.token.clone())
             .unwrap_or_else(tokio_util::sync::CancellationToken::new);
+        let attachments = super::agent_message_delivery::extract_materialized_attachments(
+            message.metadata.as_ref(),
+        );
         let text = self
             .run_acp_turn(
                 &message.agent_id,
                 &prompt,
+                &attachments,
                 &execution,
                 binding,
                 &turn_metadata,

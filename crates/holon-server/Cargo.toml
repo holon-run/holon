@@ -8,6 +8,7 @@ repository = "https://github.com/holon-run/holon"
 publish = false
 
 [features]
+embed-assets = ["rust-embed/debug-embed"]
 test-support = ["dep:libc"]
 
 [dependencies]

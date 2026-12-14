@@ -128,7 +128,7 @@ See the current group assignments and how CI measures them in
 
 The test jobs keep the same build job count, debugging assertions and
 codegen budgets. The pinned Rust cache action hashes Cargo profile settings.
-The scheduled main run has one writer per test profile and dependency set.
+Scheduled and manually dispatched main runs have one writer per test profile and dependency set.
 
 - `lib-b` populates the 16-unit library cache for both runtime jobs and the
   read-only Beta runtime checks.
@@ -137,8 +137,14 @@ The scheduled main run has one writer per test profile and dependency set.
 - `crates` populates its own dependency cache. Its key also tracks the
   independent manifests and lockfiles. The per-PR selection is passed only
   to the test command so it cannot change the cache fingerprint.
+  If that cache leaves no compiled dependencies, the shard also tries
+  the read-only single-unit root cache from `misc`. Cargo validates reuse
+  against each standalone manifest. A partial restore with an existing
+  `target/debug/deps` directory takes precedence over this second lookup.
 
-PRs only read these caches. Rust build can save on main pushes and scheduled
+PRs only read these caches. To limit competition for repository cache space,
+PR Docker builds read the shared `holon-docker` scope without exporting
+additional layers to the PR ref. Rust build can save on main pushes and scheduled
 main runs. CI Timing displays the exact cache matches reported by test jobs
 and separates Cargo's reported build times from libtest execution. A fallback
 restore is not an exact match. These measurements exclude queueing and

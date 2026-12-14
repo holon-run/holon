@@ -110,13 +110,6 @@ pub(crate) struct WakeResponse {
     pub(crate) disposition: WakeDisposition,
 }
 
-#[derive(Debug, Serialize)]
-pub(crate) struct CallbackResponse {
-    pub(crate) ok: bool,
-    #[serde(flatten)]
-    pub(crate) result: CallbackDeliveryResult,
-}
-
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatorTransportBindingRequest {

@@ -56,11 +56,7 @@ pub const STABLE_TOOL_NAMES: &[&str] = &[
     WAIT_FOR,
 ];
 
-pub const DEPRECATED_TOOL_NAMES: &[&str] = &[
-    CREATE_EXTERNAL_TRIGGER,
-    CANCEL_EXTERNAL_TRIGGER,
-    USE_WORKSPACE,
-];
+pub const DEPRECATED_TOOL_NAMES: &[&str] = &[USE_WORKSPACE];
 
 /// All tool names whose result is rendered with `custom_text_receipt` rather
 /// than the canonical JSON envelope.
@@ -78,8 +74,6 @@ pub const FUNCTION_JSON_ENVELOPE_TOOLS: &[&str] = &[EXEC_COMMAND, EXEC_COMMAND_B
 
 /// Tools that are **not** exposed to the model (hidden from tool specs).
 pub const HIDDEN_FROM_MODEL_TOOLS: &[&str] = &[
-    CANCEL_EXTERNAL_TRIGGER,
-    CREATE_EXTERNAL_TRIGGER,
     LIST_MODEL_PROVIDERS,
     LIST_PROVIDER_MODELS,
     LIST_SUBAGENT_CLEANUP,
@@ -99,11 +93,9 @@ pub const ALL_TOOL_NAMES: &[&str] = &[
     GET_AGENT,
     APPLY_PATCH,
     ATTACH_WORKSPACE,
-    CANCEL_EXTERNAL_TRIGGER,
     CANCEL_TIMER,
     COMPLETE_WORK_ITEM,
     CREATE_AGENT,
-    CREATE_EXTERNAL_TRIGGER,
     CREATE_TIMER,
     CREATE_WORK_ITEM,
     CREATE_WORKTREE,

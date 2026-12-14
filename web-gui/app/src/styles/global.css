@@ -641,6 +641,7 @@ button {
 
 .agent-row-meta {
   display: flex;
+  align-items: center;
   min-width: 0;
   gap: 6px;
   color: var(--faint);
@@ -9832,9 +9833,20 @@ code {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   min-width: 0;
   padding-right: 30px;
+  border-radius: 10px;
+  transition: background 140ms ease, box-shadow 140ms ease;
+}
+
+.agent-list-entry:hover,
+.agent-list-entry.is-selected {
+  background: color-mix(in srgb, var(--surface) 50%, var(--sidebar-soft));
+}
+
+.agent-list-entry.is-selected {
+  box-shadow: 0 1px 2px rgba(24, 34, 48, 0.05);
 }
 
 .agent-list-entry .agent-row {
@@ -9844,42 +9856,94 @@ code {
   padding-right: 4px;
 }
 
+.agent-list-entry .agent-row:hover,
+.agent-list-entry .agent-row.is-selected {
+  background: transparent;
+  box-shadow: none;
+}
+
+.agent-row-meta.is-attention.tone-attention {
+  color: color-mix(in srgb, var(--warning, #b45309) 92%, var(--text));
+}
+
+.agent-row-meta.is-attention.tone-danger {
+  color: var(--danger);
+}
+
+.agent-avatar-wrap {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+
+.agent-avatar-wrap .agent-row-unread {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  z-index: 1;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border: 1.5px solid var(--sidebar);
+  background: var(--accent);
+  color: #fff;
+  font-size: 9.5px;
+  font-weight: 760;
+  line-height: 1;
+}
+
+.agent-list-entry.is-subagent .agent-avatar-wrap .agent-row-unread {
+  top: -3px;
+  right: -3px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  font-size: 8.5px;
+}
+
 .agent-subtree-toggle {
+  position: relative;
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  height: 22px;
-  padding: 0 6px;
-  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--surface) 75%, var(--sidebar));
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
   color: var(--muted);
-  font-size: 11px;
-  font-weight: 650;
-  line-height: 1;
-  white-space: nowrap;
   cursor: pointer;
-  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+  transition: background 140ms ease, color 140ms ease;
 }
 
-.agent-subtree-toggle:hover {
-  background: var(--surface-hover);
+.agent-subtree-toggle:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--surface-hover) 80%, transparent);
   color: var(--text);
-  border-color: color-mix(in srgb, var(--accent) 36%, var(--line));
+}
+
+.agent-subtree-toggle.has-attention.tone-attention {
+  color: color-mix(in srgb, var(--warning, #b45309) 92%, var(--text));
+}
+
+.agent-subtree-toggle.has-attention.tone-danger {
+  color: var(--danger);
+}
+
+.agent-subtree-attention-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
 }
 
 .app-shell[data-nav-collapsed="true"] .agent-subtree-toggle,
 .app-shell[data-nav-collapsed="true"] .agent-subagent-tree {
   display: none;
-}
-
-.agent-row.has-attention.tone-attention {
-  background: color-mix(in srgb, var(--warning, #d97706) 6%, transparent);
-}
-
-.agent-row.has-attention.tone-danger {
-  background: color-mix(in srgb, var(--danger) 6%, transparent);
 }
 
 .needs-you-badge {
@@ -10033,7 +10097,7 @@ code {
   height: 24px;
   border: 0;
   border-radius: 5px;
-  background: color-mix(in srgb, var(--sidebar) 92%, var(--surface));
+  background: transparent;
   color: var(--muted);
   opacity: 0;
   cursor: pointer;

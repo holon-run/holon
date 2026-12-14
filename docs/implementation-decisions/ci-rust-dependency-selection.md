@@ -14,7 +14,13 @@ manual runs use the full Rust test set when due. See [CI event responsibilities]
   Optional and target-specific path dependencies are included.
 - Root integration test targets at `tests/*.rs` select the root suite.
   Only changing Rust files under `tests/support/` selects the integration and concurrent tests.
-  Markdown RFCs do not expand the Rust selection.
+  Markdown under `docs/` and JS, TS, JSX, TSX and CSS sources under
+  `web-gui/app/src/` do not expand the Rust selection. Web changes retain
+  their own Web checks and main image publication even alongside isolated
+  crate tests. The embedded `runtime/session-events.ts` contract selects
+  its group c test explicitly. JSON snapshots and generated assets remain
+  shared inputs. Add any new embedded sources to the selector and Rust
+  workflow filter together.
 - Cargo manifests, lockfiles, and changes outside known ownership paths
   select all Rust packages. Runtime tests still default to Core.
 - Changes affecting the root package retain the existing checks and

@@ -1289,6 +1289,7 @@ class CaseHarness:
             "POST",
             path,
             body,
+            expected_status=202,
             authenticated=False,
         )
         write_json(self.evidence / f"{label}.json", value)
@@ -2816,7 +2817,9 @@ def require_scheduler_engine_wait_resolution(
     *,
     work_item_id: str,
     wait_ids: set[str],
+    expected_statuses: set[str] | None = None,
 ) -> None:
+    allowed_statuses = expected_statuses or {"resolved"}
     waits = [
         row
         for row in snapshot["wait_conditions"]
@@ -2827,10 +2830,14 @@ def require_scheduler_engine_wait_resolution(
         and all(
             row["agent_id"] == harness.agent_id
             and row["work_item_id"] == work_item_id
-            and row["status"] == "resolved"
+            and row["status"] in allowed_statuses
             for row in waits
         ),
-        f"canonical waits did not resolve exactly once: {waits}",
+        (
+            f"canonical waits did not resolve exactly once: {waits}"
+            if expected_statuses is None
+            else f"canonical waits did not reach expected terminal state {sorted(allowed_statuses)}: {waits}"
+        ),
     )
 
 
@@ -2840,6 +2847,7 @@ def require_scheduler_wait_terminal(
     *,
     work_item_id: str,
     wait_kind: str,
+    expected_status: str = "resolved",
     require_callback_trigger: bool = False,
     callback_external_trigger_id: str | None = None,
 ) -> list[dict[str, Any]]:
@@ -2854,29 +2862,39 @@ def require_scheduler_wait_terminal(
     )
     wait = waits[0]
     require(
-        wait["status"] == "resolved",
-        f"canonical {wait_kind} wait did not resolve: {wait}",
+        wait["status"] == expected_status,
+        f"canonical {wait_kind} wait did not reach {expected_status}: {wait}",
     )
     if require_callback_trigger:
-        require(
-            callback_external_trigger_id is not None,
-            "callback trigger evidence requires an external trigger id",
-        )
-        callback_events = [
+        wake_events = [
             json.loads(row["data_json"])["data"]
             for row in snapshot["audit_events"]
-            if row["kind"] == "callback_delivered"
+            if row["kind"] in {"wake_hint_triggered", "wake_hint_coalesced"}
         ]
         require(
             any(
-                event.get("disposition") == "triggered"
-                and event.get("external_trigger_id") == callback_external_trigger_id
-                for event in callback_events
+                event.get("source") == "inbox_wake_bridge"
+                for event in wake_events
             ),
-            f"canonical {wait_kind} wait lacked callback trigger evidence: "
+            f"canonical {wait_kind} wait lacked inbox_wake_bridge wake evidence: "
             f"external_trigger_id={callback_external_trigger_id}, "
-            f"callbacks={callback_events}",
+            f"wake_events={wake_events}",
         )
+        if expected_status == "cancelled":
+            cancelled_events = [
+                json.loads(row["data_json"])["data"]
+                for row in snapshot["audit_events"]
+                if row["kind"] == "wait_conditions_cancelled"
+            ]
+            require(
+                any(
+                    event.get("reason") == "pick_work_item_clear_blocker"
+                    and wait["wait_condition_id"] in event.get("wait_condition_ids", [])
+                    for event in cancelled_events
+                ),
+                f"canonical {wait_kind} wait lacked pick_work_item_clear_blocker cancellation evidence: "
+                f"wait={wait}, cancelled_events={cancelled_events}",
+            )
     return waits
 
 
@@ -3040,24 +3058,14 @@ def require_checkpoint_restart_activation_lineage(
         key=lambda attempt: attempt["admitted_fences"]["work_item_generation"],
     )
     require(
-        len(attempts) == 3,
-        f"checkpoint replay expected exactly three WorkItem attempts: {attempts}",
+        len(attempts) == 2,
+        f"checkpoint replay expected exactly two WorkItem attempts: {attempts}",
     )
-    scheduling, wait_resume, completion = attempts
+    scheduling, completion = attempts
     require(
         scheduling["admitted_fences"]["work_item_generation"] == 1
         and scheduling["source"]["identity"]["kind"] == "work_item_continuation",
         f"checkpoint replay initial scheduling attempt mismatch: {scheduling}",
-    )
-    require(
-        wait_resume["admitted_fences"]["work_item_generation"] == 2
-        and wait_resume["source"]["identity"]
-        == {
-            "kind": "triggered_wait",
-            "wait_id": wait_id,
-            "trigger_message_id": wait_resume["source_message_id"],
-        },
-        f"checkpoint replay wait-resume attempt mismatch: {wait_resume}",
     )
     require(
         completion["admitted_fences"]["work_item_generation"] == 3
@@ -3076,7 +3084,7 @@ def require_checkpoint_restart_activation_lineage(
     require(
         len(waits) == 1
         and waits[0]["work_item_id"] == work_item_id
-        and waits[0]["status"] == "resolved",
+        and waits[0]["status"] == "cancelled",
         f"checkpoint replay wait identity mismatch: {waits}",
     )
 
@@ -4835,11 +4843,13 @@ def run_scheduler_task_wait_resume_case(
         "task-result rejoin, call GetWorkItem for "
         "the current WorkItem first, then call WaitFor with wake=external, "
         f"resource=docker-e2e:{marker}, and a concrete reason. Do not run diagnostic "
-        "or recovery commands on that rejoin. On the external "
-        "wake, call GetWorkItem, update both existing todos to completed, then "
-        "emit a concise completion result containing "
-        f"{completion_marker} immediately followed by CompleteWorkItem for the "
-        "exact current item. Do not create another WorkItem."
+        "or recovery commands on that rejoin. When the external inbox wake "
+        "arrives, call PickWorkItem with clear_blocker=true and a reason to "
+        "resume this item. On the resumed turn, call GetWorkItem, update both "
+        "existing todos to completed, then emit a concise completion result "
+        f"containing {completion_marker} immediately followed by "
+        "CompleteWorkItem for the exact current item. Do not create another "
+        "WorkItem."
     )
     callback = harness.reset_callback("scheduler-task-wait-callback")
     phase = case["phases"][0]
@@ -4910,12 +4920,13 @@ def run_scheduler_task_wait_resume_case(
         row
         for row in snapshot["turn_records"]
         if row.get("current_work_item_id") == work_item_id
+        and row.get("owner_kind") == "work_item"
         and row.get("terminal_kind") == "completed"
     ]
     message_ids = {row["trigger_message_id"] for row in turns}
     require(
         len(turns) == 3 and None not in message_ids,
-        f"expected autonomous, task-result, and external-wake turns: {turns}",
+        f"expected autonomous, task-result, and resumed work-item turns: {turns}",
     )
     harness.assert_tools(
         "scheduler-task-wait-continuations",
@@ -4952,7 +4963,7 @@ def run_scheduler_task_wait_resume_case(
         expected_source_kinds=(
             "work_item_continuation",
             "task_result",
-            "triggered_wait",
+            "work_item_continuation",
         ),
         conversation_message_ids={
             harness.prompt_scope("scheduler-task-wait-seed")["message_id"]
@@ -4965,7 +4976,7 @@ def run_scheduler_task_wait_resume_case(
     ]
     require(
         sorted(activation_causes)
-        == ["task_result", "triggered_wait", "work_item_continuation"],
+        == ["task_result", "work_item_continuation", "work_item_continuation"],
         "canonical task/wait execution sources did not preserve scheduling, "
         f"task-result, and external-resume provenance: {activation_causes}",
     )
@@ -4980,15 +4991,22 @@ def run_scheduler_task_wait_resume_case(
         snapshot,
         work_item_id=work_item_id,
         wait_kind="external",
+        expected_status="cancelled",
         require_callback_trigger=True,
         callback_external_trigger_id=callback["external_trigger_id"],
     )
-    waits = task_waits + external_waits
     require_scheduler_engine_wait_resolution(
         harness,
         snapshot,
         work_item_id=work_item_id,
-        wait_ids={wait["wait_condition_id"] for wait in waits},
+        wait_ids={wait["wait_condition_id"] for wait in task_waits},
+    )
+    require_scheduler_engine_wait_resolution(
+        harness,
+        snapshot,
+        work_item_id=work_item_id,
+        wait_ids={wait["wait_condition_id"] for wait in external_waits},
+        expected_statuses={"cancelled"},
     )
     restart_messages = [
         row
@@ -5372,11 +5390,12 @@ def run_scheduler_external_wait_resume_case(
     completion_marker = f"SCHEDULER-EXTERNAL-COMPLETE-{marker}"
     objective = (
         f"{objective_marker}. Complete this WorkItem only after an external "
-        "trigger wakes it. On the resume turn, call GetWorkItem, update both "
-        "existing todos to completed, then emit a concise completion result "
-        f"containing {completion_marker} immediately followed by "
-        "CompleteWorkItem for the exact current item. Do not wait for more "
-        "operator input."
+        "inbox wake arrives. When the inbox wake arrives, call PickWorkItem "
+        "with clear_blocker=true and a reason to resume this item. On the "
+        "resumed turn, call GetWorkItem, update both existing todos to "
+        f"completed, then emit a concise completion result containing "
+        f"{completion_marker} immediately followed by CompleteWorkItem for the "
+        "exact current item. Do not wait for more operator input."
     )
     callback = harness.reset_callback("scheduler-external-callback")
     phase = case["phases"][0]
@@ -5438,6 +5457,7 @@ def run_scheduler_external_wait_resume_case(
         row["turn_id"]
         for row in snapshot["turn_records"]
         if row["current_work_item_id"] == work_item_id
+        and row.get("owner_kind") == "work_item"
     }
     harness.assert_tools(
         "scheduler-external-resume",
@@ -5454,7 +5474,7 @@ def run_scheduler_external_wait_resume_case(
         harness,
         snapshot,
         work_item_id=work_item_id,
-        expected_source_kinds=("triggered_wait",),
+        expected_source_kinds=("work_item_continuation",),
         conversation_message_ids={
             harness.prompt_scope("scheduler-external-wait")["message_id"]
         },
@@ -5464,6 +5484,7 @@ def run_scheduler_external_wait_resume_case(
         snapshot,
         work_item_id=work_item_id,
         wait_kind="external",
+        expected_status="cancelled",
         require_callback_trigger=True,
         callback_external_trigger_id=callback["external_trigger_id"],
     )
@@ -5478,6 +5499,7 @@ def run_scheduler_external_wait_resume_case(
         snapshot,
         work_item_id=work_item_id,
         wait_ids={wait["wait_condition_id"] for wait in waits},
+        expected_statuses={"cancelled"},
     )
 
 
@@ -5606,11 +5628,12 @@ def run_scheduler_concurrent_claim_fencing_case(
     completion_b = f"SCHEDULER-CONCURRENT-COMPLETE-B-{marker}"
     objective_a = (
         f"{objective_a_marker}. Complete this WorkItem only after an external "
-        "trigger wakes it. On the resume turn, call GetWorkItem, update both "
-        "existing todos to completed, then emit a concise completion result "
-        f"containing {completion_a} immediately followed by "
-        "CompleteWorkItem for the exact current item. Do not wait for more "
-        "operator input."
+        "inbox wake arrives. When the inbox wake arrives, call PickWorkItem "
+        "with clear_blocker=true and a reason to resume this item. On the "
+        "resumed turn, call GetWorkItem, update both existing todos to "
+        f"completed, then emit a concise completion result containing "
+        f"{completion_a} immediately followed by CompleteWorkItem for the "
+        "exact current item. Do not wait for more operator input."
     )
     objective_b = (
         f"{objective_b_marker}. Complete this WorkItem only after the Runtime "
@@ -5721,13 +5744,11 @@ def run_scheduler_concurrent_claim_fencing_case(
         forbidden + ["CreateWorkItem", "PickWorkItem", "WaitFor"],
         turn_ids=b_turn_ids,
     )
-    # The autonomous continuation claims the WorkItem before the wait wake is
-    # delivered, so it completes the item while the triggered wait still settles.
     require_scheduler_engine_activation_chain(
         harness,
         snapshot,
         work_item_id=work_item_a_id,
-        expected_source_kinds=("work_item_continuation", "triggered_wait"),
+        expected_source_kinds=("work_item_continuation",),
         conversation_message_ids={
             harness.prompt_scope("scheduler-concurrent-create")["message_id"]
         },
@@ -5744,6 +5765,7 @@ def run_scheduler_concurrent_claim_fencing_case(
         snapshot,
         work_item_id=work_item_a_id,
         wait_kind="external",
+        expected_status="cancelled",
         require_callback_trigger=True,
         callback_external_trigger_id=callback["external_trigger_id"],
     )
@@ -5752,6 +5774,7 @@ def run_scheduler_concurrent_claim_fencing_case(
         snapshot,
         work_item_id=work_item_a_id,
         wait_ids={wait["wait_condition_id"] for wait in waits},
+        expected_statuses={"cancelled"},
     )
     require_execution_work_items_terminal(
         snapshot,
@@ -6497,11 +6520,12 @@ def run_scheduler_checkpoint_replay_case(
     callback = harness.reset_callback("scheduler-replay-callback")
     objective_a = (
         f"{objective_a_marker}. Complete this WorkItem only after an external "
-        "trigger wakes it. On the resume turn, call GetWorkItem, update both "
-        "existing todos to completed, then emit a concise completion result "
-        f"containing {completion_a} immediately followed by "
-        "CompleteWorkItem for the exact current item. Do not wait for more "
-        "operator input."
+        "inbox wake arrives. When the inbox wake arrives, call PickWorkItem "
+        "with clear_blocker=true and a reason to resume this item. On the "
+        "resumed turn, call GetWorkItem, update both existing todos to "
+        f"completed, then emit a concise completion result containing "
+        f"{completion_a} immediately followed by CompleteWorkItem for the "
+        "exact current item. Do not wait for more operator input."
     )
     objective_b = (
         f"{objective_b_marker}. Complete this WorkItem only after the Runtime "
@@ -6598,7 +6622,6 @@ def run_scheduler_checkpoint_replay_case(
         expected_source_kinds=(
             "work_item_continuation",
             "work_item_continuation",
-            "triggered_wait",
         ),
         conversation_message_ids={
             harness.prompt_scope("scheduler-replay-create")["message_id"]
@@ -6618,6 +6641,7 @@ def run_scheduler_checkpoint_replay_case(
         snapshot,
         work_item_id=work_item_a_id,
         wait_kind="external",
+        expected_status="cancelled",
         require_callback_trigger=True,
         callback_external_trigger_id=callback["external_trigger_id"],
     )
@@ -6626,6 +6650,7 @@ def run_scheduler_checkpoint_replay_case(
         snapshot,
         work_item_id=work_item_a_id,
         wait_ids={wait["wait_condition_id"] for wait in waits},
+        expected_statuses={"cancelled"},
     )
     require_checkpoint_restart_activation_lineage(
         before_restart_snapshot,
