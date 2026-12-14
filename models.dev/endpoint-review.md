@@ -9,6 +9,24 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-15 incremental review
+
+The Beijing run pinned `99929d0f601b` (December 14 UTC). Of 15 drafts, adopt
+three IDs. The reviewed catalog adds 11 routes, not the set proposed by the
+unfiltered [refresh summary](refresh-summary.md). See the
+[capacity decisions](metadata-evidence.md#incremental-review-2026-12-15).
+
+| Endpoint | Decision |
+| --- | --- |
+| `minimax` and `minimax-cn` | Both [international](https://platform.minimax.io/docs/m-plan/faq.md) and [China](https://platform.minimaxi.com/docs/m-plan/faq.md) M Plan FAQs include M4 and DeepSeek V4.1 Flash. Register `MiniMax-M4` and `DeepSeek-Flash` on `default` and `m-plan` in each region. International API M4 already existed. Keep `MiniMax-M4-Highspeed` on pay-as-you-go `default` only; no new plan aliases for it. |
+| `stepfun` | [Step 5](https://platform.stepfun.com/docs/zh/guides/models/step-5.md) and the [Step Plan API](https://platform.stepfun.com/docs/zh/step-plan/integrations/reasoning-api.md) document `step-5`. Add `default` and `plan` alongside `step-5-preview`, without changing the preferred model or exposing the plan router on the API. |
+| DashScope | [DeepSeek API](https://help.aliyun.com/zh/model-studio/deepseek-api) and both personal and team Token Plan tables confirm `deepseek-v4-flash-0731` despite its absence from the summary. Keep plan-specific limits. Team-only K3.1 Pro evidence is insufficient for the shared plan. Retain both coding regions; the shorter upstream China list is not a retirement notice. |
+| Volcengine / BytePlus | Keep Ark Coding and Agent Plan request IDs, not the two dated response IDs. No K3 route to retire on either plan. Ark Coding's K3.1 Pro multimodal listing warrants a separate check of the Chat input path and exact token units. BytePlus Coding still lists GLM and DeepSeek; do not copy Ark entitlements. |
+| Tencent | Official pages returned a JS challenge. Domestic Token Plan lists bare `deepseek-v4-pro-0813`, international lists `deepseek/deepseek-v4-pro`, Coding lists `tc-code-latest`. None proves the scheduled Pro withdrawal took effect on TokenHub. Recheck the December 30 HY retirement against all three protocols. |
+| Other plans | Xiaomi Token Plan retains V2.6 Pro, Flash and tier-limited Pro-Ultraspeed. Both GLM coding regions list 5.4. Kimi Code's December 18 20:00 Beijing `k3` and `k3-256k` sunset does not retire Moonshot API routes. No matching dedicated KUAE, SCNet or Umans plan routes to change. |
+| OpenAI / Codex / Copilot | Keep `gpt-realtime-2.1` despite the proposed removal: the official card still lists it, not as a Responses model. The Codex list matches 13 of 14 reviewed slugs; bare `gpt-5.6` missing alone is inconclusive. Recheck Sol/Terra conversation migration on December 23, not an API cutoff. Copilot's 34 supported IDs match upstream; access remains account-specific. |
+| OpenCode / gateways | Keep Go discovery protocol-specific (Step 5 Chat, M4 Chat and Messages); Console's conflicting M2.5 listing does not grant Go access. Vercel matched all four reviewed IDs. No deletions from partial gateway lists, Mistral/Venice TLS failures, Together 403 or Arcee 401. |
+
 ## 2026-12-14 incremental review
 
 The December 14 Beijing cycle pinned the live `models.dev` payload

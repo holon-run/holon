@@ -5,6 +5,38 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-15
+
+Pinned 6,969,278 bytes, SHA-256
+`99929d0f601b00af98e9b3621758d81cea94c45f0f16d4006722afdea921344d`.
+Refresh drafted 15, retained 61, proposed one removal and deferred 131.
+The reviewed ledger goes from 579 to 590 routes: nine new MiniMax routes,
+two StepFun routes and one revised existing route (`minimax@default/MiniMax-M4`).
+All twelve reviewed rows support image input and reasoning with a 1,000,000
+token context. No paid calls or account access checks.
+
+- The [international matrix](https://platform.minimax.io/docs/guides/text-models-matrix.md),
+  [China matrix](https://platform.minimaxi.com/docs/guides/text-models-matrix.md)
+  and [Messages schema](https://platform.minimax.io/docs/api-reference/text-chat-anthropic.md)
+  distinguish defaults from ceilings. M4 and M4 Highspeed use 131072 default,
+  262144 maximum. Move M4 out of the supplement to share the reviewed
+  region and plan definitions. DeepSeek Flash uses 65536 at default high
+  effort, 393216 maximum. The vendor's omitted-token defaults for off and
+  max (8K and 128K) are not separate ceilings. Send `output_config.effort`
+  without a thinking budget: low, medium, high, xhigh or max; only
+  DeepSeek Flash also accepts `none` among these three models.
+- Step 5 retains the upstream 65536 output limit (64K in the model guide)
+  and five effort levels from low through max. The preview remains distinct.
+- Defer three Macaron drafts without endpoint confirmation, two Volcengine
+  response IDs, and seven Healthcare IDs. The latter **are** documented in
+  the November 24 and December 11 OpenAI changelog; model-specific access
+  and limits cannot be assumed from the corresponding general models.
+  Preserve Realtime 2.1 and previously reviewed retained fields.
+- Synthetic reports larger contexts for `syn:large:vision` (524288) and
+  `syn:small:vision` (1024000). Keep the conservative 262144 until these
+  dynamic aliases have stable backing-model guarantees. Do not copy
+  aggregator capacities or general API limits into subscription routes.
+
 ## Incremental review: 2026-12-14
 
 Pinned payload: SHA-256 `6f0cd9c7cb8a`, 6,951,624 bytes, sampled

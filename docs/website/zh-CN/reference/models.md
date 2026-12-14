@@ -11,7 +11,7 @@ summary: Holon 内置支持的所有模型和提供商的完整参考。
 # Supported Models
 
 Holon includes built-in configuration for **40 provider accounts**
-across **54 endpoints** and **433 models**.
+across **54 endpoints** and **393 static models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -27,6 +27,8 @@ endpoint. Explicit `opencode-go@default/<model>` retains legacy Chat;
 Go does not include a built-in Responses endpoint or alias.
 This preference does not certify translated model capabilities or trigger
 automatic protocol switching. Go inference requires a trusted runtime session.
+Go membership, limits and capabilities come from [runtime discovery](https://opencode.ai/inference/go/v1/models)
+and are excluded from the static table and count.
 
 ## Provider Setup
 
@@ -93,10 +95,10 @@ used in existing `provider/model` refs and config shortcuts.
 
 ## Model Catalog
 
-The table below lists every built-in model with its context window, max output tokens,
+The table below lists static models with their context windows, default output limits,
 and capabilities.
 
-| Provider | Model | Usage | Context Window | Max Output | Reasoning | Image |
+| Provider | Model | Usage | Context Window | Default Max Output | Reasoning | Image |
 |----------|-------|-------|----------------|------------|-----------|-------|
 | `anthropic` | `claude-fable-5` | `anthropic/claude-fable-5` | 1000000 | 128000 | ✅ | ✅ |
 | `anthropic` | `claude-fable-5-1` | `anthropic/claude-fable-5-1` | 1000000 | 128000 | ✅ | ✅ |
@@ -256,13 +258,18 @@ and capabilities.
 | `kilocode` | `kilo-auto/free` | `kilocode/kilo-auto/free` | 256000 | — | ✅ | — |
 | `kilocode` | `kilo-auto/frontier` | `kilocode/kilo-auto/frontier` | 1000000 | — | ✅ | ✅ |
 | `kilocode` | `kilo-auto/small` | `kilocode/kilo-auto/small` | 262144 | — | ✅ | ✅ |
+| `minimax` | `DeepSeek-Flash` | `minimax/DeepSeek-Flash` | 1000000 | 65536 | ✅ | ✅ |
 | `minimax` | `MiniMax-M3` | `minimax/MiniMax-M3` | 1000000 | 131072 | ✅ | ✅ |
 | `minimax` | `MiniMax-M3.1-Flash` | `minimax/MiniMax-M3.1-Flash` | 1000000 | 131072 | ✅ | ✅ |
 | `minimax` | `MiniMax-M3.1-Flash-Preview` | `minimax/MiniMax-M3.1-Flash-Preview` | 1000000 | — | ✅ | ✅ |
-| `minimax` | `MiniMax-M4` | `minimax/MiniMax-M4` | 1000000 | 262144 | ✅ | ✅ |
+| `minimax` | `MiniMax-M4` | `minimax/MiniMax-M4` | 1000000 | 131072 | ✅ | ✅ |
+| `minimax` | `MiniMax-M4-Highspeed` | `minimax/MiniMax-M4-Highspeed` | 1000000 | 131072 | ✅ | ✅ |
+| `minimax-cn` | `DeepSeek-Flash` | `minimax-cn/DeepSeek-Flash` | 1000000 | 65536 | ✅ | ✅ |
 | `minimax-cn` | `MiniMax-M3` | `minimax-cn/MiniMax-M3` | 1000000 | 131072 | ✅ | ✅ |
 | `minimax-cn` | `MiniMax-M3.1-Flash` | `minimax-cn/MiniMax-M3.1-Flash` | 1000000 | 131072 | ✅ | ✅ |
 | `minimax-cn` | `MiniMax-M3.1-Flash-Preview` | `minimax-cn/MiniMax-M3.1-Flash-Preview` | 1000000 | — | ✅ | ✅ |
+| `minimax-cn` | `MiniMax-M4` | `minimax-cn/MiniMax-M4` | 1000000 | 131072 | ✅ | ✅ |
+| `minimax-cn` | `MiniMax-M4-Highspeed` | `minimax-cn/MiniMax-M4-Highspeed` | 1000000 | 131072 | ✅ | ✅ |
 | `mistral` | `codestral-latest` | `mistral/codestral-latest` | 128000 | 4096 | — | — |
 | `mistral` | `mistral-large-4` | `mistral/mistral-large-4` | 1048576 | 262144 | ✅ | ✅ |
 | `mistral` | `mistral-large-latest` | `mistral/mistral-large-latest` | 256000 | 16384 | — | ✅ |
@@ -321,7 +328,6 @@ and capabilities.
 | `openai-codex` | `gpt-6.3-astra` | `openai-codex/gpt-6.3-astra` | 272000 | — | ✅ | ✅ |
 | `openai-codex` | `gpt-daybreak-blue-latest` | `openai-codex/gpt-daybreak-blue-latest` | 272000 | — | ✅ | ✅ |
 | `openai-codex` | `gpt-daybreak-red-latest` | `openai-codex/gpt-daybreak-red-latest` | 372000 | — | ✅ | ✅ |
-<!-- opencode-go membership, limits, and capabilities are derived at runtime from the official https://opencode.ai/inference/go/v1/models listing; the static table below intentionally carries no OpenCode Go model rows. Translated text routes exist only for reviewed (model, endpoint) pairs. -->
 | `openrouter` | `auto` | `openrouter/auto` | 2000000 | — | ✅ | ✅ |
 | `qianfan` | `deepseek-v4-flash-0731` | `qianfan/deepseek-v4-flash-0731` | — | — | ✅ | — |
 | `qianfan` | `deepseek-v4-pro` | `qianfan/deepseek-v4-pro` | — | — | ✅ | — |
@@ -342,6 +348,7 @@ and capabilities.
 | `stepfun` | `step-3.5-flash` | `stepfun/step-3.5-flash` | 262144 | — | ✅ | — |
 | `stepfun` | `step-3.5-flash-2603` | `stepfun/step-3.5-flash-2603` | 262144 | — | ✅ | — |
 | `stepfun` | `step-3.7-flash` | `stepfun/step-3.7-flash` | 262144 | — | ✅ | ✅ |
+| `stepfun` | `step-5` | `stepfun/step-5` | 1000000 | 65536 | ✅ | ✅ |
 | `stepfun` | `step-5-preview` | `stepfun/step-5-preview` | 1000000 | 65536 | ✅ | ✅ |
 | `stepfun` | `step-router-v1` | `stepfun/step-router-v1` | — | — | — | — |
 | `synthetic` | `hf:MiniMaxAI/MiniMax-M3` | `synthetic/hf:MiniMaxAI/MiniMax-M3` | 262144 | 65536 | ✅ | ✅ |

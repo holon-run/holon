@@ -26,7 +26,7 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-use holon::config::{ModelRouteRef, ProviderEndpointId, ProviderTransportKind};
+use holon::config::ProviderTransportKind;
 
 fn transport_display(transport: &ProviderTransportKind) -> String {
     match transport {
@@ -44,8 +44,9 @@ fn format_tokens(tokens: impl std::fmt::Display) -> String {
 }
 
 fn generate_models_doc() -> anyhow::Result<()> {
-    let catalog = holon::model_catalog::BuiltInModelCatalog::new();
-    let models = catalog.list();
+    let mut models = holon::model_catalog::BuiltInModelCatalog::new().list();
+    // Go entries are protocol hints, not a static membership or capability list.
+    models.retain(|m| m.model_ref.provider.as_str() != "opencode-go");
     let providers = holon::config::built_in_provider_doc_entries()?;
     let provider_accounts = providers
         .iter()
@@ -64,7 +65,7 @@ generated: auto-generated from holon source — do not edit directly
 # Supported Models
 
 Holon includes built-in configuration for **{provider_account_count} provider accounts**
-across **{endpoint_count} endpoints** and **{model_count} models**.
+across **{endpoint_count} endpoints** and **{model_count} static models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -80,6 +81,8 @@ endpoint. Explicit `opencode-go@default/<model>` retains legacy Chat;
 Go does not include a built-in Responses endpoint or alias.
 This preference does not certify translated model capabilities or trigger
 automatic protocol switching. Go inference requires a trusted runtime session.
+Go membership, limits and capabilities come from [runtime discovery](https://opencode.ai/inference/go/v1/models)
+and are excluded from the static table and count.
 
 ## Provider Setup
 
@@ -119,16 +122,15 @@ used in existing `provider/model` refs and config shortcuts.
         r#"
 ## Model Catalog
 
-The table below lists every built-in model with its context window, max output tokens,
+The table below lists static models with their context windows, default output limits,
 and capabilities.
 
-| Provider | Model | Usage | Context Window | Max Output | Reasoning | Image |
+| Provider | Model | Usage | Context Window | Default Max Output | Reasoning | Image |
 |----------|-------|-------|----------------|------------|-----------|-------|
 "#
     );
 
-    let mut sorted_models: Vec<_> = models.iter().collect();
-    sorted_models.sort_by(|a, b| {
+    models.sort_by(|a, b| {
         a.model_ref
             .provider
             .as_str()
@@ -136,29 +138,11 @@ and capabilities.
             .then_with(|| a.model_ref.model.cmp(&b.model_ref.model))
     });
 
-    for m in &sorted_models {
+    for m in &models {
         let model_ref = &m.model_ref;
         let provider = model_ref.provider.as_str();
-        let usage_provider = if provider == "opencode-go" {
-            // Bare Go refs pick Messages even for models reviewed only on Chat.
-            let chat = ModelRouteRef::new(
-                model_ref.provider.clone(),
-                ProviderEndpointId::default_endpoint(),
-                model_ref.model.clone(),
-            );
-            let messages = catalog.preferred_route_for_model(model_ref);
-            if messages.is_some_and(|route| catalog.get_route(&route).is_none())
-                && catalog.get_route(&chat).is_some()
-            {
-                "opencode-go@default"
-            } else {
-                provider
-            }
-        } else {
-            provider
-        };
         println!(
-            "| `{provider}` | `{model}` | `{usage_provider}/{model}` | {ctx} | {max_out} | {reasoning} | {image} |",
+            "| `{provider}` | `{model}` | `{provider}/{model}` | {ctx} | {max_out} | {reasoning} | {image} |",
             model = model_ref.model,
             ctx = m.context_window_tokens.map_or("—".to_string(), format_tokens),
             max_out = m.default_max_output_tokens.map_or("—".to_string(), format_tokens),
