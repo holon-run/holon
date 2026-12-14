@@ -240,11 +240,14 @@ impl RuntimeHost {
             let loaded = runtime.is_some();
             let acp_model = if !projection.execution_driver().is_native() {
                 let acp_config = &self.config().stored_config.runtime.acp;
+                let agent_home = self.agent_data_dir(&identity.agent_id);
+                let (root, access) =
+                    projection.workspace_execution_root_and_access(agent_home.as_path());
                 let cache_key = crate::runtime::acp_model::resolve_acp_model_cache_key(
                     projection.execution_driver(),
                     acp_config,
-                    None,
-                    None,
+                    Some(root),
+                    Some(access),
                 );
                 let (request, cached_choices) = db.acp_model_request_and_cache_scoped(
                     &identity.agent_id,

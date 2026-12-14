@@ -215,6 +215,12 @@ for line in sys.stdin:
             },
         }
     elif method == "session/new":
+        cwd = (msg.get("params") or {}).get("cwd", "")
+        if not os.path.isdir(cwd):
+            resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"cwd does not exist: {cwd}"}}
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+            continue
         if mode == "empty":
             options = []
         else:

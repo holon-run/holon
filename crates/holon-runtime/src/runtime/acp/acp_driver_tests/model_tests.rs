@@ -475,6 +475,24 @@ async fn profile_model_cache_survives_idle_retirement_and_respects_live_empty_li
     let after_clear = model_view(&runtime).await;
     assert!(after_clear.choices.is_empty());
     assert_eq!(after_clear.choices_source, None);
+
+    // A full ConfigOptionUpdate that removes the model option (empty or only
+    // non-model options) still counts as an explicit advertisement so stale
+    // cached choices are cleared rather than resurrected after retirement.
+    let mut info = holon_acp::SessionInfo::default();
+    assert!(!info.has_model_advertisement());
+    info.apply_config_options(vec![json!({
+        "id": "mode",
+        "type": "select",
+        "category": "mode",
+        "currentValue": "plan",
+        "options": [{"value": "plan", "name": "Plan"}]
+    })]);
+    assert!(info.has_model_advertisement());
+    assert!(info.model_choices().is_empty());
+    info.apply_config_options(Vec::new());
+    assert!(info.has_model_advertisement());
+    assert!(info.model_choices().is_empty());
 }
 
 #[tokio::test]

@@ -2504,7 +2504,15 @@ pub(crate) async fn probe_acp_profile_models(
     profile.role = None;
     profile.session_options = holon_acp::harness::SessionOptions::default();
 
-    let (request, mut env) = launch_request(&profile, execution)?;
+    let execution_root = execution.workspace.execution_root();
+    let probe_cwd = if execution_root.is_dir() {
+        execution_root.to_path_buf()
+    } else {
+        std::env::temp_dir()
+    };
+
+    let (mut request, mut env) = launch_request(&profile, execution)?;
+    request.workspace_dir = probe_cwd.to_string_lossy().into_owned();
     let launch = profile.spec.build_launch(&request);
     ensure_permission_gate_preserved(&launch, &profile)?;
     env.retain(|(name, _)| !is_holon_env_key(name));
@@ -2524,13 +2532,6 @@ pub(crate) async fn probe_acp_profile_models(
         return Err(anyhow!("ACP model refresh cancelled"));
     }
 
-    let execution_root = execution.workspace.execution_root();
-    let probe_cwd = if execution_root.is_dir() {
-        execution_root.to_path_buf()
-    } else {
-        std::env::temp_dir()
-    };
-
     let system = crate::system::LocalSystem::new();
     let mut process = system
         .spawn(
@@ -2540,7 +2541,7 @@ pub(crate) async fn probe_acp_profile_models(
                     program: launch.program.clone(),
                     args: launch.args.iter().map(OsString::from).collect(),
                 },
-                cwd: Some(probe_cwd),
+                cwd: Some(probe_cwd.clone()),
                 env,
                 env_policy: ProcessEnvPolicy::Exclusive,
                 stdin: StdioSpec::Piped,
@@ -2608,7 +2609,8 @@ pub(crate) async fn probe_acp_profile_models(
                         stderr_tail.snapshot(),
                     )
                 })?;
-            let new_params = session_new_params(execution, &profile, &handshake);
+            let mut new_params = session_new_params(execution, &profile, &handshake);
+            new_params.cwd = probe_cwd.to_string_lossy().into_owned();
             let session = client.new_session(new_params).await.map_err(|error| {
                 acp_session_error(
                     &profile,
@@ -3162,6 +3164,7 @@ impl super::RuntimeHandle {
         execution: &EffectiveExecution,
         gate: Arc<AcpPermissionGate>,
         control_env: &AcpControlEnv,
+        cache_key: Option<super::acp_model::AcpModelCacheKey>,
     ) -> Result<AcpSessionAcquire> {
         let (bound_execution_root, bound_additional_dirs) = execution_binding(execution);
         if let Some(resident) = self.inner.acp_session.lock().await.take() {
@@ -3183,6 +3186,7 @@ impl super::RuntimeHandle {
                 && resident.bound_sandbox == profile.sandbox
                 && resident.bound_log_file == profile.log_file
                 && resident.bound_control_env == *control_env
+                && resident.bound_cache_key == cache_key
                 && acp_resident_is_alive(&resident).await
             {
                 #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -3533,16 +3537,7 @@ impl super::RuntimeHandle {
         let bound_sandbox = profile.sandbox;
         let bound_log_file = profile.log_file.clone();
         let bound_control_env = control_env.clone();
-        let bound_cache_key = super::acp_model::resolve_acp_model_cache_key(
-            &crate::types::AgentExecutionDriver {
-                kind: crate::types::AgentExecutionDriverKind::Acp,
-                harness_profile: Some(binding.profile.clone()),
-                role: binding.role.clone(),
-            },
-            &self.inner.config_snapshot.load().acp,
-            Some(execution.workspace.execution_root()),
-            execution.workspace.access_mode(),
-        );
+        let bound_cache_key = cache_key;
         Ok(AcpSessionAcquire {
             session: AcpResidentSession {
                 client,
@@ -3826,11 +3821,27 @@ impl super::RuntimeHandle {
             interaction,
         ));
         let previous_state = self.agent_state().await?;
+        let cache_key = super::acp_model::resolve_acp_model_cache_key(
+            &crate::types::AgentExecutionDriver {
+                kind: crate::types::AgentExecutionDriverKind::Acp,
+                harness_profile: Some(binding.profile.clone()),
+                role: binding.role.clone(),
+            },
+            acp_config,
+            Some(execution.workspace.execution_root()),
+            execution.workspace.access_mode(),
+        );
         let control_env =
             Box::pin(self.resolve_acp_control_env(agent_id, turn.authority_class)).await?;
-        let acquired =
-            Box::pin(self.acquire_acp_session(&profile, binding, execution, gate, &control_env))
-                .await?;
+        let acquired = Box::pin(self.acquire_acp_session(
+            &profile,
+            binding,
+            execution,
+            gate,
+            &control_env,
+            cache_key,
+        ))
+        .await?;
         let AcpSessionAcquire {
             mut session,
             rebuilt_session,

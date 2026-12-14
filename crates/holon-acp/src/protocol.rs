@@ -422,10 +422,11 @@ impl SessionInfo {
         model_config_option(&self.extra)?.get("id")?.as_str()
     }
 
-    /// True when the harness explicitly included a model configuration option
-    /// or a legacy `models` advertisement (even if its choices list is empty).
+    /// True when the harness explicitly included a `configOptions` array
+    /// (including an empty or model-free replacement from `ConfigOptionUpdate`)
+    /// or a legacy `models.availableModels` array.
     pub fn has_model_advertisement(&self) -> bool {
-        model_config_option(&self.extra).is_some()
+        self.extra.get("configOptions").is_some_and(Value::is_array)
             || self
                 .extra
                 .get("models")
