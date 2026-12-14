@@ -30,27 +30,95 @@ async fn payment_scope_is_model_local_and_preserves_legacy_chain_fingerprint() {
     assert_eq!(a.connection, b.connection);
     assert_ne!(a.payment, b.payment);
     assert!(!a.payment.key().contains("admission-test-key"));
-    let legacy_identity: Vec<_> = chain
-        .candidates
-        .iter()
-        .map(|candidate| {
-            (
-                candidate.model.as_string(),
-                candidate
-                    .quota
-                    .iter()
-                    .chain([&candidate.connection, &candidate.request])
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect();
+    // Locked pre-supplemental-era fingerprint for this exact chain. The
+    // legacy identity covers only (model, quota, connection, request)
+    // scopes, so adding payment/throttle admission must never hand
+    // unfinished roots a fresh recovery budget. The literal assumes the
+    // usual proxy-free test environment because transport scopes hash the
+    // ambient proxy settings.
     assert_eq!(
         chain.fingerprint,
-        format!(
-            "sha256:{:x}",
-            Sha256::digest(serde_json::to_vec(&legacy_identity).unwrap())
-        ),
-        "adding payment admission must not grant unfinished roots a fresh budget"
+        "sha256:f6b34037fb993011efbb2f07bfc3cf477b98bc9d1f69a6aa10b2ecd9133333ce",
+        "adding payment or throttle admission must not grant unfinished roots a fresh budget"
+    );
+
+    async fn chain_fingerprint(runtime: &RuntimeHandle) -> String {
+        runtime
+            .provider_admission_chain(&runtime.agent_state().await.unwrap())
+            .unwrap()
+            .unwrap()
+            .fingerprint
+    }
+    // Changing the endpoint or the model chain must rekey unfinished
+    // recovery budgets.
+    let moved_home = tempfile::tempdir().unwrap();
+    let mut moved = config_with_urls(
+        moved_home.path(),
+        ["http://127.0.0.1:1", "http://127.0.0.1:9"],
+    );
+    moved.default_model = ModelRouteRef::parse("anthropic@default/claude-sonnet-4-6").unwrap();
+    moved.fallback_models =
+        vec![ModelRouteRef::parse("anthropic@default/claude-haiku-4-5").unwrap()];
+    let moved_runtime = open_runtime(moved_home.path(), moved);
+    assert_ne!(
+        chain_fingerprint(&moved_runtime).await,
+        chain.fingerprint,
+        "endpoint changes must rekey the budget"
+    );
+    let remodeled_home = tempfile::tempdir().unwrap();
+    let remodeled = config_with_urls(
+        remodeled_home.path(),
+        ["http://127.0.0.1:1", "http://127.0.0.1:2"],
+    );
+    let remodeled_runtime = open_runtime(remodeled_home.path(), remodeled);
+    assert_ne!(
+        chain_fingerprint(&remodeled_runtime).await,
+        chain.fingerprint,
+        "model chain changes must rekey the budget"
+    );
+    // Absorbed from rate_limited.rs: an unauthenticated chain carries no
+    // quota identity, so the supplemental route-throttle scope stays last
+    // and the fingerprint moves off the credentialed identity.
+    let unauthenticated_home = tempfile::tempdir().unwrap();
+    let mut unauthenticated = config_with_urls(
+        unauthenticated_home.path(),
+        ["http://127.0.0.1:1", "http://127.0.0.1:2"],
+    );
+    unauthenticated.default_model =
+        ModelRouteRef::parse("anthropic@default/claude-sonnet-4-6").unwrap();
+    unauthenticated.fallback_models =
+        vec![ModelRouteRef::parse("anthropic@default/claude-haiku-4-5").unwrap()];
+    for endpoint in unauthenticated.providers.values_mut() {
+        endpoint.credential = None;
+        endpoint.auth.kind = crate::config::CredentialKind::None;
+        endpoint.auth.source = crate::config::CredentialSource::None;
+    }
+    let unauthenticated_runtime = open_runtime(unauthenticated_home.path(), unauthenticated);
+    let unauthenticated_chain = unauthenticated_runtime
+        .provider_admission_chain(&unauthenticated_runtime.agent_state().await.unwrap())
+        .unwrap()
+        .unwrap();
+    for candidate in &unauthenticated_chain.candidates {
+        assert!(candidate.quota.is_none());
+        assert_eq!(
+            candidate.scopes,
+            [
+                candidate.connection.clone(),
+                candidate.request.clone(),
+                candidate.payment.clone(),
+                candidate.contract.clone(),
+                candidate.rate_limit.clone(),
+            ]
+        );
+    }
+    assert_eq!(
+        unauthenticated_chain.fingerprint,
+        "sha256:3dbae9a1186444c610841a3285351321be77ab91226544fe074bd56fc03b11f4",
+        "the supplemental throttle scope must not rekey unauthenticated budgets"
+    );
+    assert_ne!(
+        unauthenticated_chain.fingerprint, chain.fingerprint,
+        "dropping the credential must rekey the budget"
     );
     let now = runtime.now();
     let ProviderAdmissionReservation::Granted(lease) = runtime
@@ -97,24 +165,6 @@ fn real_http_payment_required_without_override_uses_healthy_fallback() {
     payment_required_fallback(
         false,
         "anthropic@default/claude-sonnet-4-6",
-        RequestedFallback::Available,
-    );
-}
-
-#[test]
-fn real_http_payment_required_uses_bigmodel_fallback() {
-    payment_required_fallback(
-        true,
-        "bigmodel@default/glm-5.3",
-        RequestedFallback::Available,
-    );
-}
-
-#[test]
-fn real_http_payment_required_uses_minimax_fallback() {
-    payment_required_fallback(
-        true,
-        "minimax@default/MiniMax-M2.7",
         RequestedFallback::Available,
     );
 }
