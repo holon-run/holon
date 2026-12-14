@@ -8319,12 +8319,29 @@ async fn offline_daemon_sample(isolated: &str, has_peer: bool) -> Result<()> {
                 default_warning == (isolated == "default"),
                 "unexpected default agent warning"
             );
-            client
+            // The shutdown route drains the whole host before writing the
+            // receipt, so this one request needs a drain-sized deadline; the
+            // shared 3s client deadline aborts the connection on a loaded
+            // runner, cancelling the in-flight drain (#5345). A daemon that
+            // stops responding still trips this deadline, and the child-exit
+            // assertion below still bounds the shutdown.
+            let response = client
                 .post(format!("http://{address}/api/control/runtime/shutdown"))
                 .bearer_auth(TOKEN)
+                .timeout(Duration::from_secs(8))
                 .send()
-                .await?
-                .error_for_status()?;
+                .await
+                .with_context(|| format!("shutdown request did not complete (boot {boot})"))?;
+            let receipt_status = response.status();
+            let receipt: Value = response.json().await?;
+            ensure!(
+                receipt_status.is_success(),
+                "shutdown receipt status {receipt_status}: {receipt}"
+            );
+            ensure!(
+                receipt["ok"] == true && receipt["shutdown_requested"] == true,
+                "incomplete shutdown receipt: {receipt}"
+            );
             ensure!(tokio::time::timeout(Duration::from_secs(10), child.wait())
                 .await??
                 .success());
