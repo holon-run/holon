@@ -153,8 +153,18 @@ upload/signing can only run on a manual `main` dispatch.
 The local contract test uses Python 3.11 or newer:
 `python3.11 -B scripts/test-android-play-alpha.py`; Actions provisions Python 3.12.
 
-The publisher requires an existing `alpha` track bound to
-`holon-pioneers@googlegroups.com`. It rejects existing Alpha drafts/rollouts,
+The publisher requires an existing `alpha` track. The `tester_mode` dispatch
+input selects the tester contract:
+
+- `google-group` (default): Alpha must include
+  `holon-pioneers@googlegroups.com`, which the Play API exposes and verifies.
+- `email-lists`: Alpha uses Play Console email lists, which the Play Developer
+  API cannot read or write. The publisher requires that the API-visible
+  `googleGroups` view is empty, never writes testers, and still rejects tester
+  changes visible through the API after the upload. Verify the email lists in
+  Play Console before dispatching; set `confirm_email_list_testers=true`.
+
+Both modes reject existing Alpha drafts/rollouts,
 reused or lower version codes, and bundle hash/version mismatches. It updates
 only Alpha, verifies other tracks and tester settings are unchanged, validates
 the edit, and commits with `changesInReviewBehavior=ERROR_IF_IN_REVIEW`.

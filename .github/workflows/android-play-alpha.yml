@@ -23,6 +23,19 @@ on:
         options:
           - draft
           - completed
+      tester_mode:
+        description: 'Alpha testers: google-group (API-verified) or email-lists (Console-managed, not API-visible).'
+        required: true
+        default: google-group
+        type: choice
+        options:
+          - google-group
+          - email-lists
+      confirm_email_list_testers:
+        description: 'For email-lists mode: I verified the Alpha email lists in Play Console.'
+        required: false
+        default: false
+        type: boolean
       confirm_no_pending_changes:
         description: 'I checked Play Console: no unrelated pending changes or review.'
         required: true
@@ -65,9 +78,17 @@ jobs:
       - name: Confirm isolated Play submission
         env:
           CONFIRMED: ${{ inputs.confirm_no_pending_changes }}
+          TESTER_MODE: ${{ inputs.tester_mode }}
+          EMAIL_LISTS_CONFIRMED: ${{ inputs.confirm_email_list_testers }}
           PLAY_CREDENTIALS: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
         run: |
           test "$CONFIRMED" = true || { echo 'Check pending changes in Play Console before running.' >&2; exit 1; }
+          if [ "$TESTER_MODE" = email-lists ]; then
+            test "$EMAIL_LISTS_CONFIRMED" = true || {
+              echo 'Confirm the Alpha email lists in Play Console before using email-lists mode.' >&2
+              exit 1
+            }
+          fi
           test -n "$PLAY_CREDENTIALS" || { echo 'GOOGLE_PLAY_SERVICE_ACCOUNT_JSON is missing.' >&2; exit 1; }
 
       - uses: actions/setup-python@v5
@@ -131,4 +152,5 @@ jobs:
           VERSION_NAME: ${{ steps.candidate.outputs.version_name }}
           RELEASE_STATUS: ${{ inputs.status }}
           RELEASE_NOTES: ${{ inputs.release_notes }}
-        run: python3 scripts/android-play-alpha.py publish "dist/android/holon-android-v$VERSION_NAME.json" "$RELEASE_STATUS" "$RELEASE_NOTES"
+          TESTER_MODE: ${{ inputs.tester_mode }}
+        run: python3 scripts/android-play-alpha.py publish "dist/android/holon-android-v$VERSION_NAME.json" "$RELEASE_STATUS" "$RELEASE_NOTES" --tester-mode "$TESTER_MODE"
