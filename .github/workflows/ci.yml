@@ -1079,7 +1079,8 @@ jobs:
     name: Rust build
     needs: changes
     if: needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true' || (github.event_name == 'push' && needs.changes.outputs.rust == 'true' && needs.changes.outputs.runtime_tests_only != 'true')
-    runs-on: ubuntu-latest
+    # Match the release Linux ABI floor so the binary runs on Debian bookworm.
+    runs-on: ubuntu-22.04
     timeout-minutes: 90
     env:
       RUSTFLAGS: -D warnings
@@ -1116,10 +1117,40 @@ jobs:
           # Scheduled and manual runs already compile c in lib-a.
           SKIP_RUNTIME_LIBTEST_BUILD: '1'
 
-      - name: Build application binaries
-        # PR test jobs already link the test targets. Still type-check all targets below.
+      - name: Set up Node.js for embedded assets
         if: github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true'
-        run: cargo build --locked --bins
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Build application binaries
+        if: github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true'
+        run: |
+          set -euo pipefail
+          git config --local core.abbrev 12
+          make web
+          test -s web-gui/app/dist/index.html
+          test -s packages/app-sdk/dist/holon.js
+          cargo build --locked --bins --features holon-server/embed-assets
+
+      # Smoke-test this path on workflow PRs too, even when Docker supplies the release image.
+      - name: Package PR binary for scheduler acceptance
+        if: github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true'
+        run: bash scripts/docker_e2e/package_pr_image.sh
+
+      - name: Export PR scheduler image
+        if: github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.docker != 'true'
+        run: docker image save --output target/holon-pr.tar holon:ci-pr
+
+      - name: Upload PR scheduler image
+        if: github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.docker != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-holon-pr-image
+          path: target/holon-pr.tar
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
 
       # No CI job runs the default complete test crate; keep that selector
       # warning-free. See docs/implementation-decisions/lib-test-compile-shards.md.
@@ -1479,7 +1510,8 @@ jobs:
     needs:
       - changes
       - docker
-    if: always() && github.event_name != 'push' && (needs.docker.result == 'success' || needs.docker.result == 'skipped') && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.docker == 'true' || needs.changes.outputs.root_rust == 'true')
+      - rust-build
+    if: always() && github.event_name != 'push' && (needs.docker.result == 'success' || (needs.docker.result == 'skipped' && needs.rust-build.result == 'success')) && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.docker == 'true' || needs.changes.outputs.root_rust == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -1498,25 +1530,18 @@ jobs:
           docker image load --input target/holon-ci.tar
           docker image tag holon:ci holon:scheduler-required
 
-      - name: Set up Docker Buildx
+      - name: Download PR scheduler image
         if: needs.docker.result == 'skipped'
-        uses: docker/setup-buildx-action@v4
-
-      - name: Prepare revision-bearing acceptance context
-        if: needs.docker.result == 'skipped'
-        run: python3 scripts/prepare-identified-docker-context.py --destination "$RUNNER_TEMP/holon-identified"
-
-      - name: Build image
-        if: needs.docker.result == 'skipped'
-        uses: docker/build-push-action@v7
+        uses: actions/download-artifact@v4
         with:
-          context: ${{ runner.temp }}/holon-identified/context
-          file: ${{ runner.temp }}/holon-identified/Dockerfile
-          load: true
-          push: false
-          tags: holon:scheduler-required
-          cache-from: type=gha,scope=holon-docker
-          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=holon-docker' || '' }}
+          name: ci-holon-pr-image
+          path: target
+
+      - name: Load PR scheduler image
+        if: needs.docker.result == 'skipped'
+        run: |
+          docker image load --input target/holon-pr.tar
+          docker image tag holon:ci-pr holon:scheduler-required
 
       - name: Run deterministic scheduler E2E
         run: |

@@ -27,6 +27,20 @@ The main-push check catches compilation failures but cannot establish logical
 correctness. The daily all-target build still links tests and benchmarks.
 Beta retains its candidate-specific runtime and E2E checks.
 
+## Scheduler acceptance images
+
+For PRs that build the application without a dedicated Docker job, Rust build
+packages its own binary into the final stage of the production Dockerfile.
+Use the release Linux runner baseline for glibc compatibility. Build Web and
+App SDK assets first and enable `holon-server/embed-assets` so debug builds can
+serve them outside the checkout. The binary must report the clean PR merge
+revision and pass container readiness before artifact upload.
+
+Scheduler E2E consumes that image from the same run. Its scheduler, lifecycle
+and task-result tests and revision checks remain mandatory. This uses a dev
+profile for ordinary PR feedback. Docker-scoped PRs, daily and manual full
+sweeps retain the separate release image. No PR image is published.
+
 Verification:
 
 `python3 -m unittest tests.test_ci_timing tests.test_ci_test_shards
