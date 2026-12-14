@@ -25,10 +25,6 @@ pub(crate) fn agent_session_prefix(agent_id: &str) -> String {
     format!("agent:{agent_id}|")
 }
 
-fn installation_key_marker(installation_id: &str) -> String {
-    format!("|inst:{installation_id}|")
-}
-
 fn session_scope_prefix(scope: McpSessionScope, agent_id: &str, installation_id: &str) -> String {
     match scope {
         McpSessionScope::PerAgent => format!("agent:{agent_id}|inst:{installation_id}|"),
@@ -121,11 +117,13 @@ pub(crate) async fn evict_installation_sessions(
     host: &RuntimeHost,
     installation_id: &str,
 ) -> usize {
-    let marker = installation_key_marker(installation_id.trim());
+    let target = installation_id.trim();
     host.inner
         .mcp_host
         .session_pool
-        .evict_matching(|key| key.contains(&marker))
+        .evict_matching(|key| {
+            parse_session_key(key).is_some_and(|parsed| parsed.connector_id == target)
+        })
         .await
 }
 
@@ -302,19 +300,16 @@ async fn evict_stale_installation_sessions(
     scope: McpSessionScope,
     fingerprint: &str,
 ) {
-    let marker = installation_key_marker(installation_id);
-    let expected_scope_tag = match scope {
-        McpSessionScope::PerAgent => "agent:",
-        McpSessionScope::Shared => "shared|",
-    };
     let expected_fp_suffix = format!("|fp:{fingerprint}");
     let _ = host
         .inner
         .mcp_host
         .session_pool
         .evict_matching(|key| {
-            key.contains(&marker)
-                && (!key.starts_with(expected_scope_tag) || !key.ends_with(&expected_fp_suffix))
+            parse_session_key(key).is_some_and(|parsed| {
+                parsed.connector_id == installation_id
+                    && (parsed.scope != scope || !key.ends_with(&expected_fp_suffix))
+            })
         })
         .await;
 }
@@ -753,6 +748,11 @@ mod tests {
                 connector_id: "github-inbox".into(),
             }
         );
+
+        let pipe_id = parse_session_key("agent:agent-a|inst:foo|inst:bar|fp:abcdef0123")
+            .expect("valid connector ID containing |inst:");
+        assert_eq!(pipe_id.connector_id, "foo|inst:bar");
+        assert_ne!(pipe_id.connector_id, "bar");
 
         for invalid in [
             "",

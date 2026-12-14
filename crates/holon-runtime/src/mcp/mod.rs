@@ -345,7 +345,7 @@ pub(crate) const MCP_SESSION_REAPER_INTERVAL: Duration = Duration::from_secs(30)
 /// and credential I/O lock.
 pub(crate) struct McpHostState {
     pub(crate) credential_lock: Arc<AsyncMutex<()>>,
-    pub(crate) restart_lock: AsyncMutex<()>,
+    pub(crate) worker_lifecycle_lock: AsyncMutex<()>,
     pub(crate) workers: Mutex<HashMap<String, ActiveWorker>>,
     pub(crate) shutdown_token: CancellationToken,
     pub(crate) session_pool: McpSessionPool,
@@ -356,7 +356,7 @@ impl Default for McpHostState {
     fn default() -> Self {
         Self {
             credential_lock: Arc::new(AsyncMutex::new(())),
-            restart_lock: AsyncMutex::new(()),
+            worker_lifecycle_lock: AsyncMutex::new(()),
             workers: Mutex::new(HashMap::new()),
             shutdown_token: CancellationToken::new(),
             session_pool: McpSessionPool::new(),
@@ -547,13 +547,14 @@ impl RuntimeHost {
         let installation = cfg.instances.get(connector_id).ok_or_else(|| {
             McpHostError::SourceUnavailable(format!("unknown connector '{connector_id}'"))
         })?;
-        let _guard = self.inner.mcp_host.restart_lock.lock().await;
+        let lifecycle = self.inner.mcp_host.worker_lifecycle_lock.lock().await;
         let evicted_pooled_sessions = tools::evict_installation_sessions(self, connector_id).await;
         let (stopped_subscription_workers, restarted_subscription_workers) =
-            subscriptions::restart_connector_subscriptions(
+            subscriptions::restart_connector_subscriptions_locked(
                 self,
                 connector_id,
                 installation.enabled,
+                &lifecycle,
             )
             .await?;
         Ok(McpConnectorSessionRestartResult {

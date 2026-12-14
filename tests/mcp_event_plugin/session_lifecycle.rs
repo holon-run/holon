@@ -1448,3 +1448,191 @@ async fn connector_cli_sessions_kill_and_restart_commands() -> Result<()> {
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn connector_restart_matches_exact_connector_id_and_serializes_concurrent_subscribe(
+) -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let version_file = scratch.path().join("version.txt");
+    let request_log = scratch.path().join("requests.jsonl");
+    fs::write(&version_file, "v1")?;
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "VERSION_FILE".into(),
+        version_file.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "REQUEST_LOG".into(),
+        request_log.to_string_lossy().into_owned(),
+    );
+
+    let make_upgradeable = || ConnectorInstanceConfigFile {
+        enabled: true,
+        description: None,
+        transport: ConnectorTransportConfigFile::Stdio {
+            program: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), UPGRADEABLE_STDIO_MCP_PY.into()],
+        },
+        credential_profile: None,
+        env: env.clone(),
+        min_poll_interval_ms: Some(80),
+        connect_timeout_ms: Some(5_000),
+        request_timeout_ms: Some(5_000),
+        close_timeout_ms: Some(2_000),
+        idle_ttl_secs: Some(120),
+        session_scope: Some(McpSessionScope::PerAgent),
+        exclusive_keys: Vec::new(),
+    };
+
+    let mut mcp_cfg = ConnectorConfigFile::default();
+    mcp_cfg.instances.insert("bar".into(), make_upgradeable());
+    mcp_cfg
+        .instances
+        .insert("foo|inst:bar".into(), make_upgradeable());
+    mcp_cfg.bindings.push(ConnectorBindingConfigFile {
+        agent_id: "default".into(),
+        connector_id: "bar".into(),
+        events: vec![McpEventBindingConfigFile {
+            event_name: "demo.poll".into(),
+            allowed_arguments: BTreeMap::new(),
+            allowed_delivery: vec!["poll".into()],
+        }],
+        tools: vec!["bump".into()],
+    });
+    mcp_cfg.bindings.push(ConnectorBindingConfigFile {
+        agent_id: "default".into(),
+        connector_id: "foo|inst:bar".into(),
+        events: vec![],
+        tools: vec!["bump".into()],
+    });
+
+    let config = TestConfigBuilder::new()
+        .with_control_auth_mode(ControlAuthMode::Required)
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    let cfg_path = persisted_config_path(&config.home_dir);
+    let mut persisted = HolonConfigFile::default();
+    persisted.connectors = mcp_cfg;
+    save_persisted_config_at(&cfg_path, &persisted)?;
+
+    let (host, base, server) = spawn_server_with_config(config).await?;
+    host.mount_inbox().await?;
+    let client = Client::new();
+
+    // Open pooled sessions on both "bar" and "foo|inst:bar".
+    let bar_v1 = host.mcp_call_tool("default", "bar", "bump", None).await?;
+    let pipe_v1 = host
+        .mcp_call_tool("default", "foo|inst:bar", "bump", None)
+        .await?;
+    let pid_bar_v1 = bar_v1.structured_content.as_ref().unwrap()["pid"]
+        .as_u64()
+        .unwrap();
+    let pid_pipe_v1 = pipe_v1.structured_content.as_ref().unwrap()["pid"]
+        .as_u64()
+        .unwrap();
+
+    // Start an active poll subscription on "bar".
+    let subs_root = format!("{base}/api/control/agents/default/inbox/subscriptions");
+    let poll_added = expect_json(
+        client
+            .post(&subs_root)
+            .bearer_auth(CONTROL_TOKEN)
+            .json(&json!({
+                "connector_id": "bar",
+                "event_name": "demo.poll",
+                "delivery": "poll"
+            }))
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    let binding_id = poll_added["binding_id"].as_str().unwrap().to_string();
+
+    for _ in 0..80 {
+        let sub = expect_json(
+            client
+                .get(format!("{subs_root}/{binding_id}"))
+                .bearer_auth(CONTROL_TOKEN)
+                .send()
+                .await?,
+            StatusCode::OK,
+        )
+        .await?["subscription"]
+            .clone();
+        if sub["remote_checkpoint"] == "poll-c1" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Flip plugin version to v2 and fire restart-sessions concurrently with a
+    // repeat add_subscription on the same binding.
+    fs::write(&version_file, "v2")?;
+    let restart_fut = host.mcp_restart_connector_sessions("bar");
+    let resub_fut = client
+        .post(&subs_root)
+        .bearer_auth(CONTROL_TOKEN)
+        .json(&json!({
+            "connector_id": "bar",
+            "event_name": "demo.poll",
+            "delivery": "poll"
+        }))
+        .send();
+    let (restart_res, resub_res) = tokio::join!(restart_fut, resub_fut);
+    let restart_res = restart_res?;
+    let _ = expect_json(resub_res?, StatusCode::OK).await?;
+    assert_eq!(restart_res.evicted_pooled_sessions, 1);
+    assert_eq!(restart_res.stopped_subscription_workers, 1);
+    assert_eq!(restart_res.restarted_subscription_workers, 1);
+
+    // "foo|inst:bar" must NOT have been evicted by restarting "bar".
+    let pipe_after = host
+        .mcp_call_tool("default", "foo|inst:bar", "bump", None)
+        .await?;
+    assert_eq!(
+        pipe_after.structured_content.as_ref().unwrap()["pid"],
+        pid_pipe_v1
+    );
+    assert_eq!(pipe_after.structured_content.as_ref().unwrap()["count"], 2);
+    assert_eq!(
+        pipe_after.structured_content.as_ref().unwrap()["version"],
+        "v1"
+    );
+
+    // "bar" pooled session was evicted and rebuilds on v2 with a new PID.
+    let bar_v2 = host.mcp_call_tool("default", "bar", "bump", None).await?;
+    assert_ne!(
+        bar_v2.structured_content.as_ref().unwrap()["pid"],
+        pid_bar_v1
+    );
+    assert_eq!(bar_v2.structured_content.as_ref().unwrap()["version"], "v2");
+
+    // Subscription advances cleanly to poll-c2 on generation 1 without duplicate entries.
+    let mut sub_v2 = Value::Null;
+    for _ in 0..80 {
+        sub_v2 = expect_json(
+            client
+                .get(format!("{subs_root}/{binding_id}"))
+                .bearer_auth(CONTROL_TOKEN)
+                .send()
+                .await?,
+            StatusCode::OK,
+        )
+        .await?["subscription"]
+            .clone();
+        if sub_v2["remote_checkpoint"] == "poll-c2" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(sub_v2["remote_checkpoint"], "poll-c2", "{sub_v2}");
+    assert_eq!(sub_v2["generation"], 1);
+    let entries = read_binding_entries(&client, &base, &binding_id).await?;
+    assert_eq!(entries.len(), 2);
+
+    host.shutdown().await?;
+    server.abort();
+    Ok(())
+}

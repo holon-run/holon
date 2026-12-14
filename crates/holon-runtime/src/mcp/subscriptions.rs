@@ -20,6 +20,7 @@ use holon_inbox::{
 };
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeMap, time::Duration};
+use tokio::sync::MutexGuard as AsyncMutexGuard;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uxc_mcp::{
@@ -284,6 +285,7 @@ pub(crate) fn spawn_persisted_subscriptions(host: &RuntimeHost) {
 }
 
 pub(crate) async fn cancel_agent_subscriptions(host: &RuntimeHost, agent_id: &str) {
+    let _lifecycle = host.inner.mcp_host.worker_lifecycle_lock.lock().await;
     let handles: Vec<ActiveWorker> = {
         let mut workers = host.inner.mcp_host.workers.lock().unwrap();
         let keys: Vec<String> = workers
@@ -295,25 +297,31 @@ pub(crate) async fn cancel_agent_subscriptions(host: &RuntimeHost, agent_id: &st
             .filter_map(|k| workers.remove(&k))
             .collect()
     };
-    for worker in handles {
+    for worker in &handles {
         worker.cancel.cancel();
+    }
+    for worker in handles {
         let _ = worker.handle.await;
     }
 }
 
 pub(crate) async fn shutdown_all(host: &RuntimeHost) {
     host.inner.mcp_host.shutdown_token.cancel();
+    let _lifecycle = host.inner.mcp_host.worker_lifecycle_lock.lock().await;
     let workers: Vec<ActiveWorker> = {
         let mut guard = host.inner.mcp_host.workers.lock().unwrap();
         guard.drain().map(|(_, worker)| worker).collect()
     };
-    for worker in workers {
+    for worker in &workers {
         worker.cancel.cancel();
+    }
+    for worker in workers {
         let _ = worker.handle.await;
     }
 }
 
 async fn stop_worker(host: &RuntimeHost, binding_id: &str) {
+    let _lifecycle = host.inner.mcp_host.worker_lifecycle_lock.lock().await;
     let worker = {
         let mut workers = host.inner.mcp_host.workers.lock().unwrap();
         workers.remove(binding_id)
@@ -324,12 +332,13 @@ async fn stop_worker(host: &RuntimeHost, binding_id: &str) {
     }
 }
 
-pub(crate) async fn restart_connector_subscriptions(
+pub(crate) async fn restart_connector_subscriptions_locked(
     host: &RuntimeHost,
     connector_id: &str,
     connector_enabled: bool,
+    lifecycle: &AsyncMutexGuard<'_, ()>,
 ) -> Result<(usize, usize), McpHostError> {
-    let removed: Vec<ActiveWorker> = {
+    let removed: Vec<(ActiveWorker, bool)> = {
         let mut workers = host.inner.mcp_host.workers.lock().unwrap();
         let keys: Vec<String> = workers
             .iter()
@@ -337,14 +346,20 @@ pub(crate) async fn restart_connector_subscriptions(
             .map(|(k, _)| k.clone())
             .collect();
         keys.into_iter()
-            .filter_map(|k| workers.remove(&k))
+            .filter_map(|k| {
+                workers.remove(&k).map(|worker| {
+                    let was_active = !worker.handle.is_finished();
+                    (worker, was_active)
+                })
+            })
             .collect()
     };
 
-    let mut stopped = 0usize;
-    for worker in removed {
-        let was_active = !worker.handle.is_finished();
+    for (worker, _) in &removed {
         worker.cancel.cancel();
+    }
+    let mut stopped = 0usize;
+    for (worker, was_active) in removed {
         let _ = worker.handle.await;
         if was_active {
             stopped += 1;
@@ -376,7 +391,7 @@ pub(crate) async fn restart_connector_subscriptions(
         if parsed.connector_id != connector_id {
             continue;
         }
-        if ensure_worker_running(host, binding).await {
+        if ensure_worker_running_locked(host, binding, lifecycle).await {
             restarted += 1;
         }
     }
@@ -385,6 +400,15 @@ pub(crate) async fn restart_connector_subscriptions(
 }
 
 async fn ensure_worker_running(host: &RuntimeHost, binding: InboxBinding) -> bool {
+    let lifecycle = host.inner.mcp_host.worker_lifecycle_lock.lock().await;
+    ensure_worker_running_locked(host, binding, &lifecycle).await
+}
+
+async fn ensure_worker_running_locked(
+    host: &RuntimeHost,
+    binding: InboxBinding,
+    _lifecycle: &AsyncMutexGuard<'_, ()>,
+) -> bool {
     if tokio::runtime::Handle::try_current().is_err() {
         return false;
     }
