@@ -30,21 +30,23 @@ use std::{
 };
 use tempfile::tempdir;
 
-static PREPARE_HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-struct PrepareHookGuard;
+struct PrepareHookGuard {
+    home_dir: std::path::PathBuf,
+}
 
 impl Drop for PrepareHookGuard {
     fn drop(&mut self) {
-        set_prepare_runtime_before_server_hook(None);
+        set_prepare_runtime_before_server_hook(self.home_dir.clone(), None);
     }
 }
 
 fn set_prepare_hook(
+    home_dir: &std::path::Path,
     hook: impl Fn(&AppConfig) -> anyhow::Result<()> + Send + Sync + 'static,
 ) -> PrepareHookGuard {
-    set_prepare_runtime_before_server_hook(Some(Box::new(hook)));
-    PrepareHookGuard
+    let home_dir = home_dir.to_path_buf();
+    set_prepare_runtime_before_server_hook(home_dir.clone(), Some(Arc::new(hook)));
+    PrepareHookGuard { home_dir }
 }
 
 fn test_config() -> AppConfig {
@@ -502,13 +504,10 @@ async fn runtime_activity_summary_reports_waiting_runtime() {
 
 #[test]
 fn daemon_start_runs_preparation_before_readiness_timeout_window() {
-    let _guard = PREPARE_HOOK_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let config = test_config();
     let calls = Arc::new(AtomicUsize::new(0));
     let hook_calls = calls.clone();
-    let _hook_guard = set_prepare_hook(move |_config| {
+    let _hook_guard = set_prepare_hook(&config.home_dir, move |_config| {
         hook_calls.fetch_add(1, Ordering::SeqCst);
         anyhow::bail!("test preparation domain failed")
     });
@@ -527,13 +526,10 @@ fn daemon_start_runs_preparation_before_readiness_timeout_window() {
 
 #[test]
 fn pre_server_preparation_failure_is_retryable() {
-    let _guard = PREPARE_HOOK_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let config = test_config();
     let attempts = Arc::new(AtomicUsize::new(0));
     let hook_attempts = attempts.clone();
-    let _hook_guard = set_prepare_hook(move |_config| {
+    let _hook_guard = set_prepare_hook(&config.home_dir, move |_config| {
         let attempt = hook_attempts.fetch_add(1, Ordering::SeqCst);
         if attempt == 0 {
             anyhow::bail!("test storage domain incomplete")
@@ -561,13 +557,10 @@ fn busy_retryable_preparation_error() -> anyhow::Error {
 
 #[test]
 fn pre_server_preparation_retries_retryable_busy_within_bound() {
-    let _guard = PREPARE_HOOK_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let config = test_config();
     let attempts = Arc::new(AtomicUsize::new(0));
     let hook_attempts = attempts.clone();
-    let _hook_guard = set_prepare_hook(move |_config| {
+    let _hook_guard = set_prepare_hook(&config.home_dir, move |_config| {
         hook_attempts.fetch_add(1, Ordering::SeqCst);
         Err(busy_retryable_preparation_error())
     });
@@ -588,13 +581,10 @@ fn pre_server_preparation_retries_retryable_busy_within_bound() {
 
 #[test]
 fn pre_server_preparation_stops_after_retry_succeeds() {
-    let _guard = PREPARE_HOOK_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let config = test_config();
     let attempts = Arc::new(AtomicUsize::new(0));
     let hook_attempts = attempts.clone();
-    let _hook_guard = set_prepare_hook(move |_config| {
+    let _hook_guard = set_prepare_hook(&config.home_dir, move |_config| {
         if hook_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
             Err(busy_retryable_preparation_error())
         } else {
@@ -608,13 +598,10 @@ fn pre_server_preparation_stops_after_retry_succeeds() {
 
 #[test]
 fn pre_server_preparation_does_not_retry_non_busy_failure() {
-    let _guard = PREPARE_HOOK_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let config = test_config();
     let attempts = Arc::new(AtomicUsize::new(0));
     let hook_attempts = attempts.clone();
-    let _hook_guard = set_prepare_hook(move |_config| {
+    let _hook_guard = set_prepare_hook(&config.home_dir, move |_config| {
         hook_attempts.fetch_add(1, Ordering::SeqCst);
         anyhow::bail!("test storage domain incomplete")
     });
@@ -623,6 +610,47 @@ fn pre_server_preparation_does_not_retry_non_busy_failure() {
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
     let descriptor = crate::runtime_error::describe_runtime_error(&error);
     assert_ne!(descriptor.code, "runtime_db_busy");
+}
+
+#[test]
+fn prepare_hook_is_isolated_to_target_home_dir() {
+    let config_a = test_config();
+    let home_b = tempdir().unwrap();
+    fs::write(
+        home_b.path().join("config.json"),
+        r#"{"model":{"default":"openai/gpt-5.4"}}"#,
+    )
+    .unwrap();
+    let mut config_b = AppConfig::load_with_home(Some(home_b.path().to_path_buf())).unwrap();
+    config_b.workspace_dir = home_b.path().join("workspace");
+    fs::create_dir_all(&config_b.workspace_dir).unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls = calls.clone();
+    let _hook_guard = set_prepare_hook(&config_a.home_dir, move |_config| {
+        hook_calls.fetch_add(1, Ordering::SeqCst);
+        anyhow::bail!("injected hook for config_a")
+    });
+
+    let lease_b =
+        crate::runtime_db::RuntimeDbLock::try_lock(config_b.runtime_db_maintenance_lock_path())
+            .unwrap();
+    let startup = crate::startup::StartupObservation::with_id("startup-hook-isolation".into());
+    super::prepare_runtime_before_server_observed_with_maintenance_lease(
+        &config_b, &startup, &lease_b,
+    )
+    .expect("unrelated home_dir must run real preparation instead of picking up config_a's hook");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "unrelated home_dir must not consume config_a's hook"
+    );
+
+    let err = prepare_runtime_before_server(&config_a).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("pre-server runtime preparation failed"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]

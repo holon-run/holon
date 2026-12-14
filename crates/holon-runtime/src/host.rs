@@ -473,6 +473,8 @@ pub(crate) struct HostInner {
     external_mutation_tasks: Mutex<Vec<JoinHandle<()>>>,
     #[cfg(test)]
     external_publication_fault: AtomicBool,
+    #[cfg(test)]
+    startup_cold_publication_error: AtomicBool,
     runtime_recovery_tx: mpsc::UnboundedSender<RuntimeRecoveryNotice>,
     runtime_recovery_rx: Mutex<Option<mpsc::UnboundedReceiver<RuntimeRecoveryNotice>>>,
     runtime_recovery_token: CancellationToken,

@@ -434,7 +434,25 @@ fn emit_counters(
     unattributed_ms: Option<u64>,
     counters: &StartupPhaseCounters,
 ) {
-    let snapshot = counters.snapshot();
+    emit_counter_snapshot(
+        observation,
+        phase,
+        elapsed_ms,
+        attributed_ms,
+        unattributed_ms,
+        counters.snapshot(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_counter_snapshot(
+    observation: &StartupObservation,
+    phase: &'static str,
+    elapsed_ms: u64,
+    attributed_ms: u64,
+    unattributed_ms: Option<u64>,
+    snapshot: StartupPhaseCounterSnapshot,
+) {
     tracing::info!(
         target: "holon::startup",
         startup_id = %observation.startup_id,
@@ -511,7 +529,13 @@ impl AggregatedStartupStage {
             return;
         }
         let outcome = if self.failed { "error" } else { "ok" };
-        parent.record_aggregated_child(self.phase, self.elapsed_us, outcome, &self.counters);
+        parent.record_aggregated_child(
+            self.phase,
+            self.elapsed_us,
+            outcome,
+            self.attempts,
+            &self.counters,
+        );
     }
 }
 
@@ -705,12 +729,14 @@ impl StartupPhase {
     }
 
     /// Record one loop-aggregated child stage into this scope without emitting
-    /// per-item logs.
+    /// per-item logs. `attempts` is exposed on the stage's own summary line
+    /// without folding into the parent scope's unique `candidates` count.
     pub fn record_aggregated_child(
         &self,
         phase: &'static str,
         elapsed_us: u64,
         outcome: &'static str,
+        attempts: u64,
         counters: &StartupPhaseCounters,
     ) {
         let parent = self
@@ -719,13 +745,15 @@ impl StartupPhase {
             .expect("startup aggregated child requires a scope phase");
         let elapsed_ms = elapsed_us / 1000;
         emit_phase(&self.observation, phase, elapsed_ms, "finished", outcome);
-        emit_counters(
+        let mut stage_snapshot = counters.snapshot();
+        stage_snapshot.candidates = stage_snapshot.candidates.max(attempts);
+        emit_counter_snapshot(
             &self.observation,
             phase,
             elapsed_ms,
             elapsed_ms,
             None,
-            counters,
+            stage_snapshot,
         );
         parent.elapsed_us.fetch_add(elapsed_us, Ordering::Relaxed);
         parent.counters.merge_from(counters);

@@ -19,9 +19,18 @@ use crate::{
 use super::{RuntimeServiceHandle, RuntimeStatusResponse};
 
 #[cfg(test)]
-static PREPARE_RUNTIME_BEFORE_SERVER_HOOK: std::sync::Mutex<
-    Option<Box<dyn Fn(&AppConfig) -> Result<()> + Send + Sync>>,
-> = std::sync::Mutex::new(None);
+type PrepareRuntimeHook = std::sync::Arc<dyn Fn(&AppConfig) -> Result<()> + Send + Sync>;
+
+#[cfg(test)]
+static PREPARE_RUNTIME_BEFORE_SERVER_HOOKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, PrepareRuntimeHook>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn prepare_runtime_before_server_hooks(
+) -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, PrepareRuntimeHook>> {
+    PREPARE_RUNTIME_BEFORE_SERVER_HOOKS.get_or_init(|| std::sync::Mutex::new(Default::default()))
+}
 
 /// Pre-server preparation runs before the control surface exists, so transient
 /// runtime database contention can only be absorbed here. Three bounded
@@ -106,7 +115,13 @@ pub fn prepare_runtime_before_server_observed_with_maintenance_lease(
         );
         prepare_with_bounded_busy_retry(&config.runtime_db_path(), || {
             #[cfg(test)]
-            if let Some(hook) = PREPARE_RUNTIME_BEFORE_SERVER_HOOK.lock().unwrap().as_ref() {
+            let hook = prepare_runtime_before_server_hooks()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&config.home_dir)
+                .cloned();
+            #[cfg(test)]
+            if let Some(hook) = hook {
                 hook(config).with_context(|| {
                     "pre-server runtime preparation failed; fix the reported storage domain error and retry"
                 })?;
@@ -131,11 +146,22 @@ pub fn prepare_runtime_before_server_observed_with_maintenance_lease(
     result
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(holon_lib_test_shard = "c", holon_lib_test_shard = "core-a")))]
 pub(super) fn set_prepare_runtime_before_server_hook(
-    hook: Option<Box<dyn Fn(&AppConfig) -> Result<()> + Send + Sync>>,
+    home_dir: PathBuf,
+    hook: Option<PrepareRuntimeHook>,
 ) {
-    *PREPARE_RUNTIME_BEFORE_SERVER_HOOK.lock().unwrap() = hook;
+    let mut hooks = prepare_runtime_before_server_hooks()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match hook {
+        Some(hook) => {
+            hooks.insert(home_dir, hook);
+        }
+        None => {
+            hooks.remove(&home_dir);
+        }
+    }
 }
 
 pub async fn graceful_runtime_shutdown(

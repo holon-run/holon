@@ -576,6 +576,18 @@ impl RuntimeHost {
             span.finish(&selection_result);
         }
         let (mut reservations, handoff, scopes, input_scopes) = selection_result?;
+        fn finish_recovery_setup_error<T>(
+            span: Option<crate::startup::StartupChildPhase>,
+            error: anyhow::Error,
+        ) -> Result<T> {
+            let result: Result<T> = Err(error);
+            if let Some(span) = span {
+                span.counters().add_failed(1);
+                span.finish(&result);
+            }
+            result
+        }
+        let recovery_span = scope.map(|s| s.child("startup_recovery_tx"));
         {
             // No suspension is allowed inside the borrowed physical capability.
             let mut lease = self
@@ -584,20 +596,34 @@ impl RuntimeHost {
                 .lock()
                 .expect("maintenance lease poisoned");
             if lease.is_none() {
-                *lease = Some(crate::runtime_db::RuntimeDbLock::try_lock(
+                match crate::runtime_db::RuntimeDbLock::try_lock(
                     self.config().runtime_db_maintenance_lock_path(),
-                )?);
+                ) {
+                    Ok(lock) => *lease = Some(lock),
+                    Err(error) => return finish_recovery_setup_error(recovery_span, error),
+                }
             }
-            let capability = ExclusiveStartupInputRecovery::for_pre_activation_host(
+            let capability = match ExclusiveStartupInputRecovery::for_pre_activation_host(
                 self.runtime_db(),
                 lease.as_ref().expect("startup lease installed"),
                 &self.config().runtime_db_maintenance_lock_path(),
                 &handoff,
-            )?;
-            let session = StartupEndedMemorySession::new(self.runtime_db(), &capability)?;
+            ) {
+                Ok(capability) => capability,
+                Err(error) => return finish_recovery_setup_error(recovery_span, error),
+            };
+            let session = match StartupEndedMemorySession::new(self.runtime_db(), &capability) {
+                Ok(session) => session,
+                Err(error) => return finish_recovery_setup_error(recovery_span, error),
+            };
+            #[cfg(test)]
+            if let Some(scope) = scope {
+                scope
+                    .observation()
+                    .notify_test_event("startup_recovery_tx", "session_ready");
+            }
 
-            let recovery_span = scope.map(|s| s.child("startup_recovery_tx"));
-            let recovery_result: Result<(usize, usize)> = (|| {
+            let recovery_result: Result<()> = (|| {
                 let cold_facts = self.startup_identity_facts(&reservations, false)?;
                 MutationReservation::begin_all(&mut reservations, ids::audit_event_id())?;
                 #[cfg(test)]
@@ -643,6 +669,13 @@ impl RuntimeHost {
                     + global.report.interrupted_execution_attempts
                     + global.report.orphaned_claim_turns;
                 let queue_entry_changes = global.report.queue_entries_changed;
+                if let Some(span) = recovery_span.as_ref() {
+                    let counters = span.counters();
+                    counters.record_write_transaction(span.elapsed_ms());
+                    counters.add_rows_decoded(recovered_rows as u64);
+                    counters.add_batches(queue_entry_changes as u64);
+                    counters.add_queue_entries_changed(queue_entry_changes as u64);
+                }
                 let report_result = self
                     .inner
                     .startup_recovery_report
@@ -656,20 +689,11 @@ impl RuntimeHost {
                 drop(global.input_deltas);
                 self.publish_startup_cold_phase(&mut reservations)?;
                 report_result?;
-                Ok((recovered_rows, queue_entry_changes))
+                Ok(())
             })();
             if let Some(span) = recovery_span {
-                match &recovery_result {
-                    Ok((recovered_rows, queue_entry_changes)) => {
-                        let counters = span.counters();
-                        counters.record_write_transaction(span.elapsed_ms());
-                        counters.add_rows_decoded(*recovered_rows as u64);
-                        counters.add_batches(*queue_entry_changes as u64);
-                        counters.add_queue_entries_changed(*queue_entry_changes as u64);
-                    }
-                    Err(_) => {
-                        span.counters().add_failed(1);
-                    }
+                if recovery_result.is_err() {
+                    span.counters().add_failed(1);
                 }
                 span.finish(&recovery_result);
             }
@@ -825,6 +849,14 @@ impl RuntimeHost {
     }
 
     fn publish_startup_cold_phase(&self, reservations: &mut [MutationReservation]) -> Result<()> {
+        #[cfg(test)]
+        if self
+            .inner
+            .startup_cold_publication_error
+            .swap(false, Ordering::SeqCst)
+        {
+            anyhow::bail!("injected startup cold publication failure");
+        }
         #[cfg(test)]
         if self
             .inner
@@ -3080,6 +3112,7 @@ mod tests {
         assert_eq!(select_lines.len(), 1, "{logs}");
         assert!(
             select_lines[0].contains("elapsed_ms=12")
+                && select_lines[0].contains("candidates=2")
                 && select_lines[0].contains("max_item_ms=9")
                 && select_lines[0].contains("skipped=0")
                 && select_lines[0].contains("failed=0"),
@@ -3097,6 +3130,7 @@ mod tests {
         assert_eq!(finish_lines.len(), 1, "{logs}");
         assert!(
             finish_lines[0].contains("elapsed_ms=38")
+                && finish_lines[0].contains("candidates=2")
                 && finish_lines[0].contains("max_item_ms=27")
                 && finish_lines[0].contains("settled=2")
                 && finish_lines[0].contains("checkpoints=2")
@@ -3182,7 +3216,9 @@ mod tests {
             let select_counters = find_startup_line(&logs, "startup_checkpoint_select", "counters")
                 .expect("select counters");
             assert!(
-                select_counters.contains("failed=1") && select_counters.contains("max_item_ms=4"),
+                select_counters.contains("candidates=2")
+                    && select_counters.contains("failed=1")
+                    && select_counters.contains("max_item_ms=4"),
                 "{select_counters}"
             );
             // First item settled cleanly before second item failed; failed item is never counted as settled.
@@ -3322,15 +3358,344 @@ mod tests {
             let finish_counters = find_startup_line(&logs, "startup_checkpoint_finish", "counters")
                 .expect("finish counters");
             assert!(
-                finish_counters.contains("settled=1")
+                finish_counters.contains("candidates=2")
+                    && finish_counters.contains("settled=1")
                     && finish_counters.contains("checkpoints=1")
                     && finish_counters.contains("failed=1")
                     && finish_counters.contains("max_item_ms=13"),
                 "{finish_counters}"
             );
+            let settlement_counters =
+                find_startup_line(&logs, "startup_checkpoint_settlement", "counters")
+                    .expect("settlement counters");
+            assert!(
+                settlement_counters.contains("candidates=2")
+                    && settlement_counters.contains("settled=1")
+                    && settlement_counters.contains("failed=1"),
+                "{settlement_counters}"
+            );
             assert!(
                 find_startup_line(&logs, "startup_checkpoint_final_read", "started").is_none(),
                 "final_read must stay unexecuted after finish failure:\n{logs}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn startup_recovery_tx_preserves_original_boundary_on_lock_session_failures_and_success(
+    ) -> Result<()> {
+        // Case 1: maintenance lock acquisition fails inside startup_recovery_tx ->
+        // startup_recovery_tx must record the error and elapsed setup time instead of disappearing.
+        {
+            let (_home, host) = host()?;
+            let held_lease = Arc::new(Mutex::new(None::<crate::runtime_db::RuntimeDbLock>));
+            let held_lease_l = held_lease.clone();
+            let host_for_listener = host.clone();
+            let clock = crate::startup::ManualStartupClock::new();
+            let listener_clock = clock.clone();
+            let obs = crate::startup::StartupObservation::with_id("startup-lock-fail".into())
+                .with_clock(clock)
+                .with_phase_listener(Arc::new(move |phase, state| match (phase, state) {
+                    ("startup_scope_selection", "finished") => {
+                        // Drop any lease cached during scope selection, then hold the lock file
+                        // externally so startup_recovery_tx hits maintenance lock contention.
+                        host_for_listener
+                            .inner
+                            .runtime_db_maintenance_lock
+                            .lock()
+                            .unwrap()
+                            .take();
+                        let lock = crate::runtime_db::RuntimeDbLock::try_lock(
+                            host_for_listener
+                                .config()
+                                .runtime_db_maintenance_lock_path(),
+                        )
+                        .expect("acquire external maintenance lock before startup_recovery_tx");
+                        *held_lease_l.lock().unwrap() = Some(lock);
+                    }
+                    ("startup_recovery_tx", "started") => {
+                        listener_clock.advance_ms(9);
+                    }
+                    _ => {}
+                }));
+
+            let buffer = Arc::new(Mutex::new(Vec::new()));
+            let writer_buf = buffer.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || CaptureLogWriter(writer_buf.clone()))
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let res = host
+                .durable_reconcile_for_fixture_with_observation(obs)
+                .await;
+            drop(_guard);
+            drop(held_lease);
+            let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+            assert!(res.is_err(), "held maintenance lease must fail recovery");
+
+            let recovery_finished = find_startup_line(&logs, "startup_recovery_tx", "finished")
+                .expect("startup_recovery_tx must be recorded when maintenance lock fails");
+            assert!(
+                recovery_finished.contains("outcome=\"error\"")
+                    && recovery_finished.contains("error_class=\"startup_recovery_tx\"")
+                    && recovery_finished.contains("elapsed_ms=9"),
+                "{recovery_finished}"
+            );
+            let durable_counters = find_startup_line(&logs, "durable_reconcile", "counters")
+                .expect("durable_reconcile counters");
+            assert!(
+                durable_counters.contains("elapsed_ms=9")
+                    && durable_counters.contains("attributed_ms=9")
+                    && durable_counters.contains("unattributed_ms=0")
+                    && durable_counters.contains("failed=1")
+                    && durable_counters.contains("queue_entries_changed=0"),
+                "{durable_counters}"
+            );
+        }
+
+        // Case 2: maintenance lease succeeds, then StartupEndedMemorySession::new fails ->
+        // startup_recovery_tx must record the error and elapsed setup time.
+        {
+            let (_home, host) = host()?;
+            let db_path = host.runtime_db().path().to_path_buf();
+            let moved_path = db_path.with_extension("sqlite.moved");
+            let move_db = db_path.clone();
+            let move_target = moved_path.clone();
+
+            let clock = crate::startup::ManualStartupClock::new();
+            let listener_clock = clock.clone();
+            let obs = crate::startup::StartupObservation::with_id("startup-session-fail".into())
+                .with_clock(clock)
+                .with_phase_listener(Arc::new(move |phase, state| match (phase, state) {
+                    ("startup_scope_selection", "finished") => {
+                        std::fs::rename(&move_db, &move_target)
+                            .expect("move runtime db aside before session setup");
+                    }
+                    ("startup_recovery_tx", "started") => {
+                        listener_clock.advance_ms(11);
+                    }
+                    _ => {}
+                }));
+
+            let buffer = Arc::new(Mutex::new(Vec::new()));
+            let writer_buf = buffer.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || CaptureLogWriter(writer_buf.clone()))
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let res = host
+                .durable_reconcile_for_fixture_with_observation(obs)
+                .await;
+            drop(_guard);
+            let _ = std::fs::rename(&moved_path, &db_path);
+            let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+            assert!(res.is_err(), "missing db path must fail session setup");
+
+            let recovery_finished = find_startup_line(&logs, "startup_recovery_tx", "finished")
+                .expect("startup_recovery_tx must be recorded when session setup fails");
+            assert!(
+                recovery_finished.contains("outcome=\"error\"")
+                    && recovery_finished.contains("error_class=\"startup_recovery_tx\"")
+                    && recovery_finished.contains("elapsed_ms=11"),
+                "{recovery_finished}"
+            );
+            let durable_counters = find_startup_line(&logs, "durable_reconcile", "counters")
+                .expect("durable_reconcile counters");
+            assert!(
+                durable_counters.contains("elapsed_ms=11")
+                    && durable_counters.contains("attributed_ms=11")
+                    && durable_counters.contains("unattributed_ms=0")
+                    && durable_counters.contains("failed=1")
+                    && durable_counters.contains("queue_entries_changed=0"),
+                "{durable_counters}"
+            );
+        }
+
+        // Case 3: success path includes lease + session setup inside startup_recovery_tx rather
+        // than leaking that time into durable_reconcile.unattributed_ms.
+        {
+            let (_home, host) = host()?;
+            let _binding = seed_started_dispatch(&host)?;
+            let clock = crate::startup::ManualStartupClock::new();
+            let listener_clock = clock.clone();
+            let events = Arc::new(Mutex::new(Vec::<(&'static str, &'static str)>::new()));
+            let listener_events = events.clone();
+            let obs = crate::startup::StartupObservation::with_id("startup-boundary-ok".into())
+                .with_clock(clock)
+                .with_phase_listener(Arc::new(move |phase, state| {
+                    listener_events.lock().unwrap().push((phase, state));
+                    match (phase, state) {
+                        ("startup_recovery_tx", "started") => listener_clock.advance_ms(4),
+                        ("startup_recovery_tx", "session_ready") => listener_clock.advance_ms(6),
+                        _ => {}
+                    }
+                }));
+
+            let buffer = Arc::new(Mutex::new(Vec::new()));
+            let writer_buf = buffer.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || CaptureLogWriter(writer_buf.clone()))
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let (_report, summary) = host
+                .durable_reconcile_for_fixture_with_observation(obs)
+                .await?;
+            drop(_guard);
+            let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+
+            let recorded = events.lock().unwrap().clone();
+            let started_pos = recorded
+                .iter()
+                .position(|e| *e == ("startup_recovery_tx", "started"))
+                .expect("startup_recovery_tx started");
+            let session_pos = recorded
+                .iter()
+                .position(|e| *e == ("startup_recovery_tx", "session_ready"))
+                .expect("session_ready");
+            assert!(
+                started_pos < session_pos,
+                "startup_recovery_tx must start before session setup completes: {recorded:?}"
+            );
+            let recovery_finished = find_startup_line(&logs, "startup_recovery_tx", "finished")
+                .expect("startup_recovery_tx finished");
+            assert!(
+                recovery_finished.contains("outcome=\"ok\"")
+                    && recovery_finished.contains("elapsed_ms=10"),
+                "{recovery_finished}"
+            );
+            assert_eq!(summary.elapsed_ms, 10);
+            assert_eq!(summary.attributed_ms, 10);
+            assert_eq!(summary.counters.max_write_tx_ms, 10);
+            let durable_counters = find_startup_line(&logs, "durable_reconcile", "counters")
+                .expect("durable_reconcile counters");
+            assert!(
+                durable_counters.contains("elapsed_ms=10")
+                    && durable_counters.contains("attributed_ms=10")
+                    && durable_counters.contains("unattributed_ms=0"),
+                "{durable_counters}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn startup_recovery_tx_retains_committed_queue_changes_on_post_commit_failure_without_double_counting(
+    ) -> Result<()> {
+        // Case 1: SQL recovery commits 2 queue changes, then cold publication fails.
+        {
+            let (_home, host) = host()?;
+            let default_agent = host.config().default_agent_id.clone();
+            let _first = seed_started_dispatch_for_agent(&host, &default_agent, "pub-fail-one")?;
+            let _second =
+                seed_started_dispatch_for_agent(&host, "pub-fail-peer-02", "pub-fail-two")?;
+            host.inner
+                .startup_cold_publication_error
+                .store(true, Ordering::SeqCst);
+
+            let clock = crate::startup::ManualStartupClock::new();
+            let listener_clock = clock.clone();
+            let obs = crate::startup::StartupObservation::with_id("startup-pub-fail".into())
+                .with_clock(clock)
+                .with_phase_listener(Arc::new(move |phase, state| {
+                    if phase == "startup_recovery_tx" && state == "started" {
+                        listener_clock.advance_ms(7);
+                    }
+                }));
+
+            let buffer = Arc::new(Mutex::new(Vec::new()));
+            let writer_buf = buffer.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || CaptureLogWriter(writer_buf.clone()))
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let res = host
+                .durable_reconcile_for_fixture_with_observation(obs)
+                .await;
+            drop(_guard);
+            let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+            assert!(res.is_err(), "injected cold publication error must fail");
+
+            let recovery_finished = find_startup_line(&logs, "startup_recovery_tx", "finished")
+                .expect("startup_recovery_tx finished");
+            assert!(
+                recovery_finished.contains("outcome=\"error\"")
+                    && recovery_finished.contains("error_class=\"startup_recovery_tx\"")
+                    && recovery_finished.contains("elapsed_ms=7"),
+                "{recovery_finished}"
+            );
+            let durable_finished = find_startup_line(&logs, "durable_reconcile", "finished")
+                .expect("durable_reconcile finished");
+            assert!(
+                durable_finished.contains("outcome=\"error\""),
+                "{durable_finished}"
+            );
+            let durable_counters = find_startup_line(&logs, "durable_reconcile", "counters")
+                .expect("durable_reconcile counters");
+            assert!(
+                durable_counters.contains("queue_entries_changed=2")
+                    && durable_counters.contains("batches=2")
+                    && durable_counters.contains("write_tx_count=1")
+                    && durable_counters.contains("failed=1"),
+                "post-commit publication failure must preserve committed queue changes once and record failed=1:\n{durable_counters}"
+            );
+            assert!(
+                find_startup_line(&logs, "startup_checkpoint_settlement", "started").is_none(),
+                "settlement must stay unexecuted after startup_recovery_tx failure:\n{logs}"
+            );
+        }
+
+        // Case 2: SQL recovery commits 1 queue change, then report merge overflows and fails.
+        {
+            let (_home, host) = host()?;
+            let _binding = seed_started_dispatch(&host)?;
+            host.inner
+                .startup_recovery_report
+                .lock()
+                .expect("startup recovery report poisoned")
+                .report
+                .interrupted_turns = usize::MAX;
+
+            let obs = crate::startup::StartupObservation::with_id("startup-merge-fail".into())
+                .with_clock(crate::startup::ManualStartupClock::new());
+            let buffer = Arc::new(Mutex::new(Vec::new()));
+            let writer_buf = buffer.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || CaptureLogWriter(writer_buf.clone()))
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let res = host
+                .durable_reconcile_for_fixture_with_observation(obs)
+                .await;
+            drop(_guard);
+            let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+            assert!(res.is_err(), "report merge overflow must fail");
+
+            let recovery_finished = find_startup_line(&logs, "startup_recovery_tx", "finished")
+                .expect("startup_recovery_tx finished");
+            assert!(
+                recovery_finished.contains("outcome=\"error\"")
+                    && recovery_finished.contains("error_class=\"startup_recovery_tx\""),
+                "{recovery_finished}"
+            );
+            let durable_counters = find_startup_line(&logs, "durable_reconcile", "counters")
+                .expect("durable_reconcile counters");
+            assert!(
+                durable_counters.contains("queue_entries_changed=1")
+                    && durable_counters.contains("batches=1")
+                    && durable_counters.contains("write_tx_count=1")
+                    && durable_counters.contains("failed=1"),
+                "report merge failure must still retain committed queue changes once:\n{durable_counters}"
             );
         }
         Ok(())
