@@ -2777,8 +2777,8 @@ async fn startup_regression_small_matrix_preserves_counts_and_second_boot_idempo
         );
 
         let expected_done_checkpoints = active_agents.len() * history_per_active + interrupted_count;
-        let snapshot_counts = || {
-            let conn = host.runtime_db().connection().unwrap();
+        let snapshot_counts = |target_host: &RuntimeHost| {
+            let conn = target_host.runtime_db().connection().unwrap();
             let q = |sql: &str| -> usize { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
             let mut stmt = conn
                 .prepare("SELECT message_id, status FROM queue_entries ORDER BY message_id")
@@ -2810,7 +2810,7 @@ async fn startup_regression_small_matrix_preserves_counts_and_second_boot_idempo
             active_waits,
             events_after_first,
             queue_statuses_after_first,
-        ) = snapshot_counts();
+        ) = snapshot_counts(&host);
         assert_eq!(unfinished_after, 0, "{case_name}: unfinished checkpoints left");
         assert_eq!(done_after, expected_done_checkpoints, "{case_name}: done checkpoints");
         assert_eq!(dequeued_queue, 0, "{case_name}: dequeued queue left");
@@ -2835,11 +2835,13 @@ async fn startup_regression_small_matrix_preserves_counts_and_second_boot_idempo
             );
         }
 
-        // Second reconciliation on the settled state must be strictly idempotent.
+        // Second boot: restart into a fresh RuntimeHost (reopening SQLite and rebuilding
+        // process-local recovery state) and prove reconciliation is strictly idempotent.
+        let host = restart_fixture_host(host).await;
         let (second_report, _second_summary) = host
             .durable_reconcile_for_fixture_observed()
             .await
-            .expect("second durable reconcile");
+            .expect("second boot durable reconcile");
         assert_eq!(second_report.interrupted_turns, 0, "{case_name}: 2nd boot interrupted_turns");
         assert_eq!(
             second_report.queue_entries_changed, 0,
@@ -2857,7 +2859,15 @@ async fn startup_regression_small_matrix_preserves_counts_and_second_boot_idempo
             second_report.recovered_execution_agent_ids.is_empty(),
             "{case_name}: 2nd boot recovered_execution_agent_ids"
         );
-        let after_second = snapshot_counts();
+        let after_second = snapshot_counts(&host);
+        assert_eq!(
+            after_second.0, 0,
+            "{case_name}: 2nd boot must leave zero unfinished checkpoints"
+        );
+        assert_eq!(
+            after_second.1, done_after,
+            "{case_name}: 2nd boot must preserve done checkpoint count"
+        );
         assert_eq!(
             after_second.7, events_after_first,
             "{case_name}: 2nd boot must not emit duplicate recovery events"

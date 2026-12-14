@@ -505,7 +505,6 @@ def _wait_post_ready_settle_http(
                 if (
                     status == "awake_running"
                     or pending > 0
-                    or agent_state.get("current_turn_id") is not None
                     or agent_state.get("current_run_id") is not None
                 ):
                     all_idle = False
@@ -520,19 +519,29 @@ def _wait_post_ready_settle_http(
         else:
             stable_idle_polls = 0
         time.sleep(0.1)
+    completed_replays = provider.responses_completed if provider is not None else None
+    raise TimeoutError(
+        f"post-ready settlement did not finish within {timeout_secs}s "
+        f"(completed_replays={completed_replays}, expected_replays={expected_replays})"
+    )
 
 
 def verify_round_state(
     parsed_logs: Dict[str, Any],
     db_counts: Dict[str, int],
     cell: Dict[str, Any],
+    fixture_row_counts: Optional[Dict[str, int]] = None,
 ) -> Tuple[bool, List[str], bool]:
     """Verify recovery counts and persisted state; returns (ok, failures, has_isolated_agents)."""
     failures: List[str] = []
     expected_active = int(cell["active_agents"])
     expected_deleted = int(cell["deleted_identities"])
     expected_interrupted = int(cell["interrupted_turns"])
-    expected_done_min = expected_active + int(cell["extra_history_turns"]) + expected_interrupted
+    if isinstance(fixture_row_counts, dict) and "dispatch_memory_checkpoints_done" in fixture_row_counts:
+        fixture_done = int(fixture_row_counts["dispatch_memory_checkpoints_done"])
+        expected_done_min = fixture_done + expected_interrupted
+    else:
+        expected_done_min = expected_active + int(cell["extra_history_turns"]) + expected_interrupted
 
     reconcile = parsed_logs.get("reconciliation_summary")
     if not isinstance(reconcile, dict):
@@ -605,6 +614,27 @@ def verify_round_state(
         failures.append(f"db active waits={db_counts['wait_conditions_active']} != {expected_active}")
     if db_counts["queue_entries_dequeued"] != 0:
         failures.append(f"db dequeued queue entries={db_counts['queue_entries_dequeued']} != 0")
+    if db_counts["queue_entries_queued"] != 0:
+        failures.append(f"db queued queue entries={db_counts['queue_entries_queued']} != 0")
+    if db_counts["queue_entries_interrupted"] != 0:
+        failures.append(f"db interrupted queue entries={db_counts['queue_entries_interrupted']} != 0")
+    if db_counts["turn_records_open"] != 0:
+        failures.append(f"db open turns={db_counts['turn_records_open']} != 0")
+    if expected_interrupted > 0 and db_counts["events_recovery"] < expected_interrupted:
+        failures.append(
+            f"db recovery audit events={db_counts['events_recovery']} < {expected_interrupted}"
+        )
+    if isinstance(fixture_row_counts, dict):
+        if db_counts["turn_records_total"] < int(fixture_row_counts["turn_records_total"]):
+            failures.append(
+                f"db turn_records_total={db_counts['turn_records_total']} < fixture "
+                f"{fixture_row_counts['turn_records_total']}"
+            )
+        if db_counts["messages_total"] < int(fixture_row_counts["messages_total"]):
+            failures.append(
+                f"db messages_total={db_counts['messages_total']} < fixture "
+                f"{fixture_row_counts['messages_total']}"
+            )
 
     return (len(failures) == 0, failures, has_isolated)
 
@@ -630,6 +660,7 @@ def execute_single_boot(
         port = fx.free_loopback_port()
         listen_addr = f"127.0.0.1:{port}"
         base_url = f"http://{listen_addr}"
+        spawn_ns = time.monotonic_ns()
         proc = fx.spawn_isolated_serve(
             binary=binary,
             home=run_home,
@@ -639,7 +670,9 @@ def execute_single_boot(
             stderr_path=stderr_path,
             tracker=tracker,
         )
-        timing = fx.wait_until_healthy_ready(proc, base_url, timeout_secs=timeout_secs)
+        timing = fx.wait_until_healthy_ready(
+            proc, base_url, timeout_secs=timeout_secs, start_ns=spawn_ns
+        )
         peak_rss_kib = read_peak_rss_kib(proc.pid)
 
         db_path = run_home / "state" / "runtime.sqlite"
@@ -1231,7 +1264,10 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[Dict[str, Any], bool]:
 
                         if result["status"] == "ok":
                             ok, failures, has_isolated = verify_round_state(
-                                result["phases"], result["db_counts"], cell
+                                result["phases"],
+                                result["db_counts"],
+                                cell,
+                                fixture_row_counts=fixture_manifest["validation"]["row_counts"],
                             )
                             result["verification_ok"] = ok
                             result["verification_failures"] = failures

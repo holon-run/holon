@@ -399,5 +399,274 @@ class CanonicalDigestTests(unittest.TestCase):
         self.assertEqual(len(fx.canonical_command_digest(a)), 64)
 
 
+class IsolationAndContractHardeningTests(unittest.TestCase):
+    def _pid_alive(self, pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    def test_http_json_ignores_env_proxy_and_enforces_loopback(self) -> None:
+        provider = fx.MockOpenAIProvider()
+        old_http = os.environ.get("HTTP_PROXY")
+        old_lower = os.environ.get("http_proxy")
+        try:
+            # Point environment proxy to a guaranteed-dead port; loopback requests must bypass it.
+            dead_port = fx.free_loopback_port()
+            os.environ["HTTP_PROXY"] = f"http://127.0.0.1:{dead_port}"
+            os.environ["http_proxy"] = f"http://127.0.0.1:{dead_port}"
+            st, body = fx.http_json(provider.base_url, "GET", "/models", bearer=False, timeout=3.0)
+            self.assertEqual(st, 200)
+            self.assertEqual(body["object"], "list")
+            with self.assertRaises(ValueError):
+                fx.http_json("http://example.com", "GET", "/health", bearer=False)
+        finally:
+            if old_http is None:
+                os.environ.pop("HTTP_PROXY", None)
+            else:
+                os.environ["HTTP_PROXY"] = old_http
+            if old_lower is None:
+                os.environ.pop("http_proxy", None)
+            else:
+                os.environ["http_proxy"] = old_lower
+            provider.close()
+
+    def test_generate_fixture_refuses_existing_output_directory(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="holon-bench-existing-") as tmp:
+            existing = Path(tmp) / "workspace"
+            existing.mkdir()
+            sentinel = existing / "keep.txt"
+            sentinel.write_text("do not delete", encoding="utf-8")
+            tracker = fx.ProcessTracker()
+            with self.assertRaises(FileExistsError):
+                fx.generate_fixture(
+                    binary=Path("/nonexistent/holon"),
+                    output_dir=existing,
+                    active_agents=1,
+                    deleted_identities=0,
+                    interrupted_turns=0,
+                    extra_history_turns=0,
+                    seed=1,
+                    tracker=tracker,
+                )
+            self.assertTrue(sentinel.exists())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "do not delete")
+
+    def test_terminate_proc_escalates_for_surviving_pgroup_child_after_leader_exits(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="holon-bench-pgroup-") as tmp:
+            pid_file = Path(tmp) / "child.pid"
+            # Leader spawns a child that ignores SIGTERM and immediately exits itself.
+            leader_code = textwrap.dedent(
+                f"""\
+                import os, signal, subprocess, sys
+                child_code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)"
+                child = subprocess.Popen([sys.executable, "-c", child_code])
+                with open({str(pid_file)!r}, "w") as f:
+                    f.write(str(child.pid))
+                """
+            )
+            tracker = fx.ProcessTracker()
+            proc = subprocess.Popen(
+                [sys.executable, "-c", leader_code],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            tracker.register_proc(proc)
+            deadline = time.monotonic() + 5.0
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(pid_file.exists())
+            child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            proc.wait(timeout=5.0)
+            self.assertTrue(self._pid_alive(child_pid), "child should survive leader exit before cleanup")
+
+            tracker.terminate_proc(proc, grace_secs=0.3, force_kill=False)
+            tracker.unregister_proc(proc)
+            time.sleep(0.1)
+            self.assertFalse(
+                self._pid_alive(child_pid),
+                "child ignoring SIGTERM must be killed by PGID escalation even after leader exited",
+            )
+
+    def test_wait_until_healthy_ready_uses_prespawn_start_ns(self) -> None:
+        import http.server
+
+        class _ReadyHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                body = json.dumps({"ok": True, "healthy": True, "startup": {"phase": "ready"}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = fx._ThreadingHTTPServer(("127.0.0.1", 0), _ReadyHandler)
+        import threading
+
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+        try:
+            prespawn_ns = time.monotonic_ns() - 500_000_000  # 500ms earlier
+            res = fx.wait_until_healthy_ready(
+                proc, f"http://127.0.0.1:{server.server_address[1]}", timeout_secs=5.0, start_ns=prespawn_ns
+            )
+            self.assertGreaterEqual(res["first_probeable_ms"], 450.0)
+            self.assertGreaterEqual(res["healthy_ready_ms"], 450.0)
+        finally:
+            proc.kill()
+            proc.wait()
+            server.shutdown()
+            server.server_close()
+
+    def test_populate_history_updates_done_checkpoint_payload_and_message_sequence(self) -> None:
+        import sqlite3
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE agent_identities (agent_id TEXT PRIMARY KEY, status TEXT, payload_json TEXT);
+                CREATE TABLE messages (
+                    evidence_id TEXT PRIMARY KEY, agent_id TEXT, turn_id TEXT, message_id TEXT,
+                    message_seq INTEGER, task_id TEXT, work_item_id TEXT, created_at TEXT,
+                    kind TEXT, content_ref TEXT, content_hash TEXT, preview TEXT, payload_json TEXT,
+                    identity_incarnation INTEGER, input_evidence_revision INTEGER, input_evidence_birth_seq INTEGER
+                );
+                CREATE TABLE turn_records (
+                    turn_id TEXT PRIMARY KEY, turn_index INTEGER, agent_id TEXT, run_id TEXT,
+                    current_work_item_id TEXT, trigger_message_id TEXT, terminal_kind TEXT,
+                    created_at TEXT, completed_at TEXT, payload_json TEXT, owner_kind TEXT,
+                    owner_id TEXT, replay_source_turn_id TEXT, content_deleted_at TEXT,
+                    identity_incarnation INTEGER, input_evidence_revision INTEGER, input_evidence_birth_seq INTEGER
+                );
+                CREATE TABLE dispatch_memory_checkpoints (
+                    agent_id TEXT, identity_incarnation INTEGER, turn_id TEXT, source_message_id TEXT,
+                    turn_index INTEGER, state TEXT, seed_digest TEXT, record_digest TEXT, payload_json TEXT
+                );
+                CREATE TABLE runtime_sequences (
+                    domain TEXT, scope_key TEXT, last_value INTEGER, PRIMARY KEY (domain, scope_key)
+                );
+                """
+            )
+            conn.execute(
+                "INSERT INTO agent_identities VALUES ('main', 'active', '{\"agent_id\":\"main\",\"incarnation\":2}')"
+            )
+            conn.execute(
+                "INSERT INTO messages VALUES ('m1', 'main', 't1', 'm1', 1, NULL, NULL, '2026-12-14T00:00:00Z', "
+                "'webhook_event', NULL, 'sha256:0', '{}', '{\"id\":\"m1\",\"kind\":\"webhook_event\"}', 2, 1, 1)"
+            )
+            conn.execute(
+                "INSERT INTO turn_records VALUES ('t1', 1, 'main', 'r1', NULL, 'm1', 'completed', "
+                "'2026-12-14T00:00:00Z', '2026-12-14T00:00:01Z', "
+                "'{\"turn_id\":\"t1\",\"agent_id\":\"main\",\"turn_index\":1,\"terminal\":{\"kind\":\"completed\"}}', "
+                "'agent_lifecycle', 'main', NULL, NULL, 2, 1, 2)"
+            )
+            tpl_seed = fx.canonical_command_digest(["seed", "main", 2, "t1", "m1", 1])
+            tpl_done = {
+                "state": "done",
+                "completed": {
+                    "key": {"agent_id": "main", "identity_incarnation": 2, "actual_dispatch_turn_id": "t1"},
+                    "invocation": {"message_id": "m1", "turn_index": 1},
+                    "seed_digest": tpl_seed,
+                    "receipt_digest": fx.canonical_command_digest(["rcpt", "t1"]),
+                    "committed_at": "2026-12-14T00:00:01Z",
+                },
+            }
+            conn.execute(
+                "INSERT INTO dispatch_memory_checkpoints VALUES (?, ?, ?, ?, ?, 'done', ?, ?, ?)",
+                ("main", 2, "t1", "m1", 1, tpl_seed, fx.canonical_command_digest(tpl_done), json.dumps(tpl_done)),
+            )
+            conn.execute("INSERT INTO runtime_sequences VALUES ('message', 'agent:main', 1)")
+
+            fx._populate_completed_history_sql(conn, ["main"], extra_history_turns=3, seed=5317)
+
+            # Verify every synthetic Done checkpoint row matches columns and canonical record_digest.
+            rows = conn.execute(
+                "SELECT agent_id, identity_incarnation, turn_id, source_message_id, turn_index, "
+                "       seed_digest, record_digest, payload_json "
+                "FROM dispatch_memory_checkpoints WHERE turn_id != 't1'"
+            ).fetchall()
+            self.assertEqual(len(rows), 3)
+            for agent_id, inc, turn_id, msg_id, turn_idx, seed_d, rec_d, payload_s in rows:
+                payload = json.loads(payload_s)
+                comp = payload["completed"]
+                self.assertEqual(comp["key"], {"agent_id": agent_id, "identity_incarnation": inc, "actual_dispatch_turn_id": turn_id})
+                self.assertEqual(comp["invocation"], {"message_id": msg_id, "turn_index": turn_idx})
+                self.assertEqual(comp["seed_digest"], seed_d)
+                self.assertEqual(fx.canonical_command_digest(payload), rec_d)
+
+            # Verify runtime_sequences advanced under the real 'message' domain.
+            seq_val = conn.execute(
+                "SELECT last_value FROM runtime_sequences WHERE domain = 'message' AND scope_key = 'agent:main'"
+            ).fetchone()[0]
+            self.assertEqual(seq_val, 4)
+        finally:
+            conn.close()
+
+    def test_post_ready_settle_raises_timeout_and_verify_uses_fixture_checkpoint_floor(self) -> None:
+        provider = fx.MockOpenAIProvider()
+        try:
+            with self.assertRaises(TimeoutError):
+                run._wait_post_ready_settle_http(
+                    provider.base_url,
+                    active_agents=1,
+                    expected_replays=1,
+                    provider=provider,
+                    timeout_secs=0.25,
+                )
+        finally:
+            provider.close()
+
+        cell = {"active_agents": 25, "deleted_identities": 0, "interrupted_turns": 0, "extra_history_turns": 0}
+        parsed = {
+            "reconciliation_summary": {
+                "interrupted_turns": 0,
+                "invariant_violations": 0,
+                "stale_waits_cancelled": 0,
+                "queue_entries_changed": 0,
+            },
+            "agent_recovery_summary": {
+                "outcome": "ok",
+                "candidates": 25,
+                "completed": 25,
+                "failed": 0,
+                "quarantined": 0,
+            },
+        }
+        fixture_counts = {
+            "dispatch_memory_checkpoints_done": 100,
+            "turn_records_total": 100,
+            "messages_total": 100,
+        }
+        damaged_db = {
+            "agent_identities_active": 25,
+            "agent_identities_deleted": 0,
+            "agent_identity_reservations_retired": 0,
+            "agent_deletion_jobs_completed": 0,
+            "dispatch_memory_checkpoints_unfinished": 0,
+            "dispatch_memory_checkpoints_done": 50,  # lost 50 historical checkpoints!
+            "timers_active": 25,
+            "work_items_open": 25,
+            "wait_conditions_active": 25,
+            "queue_entries_dequeued": 0,
+            "queue_entries_queued": 0,
+            "queue_entries_interrupted": 0,
+            "turn_records_open": 0,
+            "turn_records_total": 100,
+            "messages_total": 100,
+            "events_recovery": 0,
+        }
+        ok, failures, _ = run.verify_round_state(parsed, damaged_db, cell, fixture_row_counts=fixture_counts)
+        self.assertFalse(ok)
+        self.assertTrue(any("done checkpoints=50 < 100" in msg for msg in failures), failures)
+
+
 if __name__ == "__main__":
     unittest.main()

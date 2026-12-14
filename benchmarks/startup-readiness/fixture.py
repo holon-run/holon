@@ -36,12 +36,26 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 BENCH_TOKEN = "startup-bench-isolated-token-not-operator"
 DEFAULT_AGENT = "main"
 BASE_EPOCH = datetime(2026, 12, 14, 0, 0, 0, tzinfo=timezone.utc)
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+STARTUP_RECOVERY_EVENT_KINDS = (
+    "startup_interrupted_turn_recovered",
+    "startup_external_side_effect_indeterminate",
+    "startup_interrupted_execution_attempt_recovered",
+    "startup_interrupted_attempt_finalized",
+    "work_item_source_revision_reconciled",
+    "operator_aborted_input_settled",
+    "orphaned_queue_claim_recovered",
+    "startup_historical_admission_settled",
+    "startup_recovery_completed",
+)
 
 
 def canonical_command_digest(value: Any) -> str:
@@ -70,7 +84,7 @@ class ProcessTracker:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._procs: Set[subprocess.Popen[Any]] = set()
+        self._procs: Dict[subprocess.Popen[Any], int] = {}
         self._temp_dirs: List[Path] = []
         self._installed = False
 
@@ -93,12 +107,16 @@ class ProcessTracker:
                 pass
 
     def register_proc(self, proc: subprocess.Popen[Any]) -> None:
+        try:
+            pgid = os.getpgid(proc.pid)
+        except ProcessLookupError:
+            pgid = proc.pid
         with self._lock:
-            self._procs.add(proc)
+            self._procs[proc] = pgid
 
     def unregister_proc(self, proc: subprocess.Popen[Any]) -> None:
         with self._lock:
-            self._procs.discard(proc)
+            self._procs.pop(proc, None)
 
     def register_temp_dir(self, path: Path) -> None:
         with self._lock:
@@ -109,27 +127,52 @@ class ProcessTracker:
             self._temp_dirs = [p for p in self._temp_dirs if p != path]
 
     @staticmethod
-    def terminate_proc(proc: subprocess.Popen[Any], grace_secs: float = 5.0, force_kill: bool = False) -> None:
-        if proc.poll() is not None:
-            return
+    def _pgid_alive(pgid: int) -> bool:
         try:
-            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, 0)
+            return True
         except ProcessLookupError:
-            return
+            return False
+        except PermissionError:
+            return True
+
+    def terminate_proc(
+        self,
+        proc: subprocess.Popen[Any],
+        grace_secs: float = 5.0,
+        force_kill: bool = False,
+        pgid: Optional[int] = None,
+    ) -> None:
+        if pgid is None:
+            with self._lock:
+                pgid = self._procs.get(proc)
+        if pgid is None:
+            try:
+                pgid = os.getpgid(proc.pid)
+            except ProcessLookupError:
+                pgid = proc.pid
+
         sig = signal.SIGKILL if force_kill else signal.SIGTERM
         try:
             os.killpg(pgid, sig)
         except ProcessLookupError:
-            return
+            pass
+
         deadline = time.monotonic() + (1.0 if force_kill else grace_secs)
         while time.monotonic() < deadline:
-            if proc.poll() is not None:
+            leader_done = proc.poll() is not None
+            if leader_done and not self._pgid_alive(pgid):
                 return
             time.sleep(0.05)
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+
+        if self._pgid_alive(pgid) or proc.poll() is None:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            kill_deadline = time.monotonic() + 5.0
+            while time.monotonic() < kill_deadline and self._pgid_alive(pgid):
+                time.sleep(0.05)
         try:
             proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:
@@ -137,12 +180,12 @@ class ProcessTracker:
 
     def cleanup_all(self) -> None:
         with self._lock:
-            procs = list(self._procs)
+            procs = list(self._procs.items())
             temp_dirs = list(self._temp_dirs)
             self._procs.clear()
             self._temp_dirs.clear()
-        for proc in procs:
-            self.terminate_proc(proc, grace_secs=2.0, force_kill=False)
+        for proc, pgid in procs:
+            self.terminate_proc(proc, grace_secs=2.0, force_kill=False, pgid=pgid)
         for path in reversed(temp_dirs):
             shutil.rmtree(path, ignore_errors=True)
 
@@ -425,6 +468,9 @@ def http_json(
     bearer: bool = True,
     timeout: float = 10.0,
 ) -> Tuple[int, Any]:
+    parsed_url = urllib.parse.urlparse(base_url)
+    if parsed_url.scheme != "http" or parsed_url.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        raise ValueError(f"fixture HTTP requests must target loopback only, got: {base_url!r}")
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Accept": "application/json"}
     if data is not None:
@@ -433,7 +479,7 @@ def http_json(
         headers["Authorization"] = f"Bearer {BENCH_TOKEN}"
     req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return resp.status, json.loads(raw) if raw else None
     except urllib.error.HTTPError as err:
@@ -461,8 +507,9 @@ def wait_until_healthy_ready(
     base_url: str,
     timeout_secs: float,
     poll_interval: float = 0.02,
+    start_ns: Optional[int] = None,
 ) -> Dict[str, Any]:
-    start_ns = time.monotonic_ns()
+    origin_ns = time.monotonic_ns() if start_ns is None else start_ns
     deadline = time.monotonic() + timeout_secs
     first_probe: Optional[Dict[str, Any]] = None
     reconciling_observations = 0
@@ -472,7 +519,7 @@ def wait_until_healthy_ready(
             raise RuntimeError(f"holon serve exited early with code {proc.returncode}")
         try:
             status, body = http_json(base_url, "GET", "/health", bearer=False, timeout=2.0)
-            elapsed_ms = (time.monotonic_ns() - start_ns) / 1_000_000.0
+            elapsed_ms = (time.monotonic_ns() - origin_ns) / 1_000_000.0
             if first_probe is None:
                 phase = body.get("startup", {}).get("phase") if isinstance(body, dict) else None
                 healthy = body.get("healthy") if isinstance(body, dict) else None
@@ -574,9 +621,13 @@ def inspect_db_counts(db_path: Path) -> Dict[str, int]:
                 "SELECT COUNT(*) FROM execution_protocol_attempts WHERE lifecycle_state = 'open'"
             ),
             "events_total": q("SELECT COUNT(*) FROM audit_events"),
-            "events_recovery": q(
-                "SELECT COUNT(*) FROM audit_events WHERE kind IN "
-                "('orphaned_queue_claim_recovered', 'turn_interrupted', 'startup_recovery_completed')"
+            "events_recovery": int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM audit_events WHERE kind IN ("
+                    + ",".join("?" for _ in STARTUP_RECOVERY_EVENT_KINDS)
+                    + ")",
+                    STARTUP_RECOVERY_EVENT_KINDS,
+                ).fetchone()[0]
             ),
             "db_size_bytes": db_path.stat().st_size,
         }
@@ -682,6 +733,45 @@ def validate_fixture_contract(
             q("SELECT COUNT(*) FROM dispatch_memory_checkpoints WHERE state = 'done'")
             >= expected_done_checkpoints_min
         )
+        done_rows_valid = True
+        for (
+            c_agent,
+            c_inc,
+            c_turn,
+            c_msg,
+            c_turn_idx,
+            c_seed_digest,
+            c_record_digest,
+            c_payload_json,
+        ) in conn.execute(
+            "SELECT agent_id, identity_incarnation, turn_id, source_message_id, turn_index, "
+            "       seed_digest, record_digest, payload_json "
+            "FROM dispatch_memory_checkpoints WHERE state = 'done'"
+        ).fetchall():
+            try:
+                parsed_ckpt = json.loads(c_payload_json)
+            except json.JSONDecodeError:
+                done_rows_valid = False
+                break
+            comp = parsed_ckpt.get("completed") if isinstance(parsed_ckpt, dict) else None
+            key = comp.get("key") if isinstance(comp, dict) else None
+            inv = comp.get("invocation") if isinstance(comp, dict) else None
+            if not (
+                isinstance(parsed_ckpt, dict)
+                and parsed_ckpt.get("state") == "done"
+                and isinstance(key, dict)
+                and isinstance(inv, dict)
+                and key.get("agent_id") == c_agent
+                and key.get("identity_incarnation") == c_inc
+                and key.get("actual_dispatch_turn_id") == c_turn
+                and inv.get("message_id") == c_msg
+                and inv.get("turn_index") == c_turn_idx
+                and comp.get("seed_digest") == c_seed_digest
+                and canonical_command_digest(parsed_ckpt) == c_record_digest
+            ):
+                done_rows_valid = False
+                break
+        checks["done_checkpoints_payload_consistent"] = done_rows_valid
         checks["active_timers_match"] = (
             q("SELECT COUNT(*) FROM timers WHERE status = 'active'") == expected_active
         )
@@ -1043,14 +1133,26 @@ def _populate_completed_history_sql(
         seed_digest = canonical_command_digest(
             ["synthetic_done_history_seed/v1", agent_id, incarnation, turn_id, source_msg_id, turn_index]
         )
-        # Keep the exact Done schema written by the runtime, updating timestamps/digests cleanly.
-        if isinstance(c_payload, dict):
-            completed_obj = c_payload.get("completed")
-            if isinstance(completed_obj, dict):
-                completed_obj["committed_at"] = ts
-                completed_obj["receipt_digest"] = canonical_command_digest(
-                    ["synthetic_done_receipt/v1", agent_id, turn_id, source_msg_id]
-                )
+        # Keep the exact Done schema written by the runtime, rewriting nested key,
+        # invocation, seed_digest, receipt_digest, and committed_at so columns and
+        # payload agree under load_dispatch_memory_in.
+        if not (isinstance(c_payload, dict) and isinstance(c_payload.get("completed"), dict)):
+            raise RuntimeError("template done checkpoint payload missing 'completed' object")
+        completed_obj = c_payload["completed"]
+        completed_obj["key"] = {
+            "agent_id": agent_id,
+            "identity_incarnation": incarnation,
+            "actual_dispatch_turn_id": turn_id,
+        }
+        completed_obj["invocation"] = {
+            "message_id": source_msg_id,
+            "turn_index": turn_index,
+        }
+        completed_obj["seed_digest"] = seed_digest
+        completed_obj["committed_at"] = ts
+        completed_obj["receipt_digest"] = canonical_command_digest(
+            ["synthetic_done_receipt/v1", agent_id, turn_id, source_msg_id]
+        )
         record_digest = canonical_command_digest(c_payload)
         ckpt_rows.append(
             (
@@ -1081,16 +1183,18 @@ def _populate_completed_history_sql(
         ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         ckpt_rows,
     )
-    # Keep runtime_sequences aligned for message_seq and input_evidence birth sequences.
+    # Keep runtime_sequences aligned with MESSAGE_SEQUENCE_DOMAIN ('message') and input_evidence.
     seq_table = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runtime_sequences'"
     ).fetchone()
     if seq_table:
         for agent_id, max_seq in max_seq_by_agent.items():
             conn.execute(
-                "UPDATE runtime_sequences SET last_value = MAX(last_value, ?) "
-                "WHERE scope_key = ? AND domain = 'messages'",
-                (max_seq, f"agent:{agent_id}"),
+                "INSERT INTO runtime_sequences (domain, scope_key, last_value) "
+                "VALUES ('message', ?, ?) "
+                "ON CONFLICT(domain, scope_key) DO UPDATE SET "
+                "  last_value = MAX(runtime_sequences.last_value, excluded.last_value)",
+                (f"agent:{agent_id}", max_seq),
             )
         conn.execute(
             "UPDATE runtime_sequences SET last_value = MAX(last_value, ?) "
@@ -1120,8 +1224,10 @@ def generate_fixture(
         raise ValueError("deleted_identities and extra_history_turns must be >= 0")
 
     if output_dir.exists():
-        shutil.rmtree(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+        raise FileExistsError(
+            f"refusing to overwrite existing output destination: {output_dir}"
+        )
+    output_dir.mkdir(parents=True, exist_ok=False)
     prepare_home_skeleton(output_dir)
 
     active_ids = [DEFAULT_AGENT] + [f"active-{idx:02d}" for idx in range(1, active_agents)]
@@ -1133,6 +1239,7 @@ def generate_fixture(
         port = free_loopback_port()
         listen_addr = f"127.0.0.1:{port}"
         base_url = f"http://{listen_addr}"
+        spawn_ns = time.monotonic_ns()
         proc = spawn_isolated_serve(
             binary=binary,
             home=output_dir,
@@ -1142,7 +1249,7 @@ def generate_fixture(
             stderr_path=output_dir / "setup.stderr",
             tracker=tracker,
         )
-        wait_until_healthy_ready(proc, base_url, timeout_secs=timeout_secs)
+        wait_until_healthy_ready(proc, base_url, timeout_secs=timeout_secs, start_ns=spawn_ns)
 
         # 1. Create active agents and the single deleted-identity template sequentially
         #    so background bootstraps never contend or drop initial turns.
