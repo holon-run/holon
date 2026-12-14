@@ -209,16 +209,22 @@ impl RuntimeHandle {
             }
         };
         let acp_model = if !root.state.execution_driver.is_native() {
-            let request = self
+            let cache_key = self.acp_model_cache_key_for_state(&root.state);
+            let (request, cached_choices) = self
                 .runtime_db()
-                .acp_model_request(&root.state.id, query.identity.incarnation)
+                .acp_model_request_and_cache(&root.state.id, query.identity.incarnation, cache_key)
                 .await?;
             let last_confirmed = root
                 .state
                 .acp_session_state
                 .as_ref()
                 .and_then(|session| session.current_model.clone());
-            Some(self.live_acp_model_view(&root.state.execution_driver, last_confirmed, request))
+            Some(self.live_acp_model_view(
+                &root.state.execution_driver,
+                last_confirmed,
+                request,
+                cached_choices,
+            ))
         } else {
             None
         };

@@ -25,6 +25,7 @@ package run.holon.client.wire.generated.models
 
 import run.holon.client.wire.generated.models.AcpModelAttempt
 import run.holon.client.wire.generated.models.AcpModelChoice
+import run.holon.client.wire.generated.models.AcpModelChoicesSource
 import run.holon.client.wire.generated.models.AcpModelSource
 
 import kotlinx.serialization.Serializable
@@ -37,6 +38,8 @@ import kotlinx.serialization.Contextual
  * @param choices
  * @param source
  * @param attempt
+ * @param canRefreshChoices
+ * @param choicesSource
  * @param currentModel
  * @param failure
  * @param lastConfirmedModel
@@ -54,6 +57,12 @@ data class AcpModelView (
 
     @Contextual @SerialName(value = "attempt")
     val attempt: AcpModelAttempt? = null,
+
+    @SerialName(value = "can_refresh_choices")
+    val canRefreshChoices: kotlin.Boolean? = null,
+
+    @Contextual @SerialName(value = "choices_source")
+    val choicesSource: AcpModelChoicesSource? = null,
 
     @SerialName(value = "current_model")
     val currentModel: kotlin.String? = null,

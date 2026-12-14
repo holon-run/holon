@@ -45,6 +45,13 @@
         ],
         "type": "object"
       },
+      "AcpModelChoicesSource": {
+        "enum": [
+          "live",
+          "cached"
+        ],
+        "type": "string"
+      },
       "AcpModelSource": {
         "enum": [
           "agent",
@@ -65,11 +72,24 @@
               }
             ]
           },
+          "can_refresh_choices": {
+            "type": "boolean"
+          },
           "choices": {
             "items": {
               "$ref": "#/components/schemas/AcpModelChoice"
             },
             "type": "array"
+          },
+          "choices_source": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AcpModelChoicesSource"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "current_model": {
             "type": [
@@ -2556,6 +2576,9 @@
                       "null"
                     ]
                   },
+                  "can_refresh_choices": {
+                    "type": "boolean"
+                  },
                   "choices": {
                     "items": {
                       "properties": {
@@ -2573,6 +2596,17 @@
                       "type": "object"
                     },
                     "type": "array"
+                  },
+                  "choices_source": {
+                    "enum": [
+                      "live",
+                      "cached",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   },
                   "current_model": {
                     "type": [
@@ -3630,6 +3664,9 @@
                           "null"
                         ]
                       },
+                      "can_refresh_choices": {
+                        "type": "boolean"
+                      },
                       "choices": {
                         "items": {
                           "properties": {
@@ -3647,6 +3684,17 @@
                           "type": "object"
                         },
                         "type": "array"
+                      },
+                      "choices_source": {
+                        "enum": [
+                          "live",
+                          "cached",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
                       },
                       "current_model": {
                         "type": [
@@ -4578,6 +4626,9 @@
                           "null"
                         ]
                       },
+                      "can_refresh_choices": {
+                        "type": "boolean"
+                      },
                       "choices": {
                         "items": {
                           "properties": {
@@ -4595,6 +4646,17 @@
                           "type": "object"
                         },
                         "type": "array"
+                      },
+                      "choices_source": {
+                        "enum": [
+                          "live",
+                          "cached",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
                       },
                       "current_model": {
                         "type": [
@@ -6166,6 +6228,9 @@
                           "null"
                         ]
                       },
+                      "can_refresh_choices": {
+                        "type": "boolean"
+                      },
                       "choices": {
                         "items": {
                           "properties": {
@@ -6183,6 +6248,17 @@
                           "type": "object"
                         },
                         "type": "array"
+                      },
+                      "choices_source": {
+                        "enum": [
+                          "live",
+                          "cached",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
                       },
                       "current_model": {
                         "type": [
@@ -7321,6 +7397,9 @@
                                 "null"
                               ]
                             },
+                            "can_refresh_choices": {
+                              "type": "boolean"
+                            },
                             "choices": {
                               "items": {
                                 "properties": {
@@ -7338,6 +7417,17 @@
                                 "type": "object"
                               },
                               "type": "array"
+                            },
+                            "choices_source": {
+                              "enum": [
+                                "live",
+                                "cached",
+                                null
+                              ],
+                              "type": [
+                                "string",
+                                "null"
+                              ]
                             },
                             "current_model": {
                               "type": [
@@ -34559,6 +34649,64 @@
           }
         ],
         "summary": "Save an ACP model request",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/acp-model/refresh": {
+      "post": {
+        "description": "Probe the agent's configured ACP harness profile in an isolated, read-only process to refresh cached selectable model choices without activating the agent or mutating its session state.",
+        "operationId": "refreshAgentAcpModels",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonValue"
+                }
+              }
+            },
+            "description": "Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Refresh ACP model choices",
         "tags": [
           "control"
         ]

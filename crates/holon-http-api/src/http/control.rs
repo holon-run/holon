@@ -2624,6 +2624,41 @@ pub(super) async fn set_agent_acp_model(
     Ok(Json(json!({"ok": true, "agent_id": agent_id})))
 }
 
+pub(super) async fn refresh_agent_acp_models(
+    Path(agent_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let outcome = state
+        .host
+        .refresh_operator_acp_model_choices(&agent_id)
+        .await
+        .map_err(|error| match error {
+            holon_runtime::runtime::AcpModelRefreshError::NotFound { agent_id } => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("agent `{agent_id}` not found") })),
+            ),
+            holon_runtime::runtime::AcpModelRefreshError::NotAcpAgent { .. } => {
+                bad_request("model refresh is only supported for ACP agents")
+            }
+            holon_runtime::runtime::AcpModelRefreshError::ProbeFailed { message } => {
+                (StatusCode::BAD_GATEWAY, Json(json!({ "error": message })))
+            }
+            holon_runtime::runtime::AcpModelRefreshError::Runtime(message) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": message })),
+            ),
+        })?;
+    state.projection_gate.invalidate_all();
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": outcome.agent_id,
+        "profile": outcome.profile,
+        "choices": outcome.choices,
+    })))
+}
+
 pub async fn set_agent_model(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,

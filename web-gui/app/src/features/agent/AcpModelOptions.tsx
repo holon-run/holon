@@ -1,20 +1,40 @@
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Search } from "lucide-react";
+import { Button } from "../../components/ui/Button";
 import type { AcpModelView } from "../../runtime/types";
 
 export function acpModelName(model: AcpModelView | undefined, id: string | null | undefined) {
   return id ? model?.choices.find((choice) => choice.id === id)?.name || id : undefined;
 }
 
-export function AcpModelOptions({ choices, override, selectedId, defaultModelLabel, running, disabled, saveError, onSelect }: {
+export function AcpModelOptions({
+  choices,
+  choicesSource,
+  override,
+  selectedId,
+  defaultModelLabel,
+  running,
+  disabled,
+  saveError,
+  canRefresh,
+  refreshing,
+  refreshError,
+  onRefresh,
+  onSelect,
+}: {
   choices: AcpModelView["choices"];
+  choicesSource?: AcpModelView["choices_source"];
   override: boolean;
   selectedId?: string | null;
   defaultModelLabel?: string;
   running: boolean;
   disabled: boolean;
   saveError: boolean;
+  canRefresh?: boolean;
+  refreshing?: boolean;
+  refreshError?: string | null;
+  onRefresh?: () => void;
   onSelect: (id: string | null) => void;
 }) {
   const { t } = useTranslation();
@@ -52,6 +72,8 @@ export function AcpModelOptions({ choices, override, selectedId, defaultModelLab
     ? t("agent.clearOverride")
     : (defaultModelLabel ?? t("modelUi.acpDefaultHint"));
 
+  const showRefresh = Boolean(canRefresh && onRefresh);
+
   return (
     <>
       <div className="model-menu-header">
@@ -59,9 +81,18 @@ export function AcpModelOptions({ choices, override, selectedId, defaultModelLab
           <strong>{t("agent.switchModel")}</strong>
           <span>{t("modelUi.scopeHint")}</span>
         </div>
+        {showRefresh ? (
+          <Button type="button" size="sm" variant="ghost" disabled={Boolean(refreshing)} onClick={onRefresh}>
+            {refreshing ? t("common.loading") : t("common.refresh")}
+          </Button>
+        ) : null}
       </div>
       {saveError ? <div className="model-picker-status" role="alert">{t("modelUi.acpSaveFailed")}</div> : null}
+      {refreshError ? <div className="model-picker-status" role="alert">{refreshError}</div> : null}
       {running ? <p className="model-next-selection" role="status">{t("modelUi.acpNextRunHint")}</p> : null}
+      {choicesSource === "cached" && choices.length > 0 ? (
+        <p className="model-next-selection">{t("modelUi.acpCachedChoicesHint")}</p>
+      ) : null}
       {override || choices.length > 0 ? (
         <button
           type="button"
@@ -77,7 +108,9 @@ export function AcpModelOptions({ choices, override, selectedId, defaultModelLab
         </button>
       ) : null}
       {choices.length === 0 ? (
-        <p className="acp-model-empty" role="status">{t("modelUi.acpNoChoices")}</p>
+        <p className="acp-model-empty" role="status">
+          {t(showRefresh ? "modelUi.acpNoChoicesRefreshable" : "modelUi.acpNoChoices")}
+        </p>
       ) : (
         <div
           className="model-browser"

@@ -66,7 +66,11 @@ const choiceOption = (name: string) => choiceButtons()
 const searchInput = () => menu()?.querySelector<HTMLInputElement>(".model-browser-search input") ?? null;
 const open = () => act(async () => trigger().click());
 
-async function render(agent: AgentSummary, onSetAcpModel?: (model: string | null) => Promise<void>) {
+async function render(
+  agent: AgentSummary,
+  onSetAcpModel?: (model: string | null) => Promise<void>,
+  onRefreshAcpModels?: () => Promise<void>,
+) {
   await act(async () => root.render(<AgentPage
     agent={agent}
     detail={null}
@@ -76,6 +80,7 @@ async function render(agent: AgentSummary, onSetAcpModel?: (model: string | null
     conversationReady
     onRefreshModels={vi.fn(async () => {})}
     onSetAcpModel={onSetAcpModel}
+    onRefreshAcpModels={onRefreshAcpModels}
     onSetModel={vi.fn(async () => {})}
     onClearModel={vi.fn(async () => {})}
     onRetrySync={vi.fn()}
@@ -276,5 +281,44 @@ describe("AgentPage ACP execution driver composer gating", () => {
     expect(host.querySelectorAll(".model-picker .model-button").length).toBe(1);
     expect(host.querySelectorAll(".composer-option-button")).toHaveLength(2);
     expect(host.textContent ?? "").toContain("override-model");
+  });
+
+  it("exposes Refresh only when server advertises capability, shows cached hint, and preserves cached choices on refresh error", async () => {
+    const save = vi.fn(async (_id: string | null) => {});
+    const refresh = vi.fn<() => Promise<void>>()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("harness auth failed"));
+
+    await render({
+      ...acpAgent,
+      acpModel: { source: "harness", choices: [], can_refresh_choices: true },
+    }, save, refresh);
+    await open();
+
+    // Opening must not implicitly spawn a probe.
+    expect(refresh).not.toHaveBeenCalled();
+    const refreshBtn = menu()?.querySelector<HTMLButtonElement>(".model-menu-header button");
+    expect(refreshBtn?.textContent).toBe("Refresh");
+    expect(menu()?.querySelector(".acp-model-empty")?.textContent).toContain("click Refresh");
+
+    await act(async () => refreshBtn!.click());
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    // Rerender with cached choices and simulate a failing refresh: error displays while cached choices remain usable.
+    await render({
+      ...acpAgent,
+      acpModel: {
+        source: "harness",
+        choices,
+        choices_source: "cached",
+        can_refresh_choices: true,
+      },
+    }, save, refresh);
+    expect(menu()?.textContent).toContain("Cached from a previous session");
+    await act(async () => menu()?.querySelector<HTMLButtonElement>(".model-menu-header button")!.click());
+    expect(menu()?.querySelector('[role="alert"]')?.textContent).toContain("harness auth failed");
+    expect(choiceButtons()).toHaveLength(2);
+    await act(async () => choiceOption("Alpha Model").click());
+    expect(save).toHaveBeenCalledExactlyOnceWith("alpha");
   });
 });

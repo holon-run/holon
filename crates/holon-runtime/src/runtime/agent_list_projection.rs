@@ -205,6 +205,20 @@ impl AgentListProjection {
         self.acp_last_confirmed_model.as_deref()
     }
 
+    pub(crate) fn workspace_execution_root_and_access<'a>(
+        &'a self,
+        fallback_agent_home: &'a std::path::Path,
+    ) -> (&'a std::path::Path, crate::system::WorkspaceAccessMode) {
+        if let Some(entry) = self.workspace.as_ref() {
+            (entry.execution_root.as_path(), entry.access_mode)
+        } else {
+            (
+                fallback_agent_home,
+                crate::system::WorkspaceAccessMode::ExclusiveWrite,
+            )
+        }
+    }
+
     pub(crate) fn effective_posture(&self, loaded: bool) -> &AgentPostureProjection {
         if loaded {
             &self.loaded_posture

@@ -13,16 +13,20 @@ import AnyCodable
 public struct AcpModelView: Codable, JSONEncodable {
 
     public var attempt: AcpModelAttempt?
+    public var canRefreshChoices: Bool?
     public var choices: [AcpModelChoice]
+    public var choicesSource: AcpModelChoicesSource?
     public var currentModel: String?
     public var failure: String?
     public var lastConfirmedModel: String?
     public var requestedModel: String?
     public var source: AcpModelSource
 
-    public init(attempt: AcpModelAttempt? = nil, choices: [AcpModelChoice], currentModel: String? = nil, failure: String? = nil, lastConfirmedModel: String? = nil, requestedModel: String? = nil, source: AcpModelSource) {
+    public init(attempt: AcpModelAttempt? = nil, canRefreshChoices: Bool? = nil, choices: [AcpModelChoice], choicesSource: AcpModelChoicesSource? = nil, currentModel: String? = nil, failure: String? = nil, lastConfirmedModel: String? = nil, requestedModel: String? = nil, source: AcpModelSource) {
         self.attempt = attempt
+        self.canRefreshChoices = canRefreshChoices
         self.choices = choices
+        self.choicesSource = choicesSource
         self.currentModel = currentModel
         self.failure = failure
         self.lastConfirmedModel = lastConfirmedModel
@@ -32,7 +36,9 @@ public struct AcpModelView: Codable, JSONEncodable {
 
     public enum CodingKeys: String, CodingKey, CaseIterable {
         case attempt
+        case canRefreshChoices = "can_refresh_choices"
         case choices
+        case choicesSource = "choices_source"
         case currentModel = "current_model"
         case failure
         case lastConfirmedModel = "last_confirmed_model"
@@ -45,7 +51,9 @@ public struct AcpModelView: Codable, JSONEncodable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encodeIfPresent(attempt, forKey: .attempt)
+        try container.encodeIfPresent(canRefreshChoices, forKey: .canRefreshChoices)
         try container.encode(choices, forKey: .choices)
+        try container.encodeIfPresent(choicesSource, forKey: .choicesSource)
         try container.encodeIfPresent(currentModel, forKey: .currentModel)
         try container.encodeIfPresent(failure, forKey: .failure)
         try container.encodeIfPresent(lastConfirmedModel, forKey: .lastConfirmedModel)
@@ -58,6 +66,7 @@ public struct AcpModelView: Codable, JSONEncodable {
 extension AcpModelView: UnknownCaseCheckable {
     public var containsUnknownDefaultOpenApiCase: Bool {
         if attempt == .unknownDefaultOpenApi { return true }
+        if choicesSource == .unknownDefaultOpenApi { return true }
         if source == .unknownDefaultOpenApi { return true }
         return false
     }

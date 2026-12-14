@@ -106,7 +106,8 @@ async fn control_acp_model_records_requests_without_activating_agent() -> Result
         read(acp).await,
         json!({
             "requested_model": "native-harness-id", "source": "agent", "attempt": "pending",
-            "failure": null, "choices": [], "current_model": null, "last_confirmed_model": null
+            "failure": null, "choices": [], "can_refresh_choices": true,
+            "current_model": null, "last_confirmed_model": null
         })
     );
     assert_eq!(read(sibling).await["source"], "harness");
@@ -154,6 +155,444 @@ async fn control_acp_model_records_requests_without_activating_agent() -> Result
         .upsert_for_fixture(&state)?;
     assert_eq!(read(acp).await["source"], "harness");
     assert!(host.try_get_loaded_runtime(acp).await.is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn control_acp_model_refresh_probes_without_activating_or_mutating_agent_and_shares_cache(
+) -> Result<()> {
+    use crate::{
+        config::{AppConfig, ControlAuthMode},
+        provider::StubProvider,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir()?;
+    let script_path = home.path().join("mock-acp-probe.py");
+    let mode_file = home.path().join("probe-mode.txt");
+    let count_file = home.path().join("probe-count.txt");
+    let pid_file = home.path().join("probe-pid.txt");
+    std::fs::write(&mode_file, "ok")?;
+    std::fs::write(&count_file, "")?;
+    std::fs::write(
+        &script_path,
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+mode_path = os.environ["MOCK_MODE_FILE"]
+count_path = os.environ["MOCK_COUNT_FILE"]
+pid_path = os.environ["MOCK_PID_FILE"]
+
+with open(count_path, "a") as f:
+    f.write("1\n")
+with open(pid_path, "w") as f:
+    f.write(str(os.getpid()))
+
+mode = open(mode_path).read().strip()
+if mode == "hang":
+    time.sleep(60)
+    sys.exit(0)
+if mode == "fail":
+    sys.stderr.write("mock auth failure\n")
+    sys.exit(1)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {},
+                "agentInfo": {"name": "mock-acp", "version": "0.1.0"},
+            },
+        }
+    elif method == "session/new":
+        cwd = (msg.get("params") or {}).get("cwd", "")
+        if not os.path.isdir(cwd):
+            resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"cwd does not exist: {cwd}"}}
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+            continue
+        if mode == "unadvertised":
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "sessionId": "probe-session-1",
+                },
+            }
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+            continue
+        if mode == "empty":
+            options = []
+        else:
+            options = [
+                {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+            ]
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": "probe-session-1",
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "type": "select",
+                        "category": "model",
+                        "currentValue": options[0]["value"] if options else "",
+                        "options": options,
+                    }
+                ],
+            },
+        }
+    else:
+        resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "unused"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+    )?;
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
+
+    let config_json = json!({
+        "model": {"default": "openai/gpt-5.4"},
+        "runtime": {
+            "acp": {
+                "profiles": {
+                    "antigravity": {
+                        "program": script_path.to_string_lossy(),
+                        "env": {
+                            "MOCK_MODE_FILE": mode_file.to_string_lossy(),
+                            "MOCK_COUNT_FILE": count_file.to_string_lossy(),
+                            "MOCK_PID_FILE": pid_file.to_string_lossy(),
+                        }
+                    }
+                }
+            }
+        }
+    });
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::to_string(&config_json)?,
+    )?;
+    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    config.control_token = Some("secret".into());
+    config.control_auth_mode = ControlAuthMode::Required;
+    let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
+
+    let acp = "acp-refresh-primary";
+    let sibling = "acp-refresh-sibling";
+    let native = "native-refresh-fixture";
+    for (id, acp_driver) in [(acp, true), (sibling, true), (native, false)] {
+        host.append_agent_identity(&named_identity(id))?;
+        let mut state = override_fixture_state(id);
+        if acp_driver {
+            state.execution_driver.kind = crate::types::AgentExecutionDriverKind::Acp;
+            state.execution_driver.harness_profile = Some("antigravity".into());
+        }
+        host.runtime_db()
+            .agent_states()
+            .upsert_for_fixture(&state)?;
+    }
+
+    let app = router(AppState::for_tcp(host.clone()));
+    let read_acp_model = |id: &str| {
+        let route = format!("/api/agents/{id}/state");
+        let app = app.clone();
+        async move {
+            let (status, body) = get(app, &route, true).await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            serde_json::from_slice::<Value>(&body).unwrap()["agent"]["agent"]["acp_model"].clone()
+        }
+    };
+    let post_refresh = |id: &str, token: bool| {
+        let app = app.clone();
+        let mut builder = Request::post(format!("/api/control/agents/{id}/acp-model/refresh"))
+            .header("content-type", "application/json");
+        if token {
+            builder = builder.header(AUTHORIZATION, "Bearer secret");
+        }
+        async move {
+            let response = app
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec();
+            (status, body)
+        }
+    };
+
+    // Reading state before refresh never spawns the harness implicitly.
+    let initial = read_acp_model(acp).await;
+    assert_eq!(initial["choices"], json!([]));
+    assert_eq!(initial["can_refresh_choices"], json!(true));
+    assert_eq!(std::fs::read_to_string(&count_file)?.lines().count(), 0);
+
+    // Auth, driver, and missing-agent checks.
+    assert_eq!(post_refresh(acp, false).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(post_refresh(native, true).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(post_refresh(MISSING, true).await.0, StatusCode::NOT_FOUND);
+
+    // Successful refresh populates cache, shares across sibling, does not activate
+    // or mutate agent session state, and leaves no orphan process.
+    let (status, body) = post_refresh(acp, true).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let payload: Value = serde_json::from_slice(&body)?;
+    assert_eq!(payload["ok"], json!(true));
+    assert_eq!(payload["profile"], json!("antigravity"));
+    assert_eq!(payload["choices"].as_array().unwrap().len(), 2);
+    assert_eq!(std::fs::read_to_string(&count_file)?.lines().count(), 1);
+    assert!(host.try_get_loaded_runtime(acp).await.is_none());
+    let persisted_state = host.runtime_db().agent_states().latest(acp)?.unwrap();
+    assert!(persisted_state.acp_session_state.is_none());
+
+    for id in [acp, sibling] {
+        let view = read_acp_model(id).await;
+        assert_eq!(view["choices_source"], json!("cached"));
+        assert_eq!(view["choices"][0]["id"], json!("gemini-4-neon"));
+        assert_eq!(view["choices"][1]["id"], json!("gemini-4-carbon"));
+    }
+
+    async fn assert_pid_dead(path: &std::path::Path) {
+        let pid: i32 = std::fs::read_to_string(path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut dead = false;
+        for _ in 0..80 {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !alive {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            dead,
+            "probe pid {pid} should be reaped with zero orphan process"
+        );
+    }
+    assert_pid_dead(&pid_file).await;
+
+    // Failed refresh returns 502 and preserves existing cached choices.
+    std::fs::write(&mode_file, "fail")?;
+    let (fail_status, _fail_body) = post_refresh(acp, true).await;
+    assert_eq!(fail_status, StatusCode::BAD_GATEWAY);
+    let preserved = read_acp_model(acp).await;
+    assert_eq!(preserved["choices_source"], json!("cached"));
+    assert_eq!(preserved["choices"].as_array().unwrap().len(), 2);
+    assert_pid_dead(&pid_file).await;
+
+    // Timeout and cancellation both reap the child process cleanly.
+    std::fs::write(&mode_file, "hang")?;
+    let timeout_err = host
+        .refresh_operator_acp_model_choices_with_timeout(acp, std::time::Duration::from_millis(250))
+        .await
+        .expect_err("hanging probe must time out");
+    assert!(
+        timeout_err.to_string().contains("timed out"),
+        "{timeout_err}"
+    );
+    assert_pid_dead(&pid_file).await;
+
+    // Cancellation when the last waiter drops also reaps the child process.
+    let prev_count = std::fs::read_to_string(&count_file)?.lines().count();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        host.refresh_operator_acp_model_choices_with_timeout(
+            acp,
+            std::time::Duration::from_secs(10),
+        ),
+    )
+    .await;
+    assert!(std::fs::read_to_string(&count_file)?.lines().count() > prev_count);
+    assert_pid_dead(&pid_file).await;
+
+    // A probe whose session/new omits model advertisements must preserve existing
+    // cached choices rather than treating omission as revocation.
+    std::fs::write(&mode_file, "unadvertised")?;
+    let (unadv_status, unadv_body) = post_refresh(acp, true).await;
+    assert_eq!(
+        unadv_status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&unadv_body)
+    );
+    let unadv_payload: Value = serde_json::from_slice(&unadv_body)?;
+    assert_eq!(unadv_payload["choices"].as_array().unwrap().len(), 2);
+    let after_unadv = read_acp_model(acp).await;
+    assert_eq!(after_unadv["choices_source"], json!("cached"));
+    assert_eq!(after_unadv["choices"].as_array().unwrap().len(), 2);
+    assert_pid_dead(&pid_file).await;
+
+    // Explicit empty refresh clears stale cached choices so revoked models never resurrect.
+    std::fs::write(&mode_file, "empty")?;
+    let (empty_status, empty_body) = post_refresh(acp, true).await;
+    assert_eq!(
+        empty_status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&empty_body)
+    );
+    let cleared = read_acp_model(acp).await;
+    assert_eq!(cleared["choices"], json!([]));
+    assert!(cleared.get("choices_source").is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_write_acp_agent_list_projects_cached_choices() -> Result<()> {
+    use crate::{
+        config::{AppConfig, ControlAuthMode},
+        provider::StubProvider,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir()?;
+    let script_path = home.path().join("mock-acp-sandbox.py");
+    std::fs::write(
+        &script_path,
+        r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {}, "agentInfo": {"name": "mock", "version": "0.1"}}}
+    elif method == "session/new":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": "probe-sb-1",
+                "configOptions": [{
+                    "id": "model",
+                    "type": "select",
+                    "category": "model",
+                    "currentValue": "sandbox-model",
+                    "options": [{"value": "sandbox-model", "name": "Sandbox Model"}],
+                }],
+            },
+        }
+    else:
+        resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "unused"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+    )?;
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
+
+    let config_json = json!({
+        "model": {"default": "openai/gpt-5.4"},
+        "runtime": {
+            "acp": {
+                "profiles": {
+                    "antigravity": {
+                        "program": script_path.to_string_lossy(),
+                        "sandbox": "workspace_write"
+                    }
+                }
+            }
+        }
+    });
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::to_string(&config_json)?,
+    )?;
+    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    config.control_token = Some("secret".into());
+    config.control_auth_mode = ControlAuthMode::Required;
+    let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
+
+    let acp = "acp-sandbox-list-fixture";
+    let other = "acp-sandbox-other-fixture";
+    for id in [acp, other] {
+        let mut state = override_fixture_state(id);
+        state.execution_driver.kind = crate::types::AgentExecutionDriverKind::Acp;
+        state.execution_driver.harness_profile = Some("antigravity".into());
+        host.runtime_db()
+            .agent_states()
+            .upsert_for_fixture(&state)?;
+        host.append_agent_identity(&named_identity(id))?;
+    }
+    let refreshed = host.refresh_operator_acp_model_choices(acp).await?;
+    assert_eq!(refreshed.choices.len(), 1, "refreshed = {refreshed:?}");
+
+    let app = router(AppState::for_tcp(host.clone()));
+    let (status, body) = get(app.clone(), "/api/agents/list", true).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let payload: Value = serde_json::from_slice(&body)?;
+    let agents = payload.as_array().expect("agents array");
+    let acp_entry = agents
+        .iter()
+        .find(|entry| entry["identity"]["agent_id"] == acp)
+        .expect("acp entry in /api/agents/list");
+    assert_eq!(
+        acp_entry["runtime_model"]["acp"]["choices_source"],
+        json!("cached"),
+        "acp_entry = {acp_entry}"
+    );
+    assert_eq!(
+        acp_entry["runtime_model"]["acp"]["choices"][0]["id"],
+        json!("sandbox-model")
+    );
+    // A second workspace_write agent with its own execution root must NOT share
+    // the sandboxed cache.
+    let other_entry = agents
+        .iter()
+        .find(|entry| entry["identity"]["agent_id"] == other)
+        .expect("other entry in /api/agents/list");
+    assert_eq!(other_entry["runtime_model"]["acp"]["choices"], json!([]));
+
+    let (status, body) = get(app, "/api/agents/snapshot", true).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let snapshot: Value = serde_json::from_slice(&body)?;
+    let snap_agents = snapshot["agents"]
+        .as_array()
+        .expect("snapshot agents array");
+    let acp_snap = snap_agents
+        .iter()
+        .find(|entry| entry["agent"]["identity"]["agent_id"] == acp)
+        .expect("acp entry in /api/agents/snapshot");
+    assert_eq!(
+        acp_snap["agent"]["runtime_model"]["acp"]["choices_source"],
+        json!("cached")
+    );
+    assert_eq!(
+        acp_snap["agent"]["runtime_model"]["acp"]["choices"][0]["id"],
+        json!("sandbox-model")
+    );
+    let other_snap = snap_agents
+        .iter()
+        .find(|entry| entry["agent"]["identity"]["agent_id"] == other)
+        .expect("other entry in /api/agents/snapshot");
+    assert_eq!(
+        other_snap["agent"]["runtime_model"]["acp"]["choices"],
+        json!([])
+    );
     Ok(())
 }
 

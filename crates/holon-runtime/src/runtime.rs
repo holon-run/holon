@@ -1,8 +1,10 @@
 mod acp;
+pub(crate) use acp::{probe_acp_profile_models, AcpDriverBinding};
 pub(crate) mod acp_model;
 #[cfg(all(test, holon_lib_test_shard = "a"))]
 pub(crate) use acp::real_agy_smoke::Observation as AcpSmokeObservation;
 pub use acp::AcpInteractionOutcome;
+pub use acp_model::{AcpModelRefreshError, AcpModelRefreshOutcome};
 mod agent_message_delivery;
 mod agent_services;
 mod bootstrap;

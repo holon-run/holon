@@ -317,6 +317,7 @@ impl RuntimeHost {
                 skills_registry: Arc::new(RwLock::new(SkillsRegistry::new())),
                 context_resources: Arc::new(context_resources::ContextResources::new()?),
                 static_provider: Mutex::new(static_provider),
+                acp_model_refresh: Default::default(),
                 #[cfg(all(test, holon_lib_test_shard = "a"))]
                 acp_smoke: Mutex::new(None),
                 #[cfg(test)]

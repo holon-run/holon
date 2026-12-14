@@ -422,6 +422,18 @@ impl SessionInfo {
         model_config_option(&self.extra)?.get("id")?.as_str()
     }
 
+    /// True when the harness explicitly included a `configOptions` array
+    /// (including an empty or model-free replacement from `ConfigOptionUpdate`)
+    /// or a legacy `models.availableModels` array.
+    pub fn has_model_advertisement(&self) -> bool {
+        self.extra.get("configOptions").is_some_and(Value::is_array)
+            || self
+                .extra
+                .get("models")
+                .and_then(|state| state.get("availableModels"))
+                .is_some_and(Value::is_array)
+    }
+
     pub fn model_choices(&self) -> Vec<SessionModelChoice> {
         fn push(choices: &mut Vec<SessionModelChoice>, value: &Value, id_key: &str) {
             let Some(id) = value

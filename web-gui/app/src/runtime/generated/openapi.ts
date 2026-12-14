@@ -1221,6 +1221,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/agents/{agent_id}/acp-model/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refresh ACP model choices
+         * @description Probe the agent's configured ACP harness profile in an isolated, read-only process to refresh cached selectable model choices without activating the agent or mutating its session state.
+         */
+        post: operations["refreshAgentAcpModels"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/agents/{agent_id}/connectors": {
         parameters: {
             query?: never;
@@ -3809,10 +3829,14 @@ export interface components {
             name: string;
         };
         /** @enum {string} */
+        AcpModelChoicesSource: "live" | "cached";
+        /** @enum {string} */
         AcpModelSource: "agent" | "profile" | "harness";
         AcpModelView: {
             attempt?: components["schemas"]["AcpModelAttempt"] | null;
+            can_refresh_choices?: boolean;
             choices: components["schemas"]["AcpModelChoice"][];
+            choices_source?: components["schemas"]["AcpModelChoicesSource"] | null;
             current_model?: string | null;
             failure?: string | null;
             last_confirmed_model?: string | null;
@@ -4502,10 +4526,13 @@ export interface components {
                 acp?: {
                     /** @enum {string|null} */
                     attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                    can_refresh_choices?: boolean;
                     choices: {
                         id: string;
                         name: string;
                     }[];
+                    /** @enum {string|null} */
+                    choices_source?: "live" | "cached" | null;
                     current_model?: string | null;
                     failure?: string | null;
                     last_confirmed_model?: string | null;
@@ -4820,10 +4847,13 @@ export interface components {
                     acp_model?: {
                         /** @enum {string|null} */
                         attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                        can_refresh_choices?: boolean;
                         choices: {
                             id: string;
                             name: string;
                         }[];
+                        /** @enum {string|null} */
+                        choices_source?: "live" | "cached" | null;
                         current_model?: string | null;
                         failure?: string | null;
                         last_confirmed_model?: string | null;
@@ -5086,10 +5116,13 @@ export interface components {
                     acp?: {
                         /** @enum {string|null} */
                         attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                        can_refresh_choices?: boolean;
                         choices: {
                             id: string;
                             name: string;
                         }[];
+                        /** @enum {string|null} */
+                        choices_source?: "live" | "cached" | null;
                         current_model?: string | null;
                         failure?: string | null;
                         last_confirmed_model?: string | null;
@@ -5521,10 +5554,13 @@ export interface components {
                     acp?: {
                         /** @enum {string|null} */
                         attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                        can_refresh_choices?: boolean;
                         choices: {
                             id: string;
                             name: string;
                         }[];
+                        /** @enum {string|null} */
+                        choices_source?: "live" | "cached" | null;
                         current_model?: string | null;
                         failure?: string | null;
                         last_confirmed_model?: string | null;
@@ -5828,10 +5864,13 @@ export interface components {
                         acp?: {
                             /** @enum {string|null} */
                             attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                            can_refresh_choices?: boolean;
                             choices: {
                                 id: string;
                                 name: string;
                             }[];
+                            /** @enum {string|null} */
+                            choices_source?: "live" | "cached" | null;
                             current_model?: string | null;
                             failure?: string | null;
                             last_confirmed_model?: string | null;
@@ -15019,6 +15058,47 @@ export interface operations {
                 "application/json": components["schemas"]["SetAgentAcpModelRequest"];
             };
         };
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    refreshAgentAcpModels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
             200: {
