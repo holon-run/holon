@@ -46,6 +46,16 @@ class SubagentGroupsTest {
         assertEquals(other, open.copy(agents = listOf(other, root, reply)).agentGroups().first().root)
     }
 
+    @Test fun `only matching active children rank a group unless the root itself matches`() {
+        val worker = child("worker").copy(schedulingPosture = "active_turn")
+        val match = child("match-root")
+        val other = agent("another-match-root")
+        val state = HolonUiState(agents = listOf(root, worker, match, other))
+        fun roots(query: String) = state.copy(search = query).agentGroups().map { it.root }
+        assertEquals(listOf(other, root), roots("match"))
+        assertEquals(listOf(root, other), roots("root"))
+    }
+
     @Test fun `old servers independent agents and orphans never lose rows`() {
         val legacy = agent("old")
         val independent = agent("other").copy(lifecycleAttachment = "independent", directSupervisorAgentId = root.id)

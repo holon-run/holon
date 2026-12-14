@@ -73,13 +73,15 @@ internal fun HolonUiState.agentGroups(): List<AgentGroup> {
         val active = rankedChildren.map { it.agent }
         val folded = window.page?.agents.orEmpty().filterNot { it.id in ids }
         val all = active + folded
-        val matches = if (query.isEmpty()) emptyList() else all.filter { it.matches(query) }
-        if (matches.isEmpty() && !root.matches(query)) return@mapNotNull null
+        val rootMatches = query.isEmpty() || root.matches(query)
+        val matchingActive = if (query.isEmpty()) emptyList() else rankedChildren.filter { it.agent.matches(query) }
+        val matches = if (query.isEmpty()) emptyList() else matchingActive.map { it.agent } + folded.filter { it.matches(query) }
+        if (matches.isEmpty() && !rootMatches) return@mapNotNull null
         val expanded = window.expanded || matches.isNotEmpty()
         val morePages = window.page?.let { it.nextCursor != null } ?: (root.foldedSubagentCount > 0)
         val normalWindow = expanded && matches.isEmpty()
         val needsPage = normalWindow && morePages && all.size < window.limit
-        rankedRoot.withChildren(rankedChildren) to AgentGroup(
+        rankedRoot.withChildren(if (rootMatches) rankedChildren else matchingActive) to AgentGroup(
             root = root,
             children = when {
                 !expanded -> emptyList()
