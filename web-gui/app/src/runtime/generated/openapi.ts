@@ -2088,7 +2088,7 @@ export interface paths {
         put?: never;
         /**
          * Disable agent skill
-         * @description Disable a skill for an agent.
+         * @description Uninstall an agent-local skill installation for an agent. Does not manage workspace or shared user-library skills (returns 409 skill_not_agent_installed when only provided by those sources) and reports any remaining effective source after removal.
          */
         post: operations["disableSkill"];
         delete?: never;
@@ -2148,7 +2148,7 @@ export interface paths {
         put?: never;
         /**
          * Uninstall skill compatibility alias
-         * @description Compatibility alias for disabling an agent skill.
+         * @description Compatibility alias for /skills/disable (uninstalls an agent-local skill installation with the same error and remaining-source contract).
          */
         post: operations["uninstallSkill"];
         delete?: never;
@@ -2587,6 +2587,66 @@ export interface paths {
          */
         put: operations["setConnectorEnabled"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connectors/{connector_id}/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List active connector MCP sessions
+         * @description List active pooled MCP tool sessions for an explicit connector instance across all agents, or filter by an explicit agent_id query parameter. Declared caller context is for audit tracing only and never restricts visibility to self.
+         */
+        get: operations["listConnectorSessions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connectors/{connector_id}/sessions/kill": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Kill one connector MCP session
+         * @description Evict and close one active pooled MCP tool session matching the exact session_key under the target connector instance. The next tool call rebuilds the session using existing pool logic.
+         */
+        post: operations["killConnectorSession"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connectors/{connector_id}/sessions/restart": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Restart all connector MCP sessions
+         * @description Evict all pooled MCP tool sessions and cancel/rebuild all active MCP subscription poll/stream workers for the target connector instance without modifying binding generation, remote checkpoints, or connector configuration.
+         */
+        post: operations["restartConnectorSessions"];
         delete?: never;
         options?: never;
         head?: never;
@@ -8869,6 +8929,56 @@ export interface components {
             /** Format: int64 */
             applied_read_through_event_seq: number;
             state: components["schemas"]["BriefReadState"];
+        };
+        /** McpConnectorSessionKillRequest */
+        McpConnectorSessionKillRequest: {
+            session_key: string;
+        };
+        /** McpConnectorSessionKillResponse */
+        McpConnectorSessionKillResponse: {
+            /** Format: uint32 */
+            child_pid?: number | null;
+            connector_id: string;
+            killed: boolean;
+            ok: boolean;
+            session_key: string;
+        };
+        /** McpConnectorSessionListResponse */
+        McpConnectorSessionListResponse: {
+            agent_id?: string | null;
+            connector_id: string;
+            items: {
+                agent_id?: string | null;
+                /** Format: uint32 */
+                child_pid?: number | null;
+                connector_id: string;
+                exclusive_keys?: string[];
+                idle: boolean;
+                /** Format: uint64 */
+                idle_for_secs: number;
+                /** Format: uint64 */
+                idle_ttl_secs: number;
+                in_flight: boolean;
+                /** Format: date-time */
+                last_activity_at: string;
+                /** Format: uint64 */
+                reuse_count: number;
+                scope: string;
+                session_key: string;
+                transport: string;
+            }[];
+            ok: boolean;
+        };
+        /** McpConnectorSessionRestartResponse */
+        McpConnectorSessionRestartResponse: {
+            connector_id: string;
+            /** Format: uint */
+            evicted_pooled_sessions: number;
+            ok: boolean;
+            /** Format: uint */
+            restarted_subscription_workers: number;
+            /** Format: uint */
+            stopped_subscription_workers: number;
         };
         /** McpInstallationListResponse */
         McpInstallationListResponse: {
@@ -18342,6 +18452,136 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConnectorDefinitionWriteResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listConnectorSessions: {
+        parameters: {
+            query?: {
+                /** @description Optional explicit agent ID filter for per-agent pooled sessions. Omitting agent_id returns all active sessions for the target connector. */
+                agent_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpConnectorSessionListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    killConnectorSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpConnectorSessionKillRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpConnectorSessionKillResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    restartConnectorSessions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpConnectorSessionRestartResponse"];
                 };
             };
             /** @description Client error JSON response. */

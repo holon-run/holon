@@ -19,7 +19,7 @@ Use the managed `holon skills` CLI rather than manually copying or symlinking sk
 - `holon skills update [name]` — update supported remote Skill Library entries using `.skill-lock.json` metadata.
 - `holon skills check [name]` — check Skill Library and lock-file consistency.
 - `holon skills reconcile [name]` / `holon skills refresh` — reconcile lock state or rescan local skill roots.
-- `holon skills disable <name>` / `holon skills remove <name>` — disable a skill for an agent or remove it from the Library.
+- `holon skills disable <name>` / `holon skills remove <name>` — uninstall an agent-local skill installation (does not remove workspace or shared user-library skills) or remove a skill from the shared Skill Library.
 
 ## Linking, Scope, and Safety Rules
 

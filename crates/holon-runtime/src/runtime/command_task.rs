@@ -8,6 +8,38 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[derive(Debug, thiserror::Error)]
+#[error("foreground command executor unwound before task handoff")]
+pub(crate) struct ForegroundCommandPanic;
+
+#[derive(Debug, thiserror::Error)]
+#[error("foreground command executor exited with unknown external outcome")]
+pub(crate) struct ForegroundCommandExit {
+    pub binding: Option<super::WorkItemExecutionBinding>,
+    pub pending: crate::types::ToolExecutionRecord,
+}
+
+enum ForegroundOutcome {
+    Finished(ExecCommandResult),
+    Promote(RunningCommand, CapturedOutput),
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static COMMAND_EXIT: (bool, std::sync::Arc<tokio::sync::Barrier>);
+}
+
+#[cfg(test)]
+async fn inject_command_exit(spawned: bool) {
+    if let Ok((after_spawn, barrier)) = COMMAND_EXIT.try_with(Clone::clone) {
+        if after_spawn == spawned {
+            barrier.wait().await;
+            barrier.wait().await;
+            panic!("injected foreground command owner exit");
+        }
+    }
+}
+
 use crate::{
     system::{
         command_output::{
@@ -405,13 +437,22 @@ impl RuntimeHandle {
             attempt,
         )
         .await?;
-        let mut running = self
-            .start_command_process(&resolved, trace_context, crate::tool::names::EXEC_COMMAND)
-            .await?;
-        let mut captured = CapturedOutput::new(resolved.output_policy);
-        if spec.yield_time_ms == 0 {
-            return self
-                .promote_exec_command_to_task(
+        // Drop the sole foreground result writer before reporting its exit.
+        // Handoff to a managed task and result settlement are outside this scope.
+        use futures_util::FutureExt;
+        let foreground = self.run_foreground_command(&resolved, trace_context, &diagnostics);
+        let outcome = match std::panic::AssertUnwindSafe(foreground)
+            .catch_unwind()
+            .await
+        {
+            Ok(result) => result?,
+            Err(_) if attempt.is_some() => return Err(ForegroundCommandPanic.into()),
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        match outcome {
+            ForegroundOutcome::Finished(result) => Ok(result),
+            ForegroundOutcome::Promote(running, captured) => {
+                self.promote_exec_command_to_task(
                     spec,
                     resolved,
                     running,
@@ -419,7 +460,26 @@ impl RuntimeHandle {
                     captured,
                     diagnostics,
                 )
-                .await;
+                .await
+            }
+        }
+    }
+
+    async fn run_foreground_command(
+        &self,
+        resolved: &ResolvedCommandTask,
+        trace_context: Option<&crate::observability::TraceContext>,
+        diagnostics: &CommandCostDiagnostics,
+    ) -> Result<ForegroundOutcome> {
+        let spec = &resolved.spec;
+        #[cfg(test)]
+        inject_command_exit(false).await;
+        let mut running = self
+            .start_command_process(resolved, trace_context, crate::tool::names::EXEC_COMMAND)
+            .await?;
+        let mut captured = CapturedOutput::new(resolved.output_policy);
+        if spec.yield_time_ms == 0 {
+            return Ok(ForegroundOutcome::Promote(running, captured));
         }
         let sleep = tokio::time::sleep(Duration::from_millis(spec.yield_time_ms));
         let mut status_tick = tokio::time::interval(PROCESS_STATUS_POLL_INTERVAL);
@@ -461,7 +521,7 @@ impl RuntimeHandle {
                                 spec.max_output_tokens,
                                 Some(diagnostics.clone()),
                             )
-                            .await;
+                            .await.map(ForegroundOutcome::Finished);
                     }
                 }
                 _ = &mut sleep => {
@@ -493,19 +553,10 @@ impl RuntimeHandle {
                                     spec.max_output_tokens,
                                     Some(diagnostics.clone()),
                                 )
-                                .await;
+                                .await.map(ForegroundOutcome::Finished);
                         }
                     }
-                    return self
-                        .promote_exec_command_to_task(
-                            spec,
-                            resolved,
-                            running,
-                            authority_class.clone(),
-                            captured,
-                            diagnostics,
-                        )
-                        .await;
+                    return Ok(ForegroundOutcome::Promote(running, captured));
                 }
             }
         }
@@ -1643,6 +1694,8 @@ impl RuntimeHandle {
         max_output_tokens: Option<u64>,
         command_diagnostics: Option<CommandCostDiagnostics>,
     ) -> Result<ExecCommandResult> {
+        #[cfg(test)]
+        inject_command_exit(true).await;
         let stdout_raw = captured.stdout.as_str();
         let stderr_raw = captured.stderr.as_str();
         let stdout = stdout_raw;

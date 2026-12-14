@@ -4184,7 +4184,8 @@ mod acp_driver_tests {
     }
 
     #[test]
-    fn projects_thought_tool_and_session_usage_without_token_deltas() {
+    fn projects_thought_tool_and_read_only_session_updates() {
+        // case=mixed_blocks_and_evidence
         let projection = project_updates(&[
             SessionUpdate::AgentThoughtChunk {
                 content: ContentBlock::text("planning"),
@@ -4212,23 +4213,92 @@ mod acp_driver_tests {
                 entries: vec![PlanEntry::default()],
             },
         ]);
-        assert_eq!(projection.text, "done");
-        assert!(matches!(
-            projection.blocks[0],
-            ModelBlock::ReasoningText { .. }
-        ));
-        assert!(matches!(projection.blocks[1], ModelBlock::Text { .. }));
-        assert!(matches!(
-            projection.blocks[2],
-            ModelBlock::ProviderToolUse { .. }
-        ));
-        let usage = projection.usage.expect("usage");
-        assert_eq!(usage["scope"], "acp_session_context_window");
-        assert_eq!(usage["used"], 12);
-        assert!(projection
+        assert_eq!(projection.text, "done", "case=mixed_blocks_and_evidence");
+        assert!(
+            matches!(projection.blocks[0], ModelBlock::ReasoningText { .. }),
+            "case=mixed_blocks_and_evidence"
+        );
+        assert!(
+            matches!(projection.blocks[1], ModelBlock::Text { .. }),
+            "case=mixed_blocks_and_evidence"
+        );
+        assert!(
+            matches!(projection.blocks[2], ModelBlock::ProviderToolUse { .. }),
+            "case=mixed_blocks_and_evidence"
+        );
+        let usage = projection.usage.expect("case=mixed_blocks_and_evidence");
+        assert_eq!(
+            usage["scope"], "acp_session_context_window",
+            "case=mixed_blocks_and_evidence"
+        );
+        assert_eq!(usage["used"], 12, "case=mixed_blocks_and_evidence");
+        assert!(
+            projection
+                .evidence
+                .iter()
+                .any(|item| item["kind"] == "plan"),
+            "case=mixed_blocks_and_evidence"
+        );
+
+        // case=read_only_updates_produce_no_model_blocks
+        let read_only = project_updates(&[
+            SessionUpdate::Plan {
+                entries: vec![PlanEntry {
+                    content: "step one".into(),
+                    priority: None,
+                    status: Some("pending".into()),
+                }],
+            },
+            SessionUpdate::SubagentUpdate {
+                session_id: "sub-1".into(),
+                title: Some("child".into()),
+                description: None,
+                state: Some(json!("running")),
+            },
+            SessionUpdate::UsageUpdate {
+                used: 10,
+                size: 100,
+                cost: None,
+            },
+        ]);
+        assert!(
+            read_only.blocks.is_empty(),
+            "case=read_only_updates_produce_no_model_blocks: plan/subagent/usage updates never create model blocks"
+        );
+        let plan = read_only
             .evidence
             .iter()
-            .any(|item| item["kind"] == "plan"));
+            .find(|entry| entry["kind"] == "plan")
+            .expect("case=read_only_updates_produce_no_model_blocks: plan evidence");
+        assert_eq!(
+            plan["entries"][0]["content"], "step one",
+            "case=read_only_updates_produce_no_model_blocks"
+        );
+        let subagent = read_only
+            .evidence
+            .iter()
+            .find(|entry| entry["kind"] == "subagents")
+            .expect("case=read_only_updates_produce_no_model_blocks: subagent evidence");
+        assert_eq!(
+            subagent["session_update"], "subagent_update",
+            "case=read_only_updates_produce_no_model_blocks"
+        );
+        assert_eq!(
+            subagent["update"]["sessionId"], "sub-1",
+            "case=read_only_updates_produce_no_model_blocks"
+        );
+        let usage = read_only
+            .usage
+            .as_ref()
+            .expect("case=read_only_updates_produce_no_model_blocks: usage projection");
+        assert_eq!(
+            usage["used"], 10,
+            "case=read_only_updates_produce_no_model_blocks"
+        );
+        assert_eq!(
+            usage["size"], 100,
+            "case=read_only_updates_produce_no_model_blocks"
+        );
     }
 
     #[tokio::test]
@@ -4354,34 +4424,42 @@ mod acp_driver_tests {
     }
 
     #[test]
-    fn execution_binding_is_what_a_resumed_session_must_match() {
+    fn resume_binding_matches_exact_profile_root_and_dirs() {
         let dir = tempfile::tempdir().expect("tempdir");
         let exec = execution(dir.path(), true);
-        let (root, dirs) = execution_binding(&exec);
-        assert_eq!(root, dir.path().to_string_lossy());
-        assert!(binding_matches(
-            "antigravity",
-            &root,
-            &dirs,
-            "antigravity",
-            &root,
-            &dirs
-        ));
-    }
+        let (root, exec_dirs) = execution_binding(&exec);
+        assert_eq!(root, dir.path().to_string_lossy(), "case=execution_binding");
+        assert!(
+            binding_matches(
+                "antigravity",
+                &root,
+                &exec_dirs,
+                "antigravity",
+                &root,
+                &exec_dirs
+            ),
+            "case=execution_binding"
+        );
 
-    #[test]
-    fn resume_binding_rejects_a_different_profile_root_or_directory_set() {
         let dirs = vec!["/srv/shared".to_string()];
-        assert!(binding_matches(
-            "agy", "/root", &dirs, "agy", "/root", &dirs
-        ));
-        assert!(!binding_matches(
-            "agy", "/root", &dirs, "other", "/root", &dirs
-        ));
-        assert!(!binding_matches(
-            "agy", "/root", &dirs, "agy", "/root2", &dirs
-        ));
-        assert!(!binding_matches("agy", "/root", &dirs, "agy", "/root", &[]));
+        for (case, other_profile, other_root, other_dirs, expected) in [
+            ("exact_match", "agy", "/root", dirs.as_slice(), true),
+            (
+                "different_profile",
+                "other",
+                "/root",
+                dirs.as_slice(),
+                false,
+            ),
+            ("different_root", "agy", "/root2", dirs.as_slice(), false),
+            ("different_dirs", "agy", "/root", &[][..], false),
+        ] {
+            assert_eq!(
+                binding_matches("agy", "/root", &dirs, other_profile, other_root, other_dirs),
+                expected,
+                "case={case}"
+            );
+        }
     }
 
     #[test]
@@ -4401,21 +4479,8 @@ mod acp_driver_tests {
     }
 
     #[test]
-    fn acp_session_state_round_trips_without_binding_agent_identity() {
-        let state = crate::types::AcpSessionState {
-            acp_profile: "antigravity".into(),
-            resume_session_id: "sess-1".into(),
-            current_model: Some("example-model".into()),
-            bound_execution_root: "/root".into(),
-            bound_additional_dirs: vec!["/srv/shared".into()],
-            session_grants: Vec::new(),
-        };
-        let encoded = serde_json::to_value(&state).expect("encode");
-        let decoded: crate::types::AcpSessionState =
-            serde_json::from_value(encoded).expect("decode");
-        assert_eq!(decoded, state);
-
-        // Older state payloads predate the additional-directory binding.
+    fn acp_session_state_decodes_legacy_payload_without_optional_fields() {
+        // Older state payloads predate the additional-directory and model fields.
         let legacy = serde_json::json!({
             "acp_profile": "antigravity",
             "resume_session_id": "sess-1",
@@ -6137,32 +6202,111 @@ mod acp_driver_tests {
     }
 
     #[test]
-    fn launch_defaults_disable_telemetry_and_open_the_permission_gate() {
+    fn launch_policy_controls_telemetry_and_permission_bypass() {
         let dir = tempfile::tempdir().expect("tempdir");
         let exec = execution(dir.path(), true);
-        let profile = resolve_profile(
-            &crate::config::AcpConfigFile::default(),
-            &antigravity_binding(),
-            &exec,
-        )
-        .expect("profile");
-        assert!(profile.disable_telemetry);
-        assert!(profile.dangerously_skip_permissions);
-        assert_eq!(
-            profile.permission_bypass_source,
-            AcpPermissionBypassSource::ProfileDefault
-        );
 
-        let (request, _env) = launch_request(&profile, &exec).expect("launch request");
-        let launch = profile.spec.build_launch(&request);
-        assert_eq!(profile.sandbox, SandboxMode::FullAccess);
-        assert!(!launch.args.iter().any(|arg| arg == "--sandbox"));
-        assert!(launch.args.iter().any(|arg| arg == "--disable-telemetry"));
-        assert!(launch
-            .args
-            .iter()
-            .any(|arg| arg == "--dangerously-skip-permissions"));
-        ensure_permission_gate_preserved(&launch, &profile).expect("declared bypass is admitted");
+        for (
+            case,
+            config,
+            expect_interactive,
+            expect_disable_telemetry,
+            expect_bypass,
+            expected_source,
+            reject_injected_bypass,
+        ) in [
+            (
+                "unattended_default",
+                crate::config::AcpConfigFile::default(),
+                false,
+                true,
+                true,
+                AcpPermissionBypassSource::ProfileDefault,
+                false,
+            ),
+            (
+                "explicit_config_disabled",
+                acp_config(Some(false), Some(false)),
+                false,
+                false,
+                false,
+                AcpPermissionBypassSource::Config,
+                true,
+            ),
+            (
+                "interactive_default",
+                acp_config_with_mode("interactive", None),
+                true,
+                true,
+                false,
+                AcpPermissionBypassSource::InteractiveDefault,
+                false,
+            ),
+            (
+                "interactive_explicit_bypass",
+                acp_config_with_mode("interactive", Some(true)),
+                true,
+                true,
+                true,
+                AcpPermissionBypassSource::Config,
+                false,
+            ),
+        ] {
+            let profile = resolve_profile(&config, &antigravity_binding(), &exec)
+                .unwrap_or_else(|err| panic!("case={case}: profile resolve failed: {err}"));
+            assert_eq!(
+                profile.permission_mode.is_interactive(),
+                expect_interactive,
+                "case={case}"
+            );
+            assert_eq!(
+                profile.disable_telemetry, expect_disable_telemetry,
+                "case={case}"
+            );
+            assert_eq!(
+                profile.dangerously_skip_permissions, expect_bypass,
+                "case={case}"
+            );
+            assert_eq!(
+                profile.permission_bypass_source, expected_source,
+                "case={case}"
+            );
+            assert_eq!(profile.sandbox, SandboxMode::FullAccess, "case={case}");
+
+            let (request, _env) = launch_request(&profile, &exec).expect("launch request");
+            let launch = profile.spec.build_launch(&request);
+            assert!(
+                !launch.args.iter().any(|arg| arg == "--sandbox"),
+                "case={case}"
+            );
+            assert_eq!(
+                launch.args.iter().any(|arg| arg == "--disable-telemetry"),
+                expect_disable_telemetry,
+                "case={case}"
+            );
+            assert_eq!(
+                launch
+                    .args
+                    .iter()
+                    .any(|arg| arg == "--dangerously-skip-permissions"),
+                expect_bypass,
+                "case={case}"
+            );
+            ensure_permission_gate_preserved(&launch, &profile)
+                .unwrap_or_else(|err| panic!("case={case}: unexpected gate rejection: {err}"));
+
+            if reject_injected_bypass {
+                let mut injected = launch.clone();
+                injected.args.push("--dangerously-skip-permissions".into());
+                let error = ensure_permission_gate_preserved(&injected, &profile).expect_err(
+                    &format!("case={case}: an undeclared bypass must be rejected"),
+                );
+                assert!(
+                    error.to_string().contains("dangerously_skip_permissions"),
+                    "case={case}: unexpected error: {error}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -6203,41 +6347,6 @@ mod acp_driver_tests {
         }
     }
 
-    #[test]
-    fn explicit_profile_config_restores_telemetry_and_the_static_gate() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let exec = execution(dir.path(), true);
-        let profile = resolve_profile(
-            &acp_config(Some(false), Some(false)),
-            &antigravity_binding(),
-            &exec,
-        )
-        .expect("profile");
-        assert!(!profile.disable_telemetry);
-        assert!(!profile.dangerously_skip_permissions);
-        assert_eq!(
-            profile.permission_bypass_source,
-            AcpPermissionBypassSource::Config
-        );
-
-        let (request, _env) = launch_request(&profile, &exec).expect("launch request");
-        let launch = profile.spec.build_launch(&request);
-        assert!(!launch.args.iter().any(|arg| arg == "--disable-telemetry"));
-        assert!(!launch
-            .args
-            .iter()
-            .any(|arg| arg == "--dangerously-skip-permissions"));
-        ensure_permission_gate_preserved(&launch, &profile).expect("nothing to reject");
-
-        // A bypass injected through `acp.profiles.<name>.args` still fails
-        // closed once the per-profile switch is off.
-        let mut injected = launch.clone();
-        injected.args.push("--dangerously-skip-permissions".into());
-        let error = ensure_permission_gate_preserved(&injected, &profile)
-            .expect_err("an undeclared bypass must be rejected");
-        assert!(error.to_string().contains("dangerously_skip_permissions"));
-    }
-
     #[tokio::test]
     async fn permission_gate_decision_is_audited_once_per_turn() {
         let (_home, _workspace, runtime) = acp_continuity_runtime();
@@ -6272,54 +6381,6 @@ mod acp_driver_tests {
         assert_eq!(data["decision_source"], "profile_default");
         assert_eq!(data["permission_mode"], "unattended");
         assert_eq!(data["telemetry_disabled"], true);
-    }
-
-    #[test]
-    fn interactive_permission_mode_keeps_the_bypass_closed_by_default() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let exec = execution(dir.path(), true);
-        let profile = resolve_profile(
-            &acp_config_with_mode("interactive", None),
-            &antigravity_binding(),
-            &exec,
-        )
-        .expect("profile");
-
-        // Operator approval is the only gate interactive mode has, so the
-        // harness' own auto-approval stays off until a profile opens it.
-        assert!(profile.permission_mode.is_interactive());
-        assert!(!profile.dangerously_skip_permissions);
-        assert_eq!(
-            profile.permission_bypass_source,
-            AcpPermissionBypassSource::InteractiveDefault
-        );
-        assert!(profile.disable_telemetry);
-        let (request, _env) = launch_request(&profile, &exec).expect("launch request");
-        let launch = profile.spec.build_launch(&request);
-        assert!(!launch
-            .args
-            .iter()
-            .any(|arg| arg == "--dangerously-skip-permissions"));
-        ensure_permission_gate_preserved(&launch, &profile).expect("nothing to admit");
-
-        // An explicit value still wins and is attributed to configuration.
-        let profile = resolve_profile(
-            &acp_config_with_mode("interactive", Some(true)),
-            &antigravity_binding(),
-            &exec,
-        )
-        .expect("profile");
-        assert!(profile.dangerously_skip_permissions);
-        assert_eq!(
-            profile.permission_bypass_source,
-            AcpPermissionBypassSource::Config
-        );
-        let (request, _env) = launch_request(&profile, &exec).expect("launch request");
-        let launch = profile.spec.build_launch(&request);
-        assert!(launch
-            .args
-            .iter()
-            .any(|arg| arg == "--dangerously-skip-permissions"));
     }
 
     #[tokio::test]
@@ -7234,51 +7295,6 @@ mod acp_driver_tests {
         assert_eq!(interaction.permission_calls.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn plan_subagent_and_usage_updates_project_as_read_only_evidence() {
-        let updates = vec![
-            SessionUpdate::Plan {
-                entries: vec![PlanEntry {
-                    content: "step one".into(),
-                    priority: None,
-                    status: Some("pending".into()),
-                }],
-            },
-            SessionUpdate::SubagentUpdate {
-                session_id: "sub-1".into(),
-                title: Some("child".into()),
-                description: None,
-                state: Some(json!("running")),
-            },
-            SessionUpdate::UsageUpdate {
-                used: 10,
-                size: 100,
-                cost: None,
-            },
-        ];
-        let projection = project_updates(&updates);
-        assert!(
-            projection.blocks.is_empty(),
-            "plan/subagent/usage updates never create model blocks"
-        );
-        let plan = projection
-            .evidence
-            .iter()
-            .find(|entry| entry["kind"] == "plan")
-            .expect("plan evidence");
-        assert_eq!(plan["entries"][0]["content"], "step one");
-        let subagent = projection
-            .evidence
-            .iter()
-            .find(|entry| entry["kind"] == "subagents")
-            .expect("subagent evidence");
-        assert_eq!(subagent["session_update"], "subagent_update");
-        assert_eq!(subagent["update"]["sessionId"], "sub-1");
-        let usage = projection.usage.as_ref().expect("usage projection");
-        assert_eq!(usage["used"], 10);
-        assert_eq!(usage["size"], 100);
-    }
-
     fn acp_turn_metadata() -> AcpTurnMetadata {
         AcpTurnMetadata::resolve(
             Some("turn-acp"),
@@ -7322,8 +7338,12 @@ mod acp_driver_tests {
     }
 
     #[test]
-    fn acp_turn_metadata_requires_an_assigned_turn_id() {
-        for missing in [None, Some(""), Some("   ")] {
+    fn acp_turn_metadata_validates_turn_id_and_work_item_precedence() {
+        for (case, missing) in [
+            ("none_turn_id", None),
+            ("empty_turn_id", Some("")),
+            ("blank_turn_id", Some("   ")),
+        ] {
             let error = AcpTurnMetadata::resolve(
                 missing,
                 0,
@@ -7332,18 +7352,41 @@ mod acp_driver_tests {
                 None,
                 crate::types::AuthorityClass::OperatorInstruction,
             )
-            .expect_err("an unassigned ACP turn must fail fast");
+            .expect_err(&format!(
+                "case={case}: an unassigned ACP turn must fail fast"
+            ));
             assert!(
                 error.to_string().contains("current_turn_id"),
-                "unexpected error: {error}"
+                "case={case}: unexpected error: {error}"
             );
         }
-    }
 
-    #[test]
-    fn acp_turn_metadata_work_item_precedence_matches_turn_record() {
-        let resolve = |execution, turn, agent| {
-            AcpTurnMetadata::resolve(
+        for (case, execution, turn, agent, expected) in [
+            (
+                "execution_some_wins",
+                Some(Some("execution")),
+                Some("turn"),
+                Some("agent"),
+                Some("execution"),
+            ),
+            (
+                "execution_explicit_none_wins",
+                Some(None),
+                Some("turn"),
+                Some("agent"),
+                None,
+            ),
+            (
+                "turn_fallback",
+                None,
+                Some("turn"),
+                Some("agent"),
+                Some("turn"),
+            ),
+            ("agent_fallback", None, None, Some("agent"), Some("agent")),
+            ("all_none", None, None, None, None),
+        ] {
+            let actual = AcpTurnMetadata::resolve(
                 Some("turn-acp"),
                 1,
                 execution,
@@ -7351,20 +7394,10 @@ mod acp_driver_tests {
                 agent,
                 crate::types::AuthorityClass::OperatorInstruction,
             )
-            .expect("turn metadata")
-            .work_item_id
-        };
-        assert_eq!(
-            resolve(Some(Some("execution")), Some("turn"), Some("agent")).as_deref(),
-            Some("execution")
-        );
-        assert_eq!(resolve(Some(None), Some("turn"), Some("agent")), None);
-        assert_eq!(
-            resolve(None, Some("turn"), Some("agent")).as_deref(),
-            Some("turn")
-        );
-        assert_eq!(resolve(None, None, Some("agent")).as_deref(), Some("agent"));
-        assert_eq!(resolve(None, None, None), None);
+            .unwrap_or_else(|err| panic!("case={case}: unexpected error: {err}"))
+            .work_item_id;
+            assert_eq!(actual.as_deref(), expected, "case={case}");
+        }
     }
 
     #[tokio::test]

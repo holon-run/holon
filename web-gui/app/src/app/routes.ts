@@ -95,7 +95,7 @@ export function pathForRoute(route: RouteKey, agentId?: string, templateId?: str
   }
   if (route === "templates") return "/templates";
   if (route === "templateDetail" && templateId) return `/templates/${encodeURIComponent(templateId)}`;
-  if (route === "settings") return "/settings";
+  if (route === "settings") return `/settings${queryString ? `?${queryString}` : ""}`;
   if (route === "agent" && agentId) return `/agents/${encodeURIComponent(agentId)}/conversation${queryString ? `?${queryString}` : ""}`;
   return "/";
 }

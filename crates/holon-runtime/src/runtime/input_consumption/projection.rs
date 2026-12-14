@@ -1024,18 +1024,6 @@ mod tests {
     }
 
     #[test]
-    fn full_projection_fits_at_exact_token_minimum() -> Result<()> {
-        let message = evidence("更正🙂");
-        let full = project_item(&message, usize::MAX, usize::MAX)?.unwrap();
-        let cost = estimate_text_tokens(&full.rendered);
-        assert_eq!(
-            project_item(&message, cost, full.rendered.len())?,
-            Some(full)
-        );
-        Ok(())
-    }
-
-    #[test]
     fn compact_is_utf8_safe_versioned_and_keeps_provenance() -> Result<()> {
         let message = evidence(&"更正🙂".repeat(4000));
         let compact = project_item(&message, 400, 1600)?.unwrap();

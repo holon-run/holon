@@ -92,6 +92,7 @@ impl RuntimeHost {
                 agent.into(),
                 Some(scope.identity_incarnation),
                 vec![],
+                vec![],
                 true,
                 move |host| match operation {
                     Operation::Timer(id) => host.runtime_db().cancel_timer_for_deletion(

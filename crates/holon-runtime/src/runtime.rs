@@ -6385,10 +6385,10 @@ impl RuntimeHandle {
                     .runtime_db
                     .operator_aborted_input(&record.agent_id, &record.message_id)?
             {
-                anyhow::ensure!(
-                    terminal_settlement_fence.is_none(),
-                    "operator abort won the terminal settlement fence"
-                );
+                let mut abort_fence = terminal_settlement_fence;
+                if let Some(fence) = abort_fence.as_mut() {
+                    fence.bind_command_abort(&self.inner.runtime_db)?;
+                }
                 let mut terminal = terminal_transition
                     .context("cancelled producer settlement requires its Turn")?
                     .terminal
@@ -6410,29 +6410,29 @@ impl RuntimeHandle {
                     provider_recovery_message: None,
                     terminal_tool_executions: Vec::new(),
                 };
-                return self
-                    .commit_queue_terminal_settlement_with_evidence(
-                        QueueEntryRecord {
-                            status: QueueEntryStatus::Aborted,
-                            updated_at: self.now(),
-                            ..record
-                        },
-                        vec![AuditEvent::legacy(
-                            "message_processing_aborted",
-                            serde_json::json!({
-                                "message_id": cancelled.turn_record.trigger.as_ref()
-                                    .and_then(|trigger| trigger.message_id.as_deref()),
-                                "reason": "operator_aborted",
-                            }),
-                        )],
-                        notify_scheduler,
-                        Some(&cancelled),
-                        None,
-                        Vec::new(),
-                        Vec::new(),
-                        None,
-                    )
-                    .await;
+                return Box::pin(self.commit_queue_terminal_settlement_with_evidence_inner(
+                    QueueEntryRecord {
+                        status: QueueEntryStatus::Aborted,
+                        updated_at: self.now(),
+                        ..record
+                    },
+                    vec![AuditEvent::legacy(
+                        "message_processing_aborted",
+                        serde_json::json!({
+                            "message_id": cancelled.turn_record.trigger.as_ref()
+                                .and_then(|trigger| trigger.message_id.as_deref()),
+                            "reason": "operator_aborted",
+                        }),
+                    )],
+                    notify_scheduler,
+                    Some(&cancelled),
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    abort_fence,
+                ))
+                .await;
             }
             let mut stopped_provider_pause = false;
             if let crate::runtime_db::transitions::QueueMutation::ParkProviderDispatch {
@@ -7785,6 +7785,23 @@ impl RuntimeHandle {
                 return Err(error);
             }
             Err(err) => {
+                if let Some(exit) = err.downcast_ref::<command_task::ForegroundCommandExit>() {
+                    if let Err(error) = self
+                        .settle_foreground_exit(message, original_run_id, processing_started, exit)
+                        .await
+                    {
+                        if self
+                            .original_run_was_settled_by_control_stop(message, original_run_id)?
+                        {
+                            return Ok(());
+                        }
+                        return Err(error).with_context(|| format!(
+                            "foreground_command_exit_blocked: agent={} run={} turn={:?} tool={}; verify ownership, then use quiescent startup recovery; do not rerun the command",
+                            message.agent_id, original_run_id, exit.pending.turn_id, exit.pending.id
+                        ));
+                    }
+                    return self.finish_interrupted_dispatch(original_run_id).await;
+                }
                 let aborted = err.downcast_ref::<CurrentRunAborted>().cloned();
                 let (terminal, queue_status, mut audit_events, failure_artifacts) = if let Some(
                     aborted,
@@ -7988,26 +8005,7 @@ impl RuntimeHandle {
                     }
                     return Err(error);
                 }
-                let failed_state = {
-                    let mut guard = self.begin_mutation().await?;
-                    if guard
-                        .current_run_abort
-                        .as_ref()
-                        .is_some_and(|handle| handle.run_id == original_run_id)
-                    {
-                        guard.current_run_abort = None;
-                    }
-                    guard.install_transient().await?;
-                    guard.state.clone()
-                };
-                self.append_state_changed_events(&failed_state).await?;
-                if !self.accepts_execution_admission() {
-                    return Ok(());
-                }
-                self.maybe_commit_turn_end_work_item_transition().await?;
-                self.record_closure_decision_event(Some(true)).await?;
-                self.maybe_emit_pending_system_tick(None).await?;
-                return Ok(());
+                return self.finish_interrupted_dispatch(original_run_id).await;
             }
         };
         {
@@ -8131,6 +8129,123 @@ impl RuntimeHandle {
                 source,
             },
         )
+    }
+
+    async fn settle_foreground_exit(
+        &self,
+        message: &MessageEnvelope,
+        run_id: &str,
+        started: std::time::Instant,
+        exit: &command_task::ForegroundCommandExit,
+    ) -> Result<()> {
+        let pending = &exit.pending;
+        let binding = exit
+            .binding
+            .as_ref()
+            .context("missing foreground execution binding")?;
+        let attempt_id = binding
+            .activation_id
+            .as_deref()
+            .context("missing foreground attempt")?;
+        let state = self.capture_committed_state().await?;
+        anyhow::ensure!(
+            binding.source_message_id == message.id
+                && state.current_execution_binding.as_ref() == Some(binding)
+                && pending.turn_id.as_ref() == Some(&binding.turn_id)
+                && pending.agent_id == message.agent_id
+                && pending
+                    .call_binding
+                    .as_ref()
+                    .is_some_and(|call| call.incarnation == self.instance_incarnation()),
+            "foreground command identity changed before settlement"
+        );
+        let record = QueueEntryRecord {
+            message_id: message.id.clone(),
+            agent_id: message.agent_id.clone(),
+            priority: message.priority.clone(),
+            // Interrupted queue entries remain eligible for redelivery. The
+            // Turn is interrupted, but this source must never be dispatched again.
+            status: QueueEntryStatus::Aborted,
+            created_at: message.created_at,
+            updated_at: Utc::now(),
+        };
+        let fence = crate::runtime_db::transitions::TerminalSettlementFence::for_command_exit(
+            &self.inner.runtime_db,
+            &record,
+            run_id,
+            attempt_id,
+            pending,
+        )?;
+        anyhow::ensure!(
+            state.current_run_id.as_deref() == Some(run_id)
+                || (state.current_run_id.is_none() && fence.has_command_abort()),
+            "foreground command run changed before settlement"
+        );
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let terminal = self
+            .build_turn_interrupted_record("foreground_command_exit", None, duration_ms)
+            .await;
+        anyhow::ensure!(
+            terminal.turn_id == binding.turn_id,
+            "foreground Turn changed"
+        );
+        let transition = turn::TurnTerminalTransition {
+            turn_record: self.build_turn_record(&terminal).await?,
+            terminal,
+            prepared_work_item_completion: None,
+            prepared_wait_for: None,
+            provider_recovery_message: None,
+            terminal_tool_executions: Vec::new(),
+        };
+        let event = AuditEvent::legacy(
+            "foreground_command_exit",
+            serde_json::json!({
+                "message_id": message.id,
+                "run_id": run_id,
+                "turn_id": binding.turn_id,
+                "attempt_id": attempt_id,
+                "tool_execution_id": pending.id,
+                "call_binding": pending.call_binding,
+                "reason": "external_outcome_unknown",
+            }),
+        );
+        // Never retry a conflicting settlement without the original owner fence.
+        self.commit_queue_terminal_settlement_with_evidence_inner(
+            record,
+            vec![event],
+            true,
+            Some(&transition),
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(Box::new(fence)),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn finish_interrupted_dispatch(&self, original_run_id: &str) -> Result<()> {
+        let failed_state = {
+            let mut guard = self.begin_mutation().await?;
+            if guard
+                .current_run_abort
+                .as_ref()
+                .is_some_and(|handle| handle.run_id == original_run_id)
+            {
+                guard.current_run_abort = None;
+            }
+            guard.install_transient().await?;
+            guard.state.clone()
+        };
+        self.append_state_changed_events(&failed_state).await?;
+        if !self.accepts_execution_admission() {
+            return Ok(());
+        }
+        self.maybe_commit_turn_end_work_item_transition().await?;
+        self.record_closure_decision_event(Some(true)).await?;
+        self.maybe_emit_pending_system_tick(None).await?;
+        Ok(())
     }
 
     pub(crate) async fn record_runtime_loop_failure(&self, error: &anyhow::Error) {

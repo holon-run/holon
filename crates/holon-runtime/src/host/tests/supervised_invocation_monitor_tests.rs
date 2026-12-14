@@ -1901,50 +1901,31 @@ async fn recovered_child_monitor_waits_for_active_child_task_result_wait() {
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
-async fn host_bootstrap_preserves_private_child_with_missing_task() {
+async fn host_bootstrap_preserves_private_children_and_blocks_archived_restart() {
     let (_home, host) = test_host();
     let config = host.config().as_ref().clone();
     let parent_agent_id = config.default_agent_id.clone();
 
-    let child = AgentIdentityRecord::new(
+    let orphan_child = AgentIdentityRecord::new(
         "child_orphan",
         AgentKind::Child,
         AgentVisibility::Private,
         AgentOwnership::ParentSupervised,
         AgentProfilePreset::PrivateChild,
-        Some(parent_agent_id),
+        Some(parent_agent_id.clone()),
         Some("missing-task".into()),
     );
-    host.append_agent_identity(&child).unwrap();
-    host.runtime_db().agent_identities().upsert(&child).unwrap();
-
-    let child_storage =
-        AppStorage::new_for_agent_for_test(host.agent_data_dir("child_orphan"), "child_orphan")
-            .unwrap();
-    child_storage
+    host.append_agent_identity(&orphan_child).unwrap();
+    host.runtime_db()
+        .agent_identities()
+        .upsert(&orphan_child)
+        .unwrap();
+    AppStorage::new_for_agent_for_test(host.agent_data_dir("child_orphan"), "child_orphan")
+        .unwrap()
         .write_agent_for_fixture(&AgentState::new("child_orphan"))
         .unwrap();
 
-    drop(host);
-
-    let restarted =
-        RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
-    let identity = restarted
-        .agent_identity_record("child_orphan")
-        .unwrap()
-        .expect("child identity should still be recorded without inferring deletion");
-    assert_eq!(identity.status, AgentRegistryStatus::Active);
-    assert!(restarted.agent_data_dir("child_orphan").exists());
-}
-
-#[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
-async fn archived_private_child_identity_cannot_restart_runtime() {
-    let (_home, host) = test_host();
-    let config = host.config().as_ref().clone();
-    let parent_agent_id = config.default_agent_id.clone();
-
-    let child = AgentIdentityRecord::new(
+    let archived_child = AgentIdentityRecord::new(
         "child_archived",
         AgentKind::Child,
         AgentVisibility::Private,
@@ -1953,28 +1934,14 @@ async fn archived_private_child_identity_cannot_restart_runtime() {
         Some(parent_agent_id),
         Some("task-1".into()),
     );
-    host.append_agent_identity(&child).unwrap();
-    host.runtime_db().agent_identities().upsert(&child).unwrap();
+    host.append_agent_identity(&archived_child).unwrap();
+    host.runtime_db()
+        .agent_identities()
+        .upsert(&archived_child)
+        .unwrap();
     host.archive_private_agent("child_archived").await.unwrap();
 
-    drop(host);
-
-    let restarted =
-        RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
-    let err = restarted.get_or_create_agent("child_archived").await;
-    assert!(err.is_err(), "archived child should not restart");
-    let err = err.err().unwrap();
-    assert!(err.to_string().contains("archived"));
-    assert!(!restarted.agent_data_dir("child_archived").exists());
-}
-
-#[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
-async fn host_bootstrap_preserves_child_without_recreating_missing_parent_storage() {
-    let (_home, host) = test_host();
-    let config = host.config().as_ref().clone();
-
-    let parent = AgentIdentityRecord::new(
+    let missing_parent = AgentIdentityRecord::new(
         "parent_missing",
         AgentKind::Named,
         AgentVisibility::Private,
@@ -1983,13 +1950,12 @@ async fn host_bootstrap_preserves_child_without_recreating_missing_parent_storag
         None,
         None,
     );
-    host.append_agent_identity(&parent).unwrap();
+    host.append_agent_identity(&missing_parent).unwrap();
     host.runtime_db()
         .agent_identities()
-        .upsert(&parent)
+        .upsert(&missing_parent)
         .unwrap();
-
-    let child = AgentIdentityRecord::new(
+    let child_missing_parent = AgentIdentityRecord::new(
         "child_parent_missing",
         AgentKind::Child,
         AgentVisibility::Private,
@@ -1998,29 +1964,69 @@ async fn host_bootstrap_preserves_child_without_recreating_missing_parent_storag
         Some("parent_missing".into()),
         Some("task-1".into()),
     );
-    host.append_agent_identity(&child).unwrap();
-    host.runtime_db().agent_identities().upsert(&child).unwrap();
-
-    let child_storage = AppStorage::new_for_agent_for_test(
+    host.append_agent_identity(&child_missing_parent).unwrap();
+    host.runtime_db()
+        .agent_identities()
+        .upsert(&child_missing_parent)
+        .unwrap();
+    AppStorage::new_for_agent_for_test(
         host.agent_data_dir("child_parent_missing"),
         "child_parent_missing",
     )
+    .unwrap()
+    .write_agent_for_fixture(&AgentState::new("child_parent_missing"))
     .unwrap();
-    child_storage
-        .write_agent_for_fixture(&AgentState::new("child_parent_missing"))
-        .unwrap();
 
     drop(host);
 
     let restarted =
         RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
-    let identity = restarted
+
+    let orphan_identity = restarted
+        .agent_identity_record("child_orphan")
+        .unwrap()
+        .expect("case=missing_task: child identity should still be recorded");
+    assert_eq!(
+        orphan_identity.status,
+        AgentRegistryStatus::Active,
+        "case=missing_task"
+    );
+    assert!(
+        restarted.agent_data_dir("child_orphan").exists(),
+        "case=missing_task"
+    );
+
+    let archived_err = restarted
+        .get_or_create_agent("child_archived")
+        .await
+        .err()
+        .expect("case=archived_child_blocks_restart: archived child should not restart");
+    assert!(
+        archived_err.to_string().contains("archived"),
+        "case=archived_child_blocks_restart: unexpected error {archived_err}"
+    );
+    assert!(
+        !restarted.agent_data_dir("child_archived").exists(),
+        "case=archived_child_blocks_restart"
+    );
+
+    let missing_parent_child_identity = restarted
         .agent_identity_record("child_parent_missing")
         .unwrap()
-        .expect("child identity should remain recorded without inferring deletion");
-    assert_eq!(identity.status, AgentRegistryStatus::Active);
-    assert!(restarted.agent_data_dir("child_parent_missing").exists());
-    assert!(!restarted.agent_data_dir("parent_missing").exists());
+        .expect("case=missing_parent_storage: child identity should remain recorded");
+    assert_eq!(
+        missing_parent_child_identity.status,
+        AgentRegistryStatus::Active,
+        "case=missing_parent_storage"
+    );
+    assert!(
+        restarted.agent_data_dir("child_parent_missing").exists(),
+        "case=missing_parent_storage"
+    );
+    assert!(
+        !restarted.agent_data_dir("parent_missing").exists(),
+        "case=missing_parent_storage: must not recreate missing parent storage"
+    );
 }
 
 #[cfg(holon_lib_test_shard = "d")]

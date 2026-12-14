@@ -1005,78 +1005,82 @@ async fn startup_consumed_result_owner_recovery(publication_fault: bool) {
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
-async fn startup_recovery_releases_stopped_execution_lane_without_starting_owner() {
+async fn startup_recovery_releases_inactive_execution_lanes_without_starting_or_reviving() {
     let (_home, mut host) = canonical_test_host();
-    let agent_id = "startup-stopped-execution-owner";
-    host.create_named_agent(agent_id, None).await.unwrap();
-    host.unload_runtime(agent_id).await;
-    let (_work_item_id, attempt_id) = seed_startup_consumed_result_attempt(&host, agent_id);
-    let storage = host.agent_storage(agent_id).unwrap();
-    let mut state = storage.read_agent().unwrap().unwrap();
-    state.status = AgentStatus::Stopped;
-    storage.write_agent_for_fixture(&state).unwrap();
+    let mut seeded = Vec::new();
+    for (case, agent_id, registry_status) in [
+        ("stopped", "startup-stopped-execution-owner", None),
+        (
+            "deleting",
+            "startup-deleting-execution",
+            Some(AgentRegistryStatus::Deleting),
+        ),
+        (
+            "deleted",
+            "startup-deleted-execution",
+            Some(AgentRegistryStatus::Deleted),
+        ),
+    ] {
+        host.create_named_agent(agent_id, None).await.unwrap();
+        host.unload_runtime(agent_id).await;
+        let (_work_item_id, attempt_id) = seed_startup_consumed_result_attempt(&host, agent_id);
+        match registry_status {
+            None => {
+                let storage = host.agent_storage(agent_id).unwrap();
+                let mut state = storage.read_agent().unwrap().unwrap();
+                state.status = AgentStatus::Stopped;
+                storage.write_agent_for_fixture(&state).unwrap();
+            }
+            Some(status) => {
+                let mut identity = host
+                    .runtime_db()
+                    .agent_identities()
+                    .latest(agent_id)
+                    .unwrap()
+                    .unwrap();
+                identity.status = status;
+                host.runtime_db()
+                    .agent_identities()
+                    .upsert(&identity)
+                    .unwrap();
+            }
+        }
+        seeded.push((case, agent_id, attempt_id, registry_status.is_none()));
+    }
 
     // Startup recovery runs on a new Host before any runtime activation.
     host = restart_fixture_host(host).await;
     host.recover_orphaned_queue_claims_at_startup()
         .await
         .unwrap();
-    assert!(host.try_get_loaded_runtime(agent_id).await.is_none());
-    assert_eq!(
-        storage.read_agent().unwrap().unwrap().status,
-        AgentStatus::Stopped
-    );
-    let execution = host
-        .runtime_db()
-        .transitions()
-        .load_execution_protocol_state_if_initialized(agent_id)
-        .unwrap()
-        .unwrap();
-    assert!(execution.open_attempt().is_none());
-    assert_eq!(
-        execution.attempts[&attempt_id].state,
-        ExecutionAttemptState::Interrupted
-    );
-}
 
-#[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
-async fn startup_recovery_releases_deleted_execution_lane_without_reviving_identity() {
-    let (_home, mut host) = canonical_test_host();
-    for (agent_id, status) in [
-        ("startup-deleting-execution", AgentRegistryStatus::Deleting),
-        ("startup-deleted-execution", AgentRegistryStatus::Deleted),
-    ] {
-        host.create_named_agent(agent_id, None).await.unwrap();
-        host.unload_runtime(agent_id).await;
-        let (_work_item_id, attempt_id) = seed_startup_consumed_result_attempt(&host, agent_id);
-        let mut identity = host
-            .runtime_db()
-            .agent_identities()
-            .latest(agent_id)
-            .unwrap()
-            .unwrap();
-        identity.status = status;
-        host.runtime_db()
-            .agent_identities()
-            .upsert(&identity)
-            .unwrap();
-        // Startup recovery runs on a new Host before any runtime activation.
-        host = restart_fixture_host(host).await;
-        host.recover_orphaned_queue_claims_at_startup()
-            .await
-            .unwrap();
-        assert!(host.try_get_loaded_runtime(agent_id).await.is_none());
+    for (case, agent_id, attempt_id, expect_stopped_state) in seeded {
+        assert!(
+            host.try_get_loaded_runtime(agent_id).await.is_none(),
+            "case={case}: recovery must not start inactive agent"
+        );
+        if expect_stopped_state {
+            let storage = host.agent_storage(agent_id).unwrap();
+            assert_eq!(
+                storage.read_agent().unwrap().unwrap().status,
+                AgentStatus::Stopped,
+                "case={case}: stopped agent status should remain Stopped"
+            );
+        }
         let execution = host
             .runtime_db()
             .transitions()
             .load_execution_protocol_state_if_initialized(agent_id)
             .unwrap()
             .unwrap();
-        assert!(execution.open_attempt().is_none());
+        assert!(
+            execution.open_attempt().is_none(),
+            "case={case}: open attempt should be cleared"
+        );
         assert_eq!(
             execution.attempts[&attempt_id].state,
-            ExecutionAttemptState::Interrupted
+            ExecutionAttemptState::Interrupted,
+            "case={case}: attempt should transition to Interrupted"
         );
     }
 }

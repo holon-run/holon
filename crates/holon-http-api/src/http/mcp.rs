@@ -2,7 +2,9 @@
 //! host-proxied on-demand MCP tool calls (`holon mcp <list|tools|call>`).
 
 use super::{
-    error_response, http_error, inbox::authorize_inbox_target, ApiJson, AppState, HttpErrorEnvelope,
+    authentication_error_response, authorize_control, control::declared_control_caller,
+    error_response, http_error, inbox::authorize_inbox_target, ApiJson, AppState,
+    HttpErrorEnvelope,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -11,9 +13,10 @@ use axum::{
     Json,
 };
 use holon_runtime::mcp::{
-    McpClientErrorKind, McpHostError, McpInstallationListResult, McpSubscriptionAddRequest,
-    McpSubscriptionAddResult, McpSubscriptionDiagnosticItem, McpSubscriptionRemoveResult,
-    McpSubscriptionSummary, McpToolCallOutcome, McpToolListResult,
+    McpClientErrorKind, McpConnectorSessionKillResult, McpConnectorSessionListResult,
+    McpConnectorSessionRestartResult, McpHostError, McpInstallationListResult,
+    McpSubscriptionAddRequest, McpSubscriptionAddResult, McpSubscriptionDiagnosticItem,
+    McpSubscriptionRemoveResult, McpSubscriptionSummary, McpToolCallOutcome, McpToolListResult,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -55,6 +58,10 @@ fn mcp_error(error: McpHostError) -> (StatusCode, Json<Value>) {
         McpHostError::SubscriptionNotFound(message) => http_error(
             StatusCode::NOT_FOUND,
             HttpErrorEnvelope::new("subscription_not_found", message),
+        ),
+        McpHostError::SessionNotFound(message) => http_error(
+            StatusCode::NOT_FOUND,
+            HttpErrorEnvelope::new("session_not_found", message),
         ),
         ref err @ McpHostError::Client(_) => {
             let message = err.to_string();
@@ -330,6 +337,92 @@ pub(super) async fn tools_call(
     Ok(Json(McpToolCallResponse {
         ok: true,
         agent_id,
+        result,
+    }))
+}
+
+// ── Connector MCP Session management endpoints ─────────────────────────────
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ConnectorSessionsQuery {
+    #[serde(default)]
+    agent_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct McpConnectorSessionListResponse {
+    pub ok: bool,
+    #[serde(flatten)]
+    pub result: McpConnectorSessionListResult,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpConnectorSessionKillRequest {
+    pub session_key: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct McpConnectorSessionKillResponse {
+    pub ok: bool,
+    #[serde(flatten)]
+    pub result: McpConnectorSessionKillResult,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct McpConnectorSessionRestartResponse {
+    pub ok: bool,
+    #[serde(flatten)]
+    pub result: McpConnectorSessionRestartResult,
+}
+
+pub(super) async fn connector_sessions_list(
+    State(state): State<Arc<AppState>>,
+    Path(connector_id): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<ConnectorSessionsQuery>,
+) -> HttpResult<Json<McpConnectorSessionListResponse>> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let _ = declared_control_caller(&headers)?;
+    let result = state
+        .host
+        .mcp_list_connector_sessions(&connector_id, query.agent_id.as_deref())
+        .await
+        .map_err(mcp_error)?;
+    Ok(Json(McpConnectorSessionListResponse { ok: true, result }))
+}
+
+pub(super) async fn connector_session_kill(
+    State(state): State<Arc<AppState>>,
+    Path(connector_id): Path<String>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<McpConnectorSessionKillRequest>,
+) -> HttpResult<Json<McpConnectorSessionKillResponse>> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let _ = declared_control_caller(&headers)?;
+    let result = state
+        .host
+        .mcp_kill_connector_session(&connector_id, &request.session_key)
+        .await
+        .map_err(mcp_error)?;
+    Ok(Json(McpConnectorSessionKillResponse { ok: true, result }))
+}
+
+pub(super) async fn connector_sessions_restart(
+    State(state): State<Arc<AppState>>,
+    Path(connector_id): Path<String>,
+    headers: HeaderMap,
+) -> HttpResult<Json<McpConnectorSessionRestartResponse>> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let _ = declared_control_caller(&headers)?;
+    let result = state
+        .host
+        .mcp_restart_connector_sessions(&connector_id)
+        .await
+        .map_err(mcp_error)?;
+    Ok(Json(McpConnectorSessionRestartResponse {
+        ok: true,
         result,
     }))
 }

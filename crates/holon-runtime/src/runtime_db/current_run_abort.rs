@@ -188,10 +188,11 @@ fn identity_incarnation_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<Optio
 
 /// A broad input fence (including historical and live-input matches) is
 /// sufficient to reject completion, but cannot authorize an abort retry.
-pub(crate) fn zero_attempt_abort_intent_tx(
+pub(crate) fn exact_abort_intent_tx(
     tx: &Transaction<'_>,
     turn: &crate::types::TurnRecord,
     message_id: &str,
+    activation_id: Option<&str>,
 ) -> Result<CurrentRunAbortIntent> {
     let incarnation =
         identity_incarnation_tx(tx, &turn.agent_id)?.context("missing abort identity")?;
@@ -209,7 +210,7 @@ pub(crate) fn zero_attempt_abort_intent_tx(
             && intent.run_id == run_id
             && intent.source_message_id == message_id
             && intent.turn_id.as_deref() == Some(turn.turn_id.as_str())
-            && intent.activation_id.is_none(),
+            && intent.activation_id.as_deref() == activation_id,
         "terminal settlement abort intent does not match the original Turn"
     );
     Ok(intent)

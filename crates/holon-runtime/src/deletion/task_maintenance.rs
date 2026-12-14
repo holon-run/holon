@@ -36,6 +36,7 @@ impl RuntimeHost {
                         agent_id.into(),
                         Some(scope.identity_incarnation),
                         vec![],
+                        vec![],
                         true,
                         move |host| {
                             host.runtime_db().cancel_task_for_deletion(

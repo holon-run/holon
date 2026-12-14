@@ -1,6 +1,7 @@
 use anyhow::Result;
 use chrono::Utc;
-use serde::Serialize;
+use scraper::{Html, Node};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio_stream::StreamExt;
@@ -33,7 +34,7 @@ pub struct WebFetchRequest {
     pub extract_mode: ExtractMode,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebFetchResponse {
     pub url: String,
     pub final_url: Option<String>,
@@ -41,15 +42,22 @@ pub struct WebFetchResponse {
     pub content_type: Option<String>,
     pub bytes_read: usize,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_max_chars: Option<usize>,
     pub sha256: String,
     pub fetched_at: String,
-    pub source: &'static str,
+    pub source: String,
     /// Configured ID of the remote provider that served this fetch;
     /// `None` for the local HTTP route.
     pub provider_id: Option<String>,
     /// Whether `status` reports the target page or the provider API HTTP status.
-    pub status_source: &'static str,
+    pub status_source: String,
     pub text: String,
+    #[serde(default)]
     pub summary_text: String,
 }
 
@@ -97,12 +105,12 @@ pub async fn fetch(request: WebFetchRequest, config: &WebFetchConfig) -> Result<
         let (bytes, response_truncated) = read_limited(response, config.max_response_bytes).await?;
         let sha256 = format!("{:x}", Sha256::digest(&bytes));
         let extracted = extract_content(&bytes, content_type.as_deref(), request.extract_mode);
-        let max_chars = request
+        let effective_max_chars = request
             .max_chars
             .unwrap_or(config.max_chars)
             .min(config.max_chars);
-        let output_truncated = extracted.chars().count() > max_chars;
-        let text = truncate_text(&extracted, max_chars);
+        let output_truncated = extracted.chars().count() > effective_max_chars;
+        let text = truncate_text(&extracted, effective_max_chars);
         let wrapped = external_content_wrapper(&current_url, &text);
         let truncated = response_truncated || output_truncated;
         return Ok(WebFetchResponse {
@@ -112,11 +120,14 @@ pub async fn fetch(request: WebFetchRequest, config: &WebFetchConfig) -> Result<
             content_type,
             bytes_read: bytes.len(),
             truncated,
+            response_truncated: Some(response_truncated),
+            output_truncated: Some(output_truncated),
+            effective_max_chars: Some(effective_max_chars),
             sha256,
             fetched_at: Utc::now().to_rfc3339(),
-            source: "local_http",
+            source: "local_http".to_string(),
             provider_id: None,
-            status_source: "target_http",
+            status_source: "target_http".to_string(),
             summary_text: format!("{} {}", status.as_u16(), current_url),
             text: wrapped,
         });
@@ -340,8 +351,8 @@ async fn read_limited(response: wreq::Response, max_bytes: usize) -> Result<(Vec
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
-        if bytes.len() + chunk.len() > max_bytes {
-            let remaining = max_bytes.saturating_sub(bytes.len());
+        let remaining = max_bytes.saturating_sub(bytes.len());
+        if chunk.len() > remaining {
             bytes.extend_from_slice(&chunk[..remaining]);
             truncated = true;
             break;
@@ -355,13 +366,18 @@ fn extract_content(bytes: &[u8], content_type: Option<&str>, mode: ExtractMode) 
     let raw = String::from_utf8_lossy(bytes).to_string();
     match mode {
         ExtractMode::Raw => raw,
-        ExtractMode::Text => strip_html_tags(&raw),
-        ExtractMode::Auto => {
-            if content_type
-                .map(|value| value.to_ascii_lowercase().contains("html"))
-                .unwrap_or(false)
+        ExtractMode::Text => {
+            if is_html_content_type(content_type)
+                || (content_type.is_none() && looks_like_html(&raw))
             {
-                strip_html_tags(&raw)
+                extract_html_text(&raw)
+            } else {
+                raw
+            }
+        }
+        ExtractMode::Auto => {
+            if is_html_content_type(content_type) {
+                extract_html_text(&raw)
             } else {
                 raw
             }
@@ -369,40 +385,177 @@ fn extract_content(bytes: &[u8], content_type: Option<&str>, mode: ExtractMode) 
     }
 }
 
-fn strip_html_tags(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut in_tag = false;
-    let mut last_was_space = false;
-    for ch in input.chars() {
-        match ch {
-            '<' => {
-                in_tag = true;
-                if !last_was_space {
-                    output.push(' ');
-                    last_was_space = true;
+fn is_html_content_type(content_type: Option<&str>) -> bool {
+    content_type
+        .and_then(|value| value.split(';').next())
+        .map(|media_type| {
+            let media_type = media_type.trim().to_ascii_lowercase();
+            media_type == "text/html" || media_type == "application/xhtml+xml"
+        })
+        .unwrap_or(false)
+}
+
+fn looks_like_html(input: &str) -> bool {
+    let trimmed = input.trim_start_matches('\u{feff}').trim_start();
+    if !trimmed.starts_with('<') {
+        return false;
+    }
+    let prefix: String = trimmed
+        .chars()
+        .take(32)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if prefix.starts_with("<!doctype html") {
+        return true;
+    }
+    const HTML_START_TAGS: &[&str] = &[
+        "html", "head", "body", "article", "main", "section", "div", "p", "h1", "h2", "h3", "h4",
+        "h5", "h6",
+    ];
+    let after_lt = &prefix[1..];
+    HTML_START_TAGS.iter().any(|tag| {
+        after_lt.strip_prefix(tag).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with('>')
+                || rest.starts_with('/')
+                || rest.starts_with(char::is_whitespace)
+        })
+    })
+}
+
+#[derive(Clone, Copy)]
+enum ElementBreak {
+    None,
+    Space,
+    Newline,
+}
+
+struct HtmlTextExtractor {
+    output: String,
+    pending_space: bool,
+    pending_newline: bool,
+}
+
+impl HtmlTextExtractor {
+    fn new() -> Self {
+        Self {
+            output: String::new(),
+            pending_space: false,
+            pending_newline: false,
+        }
+    }
+
+    fn push_break(&mut self, brk: ElementBreak) {
+        match brk {
+            ElementBreak::None => {}
+            ElementBreak::Space => self.push_space(),
+            ElementBreak::Newline => self.push_newline(),
+        }
+    }
+
+    fn push_newline(&mut self) {
+        if !self.output.is_empty() {
+            self.pending_newline = true;
+            self.pending_space = false;
+        }
+    }
+
+    fn push_space(&mut self) {
+        if !self.output.is_empty() && !self.pending_newline {
+            self.pending_space = true;
+        }
+    }
+
+    fn push_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            if ch.is_whitespace() {
+                self.push_space();
+            } else {
+                if self.pending_newline {
+                    self.output.push('\n');
+                    self.pending_newline = false;
+                    self.pending_space = false;
+                } else if self.pending_space {
+                    self.output.push(' ');
+                    self.pending_space = false;
                 }
-            }
-            '>' => in_tag = false,
-            _ if in_tag => {}
-            _ if ch.is_whitespace() => {
-                if !last_was_space {
-                    output.push(' ');
-                    last_was_space = true;
-                }
-            }
-            _ => {
-                output.push(ch);
-                last_was_space = false;
+                self.output.push(ch);
             }
         }
     }
-    output
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .trim()
-        .to_string()
+}
+
+fn is_skipped_html_element(tag: &str) -> bool {
+    matches!(
+        tag,
+        "script"
+            | "style"
+            | "noscript"
+            | "template"
+            | "svg"
+            | "iframe"
+            | "object"
+            | "embed"
+            | "canvas"
+    )
+}
+
+fn html_element_break(tag: &str) -> ElementBreak {
+    match tag {
+        "address" | "article" | "aside" | "blockquote" | "br" | "caption" | "dd" | "details"
+        | "dialog" | "div" | "dl" | "dt" | "fieldset" | "figcaption" | "figure" | "footer"
+        | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup" | "hr" | "li"
+        | "main" | "nav" | "ol" | "p" | "pre" | "section" | "summary" | "table" | "tbody"
+        | "tfoot" | "thead" | "title" | "tr" | "ul" => ElementBreak::Newline,
+        "td" | "th" | "option" => ElementBreak::Space,
+        _ => ElementBreak::None,
+    }
+}
+
+fn extract_html_text(input: &str) -> String {
+    enum WalkStep<N> {
+        Enter(N),
+        Exit(ElementBreak),
+    }
+
+    let document = Html::parse_document(input);
+    let mut extractor = HtmlTextExtractor::new();
+    let mut stack = vec![WalkStep::Enter(document.tree.root())];
+
+    while let Some(step) = stack.pop() {
+        match step {
+            WalkStep::Exit(brk) => extractor.push_break(brk),
+            WalkStep::Enter(node) => match node.value() {
+                Node::Text(text) => extractor.push_text(text.as_ref()),
+                Node::Element(element) => {
+                    let tag = element.name();
+                    if is_skipped_html_element(tag) {
+                        continue;
+                    }
+                    let brk = html_element_break(tag);
+                    extractor.push_break(brk);
+                    if !matches!(brk, ElementBreak::None) {
+                        stack.push(WalkStep::Exit(brk));
+                    }
+                    let mut child = node.last_child();
+                    while let Some(current) = child {
+                        stack.push(WalkStep::Enter(current));
+                        child = current.prev_sibling();
+                    }
+                }
+                Node::Document | Node::Fragment => {
+                    let mut child = node.last_child();
+                    while let Some(current) = child {
+                        stack.push(WalkStep::Enter(current));
+                        child = current.prev_sibling();
+                    }
+                }
+                Node::Doctype(_) | Node::Comment(_) | Node::ProcessingInstruction(_) => {}
+            },
+        }
+    }
+
+    extractor.output
 }
 
 pub(crate) fn external_content_wrapper(url: &Url, text: &str) -> String {

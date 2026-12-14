@@ -15,6 +15,8 @@ use std::time::Duration;
 
 const DEADLINE: Duration = Duration::from_secs(5);
 
+mod command_exit;
+
 fn operator_abort_outcome(effect: Option<TurnWorkItemEffect>) -> ExecutionOutcome {
     ExecutionOutcome::Turn(TurnSettlement {
         outcome: TurnOutcome::Interrupted {

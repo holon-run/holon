@@ -1,5 +1,9 @@
 use anyhow::{anyhow, bail, Result};
-use holon::{cli::ConnectorCommands, client::LocalClient, config::AppConfig};
+use holon::{
+    cli::{ConnectorCommands, ConnectorSessionCommands},
+    client::LocalClient,
+    config::AppConfig,
+};
 use serde_json::{json, Map, Value};
 use std::io::{self, Read};
 use url::Url;
@@ -7,53 +11,117 @@ use url::Url;
 pub(super) async fn handle(config: AppConfig, command: ConnectorCommands) -> Result<()> {
     let caller = super::control_caller()?;
     let client = LocalClient::new(config)?.with_caller_agent_id(caller.clone())?;
-    let explicit_agent = match &command {
-        ConnectorCommands::List { agent }
-        | ConnectorCommands::Tools { agent, .. }
-        | ConnectorCommands::Call { agent, .. } => agent.as_deref(),
-    };
-    let agent_id = super::control_target(&client, explicit_agent, caller.as_deref()).await?;
-
-    let mut url = Url::parse("http://localhost")?;
-    url.path_segments_mut()
-        .map_err(|_| anyhow!("failed to construct connector path"))?
-        .extend(["control", "agents", &agent_id, "connectors"]);
 
     let response: Value = match command {
-        ConnectorCommands::List { .. } => client.get_control_json(url.path()).await?,
-        ConnectorCommands::Tools { connector_id, .. } => {
-            validate_segment(&connector_id, "connector ID")?;
-            url.path_segments_mut()
-                .map_err(|_| anyhow!("failed to construct connector tools path"))?
-                .extend([&connector_id, "tools"]);
-            client.get_control_json(url.path()).await?
-        }
-        ConnectorCommands::Call {
+        ConnectorCommands::Sessions {
             connector_id,
-            tool_name,
-            args,
-            args_json,
-            args_stdin,
-            ..
+            agent,
         } => {
             validate_segment(&connector_id, "connector ID")?;
-            if tool_name.trim().is_empty() {
-                bail!("tool_name must not be empty");
-            }
-            let arguments = if args_stdin {
-                read_stdin_arguments(io::stdin().lock())?
-            } else {
-                parse_key_value_and_json_args(&args, args_json.as_deref())?
-            };
+            let mut url = Url::parse("http://localhost")?;
             url.path_segments_mut()
-                .map_err(|_| anyhow!("failed to construct connector tool call path"))?
-                .extend([&connector_id, "tools", "call"]);
-            let body = if arguments.is_empty() && args_json.is_none() && !args_stdin {
-                json!({ "tool_name": tool_name })
-            } else {
-                json!({ "tool_name": tool_name, "arguments": Value::Object(arguments) })
+                .map_err(|_| anyhow!("failed to construct connector sessions path"))?
+                .extend(["control", "connectors", &connector_id, "sessions"]);
+            if let Some(agent_id) = agent.as_deref() {
+                validate_segment(agent_id, "agent ID")?;
+                url.query_pairs_mut().append_pair("agent_id", agent_id);
+            }
+            let path = match url.query() {
+                Some(query) => format!("{}?{query}", url.path()),
+                None => url.path().to_string(),
             };
-            client.post_control_json(url.path(), &body).await?
+            client.get_control_json(&path).await?
+        }
+        ConnectorCommands::Session {
+            command:
+                ConnectorSessionCommands::Kill {
+                    connector_id,
+                    session_key,
+                },
+        } => {
+            validate_segment(&connector_id, "connector ID")?;
+            if session_key.trim().is_empty() {
+                bail!("session_key must not be empty");
+            }
+            let mut url = Url::parse("http://localhost")?;
+            url.path_segments_mut()
+                .map_err(|_| anyhow!("failed to construct connector session kill path"))?
+                .extend(["control", "connectors", &connector_id, "sessions", "kill"]);
+            client
+                .post_control_json(url.path(), &json!({ "session_key": session_key }))
+                .await?
+        }
+        ConnectorCommands::RestartSessions { connector_id } => {
+            validate_segment(&connector_id, "connector ID")?;
+            let mut url = Url::parse("http://localhost")?;
+            url.path_segments_mut()
+                .map_err(|_| anyhow!("failed to construct connector sessions restart path"))?
+                .extend([
+                    "control",
+                    "connectors",
+                    &connector_id,
+                    "sessions",
+                    "restart",
+                ]);
+            client.post_control_json(url.path(), &json!({})).await?
+        }
+        command => {
+            let explicit_agent = match &command {
+                ConnectorCommands::List { agent }
+                | ConnectorCommands::Tools { agent, .. }
+                | ConnectorCommands::Call { agent, .. } => agent.as_deref(),
+                ConnectorCommands::Sessions { .. }
+                | ConnectorCommands::Session { .. }
+                | ConnectorCommands::RestartSessions { .. } => unreachable!(),
+            };
+            let agent_id =
+                super::control_target(&client, explicit_agent, caller.as_deref()).await?;
+
+            let mut url = Url::parse("http://localhost")?;
+            url.path_segments_mut()
+                .map_err(|_| anyhow!("failed to construct connector path"))?
+                .extend(["control", "agents", &agent_id, "connectors"]);
+
+            match command {
+                ConnectorCommands::List { .. } => client.get_control_json(url.path()).await?,
+                ConnectorCommands::Tools { connector_id, .. } => {
+                    validate_segment(&connector_id, "connector ID")?;
+                    url.path_segments_mut()
+                        .map_err(|_| anyhow!("failed to construct connector tools path"))?
+                        .extend([&connector_id, "tools"]);
+                    client.get_control_json(url.path()).await?
+                }
+                ConnectorCommands::Call {
+                    connector_id,
+                    tool_name,
+                    args,
+                    args_json,
+                    args_stdin,
+                    ..
+                } => {
+                    validate_segment(&connector_id, "connector ID")?;
+                    if tool_name.trim().is_empty() {
+                        bail!("tool_name must not be empty");
+                    }
+                    let arguments = if args_stdin {
+                        read_stdin_arguments(io::stdin().lock())?
+                    } else {
+                        parse_key_value_and_json_args(&args, args_json.as_deref())?
+                    };
+                    url.path_segments_mut()
+                        .map_err(|_| anyhow!("failed to construct connector tool call path"))?
+                        .extend([&connector_id, "tools", "call"]);
+                    let body = if arguments.is_empty() && args_json.is_none() && !args_stdin {
+                        json!({ "tool_name": tool_name })
+                    } else {
+                        json!({ "tool_name": tool_name, "arguments": Value::Object(arguments) })
+                    };
+                    client.post_control_json(url.path(), &body).await?
+                }
+                ConnectorCommands::Sessions { .. }
+                | ConnectorCommands::Session { .. }
+                | ConnectorCommands::RestartSessions { .. } => unreachable!(),
+            }
         }
     };
     super::print_json(&response)

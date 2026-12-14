@@ -119,7 +119,7 @@ order: 25
 | `agent_id` | 已停止 agent 和无当前 run 冲突 | 与被拒操作相关的 agent。 |
 | `after_seq` / `event_seq` | 事件分页/SSE 游标错误 | 在重放窗口中不可用的游标序列。 |
 | `requested_run_id` / `current_run_id` | 当前 run abort 冲突 | 过期的请求 run 和当前活跃 run。 |
-| `skill_name`、`destination`、`manager`、`package`、`exit_status`、`stdout`、`stderr`、`timeout_seconds` | skill 安装错误 | skill manager 或远程安装器的诊断。 |
+| `skill_name`、`destination`、`destinations`、`effective_scope`、`effective_path`、`sources`、`changed`、`manager`、`package`、`exit_status`、`stdout`、`stderr`、`timeout_seconds` | skill 安装/禁用错误 | skill manager、远程安装器或 Agent 本地卸载诊断信息。 |
 
 已知的稳定错误 `code` 值：
 
@@ -130,6 +130,11 @@ order: 25
 | `stale_run_id` | `409` | abort 请求指定的 run 已不再是当前 run。 |
 | `no_current_run` | `409` | abort 请求找不到可中止的活跃 run。 |
 | `skill_already_installed` | `409` | skill 目标位置已存在。 |
+| `skill_not_agent_installed` | `409` | 目标 agent 本地技能目录未安装该 skill，但存在有效的 `workspace` 或 `user_global` 发现来源；未做任何文件更改。 |
+| `ambiguous_skill_installation` | `409` | 目标 agent 下多个不同本地技能根目录存在同名安装；未删除任何副本。 |
+| `invalid_skill_installation` | `409` | 目标 agent 下匹配路径不是有效的 skill 安装（缺少 `SKILL.md` 且非符号链接）。 |
+| `skill_not_found` | `404` | 目标 agent 既无本地安装也无任何有效发现来源。 |
+| `invalid_skill_name` | `400` | 请求的 skill 名称为空或不是不含路径穿越的单个路径组件。 |
 | `skill_manager_unavailable` | `424` | 所需的 skill manager 可执行文件不可用。 |
 | `remote_skill_install_failed` | `502` | 远程 skill 安装器以失败状态退出。 |
 | `remote_skill_install_timeout` | `504` | 远程 skill 安装器超时。 |
@@ -327,9 +332,9 @@ Skill 管理把库操作和 agent 启用分开：
 | `GET` | `/api/agents/:agent_id/skills` | 无 | `{ ok, agent_id, skills }` | 实验性 | 列出为某个 agent 启用的 skill。 |
 | `GET` | `/api/agents/:agent_id/skills/:skill_id` | 无 | `{ ok, skill, content }` | 实验性 | 以目标 agent 的活跃 execution root 作为版本上下文，返回一个有效 skill。 |
 | `POST` | `/api/control/agents/:agent_id/skills/enable` | `{ name, copy? }` | `{ ok, agent_id, skill_name }` | 实验性 | 为某个 agent 启用一个库 skill。 |
-| `POST` | `/api/control/agents/:agent_id/skills/disable` | `{ name }` | `{ ok, agent_id, skill_name }` | 实验性 | 为某个 agent 禁用一个 skill。 |
+| `POST` | `/api/control/agents/:agent_id/skills/disable` | `{ name }` | `{ ok, agent_id, skill_name, removed_path, still_effective, remaining_effective_source?, remaining_sources?, warning? }` | 实验性 | 卸载目标 agent 的本地 skill 安装。仅由 `workspace` 或 `user_global` 提供时返回 `409 skill_not_agent_installed`，均不存在时返回 `404 skill_not_found`，非法名称返回 `400 invalid_skill_name`，多本地安装根歧义返回 `409 ambiguous_skill_installation`。 |
 | `POST` | `/api/control/agents/:agent_id/skills/install` | `{ kind }` | `{ ok, agent_id, skill_name }` | 已废弃 | add/enable 的兼容别名。 |
-| `POST` | `/api/control/agents/:agent_id/skills/uninstall` | `{ name }` | `{ ok, agent_id, skill_name }` | 已废弃 | remove/disable 的兼容别名。 |
+| `POST` | `/api/control/agents/:agent_id/skills/uninstall` | `{ name }` | `{ ok, agent_id, skill_name, removed_path, still_effective, compat, remaining_effective_source?, remaining_sources?, warning? }` | 已废弃 | `/skills/disable` 的兼容别名，保持相同的本地卸载语义与错误契约。 |
 
 ### Webhook 与已废弃回调能力入口
 

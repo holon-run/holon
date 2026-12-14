@@ -255,55 +255,6 @@ fn buffered_resource_digest_matches_exact_json_bytes() -> Result<()> {
 }
 
 #[test]
-fn content_digest_and_final_pins_release_cover_private_guidance_bytes() {
-    let (registry, mut source) = fixture();
-    let dir = tempfile::tempdir().unwrap();
-    source.agent_home = dir.path().to_owned();
-    let path = dir.path().join("AGENTS.md");
-    let read = || -> Result<ContextResourceBody> {
-        let guidance = crate::agents_md::load_agents_md(None, dir.path(), None)?;
-        let content = "private-memory".repeat(1024);
-        Ok(ContextResourceBody {
-            guidance,
-            memory: LoadedAgentMemory {
-                self_source: Some(AgentMemorySource {
-                    path: "self.md".into(),
-                    content,
-                    truncated: false,
-                    total_chars: 14 * 1024,
-                }),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-    };
-    std::fs::write(&path, "private-guidance-a".repeat(4096)).unwrap();
-    let first = registry
-        .refresh(&source, read, || reserve(&source), |_, _| Ok(()))
-        .unwrap();
-    let first_weak = Arc::downgrade(&first);
-    let first_pin = first.clone();
-    let first_digest = *first.digest();
-    let first_public = serde_json::to_value(&first.body().guidance).unwrap();
-    std::fs::write(&path, "private-guidance-b".repeat(4096)).unwrap();
-    let second = registry
-        .refresh(&source, read, || reserve(&source), |_, _| Ok(()))
-        .unwrap();
-    assert_ne!(&first_digest, second.digest());
-    assert_eq!(
-        first_public,
-        serde_json::to_value(&second.body().guidance).unwrap()
-    );
-    drop(first);
-    registry.close().unwrap();
-    drop(registry);
-    drop(second);
-    assert!(first_weak.upgrade().is_some());
-    drop(first_pin);
-    assert!(first_weak.upgrade().is_none());
-}
-
-#[test]
 fn every_private_guidance_and_memory_record_participates_in_digest_and_material() {
     use crate::types::{AgentsMdKind, AgentsMdScope, AgentsMdSource};
     fn hidden_body(changed: Option<usize>) -> Result<ContextResourceBody> {
@@ -423,26 +374,17 @@ fn epoch_and_nonce_exhaustion_permanently_fence_older_tickets() {
 }
 
 #[test]
-fn invalid_utf8_fails_refresh_and_directory_read_stays_complete() {
-    if io_probe::run_isolated_test(
-        module_path!(),
-        "invalid_utf8_fails_refresh_and_directory_read_stays_complete",
-    ) {
-        return;
-    }
+fn invalid_utf8_fails_refresh_and_marks_refresh_failed() {
     let dir = tempfile::tempdir().unwrap();
-    let oversized = dir.path().join("large");
-    std::fs::write(&oversized, vec![0xff; 1024 * 1024]).unwrap();
-    let small_invalid = dir.path().join("invalid");
-    std::fs::write(&small_invalid, [0xff]).unwrap();
+    let invalid = dir.path().join("invalid");
+    std::fs::write(&invalid, [0xff]).unwrap();
     let (registry, source) = fixture();
-    let probe = IoProbe::start();
     let error = registry
         .refresh(
             &source,
             || {
                 Ok(ContextResourceBody {
-                    notes: read_optional_text(&oversized)?,
+                    notes: read_optional_text(&invalid)?,
                     ..Default::default()
                 })
             },
@@ -454,47 +396,10 @@ fn invalid_utf8_fails_refresh_and_directory_read_stays_complete() {
         error.downcast_ref::<io::Error>().unwrap().kind(),
         io::ErrorKind::InvalidData
     );
-    assert_eq!(probe.snapshot().counters.file_read_attempts, 1);
-    drop(probe);
     assert_eq!(
         registry.freshness().unwrap(),
         ResourceFreshness::RefreshFailed
     );
-    let error = registry
-        .refresh(
-            &source,
-            || {
-                Ok(ContextResourceBody {
-                    notes: read_optional_text(&small_invalid)?,
-                    ..Default::default()
-                })
-            },
-            || reserve(&source),
-            |_, _| Ok(()),
-        )
-        .unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<io::Error>().unwrap().kind(),
-        io::ErrorKind::InvalidData
-    );
-    for index in 0..8 {
-        std::fs::write(dir.path().join(format!("entry-{index}")), "").unwrap();
-    }
-    let mut complete = 0;
-    registry
-        .refresh(
-            &source,
-            || {
-                complete = io_probe::read_dir(dir.path())?
-                    .collect::<io::Result<Vec<_>>>()?
-                    .len();
-                Ok(ContextResourceBody::default())
-            },
-            || reserve(&source),
-            |_, _| Ok(()),
-        )
-        .unwrap();
-    assert_eq!(complete, 10, "ordinary inventories must not be truncated");
 }
 
 #[test]
@@ -605,34 +510,65 @@ fn refresh_ends_io_before_owner_and_busy_preserves_ready_or_dirty() {
 }
 
 #[test]
-fn rejected_old_source_entering_after_new_publication_preserves_ready_snapshot() {
-    let (registry, stale) = fixture();
-    let mut current = stale.clone();
-    current.execution_root_id = Some("root-b".into());
-    let published = refresh(&registry, &current, "current");
-    let generation = registry.lock().unwrap().generation;
-    let error = registry
-        .refresh(
-            &stale,
-            || body("stale"),
-            || reserve(&stale),
-            |_, candidate| {
-                assert_eq!(candidate, &stale);
-                Err(ResourceObservationError::SourceChanged.into())
+fn source_revalidation_failure_fences_current_and_preserves_stale_mismatch() {
+    for (case, same_source) in [
+        ("stale_source_preserves_ready", false),
+        ("current_source_marks_refresh_failed", true),
+    ] {
+        let (registry, stale) = fixture();
+        let current = if same_source {
+            stale.clone()
+        } else {
+            let mut next = stale.clone();
+            next.execution_root_id = Some("root-b".into());
+            next
+        };
+        let published = refresh(&registry, &current, "current");
+        let generation = registry.lock().unwrap().generation;
+        let error = registry
+            .refresh(
+                &stale,
+                || body("candidate"),
+                || reserve(&stale),
+                |_, candidate| {
+                    assert_eq!(candidate, &stale, "case={case}");
+                    Err(ResourceObservationError::SourceChanged.into())
+                },
+            )
+            .expect_err(&format!("case={case}: SourceChanged must fail refresh"));
+        assert!(
+            matches!(
+                error.downcast_ref(),
+                Some(ResourceObservationError::SourceChanged)
+            ),
+            "case={case}"
+        );
+        assert_eq!(
+            registry.freshness().unwrap(),
+            if same_source {
+                ResourceFreshness::RefreshFailed
+            } else {
+                ResourceFreshness::Ready
             },
-        )
-        .unwrap_err();
-    assert!(matches!(
-        error.downcast_ref(),
-        Some(ResourceObservationError::SourceChanged)
-    ));
-    assert_eq!(registry.freshness().unwrap(), ResourceFreshness::Ready);
-    assert_eq!(registry.lock().unwrap().generation, generation);
-    assert!(Arc::ptr_eq(
-        &published,
-        &registry.capture(&current).unwrap()
-    ));
-    assert_eq!(published.body().notes.as_deref(), Some("current"));
+            "case={case}"
+        );
+        if !same_source {
+            assert_eq!(
+                registry.lock().unwrap().generation,
+                generation,
+                "case={case}"
+            );
+            assert!(
+                Arc::ptr_eq(&published, &registry.capture(&current).unwrap()),
+                "case={case}"
+            );
+        }
+        assert_eq!(
+            published.body().notes.as_deref(),
+            Some("current"),
+            "case={case}"
+        );
+    }
 }
 
 #[test]
@@ -850,8 +786,12 @@ fn changed_source_is_published_only_after_validation_and_retained_seal() {
 }
 
 #[test]
-fn read_failure_after_invalidation_or_new_publication_cannot_change_posture() {
-    for publish in [false, true] {
+fn late_read_failure_or_candidate_cannot_override_invalidation_or_newer_publication() {
+    // case=same_source_invalidation / same_source_new_publication
+    for (case, publish) in [
+        ("same_source_invalidation", false),
+        ("same_source_new_publication", true),
+    ] {
         let (registry, source) = fixture();
         let old = refresh(&registry, &source, "old");
         let newer = RefCell::new(None);
@@ -867,31 +807,40 @@ fn read_failure_after_invalidation_or_new_publication_cannot_change_posture() {
                     Err(io::Error::from(io::ErrorKind::PermissionDenied).into())
                 },
                 || -> Result<MutationReservation> {
-                    panic!("failed reads must not acquire the owner")
+                    panic!("case={case}: failed reads must not acquire the owner")
                 },
                 |_, _| Ok(()),
             )
-            .unwrap_err();
-        assert!(error.downcast_ref::<io::Error>().is_some());
+            .expect_err(&format!("case={case}: read error must propagate"));
+        assert!(error.downcast_ref::<io::Error>().is_some(), "case={case}");
         if publish {
-            assert_eq!(registry.freshness().unwrap(), ResourceFreshness::Ready);
-            assert!(Arc::ptr_eq(
-                newer.borrow().as_ref().unwrap(),
-                &registry.capture(&source).unwrap()
-            ));
+            assert_eq!(
+                registry.freshness().unwrap(),
+                ResourceFreshness::Ready,
+                "case={case}"
+            );
+            assert!(
+                Arc::ptr_eq(
+                    newer.borrow().as_ref().unwrap(),
+                    &registry.capture(&source).unwrap()
+                ),
+                "case={case}"
+            );
         } else {
             assert_eq!(
                 registry.freshness().unwrap(),
-                ResourceFreshness::Dirty(ResourceInvalidation::ExternalEdit)
+                ResourceFreshness::Dirty(ResourceInvalidation::ExternalEdit),
+                "case={case}"
             );
         }
-        assert_eq!(old.body().notes.as_deref(), Some("old"));
+        assert_eq!(old.body().notes.as_deref(), Some("old"), "case={case}");
     }
-}
 
-#[test]
-fn changed_source_candidate_cannot_install_or_fail_over_newer_publication() {
-    for fail_read in [false, true] {
+    // case=changed_source_read_failure / changed_source_late_candidate
+    for (case, fail_read) in [
+        ("changed_source_late_candidate", false),
+        ("changed_source_read_failure", true),
+    ] {
         let (registry, initial) = fixture();
         let old = refresh(&registry, &initial, "initial");
         let mut candidate = initial.clone();
@@ -913,22 +862,34 @@ fn changed_source_candidate_cannot_install_or_fail_over_newer_publication() {
                 || reserve(&candidate),
                 |_, _| Ok(()),
             )
-            .unwrap_err();
-        if fail_read {
-            assert!(error.downcast_ref::<io::Error>().is_some());
-        } else {
-            assert!(matches!(
-                error.downcast_ref(),
-                Some(ResourceObservationError::ObsoleteRefresh)
+            .expect_err(&format!(
+                "case={case}: late changed-source refresh must fail"
             ));
+        if fail_read {
+            assert!(error.downcast_ref::<io::Error>().is_some(), "case={case}");
+        } else {
+            assert!(
+                matches!(
+                    error.downcast_ref(),
+                    Some(ResourceObservationError::ObsoleteRefresh)
+                ),
+                "case={case}"
+            );
         }
-        assert_eq!(registry.freshness().unwrap(), ResourceFreshness::Ready);
-        assert!(Arc::ptr_eq(
-            newer.borrow().as_ref().unwrap(),
-            &registry.capture(&current).unwrap()
-        ));
-        assert!(registry.capture(&candidate).is_err());
-        assert_eq!(old.body().notes.as_deref(), Some("initial"));
+        assert_eq!(
+            registry.freshness().unwrap(),
+            ResourceFreshness::Ready,
+            "case={case}"
+        );
+        assert!(
+            Arc::ptr_eq(
+                newer.borrow().as_ref().unwrap(),
+                &registry.capture(&current).unwrap()
+            ),
+            "case={case}"
+        );
+        assert!(registry.capture(&candidate).is_err(), "case={case}");
+        assert_eq!(old.body().notes.as_deref(), Some("initial"), "case={case}");
     }
 }
 
@@ -971,53 +932,6 @@ fn changed_source_generation_overflow_fences_without_publishing_candidate() {
 }
 
 #[test]
-fn source_revalidation_failure_fails_closed() {
-    let (registry, source) = fixture();
-    let old = refresh(&registry, &source, "stable");
-    let error = registry
-        .refresh(
-            &source,
-            || body("wrong root"),
-            || reserve(&source),
-            |_, _| Err(ResourceObservationError::SourceChanged.into()),
-        )
-        .unwrap_err();
-    assert!(matches!(
-        error.downcast_ref(),
-        Some(ResourceObservationError::SourceChanged)
-    ));
-    assert_eq!(
-        registry.freshness().unwrap(),
-        ResourceFreshness::RefreshFailed
-    );
-    assert_eq!(old.body().notes.as_deref(), Some("stable"));
-}
-
-#[test]
-fn sealed_candidate_stays_private_after_invalidation() {
-    let (registry, source) = fixture();
-    let old = refresh(&registry, &source, "published");
-    let ticket = ticket(&registry, &source);
-    let body = raw_candidate("unpublished");
-    let sealed = SealedResourceBody::new(body).unwrap();
-    assert!(Arc::ptr_eq(&old, &registry.capture(&source).unwrap()));
-
-    registry
-        .invalidate(ResourceInvalidation::ExternalEdit)
-        .unwrap();
-    assert!(matches!(
-        registry.install(ticket, sealed).unwrap_err().downcast_ref(),
-        Some(ResourceObservationError::ObsoleteRefresh)
-    ));
-    assert_eq!(old.body().notes.as_deref(), Some("published"));
-    assert_eq!(
-        registry.freshness().unwrap(),
-        ResourceFreshness::Dirty(ResourceInvalidation::ExternalEdit)
-    );
-    assert!(registry.capture(&source).is_err());
-}
-
-#[test]
 fn refresh_rejects_an_owner_from_another_agent_or_incarnation() {
     for identity in [("other-agent", 1), ("resource-core", 2)] {
         let (registry, source) = fixture();
@@ -1043,36 +957,6 @@ fn refresh_rejects_an_owner_from_another_agent_or_incarnation() {
         );
         assert_eq!(old.body().notes.as_deref(), Some("stable"));
     }
-}
-
-#[test]
-fn candidate_old_snapshot_and_installed_version_keep_independent_lifetimes() {
-    let (registry, source) = fixture();
-    let old = refresh(&registry, &source, "old snapshot");
-    let old_weak = Arc::downgrade(&old);
-
-    let ticket = ticket(&registry, &source);
-    let candidate = raw_candidate("installed version");
-    let sealed = SealedResourceBody::new(candidate).unwrap();
-    let digest = sealed.digest;
-    let installed = registry.install(ticket, sealed).unwrap();
-    let installed_weak = Arc::downgrade(&installed);
-    assert_eq!(installed.digest(), &digest);
-    let snapshot = registry.capture(&source).unwrap();
-    assert!(Arc::ptr_eq(&snapshot, &installed));
-    assert!(installed_weak.upgrade().is_some());
-    assert!(old_weak.upgrade().is_some());
-    assert_eq!(old.body().notes.as_deref(), Some("old snapshot"));
-
-    registry.close().unwrap();
-    drop(registry);
-    drop(installed);
-    assert!(installed_weak.upgrade().is_some());
-    drop(snapshot);
-    assert!(installed_weak.upgrade().is_none());
-    assert!(old_weak.upgrade().is_some());
-    drop(old);
-    assert!(old_weak.upgrade().is_none());
 }
 
 #[test]

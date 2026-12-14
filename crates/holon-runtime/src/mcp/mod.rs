@@ -69,6 +69,8 @@ pub enum McpHostError {
     #[error("{0}")]
     SubscriptionNotFound(String),
     #[error("{0}")]
+    SessionNotFound(String),
+    #[error("{0}")]
     Client(#[from] McpError),
     #[error("{0}")]
     Storage(#[from] anyhow::Error),
@@ -141,6 +143,51 @@ pub struct McpToolCallOutcome {
 pub struct McpInstallationListResult {
     pub agent_id: String,
     pub items: Vec<BoundMcpInstanceSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct McpSessionInfo {
+    pub session_key: String,
+    pub connector_id: String,
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_pid: Option<u32>,
+    pub idle: bool,
+    pub in_flight: bool,
+    pub idle_ttl_secs: u64,
+    pub idle_for_secs: u64,
+    pub last_activity_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclusive_keys: Vec<String>,
+    pub reuse_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct McpConnectorSessionListResult {
+    pub connector_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub items: Vec<McpSessionInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct McpConnectorSessionKillResult {
+    pub connector_id: String,
+    pub session_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_pid: Option<u32>,
+    pub killed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct McpConnectorSessionRestartResult {
+    pub connector_id: String,
+    pub evicted_pooled_sessions: usize,
+    pub stopped_subscription_workers: usize,
+    pub restarted_subscription_workers: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -285,6 +332,7 @@ fn default_true() -> bool {
 
 pub(crate) struct ActiveWorker {
     pub owner_agent_id: String,
+    pub connector_id: String,
     pub generation: u64,
     pub config_snapshot: serde_json::Value,
     pub cancel: CancellationToken,
@@ -297,6 +345,7 @@ pub(crate) const MCP_SESSION_REAPER_INTERVAL: Duration = Duration::from_secs(30)
 /// and credential I/O lock.
 pub(crate) struct McpHostState {
     pub(crate) credential_lock: Arc<AsyncMutex<()>>,
+    pub(crate) worker_lifecycle_lock: AsyncMutex<()>,
     pub(crate) workers: Mutex<HashMap<String, ActiveWorker>>,
     pub(crate) shutdown_token: CancellationToken,
     pub(crate) session_pool: McpSessionPool,
@@ -307,6 +356,7 @@ impl Default for McpHostState {
     fn default() -> Self {
         Self {
             credential_lock: Arc::new(AsyncMutex::new(())),
+            worker_lifecycle_lock: AsyncMutex::new(()),
             workers: Mutex::new(HashMap::new()),
             shutdown_token: CancellationToken::new(),
             session_pool: McpSessionPool::new(),
@@ -464,6 +514,55 @@ impl RuntimeHost {
     /// Return a secret-free snapshot of currently pooled MCP tool sessions.
     pub async fn mcp_list_sessions(&self) -> Vec<McpSessionSnapshot> {
         self.inner.mcp_host.session_pool.list_sessions().await
+    }
+
+    /// List active pooled MCP tool sessions belonging to `connector_id`,
+    /// optionally filtered by an explicit `agent_id`.
+    pub async fn mcp_list_connector_sessions(
+        &self,
+        connector_id: &str,
+        agent_id: Option<&str>,
+    ) -> Result<McpConnectorSessionListResult, McpHostError> {
+        tools::list_connector_sessions(self, connector_id, agent_id).await
+    }
+
+    /// Terminate one active pooled MCP tool session owned by `connector_id`.
+    pub async fn mcp_kill_connector_session(
+        &self,
+        connector_id: &str,
+        session_key: &str,
+    ) -> Result<McpConnectorSessionKillResult, McpHostError> {
+        tools::kill_connector_session(self, connector_id, session_key).await
+    }
+
+    /// Evict all pooled MCP tool sessions for `connector_id` and cancel/rebuild
+    /// all active subscription poll/stream workers for `connector_id`,
+    /// preserving binding generation, remote checkpoints, and connector config.
+    pub async fn mcp_restart_connector_sessions(
+        &self,
+        connector_id: &str,
+    ) -> Result<McpConnectorSessionRestartResult, McpHostError> {
+        let connector_id = tools::validate_connector_id(connector_id)?;
+        let cfg = load_effective_mcp_config(self)?;
+        let installation = cfg.instances.get(connector_id).ok_or_else(|| {
+            McpHostError::SourceUnavailable(format!("unknown connector '{connector_id}'"))
+        })?;
+        let lifecycle = self.inner.mcp_host.worker_lifecycle_lock.lock().await;
+        let evicted_pooled_sessions = tools::evict_installation_sessions(self, connector_id).await;
+        let (stopped_subscription_workers, restarted_subscription_workers) =
+            subscriptions::restart_connector_subscriptions_locked(
+                self,
+                connector_id,
+                installation.enabled,
+                &lifecycle,
+            )
+            .await?;
+        Ok(McpConnectorSessionRestartResult {
+            connector_id: connector_id.to_string(),
+            evicted_pooled_sessions,
+            stopped_subscription_workers,
+            restarted_subscription_workers,
+        })
     }
 
     /// Stop all MCP subscription workers and evict `per_agent` pooled tool

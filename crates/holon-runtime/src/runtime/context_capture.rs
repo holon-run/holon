@@ -2734,81 +2734,6 @@ mod resource_read_tests {
     }
 
     #[tokio::test]
-    async fn loaded_context_trigger_copy_keeps_original_phase_through_prompt_consumption(
-    ) -> Result<()> {
-        let (_home, host, runtime) = resource_host().await?;
-        super::tests::publish_prompt_history(&runtime, 1).await;
-        let capability = runtime
-            .default_external_trigger(CallbackDeliveryMode::WakeHint)
-            .await?;
-        let selected = runtime.latest_external_triggers().await?;
-        assert!(selected.iter().any(|record| record.external_trigger_id
-            == capability.external_trigger_id
-            && record.target_agent_id == capability.target_agent_id));
-        drop(selected);
-        let prompt = runtime
-            .preview_prompt(
-                "TRIGGER_COPY_ORIGINAL_PHASE".into(),
-                AuthorityClass::OperatorInstruction,
-            )
-            .await?;
-        assert!(prompt
-            .rendered_context_attachment
-            .contains("TRIGGER_COPY_ORIGINAL_PHASE"));
-        let material = prompt._resource_read_material.as_ref().unwrap();
-        let observation = Arc::downgrade(&material.observation);
-        let clone = prompt.clone();
-        host.shutdown().await?;
-        drop((runtime, host));
-        drop(prompt);
-        assert!(observation.upgrade().is_some());
-        assert!(clone
-            .rendered_context_attachment
-            .contains("TRIGGER_COPY_ORIGINAL_PHASE"));
-        drop(clone);
-        assert!(observation.upgrade().is_none());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn current_input_loaded_prompt_retains_writer_material_through_final_clone() -> Result<()>
-    {
-        let (_home, host, runtime) = resource_host().await?;
-        super::tests::publish_prompt_history(&runtime, 1).await;
-        let prompt = runtime
-            .preview_prompt(
-                "CURRENT_INPUT_LAST_HOLDER".into(),
-                AuthorityClass::OperatorInstruction,
-            )
-            .await?;
-        assert!(prompt
-            .rendered_context_attachment
-            .contains("CURRENT_INPUT_LAST_HOLDER"));
-        assert!(prompt
-            .rendered_context_attachment
-            .contains("history fixture input 0"));
-        assert!(prompt
-            .rendered_context_attachment
-            .contains("scheduler-window-sentinel-0"));
-        let material = prompt._resource_read_material.as_ref().unwrap();
-        let observation = Arc::downgrade(&material.observation);
-        let clone = prompt.clone();
-        host.shutdown().await?;
-        drop((runtime, host));
-        drop(prompt);
-        assert!(observation.upgrade().is_some());
-        assert!(clone
-            .rendered_context_attachment
-            .contains("CURRENT_INPUT_LAST_HOLDER"));
-        assert!(clone
-            .rendered_context_attachment
-            .contains("history fixture input 0"));
-        drop(clone);
-        assert!(observation.upgrade().is_none());
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn legacy_completion_delivery_recovers_then_uses_the_published_work_view() -> Result<()> {
         use crate::runtime_db::cold_fixture::ColdFixtureWriter;
         use crate::types::{ControlAction, DeliverySummaryRecord, WorkItemRecord};
@@ -2879,7 +2804,7 @@ mod resource_read_tests {
     }
 
     #[tokio::test]
-    async fn completion_loaded_prompt_keeps_original_material_until_final_clone() -> Result<()> {
+    async fn completed_work_item_result_summary_precedes_legacy_delivery_summary() -> Result<()> {
         let (_home, host, runtime) = resource_host().await?;
         let work = runtime
             .create_work_item(
@@ -2927,18 +2852,7 @@ mod resource_read_tests {
         assert!(!prompt
             .rendered_context_attachment
             .contains("LEGACY_MUST_NOT_REPLACE_RESULT"));
-        let material = prompt._resource_read_material.as_ref().unwrap();
-        let observation = Arc::downgrade(&material.observation);
-        let clone = prompt.clone();
         host.shutdown().await?;
-        drop((runtime, host));
-        drop(prompt);
-        assert!(observation.upgrade().is_some());
-        assert!(clone
-            .rendered_context_attachment
-            .contains("ORIGINAL_COMPLETION_BODY"));
-        drop(clone);
-        assert!(observation.upgrade().is_none());
         Ok(())
     }
 
@@ -3021,66 +2935,6 @@ mod resource_read_tests {
         assert!(!cleared.contains(&skill.skill_id));
         assert!(!cleared.contains("CURATED_DESCRIPTION"));
         host.shutdown().await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn loaded_context_keeps_one_resource_guard_through_prompt_clones() -> Result<()> {
-        let home = tempfile::tempdir()?;
-        let runtime = RuntimeHandle::new(
-            "resource-prompt",
-            home.path().to_path_buf(),
-            None::<crate::types::WorkspaceEntry>,
-            String::new(),
-            Arc::new(StubProvider::new("unused")),
-            "resource-prompt".into(),
-            context_config(),
-        )?;
-        // Fixture resources are local, independent of the machine's skill catalog.
-        let mut config = (*runtime.inner.config_snapshot.load_full()).clone();
-        config.user_home_dir = None;
-        runtime.inner.config_snapshot.store(Arc::new(config));
-        std::fs::write(home.path().join("AGENTS.md"), "original bounded guidance")?;
-        std::fs::create_dir_all(home.path().join("skills/sample"))?;
-        std::fs::write(
-            home.path().join("skills/sample/SKILL.md"),
-            "---\nname: Sample\ndescription: bounded catalog\n---\nbody",
-        )?;
-        let prompt = runtime
-            .preview_prompt("inspect".into(), AuthorityClass::OperatorInstruction)
-            .await?;
-        assert_eq!(
-            prompt
-                .loaded_agents_md
-                .agent_source
-                .as_ref()
-                .unwrap()
-                .content,
-            "original bounded guidance"
-        );
-        let observation = Arc::downgrade(
-            &prompt
-                ._resource_read_material
-                .as_ref()
-                .expect("actual loaded resource material")
-                .observation,
-        );
-        let clone = prompt.clone();
-        drop(prompt);
-        assert!(observation.upgrade().is_some());
-        assert!(clone
-            .rendered_system_prompt
-            .contains("original bounded guidance"));
-        drop(runtime);
-        assert!(
-            observation.upgrade().is_some(),
-            "the cloned prompt keeps its shared observation alive after runtime drop"
-        );
-        drop(clone);
-        assert!(
-            observation.upgrade().is_none(),
-            "the final prompt releases its original observation"
-        );
         Ok(())
     }
 

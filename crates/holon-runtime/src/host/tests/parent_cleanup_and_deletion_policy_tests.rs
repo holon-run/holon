@@ -1971,3 +1971,667 @@ async fn legacy_residue_scanner_replaces_completed_delete_once_for_partial_clean
         repair.deletion_id
     );
 }
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parent_state_remains_readable_across_batch_delete_agent_and_background_cleanup() {
+    use crate::host::ParentDeletionAdmissionHook;
+    use crate::runtime::mutation_owner::MutationOwnerError;
+    use crate::runtime_db::RuntimeDbReadScope;
+    use crate::types::AgentListObservationStatus;
+    use std::time::Instant;
+
+    let (_home, host) = test_host();
+    let parent = host.default_runtime().await.unwrap();
+    let parent_id = parent.instance_agent_id().to_string();
+    parent.wait_for_bootstrap().await.unwrap();
+    parent.await_initial_resources().await;
+    // Freeze unrelated subsequent parent writes so a later turn/refresh cannot mask a broken cut.
+    let run_loop = parent.pause_run_loop_for_monitor_test().await;
+    let refresh = parent.hold_resource_refresh_for_test().await.unwrap();
+
+    let read_agent_state = |host: &RuntimeHost, agent_id: &str| {
+        let host = host.clone();
+        let agent_id = agent_id.to_string();
+        async move {
+            let db = host.runtime_db().clone();
+            let reader_before = db.reader_pool_stats_for_tests().checkout_attempts;
+            let prep_before = db.preparation_pool_stats_for_tests().checkout_attempts;
+            let writer = db.reader_pool_writer_weak_for_tests().upgrade().unwrap();
+            let writes_before = writer.write_channel_admissions_for_tests().unwrap();
+            let scoped_db = db.with_read_scope(RuntimeDbReadScope::new(
+                Instant::now() + Duration::from_secs(30),
+            ));
+            let handle = tokio::runtime::Handle::current();
+            let result = tokio::task::spawn_blocking(move || {
+                host.operator_agent_state_projection_scoped(&agent_id, 10, 10, &scoped_db, &handle)
+            })
+            .await
+            .unwrap();
+            let reader_delta = db.reader_pool_stats_for_tests().checkout_attempts - reader_before;
+            let prep_delta = db.preparation_pool_stats_for_tests().checkout_attempts - prep_before;
+            let writes_delta = writer.write_channel_admissions_for_tests().unwrap() - writes_before;
+            (result, reader_delta, prep_delta, writes_delta)
+        }
+    };
+
+    let (initial, r_delta, p_delta, w_delta) = read_agent_state(&host, &parent_id).await;
+    let initial = initial.expect("initial loaded parent /state must succeed");
+    assert_eq!((r_delta, p_delta, w_delta), (0, 0, 0));
+    let initial_obs = initial.observation.expect("loaded parent has observation");
+    assert_eq!(initial_obs.status, AgentListObservationStatus::Current);
+    let initial_root = crate::runtime::http_test_support::mutation_owner(&parent)
+        .capture()
+        .unwrap()
+        .unwrap();
+    let initial_cursor = initial_root
+        .scheduler_events
+        .expect("initial scheduler_events")
+        .event_cursor;
+    assert!(initial_root.queue_posture.is_some());
+    assert!(initial_root.scheduling.is_some());
+
+    let assert_parent_intact = |stage: &str,
+                                check_zero_storage: bool,
+                                outcome: (
+        std::result::Result<crate::host::AgentStateReadProjection, crate::host::PublicAgentError>,
+        u64,
+        u64,
+        u64,
+    )| {
+        let (result, rd, pd, wd) = outcome;
+        let projection = match result {
+            Ok(projection) => projection,
+            Err(error) => {
+                let owner = crate::runtime::http_test_support::mutation_owner(&parent);
+                let root_diag = match owner.capture() {
+                    Ok(Some(root)) => format!(
+                        "recovery=None queue_posture={} scheduler_events={} scheduling={} work={} tasks={} input_evidence={}",
+                        root.queue_posture.is_some(),
+                        root.scheduler_events.is_some(),
+                        root.scheduling.is_some(),
+                        root.work.is_some(),
+                        root.tasks.is_some(),
+                        root.input_evidence.is_some(),
+                    ),
+                    Ok(None) => "root=None".into(),
+                    Err(owner_err) => format!("owner_err={owner_err}"),
+                };
+                panic!("{stage}: parent /state failed: {error} | {root_diag}");
+            }
+        };
+        if check_zero_storage {
+            assert_eq!(
+                (rd, pd, wd),
+                (0, 0, 0),
+                "{stage}: loaded parent /state hit storage"
+            );
+        }
+        let obs = projection.observation.expect("loaded observation");
+        assert_eq!(obs.status, AgentListObservationStatus::Current, "{stage}");
+        assert_eq!(
+            obs.identity_revision, initial_obs.identity_revision,
+            "{stage}: parent identity_revision drifted"
+        );
+        assert_eq!(
+            obs.publication_generation, initial_obs.publication_generation,
+            "{stage}: parent publication_generation drifted"
+        );
+        let root = crate::runtime::http_test_support::mutation_owner(&parent)
+            .capture()
+            .unwrap()
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&initial_root, &root),
+            "{stage}: parent snapshot root was replaced unnecessarily"
+        );
+        assert_eq!(
+            root.scheduler_events.unwrap().event_cursor,
+            initial_cursor,
+            "{stage}: parent scheduler event cursor drifted"
+        );
+    };
+
+    // 1. Single loaded child deletion with deterministic pauses before SQL ACK and before reconcile.
+    let loaded_child_identity = retained_cleanup_fixture(&host, "stage-paused-loaded-child");
+    let loaded_child = host
+        .get_or_create_agent(&loaded_child_identity.agent_id)
+        .await
+        .unwrap();
+    loaded_child.wait_for_bootstrap().await.unwrap();
+    loaded_child.await_initial_resources().await;
+    let child_loop = loaded_child.pause_run_loop_for_monitor_test().await;
+    let (child_before, ..) = read_agent_state(&host, &loaded_child_identity.agent_id).await;
+    assert!(child_before.is_ok(), "loaded child initial state readable");
+
+    let hook = ParentDeletionAdmissionHook::pause_before_sql_and_after_ack();
+    host.install_parent_deletion_admission_hook_for_test(hook.clone());
+    let delete_parent = parent.clone();
+    let delete_child_id = loaded_child_identity.agent_id.clone();
+    let delete_incarnation = loaded_child_identity.incarnation;
+    let delete_task = tokio::spawn(async move {
+        crate::tool::tools::delete_agent::execute(
+            &delete_parent,
+            &json!({
+                "agent_id": delete_child_id,
+                "incarnation": delete_incarnation,
+            }),
+        )
+        .await
+    });
+
+    // Stage A: inside admission, after begin_all_identity_change on child, before SQL commit.
+    tokio::time::timeout(Duration::from_secs(5), hook.wait_before_sql())
+        .await
+        .expect("admission should reach before_sql barrier");
+    assert_parent_intact(
+        "in_admission_before_sql",
+        true,
+        read_agent_state(&host, &parent_id).await,
+    );
+    let child_owner = crate::runtime::http_test_support::mutation_owner(&loaded_child);
+    assert!(
+        matches!(
+            child_owner.capture_state_observation(),
+            Err(MutationOwnerError::NeedsReconcile(_))
+        ),
+        "child undergoing real identity change must reject state reads during commit"
+    );
+    hook.release_before_sql();
+
+    // Stage B: after SQL ACK on child, before reconcile_external_mutations.
+    tokio::time::timeout(Duration::from_secs(5), hook.wait_after_ack())
+        .await
+        .expect("admission should reach after_ack barrier");
+    assert_parent_intact(
+        "post_ack_before_reconcile",
+        true,
+        read_agent_state(&host, &parent_id).await,
+    );
+    assert!(
+        matches!(
+            child_owner.capture_state_observation(),
+            Err(MutationOwnerError::NeedsReconcile(_))
+        ),
+        "child must stay fenced until its Deleting identity reconciles"
+    );
+    hook.release_after_ack();
+
+    // Stage C: after DeleteAgent returns (post-reconcile, before background job runs).
+    let first_tool = delete_task.await.unwrap().unwrap();
+    assert!(!first_tool.is_error(), "{first_tool:?}");
+    assert_parent_intact(
+        "post_reconcile_single_child",
+        true,
+        read_agent_state(&host, &parent_id).await,
+    );
+    assert!(
+        read_agent_state(&host, &loaded_child_identity.agent_id)
+            .await
+            .0
+            .is_err(),
+        "deleting child must not return active state after reconcile"
+    );
+    drop(child_loop);
+
+    let first_job = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(&loaded_child_identity.agent_id)
+        .unwrap()
+        .expect("first deletion job created");
+
+    // 2. Batch admit 5 additional supervised idle children via the real DeleteAgent tool path.
+    let children: Vec<_> = (0..5)
+        .map(|index| retained_cleanup_fixture(&host, &format!("batch-del-child-{index}")))
+        .collect();
+    let mut jobs = vec![first_job];
+    for (idx, child) in children.iter().enumerate() {
+        let tool_result = crate::tool::tools::delete_agent::execute(
+            &parent,
+            &json!({
+                "agent_id": child.agent_id,
+                "incarnation": child.incarnation,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!tool_result.is_error(), "{tool_result:?}");
+        let job = host
+            .runtime_db()
+            .agent_deletions()
+            .latest_for_agent(&child.agent_id)
+            .unwrap()
+            .expect("deletion job created");
+        jobs.push(job);
+        assert_parent_intact(
+            &format!("after_batch_admit_{idx}"),
+            true,
+            read_agent_state(&host, &parent_id).await,
+        );
+    }
+
+    // 3. Drive all background deletion jobs with concurrent reads during execution and in task gaps.
+    for (idx, job) in jobs.into_iter().enumerate() {
+        let job_host = host.clone();
+        let job_task = tokio::spawn(async move { job_host.execute_deletion_job(job).await });
+        assert_parent_intact(
+            &format!("during_bg_job_{idx}"),
+            false,
+            read_agent_state(&host, &parent_id).await,
+        );
+        job_task.await.unwrap().unwrap();
+        assert_parent_intact(
+            &format!("after_bg_job_gap_{idx}"),
+            true,
+            read_agent_state(&host, &parent_id).await,
+        );
+    }
+
+    // 4. Final read after all deletions finished, still with subsequent parent writes frozen.
+    assert_parent_intact(
+        "after_all_bg_jobs_complete",
+        true,
+        read_agent_state(&host, &parent_id).await,
+    );
+
+    drop((refresh, run_loop));
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn parent_state_remains_readable_when_legacy_residue_scanner_admits_terminal_child() {
+    use crate::runtime_db::RuntimeDbReadScope;
+    use crate::types::AgentListObservationStatus;
+    use std::time::Instant;
+
+    let (_home, host) = test_host();
+    let parent = host.default_runtime().await.unwrap();
+    let parent_id = parent.instance_agent_id().to_string();
+    parent.wait_for_bootstrap().await.unwrap();
+    parent.await_initial_resources().await;
+    let run_loop = parent.pause_run_loop_for_monitor_test().await;
+    let refresh = parent.hold_resource_refresh_for_test().await.unwrap();
+
+    let child_id = "legacy-terminal-child-for-parent-state";
+    let task_id = format!("task-{child_id}");
+    let mut child = AgentIdentityRecord::new(
+        child_id,
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some(parent_id.clone()),
+        Some(task_id.clone()),
+    );
+    child.durability = Some(AgentDurability::Ephemeral);
+    let relations = supervised_creation_records(&child, &parent_id, &task_id, None);
+    host.runtime_db()
+        .agent_identities()
+        .create_with_relations(&child, &relations)
+        .unwrap();
+    host.cache_agent_identity(&child).unwrap();
+    let terminal_task = TaskRecord {
+        id: task_id.clone(),
+        agent_id: parent_id.clone(),
+        kind: TaskKind::SubagentTask,
+        status: TaskStatus::Completed,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        parent_message_id: None,
+        work_item_id: None,
+        summary: Some("terminal ephemeral subagent".into()),
+        detail: Some(json!({ "child_agent_id": child_id })),
+        recovery: None,
+    };
+    host.runtime_db().tasks().upsert(&terminal_task).unwrap();
+
+    let before_root = crate::runtime::http_test_support::mutation_owner(&parent)
+        .capture()
+        .unwrap()
+        .unwrap();
+    let outcome = host.scan_legacy_deletion_residue_batch().await.unwrap();
+    assert_eq!(outcome.created, 1);
+
+    let db = host.runtime_db().clone();
+    let reader_before = db.reader_pool_stats_for_tests().checkout_attempts;
+    let prep_before = db.preparation_pool_stats_for_tests().checkout_attempts;
+    let writer = db.reader_pool_writer_weak_for_tests().upgrade().unwrap();
+    let writes_before = writer.write_channel_admissions_for_tests().unwrap();
+    let scoped_db = db.with_read_scope(RuntimeDbReadScope::new(
+        Instant::now() + Duration::from_secs(30),
+    ));
+    let read_host = host.clone();
+    let read_parent_id = parent_id.clone();
+    let handle = tokio::runtime::Handle::current();
+    let projection = tokio::task::spawn_blocking(move || {
+        read_host.operator_agent_state_projection_scoped(&read_parent_id, 10, 10, &scoped_db, &handle)
+    })
+    .await
+    .unwrap()
+    .expect("parent /state must stay readable after legacy residue scanner admits child deletion");
+    assert_eq!(
+        db.reader_pool_stats_for_tests().checkout_attempts,
+        reader_before
+    );
+    assert_eq!(
+        db.preparation_pool_stats_for_tests().checkout_attempts,
+        prep_before
+    );
+    assert_eq!(
+        writer.write_channel_admissions_for_tests().unwrap(),
+        writes_before
+    );
+    assert_eq!(
+        projection.observation.unwrap().status,
+        AgentListObservationStatus::Current
+    );
+    let after_root = crate::runtime::http_test_support::mutation_owner(&parent)
+        .capture()
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&before_root, &after_root));
+    assert!(after_root.queue_posture.is_some());
+    assert!(after_root.scheduler_events.is_some());
+    assert!(after_root.scheduling.is_some());
+
+    drop((refresh, run_loop));
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn parent_cleanup_safety_and_identity_change_recovery_boundaries() {
+    use crate::host::ParentDeletionAdmissionHook;
+    use crate::runtime::mutation_owner::MutationOwnerError;
+    use crate::runtime_db::RuntimeDbReadScope;
+    use crate::types::AgentListObservationStatus;
+    use std::time::Instant;
+
+    let (_home, host) = test_host();
+    let parent = host.default_runtime().await.unwrap();
+    let parent_id = parent.instance_agent_id().to_string();
+    parent.wait_for_bootstrap().await.unwrap();
+    parent.await_initial_resources().await;
+    let run_loop = parent.pause_run_loop_for_monitor_test().await;
+    let refresh = parent.hold_resource_refresh_for_test().await.unwrap();
+
+    let read_parent_zero_storage = |host: &RuntimeHost, parent_id: &str| {
+        let host = host.clone();
+        let parent_id = parent_id.to_string();
+        async move {
+            let db = host.runtime_db().clone();
+            let reader_before = db.reader_pool_stats_for_tests().checkout_attempts;
+            let prep_before = db.preparation_pool_stats_for_tests().checkout_attempts;
+            let writer = db.reader_pool_writer_weak_for_tests().upgrade().unwrap();
+            let writes_before = writer.write_channel_admissions_for_tests().unwrap();
+            let scoped_db = db.with_read_scope(RuntimeDbReadScope::new(
+                Instant::now() + Duration::from_secs(30),
+            ));
+            let handle = tokio::runtime::Handle::current();
+            let result = tokio::task::spawn_blocking(move || {
+                host.operator_agent_state_projection_scoped(&parent_id, 10, 10, &scoped_db, &handle)
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                db.reader_pool_stats_for_tests().checkout_attempts,
+                reader_before
+            );
+            assert_eq!(
+                db.preparation_pool_stats_for_tests().checkout_attempts,
+                prep_before
+            );
+            assert_eq!(
+                writer.write_channel_admissions_for_tests().unwrap(),
+                writes_before
+            );
+            result
+        }
+    };
+
+    // 1. Rejection: stale incarnation and unregistered home artifact preserve safety & parent 200.
+    let child = retained_cleanup_fixture(&host, "safety-boundary-child");
+    let stale_err = host
+        .begin_parent_agent_deletion(&parent, &child.agent_id, child.incarnation + 1)
+        .await
+        .unwrap_err();
+    assert!(stale_err.to_string().contains("stale_incarnation"));
+    assert_eq!(
+        read_parent_zero_storage(&host, &parent_id)
+            .await
+            .unwrap()
+            .observation
+            .unwrap()
+            .status,
+        AgentListObservationStatus::Current
+    );
+
+    let child_home = host.agent_data_dir(&child.agent_id);
+    std::fs::create_dir_all(&child_home).unwrap();
+    let artifact = child_home.join("user-deliverable.txt");
+    std::fs::write(&artifact, "keep me").unwrap();
+    let dirty_err = host
+        .begin_parent_agent_deletion(&parent, &child.agent_id, child.incarnation)
+        .await
+        .unwrap_err();
+    assert!(
+        dirty_err.is::<crate::deletion::UnregisteredHomeArtifact>(),
+        "{dirty_err:#}"
+    );
+    assert_eq!(
+        host.agent_identity_record(&child.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Active
+    );
+    assert!(read_parent_zero_storage(&host, &parent_id).await.is_ok());
+    std::fs::remove_file(&artifact).unwrap();
+
+    // 2. Duplicate DeleteAgent request preserves idempotency and parent readability.
+    let job1 = host
+        .begin_parent_agent_deletion(&parent, &child.agent_id, child.incarnation)
+        .await
+        .unwrap();
+    let job2 = host
+        .begin_parent_agent_deletion(&parent, &child.agent_id, child.incarnation)
+        .await
+        .unwrap();
+    assert_eq!(job1.deletion_id, job2.deletion_id);
+    assert!(read_parent_zero_storage(&host, &parent_id).await.is_ok());
+    host.execute_deletion_job(job1).await.unwrap();
+    assert_eq!(
+        host.agent_identity_record(&child.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Deleted
+    );
+
+    // 2b. Child identity replacement (reincarnation): a stale incarnation request
+    //     cannot delete or leak state from the successor incarnation.
+    let successor = host
+        .create_public_named_agent(&child.agent_id, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(successor.identity.incarnation, child.incarnation + 1);
+    let stale_after_replace = host
+        .begin_parent_agent_deletion(&parent, &child.agent_id, child.incarnation)
+        .await
+        .unwrap_err();
+    assert!(
+        stale_after_replace
+            .to_string()
+            .contains("agent_cleanup_parent_not_authorized"),
+        "reincarnated non-supervised agent must deny old supervisor without leaking incarnation: {stale_after_replace:#}"
+    );
+    let live_successor = host.agent_identity_record(&child.agent_id).unwrap().unwrap();
+    assert_eq!(live_successor.incarnation, successor.identity.incarnation);
+    assert_eq!(live_successor.status, AgentRegistryStatus::Active);
+    assert_eq!(
+        read_parent_zero_storage(&host, &parent_id)
+            .await
+            .unwrap()
+            .observation
+            .unwrap()
+            .status,
+        AgentListObservationStatus::Current
+    );
+
+    // 3. Unknown commit (Indeterminate) on child admission fences child while keeping parent readable.
+    let unknown_child = retained_cleanup_fixture(&host, "indeterminate-child");
+    let unknown_loaded = host
+        .get_or_create_agent(&unknown_child.agent_id)
+        .await
+        .unwrap();
+    unknown_loaded.wait_for_bootstrap().await.unwrap();
+    unknown_loaded.await_initial_resources().await;
+    host.install_parent_deletion_admission_hook_for_test(
+        ParentDeletionAdmissionHook::fail_indeterminate(),
+    );
+    let err = host
+        .begin_parent_agent_deletion(&parent, &unknown_child.agent_id, unknown_child.incarnation)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        crate::runtime_db::persistence_certainty(&err),
+        Some(crate::runtime_db::PersistenceCertainty::Indeterminate)
+    );
+    let child_owner = crate::runtime::http_test_support::mutation_owner(&unknown_loaded);
+    assert!(
+        matches!(
+            child_owner.capture_state_observation(),
+            Err(MutationOwnerError::NeedsReconcile(_))
+        ),
+        "unknown child deletion commit must remain fenced"
+    );
+    assert_eq!(
+        read_parent_zero_storage(&host, &parent_id)
+            .await
+            .unwrap()
+            .observation
+            .unwrap()
+            .status,
+        AgentListObservationStatus::Current
+    );
+
+    // 4. Genuine identity change on parent (rename_agent):
+    //    - Rollback restores immediate 200 without another write.
+    let parent_owner = crate::runtime::http_test_support::mutation_owner(&parent);
+    let before_identity = host.agent_identity_record(&parent_id).unwrap().unwrap();
+    {
+        let mut reservation = parent_owner.reserve().await.unwrap();
+        reservation
+            .begin_identity_rename(
+                crate::ids::audit_event_id(),
+                Arc::new(before_identity.clone()),
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                parent_owner.capture_state_observation(),
+                Err(MutationOwnerError::NeedsReconcile(_))
+            ),
+            "genuine parent identity change must refuse reads during commit"
+        );
+        reservation.definitely_not_committed().unwrap();
+    }
+    let after_rollback = read_parent_zero_storage(&host, &parent_id).await.unwrap();
+    let rollback_obs = after_rollback.observation.unwrap();
+    assert_eq!(rollback_obs.status, AgentListObservationStatus::Current);
+    assert_eq!(rollback_obs.identity_revision, before_identity.revision);
+
+    //    - Unknown rename outcome (not committed on disk): fenced until reconcile, then first read 200.
+    {
+        let mut reservation = parent_owner.reserve().await.unwrap();
+        reservation
+            .begin_identity_rename(
+                crate::ids::audit_event_id(),
+                Arc::new(before_identity.clone()),
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        parent_owner.capture_state_observation(),
+        Err(MutationOwnerError::NeedsReconcile(_))
+    ));
+    let reservations = host
+        .reserve_mutation_scopes(&[(parent_id.clone(), parent.instance_incarnation())])
+        .await
+        .unwrap();
+    drop(reservations);
+    let after_unknown_rollback = read_parent_zero_storage(&host, &parent_id).await.unwrap();
+    let unknown_rollback_obs = after_unknown_rollback.observation.unwrap();
+    assert_eq!(
+        unknown_rollback_obs.status,
+        AgentListObservationStatus::Current
+    );
+    assert_eq!(
+        unknown_rollback_obs.identity_revision,
+        before_identity.revision
+    );
+
+    //    - Unknown rename outcome (committed on disk): fenced until reconcile, then first read 200 with new name.
+    let rename_op = crate::ids::audit_event_id();
+    {
+        let mut reservation = parent_owner.reserve().await.unwrap();
+        reservation
+            .begin_identity_rename(rename_op.clone(), Arc::new(before_identity.clone()))
+            .unwrap();
+        host.runtime_db()
+            .agent_identities()
+            .rename(
+                &before_identity,
+                "Recovered Parent",
+                "operator",
+                None,
+                &rename_op,
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        parent_owner.capture_state_observation(),
+        Err(MutationOwnerError::NeedsReconcile(_))
+    ));
+    let reservations = host
+        .reserve_mutation_scopes(&[(parent_id.clone(), parent.instance_incarnation())])
+        .await
+        .unwrap();
+    drop(reservations);
+    let after_unknown_commit = read_parent_zero_storage(&host, &parent_id).await.unwrap();
+    let unknown_commit_obs = after_unknown_commit.observation.unwrap();
+    assert_eq!(
+        unknown_commit_obs.status,
+        AgentListObservationStatus::Current
+    );
+    assert_eq!(
+        after_unknown_commit.agent.identity.name.as_deref(),
+        Some("Recovered Parent")
+    );
+    assert!(unknown_commit_obs.identity_revision > before_identity.revision);
+
+    //    - Normal rename_agent succeeds and leaves first read immediately 200 without another write.
+    host.rename_agent(&parent_id, "Final Parent", "operator", None)
+        .await
+        .unwrap();
+    let after_rename = read_parent_zero_storage(&host, &parent_id).await.unwrap();
+    assert_eq!(
+        after_rename.observation.unwrap().status,
+        AgentListObservationStatus::Current
+    );
+    assert_eq!(
+        after_rename.agent.identity.name.as_deref(),
+        Some("Final Parent")
+    );
+
+    drop((refresh, run_loop));
+    // Shutdown surfaces the intentionally unresolved Indeterminate child fence
+    // rather than silently dropping it.
+    let shutdown_err = host.shutdown().await.unwrap_err();
+    assert!(
+        format!("{shutdown_err:#}").contains("runtime commit outcome is unknown"),
+        "{shutdown_err:#}"
+    );
+}

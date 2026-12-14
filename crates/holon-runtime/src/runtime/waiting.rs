@@ -2845,29 +2845,35 @@ mod wait_condition_parts_tests {
     use super::*;
 
     #[test]
-    fn timer_wait_uses_supplied_timer_identity_and_deadline() {
+    fn wait_condition_parts_maps_timer_and_system_wake_kinds() {
         let wake_at = Utc::now() + chrono::Duration::seconds(30);
-        let (kind, subject_ref, wake_sources) = wait_condition_parts(
-            WaitForWakeKind::Timer,
-            Some("timer-1".into()),
-            Some(wake_at),
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(kind, WaitConditionKind::Timer);
-        assert_eq!(subject_ref.as_deref(), Some("timer-1"));
-        assert_eq!(wake_sources, vec![WakeSource::Timer { wake_at }]);
-    }
-
-    #[test]
-    fn system_wait_uses_system_tick_source() {
-        let (kind, subject_ref, wake_sources) =
-            wait_condition_parts(WaitForWakeKind::System, None, None, None).unwrap();
-
-        assert_eq!(kind, WaitConditionKind::System);
-        assert_eq!(subject_ref, None);
-        assert_eq!(wake_sources, vec![WakeSource::SystemTick]);
+        for (case, wake, resource, deadline, expected_kind, expected_ref, expected_sources) in [
+            (
+                "timer",
+                WaitForWakeKind::Timer,
+                Some("timer-1".into()),
+                Some(wake_at),
+                WaitConditionKind::Timer,
+                Some("timer-1"),
+                vec![WakeSource::Timer { wake_at }],
+            ),
+            (
+                "system",
+                WaitForWakeKind::System,
+                None,
+                None,
+                WaitConditionKind::System,
+                None,
+                vec![WakeSource::SystemTick],
+            ),
+        ] {
+            let (kind, subject_ref, wake_sources) =
+                wait_condition_parts(wake, resource, deadline, None)
+                    .unwrap_or_else(|err| panic!("case={case}: unexpected error: {err}"));
+            assert_eq!(kind, expected_kind, "case={case}");
+            assert_eq!(subject_ref.as_deref(), expected_ref, "case={case}");
+            assert_eq!(wake_sources, expected_sources, "case={case}");
+        }
     }
 }
 
@@ -3132,9 +3138,28 @@ mod mutation_tests {
         assert!(runtime.resume_timer(&timer.id).await.is_err());
     }
 
-    #[tokio::test]
-    async fn overdue_timer_pause_freezes_zero_and_interval_resumes_from_new_anchor() {
-        let (_home, _workspace, _runtime, timer) = timer_runtime().await;
+    fn sample_active_timer(now: DateTime<Utc>) -> TimerRecord {
+        TimerRecord {
+            paused_remaining_ms: None,
+            schedule_generation: 0,
+            calendar: None,
+            id: crate::ids::timer_id(),
+            agent_id: "default".into(),
+            created_at: now,
+            duration_ms: 1_000,
+            interval_ms: Some(1_000),
+            repeat: true,
+            status: TimerStatus::Active,
+            content: holon_domain::TimerContent::default(),
+            next_fire_at: Some(now),
+            last_fired_at: None,
+            fire_count: 0,
+        }
+    }
+
+    #[test]
+    fn overdue_timer_pause_freezes_zero_and_interval_resumes_from_new_anchor() {
+        let timer = sample_active_timer(Utc::now());
         let due = timer.next_fire_at.unwrap();
         let paused = rescheduled_timer(&timer, true, due + chrono::Duration::seconds(5))
             .unwrap()
@@ -3157,10 +3182,10 @@ mod mutation_tests {
         );
     }
 
-    #[tokio::test]
-    async fn calendar_timer_resume_skips_missed_and_exact_occurrences_across_dst() {
-        let (_home, _workspace, _runtime, mut timer) = timer_runtime().await;
+    #[test]
+    fn calendar_timer_resume_skips_missed_and_exact_occurrences_across_dst() {
         let utc = |value: &str| value.parse::<DateTime<Utc>>().unwrap();
+        let mut timer = sample_active_timer(utc("2026-03-06T13:00:00Z"));
         timer.calendar =
             Some(crate::calendar::CalendarSchedule::new("0 9 * * *", "America/New_York").unwrap());
         timer.interval_ms = None;
@@ -3170,16 +3195,24 @@ mod mutation_tests {
             .unwrap();
         assert!(paused.paused_remaining_ms.is_none());
         assert_eq!(paused.calendar, timer.calendar);
-        for (now, next) in [
-            ("2026-03-07T14:00:00Z", "2026-03-08T13:00:00Z"),
-            ("2026-03-09T13:00:00Z", "2026-03-10T13:00:00Z"),
+        for (case, now, next) in [
+            (
+                "dst_spring_forward_skips_missed",
+                "2026-03-07T14:00:00Z",
+                "2026-03-08T13:00:00Z",
+            ),
+            (
+                "exact_occurrence_advances_to_next_day",
+                "2026-03-09T13:00:00Z",
+                "2026-03-10T13:00:00Z",
+            ),
         ] {
             let resumed = rescheduled_timer(&paused, false, utc(now))
                 .unwrap()
                 .unwrap();
-            assert_eq!(resumed.next_fire_at, Some(utc(next)));
-            assert_eq!(resumed.fire_count, 0);
-            assert_eq!(resumed.calendar, timer.calendar);
+            assert_eq!(resumed.next_fire_at, Some(utc(next)), "case={case}");
+            assert_eq!(resumed.fire_count, 0, "case={case}");
+            assert_eq!(resumed.calendar, timer.calendar, "case={case}");
         }
     }
 
@@ -3687,16 +3720,17 @@ mod mutation_tests {
     }
 
     #[tokio::test]
-    async fn cancelled_timer_schedule_installs_and_starts_committed_timer() {
-        cancelled_timer_schedule_finishes_owned_installation(None).await;
-    }
-
-    #[tokio::test]
-    async fn cancelled_timer_schedule_recovers_known_fault_without_recreating_timer() {
-        cancelled_timer_schedule_finishes_owned_installation(Some(
-            TransitionFaultPoint::BeforeCacheUpdate,
-        ))
-        .await;
+    async fn cancelled_timer_schedule_finishes_installation_with_and_without_fault() {
+        for (case, fault) in [
+            ("clean_commit", None),
+            (
+                "before_cache_update_fault",
+                Some(TransitionFaultPoint::BeforeCacheUpdate),
+            ),
+        ] {
+            let _ = case;
+            cancelled_timer_schedule_finishes_owned_installation(fault).await;
+        }
     }
 
     #[tokio::test]

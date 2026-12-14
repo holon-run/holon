@@ -125,7 +125,7 @@ Common route-specific error extensions currently include:
 | `agent_id` | stopped-agent and no-current-run conflicts | Agent related to the rejected operation. |
 | `after_seq` / `event_seq` | event page/SSE cursor errors | Cursor sequence that was not available in the replay window. |
 | `requested_run_id` / `current_run_id` | current-run abort conflicts | Stale requested run and current active run. |
-| `skill_name`, `destination`, `manager`, `package`, `exit_status`, `stdout`, `stderr`, `timeout_seconds` | skill install errors | Skill-manager or remote-installer diagnostics. |
+| `skill_name`, `destination`, `destinations`, `effective_scope`, `effective_path`, `sources`, `changed`, `manager`, `package`, `exit_status`, `stdout`, `stderr`, `timeout_seconds` | skill install/disable errors | Skill-manager, remote-installer, or agent-local disable diagnostics. |
 
 Known stable error `code` values:
 
@@ -136,6 +136,11 @@ Known stable error `code` values:
 | `stale_run_id` | `409` | Abort request named a run that is no longer current. |
 | `no_current_run` | `409` | Abort request found no active run to abort. |
 | `skill_already_installed` | `409` | Skill destination already exists. |
+| `skill_not_agent_installed` | `409` | Skill is not locally installed under the target agent's skills directory, but is effectively provided by a non-agent source (`workspace` or `user_global`). No files were modified. |
+| `ambiguous_skill_installation` | `409` | Skill exists in multiple distinct local skill roots under the target agent; neither copy was removed. |
+| `invalid_skill_installation` | `409` | Matching local path under the target agent is not a valid skill installation (missing `SKILL.md` and not a symlink). |
+| `skill_not_found` | `404` | Skill is neither locally installed under the target agent nor effectively discovered from any active source. |
+| `invalid_skill_name` | `400` | Requested skill name is empty or not a single path component without traversal. |
 | `skill_manager_unavailable` | `424` | Required skill manager executable is unavailable. |
 | `remote_skill_install_failed` | `502` | Remote skill installer exited unsuccessfully. |
 | `remote_skill_install_timeout` | `504` | Remote skill installer exceeded its timeout. |
@@ -341,9 +346,9 @@ Skill management separates library operations from agent enablement:
 | `GET` | `/api/agents/:agent_id/skills` | none | `{ ok, agent_id, skills }` | Experimental | Lists skills enabled for an agent. |
 | `GET` | `/api/agents/:agent_id/skills/:skill_id` | none | `{ ok, skill, content }` | Experimental | Returns an effective skill using the target agent's active execution root as version context. |
 | `POST` | `/api/control/agents/:agent_id/skills/enable` | `{ name, copy? }` | `{ ok, agent_id, skill_name }` | Experimental | Enables a library skill for an agent. |
-| `POST` | `/api/control/agents/:agent_id/skills/disable` | `{ name }` | `{ ok, agent_id, skill_name }` | Experimental | Disables a skill for an agent. |
+| `POST` | `/api/control/agents/:agent_id/skills/disable` | `{ name }` | `{ ok, agent_id, skill_name, removed_path, still_effective, remaining_effective_source?, remaining_sources?, warning? }` | Experimental | Uninstalls a target agent's local skill installation. Returns `409 skill_not_agent_installed` when only provided by `workspace` or `user_global`, `404 skill_not_found` when absent everywhere, `400 invalid_skill_name` on invalid names, and `409 ambiguous_skill_installation` on duplicate distinct local roots. |
 | `POST` | `/api/control/agents/:agent_id/skills/install` | `{ kind }` | `{ ok, agent_id, skill_name }` | Deprecated | Compatibility alias for add/enable. |
-| `POST` | `/api/control/agents/:agent_id/skills/uninstall` | `{ name }` | `{ ok, agent_id, skill_name }` | Deprecated | Compatibility alias for remove/disable. |
+| `POST` | `/api/control/agents/:agent_id/skills/uninstall` | `{ name }` | `{ ok, agent_id, skill_name, removed_path, still_effective, compat, remaining_effective_source?, remaining_sources?, warning? }` | Deprecated | Compatibility alias for `/skills/disable` with the same agent-local uninstall semantics and error contract. |
 
 ### Webhook & deprecated callback capability ingress
 

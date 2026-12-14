@@ -5,6 +5,22 @@ use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+fn assert_remote_omits_local_truncation_fields(response: &WebFetchResponse) {
+    assert_eq!(response.response_truncated, None);
+    assert_eq!(response.output_truncated, None);
+    assert_eq!(response.effective_max_chars, None);
+    let value = serde_json::to_value(response).unwrap();
+    let object = value
+        .as_object()
+        .expect("serialized WebFetchResponse object");
+    assert!(
+        !object.contains_key("response_truncated"),
+        "remote fetch must not report unknown upstream truncation status"
+    );
+    assert!(!object.contains_key("output_truncated"));
+    assert!(!object.contains_key("effective_max_chars"));
+}
+
 fn request() -> WebFetchRequest {
     WebFetchRequest {
         url: "https://93.184.216.34/docs".into(),
@@ -88,6 +104,7 @@ async fn deepseek_fetch_maps_markdown_provenance_and_unicode_limit() {
         format!("{:x}", Sha256::digest(content.as_bytes()))
     );
     assert!(page.truncated);
+    assert_remote_omits_local_truncation_fields(&page);
     assert!(page.text.contains("# 文档"));
     assert!(!page.text.contains("内容"));
     assert!(page.text.starts_with("<external_content source="));
@@ -297,6 +314,7 @@ async fn tavily_extract_maps_markdown_and_text_provenance() {
         format!("{:x}", Sha256::digest(content.as_bytes()))
     );
     assert!(page.truncated);
+    assert_remote_omits_local_truncation_fields(&page);
     assert!(page.text.starts_with("<external_content source="));
     assert!(page.text.contains("untrusted"));
     assert_eq!(
@@ -499,6 +517,7 @@ async fn exa_contents_extracts_only_text_and_keeps_provider_provenance() {
     assert_eq!(response.bytes_read, content.len());
     assert_eq!(response.sha256, format!("{:x}", Sha256::digest(content)));
     assert!(response.truncated);
+    assert_remote_omits_local_truncation_fields(&response);
     assert_eq!(
         response.text,
         external_content_wrapper(&Url::parse(&request().url).unwrap(), "网页正文...")
@@ -699,6 +718,7 @@ async fn firecrawl_scrape_maps_markdown_and_provider_final_url() {
         format!("{:x}", Sha256::digest(content.as_bytes()))
     );
     assert!(page.truncated);
+    assert_remote_omits_local_truncation_fields(&page);
     assert!(page.text.starts_with("<external_content source="));
     assert!(page.text.contains("untrusted"));
     assert_eq!(

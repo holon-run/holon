@@ -3057,6 +3057,279 @@ def execution_binding_interaction(attempt: dict[str, Any], agent_id: str) -> str
     return attribution.get("interaction_id")
 
 
+def sanitized_turn_summaries(
+    snapshot: dict[str, Any], agent_id: str
+) -> list[dict[str, Any]]:
+    """Turn digests for diagnostics: identifiers and states only, no payloads."""
+    return [
+        {
+            "turn_id": row.get("turn_id"),
+            "turn_index": row.get("turn_index"),
+            "owner_kind": row.get("owner_kind"),
+            "current_work_item_id": row.get("current_work_item_id"),
+            "trigger_message_id": row.get("trigger_message_id"),
+            "terminal_kind": row.get("terminal_kind"),
+        }
+        for row in snapshot.get("turn_records", [])
+        if row.get("agent_id") == agent_id
+    ]
+
+
+def sanitized_attempt_summaries(
+    snapshot: dict[str, Any], agent_id: str
+) -> list[dict[str, Any]]:
+    """Attempt digests for diagnostics: identifiers and states only, no payloads."""
+    return [
+        {
+            "attempt_id": row.get("attempt_id"),
+            "lifecycle_state": row.get("lifecycle_state"),
+            "terminal_outcome_id": row.get("terminal_outcome_id"),
+            "source_kind": attempt.get("source", {}).get("identity", {}).get("kind"),
+            "source_message_id": attempt.get("source_message_id"),
+            "work_item_id": execution_binding_work_item(attempt, agent_id),
+        }
+        for row in snapshot.get("execution_protocol_attempts", [])
+        if row.get("agent_id") == agent_id
+        for attempt in (execution_attempt(row),)
+    ]
+
+
+def require_scheduler_external_wake_continuation(
+    harness: CaseHarness,
+    snapshot: dict[str, Any],
+    *,
+    work_item_id: str,
+    wait: dict[str, Any],
+    prompt_message_id: str,
+    result_brief: dict[str, Any],
+) -> dict[str, Any]:
+    """Require the external wake and the completion to land in separate turns.
+
+    The inbox-wake bridge turn must cancel the wait with a non-terminal
+    PickWorkItem and end without completing. The completion must happen in a
+    later work-item-owned scheduler continuation turn whose execution attempt
+    is bound to this WorkItem with a ``work_item_continuation`` source and a
+    terminal outcome, and the completion brief must belong to that turn.
+    Completing inside the wake turn fails even when the brief is correct.
+    """
+    agent_id = harness.agent_id
+    turns = sanitized_turn_summaries(snapshot, agent_id)
+    turns_by_id = {row["turn_id"]: row for row in turns if row["turn_id"]}
+    prompt_turns = [
+        row for row in turns if row["trigger_message_id"] == prompt_message_id
+    ]
+    require(
+        len(prompt_turns) == 1,
+        "external wait prompt turn not found for message "
+        f"{prompt_message_id}: turns={turns}",
+    )
+    prompt_turn = prompt_turns[0]
+    wake_messages = [
+        row
+        for row in snapshot.get("messages", [])
+        if row.get("agent_id") == agent_id
+        and row.get("kind") == "system_tick"
+        and "wake_hint" in json.loads(row.get("payload_json") or "{}").get(
+            "metadata", {}
+        )
+    ]
+    require(
+        len(wake_messages) == 1,
+        "external inbox wake turn is missing: expected exactly one system_tick "
+        "message carrying wake_hint metadata, found "
+        f"{len(wake_messages)} (not woken): turns={turns}",
+    )
+    wake_message = wake_messages[0]
+    wake_turn = turns_by_id.get(wake_message.get("turn_id"))
+    require(
+        wake_turn is not None,
+        "external inbox wake message "
+        f"{wake_message.get('message_id')} has no turn record: turns={turns}",
+    )
+    require(
+        wake_turn["turn_index"] > prompt_turn["turn_index"],
+        "external inbox wake turn did not follow the waiting prompt turn: "
+        f"wake_turn_index={wake_turn['turn_index']}, "
+        f"prompt_turn_index={prompt_turn['turn_index']}",
+    )
+    wake_trigger_events = [
+        json.loads(row["data_json"])["data"]
+        for row in snapshot.get("audit_events", [])
+        if row.get("kind") == "continuation_trigger_received"
+        and json.loads(row["data_json"])["data"].get("message_id")
+        == wake_message.get("message_id")
+    ]
+    require(
+        any(
+            event.get("wake_hint_source") == "inbox_wake_bridge"
+            and event.get("trigger_kind") == "system_tick"
+            for event in wake_trigger_events
+        ),
+        "external inbox wake turn lacked inbox_wake_bridge trigger evidence: "
+        f"wake_message_id={wake_message.get('message_id')}, "
+        f"trigger_events={wake_trigger_events}",
+    )
+    return _require_external_continuation_turn(
+        snapshot,
+        agent_id=agent_id,
+        work_item_id=work_item_id,
+        wait=wait,
+        wake_turn=wake_turn,
+        prompt_message_id=prompt_message_id,
+        prompt_turn=prompt_turn,
+        result_brief=result_brief,
+    )
+
+
+def _require_external_continuation_turn(
+    snapshot: dict[str, Any],
+    *,
+    agent_id: str,
+    work_item_id: str,
+    wait: dict[str, Any],
+    wake_turn: dict[str, Any],
+    prompt_message_id: str,
+    prompt_turn: dict[str, Any],
+    result_brief: dict[str, Any],
+) -> dict[str, Any]:
+    turns = sanitized_turn_summaries(snapshot, agent_id)
+    attempt_summaries = sanitized_attempt_summaries(snapshot, agent_id)
+    work_item_attempt_count = sum(
+        1 for row in attempt_summaries if row["work_item_id"] == work_item_id
+    )
+    continuation_turns = [
+        row
+        for row in turns
+        if row["current_work_item_id"] == work_item_id
+        and row["owner_kind"] == "work_item"
+    ]
+    if not continuation_turns:
+        completion_turn_id = result_brief.get("turn_id")
+        detail = (
+            "external wake completed the WorkItem inside the wake turn "
+            "instead of an independent work-item-owned continuation turn "
+            "(same-turn completion)"
+            if completion_turn_id == wake_turn["turn_id"]
+            else "no work-item-owned continuation turn executed after the "
+            "external wake (not scheduled)"
+        )
+        require(
+            False,
+            f"{detail}: work_item_id={work_item_id}, "
+            f"wake_turn={wake_turn['turn_id']}, "
+            f"completion_brief_turn={completion_turn_id}, "
+            f"wait_status={wait.get('status')}, attempt_counts="
+            f"{{total={len(attempt_summaries)}, "
+            f"work_item={work_item_attempt_count}}}, turns={turns}",
+        )
+    require(
+        len(continuation_turns) == 1,
+        "expected exactly one work-item-owned continuation turn for "
+        f"{work_item_id}: turns={turns}",
+    )
+    continuation_turn = continuation_turns[0]
+    require(
+        continuation_turn["turn_index"] > wake_turn["turn_index"],
+        "work-item continuation turn did not follow the external wake turn: "
+        f"continuation_turn_index={continuation_turn['turn_index']}, "
+        f"wake_turn_index={wake_turn['turn_index']}",
+    )
+    require(
+        continuation_turn["terminal_kind"] == "completed",
+        "work-item continuation turn did not reach completed (unsettled): "
+        f"terminal_kind={continuation_turn['terminal_kind']}, turns={turns}",
+    )
+    continuation_message_id = continuation_turn["trigger_message_id"]
+    continuation_attempt_rows = [
+        row
+        for row in snapshot.get("execution_protocol_attempts", [])
+        if row.get("agent_id") == agent_id
+        and execution_attempt(row).get("source_message_id")
+        == continuation_message_id
+    ]
+    require(
+        continuation_attempt_rows,
+        "continuation turn executed but no execution attempt records it "
+        "(record missing): continuation_turn="
+        f"{continuation_turn['turn_id']}, attempt_counts="
+        f"{{total={len(attempt_summaries)}, "
+        f"work_item={work_item_attempt_count}}}, attempts={attempt_summaries}",
+    )
+    require(
+        len(continuation_attempt_rows) == 1,
+        "expected exactly one execution attempt for the continuation turn: "
+        f"attempts={attempt_summaries}",
+    )
+    continuation_attempt_row = continuation_attempt_rows[0]
+    continuation_attempt = execution_attempt(continuation_attempt_row)
+    bound_work_item = execution_binding_work_item(continuation_attempt, agent_id)
+    require(
+        bound_work_item == work_item_id,
+        "continuation attempt is not bound to the target WorkItem (misbound): "
+        f"bound={bound_work_item}, expected={work_item_id}, "
+        f"attempts={attempt_summaries}",
+    )
+    source_kind = (
+        continuation_attempt.get("source", {}).get("identity", {}).get("kind")
+    )
+    require(
+        source_kind == "work_item_continuation",
+        "continuation attempt source does not identify the scheduler WorkItem "
+        f"continuation (replaced source): source_kind={source_kind}, "
+        f"attempts={attempt_summaries}",
+    )
+    require(
+        continuation_attempt_row.get("lifecycle_state") == "settled"
+        and continuation_attempt_row.get("terminal_outcome_id") is not None,
+        "continuation attempt did not settle (unsettled): "
+        f"lifecycle_state={continuation_attempt_row.get('lifecycle_state')}, "
+        "terminal_outcome_id="
+        f"{continuation_attempt_row.get('terminal_outcome_id')}",
+    )
+    completion_brief_turn_id = result_brief.get("turn_id")
+    require(
+        completion_brief_turn_id == continuation_turn["turn_id"],
+        "completion brief was published outside the work-item continuation "
+        "turn: brief_turn="
+        f"{completion_brief_turn_id}, "
+        f"continuation_turn={continuation_turn['turn_id']}",
+    )
+    return {
+        "work_item_id": work_item_id,
+        "wait_id": wait.get("wait_condition_id"),
+        "prompt_turn": {
+            "turn_id": prompt_turn["turn_id"],
+            "turn_index": prompt_turn["turn_index"],
+            "message_id": prompt_message_id,
+        },
+        "wake_turn": {
+            "turn_id": wake_turn["turn_id"],
+            "turn_index": wake_turn["turn_index"],
+        },
+        "continuation_turn": {
+            "turn_id": continuation_turn["turn_id"],
+            "turn_index": continuation_turn["turn_index"],
+            "message_id": continuation_message_id,
+        },
+        "continuation_attempt": {
+            "attempt_id": continuation_attempt_row.get("attempt_id"),
+            "source_kind": source_kind,
+            "lifecycle_state": continuation_attempt_row.get("lifecycle_state"),
+            "terminal_outcome_id": continuation_attempt_row.get(
+                "terminal_outcome_id"
+            ),
+        },
+        "completion_brief": {
+            "id": result_brief.get("id"),
+            "turn_id": completion_brief_turn_id,
+        },
+        "attempt_counts": {
+            "total": len(attempt_summaries),
+            "work_item": work_item_attempt_count,
+        },
+    }
+
+
 def require_execution_work_items_terminal(
     snapshot: dict[str, Any],
     *,
@@ -3110,20 +3383,32 @@ def require_execution_attempt_chain(
         "canonical Conversation attempts did not settle without claiming a "
         f"WorkItem: {[attempt for _, attempt in conversation_attempts]}",
     )
+    attempt_summaries = sanitized_attempt_summaries(snapshot, agent_id)
+    work_item_attempt_summaries = [
+        summary
+        for summary in attempt_summaries
+        if summary["work_item_id"] == work_item_id
+    ]
     require(
         sorted(
             attempt.get("source", {}).get("identity", {}).get("kind")
             for _, attempt in work_item_attempts
         )
-        == sorted(expected_source_kinds)
-        and all(
+        == sorted(expected_source_kinds),
+        "canonical WorkItem attempt lineage did not match the expected "
+        f"source kinds {expected_source_kinds}: attempt_counts="
+        f"{{total={len(attempts)}, "
+        f"work_item={len(work_item_attempts)}}}, "
+        f"work_item_attempts={work_item_attempt_summaries}",
+    )
+    require(
+        all(
             row["lifecycle_state"] == "settled"
             and row["terminal_outcome_id"] is not None
             for row, _ in work_item_attempts
         ),
-        "canonical WorkItem attempt lineage did not match the expected "
-        f"source kinds {expected_source_kinds}: "
-        f"{[attempt for _, attempt in work_item_attempts]}",
+        "canonical WorkItem attempts did not settle (unsettled): "
+        f"work_item_attempts={work_item_attempt_summaries}",
     )
     terminal_attempts = work_item_attempts + conversation_attempts
     outcome_by_id = {
@@ -5513,10 +5798,13 @@ def run_scheduler_external_wait_resume_case(
     objective_marker = f"SCHEDULER-EXTERNAL-WAIT-{marker}"
     completion_marker = f"SCHEDULER-EXTERNAL-COMPLETE-{marker}"
     objective = (
-        f"{objective_marker}. Complete this WorkItem only after an external "
-        "inbox wake arrives. When the inbox wake arrives, call PickWorkItem "
-        "with clear_blocker=true and a reason to resume this item. On the "
-        "resumed turn, call GetWorkItem, update both existing todos to "
+        f"{objective_marker}. This WorkItem must finish through three "
+        "separate turns. First register the external wait and let the "
+        "scheduler park this item. When the external inbox wake arrives, "
+        "only unblock this item: call PickWorkItem with clear_blocker=true "
+        "and a concrete reason, then end that turn without any further "
+        "work. Only on the scheduler's later independent continuation turn "
+        "for this item, call GetWorkItem, update both existing todos to "
         f"completed, then emit a concise completion result containing "
         f"{completion_marker} immediately followed by CompleteWorkItem for the "
         "exact current item. Do not wait for more operator input."
@@ -5577,12 +5865,41 @@ def run_scheduler_external_wait_resume_case(
     # resume turn to fully drain before inspecting activation lineage.
     harness.wait_queue_drained()
     snapshot = harness.runtime_db_snapshot("scheduler-external")
-    resume_turn_ids = {
-        row["turn_id"]
-        for row in snapshot["turn_records"]
-        if row["current_work_item_id"] == work_item_id
-        and row.get("owner_kind") == "work_item"
-    }
+    waits = require_scheduler_wait_terminal(
+        harness,
+        snapshot,
+        work_item_id=work_item_id,
+        wait_kind="external",
+        expected_status="cancelled",
+        require_callback_trigger=True,
+        callback_external_trigger_id=callback["external_trigger_id"],
+    )
+    wake_chain = require_scheduler_external_wake_continuation(
+        harness,
+        snapshot,
+        work_item_id=work_item_id,
+        wait=waits[0],
+        prompt_message_id=harness.prompt_scope("scheduler-external-wait")[
+            "message_id"
+        ],
+        result_brief=result_brief,
+    )
+    write_json(harness.evidence / "scheduler-external-wake-chain.json", wake_chain)
+    harness.assert_tools(
+        "scheduler-external-wake-turn",
+        baseline,
+        ["PickWorkItem"],
+        forbidden
+        + [
+            "CreateWorkItem",
+            "WaitFor",
+            "GetWorkItem",
+            "UpdateWorkItem",
+            "CompleteWorkItem",
+        ],
+        turn_ids={wake_chain["wake_turn"]["turn_id"]},
+    )
+    resume_turn_ids = {wake_chain["continuation_turn"]["turn_id"]}
     harness.assert_tools(
         "scheduler-external-resume",
         baseline,
@@ -5602,15 +5919,6 @@ def run_scheduler_external_wait_resume_case(
         conversation_message_ids={
             harness.prompt_scope("scheduler-external-wait")["message_id"]
         },
-    )
-    waits = require_scheduler_wait_terminal(
-        harness,
-        snapshot,
-        work_item_id=work_item_id,
-        wait_kind="external",
-        expected_status="cancelled",
-        require_callback_trigger=True,
-        callback_external_trigger_id=callback["external_trigger_id"],
     )
     require_lifecycle_wait_adoption(
         snapshot,

@@ -976,6 +976,7 @@ const en = {
     builtinDefaults: "Using builtin provider defaults",
     navGroupSystem: "System & Access",
     navGroupCapabilities: "Models & Capabilities",
+    navGroupLibrary: "Library",
     navGroupAdvanced: "Advanced",
     tabGeneral: "General",
     tabGeneralDesc: "language, notifications, and node info",
@@ -995,6 +996,10 @@ const en = {
     tabConnectorsDesc: "MCP servers, OpenAPI/GraphQL/JSON-RPC bridges, and agent bindings",
     tabCredentials: "Credentials",
     tabCredentialsDesc: "write-only API keys, tokens, headers, and auth profiles",
+    tabSkills: "Skills",
+    tabSkillsDesc: "installed skill libraries and remote sources",
+    tabTemplates: "Agent Templates",
+    tabTemplatesDesc: "role templates, remote catalogs, and agent creation",
     tabAdvanced: "Advanced",
     tabAdvancedDesc: "execution limits and diagnostics",
     connectors: {

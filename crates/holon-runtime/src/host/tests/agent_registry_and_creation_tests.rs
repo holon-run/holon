@@ -1474,6 +1474,7 @@ async fn list_agent_entries_serves_committed_postures_per_agent() {
         "active-agent",
         "queued-agent",
         "waiting-agent",
+        "fresh-agent",
     ] {
         append_public_identity(&host, agent_id);
     }
@@ -1546,6 +1547,17 @@ async fn list_agent_entries_serves_committed_postures_per_agent() {
 
     host.refresh_agent_list().unwrap();
     let entries = host.list_agent_entries().await.unwrap();
+    let mut reference = Vec::new();
+    for identity in host.agent_identity_records().unwrap() {
+        if identity.status == AgentRegistryStatus::Active
+            && identity.visibility == AgentVisibility::Public
+        {
+            reference.push(host.agent_list_entry_from_storage(&identity).unwrap());
+        }
+    }
+    reference.sort_by(|left, right| left.identity.agent_id.cmp(&right.identity.agent_id));
+    assert_cold_roster_matches_storage(&entries, &reference);
+
     let by_id = entries
         .into_iter()
         .map(|entry| (entry.identity.agent_id.clone(), entry))
@@ -1580,69 +1592,10 @@ async fn list_agent_entries_serves_committed_postures_per_agent() {
         waiting_entry.scheduling_posture.task_id.as_deref(),
         Some("task-7")
     );
-}
-
-#[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
-async fn list_agent_entries_matches_per_agent_storage_projection() {
-    let (_home, host) = test_host();
-    let now = Utc::now();
-    let mut identities = Vec::new();
-    for agent_id in [
-        "stopped-agent",
-        "queued-agent",
-        "waiting-agent",
-        "fresh-agent",
-    ] {
-        identities.push(append_public_identity(&host, agent_id));
-    }
-
-    let mut stopped = AgentState::new("stopped-agent");
-    stopped.status = AgentStatus::Stopped;
-    host.runtime_db()
-        .agent_states()
-        .upsert_for_fixture(&stopped)
-        .unwrap();
-    host.runtime_db()
-        .agent_states()
-        .upsert_for_fixture(&AgentState::new("queued-agent"))
-        .unwrap();
-    host.runtime_db()
-        .queue_entries()
-        .upsert(&QueueEntryRecord {
-            message_id: "message-2".into(),
-            agent_id: "queued-agent".into(),
-            priority: Priority::Normal,
-            status: QueueEntryStatus::Queued,
-            created_at: now,
-            updated_at: now,
-        })
-        .unwrap();
-    let wait_item = WorkItemRecord::new("waiting-agent", "waiting item", WorkItemState::Open);
-    host.runtime_db()
-        .work_items()
-        .insert_new(&wait_item)
-        .unwrap();
-    let mut waiting = AgentState::new("waiting-agent");
-    waiting.current_work_item_id = Some(wait_item.id.clone());
-    host.runtime_db()
-        .agent_states()
-        .upsert_for_fixture(&waiting)
-        .unwrap();
-
-    drop(identities);
-    host.refresh_agent_list().unwrap();
-    let entries = host.list_agent_entries().await.unwrap();
-    let mut reference = Vec::new();
-    for identity in host.agent_identity_records().unwrap() {
-        if identity.status == AgentRegistryStatus::Active
-            && identity.visibility == AgentVisibility::Public
-        {
-            reference.push(host.agent_list_entry_from_storage(&identity).unwrap());
-        }
-    }
-    reference.sort_by(|left, right| left.identity.agent_id.cmp(&right.identity.agent_id));
-    assert_cold_roster_matches_storage(&entries, &reference);
+    assert_eq!(
+        by_id["fresh-agent"].scheduling_posture.posture,
+        crate::types::AgentSchedulingPosture::Stopped
+    );
 }
 
 #[cfg(holon_lib_test_shard = "d")]
@@ -1697,7 +1650,7 @@ async fn list_agent_entries_never_starts_or_touches_runtimes() {
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
-async fn unloaded_operator_agent_state_projection_reads_storage_without_starting_runtime() {
+async fn operator_agent_state_projection_reads_storage_unloaded_and_prefers_loaded_runtime() {
     let (_home, host) = test_host();
     let agent_id = host.config().default_agent_id.clone();
     let mut state = AgentState::new(&agent_id);
@@ -1713,33 +1666,43 @@ async fn unloaded_operator_agent_state_projection_reads_storage_without_starting
         .join(".holon/state/agent.json")
         .exists());
 
-    let projection = host
+    let unloaded = host
         .operator_agent_state_projection(&agent_id, 10, 10)
         .await
         .unwrap();
 
-    assert_eq!(projection.source, AgentStateProjectionSource::Storage);
-    assert_eq!(projection.agent.agent.status, AgentStatus::Asleep);
-    assert!(host.inner.runtimes.read().await.agents.is_empty());
-    assert!(!host
-        .agent_data_dir(&agent_id)
-        .join(".holon/state/agent.json")
-        .exists());
-}
+    assert_eq!(
+        unloaded.source,
+        AgentStateProjectionSource::Storage,
+        "case=unloaded"
+    );
+    assert_eq!(
+        unloaded.agent.agent.status,
+        AgentStatus::Asleep,
+        "case=unloaded"
+    );
+    assert!(
+        host.inner.runtimes.read().await.agents.is_empty(),
+        "case=unloaded must not start runtime"
+    );
+    assert!(
+        !host
+            .agent_data_dir(&agent_id)
+            .join(".holon/state/agent.json")
+            .exists(),
+        "case=unloaded must not materialize agent.json"
+    );
 
-#[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
-async fn loaded_operator_agent_state_projection_prefers_runtime() {
-    let (_home, host) = test_host();
-    let agent_id = host.config().default_agent_id.clone();
     host.default_runtime().await.unwrap();
-
-    let projection = host
+    let loaded = host
         .operator_agent_state_projection(&agent_id, 10, 10)
         .await
         .unwrap();
-
-    assert_eq!(projection.source, AgentStateProjectionSource::Loaded);
+    assert_eq!(
+        loaded.source,
+        AgentStateProjectionSource::Loaded,
+        "case=loaded"
+    );
 }
 
 #[cfg(holon_lib_test_shard = "d")]
@@ -2266,57 +2229,6 @@ async fn agent_face_create_reincarnates_fully_deleted_agent_id() {
 }
 
 #[cfg(holon_lib_test_shard = "d")]
-#[tokio::test]
-async fn spawn_public_named_rejects_existing_agent_without_side_effects() {
-    let fixture = provider_test_config(Some("dummy-token"));
-    let host = RuntimeHost::new(fixture.config).unwrap();
-    let parent = host.default_runtime().await.unwrap();
-    parent
-        .set_model_override(
-            ModelRouteRef::parse_compatible("anthropic/claude-haiku-4-5").unwrap(),
-            None,
-        )
-        .await
-        .unwrap();
-
-    host.create_named_agent("release-bot", None).await.unwrap();
-    let named = host.get_public_agent("release-bot").await.unwrap();
-    let before = named.agent_summary().await.unwrap();
-    assert!(before.agent.model_override.is_none());
-
-    let error = host
-        .spawn_public_named_agent(
-            parent,
-            "release-bot",
-            Some("continue release work".into()),
-            AuthorityClass::OperatorInstruction,
-            None,
-            inherited_model_resolution("anthropic", "claude-sonnet-4-6"),
-        )
-        .await
-        .expect_err("public named spawn must not reuse an existing agent");
-
-    let after = named.agent_summary().await.unwrap();
-    assert!(
-        after.agent.model_override.is_none(),
-        "existing public named agent should keep its own runtime state"
-    );
-    let tool_error = crate::tool::tool_error_from_anyhow(&error);
-    assert_eq!(tool_error.kind, "already_exists");
-    assert_eq!(
-        tool_error.details,
-        Some(json!({
-            "agent_id": "release-bot",
-            "preset": AgentProfilePreset::PublicNamed,
-        }))
-    );
-    assert!(
-        named.storage().read_recent_messages(10).unwrap().is_empty(),
-        "duplicate creation must not inject a follow-up message"
-    );
-}
-
-#[cfg(holon_lib_test_shard = "d")]
 /// Await reconciliation convergence for an `agent_summary()` read instead
 /// of racing the production observer publication bound (issue #4015).
 async fn agent_summary_settled(runtime: &RuntimeHandle) -> crate::runtime::OwnedAgentSummaryRead {
@@ -2338,35 +2250,48 @@ async fn agent_summary_settled(runtime: &RuntimeHandle) -> crate::runtime::Owned
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
-async fn spawn_public_named_rejects_existing_default_agent_without_side_effects() {
+async fn spawn_public_named_rejects_existing_agent_without_side_effects() {
     let fixture = provider_test_config(Some("dummy-token"));
     let host = RuntimeHost::new(fixture.config).unwrap();
     let parent = host.default_runtime().await.unwrap();
-    let before = agent_summary_settled(&parent).await;
-    assert!(before.agent.model_override.is_none());
+    let default_id = host.config().default_agent_id.clone();
 
-    let error = host
+    // case=existing_default: reject spawning over the default agent before setting parent overrides
+    let before_default = agent_summary_settled(&parent).await;
+    assert!(
+        before_default.agent.model_override.is_none(),
+        "case=existing_default"
+    );
+
+    let default_err = host
         .spawn_public_named_agent(
             parent.clone(),
-            &host.config().default_agent_id,
+            &default_id,
             Some("do not inject this".into()),
             AuthorityClass::OperatorInstruction,
             None,
             inherited_model_resolution("anthropic", "claude-sonnet-4-6"),
         )
         .await
-        .expect_err("public named spawn must not reuse the default agent");
+        .expect_err("case=existing_default: public named spawn must not reuse the default agent");
 
-    let after = agent_summary_settled(&parent).await;
-    assert!(after.agent.model_override.is_none());
-    let tool_error = crate::tool::tool_error_from_anyhow(&error);
-    assert_eq!(tool_error.kind, "already_exists");
+    let after_default = agent_summary_settled(&parent).await;
+    assert!(
+        after_default.agent.model_override.is_none(),
+        "case=existing_default"
+    );
+    let default_tool_error = crate::tool::tool_error_from_anyhow(&default_err);
     assert_eq!(
-        tool_error.details,
+        default_tool_error.kind, "already_exists",
+        "case=existing_default"
+    );
+    assert_eq!(
+        default_tool_error.details,
         Some(json!({
-            "agent_id": host.config().default_agent_id,
+            "agent_id": default_id,
             "preset": AgentProfilePreset::PublicNamed,
-        }))
+        })),
+        "case=existing_default"
     );
     assert!(
         parent
@@ -2374,6 +2299,58 @@ async fn spawn_public_named_rejects_existing_default_agent_without_side_effects(
             .read_recent_messages(10)
             .unwrap()
             .is_empty(),
-        "duplicate creation must not inject a follow-up message into the default agent"
+        "case=existing_default: duplicate creation must not inject a follow-up message into the default agent"
+    );
+
+    // case=existing_named: reject spawning over an existing named agent even when parent has a model override
+    parent
+        .set_model_override(
+            ModelRouteRef::parse_compatible("anthropic/claude-haiku-4-5").unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    host.create_named_agent("release-bot", None).await.unwrap();
+    let named = host.get_public_agent("release-bot").await.unwrap();
+    let before_named = named.agent_summary().await.unwrap();
+    assert!(
+        before_named.agent.model_override.is_none(),
+        "case=existing_named"
+    );
+
+    let named_err = host
+        .spawn_public_named_agent(
+            parent,
+            "release-bot",
+            Some("continue release work".into()),
+            AuthorityClass::OperatorInstruction,
+            None,
+            inherited_model_resolution("anthropic", "claude-sonnet-4-6"),
+        )
+        .await
+        .expect_err("case=existing_named: public named spawn must not reuse an existing agent");
+
+    let after_named = named.agent_summary().await.unwrap();
+    assert!(
+        after_named.agent.model_override.is_none(),
+        "case=existing_named: existing public named agent should keep its own runtime state"
+    );
+    let named_tool_error = crate::tool::tool_error_from_anyhow(&named_err);
+    assert_eq!(
+        named_tool_error.kind, "already_exists",
+        "case=existing_named"
+    );
+    assert_eq!(
+        named_tool_error.details,
+        Some(json!({
+            "agent_id": "release-bot",
+            "preset": AgentProfilePreset::PublicNamed,
+        })),
+        "case=existing_named"
+    );
+    assert!(
+        named.storage().read_recent_messages(10).unwrap().is_empty(),
+        "case=existing_named: duplicate creation must not inject a follow-up message"
     );
 }
