@@ -502,6 +502,16 @@ async fn credential_import_and_rotation_reach_running_connector() -> Result<()> 
         "#!/bin/sh\nprintf '%s\\n' \"$MOCK_TOKEN\"\nprintf '%s\\n' \"$MOCK_TOKEN\" >&2\n",
     )?;
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700))?;
+    // Runtime reload resolves a model even when the test only calls MCP.
+    // Keep that resolution independent of any developer credentials.
+    config.stored_config.model.default = Some("openai/gpt-5.4".into());
+    config.stored_config.providers = serde_json::from_value(json!({
+        "openai": {
+            "transport": "openai_chat_completions",
+            "base_url": format!("{base}/v1"),
+            "auth": {"source": "none", "kind": "none"}
+        }
+    }))?;
     config.stored_config.connectors.instances.insert("live".into(), serde_json::from_value(json!({
         "transport":"streamable_http", "url":format!("{base}/mcp"), "credential_profile":"github"
     }))?);
