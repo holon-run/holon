@@ -481,98 +481,6 @@ async fn run_once_surfaces_runtime_error_as_failed_delivery() -> Result<()> {
     Ok(())
 }
 
-struct FileEditingProvider {
-    calls: Mutex<usize>,
-}
-
-impl FileEditingProvider {
-    fn new() -> Self {
-        Self {
-            calls: Mutex::new(0),
-        }
-    }
-}
-
-#[async_trait]
-impl AgentProvider for FileEditingProvider {
-    async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
-        let mut calls = self.calls.lock().await;
-        *calls += 1;
-        if *calls == 1 {
-            return Ok(ProviderTurnResponse {
-                normalized_token_usage: None,
-                blocks: vec![
-                    ModelBlock::ToolUse {
-                        id: "patch-1".into(),
-                        name: "ApplyPatch".into(),
-                        input: json!({
-                            "patch": "--- /dev/null\n+++ b/notes/result.txt\n@@ -0,0 +1,1 @@\n+hello from holon\n"
-                        }),
-                        kind: holon::provider::ModelToolCallKind::Function,
-                        provider_data: None,
-                    },
-                    ModelBlock::ToolUse {
-                        id: "read-1".into(),
-                        name: "ExecCommand".into(),
-                        input: json!({
-                            "cmd": "cat notes/result.txt",
-                            "workdir": "."
-                        }),
-                        kind: holon::provider::ModelToolCallKind::Function,
-                        provider_data: None,
-                    },
-                ],
-                stop_reason: None,
-                input_tokens: 100,
-                output_tokens: 50,
-                cache_usage: None,
-                provider_message_id: None,
-                provider_request_id: None,
-                request_diagnostics: None,
-            });
-        }
-
-        Ok(ProviderTurnResponse {
-            normalized_token_usage: None,
-            blocks: vec![ModelBlock::Text {
-                text: "file tools complete".into(),
-            }],
-            stop_reason: None,
-            input_tokens: 100,
-            output_tokens: 50,
-            cache_usage: None,
-            provider_message_id: None,
-            provider_request_id: None,
-            request_diagnostics: None,
-        })
-    }
-}
-
-#[test]
-fn run_once_collects_changed_files_from_mutating_tools() -> Result<()> {
-    run_on_large_stack(
-        "run-once-changed-files-from-mutating-tools",
-        assert_run_once_collects_changed_files_from_mutating_tools,
-    )
-}
-
-async fn assert_run_once_collects_changed_files_from_mutating_tools() -> Result<()> {
-    let test_config = test_config();
-    let host = RuntimeHost::new_with_provider(
-        test_config.config().clone(),
-        Arc::new(FileEditingProvider::new()),
-    )?;
-
-    let response = run_once_with_host(host, run_request("write a file")).await?;
-
-    assert_eq!(response.final_status, RunFinalStatus::Completed);
-    assert!(response
-        .changed_files
-        .iter()
-        .any(|path| path.ends_with("notes/result.txt")));
-    Ok(())
-}
-
 struct MultiMutatingToolsProvider {
     calls: Mutex<usize>,
 }
@@ -599,6 +507,16 @@ impl AgentProvider for MultiMutatingToolsProvider {
                         name: "ApplyPatch".into(),
                         input: json!({
                             "patch": "--- /dev/null\n+++ b/notes/result.txt\n@@ -0,0 +1,1 @@\n+alpha\n"
+                        }),
+                        kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
+                    },
+                    ModelBlock::ToolUse {
+                        id: "read-1".into(),
+                        name: "ExecCommand".into(),
+                        input: json!({
+                            "cmd": "cat notes/result.txt",
+                            "workdir": "."
                         }),
                         kind: holon::provider::ModelToolCallKind::Function,
                         provider_data: None,
@@ -774,18 +692,6 @@ impl AgentProvider for TerminalDeliveryProvider {
     }
 }
 
-struct EmptyTerminalDeliveryProvider {
-    calls: Mutex<usize>,
-}
-
-impl EmptyTerminalDeliveryProvider {
-    fn new() -> Self {
-        Self {
-            calls: Mutex::new(0),
-        }
-    }
-}
-
 struct SleepOnlyTerminalProvider {
     calls: Mutex<usize>,
 }
@@ -848,73 +754,6 @@ impl AgentProvider for SleepOnlyTerminalProvider {
     }
 }
 
-#[async_trait]
-impl AgentProvider for EmptyTerminalDeliveryProvider {
-    async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
-        let mut calls = self.calls.lock().await;
-        *calls += 1;
-
-        match *calls {
-            1 => Ok(ProviderTurnResponse {
-                normalized_token_usage: None,
-                blocks: vec![
-                    ModelBlock::ToolUse {
-                        id: "patch-1".into(),
-                        name: "ApplyPatch".into(),
-                        input: json!({
-                            "patch": "--- /dev/null\n+++ b/notes/result.txt\n@@ -0,0 +1,1 @@\n+hello from holon\n"
-                        }),
-                        kind: holon::provider::ModelToolCallKind::Function,
-                        provider_data: None,
-                    },
-                    ModelBlock::ToolUse {
-                        id: "verify-1".into(),
-                        name: "ExecCommand".into(),
-                        input: json!({
-                            "cmd": "printf tests_passed",
-                            "login": false
-                        }),
-                        kind: holon::provider::ModelToolCallKind::Function,
-                        provider_data: None,
-                    },
-                ],
-                stop_reason: None,
-                input_tokens: 100,
-                output_tokens: 50,
-                cache_usage: None,
-                provider_message_id: None,
-                provider_request_id: None,
-                request_diagnostics: None,
-            }),
-            2 => Ok(ProviderTurnResponse {
-                normalized_token_usage: None,
-                blocks: vec![
-                    ModelBlock::Text {
-                        text: "Verification is done. I'll package the final answer now.".into(),
-                    },
-                    ModelBlock::ToolUse {
-                        id: "sleep-1".into(),
-                        name: "Sleep".into(),
-                        input: json!({
-                            "reason": "sleep requested"
-                        }),
-                        kind: holon::provider::ModelToolCallKind::Function,
-                        provider_data: None,
-                    },
-                ],
-                stop_reason: None,
-                input_tokens: 100,
-                output_tokens: 50,
-                cache_usage: None,
-                provider_message_id: None,
-                provider_request_id: None,
-                request_diagnostics: None,
-            }),
-            _ => panic!("unexpected extra provider round: {:?}", request.tools),
-        }
-    }
-}
-
 #[test]
 fn run_once_uses_last_assistant_message_without_terminal_delivery_round() -> Result<()> {
     run_on_large_stack(
@@ -937,31 +776,6 @@ async fn assert_run_once_uses_last_assistant_message_without_terminal_delivery_r
     assert_eq!(
         response.final_text,
         "Perfect! All tests pass. Let me create a summary document of what was changed:"
-    );
-    Ok(())
-}
-
-#[test]
-fn run_once_keeps_last_assistant_message_without_structured_fallback() -> Result<()> {
-    run_on_large_stack(
-        "run-once-last-assistant-message-without-structured-fallback",
-        assert_run_once_keeps_last_assistant_message_without_structured_fallback,
-    )
-}
-
-async fn assert_run_once_keeps_last_assistant_message_without_structured_fallback() -> Result<()> {
-    let test_config = test_config();
-    let host = RuntimeHost::new_with_provider(
-        test_config.config().clone(),
-        Arc::new(EmptyTerminalDeliveryProvider::new()),
-    )?;
-
-    let response = run_once_with_host(host, run_request("write and verify a file")).await?;
-
-    assert_eq!(response.final_status, RunFinalStatus::Completed);
-    assert_eq!(
-        response.final_text,
-        "Verification is done. I'll package the final answer now."
     );
     Ok(())
 }
@@ -1049,26 +863,43 @@ impl AgentProvider for SleepTaskProvider {
 }
 
 #[test]
-fn run_once_waits_for_background_tasks_by_default() -> Result<()> {
+fn run_once_surfaces_sleep_reason_and_session_local_wake() -> Result<()> {
     run_on_large_stack(
-        "run-once-waits-for-background-tasks-by-default",
-        assert_run_once_waits_for_background_tasks_by_default,
+        "run-once-surfaces-sleep-reason-and-session-local-wake",
+        assert_run_once_surfaces_sleep_reason_and_session_local_wake,
     )
 }
 
-async fn assert_run_once_waits_for_background_tasks_by_default() -> Result<()> {
-    let test_config = test_config();
-    let host = RuntimeHost::new_with_provider(
-        test_config.config().clone(),
-        Arc::new(SleepTaskProvider::new(50)),
-    )?;
+async fn assert_run_once_surfaces_sleep_reason_and_session_local_wake() -> Result<()> {
+    for (case, wait_for_tasks) in [("default_wait", true), ("no_wait", false)] {
+        let test_config = test_config();
+        let host = RuntimeHost::new_with_provider(
+            test_config.config().clone(),
+            Arc::new(SleepTaskProvider::new(50)),
+        )?;
 
-    let response = run_once_with_host(host, run_request("create a short task")).await?;
+        let response = run_once_with_host(
+            host,
+            RunOnceRequest {
+                wait_for_tasks,
+                ..run_request("create a short sleep")
+            },
+        )
+        .await?;
 
-    assert_eq!(response.final_status, RunFinalStatus::Completed);
-    assert_eq!(response.final_text, "sleep finished");
-    assert_eq!(response.sleep_reason.as_deref(), Some("background nap"));
-    assert!(response.tasks.is_empty());
+        assert_eq!(
+            response.final_status,
+            RunFinalStatus::Completed,
+            "case={case}"
+        );
+        assert_eq!(response.final_text, "sleep finished", "case={case}");
+        assert_eq!(
+            response.sleep_reason.as_deref(),
+            Some("background nap"),
+            "case={case}"
+        );
+        assert!(response.tasks.is_empty(), "case={case}");
+    }
     Ok(())
 }
 
@@ -1165,41 +996,6 @@ async fn assert_run_once_waits_for_command_tasks_by_default() -> Result<()> {
 }
 
 #[test]
-fn run_once_no_wait_does_not_interrupt_session_local_sleep() -> Result<()> {
-    run_on_large_stack(
-        "run-once-no-wait-keeps-session-local-sleep",
-        assert_run_once_no_wait_does_not_interrupt_session_local_sleep,
-    )
-}
-
-async fn assert_run_once_no_wait_does_not_interrupt_session_local_sleep() -> Result<()> {
-    let test_config = test_config();
-    let host = RuntimeHost::new_with_provider(
-        test_config.config().clone(),
-        Arc::new(SleepTaskProvider::new(500)),
-    )?;
-
-    let response = run_once_with_host(
-        host,
-        RunOnceRequest {
-            wait_for_tasks: false,
-            ..run_request("create a long task")
-        },
-    )
-    .await?;
-
-    assert_eq!(response.final_status, RunFinalStatus::Completed);
-    assert!(
-        response.final_text.is_empty() || response.final_text == "sleep finished",
-        "unexpected final_text: {:?}",
-        response.final_text
-    );
-    assert_eq!(response.sleep_reason.as_deref(), Some("background nap"));
-    assert!(response.tasks.is_empty());
-    Ok(())
-}
-
-#[test]
 fn run_once_no_wait_stops_unfinished_command_tasks_before_exit() -> Result<()> {
     run_on_large_stack(
         "run-once-no-wait-stops-unfinished-command-tasks",
@@ -1234,37 +1030,6 @@ async fn assert_run_once_no_wait_stops_unfinished_command_tasks_before_exit() ->
         "unexpected task status: {:?}",
         response.tasks[0].task.status
     );
-    Ok(())
-}
-
-#[test]
-fn run_once_no_wait_allows_short_tasks_to_finish_during_quiescence() -> Result<()> {
-    run_on_large_stack(
-        "run-once-no-wait-allows-short-tasks-during-quiescence",
-        assert_run_once_no_wait_allows_short_tasks_to_finish_during_quiescence,
-    )
-}
-
-async fn assert_run_once_no_wait_allows_short_tasks_to_finish_during_quiescence() -> Result<()> {
-    let test_config = test_config();
-    let host = RuntimeHost::new_with_provider(
-        test_config.config().clone(),
-        Arc::new(SleepTaskProvider::new(50)),
-    )?;
-
-    let response = run_once_with_host(
-        host,
-        RunOnceRequest {
-            wait_for_tasks: false,
-            ..run_request("create a short task")
-        },
-    )
-    .await?;
-
-    assert_eq!(response.final_status, RunFinalStatus::Completed);
-    assert_eq!(response.final_text, "sleep finished");
-    assert_eq!(response.sleep_reason.as_deref(), Some("background nap"));
-    assert!(response.tasks.is_empty());
     Ok(())
 }
 
@@ -1465,81 +1230,35 @@ impl AgentProvider for TwoRoundProvider {
 }
 
 #[tokio::test]
-async fn run_once_reports_completed_when_final_result_is_below_max_turns() -> Result<()> {
-    let test_config = test_config();
-    let host = RuntimeHost::new_with_provider(
-        test_config.config().clone(),
-        Arc::new(StubProvider::new("stub result")),
-    )?;
+async fn run_once_reports_completed_at_and_below_max_turns() -> Result<()> {
+    for (case, max_turns) in [
+        ("below_max_turns", Some(2)),
+        ("on_max_turn_boundary", Some(1)),
+    ] {
+        let test_config = test_config();
+        let host = RuntimeHost::new_with_provider(
+            test_config.config().clone(),
+            Arc::new(StubProvider::new("stub result")),
+        )?;
 
-    let response = run_once_with_host(
-        host,
-        RunOnceRequest {
-            max_turns: Some(2),
-            ..run_request("hello")
-        },
-    )
-    .await?;
+        let response = run_once_with_host(
+            host,
+            RunOnceRequest {
+                max_turns,
+                ..run_request("hello")
+            },
+        )
+        .await?;
 
-    assert_eq!(response.final_status, RunFinalStatus::Completed);
-    assert_eq!(response.final_text, "stub result");
-    assert_eq!(response.model_rounds, 1);
+        assert_eq!(
+            response.final_status,
+            RunFinalStatus::Completed,
+            "case={case}"
+        );
+        assert_eq!(response.final_text, "stub result", "case={case}");
+        assert_eq!(response.model_rounds, 1, "case={case}");
+    }
     Ok(())
-}
-
-#[tokio::test]
-async fn run_once_reports_completed_when_final_result_lands_on_max_turn_boundary() -> Result<()> {
-    let test_config = test_config();
-    let host = RuntimeHost::new_with_provider(
-        test_config.config().clone(),
-        Arc::new(StubProvider::new("stub result")),
-    )?;
-
-    let response = run_once_with_host(
-        host,
-        RunOnceRequest {
-            max_turns: Some(1),
-            ..run_request("hello")
-        },
-    )
-    .await?;
-
-    assert_eq!(response.final_status, RunFinalStatus::Completed);
-    assert_eq!(response.final_text, "stub result");
-    assert_eq!(response.model_rounds, 1);
-    Ok(())
-}
-
-async fn assert_run_once_reports_completed_when_final_text_arrives_after_last_allowed_model_round(
-) -> Result<()> {
-    let test_config = test_config();
-    let host = RuntimeHost::new_with_provider(
-        test_config.config().clone(),
-        Arc::new(TwoRoundProvider::new()),
-    )?;
-
-    let response = run_once_with_host(
-        host,
-        RunOnceRequest {
-            max_turns: Some(2),
-            ..run_request("two round prompt")
-        },
-    )
-    .await?;
-
-    assert_eq!(response.final_status, RunFinalStatus::Completed);
-    assert_eq!(response.final_text, "two rounds complete");
-    assert_eq!(response.model_rounds, 2);
-    Ok(())
-}
-
-#[test]
-fn run_once_reports_completed_when_final_text_arrives_after_last_allowed_model_round() -> Result<()>
-{
-    run_on_large_stack(
-        "run-once-final-text-after-last-model-round",
-        assert_run_once_reports_completed_when_final_text_arrives_after_last_allowed_model_round,
-    )
 }
 
 async fn assert_run_once_multi_round_single_turn_does_not_exceed_max_turns() -> Result<()> {

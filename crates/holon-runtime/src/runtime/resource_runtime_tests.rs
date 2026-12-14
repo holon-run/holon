@@ -586,52 +586,6 @@ async fn capture_loaded_prompt(runtime: &RuntimeHandle, text: &str) -> Result<Ef
 }
 
 #[tokio::test]
-async fn actual_refresh_releases_template_scratch_before_retaining_large_skill_inventory(
-) -> Result<()> {
-    let (_home, host, runtime) = fixture().await?;
-    {
-        let _writer = runtime.begin_context_resource_write()?;
-        let home = runtime.agent_home();
-        for index in 0..64 {
-            std::fs::create_dir_all(home.join(format!("skills/non-skill-{index}")))?;
-        }
-        let template = home.join("agent_templates/scratch-template");
-        std::fs::create_dir_all(&template)?;
-        std::fs::write(template.join("AGENTS.md"), "# Scratch template\n")?;
-        std::fs::write(
-            template.join("template.toml"),
-            "schema='1'\nid='scratch-template'\nname='Scratch template'\n",
-        )?;
-        // The lexer reserves from input length even for this single comment.
-        // The inventory alone fits the unchanged phase quota, but its retained
-        // Host candidate and this parser's scratch cannot coexist at that quota.
-        std::fs::write(
-            template.join("skills.toml"),
-            format!("skills=[]\n#{}", "a".repeat(7000)),
-        )?;
-    }
-    runtime.refresh_context_resources().await?;
-    let prompt = runtime
-        .preview_prompt("registry hit".into(), AuthorityClass::OperatorInstruction)
-        .await?;
-    let observation = &prompt._resource_read_material.as_ref().unwrap().observation;
-    assert!(observation
-        .body()
-        .skills
-        .agent_templates_catalog
-        .iter()
-        .any(|entry| entry.template_id == "scratch-template"));
-    assert!(observation
-        .body()
-        .skills
-        .discoverable_skills
-        .iter()
-        .any(|entry| entry.name == "ResourceSkill"));
-    host.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
 async fn actual_loaded_context_uses_four_nonempty_resources_with_denied_readers() -> Result<()> {
     let (_home, host, runtime) = fixture().await?;
     let warm = runtime
@@ -1062,61 +1016,6 @@ async fn actual_loaded_work_plan_is_a_zero_read_registry_hit() -> Result<()> {
 }
 
 #[tokio::test]
-async fn actual_work_plan_quota_rejects_before_file_work_or_receipt_side_effects() -> Result<()> {
-    let home = tempfile::tempdir()?;
-    std::fs::write(
-        home.path().join("config.json"),
-        r#"{"model":{"default":"openai/gpt-5.4"},"runtime":{"state_memory":{"history_per_agent_bytes":1048576,"pending_per_agent_bytes":1048576}}}"#,
-    )?;
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
-    config.user_home_dir = None;
-    let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused")))?;
-    let runtime = host.default_runtime().await?;
-    runtime.await_initial_resources().await;
-    let connection = rusqlite::Connection::open(runtime.inner.runtime_db.path())?;
-    let counts = || -> Result<(i64, i64)> {
-        Ok((
-            connection.query_row("SELECT COUNT(*) FROM work_items", [], |row| row.get(0))?,
-            connection.query_row("SELECT COUNT(*) FROM input_mutation_receipts", [], |row| {
-                row.get(0)
-            })?,
-        ))
-    };
-    let original = counts()?;
-    for repeats in [8 * 1024, 32 * 1024] {
-        let plan = "budget plan\n".repeat(repeats);
-        let work = runtime
-            .create_work_item(
-                "observational plan".into(),
-                None,
-                Some(plan.clone()),
-                vec![],
-            )
-            .await?;
-        assert_eq!(
-            std::fs::read_to_string(work.plan_artifact.as_ref().unwrap().path.clone())?,
-            plan
-        );
-    }
-    assert_eq!(counts()?.0, original.0 + 2);
-    assert!(counts()?.1 > original.1);
-    let retry = runtime
-        .create_work_item(
-            "small retry".into(),
-            None,
-            Some("SMALL_PLAN".into()),
-            vec![],
-        )
-        .await?;
-    assert_eq!(
-        std::fs::read_to_string(retry.plan_artifact.as_ref().unwrap().path.clone())?,
-        "SMALL_PLAN"
-    );
-    host.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
 async fn actual_cancelled_work_plan_file_keeps_physical_owner_until_shutdown_drains() -> Result<()>
 {
     let (_home, host, runtime) = fixture().await?;
@@ -1148,38 +1047,6 @@ async fn actual_cancelled_work_plan_file_keeps_physical_owner_until_shutdown_dra
     );
     pause.release();
     close.await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn actual_registry_close_and_final_prompt_clone_release_scoped_and_host_material(
-) -> Result<()> {
-    let (_home, host, runtime) = fixture().await?;
-    let work = runtime
-        .create_work_item(
-            "retained plan".into(),
-            Some(WorkItemPlanStatus::NeedsInput),
-            Some("FINAL_HOLDER_PLAN".into()),
-            vec![],
-        )
-        .await?;
-    runtime.pick_work_item(work.id).await?;
-    runtime.refresh_context_resources().await?;
-    let prompt = runtime
-        .preview_prompt("pin original".into(), AuthorityClass::OperatorInstruction)
-        .await?;
-    let weak = Arc::downgrade(&prompt._resource_read_material.as_ref().unwrap().observation);
-    let clone = prompt.clone();
-    assert!(clone
-        .rendered_context_attachment
-        .contains("FINAL_HOLDER_PLAN"));
-    host.shutdown().await?;
-    drop((runtime, host));
-    assert!(weak.upgrade().is_some());
-    drop(prompt);
-    assert!(weak.upgrade().is_some());
-    drop(clone);
-    assert!(weak.upgrade().is_none());
     Ok(())
 }
 

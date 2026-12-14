@@ -689,8 +689,8 @@ fn provider_recovery_delay_is_bounded_exponential_and_lineage_seeded() {
 }
 
 #[test]
-fn checkpoint_state_can_resume_from_structured_terminal_checkpoint() {
-    let terminal = TurnTerminalRecord {
+fn checkpoint_state_resumes_only_from_structured_terminal_checkpoint() {
+    let structured_terminal = TurnTerminalRecord {
         turn_id: "test-turn".into(),
         turn_index: 7,
         kind: TurnTerminalKind::Completed,
@@ -710,50 +710,33 @@ fn checkpoint_state_can_resume_from_structured_terminal_checkpoint() {
         duration_ms: 10,
     };
 
-    let state = checkpoint_state_from_last_terminal(Some(&terminal));
+    let state = checkpoint_state_from_last_terminal(Some(&structured_terminal));
+    assert!(!state.operator_delivery_pending(), "case=structured");
+    let latest = state
+        .latest
+        .expect("case=structured: checkpoint should seed latest state");
+    assert_eq!(latest.request_id, "checkpoint-7", "case=structured");
+    assert_eq!(latest.requested_at_round, 3, "case=structured");
+    assert_eq!(latest.response_round, None, "case=structured");
+    assert_eq!(latest.source_turn_index, Some(7), "case=structured");
+    assert_eq!(latest.anchor_generation, 2, "case=structured");
+    assert_eq!(state.anchor_generation, 5, "case=structured");
+    assert!(latest.text.contains("结构化 checkpoint"), "case=structured");
 
-    assert!(!state.operator_delivery_pending());
-    let latest = state.latest.expect("checkpoint should seed latest state");
-    assert_eq!(latest.request_id, "checkpoint-7");
-    assert_eq!(latest.requested_at_round, 3);
-    assert_eq!(latest.response_round, None);
-    assert_eq!(latest.source_turn_index, Some(7));
-    assert_eq!(latest.anchor_generation, 2);
-    assert_eq!(state.anchor_generation, 5);
-    assert!(latest.text.contains("结构化 checkpoint"));
-}
-
-#[test]
-fn checkpoint_operator_delivery_pending_is_turn_local() {
-    let mut state = TurnLocalCheckpointState::default();
-
-    assert!(!state.operator_delivery_pending());
-    state.mark_operator_delivery_pending();
-    assert!(state.operator_delivery_pending());
-    state.clear_operator_delivery_pending();
-    assert!(!state.operator_delivery_pending());
-}
-
-#[test]
-fn checkpoint_state_ignores_terminal_text_without_structured_checkpoint() {
-    let terminal = TurnTerminalRecord {
-            turn_id: "test-turn".into(),
-            turn_index: 7,
-            kind: TurnTerminalKind::Completed,
-            reason: None,
-            last_assistant_message: Some(
-                "Progress checkpoint:\n\n- current user goal: fix issue\n- next goal-aligned action: apply patch"
-                    .into(),
-            ),
-            no_brief_reason: None,
-            checkpoint: None,
-            completed_at: chrono::Utc::now(),
-            duration_ms: 10,
-        };
-
-    let state = checkpoint_state_from_last_terminal(Some(&terminal));
-
-    assert!(state.latest.is_none());
+    let unstructured_terminal = TurnTerminalRecord {
+        last_assistant_message: Some(
+            "Progress checkpoint:\n\n- current user goal: fix issue\n- next goal-aligned action: apply patch"
+                .into(),
+        ),
+        checkpoint: None,
+        ..structured_terminal
+    };
+    assert!(
+        checkpoint_state_from_last_terminal(Some(&unstructured_terminal))
+            .latest
+            .is_none(),
+        "case=unstructured_text_ignored"
+    );
 }
 
 fn checkpoint_state_with_latest(
@@ -776,450 +759,356 @@ fn checkpoint_state_with_latest(
 }
 
 #[test]
-fn terminal_checkpoint_from_state_preserves_anchor_generations() {
+fn terminal_checkpoint_from_state_preserves_anchor_generations_and_source_turn() {
     let mut state = checkpoint_state_with_latest("结构化 checkpoint", 4, 2);
     state.anchor_generation = 5;
-
-    let checkpoint = terminal_checkpoint_from_state(&state, 9).expect("terminal checkpoint");
-
-    assert_eq!(checkpoint.request_id, "req-4");
-    assert_eq!(checkpoint.response_round, Some(4));
-    assert_eq!(checkpoint.source_turn_index, Some(9));
-    assert_eq!(checkpoint.text, "结构化 checkpoint");
-    assert_eq!(checkpoint.checkpoint_anchor_generation, 2);
-    assert_eq!(checkpoint.current_anchor_generation, 5);
-}
-
-#[test]
-fn terminal_checkpoint_from_state_preserves_existing_source_turn() {
-    let mut state = checkpoint_state_with_latest("结构化 checkpoint", 4, 2);
-    let latest = state.latest.as_mut().expect("latest checkpoint");
-    latest.source_turn_index = Some(7);
-
-    let checkpoint = terminal_checkpoint_from_state(&state, 9).expect("terminal checkpoint");
-
-    assert_eq!(checkpoint.source_turn_index, Some(7));
-}
-
-#[test]
-fn completion_report_texts_captures_text_before_complete_work_item() {
-    let blocks = vec![
-        ModelBlock::Text {
-            text: "This is the completion report.".to_string(),
-        },
-        ModelBlock::ToolUse {
-            id: "call_cw1".to_string(),
-            name: "CompleteWorkItem".to_string(),
-            input: serde_json::json!({"work_item_id": "work_123"}),
-            kind: crate::provider::ModelToolCallKind::Function,
-            provider_data: None,
-        },
-    ];
-
-    let reports = completion_report_texts_by_tool_id(&blocks);
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].0, "call_cw1");
-    assert_eq!(reports[0].1, "This is the completion report.");
-}
-
-#[test]
-fn completion_report_texts_skips_thinking_blocks() {
-    let blocks = vec![
-        ModelBlock::Text {
-            text: "Report text.".to_string(),
-        },
-        ModelBlock::Thinking {
-            text: "internal reasoning".to_string(),
-            signature: "sig1".to_string(),
-        },
-        ModelBlock::ToolUse {
-            id: "call_cw2".to_string(),
-            name: "CompleteWorkItem".to_string(),
-            input: serde_json::json!({"work_item_id": "work_456"}),
-            kind: crate::provider::ModelToolCallKind::Function,
-            provider_data: None,
-        },
-    ];
-
-    let reports = completion_report_texts_by_tool_id(&blocks);
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].0, "call_cw2");
-    assert_eq!(reports[0].1, "Report text.");
-}
-
-#[test]
-fn completion_report_texts_captures_and_deduplicates_citations() {
-    let blocks = vec![
-        ModelBlock::Text {
-            text: "Report text.".to_string(),
-        },
-        ModelBlock::Citations {
-            citations: vec![
-                crate::types::Citation {
-                    url: "https://example.com/one".to_string(),
-                    title: Some("One".to_string()),
-                },
-                crate::types::Citation {
-                    url: "https://example.com/one".to_string(),
-                    title: Some("Duplicate".to_string()),
-                },
-            ],
-        },
-        ModelBlock::ToolUse {
-            id: "call_citations".to_string(),
-            name: "CompleteWorkItem".to_string(),
-            input: serde_json::json!({"work_item_id": "work_456"}),
-            kind: crate::provider::ModelToolCallKind::Function,
-            provider_data: None,
-        },
-    ];
-
-    let reports = completion_report_texts_by_tool_id(&blocks);
+    let checkpoint = terminal_checkpoint_from_state(&state, 9).expect("case=fallback_turn_index");
+    assert_eq!(checkpoint.request_id, "req-4", "case=fallback_turn_index");
     assert_eq!(
-        reports[0].2,
-        vec![crate::types::Citation {
-            url: "https://example.com/one".to_string(),
-            title: Some("One".to_string()),
-        }]
+        checkpoint.response_round,
+        Some(4),
+        "case=fallback_turn_index"
+    );
+    assert_eq!(
+        checkpoint.source_turn_index,
+        Some(9),
+        "case=fallback_turn_index"
+    );
+    assert_eq!(
+        checkpoint.text, "结构化 checkpoint",
+        "case=fallback_turn_index"
+    );
+    assert_eq!(
+        checkpoint.checkpoint_anchor_generation, 2,
+        "case=fallback_turn_index"
+    );
+    assert_eq!(
+        checkpoint.current_anchor_generation, 5,
+        "case=fallback_turn_index"
+    );
+
+    state.latest.as_mut().unwrap().source_turn_index = Some(7);
+    let preserved = terminal_checkpoint_from_state(&state, 9).expect("case=existing_source_turn");
+    assert_eq!(
+        preserved.source_turn_index,
+        Some(7),
+        "case=existing_source_turn"
     );
 }
 
 #[test]
-fn completion_report_texts_clears_pending_on_non_complete_tool() {
-    let blocks = vec![
-        ModelBlock::Text {
-            text: "Some analysis text.".to_string(),
-        },
-        ModelBlock::ToolUse {
-            id: "call_exec".to_string(),
-            name: "ExecCommand".to_string(),
-            input: serde_json::json!({"cmd": "echo hi"}),
-            kind: crate::provider::ModelToolCallKind::Function,
-            provider_data: None,
-        },
-        ModelBlock::Text {
-            text: "Completion report.".to_string(),
-        },
-        ModelBlock::ToolUse {
-            id: "call_cw3".to_string(),
-            name: "CompleteWorkItem".to_string(),
-            input: serde_json::json!({"work_item_id": "work_789"}),
-            kind: crate::provider::ModelToolCallKind::Function,
-            provider_data: None,
-        },
-    ];
-
-    let reports = completion_report_texts_by_tool_id(&blocks);
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].0, "call_cw3");
-    assert_eq!(reports[0].1, "Completion report.");
-}
-
-#[test]
-fn completion_report_texts_multiple_complete_work_items() {
-    let blocks = vec![
-        ModelBlock::Text {
-            text: "First report.".to_string(),
-        },
-        ModelBlock::ToolUse {
-            id: "call_cw_a".to_string(),
-            name: "CompleteWorkItem".to_string(),
-            input: serde_json::json!({"work_item_id": "work_a"}),
-            kind: crate::provider::ModelToolCallKind::Function,
-            provider_data: None,
-        },
-        ModelBlock::Text {
-            text: "Second report.".to_string(),
-        },
-        ModelBlock::ToolUse {
-            id: "call_cw_b".to_string(),
-            name: "CompleteWorkItem".to_string(),
-            input: serde_json::json!({"work_item_id": "work_b"}),
-            kind: crate::provider::ModelToolCallKind::Function,
-            provider_data: None,
-        },
-    ];
-
-    let reports = completion_report_texts_by_tool_id(&blocks);
-    assert_eq!(reports.len(), 2);
-    assert_eq!(reports[0].0, "call_cw_a");
-    assert_eq!(reports[0].1, "First report.");
-    assert_eq!(reports[1].0, "call_cw_b");
-    assert_eq!(reports[1].1, "Second report.");
-}
-
-#[test]
-fn completion_report_texts_empty_when_no_text_precedes() {
-    let blocks = vec![ModelBlock::ToolUse {
-        id: "call_cw_empty".to_string(),
-        name: "CompleteWorkItem".to_string(),
-        input: serde_json::json!({"work_item_id": "work_x"}),
+fn completion_report_texts_by_tool_id_cases() {
+    let tool_use = |id: &str, name: &str, input: serde_json::Value| ModelBlock::ToolUse {
+        id: id.to_string(),
+        name: name.to_string(),
+        input,
         kind: crate::provider::ModelToolCallKind::Function,
         provider_data: None,
-    }];
+    };
+    let text = |t: &str| ModelBlock::Text {
+        text: t.to_string(),
+    };
+    let citation_one = crate::types::Citation {
+        url: "https://example.com/one".to_string(),
+        title: Some("One".to_string()),
+    };
 
-    let reports = completion_report_texts_by_tool_id(&blocks);
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].0, "call_cw_empty");
-    assert_eq!(reports[0].1, "");
+    let cases: Vec<(
+        &str,
+        Vec<ModelBlock>,
+        Vec<(&str, &str, Vec<crate::types::Citation>)>,
+    )> = vec![
+        (
+            "text_before_complete",
+            vec![
+                text("This is the completion report."),
+                tool_use(
+                    "call_cw1",
+                    "CompleteWorkItem",
+                    serde_json::json!({"work_item_id": "work_123"}),
+                ),
+            ],
+            vec![("call_cw1", "This is the completion report.", vec![])],
+        ),
+        (
+            "skips_thinking",
+            vec![
+                text("Report text."),
+                ModelBlock::Thinking {
+                    text: "internal reasoning".to_string(),
+                    signature: "sig1".to_string(),
+                },
+                tool_use(
+                    "call_cw2",
+                    "CompleteWorkItem",
+                    serde_json::json!({"work_item_id": "work_456"}),
+                ),
+            ],
+            vec![("call_cw2", "Report text.", vec![])],
+        ),
+        (
+            "captures_and_deduplicates_citations",
+            vec![
+                text("Report text."),
+                ModelBlock::Citations {
+                    citations: vec![
+                        citation_one.clone(),
+                        crate::types::Citation {
+                            url: "https://example.com/one".to_string(),
+                            title: Some("Duplicate".to_string()),
+                        },
+                    ],
+                },
+                tool_use(
+                    "call_citations",
+                    "CompleteWorkItem",
+                    serde_json::json!({"work_item_id": "work_456"}),
+                ),
+            ],
+            vec![("call_citations", "Report text.", vec![citation_one])],
+        ),
+        (
+            "clears_pending_on_non_complete_tool",
+            vec![
+                text("Some analysis text."),
+                tool_use(
+                    "call_exec",
+                    "ExecCommand",
+                    serde_json::json!({"cmd": "echo hi"}),
+                ),
+                text("Completion report."),
+                tool_use(
+                    "call_cw3",
+                    "CompleteWorkItem",
+                    serde_json::json!({"work_item_id": "work_789"}),
+                ),
+            ],
+            vec![("call_cw3", "Completion report.", vec![])],
+        ),
+        (
+            "multiple_complete_work_items",
+            vec![
+                text("First report."),
+                tool_use(
+                    "call_cw_a",
+                    "CompleteWorkItem",
+                    serde_json::json!({"work_item_id": "work_a"}),
+                ),
+                text("Second report."),
+                tool_use(
+                    "call_cw_b",
+                    "CompleteWorkItem",
+                    serde_json::json!({"work_item_id": "work_b"}),
+                ),
+            ],
+            vec![
+                ("call_cw_a", "First report.", vec![]),
+                ("call_cw_b", "Second report.", vec![]),
+            ],
+        ),
+        (
+            "empty_when_no_text_precedes",
+            vec![tool_use(
+                "call_cw_empty",
+                "CompleteWorkItem",
+                serde_json::json!({"work_item_id": "work_x"}),
+            )],
+            vec![("call_cw_empty", "", vec![])],
+        ),
+    ];
+
+    for (case, blocks, expected) in cases {
+        let reports = completion_report_texts_by_tool_id(&blocks);
+        assert_eq!(reports.len(), expected.len(), "case={case}");
+        for (actual, (exp_id, exp_text, exp_citations)) in reports.into_iter().zip(expected) {
+            assert_eq!(actual.0, exp_id, "case={case}");
+            assert_eq!(actual.1, exp_text, "case={case}");
+            assert_eq!(actual.2, exp_citations, "case={case}");
+        }
+    }
 }
 
-// -----------------------------------------------------------------------
-
-// -----------------------------------------------------------------------
-// tool_result_invalidates_checkpoint_anchor tests
-// -----------------------------------------------------------------------
-
-#[test]
-fn result_work_item_id_extracts_from_nested_result() {
-    let envelope = ToolResultEnvelope {
-        tool_name: "CompleteWorkItem".to_string(),
-        status: ToolResultStatus::Success,
+fn test_tool_envelope(
+    tool_name: &str,
+    status: ToolResultStatus,
+    result: Option<serde_json::Value>,
+) -> ToolResultEnvelope {
+    ToolResultEnvelope {
+        tool_name: tool_name.to_string(),
+        status,
         summary_text: None,
         input_coercion: None,
-        result: Some(serde_json::json!({
-            "work_item": {
-                "id": "work_abc123"
-            }
-        })),
+        result,
         error: None,
-    };
-    assert_eq!(
-        result_work_item_id(&envelope),
-        Some("work_abc123".to_string())
-    );
+    }
 }
 
 #[test]
-fn result_work_item_id_none_when_missing_result() {
-    let envelope = ToolResultEnvelope {
-        tool_name: "CompleteWorkItem".to_string(),
-        status: ToolResultStatus::Success,
-        summary_text: None,
-        input_coercion: None,
-        result: None,
-        error: None,
-    };
-    assert_eq!(result_work_item_id(&envelope), None);
+fn result_work_item_id_cases() {
+    for (case, result, expected) in [
+        (
+            "nested_work_item_id",
+            Some(serde_json::json!({"work_item": {"id": "work_abc123"}})),
+            Some("work_abc123".to_string()),
+        ),
+        ("missing_result", None, None),
+        (
+            "missing_nested_path",
+            Some(serde_json::json!({"other": "data"})),
+            None,
+        ),
+    ] {
+        let envelope = test_tool_envelope("CompleteWorkItem", ToolResultStatus::Success, result);
+        assert_eq!(result_work_item_id(&envelope), expected, "case={case}");
+    }
 }
 
 #[test]
-fn result_work_item_id_none_when_missing_nested_path() {
-    let envelope = ToolResultEnvelope {
-        tool_name: "CompleteWorkItem".to_string(),
-        status: ToolResultStatus::Success,
-        summary_text: None,
-        input_coercion: None,
-        result: Some(serde_json::json!({"other": "data"})),
-        error: None,
-    };
-    assert_eq!(result_work_item_id(&envelope), None);
-}
-
-// -----------------------------------------------------------------------
-// envelope_completes_work_item tests
-// -----------------------------------------------------------------------
-
-#[test]
-fn envelope_completes_work_item_true_for_valid_completion() {
-    let envelope = ToolResultEnvelope {
-        tool_name: "CompleteWorkItem".to_string(),
-        status: ToolResultStatus::Success,
-        summary_text: None,
-        input_coercion: None,
-        result: Some(serde_json::json!({
-            "completed_transition": true,
-            "work_item": {"id": "work_1"}
-        })),
-        error: None,
-    };
-    assert!(envelope_completes_work_item(&envelope));
-}
-
-#[test]
-fn envelope_completes_work_item_false_for_failed() {
-    let envelope = ToolResultEnvelope {
-        tool_name: "CompleteWorkItem".to_string(),
-        status: ToolResultStatus::Error,
-        summary_text: None,
-        input_coercion: None,
-        result: Some(serde_json::json!({"completed_transition": true})),
-        error: None,
-    };
-    assert!(!envelope_completes_work_item(&envelope));
+fn envelope_completes_work_item_cases() {
+    for (case, tool_name, status, result, expected) in [
+        (
+            "valid_completion",
+            "CompleteWorkItem",
+            ToolResultStatus::Success,
+            Some(serde_json::json!({"completed_transition": true, "work_item": {"id": "work_1"}})),
+            true,
+        ),
+        (
+            "failed_status",
+            "CompleteWorkItem",
+            ToolResultStatus::Error,
+            Some(serde_json::json!({"completed_transition": true})),
+            false,
+        ),
+        (
+            "wrong_tool",
+            "UpdateWorkItem",
+            ToolResultStatus::Success,
+            Some(serde_json::json!({"completed_transition": true})),
+            false,
+        ),
+        (
+            "missing_transition",
+            "CompleteWorkItem",
+            ToolResultStatus::Success,
+            Some(serde_json::json!({"work_item": {"id": "work_1"}})),
+            false,
+        ),
+    ] {
+        let envelope = test_tool_envelope(tool_name, status, result);
+        assert_eq!(
+            envelope_completes_work_item(&envelope),
+            expected,
+            "case={case}"
+        );
+    }
 }
 
 #[test]
-fn envelope_completes_work_item_false_for_wrong_tool() {
-    let envelope = ToolResultEnvelope {
-        tool_name: "UpdateWorkItem".to_string(),
-        status: ToolResultStatus::Success,
-        summary_text: None,
-        input_coercion: None,
-        result: Some(serde_json::json!({"completed_transition": true})),
-        error: None,
-    };
-    assert!(!envelope_completes_work_item(&envelope));
-}
-
-#[test]
-fn envelope_completes_work_item_false_for_missing_transition() {
-    let envelope = ToolResultEnvelope {
-        tool_name: "CompleteWorkItem".to_string(),
-        status: ToolResultStatus::Success,
-        summary_text: None,
-        input_coercion: None,
-        result: Some(serde_json::json!({"work_item": {"id": "work_1"}})),
-        error: None,
-    };
-    assert!(!envelope_completes_work_item(&envelope));
-}
-
-// -----------------------------------------------------------------------
-// provider_lineage_failure_text tests
-// -----------------------------------------------------------------------
-
-#[test]
-fn provider_lineage_failure_text_empty_becomes_default() {
-    assert_eq!(provider_lineage_failure_text(""), "provider failed");
-    assert_eq!(provider_lineage_failure_text("   "), "provider failed");
-}
-
-#[test]
-fn provider_lineage_failure_text_non_empty_is_truncated() {
-    let short = "connection timeout";
-    assert_eq!(provider_lineage_failure_text(short), short);
+fn provider_lineage_failure_text_defaults_and_truncates() {
+    for (case, input, expected) in [
+        ("empty", "", "provider failed"),
+        ("whitespace", "   ", "provider failed"),
+        ("short", "connection timeout", "connection timeout"),
+    ] {
+        assert_eq!(
+            provider_lineage_failure_text(input),
+            expected,
+            "case={case}"
+        );
+    }
 
     let long = "a".repeat(5000);
-    let result = provider_lineage_failure_text(&long);
+    let truncated = provider_lineage_failure_text(&long);
     assert!(
-        result.ends_with("..."),
-        "long text should be truncated with ellipsis"
+        truncated.ends_with("..."),
+        "case=long_truncated: long text should end with ellipsis"
     );
-    assert!(result.len() < long.len());
-}
-
-// -----------------------------------------------------------------------
-// provider_lineage_operator_message tests
-// -----------------------------------------------------------------------
-
-#[test]
-fn operator_message_side_effect_crossed() {
-    let msg = provider_lineage_operator_message("anthropic/claude-sonnet", true, "rate limited");
-    assert!(msg.starts_with("Queued recovery turn"));
-    assert!(msg.contains("current turn stopped after the active provider lineage failed"));
-    assert!(msg.contains("Queued recovery turn"));
-    assert!(msg.contains("anthropic/claude-sonnet"));
-    assert!(msg.contains("rate limited"));
+    assert!(truncated.len() < long.len(), "case=long_truncated");
 }
 
 #[test]
-fn operator_message_no_side_effect() {
-    let msg = provider_lineage_operator_message("openai/gpt-4", false, "context too long");
-    assert!(msg.starts_with("Queued fallback turn"));
-    assert!(msg.contains("current turn stopped before provider output was accepted"));
-    assert!(msg.contains("Queued fallback turn"));
-    assert!(msg.contains("openai/gpt-4"));
-    assert!(msg.contains("context too long"));
+fn provider_lineage_operator_message_cases() {
+    for (case, model, side_effect_crossed, detail, expected_prefix, expected_clause) in [
+        (
+            "side_effect_crossed",
+            "anthropic/claude-sonnet",
+            true,
+            "rate limited",
+            "Queued recovery turn",
+            "current turn stopped after the active provider lineage failed",
+        ),
+        (
+            "no_side_effect",
+            "openai/gpt-4",
+            false,
+            "context too long",
+            "Queued fallback turn",
+            "current turn stopped before provider output was accepted",
+        ),
+    ] {
+        let msg = provider_lineage_operator_message(model, side_effect_crossed, detail);
+        assert!(msg.starts_with(expected_prefix), "case={case}: {msg}");
+        assert!(msg.contains(expected_clause), "case={case}: {msg}");
+        assert!(msg.contains(model), "case={case}: {msg}");
+        assert!(msg.contains(detail), "case={case}: {msg}");
+    }
 }
 
-// -----------------------------------------------------------------------
-// estimate_text_tokens tests
-// -----------------------------------------------------------------------
-
 #[test]
-fn completion_report_warning_produces_correct_json() {
-    let warning = completion_report_warning("missing_completion_report", "no report found");
-    assert_eq!(
-        warning.get("kind").and_then(Value::as_str),
-        Some("missing_completion_report")
+fn append_completion_warning_cases() {
+    let mut missing = test_tool_envelope(
+        "CompleteWorkItem",
+        ToolResultStatus::Success,
+        Some(serde_json::json!({"ok": true})),
     );
-    assert_eq!(
-        warning.get("message").and_then(Value::as_str),
-        Some("no report found")
+    append_completion_warning(
+        &mut missing,
+        completion_report_warning("test_kind", "test message"),
     );
-}
-
-// -----------------------------------------------------------------------
-// append_completion_warning tests
-// -----------------------------------------------------------------------
-
-#[test]
-fn append_completion_warning_creates_array_when_missing() {
-    let mut envelope = ToolResultEnvelope {
-        tool_name: "CompleteWorkItem".to_string(),
-        status: ToolResultStatus::Success,
-        summary_text: None,
-        input_coercion: None,
-        result: Some(serde_json::json!({"ok": true})),
-        error: None,
-    };
-    let warning = completion_report_warning("test_kind", "test message");
-    append_completion_warning(&mut envelope, warning);
-
-    let warnings = envelope
-        .result
-        .as_ref()
-        .unwrap()
-        .get("warnings")
-        .unwrap()
+    let warnings = missing.result.as_ref().unwrap()["warnings"]
         .as_array()
         .unwrap();
-    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings.len(), 1, "case=creates_array");
     assert_eq!(
         warnings[0].get("kind").and_then(Value::as_str),
-        Some("test_kind")
+        Some("test_kind"),
+        "case=creates_array"
     );
-}
+    assert_eq!(
+        warnings[0].get("message").and_then(Value::as_str),
+        Some("test message"),
+        "case=creates_array"
+    );
 
-#[test]
-fn append_completion_warning_appends_to_existing_array() {
-    let mut envelope = ToolResultEnvelope {
-        tool_name: "CompleteWorkItem".to_string(),
-        status: ToolResultStatus::Success,
-        summary_text: None,
-        input_coercion: None,
-        result: Some(serde_json::json!({
+    let mut existing = test_tool_envelope(
+        "CompleteWorkItem",
+        ToolResultStatus::Success,
+        Some(serde_json::json!({
             "ok": true,
-            "warnings": [serde_json::json!({"kind": "existing", "message": "old"})]
+            "warnings": [{"kind": "existing", "message": "old"}]
         })),
-        error: None,
-    };
-    let warning = completion_report_warning("new_kind", "new message");
-    append_completion_warning(&mut envelope, warning);
+    );
+    append_completion_warning(
+        &mut existing,
+        completion_report_warning("new_kind", "new message"),
+    );
+    assert_eq!(
+        existing.result.as_ref().unwrap()["warnings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "case=appends_to_existing"
+    );
 
-    let warnings = envelope
-        .result
-        .as_ref()
-        .unwrap()
-        .get("warnings")
-        .unwrap()
-        .as_array()
-        .unwrap();
-    assert_eq!(warnings.len(), 2);
+    let mut no_result = test_tool_envelope("CompleteWorkItem", ToolResultStatus::Success, None);
+    append_completion_warning(&mut no_result, completion_report_warning("test", "test"));
+    assert!(no_result.result.is_none(), "case=noop_when_no_result");
 }
 
 #[test]
-fn append_completion_warning_noop_when_no_result() {
-    let mut envelope = ToolResultEnvelope {
-        tool_name: "CompleteWorkItem".to_string(),
-        status: ToolResultStatus::Success,
-        summary_text: None,
-        input_coercion: None,
-        result: None,
-        error: None,
-    };
-    let warning = completion_report_warning("test", "test");
-    append_completion_warning(&mut envelope, warning);
-    assert!(envelope.result.is_none());
-}
-
-// -----------------------------------------------------------------------
-// update_tool_result_block_content tests
-// -----------------------------------------------------------------------
-
-#[test]
-fn update_tool_result_block_content_updates_correct_index() {
+fn update_tool_result_block_content_in_and_out_of_bounds() {
     let mut blocks = vec![
         ToolResultBlock {
             tool_use_id: "call_1".to_string(),
@@ -1234,48 +1123,27 @@ fn update_tool_result_block_content_updates_correct_index() {
             error: None,
         },
     ];
-    let envelope = ToolResultEnvelope {
-        tool_name: "CompleteWorkItem".to_string(),
-        status: ToolResultStatus::Success,
-        summary_text: None,
-        input_coercion: None,
-        result: Some(serde_json::json!({"completion_report_promoted": true})),
-        error: None,
-    };
-
-    let result = update_tool_result_block_content(1, &mut blocks, &envelope);
-    assert!(result.is_ok());
-    assert_eq!(
-        blocks[0].content, "original_1",
-        "index 0 should be unchanged"
+    let envelope = test_tool_envelope(
+        "CompleteWorkItem",
+        ToolResultStatus::Success,
+        Some(serde_json::json!({"completion_report_promoted": true})),
     );
+
+    assert!(
+        update_tool_result_block_content(1, &mut blocks, &envelope).is_ok(),
+        "case=in_bounds"
+    );
+    assert_eq!(blocks[0].content, "original_1", "case=in_bounds");
     assert!(
         blocks[1].content.contains("completion_report_promoted"),
-        "index 1 should be updated"
+        "case=in_bounds"
     );
-}
 
-#[test]
-fn update_tool_result_block_content_out_of_bounds_is_noop() {
-    let mut blocks = vec![ToolResultBlock {
-        tool_use_id: "call_1".to_string(),
-        content: "original".to_string(),
-        is_error: false,
-        error: None,
-    }];
-    let envelope = ToolResultEnvelope {
-        tool_name: "Test".to_string(),
-        status: ToolResultStatus::Success,
-        summary_text: None,
-        input_coercion: None,
-        result: Some(serde_json::json!({})),
-        error: None,
-    };
-
-    let result = update_tool_result_block_content(5, &mut blocks, &envelope);
-    assert!(result.is_ok());
-    assert_eq!(
-        blocks[0].content, "original",
-        "content should be unchanged for out-of-bounds index"
+    let after_in_bounds = blocks[1].content.clone();
+    assert!(
+        update_tool_result_block_content(5, &mut blocks, &envelope).is_ok(),
+        "case=out_of_bounds"
     );
+    assert_eq!(blocks[0].content, "original_1", "case=out_of_bounds");
+    assert_eq!(blocks[1].content, after_in_bounds, "case=out_of_bounds");
 }

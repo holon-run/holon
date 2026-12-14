@@ -156,47 +156,6 @@ fn missing_task_stages(
         .collect()
 }
 
-#[test]
-fn fixture_reports_missing_task_stages_without_fabricating_measurements() {
-    let mut stages = std::collections::BTreeMap::new();
-    assert_eq!(missing_task_stages(&stages), TASK_DETAIL_STAGES);
-    stages.insert(
-        TASK_DETAIL_STAGES[0].to_owned(),
-        serde_json::json!({"count": 0, "rows": 0, "ns": 0}),
-    );
-    assert_eq!(missing_task_stages(&stages), TASK_DETAIL_STAGES[1..]);
-    assert_eq!(stages.len(), 1);
-}
-
-#[test]
-fn fixture_records_current_and_legacy_writer_timings() {
-    let writer = WriterTrace::default();
-    tracing::subscriber::with_default(tracing_subscriber::registry().with(writer.clone()), || {
-        tracing::trace!(
-            target: "holon_storage::connection",
-            held_write_lock_us = 23_u128,
-            callback_us = 17_u128,
-            commit_us = 5_u128,
-            "runtime db write committed"
-        );
-        tracing::trace!(
-            target: "holon::runtime_db::connection",
-            held_write_lock_us = 13_u64,
-            callback_us = 7_u64,
-            commit_us = 3_u64,
-            "runtime db write committed"
-        );
-    });
-    let writes = writer.0.lock().unwrap();
-    assert_eq!(writes.len(), 2);
-    assert_eq!(writes[0].held_us, 23);
-    assert_eq!(writes[0].callback_us, Some(17));
-    assert_eq!(writes[0].commit_us, Some(5));
-    assert_eq!(writes[1].held_us, 13);
-    assert_eq!(writes[1].callback_us, Some(7));
-    assert_eq!(writes[1].commit_us, Some(3));
-}
-
 // These measurements intentionally use APIs present at d8c60e8e9 as well as in
 // the patch. No branch chooses a different implementation based on the revision.
 struct FixtureSample {

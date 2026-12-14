@@ -98,9 +98,12 @@ async fn cold_summary_owned_queue_preserves_rich_closure_posture_and_last_holder
         assert_eq!(summary.active_wait_conditions.len(), 1);
         assert_eq!(summary.active_wait_conditions[0].id, "wait-system-blocked");
         let expected_wire = serde_json::to_value(&*summary)?;
-        assert_eq!(serde_json::to_value(&*summary)?, expected_wire);
+        let wire_bytes = summary.into_json_bytes()?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&wire_bytes)?,
+            expected_wire
+        );
         assert!(host.inner.runtimes.read().await.agents.is_empty());
-        drop(summary);
         assert_eq!(
             host.runtime_db()
                 .agent_states()
@@ -119,16 +122,43 @@ async fn cold_summary_owned_queue_preserves_rich_closure_posture_and_last_holder
 }
 
 #[tokio::test]
-async fn cold_summary_owned_queue_keeps_empty_fallback_and_scheduling_rejection() -> Result<()> {
+async fn cold_summary_and_lightweight_owned_queue_keep_empty_fallback_and_rejection() -> Result<()>
+{
     let (_home, host) = test_host();
     let identity = host.ensure_default_agent_identity()?;
-    let summary = host
-        .local_agent_summary(&identity.agent_id)
-        .await
-        .map_err(|error| anyhow!("{error:?}"))?;
-    assert_eq!(summary.agent, stopped_unloaded_agent(&identity.agent_id));
-    assert!(!summary.lifecycle.accepts_external_messages);
-    drop(summary);
+    for full in [true, false] {
+        let case = if full {
+            "full_summary"
+        } else {
+            "lightweight_projection"
+        };
+        if full {
+            let summary = host
+                .local_agent_summary(&identity.agent_id)
+                .await
+                .map_err(|error| anyhow!("case={case}: {error:?}"))?;
+            assert_eq!(
+                summary.agent,
+                stopped_unloaded_agent(&identity.agent_id),
+                "case={case}"
+            );
+            assert!(!summary.lifecycle.accepts_external_messages, "case={case}");
+        } else {
+            let projection = host
+                .local_agent_lightweight_projection(&identity.agent_id)
+                .await
+                .map_err(|error| anyhow!("case={case}: {error:?}"))?;
+            assert_eq!(
+                projection.agent,
+                stopped_unloaded_agent(&identity.agent_id),
+                "case={case}"
+            );
+            assert!(
+                !projection.lifecycle.accepts_external_messages,
+                "case={case}"
+            );
+        }
+    }
     let timer = TimerRecord {
         paused_remaining_ms: None,
         schedule_generation: 0,
@@ -149,19 +179,34 @@ async fn cold_summary_owned_queue_keeps_empty_fallback_and_scheduling_rejection(
         crate::runtime_db::repositories::upsert_timer_tx(tx, &timer)?;
         Ok(())
     })?;
-    let error = host
-        .local_agent_summary(&identity.agent_id)
-        .await
-        .err()
-        .context("unqualified Scheduling must not become an empty summary")?;
-    assert!(
-        matches!(error, PublicAgentError::Runtime(ref error)
-        if matches!(
-            error.downcast_ref::<crate::runtime::resident_scheduling::SchedulingReadError>(),
-            Some(crate::runtime::resident_scheduling::SchedulingReadError::IncompleteLive)
-        )),
-        "{error:?}"
-    );
+    for full in [true, false] {
+        let case = if full {
+            "full_summary"
+        } else {
+            "lightweight_projection"
+        };
+        let error = if full {
+            host.local_agent_summary(&identity.agent_id)
+                .await
+                .err()
+                .context(
+                    "case=full_summary: unqualified Scheduling must not become empty summary",
+                )?
+        } else {
+            host.local_agent_lightweight_projection(&identity.agent_id)
+                .await
+                .err()
+                .context("case=lightweight_projection: unqualified Scheduling must not become empty State")?
+        };
+        assert!(
+            matches!(error, PublicAgentError::Runtime(ref error)
+            if matches!(
+                error.downcast_ref::<crate::runtime::resident_scheduling::SchedulingReadError>(),
+                Some(crate::runtime::resident_scheduling::SchedulingReadError::IncompleteLive)
+            )),
+            "case={case}: {error:?}"
+        );
+    }
     assert!(host.inner.runtimes.read().await.agents.is_empty());
     assert!(host
         .runtime_db()

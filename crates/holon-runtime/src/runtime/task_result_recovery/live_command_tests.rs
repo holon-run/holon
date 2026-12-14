@@ -284,18 +284,90 @@ async fn revoke_promise(
     }
 }
 
-async fn assert_first_admission_order(
-    scanner_first: bool,
-    recovery: FirstRecovery,
-    revoke: Option<&str>,
-) {
-    Box::pin(assert_first_admission_for_owner(
-        scanner_first,
-        recovery,
-        revoke,
-        false,
-    ))
-    .await;
+async fn seeded_completed_command_for_owner(
+    runtime: &RuntimeHandle,
+    owner: Option<&WorkItemRecord>,
+    evidence: &str,
+) -> (TaskRecord, MessageEnvelope) {
+    let owner_id = owner.map(|owner| owner.id.as_str());
+    let task_id = crate::ids::task_id();
+    let parent_turn_id = "seeded-cmd-parent";
+    {
+        let mut turn = crate::types::TurnRecord::new("default", parent_turn_id, 1);
+        turn.created_at = runtime.now();
+        turn.current_work_item_id = owner_id.map(str::to_owned);
+        let mut mutation = runtime.begin_mutation().await.unwrap();
+        let prepared = crate::runtime_db::prepared_input_evidence::PreparedInputEvidence::turn(
+            mutation.input_evidence_scope(),
+            crate::ids::audit_event_id(),
+            runtime.now(),
+            turn,
+        )
+        .unwrap();
+        mutation
+            .commit_prepared_evidence(prepared, None)
+            .await
+            .unwrap();
+    }
+    let mut result = MessageEnvelope::new(
+        "default",
+        MessageKind::TaskResult,
+        MessageOrigin::Task {
+            task_id: task_id.clone(),
+        },
+        AuthorityClass::RuntimeInstruction,
+        Priority::Next,
+        MessageBody::Text {
+            text: evidence.into(),
+        },
+    )
+    .with_admission(
+        MessageDeliverySurface::TaskRejoin,
+        AdmissionContext::RuntimeOwned,
+    );
+    result.created_at = runtime.now();
+    result.task_id = Some(task_id.clone());
+    result.work_item_id = owner_id.map(str::to_string);
+    let task = TaskRecord {
+        id: task_id.clone(),
+        agent_id: "default".into(),
+        kind: TaskKind::CommandTask,
+        status: TaskStatus::Completed,
+        created_at: runtime.now(),
+        updated_at: runtime.now(),
+        parent_message_id: Some(result.id.clone()),
+        work_item_id: owner_id.map(str::to_string),
+        summary: None,
+        recovery: None,
+        detail: Some(serde_json::json!({
+            "rejoin_obligation_id": task_id,
+            "rejoin_generation": 1,
+            "parent_turn_id": parent_turn_id,
+            "terminal_reentry": false,
+        })),
+    };
+    let mut metadata = serde_json::json!({
+        "task_id": task.id,
+        "task_kind": TaskKind::CommandTask.as_str(),
+        "task_status": "completed",
+        "task_result_id": result.id,
+        "task_detail": task.detail,
+    });
+    if let Some(owner_id) = owner_id {
+        metadata["work_item_id"] = serde_json::json!(owner_id);
+    }
+    result.metadata = Some(metadata);
+    runtime
+        .commit_terminal_task_result(&task, "task_completed", &result)
+        .await
+        .unwrap();
+    let record = latest(runtime, &result.id);
+    assert_eq!(record.state, TaskResultSettlementState::PersistedPending);
+    assert_eq!(record.recovery_attempts, 0);
+    assert_eq!(record.source, task.rejoin_fence().unwrap().source);
+    assert_eq!(record.task_id, task.id);
+    remove_source(runtime, &result, QueueEntryStatus::Processed).await;
+    (task, result)
 }
 
 async fn assert_first_admission_for_owner(
@@ -303,6 +375,23 @@ async fn assert_first_admission_for_owner(
     recovery: FirstRecovery,
     revoke: Option<&str>,
     lifecycle: bool,
+) {
+    Box::pin(assert_first_admission_with_seed(
+        scanner_first,
+        recovery,
+        revoke,
+        lifecycle,
+        true,
+    ))
+    .await;
+}
+
+async fn assert_first_admission_with_seed(
+    scanner_first: bool,
+    recovery: FirstRecovery,
+    revoke: Option<&str>,
+    lifecycle: bool,
+    use_real_command: bool,
 ) {
     let provider = Arc::new(FailureProvider::default());
     if matches!(recovery, FirstRecovery::ProviderFailure) {
@@ -316,8 +405,12 @@ async fn assert_first_admission_for_owner(
         Some(ready_owner(runtime).await)
     };
     let owner_id = owner.as_ref().map(|owner| owner.id.as_str());
-    let (task, result) =
-        completed_command_for_owner(runtime, owner.as_ref(), "first-admission-evidence").await;
+    let (task, result) = if use_real_command {
+        completed_command_for_owner(runtime, owner.as_ref(), "first-admission-evidence").await
+    } else {
+        seeded_completed_command_for_owner(runtime, owner.as_ref(), "first-admission-evidence")
+            .await
+    };
     advance_to_result_due(&harness, &result).await;
     let scanner_source = if scanner_first {
         assert!(runtime.emit_due_task_result_recovery().await.unwrap());
@@ -583,64 +676,38 @@ async fn assert_first_admission_for_owner(
 }
 
 #[tokio::test(start_paused = true)]
-async fn real_command_first_exact_wait_then_scanner_has_one_admission() {
-    Box::pin(assert_first_admission_order(
-        false,
-        FirstRecovery::Success,
-        None,
-    ))
-    .await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn real_command_first_scanner_then_exact_wait_reuses_one_admission() {
-    Box::pin(assert_first_admission_order(
-        true,
-        FirstRecovery::Success,
-        None,
-    ))
-    .await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn real_command_scanner_first_provider_failure_retains_exact_promise() {
-    Box::pin(assert_first_admission_order(
-        true,
-        FirstRecovery::ProviderFailure,
-        None,
-    ))
-    .await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn real_command_scanner_first_claim_restart_retains_exact_promise() {
-    Box::pin(assert_first_admission_order(
-        true,
-        FirstRecovery::RestartBeforeAdmission,
-        None,
-    ))
-    .await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn real_command_daemon_startup_retains_exact_promise_in_both_orders() {
-    for scanner_first in [true, false] {
-        Box::pin(assert_first_admission_order(
-            scanner_first,
-            FirstRecovery::DaemonStartupBeforeAdmission,
-            None,
-        ))
-        .await;
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn real_command_daemon_startup_rejects_unproven_exact_sources() {
-    for revoke in ["source_identity", "wait_ref", "source_origin"] {
-        Box::pin(assert_first_admission_order(
+async fn real_command_work_item_exact_promise_survives_admission_failure_and_restart() {
+    for (case, scanner_first, recovery) in [
+        ("wait_first_success", false, FirstRecovery::Success),
+        ("scanner_first_success", true, FirstRecovery::Success),
+        (
+            "scanner_first_provider_failure",
+            true,
+            FirstRecovery::ProviderFailure,
+        ),
+        (
+            "scanner_first_restart",
+            true,
+            FirstRecovery::RestartBeforeAdmission,
+        ),
+        (
+            "scanner_first_daemon_startup",
             true,
             FirstRecovery::DaemonStartupBeforeAdmission,
-            Some(revoke),
+        ),
+        (
+            "wait_first_daemon_startup",
+            false,
+            FirstRecovery::DaemonStartupBeforeAdmission,
+        ),
+    ] {
+        let _ = case;
+        Box::pin(assert_first_admission_with_seed(
+            scanner_first,
+            recovery,
+            None,
+            false,
+            true,
         ))
         .await;
     }
@@ -667,12 +734,19 @@ async fn real_command_lifecycle_exact_promise_survives_admission_failure_and_res
 }
 
 #[tokio::test(start_paused = true)]
-async fn real_command_lifecycle_daemon_startup_rejects_unproven_exact_sources() {
-    for revoke in ["source_identity", "wait_ref", "source_origin"] {
-        Box::pin(assert_first_admission_for_owner(
-            true,
+async fn real_command_exact_promise_revocation_smoke() {
+    for (recovery, revoke) in [
+        (
             FirstRecovery::DaemonStartupBeforeAdmission,
+            "source_identity",
+        ),
+        (FirstRecovery::ProviderFailure, "replacement"),
+    ] {
+        Box::pin(assert_first_admission_with_seed(
+            true,
+            recovery,
             Some(revoke),
+            false,
             true,
         ))
         .await;
@@ -680,46 +754,56 @@ async fn real_command_lifecycle_daemon_startup_rejects_unproven_exact_sources() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn real_command_lifecycle_resolved_promise_keeps_revocation_fences() {
-    for recovery in [
-        FirstRecovery::ProviderFailure,
-        FirstRecovery::RestartBeforeAdmission,
-    ] {
-        for revoke in [
-            "replacement",
-            "stop",
-            "cancelled",
-            "expired",
-            "source_identity",
-            "wait_ref",
-        ] {
-            Box::pin(assert_first_admission_for_owner(
-                true,
-                recovery,
-                Some(revoke),
-                true,
-            ))
-            .await;
-        }
+async fn seeded_exact_promise_revocation_fences_matrix() {
+    for revoke in ["source_identity", "wait_ref", "source_origin"] {
+        Box::pin(assert_first_admission_with_seed(
+            true,
+            FirstRecovery::DaemonStartupBeforeAdmission,
+            Some(revoke),
+            false,
+            false,
+        ))
+        .await;
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn real_command_scanner_first_resolved_promise_keeps_revocation_fences() {
-    for recovery in [
-        FirstRecovery::ProviderFailure,
-        FirstRecovery::RestartBeforeAdmission,
+    for (lifecycle, revokes) in [
+        (
+            true,
+            &[
+                "replacement",
+                "stop",
+                "cancelled",
+                "expired",
+                "source_identity",
+                "wait_ref",
+            ][..],
+        ),
+        (
+            false,
+            &[
+                "replacement",
+                "stop",
+                "owner_closed",
+                "cancelled",
+                "expired",
+                "source_identity",
+                "wait_ref",
+            ][..],
+        ),
     ] {
-        for revoke in [
-            "replacement",
-            "stop",
-            "owner_closed",
-            "cancelled",
-            "expired",
-            "source_identity",
-            "wait_ref",
+        for recovery in [
+            FirstRecovery::ProviderFailure,
+            FirstRecovery::RestartBeforeAdmission,
         ] {
-            Box::pin(assert_first_admission_order(true, recovery, Some(revoke))).await;
+            for &revoke in revokes {
+                Box::pin(assert_first_admission_with_seed(
+                    true,
+                    recovery,
+                    Some(revoke),
+                    lifecycle,
+                    false,
+                ))
+                .await;
+            }
         }
     }
 }

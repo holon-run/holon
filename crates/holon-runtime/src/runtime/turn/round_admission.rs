@@ -291,25 +291,36 @@ mod tests {
                 .map(|i| tool_use(&format!("t{i}"), "Exec", json!({})))
                 .collect()
         };
-        assert!(admit_provider_round(0, &calls(63)).is_ok());
-        assert!(admit_provider_round(0, &calls(64)).is_ok());
-        let rejection = admit_provider_round(2, &calls(65)).unwrap_err();
-        assert_eq!(rejection.quota, ProviderRoundLimitQuota::ManagedToolCalls);
-        assert_eq!(rejection.limit, 64);
-        assert_eq!(rejection.observed, 65);
-        assert!(rejection.count_is_lower_bound);
-        assert_eq!(rejection.managed_tool_calls, 65);
-        assert_eq!(rejection.round, 2);
-    }
+        assert!(admit_provider_round(0, &calls(63)).is_ok(), "case=limit-1");
+        assert!(admit_provider_round(0, &calls(64)).is_ok(), "case=limit");
+        let rejection = admit_provider_round(2, &calls(65)).expect_err("case=limit+1");
+        assert_eq!(
+            rejection.quota,
+            ProviderRoundLimitQuota::ManagedToolCalls,
+            "case=limit+1"
+        );
+        assert_eq!(rejection.limit, 64, "case=limit+1");
+        assert_eq!(rejection.observed, 65, "case=limit+1");
+        assert!(rejection.count_is_lower_bound, "case=limit+1");
+        assert_eq!(rejection.managed_tool_calls, 65, "case=limit+1");
+        assert_eq!(rejection.round, 2, "case=limit+1");
 
-    #[test]
-    fn unknown_and_malformed_names_still_count() {
-        let blocks: Vec<ModelBlock> = ["", "?weird name", "NotARealTool"]
-            .iter()
-            .enumerate()
-            .map(|(i, name)| tool_use(&format!("id{i}"), name, json!({})))
-            .collect();
-        assert!(admit_provider_round(0, &blocks).is_ok());
+        // Unknown and malformed tool names must still count toward the 64-call limit.
+        let mut mixed = calls(62);
+        for (i, name) in ["", "?weird name", "NotARealTool"].iter().enumerate() {
+            mixed.push(tool_use(&format!("bad{i}"), name, json!({})));
+        }
+        let mixed_rejection =
+            admit_provider_round(0, &mixed).expect_err("case=unknown_and_malformed_names");
+        assert_eq!(
+            mixed_rejection.quota,
+            ProviderRoundLimitQuota::ManagedToolCalls,
+            "case=unknown_and_malformed_names"
+        );
+        assert_eq!(
+            mixed_rejection.managed_tool_calls, 65,
+            "case=unknown_and_malformed_names"
+        );
     }
 
     #[test]
@@ -365,38 +376,40 @@ mod tests {
 
     #[test]
     fn round_payload_boundary_counts_text_and_tool_bytes() {
+        // Pure-text rounds are not subject to the tool-round payload quota.
+        assert!(
+            admit_provider_round(0, &[text(600_000)]).is_ok(),
+            "case=pure_text_exempt"
+        );
+
         let call = tool_use("a", "Exec", Value::Null);
         // id(1) + name(4) + compact null(4) = 9 bytes.
         let call_bytes = 1 + 4 + compact_len(&Value::Null);
-        let accept = MAX_ROUND_VISIBLE_PAYLOAD_BYTES - call_bytes;
-        assert!(admit_provider_round(0, &[text(accept as usize), call.clone()]).is_ok());
-
-        let over = MAX_ROUND_VISIBLE_PAYLOAD_BYTES - call_bytes + 1;
-        let rejection = admit_provider_round(3, &[text(over as usize), call]).unwrap_err();
-        assert_eq!(
-            rejection.quota,
-            ProviderRoundLimitQuota::RoundVisiblePayloadBytes
+        let accept = (MAX_ROUND_VISIBLE_PAYLOAD_BYTES - call_bytes) as usize;
+        assert!(
+            admit_provider_round(0, &[text(accept), call.clone()]).is_ok(),
+            "case=exact_limit"
         );
-        assert_eq!(rejection.limit, MAX_ROUND_VISIBLE_PAYLOAD_BYTES);
-        assert_eq!(rejection.managed_tool_calls, 1);
-    }
 
-    #[test]
-    fn pure_text_rounds_are_not_subject_to_payload_quota() {
-        assert!(admit_provider_round(0, &[text(600_000)]).is_ok());
-    }
-
-    #[test]
-    fn payload_counts_text_after_calls_too() {
-        let call = tool_use("a", "Exec", Value::Null);
-        let call_bytes = 1 + 4 + compact_len(&Value::Null);
-        let text_bytes = (MAX_ROUND_VISIBLE_PAYLOAD_BYTES - call_bytes + 1) as usize;
-        let rejection = admit_provider_round(0, &[call, text(text_bytes)]).unwrap_err();
-        assert_eq!(
-            rejection.quota,
-            ProviderRoundLimitQuota::RoundVisiblePayloadBytes
-        );
-        assert!(rejection.count_is_lower_bound);
+        let over = (MAX_ROUND_VISIBLE_PAYLOAD_BYTES - call_bytes + 1) as usize;
+        for (case, round, blocks) in [
+            ("text_before_call", 3, vec![text(over), call.clone()]),
+            ("text_after_call", 0, vec![call, text(over)]),
+        ] {
+            let rejection = admit_provider_round(round, &blocks)
+                .expect_err(&format!("case={case}: over-limit payload must reject"));
+            assert_eq!(
+                rejection.quota,
+                ProviderRoundLimitQuota::RoundVisiblePayloadBytes,
+                "case={case}"
+            );
+            assert_eq!(
+                rejection.limit, MAX_ROUND_VISIBLE_PAYLOAD_BYTES,
+                "case={case}"
+            );
+            assert_eq!(rejection.managed_tool_calls, 1, "case={case}");
+            assert!(rejection.count_is_lower_bound, "case={case}");
+        }
     }
 
     #[test]
