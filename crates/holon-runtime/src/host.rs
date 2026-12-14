@@ -2,6 +2,8 @@ mod agent_activation;
 mod agent_bootstrap;
 mod agent_creation;
 mod agent_deletion;
+#[cfg(any(test, feature = "http-test-support"))]
+pub use agent_deletion::ParentDeletionAdmissionHook;
 mod agent_ingress;
 mod agent_invocation;
 pub(crate) mod agent_list_queries;
@@ -478,6 +480,8 @@ pub(crate) struct HostInner {
     external_publication_fault: AtomicBool,
     #[cfg(test)]
     startup_cold_publication_error: AtomicBool,
+    #[cfg(any(test, feature = "http-test-support"))]
+    parent_deletion_admission_hook: Mutex<Option<Arc<agent_deletion::ParentDeletionAdmissionHook>>>,
     runtime_recovery_tx: mpsc::UnboundedSender<RuntimeRecoveryNotice>,
     runtime_recovery_rx: Mutex<Option<mpsc::UnboundedReceiver<RuntimeRecoveryNotice>>>,
     runtime_recovery_token: CancellationToken,

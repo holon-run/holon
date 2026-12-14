@@ -1,5 +1,141 @@
 use super::*;
 
+#[cfg(any(test, feature = "http-test-support"))]
+#[derive(Default)]
+struct SyncGate {
+    reached: tokio::sync::Notify,
+    released: std::sync::Mutex<bool>,
+    condvar: std::sync::Condvar,
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
+impl SyncGate {
+    fn wait_sync(&self) {
+        self.reached.notify_one();
+        let mut released = self.released.lock().unwrap();
+        while !*released {
+            released = self.condvar.wait(released).unwrap();
+        }
+    }
+
+    async fn wait_reached(&self) {
+        self.reached.notified().await;
+    }
+
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.condvar.notify_all();
+    }
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
+#[derive(Default)]
+struct AsyncGate {
+    reached: tokio::sync::Notify,
+    released: std::sync::atomic::AtomicBool,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
+impl AsyncGate {
+    async fn wait_async(&self) {
+        self.reached.notify_one();
+        while !self.released.load(std::sync::atomic::Ordering::SeqCst) {
+            self.release.notified().await;
+        }
+    }
+
+    async fn wait_reached(&self) {
+        self.reached.notified().await;
+    }
+
+    fn release(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.release.notify_waiters();
+    }
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
+pub struct ParentDeletionAdmissionHook {
+    before_sql: Option<SyncGate>,
+    after_ack: Option<AsyncGate>,
+    pub(super) fail_sql_indeterminate: bool,
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
+impl ParentDeletionAdmissionHook {
+    pub fn pause_before_sql_and_after_ack() -> Arc<Self> {
+        Arc::new(Self {
+            before_sql: Some(SyncGate::default()),
+            after_ack: Some(AsyncGate::default()),
+            fail_sql_indeterminate: false,
+        })
+    }
+
+    pub fn fail_indeterminate() -> Arc<Self> {
+        Arc::new(Self {
+            before_sql: None,
+            after_ack: None,
+            fail_sql_indeterminate: true,
+        })
+    }
+
+    pub(super) fn pause_before_sql(&self) {
+        if let Some(gate) = &self.before_sql {
+            gate.wait_sync();
+        }
+    }
+
+    pub(super) async fn pause_after_ack(&self) {
+        if let Some(gate) = &self.after_ack {
+            gate.wait_async().await;
+        }
+    }
+
+    pub async fn wait_before_sql(&self) {
+        if let Some(gate) = &self.before_sql {
+            gate.wait_reached().await;
+        }
+    }
+
+    pub fn release_before_sql(&self) {
+        if let Some(gate) = &self.before_sql {
+            gate.release();
+        }
+    }
+
+    pub async fn wait_after_ack(&self) {
+        if let Some(gate) = &self.after_ack {
+            gate.wait_reached().await;
+        }
+    }
+
+    pub fn release_after_ack(&self) {
+        if let Some(gate) = &self.after_ack {
+            gate.release();
+        }
+    }
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
+impl Drop for ParentDeletionAdmissionHook {
+    fn drop(&mut self) {
+        self.release_before_sql();
+        self.release_after_ack();
+    }
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
+impl RuntimeHost {
+    pub fn install_parent_deletion_admission_hook_for_test(
+        &self,
+        hook: Arc<ParentDeletionAdmissionHook>,
+    ) {
+        *self.inner.parent_deletion_admission_hook.lock().unwrap() = Some(hook);
+    }
+}
+
 impl RuntimeHost {
     /// Signal the deletion coordinator to stop.
     pub async fn shutdown_daemon_deletion_coordinator(&self) {
@@ -75,7 +211,26 @@ impl RuntimeHost {
                 .await?;
         }
         let _home_guard = self.inner.agent_home_cleanup_lock.lock().await;
-        let mut facts = self.external_identity_facts(&reservations)?;
+        #[cfg(any(test, feature = "http-test-support"))]
+        let admission_hook = self
+            .inner
+            .parent_deletion_admission_hook
+            .lock()
+            .unwrap()
+            .take();
+        // Parent participates only for serialization and in-transaction
+        // validation; `begin_parent_cleanup` mutates only the target child.
+        // Keep the parent reservation held across admission and reconciliation,
+        // and pass only the child into the metadata identity-change ACK group.
+        let child_index = reservations
+            .iter()
+            .position(|reservation| {
+                reservation.agent_id() == agent_id
+                    && reservation.identity_incarnation() == expected_incarnation
+            })
+            .context("parent cleanup target write reservation missing")?;
+        let mut facts =
+            self.external_identity_facts(&reservations[child_index..child_index + 1])?;
         let admit = || {
             if identity_active {
                 crate::deletion::ensure_agent_home_deletion_safe(
@@ -84,24 +239,32 @@ impl RuntimeHost {
                     policy,
                 )?;
             }
-            self.acknowledge_external_metadata(&mut reservations, ids::audit_event_id(), || {
-                let admitted = self.runtime_db().agent_deletions().begin_parent_cleanup(
-                    agent_id,
-                    &parent_agent_id,
-                    expected_incarnation,
-                    caller.instance_incarnation(),
-                )?;
-                for fact in &mut facts {
-                    if fact
-                        .identity
-                        .as_ref()
-                        .is_some_and(|identity| identity.agent_id == agent_id)
-                    {
-                        fact.identity = Some(Arc::new(admitted.0.clone()));
+            self.acknowledge_external_metadata(
+                &mut reservations[child_index..child_index + 1],
+                ids::audit_event_id(),
+                || {
+                    #[cfg(any(test, feature = "http-test-support"))]
+                    if let Some(hook) = admission_hook.as_ref() {
+                        hook.pause_before_sql();
+                        if hook.fail_sql_indeterminate {
+                            return Err(holon_storage::persistence::mark_persistence_failure(
+                                anyhow!("fixture lost parent cleanup SQL acknowledgment"),
+                                crate::runtime_db::PersistenceCertainty::Indeterminate,
+                                crate::runtime_db::persistence::PersistenceFailurePhase::Commit,
+                                None,
+                            ));
+                        }
                     }
-                }
-                Ok((admitted, facts))
-            })
+                    let admitted = self.runtime_db().agent_deletions().begin_parent_cleanup(
+                        agent_id,
+                        &parent_agent_id,
+                        expected_incarnation,
+                        caller.instance_incarnation(),
+                    )?;
+                    facts[0].identity = Some(Arc::new(admitted.0.clone()));
+                    Ok((admitted, facts))
+                },
+            )
         };
         let loaded = if identity_active {
             self.try_get_loaded_runtime(agent_id).await
@@ -114,7 +277,12 @@ impl RuntimeHost {
             admit()?
         };
         drop(_home_guard);
-        self.reconcile_external_mutations(&mut reservations).await?;
+        #[cfg(any(test, feature = "http-test-support"))]
+        if let Some(hook) = admission_hook.as_ref() {
+            hook.pause_after_ack().await;
+        }
+        self.reconcile_external_mutations(&mut reservations[child_index..child_index + 1])
+            .await?;
         drop(reservations);
         self.notify_deletion_coordinator();
         Ok(admitted.1)
