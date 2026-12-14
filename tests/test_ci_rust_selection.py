@@ -35,6 +35,31 @@ class MainImageTests(unittest.TestCase):
             ):
                 self.assertFalse(selection.skip_main_image("base"))
 
+    def test_main_image_cli_appends_only_the_decision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "outputs"
+            output.write_text("existing=true\n")
+            env = dict(os.environ, GIT_DIR=str(root / ".git"), GIT_WORK_TREE=directory,
+                       GITHUB_OUTPUT=str(output))
+
+            def git(*args):
+                run(["git", "-c", "user.name=CI", "-c", "user.email=ci@example.org",
+                     "-c", "commit.gpgsign=false", *args], cwd=root, env=env,
+                    capture_output=True, check=True)
+
+            git("init")
+            git("commit", "--allow-empty", "-m", "base")
+            (root / "scripts").mkdir()
+            (root / "scripts/ci_rust_selection.py").touch()
+            git("add", "scripts")
+            git("commit", "-m", "CI update")
+            for base in ("HEAD^", "0" * 40):
+                result = run([sys.executable, selection.__file__, "main-image", base],
+                             env=env, capture_output=True, text=True, check=True)
+            self.assertIn("::warning::", result.stdout)
+            self.assertEqual(output.read_text(), "existing=true\nskip=true\nskip=false\n")
+
     def test_uncertain_push_keeps_image(self):
         self.assertFalse(selection.skip_main_image("0" * 40))
         with patch.object(selection, "changed_paths", return_value=[]):

@@ -447,6 +447,10 @@ def plan(base):
             except OSError:
                 print("::warning::Could not append runtime test tiers")
 
+    emit_outputs(outputs)
+
+
+def emit_outputs(outputs):
     lines = [f"{key}={json.dumps(value)}\n" for key, value in outputs.items()]
     print("".join(lines), end="")
     if output := os.environ.get("GITHUB_OUTPUT"):
@@ -529,7 +533,7 @@ def main():
     elif args.action == "scheduled":
         scheduled()
     elif args.action == "main-image":
-        print(f"skip={json.dumps(skip_main_image(args.base))}")
+        emit_outputs({"skip": skip_main_image(args.base)})
     elif args.action == "plan":
         plan(args.base)
     elif args.action == "run":
