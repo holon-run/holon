@@ -360,6 +360,61 @@ fn cli_db_needs_initialization(path: &Path) -> Result<bool> {
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuntimeDbStartupCallSite {
+    StoragePrepare,
+    HostInit,
+}
+
+impl RuntimeDbStartupCallSite {
+    const fn open_and_lock(self) -> &'static str {
+        match self {
+            Self::StoragePrepare => "storage_prepare.db_open_lock",
+            Self::HostInit => "host_init.db_open_lock",
+        }
+    }
+
+    const fn schema_migrate(self) -> &'static str {
+        match self {
+            Self::StoragePrepare => "storage_prepare.schema_migrate",
+            Self::HostInit => "host_init.schema_migrate",
+        }
+    }
+
+    const fn legacy_dispatch_backfill(self) -> &'static str {
+        match self {
+            Self::StoragePrepare => "storage_prepare.legacy_dispatch_backfill",
+            Self::HostInit => "host_init.legacy_dispatch_backfill",
+        }
+    }
+
+    const fn metadata_compat(self) -> &'static str {
+        match self {
+            Self::StoragePrepare => "storage_prepare.metadata_compat",
+            Self::HostInit => "host_init.metadata_compat",
+        }
+    }
+
+    const fn observer_verify(self) -> &'static str {
+        match self {
+            Self::StoragePrepare => "storage_prepare.observer_verify",
+            Self::HostInit => "host_init.observer_verify",
+        }
+    }
+
+    const fn protection_init(self) -> &'static str {
+        match self {
+            Self::StoragePrepare => "storage_prepare.protection_init",
+            Self::HostInit => "host_init.protection_init",
+        }
+    }
+}
+
+struct CrossVersionBackupCheck {
+    current_version: i64,
+    max_known: i64,
+}
+
 impl RuntimeDb {
     pub fn open_and_migrate(
         path: impl Into<PathBuf>,
@@ -376,6 +431,48 @@ impl RuntimeDb {
         let db = Self::open(path.into(), lock_path.into(), readers)?;
         db.migrate()?;
         db.finish_open(readers)?;
+        Ok(db)
+    }
+
+    pub(crate) fn open_and_migrate_with_reader_config_observed(
+        path: impl Into<PathBuf>,
+        lock_path: impl Into<PathBuf>,
+        readers: RuntimeDbReaderConfig,
+        scope: Option<&crate::startup::StartupPhase>,
+        call_site: RuntimeDbStartupCallSite,
+    ) -> Result<Self> {
+        let Some(scope) = scope else {
+            return Self::open_and_migrate_with_reader_config(path, lock_path, readers);
+        };
+        let open_lock_span = scope.child(call_site.open_and_lock());
+        let opened: Result<(Self, RuntimeDbLock)> = (|| {
+            let db = Self::open(path.into(), lock_path.into(), readers)?;
+            let lock = RuntimeDbLock::lock(&db.lock_path)?;
+            if let Some(parent) = db.path.parent() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("creating runtime db directory {}", parent.display())
+                })?;
+            }
+            Ok((db, lock))
+        })();
+        let (db, lock) = match opened {
+            Ok(pair) => pair,
+            Err(error) => {
+                open_lock_span.counters().add_failed(1);
+                let result: Result<()> = Err(error);
+                open_lock_span.finish(&result);
+                return Err(result.unwrap_err());
+            }
+        };
+        db.migrate_under_lock_observed(Some(scope), Some(call_site), Some(open_lock_span))?;
+        drop(lock);
+        let protection_span = scope.child(call_site.protection_init());
+        let finish_result = db.finish_open(readers);
+        if finish_result.is_err() {
+            protection_span.counters().add_failed(1);
+        }
+        protection_span.finish(&finish_result);
+        finish_result?;
         Ok(db)
     }
 
@@ -1338,21 +1435,102 @@ impl RuntimeDb {
             fs::create_dir_all(parent)
                 .with_context(|| format!("creating runtime db directory {}", parent.display()))?;
         }
-        let _turn = self.writer.wait_turn()?;
-        let mut connection = self
-            .writer
-            .connection_mutex()
-            .lock()
-            .map_err(|_| anyhow!("runtime db writer mutex poisoned"))?;
-        configure_new_database_auto_vacuum(&connection)?;
-        configure_persistent_database(&connection)?;
-        self.backup_before_cross_version_upgrade(&connection)?;
-        migrations::migrate(&mut connection)?;
-        migrations::backfill_legacy_dispatch_seals(&mut connection)?;
-        ensure_runtime_identity_metadata(&connection)?;
-        backfill_wait_condition_payload_columns(&connection)?;
-        backfill_work_item_recheck_columns(&connection)?;
-        observer_sync::verify_observer_sync_foundations(&mut connection)?;
+        self.migrate_under_lock_observed(None, None, None)
+    }
+
+    fn migrate_under_lock_observed(
+        &self,
+        scope: Option<&crate::startup::StartupPhase>,
+        call_site: Option<RuntimeDbStartupCallSite>,
+        open_lock_span: Option<crate::startup::StartupChildPhase>,
+    ) -> Result<()> {
+        let acquired = (|| {
+            let turn = self.writer.wait_turn()?;
+            let connection = self
+                .writer
+                .connection_mutex()
+                .lock()
+                .map_err(|_| anyhow!("runtime db writer mutex poisoned"))?;
+            configure_new_database_auto_vacuum(&connection)?;
+            configure_persistent_database(&connection)?;
+            Ok((turn, connection))
+        })();
+        if let Some(span) = open_lock_span {
+            if acquired.is_err() {
+                span.counters().add_failed(1);
+            }
+            span.finish(&acquired);
+        }
+        let (_turn, mut connection) = acquired?;
+
+        // Cross-version backup and individual migrations already log their own
+        // durations; wrap them once under `schema_migrate` to avoid double-counting.
+        let schema_span = scope
+            .zip(call_site)
+            .map(|(scope, site)| scope.child_counted(site.schema_migrate()));
+        let schema_result = (|| -> Result<CrossVersionBackupCheck> {
+            let check = self.backup_before_cross_version_upgrade(&connection)?;
+            migrations::migrate(&mut connection)?;
+            Ok(check)
+        })();
+        if let Some(span) = schema_span {
+            if let Some(counters) = span.counters() {
+                match &schema_result {
+                    Ok(check) if check.current_version < check.max_known => {
+                        counters.add_candidates((check.max_known - check.current_version) as u64);
+                    }
+                    Ok(_) => {
+                        counters.add_skipped(1);
+                    }
+                    Err(_) => {
+                        counters.add_failed(1);
+                    }
+                }
+            }
+            span.finish(&schema_result);
+        }
+        schema_result?;
+
+        let legacy_dispatch_span = scope
+            .zip(call_site)
+            .map(|(scope, site)| scope.child(site.legacy_dispatch_backfill()));
+        let legacy_dispatch_result = migrations::backfill_legacy_dispatch_seals(&mut connection);
+        if let Some(span) = legacy_dispatch_span {
+            if legacy_dispatch_result.is_err() {
+                span.counters().add_failed(1);
+            }
+            span.finish(&legacy_dispatch_result);
+        }
+        legacy_dispatch_result?;
+
+        let metadata_compat_span = scope
+            .zip(call_site)
+            .map(|(scope, site)| scope.child(site.metadata_compat()));
+        let metadata_compat_result = (|| -> Result<()> {
+            ensure_runtime_identity_metadata(&connection)?;
+            backfill_wait_condition_payload_columns(&connection)?;
+            backfill_work_item_recheck_columns(&connection)?;
+            Ok(())
+        })();
+        if let Some(span) = metadata_compat_span {
+            if metadata_compat_result.is_err() {
+                span.counters().add_failed(1);
+            }
+            span.finish(&metadata_compat_result);
+        }
+        metadata_compat_result?;
+
+        let observer_span = scope
+            .zip(call_site)
+            .map(|(scope, site)| scope.child(site.observer_verify()));
+        let observer_result = observer_sync::verify_observer_sync_foundations(&mut connection);
+        if let Some(span) = observer_span {
+            if observer_result.is_err() {
+                span.counters().add_failed(1);
+            }
+            span.finish(&observer_result);
+        }
+        observer_result?;
         Ok(())
     }
 
@@ -1362,11 +1540,17 @@ impl RuntimeDb {
     /// real cross-version upgrade pays for it. A backup failure aborts the
     /// migration: without a verified rollback snapshot, `holon.prev` would
     /// be the only recovery path.
-    fn backup_before_cross_version_upgrade(&self, connection: &Connection) -> Result<()> {
+    fn backup_before_cross_version_upgrade(
+        &self,
+        connection: &Connection,
+    ) -> Result<CrossVersionBackupCheck> {
         let current_version = current_schema_version(connection)?;
         let max_known = max_known_migration_version();
         if current_version == 0 || current_version >= max_known {
-            return Ok(());
+            return Ok(CrossVersionBackupCheck {
+                current_version,
+                max_known,
+            });
         }
         let backup_path = self.create_verified_backup(SCHEMA_UPGRADE_BACKUP_LABEL)?;
         let pruned = holon_storage::maintenance::prune_verified_backups(
@@ -1381,7 +1565,10 @@ impl RuntimeDb {
             pruned_backups = pruned.len(),
             "created verified runtime database backup before schema upgrade"
         );
-        Ok(())
+        Ok(CrossVersionBackupCheck {
+            current_version,
+            max_known,
+        })
     }
 
     pub fn event_log_epoch(&self) -> Result<String> {

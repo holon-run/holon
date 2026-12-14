@@ -830,8 +830,23 @@ fn listen_first_small_fixture_reconciles_independently_and_second_boot_is_idempo
     let first_logs = run.diagnostics();
     for marker in [
         "storage_prepare",
+        "storage_prepare.db_open_lock",
+        "storage_prepare.schema_migrate",
+        "storage_prepare.legacy_dispatch_backfill",
+        "storage_prepare.metadata_compat",
+        "storage_prepare.observer_verify",
+        "storage_prepare.protection_init",
         "host_init",
+        "host_init.db_open_lock",
+        "host_init.schema_migrate",
+        "host_init.legacy_dispatch_backfill",
+        "host_init.metadata_compat",
+        "host_init.observer_verify",
+        "host_init.protection_init",
         "durable_reconcile",
+        "startup_checkpoint_settlement",
+        "startup_checkpoint_discovery",
+        "startup_checkpoint_final_read",
         "startup durable reconciliation completed",
         "startup agent recovery summary",
     ] {

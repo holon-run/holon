@@ -96,7 +96,8 @@ pub fn prepare_runtime_before_server_observed_with_maintenance_lease(
         lease.path() == config.runtime_db_maintenance_lock_path(),
         "runtime maintenance lease path mismatch"
     );
-    startup.observe_sync("storage_prepare", || {
+    let scope = startup.scope("storage_prepare");
+    let result = (|| {
         info!(
             target: "holon::daemon::lifecycle",
             startup_id = %startup.startup_id,
@@ -111,7 +112,10 @@ pub fn prepare_runtime_before_server_observed_with_maintenance_lease(
                 })?;
                 return Ok(());
             }
-            RuntimeHost::prepare_runtime_storage_for_daemon_startup_with_maintenance_lease(config, lease, startup).with_context(|| {
+            RuntimeHost::prepare_runtime_storage_for_daemon_startup_in_scope(
+                config, lease, startup, &scope,
+            )
+            .with_context(|| {
                 "pre-server runtime preparation failed; fix the reported storage domain error and retry"
             })
         })?;
@@ -122,7 +126,9 @@ pub fn prepare_runtime_before_server_observed_with_maintenance_lease(
             "finished pre-server runtime preparation"
         );
         Ok(())
-    })
+    })();
+    scope.finish(&result);
+    result
 }
 
 #[cfg(test)]

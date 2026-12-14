@@ -12,7 +12,7 @@ impl RuntimeHost {
         config: &AppConfig,
         lease: &crate::runtime_db::RuntimeDbLock,
     ) -> Result<()> {
-        Self::prepare_runtime_storage_inner(config, lease, None)
+        Self::prepare_runtime_storage_inner(config, lease, None, None)
     }
 
     pub(crate) fn prepare_runtime_storage_for_daemon_startup_with_maintenance_lease(
@@ -20,23 +20,35 @@ impl RuntimeHost {
         lease: &crate::runtime_db::RuntimeDbLock,
         startup: &crate::startup::StartupObservation,
     ) -> Result<()> {
-        Self::prepare_runtime_storage_inner(config, lease, Some(startup))
+        Self::prepare_runtime_storage_inner(config, lease, Some(startup), None)
+    }
+
+    pub(crate) fn prepare_runtime_storage_for_daemon_startup_in_scope(
+        config: &AppConfig,
+        lease: &crate::runtime_db::RuntimeDbLock,
+        startup: &crate::startup::StartupObservation,
+        scope: &crate::startup::StartupPhase,
+    ) -> Result<()> {
+        Self::prepare_runtime_storage_inner(config, lease, Some(startup), Some(scope))
     }
 
     fn prepare_runtime_storage_inner(
         config: &AppConfig,
         lease: &crate::runtime_db::RuntimeDbLock,
         startup: Option<&crate::startup::StartupObservation>,
+        scope: Option<&crate::startup::StartupPhase>,
     ) -> Result<()> {
         anyhow::ensure!(
             lease.path() == config.runtime_db_maintenance_lock_path(),
             "runtime maintenance lease path mismatch"
         );
         let reader_config = config.stored_config.runtime.db_readers.resolve()?;
-        let runtime_db = RuntimeDb::open_and_migrate_with_reader_config(
+        let runtime_db = RuntimeDb::open_and_migrate_with_reader_config_observed(
             config.runtime_db_path(),
             config.runtime_db_lock_path(),
             reader_config,
+            scope,
+            crate::runtime_db::RuntimeDbStartupCallSite::StoragePrepare,
         )
         .inspect_err(|error| {
             tracing::warn!(
@@ -66,6 +78,7 @@ impl RuntimeHost {
             tracing::info!("skipping pre-server runtime preparation: no default agent configured");
             return Ok(());
         };
+        let default_agent_span = scope.map(|s| s.child("storage_prepare.default_agent_prepare"));
         let result = RuntimeHandle::prepare_runtime_storage(
             agent_id.clone(),
             config.agent_root_dir().join(&agent_id),
@@ -94,8 +107,18 @@ impl RuntimeHost {
                     detail_code,
                     "deferred to default_activation"
                 );
+                if let Some(span) = default_agent_span {
+                    span.counters().add_skipped(1);
+                    span.finish(&Ok::<(), anyhow::Error>(()));
+                }
                 return Ok(());
             }
+        }
+        if let Some(span) = default_agent_span {
+            if result.is_err() {
+                span.counters().add_failed(1);
+            }
+            span.finish(&result);
         }
         result
     }
@@ -136,6 +159,52 @@ impl RuntimeHost {
         Self::new_inner(config, None)
     }
 
+    pub fn new_for_daemon_startup(
+        config: AppConfig,
+        startup: &crate::startup::StartupObservation,
+    ) -> Result<Self> {
+        let scope = startup.scope("host_init");
+        let result = if config.bootstrap_mode_enabled() {
+            Self::new_inner_with_event_bus_capacity_and_bootstrap_observed(
+                config,
+                Some(Arc::new(BootstrapProvider)),
+                1024,
+                true,
+                Some(&scope),
+            )
+        } else {
+            build_provider_from_config(&config).and_then(|_| {
+                Self::new_inner_with_event_bus_capacity_and_bootstrap_observed(
+                    config,
+                    None,
+                    1024,
+                    false,
+                    Some(&scope),
+                )
+            })
+        };
+        scope.finish(&result);
+        result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_provider_for_daemon_startup(
+        config: AppConfig,
+        provider: Arc<dyn AgentProvider>,
+        startup: &crate::startup::StartupObservation,
+    ) -> Result<(Self, crate::startup::StartupPhaseSummary)> {
+        let scope = startup.scope("host_init");
+        let result = Self::new_inner_with_event_bus_capacity_and_bootstrap_observed(
+            config,
+            Some(provider),
+            1024,
+            false,
+            Some(&scope),
+        );
+        let summary = scope.finish_with_summary(&result);
+        Ok((result?, summary))
+    }
+
     pub fn new_with_provider(config: AppConfig, provider: Arc<dyn AgentProvider>) -> Result<Self> {
         Self::new_inner(config, Some(provider))
     }
@@ -153,7 +222,13 @@ impl RuntimeHost {
         config: AppConfig,
         static_provider: Option<Arc<dyn AgentProvider>>,
     ) -> Result<Self> {
-        Self::new_inner_with_event_bus_capacity_and_bootstrap(config, static_provider, 1024, false)
+        Self::new_inner_with_event_bus_capacity_and_bootstrap_observed(
+            config,
+            static_provider,
+            1024,
+            false,
+            None,
+        )
     }
 
     fn new_inner_with_event_bus_capacity(
@@ -161,37 +236,42 @@ impl RuntimeHost {
         static_provider: Option<Arc<dyn AgentProvider>>,
         event_bus_capacity: usize,
     ) -> Result<Self> {
-        Self::new_inner_with_event_bus_capacity_and_bootstrap(
+        Self::new_inner_with_event_bus_capacity_and_bootstrap_observed(
             config,
             static_provider,
             event_bus_capacity,
             false,
+            None,
         )
     }
 
     fn new_inner_with_bootstrap_provider(config: AppConfig) -> Result<Self> {
-        Self::new_inner_with_event_bus_capacity_and_bootstrap(
+        Self::new_inner_with_event_bus_capacity_and_bootstrap_observed(
             config,
             Some(Arc::new(BootstrapProvider)),
             1024,
             true,
+            None,
         )
     }
 
-    fn new_inner_with_event_bus_capacity_and_bootstrap(
+    fn new_inner_with_event_bus_capacity_and_bootstrap_observed(
         config: AppConfig,
         static_provider: Option<Arc<dyn AgentProvider>>,
         event_bus_capacity: usize,
         bootstrap_provider_active: bool,
+        scope: Option<&crate::startup::StartupPhase>,
     ) -> Result<Self> {
         let input_evidence_budget =
             crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger::new(
                 config.stored_config.runtime.state_memory.resolve()?,
             )?;
-        let runtime_db = RuntimeDb::open_and_migrate_with_reader_config(
+        let runtime_db = RuntimeDb::open_and_migrate_with_reader_config_observed(
             config.runtime_db_path(),
             config.runtime_db_lock_path(),
             config.stored_config.runtime.db_readers.resolve()?,
+            scope,
+            crate::runtime_db::RuntimeDbStartupCallSite::HostInit,
         )?;
         let registry = RuntimeRegistry::new(config, runtime_db.clone())?;
         registry.restore_default_agent_selection()?;
@@ -353,5 +433,490 @@ impl RuntimeHost {
             inner: Arc::downgrade(&self.inner),
             owner_activation: None,
         }
+    }
+}
+
+#[cfg(all(test, any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b")))]
+mod startup_observation_tests {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    use anyhow::Result;
+
+    use super::*;
+    use crate::{
+        daemon::prepare_runtime_before_server_observed_with_maintenance_lease,
+        provider::StubProvider,
+        runtime_db::RuntimeDbLock,
+        startup::{ManualStartupClock, StartupObservation},
+        types::{AgentKind, AgentOwnership, AgentProfilePreset, AgentVisibility},
+    };
+
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture_tracing<T>(f: impl FnOnce() -> T) -> (T, String) {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer_buf = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || CaptureWriter(writer_buf.clone()))
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, f);
+        let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        (result, logs)
+    }
+
+    fn test_config(home: &tempfile::TempDir) -> Result<AppConfig> {
+        fs::write(
+            home.path().join("config.json"),
+            r#"{"model":{"default":"openai/gpt-5.4"}}"#,
+        )?;
+        let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+        config.workspace_dir = home.path().join("workspace");
+        fs::create_dir_all(&config.workspace_dir)?;
+        Ok(config)
+    }
+
+    fn find_line<'a>(logs: &'a str, phase: &str, state: &str) -> Option<&'a str> {
+        logs.lines().find(|line| {
+            line.contains(&format!("phase=\"{phase}\""))
+                && line.contains(&format!("state=\"{state}\""))
+        })
+    }
+
+    #[test]
+    fn storage_prepare_and_host_init_distinguish_call_sites_and_default_agent_execution(
+    ) -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let config = test_config(&home)?;
+        let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
+
+        // 1. Fresh DB without default agent: schema_migrate runs, default_agent_prepare is unexecuted.
+        let clock = ManualStartupClock::new();
+        let events = Arc::new(Mutex::new(Vec::<(&'static str, &'static str)>::new()));
+        let listener_clock = clock.clone();
+        let listener_events = events.clone();
+        let startup = StartupObservation::with_id("startup-fresh-db".into())
+            .with_clock(clock.clone())
+            .with_phase_listener(Arc::new(move |phase, state| {
+                listener_events.lock().unwrap().push((phase, state));
+                if state == "started" {
+                    let delta = match phase {
+                        "storage_prepare" => 4,
+                        "storage_prepare.db_open_lock" => 11,
+                        "storage_prepare.schema_migrate" => 23,
+                        "storage_prepare.legacy_dispatch_backfill" => 5,
+                        "storage_prepare.metadata_compat" => 7,
+                        "storage_prepare.observer_verify" => 3,
+                        "storage_prepare.protection_init" => 2,
+                        _ => 0,
+                    };
+                    listener_clock.advance_ms(delta);
+                }
+            }));
+
+        let (res, fresh_logs) = capture_tracing(|| {
+            prepare_runtime_before_server_observed_with_maintenance_lease(&config, &startup, &lease)
+        });
+        res?;
+
+        let storage_counters = find_line(&fresh_logs, "storage_prepare", "counters")
+            .expect("storage_prepare counters");
+        assert!(
+            storage_counters.contains("elapsed_ms=55")
+                && storage_counters.contains("attributed_ms=51")
+                && storage_counters.contains("unattributed_ms=4")
+                && storage_counters.contains("failed=0"),
+            "{storage_counters}"
+        );
+        let schema_counters = find_line(&fresh_logs, "storage_prepare.schema_migrate", "counters")
+            .expect("schema_migrate counters");
+        assert!(
+            schema_counters.contains("elapsed_ms=23")
+                && schema_counters.contains("skipped=0")
+                && !schema_counters.contains("candidates=0"),
+            "{schema_counters}"
+        );
+        assert!(
+            find_line(&fresh_logs, "storage_prepare.default_agent_prepare", "started").is_none(),
+            "fresh install without default agent must leave default_agent_prepare unexecuted:\n{fresh_logs}"
+        );
+        let recorded = events.lock().unwrap().clone();
+        let started_phases: Vec<&'static str> = recorded
+            .iter()
+            .filter_map(|(phase, state)| (*state == "started").then_some(*phase))
+            .collect();
+        assert_eq!(
+            started_phases,
+            vec![
+                "storage_prepare",
+                "storage_prepare.db_open_lock",
+                "storage_prepare.schema_migrate",
+                "storage_prepare.legacy_dispatch_backfill",
+                "storage_prepare.metadata_compat",
+                "storage_prepare.observer_verify",
+                "storage_prepare.protection_init",
+            ]
+        );
+
+        // 2. Reopen with no migration and frozen 0ms clock: executed phases report elapsed_ms=0,
+        // schema_migrate reports skipped=1, and default_agent_prepare remains unexecuted.
+        let frozen_startup = StartupObservation::with_id("startup-noop-db".into())
+            .with_clock(ManualStartupClock::new());
+        let (res, noop_logs) = capture_tracing(|| {
+            prepare_runtime_before_server_observed_with_maintenance_lease(
+                &config,
+                &frozen_startup,
+                &lease,
+            )
+        });
+        res?;
+        for phase in [
+            "storage_prepare.db_open_lock",
+            "storage_prepare.schema_migrate",
+            "storage_prepare.legacy_dispatch_backfill",
+            "storage_prepare.metadata_compat",
+            "storage_prepare.observer_verify",
+            "storage_prepare.protection_init",
+        ] {
+            let line = find_line(&noop_logs, phase, "finished")
+                .unwrap_or_else(|| panic!("missing finished for {phase}:\n{noop_logs}"));
+            assert!(
+                line.contains("outcome=\"ok\"") && line.contains("elapsed_ms=0"),
+                "{line}"
+            );
+        }
+        let noop_schema = find_line(&noop_logs, "storage_prepare.schema_migrate", "counters")
+            .expect("noop schema counters");
+        assert!(
+            noop_schema.contains("candidates=0") && noop_schema.contains("skipped=1"),
+            "{noop_schema}"
+        );
+        assert!(
+            !noop_logs.contains("runtime schema backup timings")
+                && !noop_logs.contains("finished runtime database migration"),
+            "no-migration path must not run backup or migrations:\n{noop_logs}"
+        );
+        assert!(
+            find_line(
+                &noop_logs,
+                "storage_prepare.default_agent_prepare",
+                "started"
+            )
+            .is_none(),
+            "{noop_logs}"
+        );
+
+        // 3. Seed a default agent identity, then run storage_prepare and host_init under one startup_id.
+        {
+            let db = RuntimeDb::open_and_migrate(
+                config.runtime_db_path(),
+                config.runtime_db_lock_path(),
+            )?;
+            let identity = AgentIdentityRecord::new(
+                &config.default_agent_id,
+                AgentKind::Named,
+                AgentVisibility::Public,
+                AgentOwnership::SelfOwned,
+                AgentProfilePreset::PublicNamed,
+                None,
+                None,
+            );
+            db.agent_identities()
+                .create_with_relations(&identity, &Default::default())?;
+        }
+
+        let shared_clock = ManualStartupClock::new();
+        let shared_listener_clock = shared_clock.clone();
+        let shared_startup = StartupObservation::with_id("startup-shared-boot".into())
+            .with_clock(shared_clock)
+            .with_phase_listener(Arc::new(move |phase, state| {
+                if state == "started" {
+                    let delta = match phase {
+                        "storage_prepare.default_agent_prepare" => 13,
+                        "host_init" => 2,
+                        "host_init.db_open_lock" => 6,
+                        "host_init.schema_migrate" => 1,
+                        "host_init.legacy_dispatch_backfill" => 2,
+                        "host_init.metadata_compat" => 3,
+                        "host_init.observer_verify" => 4,
+                        "host_init.protection_init" => 5,
+                        _ => 0,
+                    };
+                    shared_listener_clock.advance_ms(delta);
+                }
+            }));
+        let (prep_res, prep_logs) = capture_tracing(|| {
+            prepare_runtime_before_server_observed_with_maintenance_lease(
+                &config,
+                &shared_startup,
+                &lease,
+            )
+        });
+        prep_res?;
+        let default_prep = find_line(
+            &prep_logs,
+            "storage_prepare.default_agent_prepare",
+            "finished",
+        )
+        .expect("default_agent_prepare executed");
+        assert!(
+            default_prep.contains("startup_id=startup-shared-boot")
+                && default_prep.contains("outcome=\"ok\"")
+                && default_prep.contains("elapsed_ms=13"),
+            "{default_prep}"
+        );
+        assert!(
+            !prep_logs
+                .lines()
+                .any(|line| { line.contains("holon::startup") && line.contains("agent_id=") }),
+            "storage_prepare startup logs must not emit agent_id:\n{prep_logs}"
+        );
+
+        drop(lease);
+        let (host_res, host_logs) = capture_tracing(|| {
+            RuntimeHost::new_with_provider_for_daemon_startup(
+                config.clone(),
+                Arc::new(StubProvider::new("unused")),
+                &shared_startup,
+            )
+        });
+        let (_host, host_summary) = host_res?;
+        assert_eq!(host_summary.elapsed_ms, 23);
+        assert_eq!(host_summary.attributed_ms, 21);
+        for phase in [
+            "host_init.db_open_lock",
+            "host_init.schema_migrate",
+            "host_init.legacy_dispatch_backfill",
+            "host_init.metadata_compat",
+            "host_init.observer_verify",
+            "host_init.protection_init",
+        ] {
+            let line = find_line(&host_logs, phase, "finished")
+                .unwrap_or_else(|| panic!("missing {phase}:\n{host_logs}"));
+            assert!(
+                line.contains("startup_id=startup-shared-boot") && line.contains("outcome=\"ok\""),
+                "{line}"
+            );
+        }
+        assert!(
+            !host_logs.contains("default_agent_prepare") && !host_logs.contains("storage_prepare."),
+            "host_init must use host_init.* phases only:\n{host_logs}"
+        );
+        assert!(
+            !host_logs
+                .lines()
+                .any(|line| { line.contains("holon::startup") && line.contains("agent_id=") }),
+            "host_init startup logs must not emit agent_id:\n{host_logs}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn storage_prepare_migration_needed_reuses_backup_and_migration_timings_without_double_counting(
+    ) -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let config = test_config(&home)?;
+        // Seed a current DB, then rewind the latest idempotent migration (v138) so
+        // reopening triggers a real cross-version backup + migration.
+        {
+            let db = RuntimeDb::open_and_migrate(
+                config.runtime_db_path(),
+                config.runtime_db_lock_path(),
+            )?;
+            db.connection()?
+                .execute("DELETE FROM schema_migrations WHERE version = 138", [])?;
+        }
+
+        let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
+        let clock = ManualStartupClock::new();
+        let listener_clock = clock.clone();
+        let startup = StartupObservation::with_id("startup-upgrade".into())
+            .with_clock(clock)
+            .with_phase_listener(Arc::new(move |phase, state| {
+                if state == "started" {
+                    let delta = match phase {
+                        "storage_prepare" => 3,
+                        "storage_prepare.db_open_lock" => 4,
+                        "storage_prepare.schema_migrate" => 30,
+                        "storage_prepare.legacy_dispatch_backfill" => 2,
+                        "storage_prepare.metadata_compat" => 5,
+                        "storage_prepare.observer_verify" => 6,
+                        "storage_prepare.protection_init" => 1,
+                        _ => 0,
+                    };
+                    listener_clock.advance_ms(delta);
+                }
+            }));
+
+        let (res, logs) = capture_tracing(|| {
+            prepare_runtime_before_server_observed_with_maintenance_lease(&config, &startup, &lease)
+        });
+        res?;
+
+        assert!(
+            logs.contains("runtime schema backup timings"),
+            "cross-version upgrade must emit existing backup timing log:\n{logs}"
+        );
+        assert!(
+            logs.contains("finished runtime database migration")
+                && logs.contains("migration_version=138"),
+            "cross-version upgrade must emit existing migration timing log:\n{logs}"
+        );
+        let schema_counters = find_line(&logs, "storage_prepare.schema_migrate", "counters")
+            .expect("schema_migrate counters");
+        assert!(
+            schema_counters.contains("elapsed_ms=30")
+                && schema_counters.contains("candidates=1")
+                && schema_counters.contains("skipped=0")
+                && schema_counters.contains("failed=0"),
+            "{schema_counters}"
+        );
+        // Parent attributes the 6 child steps exactly once (4+30+2+5+6+1 = 48); backup and
+        // migration timings are not double-counted.
+        let parent_counters =
+            find_line(&logs, "storage_prepare", "counters").expect("storage_prepare counters");
+        assert!(
+            parent_counters.contains("elapsed_ms=51")
+                && parent_counters.contains("attributed_ms=48")
+                && parent_counters.contains("unattributed_ms=3"),
+            "{parent_counters}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn storage_prepare_injected_failures_locate_failing_step_and_skip_subsequent_steps(
+    ) -> Result<()> {
+        // Case 1: migration failure (schema_migrations name mismatch on v138).
+        {
+            let home = tempfile::tempdir()?;
+            let config = test_config(&home)?;
+            {
+                let db = RuntimeDb::open_and_migrate(
+                    config.runtime_db_path(),
+                    config.runtime_db_lock_path(),
+                )?;
+                db.connection()?.execute(
+                    "UPDATE schema_migrations SET name = 'corrupted_migration_name' WHERE version = 138",
+                    [],
+                )?;
+            }
+            let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
+            let startup = StartupObservation::with_id("startup-fail-migrate".into())
+                .with_clock(ManualStartupClock::new());
+            let (res, logs) = capture_tracing(|| {
+                prepare_runtime_before_server_observed_with_maintenance_lease(
+                    &config, &startup, &lease,
+                )
+            });
+            assert!(res.is_err(), "corrupted migration name must fail");
+
+            let open_finished = find_line(&logs, "storage_prepare.db_open_lock", "finished")
+                .expect("db_open_lock finished");
+            assert!(open_finished.contains("outcome=\"ok\""), "{open_finished}");
+
+            let schema_finished = find_line(&logs, "storage_prepare.schema_migrate", "finished")
+                .expect("schema_migrate finished");
+            assert!(
+                schema_finished.contains("outcome=\"error\"")
+                    && schema_finished.contains("error_class=\"storage_prepare.schema_migrate\""),
+                "{schema_finished}"
+            );
+            let schema_counters = find_line(&logs, "storage_prepare.schema_migrate", "counters")
+                .expect("schema_migrate counters");
+            assert!(schema_counters.contains("failed=1"), "{schema_counters}");
+
+            for skipped_phase in [
+                "storage_prepare.legacy_dispatch_backfill",
+                "storage_prepare.metadata_compat",
+                "storage_prepare.observer_verify",
+                "storage_prepare.protection_init",
+                "storage_prepare.default_agent_prepare",
+            ] {
+                assert!(
+                    find_line(&logs, skipped_phase, "started").is_none(),
+                    "{skipped_phase} must remain unexecuted after schema_migrate failure:\n{logs}"
+                );
+            }
+            let parent_finished =
+                find_line(&logs, "storage_prepare", "finished").expect("storage_prepare finished");
+            assert!(
+                parent_finished.contains("outcome=\"error\""),
+                "{parent_finished}"
+            );
+        }
+
+        // Case 2: observer_verify failure (invalid visibility_policy_generation metadata).
+        {
+            let home = tempfile::tempdir()?;
+            let config = test_config(&home)?;
+            {
+                let db = RuntimeDb::open_and_migrate(
+                    config.runtime_db_path(),
+                    config.runtime_db_lock_path(),
+                )?;
+                db.connection()?.execute(
+                    "UPDATE runtime_metadata SET value = 'not-a-u64' WHERE key = 'visibility_policy_generation'",
+                    [],
+                )?;
+            }
+            let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
+            let startup = StartupObservation::with_id("startup-fail-observer".into())
+                .with_clock(ManualStartupClock::new());
+            let (res, logs) = capture_tracing(|| {
+                prepare_runtime_before_server_observed_with_maintenance_lease(
+                    &config, &startup, &lease,
+                )
+            });
+            assert!(
+                res.is_err(),
+                "corrupted policy generation must fail observer_verify"
+            );
+
+            for ok_phase in [
+                "storage_prepare.db_open_lock",
+                "storage_prepare.schema_migrate",
+                "storage_prepare.legacy_dispatch_backfill",
+                "storage_prepare.metadata_compat",
+            ] {
+                let line = find_line(&logs, ok_phase, "finished")
+                    .unwrap_or_else(|| panic!("missing {ok_phase}:\n{logs}"));
+                assert!(line.contains("outcome=\"ok\""), "{line}");
+            }
+            let observer_finished = find_line(&logs, "storage_prepare.observer_verify", "finished")
+                .expect("observer_verify finished");
+            assert!(
+                observer_finished.contains("outcome=\"error\"")
+                    && observer_finished
+                        .contains("error_class=\"storage_prepare.observer_verify\""),
+                "{observer_finished}"
+            );
+            for skipped_phase in [
+                "storage_prepare.protection_init",
+                "storage_prepare.default_agent_prepare",
+            ] {
+                assert!(
+                    find_line(&logs, skipped_phase, "started").is_none(),
+                    "{skipped_phase} must remain unexecuted after observer_verify failure:\n{logs}"
+                );
+            }
+            let parent_counters =
+                find_line(&logs, "storage_prepare", "counters").expect("storage_prepare counters");
+            assert!(parent_counters.contains("failed=1"), "{parent_counters}");
+        }
+        Ok(())
     }
 }

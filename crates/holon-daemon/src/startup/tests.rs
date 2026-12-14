@@ -284,3 +284,285 @@ fn dropped_child_reports_incomplete_and_folds_into_scope() {
         .expect("scope counters line");
     assert!(scope_line.contains("skipped=4"), "{scope_line}");
 }
+
+#[test]
+fn controlled_clock_tracks_nested_scopes_aggregated_stages_and_unattributed_time() {
+    let clock = ManualStartupClock::new();
+    let obs = StartupObservation::with_id("startup-clock".to_string()).with_clock(clock.clone());
+    let mut summary = StartupPhaseSummary::default();
+    let output = capture_logs(|| {
+        let durable = obs.scope("durable_reconcile");
+        clock.advance_ms(3); // unattributed preamble
+
+        let recovery = durable.child("startup_recovery_tx");
+        clock.advance_ms(7);
+        recovery
+            .counters()
+            .record_write_transaction(recovery.elapsed_ms());
+        recovery.counters().add_batches(4);
+        recovery.counters().add_queue_entries_changed(4);
+        recovery.finish(&Ok::<(), anyhow::Error>(()));
+
+        clock.advance_ms(2); // unattributed gap
+
+        let settlement = durable.child_scope("startup_checkpoint_settlement");
+        clock.advance_ms(1); // unattributed inside settlement
+
+        let discovery = settlement.child_counted("startup_checkpoint_discovery");
+        clock.advance_ms(4);
+        discovery.counters().unwrap().add_candidates(3);
+        discovery.counters().unwrap().add_rows_scanned(5);
+        discovery.finish(&Ok::<(), anyhow::Error>(()));
+
+        let mut select_stage = AggregatedStartupStage::new("startup_checkpoint_select");
+        let mut finish_stage = AggregatedStartupStage::new("startup_checkpoint_finish");
+
+        // Item 1: select 2ms, finish 11ms
+        let t = settlement.observation().now();
+        clock.advance_ms(2);
+        select_stage.record_attempt(settlement.observation().elapsed_us(t), true);
+        let t = settlement.observation().now();
+        clock.advance_ms(11);
+        let d = settlement.observation().elapsed_us(t);
+        finish_stage.record_attempt(d, true);
+        finish_stage.counters().add_settled(1);
+        finish_stage.counters().add_checkpoints(1);
+        finish_stage.counters().add_batches(1);
+        finish_stage.counters().record_write_transaction(d / 1000);
+
+        // Item 2: select 8ms -> skipped
+        let t = settlement.observation().now();
+        clock.advance_ms(8);
+        select_stage.record_attempt(settlement.observation().elapsed_us(t), true);
+        select_stage.counters().add_skipped(1);
+
+        // Unattributed loop overhead inside settlement
+        clock.advance_ms(2);
+
+        // Item 3: select 5ms, finish 4ms
+        let t = settlement.observation().now();
+        clock.advance_ms(5);
+        select_stage.record_attempt(settlement.observation().elapsed_us(t), true);
+        let t = settlement.observation().now();
+        clock.advance_ms(4);
+        let d = settlement.observation().elapsed_us(t);
+        finish_stage.record_attempt(d, true);
+        finish_stage.counters().add_settled(1);
+        finish_stage.counters().add_checkpoints(1);
+        finish_stage.counters().add_batches(1);
+        finish_stage.counters().record_write_transaction(d / 1000);
+
+        select_stage.flush_into(&settlement);
+        finish_stage.flush_into(&settlement);
+
+        let final_read = settlement.child_counted("startup_checkpoint_final_read");
+        clock.advance_ms(6);
+        final_read.counters().unwrap().add_rows_scanned(5);
+        final_read.finish(&Ok::<(), anyhow::Error>(()));
+
+        let settlement_summary = settlement.finish_with_summary(&Ok::<(), anyhow::Error>(()));
+        assert_eq!(settlement_summary.elapsed_ms, 43);
+        assert_eq!(settlement_summary.attributed_ms, 40);
+        assert_eq!(settlement_summary.counters.candidates, 3);
+        assert_eq!(settlement_summary.counters.skipped, 1);
+        assert_eq!(settlement_summary.counters.settled, 2);
+        assert_eq!(settlement_summary.counters.checkpoints, 2);
+        assert_eq!(settlement_summary.counters.queue_entries_changed, 0);
+        assert_eq!(settlement_summary.counters.max_item_ms, Some(11));
+
+        clock.advance_ms(4); // unattributed epilogue
+        summary = durable.finish_with_summary(&Ok::<(), anyhow::Error>(()));
+    });
+
+    // Grandparent attributes only direct children (7 + 43 = 50), no double-counting.
+    assert_eq!(summary.elapsed_ms, 59);
+    assert_eq!(summary.attributed_ms, 50);
+    assert_eq!(summary.counters.checkpoints, 2);
+    assert_eq!(summary.counters.queue_entries_changed, 4);
+    assert_eq!(summary.counters.settled, 2);
+    assert_eq!(summary.counters.skipped, 1);
+    assert_eq!(summary.counters.failed, 0);
+    assert_eq!(summary.counters.candidates, 3);
+    assert_eq!(summary.counters.batches, 6);
+    assert_eq!(summary.counters.write_tx_count, 3);
+    assert_eq!(summary.counters.max_write_tx_ms, 11);
+    assert_eq!(summary.counters.max_item_ms, Some(11));
+
+    // Verify per-stage log lines exist once (aggregated, never per-item) and omit agent_id.
+    assert!(!output.contains("agent_id="), "{output}");
+    let select_counters = output
+        .lines()
+        .filter(|line| {
+            line.contains("phase=\"startup_checkpoint_select\"")
+                && line.contains("state=\"counters\"")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(select_counters.len(), 1, "{output}");
+    assert!(select_counters[0].contains("elapsed_ms=15"), "{output}");
+    assert!(select_counters[0].contains("max_item_ms=8"), "{output}");
+    assert!(select_counters[0].contains("skipped=1"), "{output}");
+
+    let finish_counters = output
+        .lines()
+        .filter(|line| {
+            line.contains("phase=\"startup_checkpoint_finish\"")
+                && line.contains("state=\"counters\"")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(finish_counters.len(), 1, "{output}");
+    assert!(finish_counters[0].contains("elapsed_ms=15"), "{output}");
+    assert!(finish_counters[0].contains("max_item_ms=11"), "{output}");
+    assert!(finish_counters[0].contains("settled=2"), "{output}");
+    assert!(finish_counters[0].contains("checkpoints=2"), "{output}");
+
+    let durable_counters = output
+        .lines()
+        .find(|line| {
+            line.contains("phase=\"durable_reconcile\"") && line.contains("state=\"counters\"")
+        })
+        .expect("durable_reconcile counters");
+    assert!(
+        durable_counters.contains("elapsed_ms=59")
+            && durable_counters.contains("attributed_ms=50")
+            && durable_counters.contains("unattributed_ms=9")
+            && durable_counters.contains("checkpoints=2")
+            && durable_counters.contains("queue_entries_changed=4"),
+        "{durable_counters}"
+    );
+}
+
+#[test]
+fn zero_ms_executed_stage_is_distinct_from_unexecuted_stage() {
+    let clock = ManualStartupClock::new();
+    let obs = StartupObservation::with_id("startup-zero".to_string()).with_clock(clock);
+
+    let unexecuted_output = capture_logs(|| {
+        let scope = obs.scope("startup_checkpoint_settlement");
+        let discovery = scope.child_counted("startup_checkpoint_discovery");
+        discovery.finish(&Ok::<(), anyhow::Error>(()));
+        AggregatedStartupStage::new("startup_checkpoint_select").flush_into(&scope);
+        AggregatedStartupStage::new("startup_checkpoint_finish").flush_into(&scope);
+        let summary = scope.finish_with_summary(&Ok::<(), anyhow::Error>(()));
+        assert_eq!(summary.elapsed_ms, 0);
+        assert_eq!(summary.counters.max_item_ms, None);
+    });
+    assert!(
+        unexecuted_output.contains("phase=\"startup_checkpoint_discovery\"")
+            && unexecuted_output.contains("elapsed_ms=0"),
+        "{unexecuted_output}"
+    );
+    assert!(
+        !unexecuted_output.contains("phase=\"startup_checkpoint_select\""),
+        "{unexecuted_output}"
+    );
+    assert!(
+        !unexecuted_output.contains("phase=\"startup_checkpoint_finish\""),
+        "{unexecuted_output}"
+    );
+    assert!(
+        !unexecuted_output.contains("max_item_ms="),
+        "{unexecuted_output}"
+    );
+
+    let zero_ms_output = capture_logs(|| {
+        let scope = obs.scope("startup_checkpoint_settlement");
+        let mut select_stage = AggregatedStartupStage::new("startup_checkpoint_select");
+        select_stage.record_attempt(0, true);
+        select_stage.flush_into(&scope);
+        let mut finish_stage = AggregatedStartupStage::new("startup_checkpoint_finish");
+        finish_stage.record_attempt(0, true);
+        finish_stage.counters().add_settled(1);
+        finish_stage.counters().add_checkpoints(1);
+        finish_stage.flush_into(&scope);
+        let summary = scope.finish_with_summary(&Ok::<(), anyhow::Error>(()));
+        assert_eq!(summary.elapsed_ms, 0);
+        assert_eq!(summary.counters.max_item_ms, Some(0));
+        assert_eq!(summary.counters.settled, 1);
+        assert_eq!(summary.counters.checkpoints, 1);
+    });
+    assert!(
+        zero_ms_output.contains("phase=\"startup_checkpoint_select\"")
+            && zero_ms_output.contains("phase=\"startup_checkpoint_finish\"")
+            && zero_ms_output.contains("max_item_ms=0"),
+        "{zero_ms_output}"
+    );
+}
+
+#[test]
+fn aggregated_stage_failure_marks_error_without_counting_failed_item_as_settled() {
+    let clock = ManualStartupClock::new();
+    let obs = StartupObservation::with_id("startup-fail".to_string()).with_clock(clock.clone());
+    let mut summary = StartupPhaseSummary::default();
+    let output = capture_logs(|| {
+        let scope = obs.scope("startup_checkpoint_settlement");
+        let mut finish_stage = AggregatedStartupStage::new("startup_checkpoint_finish");
+        // Item 1 succeeds in 3ms
+        finish_stage.record_attempt(3_000, true);
+        finish_stage.counters().add_settled(1);
+        finish_stage.counters().add_checkpoints(1);
+        // Item 2 fails in 9ms; must not increment settled or checkpoints
+        finish_stage.record_attempt(9_000, false);
+        clock.advance_ms(12);
+        finish_stage.flush_into(&scope);
+        let err: Result<()> = Err(anyhow::anyhow!("secret=do-not-log"));
+        summary = scope.finish_with_summary(&err);
+    });
+
+    assert_eq!(summary.counters.settled, 1);
+    assert_eq!(summary.counters.checkpoints, 1);
+    assert_eq!(summary.counters.failed, 1);
+    assert_eq!(summary.counters.max_item_ms, Some(9));
+    assert!(!output.contains("secret=do-not-log"), "{output}");
+    let finish_line = output
+        .lines()
+        .find(|line| {
+            line.contains("phase=\"startup_checkpoint_finish\"")
+                && line.contains("state=\"finished\"")
+        })
+        .expect("finish finished line");
+    assert!(
+        finish_line.contains("outcome=\"error\"")
+            && finish_line.contains("error_class=\"startup_checkpoint_finish\"")
+            && finish_line.contains("elapsed_ms=12"),
+        "{finish_line}"
+    );
+    let scope_line = output
+        .lines()
+        .find(|line| {
+            line.contains("phase=\"startup_checkpoint_settlement\"")
+                && line.contains("state=\"finished\"")
+        })
+        .expect("scope finished line");
+    assert!(scope_line.contains("outcome=\"error\""), "{scope_line}");
+}
+
+#[test]
+fn dropped_child_scope_reports_incomplete_and_folds_into_parent() {
+    let clock = ManualStartupClock::new();
+    let obs = StartupObservation::with_id("startup-drop".to_string()).with_clock(clock.clone());
+    let mut parent_summary = StartupPhaseSummary::default();
+    let output = capture_logs(|| {
+        let parent = obs.scope("durable_reconcile");
+        {
+            let child_scope = parent.child_scope("startup_checkpoint_settlement");
+            clock.advance_ms(5);
+            child_scope.counters().unwrap().add_failed(1);
+        }
+        clock.advance_ms(2);
+        parent_summary = parent.finish_with_summary(&Ok::<(), anyhow::Error>(()));
+    });
+    assert_eq!(parent_summary.elapsed_ms, 7);
+    assert_eq!(parent_summary.attributed_ms, 5);
+    assert_eq!(parent_summary.counters.failed, 1);
+    let child_finished = output
+        .lines()
+        .find(|line| {
+            line.contains("phase=\"startup_checkpoint_settlement\"")
+                && line.contains("state=\"finished\"")
+        })
+        .expect("child_scope finished");
+    assert!(
+        child_finished.contains("outcome=\"incomplete\""),
+        "{child_finished}"
+    );
+}
