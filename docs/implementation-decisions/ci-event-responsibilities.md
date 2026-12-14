@@ -21,7 +21,13 @@ from platform results.
 | Web | `make web` (including API, App and Conversation SDK builds) | `make web-ci` |
 | Conversation SDK | `npm ci && npm run build` | `make conversation-sdk-ci` |
 | Android | Existing APK/AAB tasks, without unit tests | Existing tooling/unit/screenshot/lint and packaging gates |
-| Docker | Existing image build | Image build, smoke and E2E validation |
+| Docker | Publish for image inputs | Image build, smoke and E2E validation |
+
+On main, skip Docker only when the entire push is known to affect tests,
+CI orchestration or Markdown documentation. These commits have no new
+`main-<sha>` tag and leave `latest` unchanged. Keep shared fixtures, manifests,
+mixed production changes and unavailable diffs on the existing build path.
+Each push still has a CI result for Beta Train. PR Docker validation is unchanged.
 
 The main-push check catches compilation failures but cannot establish logical
 correctness. The daily all-target build still links tests and benchmarks.

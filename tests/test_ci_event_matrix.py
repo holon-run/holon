@@ -98,6 +98,15 @@ class CiEventMatrixTests(unittest.TestCase):
         )
         self.assertEqual(selected("push"), {"changes"})
 
+    def test_main_image_skip_preserves_other_checks(self):
+        self.assertIn("skip_main_image: ${{ steps.image.outputs.skip }}", JOBS["changes"])
+        step = steps("changes")["Check main image inputs"]
+        self.assertEqual(field(step, "if", 8), "github.event_name == 'push'")
+        self.assertIn('main-image "$PUSH_BASE"', step)
+        for scope in ({"web"}, {"rust", "root_rust"}, {"docker", "rust", "root_rust"}):
+            self.assertEqual(selected("push", scope | {"skip_main_image"}),
+                             selected("push", scope) - {"docker"})
+
     def test_pr_and_full_sweep_coverage(self):
         rust = {
             "changes", "conversation-sdk", "rust-lint", "rust-build",

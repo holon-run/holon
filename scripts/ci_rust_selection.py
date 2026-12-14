@@ -136,6 +136,32 @@ def changed_paths(base):
     return [os.fsdecode(path) for path in output.split(b"\0") if path]
 
 
+def outside_image(path):
+    # Keep fixtures and unknown paths. Docker copies shared wire fixtures directly.
+    if path.parts[0] == "tests":
+        return path.suffix in {".rs", ".py"} and path.parts[1:2] != ("fixtures",)
+    if path.parts[0] == "crates" and len(path.parts) >= 3:
+        return path.suffix == ".rs" and test_only(PurePosixPath(*path.parts[2:]))
+    if path.parts[:3] == ("web-gui", "app", "src"):
+        return path.name.endswith((".test.ts", ".test.tsx"))
+    return (
+        path.parts[:3] == ("web-gui", "app", "e2e")
+        or path.parts[:2] == (".github", "workflows")
+        or (path.parts[0] == "docs" and path.suffix == ".md")
+        or str(path) in {"scripts/ci_rust_selection.py", "scripts/ci_test_shards.py",
+                         "scripts/ci_timing.py"}
+    )
+
+
+def skip_main_image(base):
+    try:
+        paths = changed_paths(base)
+    except (subprocess.SubprocessError, ValueError, OSError):
+        print("::warning::Cannot compare push tree, keeping image build")
+        return False
+    return bool(paths) and all(outside_image(PurePosixPath(path)) for path in paths)
+
+
 def cli_source(path):
     return path in (PurePosixPath("src/cli.rs"), PurePosixPath("src/tail.rs")) or (
         path.parts[:2] in (("src", "cli"), ("src", "tail")) and path.suffix == ".rs"
@@ -491,6 +517,7 @@ def main():
     subcommands = parser.add_subparsers(dest="action", required=True)
     subcommands.add_parser("scheduled")
     subcommands.add_parser("check-diagnostics")
+    subcommands.add_parser("main-image").add_argument("base")
     plan_parser = subcommands.add_parser("plan")
     plan_parser.add_argument("base")
     run_parser = subcommands.add_parser("run")
@@ -501,6 +528,8 @@ def main():
         check_diagnostics(sys.stdin)
     elif args.action == "scheduled":
         scheduled()
+    elif args.action == "main-image":
+        print(f"skip={json.dumps(skip_main_image(args.base))}")
     elif args.action == "plan":
         plan(args.base)
     elif args.action == "run":
