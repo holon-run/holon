@@ -149,6 +149,7 @@ jobs:
       full_sweep: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '40 2 * * *' }}
       rust_sweep: ${{ steps.cadence.outputs.rust_sweep }}
       docker: ${{ steps.filter.outputs.docker }}
+      skip_main_image: ${{ steps.image.outputs.skip }}
       rust: ${{ steps.filter.outputs.rust }}
       strict_targets: ${{ steps.rust-selection.outputs.strict_targets }}
       check_onnx: ${{ steps.rust-selection.outputs.check_onnx }}
@@ -336,6 +337,13 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'build.rs'
+
+      - name: Check main image inputs
+        id: image
+        if: github.event_name == 'push'
+        env:
+          PUSH_BASE: ${{ github.event.before }}
+        run: python3 scripts/ci_rust_selection.py main-image "$PUSH_BASE"
 
       - name: Select Rust test packages
         id: rust-selection
@@ -855,7 +863,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     needs: changes
-    if: needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.docker == 'true' || (github.event_name == 'push' && (needs.changes.outputs.root_rust == 'true' || (needs.changes.outputs.web == 'true' && needs.changes.outputs.crate_tests_only != 'true')))
+    if: needs.changes.outputs.full_sweep == 'true' || (needs.changes.outputs.skip_main_image != 'true' && (needs.changes.outputs.docker == 'true' || (github.event_name == 'push' && (needs.changes.outputs.root_rust == 'true' || (needs.changes.outputs.web == 'true' && needs.changes.outputs.crate_tests_only != 'true')))))
     permissions:
       contents: read
       packages: write

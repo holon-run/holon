@@ -14,6 +14,58 @@ from unittest.mock import patch
 from scripts import ci_rust_selection as selection
 
 
+class MainImageTests(unittest.TestCase):
+    def test_skip_only_when_every_change_is_outside_image(self):
+        paths = [
+            ".github/workflows/ci.yml", "docs/testing/core-test-tiers.md",
+            "scripts/ci_rust_selection.py", "tests/test_ci_event_matrix.py",
+            "tests/support/start.rs", "crates/holon-runtime/src/runtime/tests/acp.rs",
+            "web-gui/app/e2e/sidebar.spec.ts", "web-gui/app/src/sidebar.test.tsx",
+        ]
+        with patch.object(selection, "changed_paths", return_value=paths):
+            self.assertTrue(selection.skip_main_image("base"))
+        for path in (
+            "tests/fixtures/client-wire/task-result-inputs.json",
+            "tests/fixtures/agent-status-display.json", "Cargo.lock", "Dockerfile",
+            "web-gui/app/src/sidebar.tsx", "crates/holon-config/src/schema/acp.rs",
+            "crates/holon-runtime/src/test_support.rs", "unknown",
+        ):
+            with self.subTest(path=path), patch.object(
+                selection, "changed_paths", return_value=paths + [path]
+            ):
+                self.assertFalse(selection.skip_main_image("base"))
+
+    def test_main_image_cli_appends_only_the_decision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "outputs"
+            output.write_text("existing=true\n")
+            env = dict(os.environ, GIT_DIR=str(root / ".git"), GIT_WORK_TREE=directory,
+                       GITHUB_OUTPUT=str(output))
+
+            def git(*args):
+                run(["git", "-c", "user.name=CI", "-c", "user.email=ci@example.org",
+                     "-c", "commit.gpgsign=false", *args], cwd=root, env=env,
+                    capture_output=True, check=True)
+
+            git("init")
+            git("commit", "--allow-empty", "-m", "base")
+            (root / "scripts").mkdir()
+            (root / "scripts/ci_rust_selection.py").touch()
+            git("add", "scripts")
+            git("commit", "-m", "CI update")
+            for base in ("HEAD^", "0" * 40):
+                result = run([sys.executable, selection.__file__, "main-image", base],
+                             env=env, capture_output=True, text=True, check=True)
+            self.assertIn("::warning::", result.stdout)
+            self.assertEqual(output.read_text(), "existing=true\nskip=true\nskip=false\n")
+
+    def test_uncertain_push_keeps_image(self):
+        self.assertFalse(selection.skip_main_image("0" * 40))
+        with patch.object(selection, "changed_paths", return_value=[]):
+            self.assertFalse(selection.skip_main_image("base"))
+
+
 class RustSelectionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
