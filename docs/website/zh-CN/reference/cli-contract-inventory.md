@@ -90,7 +90,7 @@ Provider 写入沿用 `config set` 的 daemon 探测规则。显式设置 `HOLON
 Provider 写入针对应答 daemon 的配置文件，不要求该路径与 CLI 一致。
 `config providers list` 仍读取 CLI 的本地文件。
 
-`providers set/remove/headers` 与 `credentials set/remove` 在本地守护进程可达时通过 API 写入，stdout 回报 `applied_via: "daemon_api"` 和 `reload_generation`。重载异步执行；移除未持久化的 provider 时返回 `not_configured`，不会安排新重载。守护进程不可达时离线写入，回报 `applied_via: "offline_store"`，不含 `reload_generation`；API 拒绝时不会回退。凭据 API 写入仅使用 Unix socket 或 loopback IP，并要求守护进程使用相同的配置路径。
+`providers set/remove/headers` 在本地守护进程可达时通过 API 写入，stdout 回报 `applied_via: "daemon_api"` 和 `reload_generation`。重载异步执行；移除未持久化的 provider 时返回 `not_configured`，不会安排新重载。守护进程不可达时离线写入，回报 `applied_via: "offline_store"`，不含 `reload_generation`；API 拒绝时不会回退。
 
 | 命令 | 参数 | 选项 | 输出 | 初始稳定性 | 备注 |
 |---|---|---|---|---:|---|
@@ -103,15 +103,16 @@ Provider 写入针对应答 daemon 的配置文件，不要求该路径与 CLI �
 
 ### 凭据配置
 
-使用 daemon 时，`credentials set/remove` 要求 daemon 与 CLI 的配置文件路径一致。
-CLI 只通过 Unix socket 或回环 HTTP 发送凭据材料。
-`credentials import` 仍写入离线存储，不安排热加载。
+`credentials set/import/list/remove` 默认要求可达的本地 daemon、有效的控制权限、Unix socket 或回环 IP 字面量，以及相同的 home 与配置路径。`list` 仅返回脱敏元数据。`import` 与 `set` 共用 PUT；在线写操作等待重载，成功时 JSON 含 `applied_via: "daemon_api"` 和 `reload_generation`。重载失败不等于提交失败，任何错误都不会触发离线回退。
+
+停止 daemon 后可用 `holon config credentials --offline <操作>` 独占维护锁。离线写入返回 `applied_via: "offline_store"`，不安排重载，也不含 `reload_generation`。OAuth 仅限本地操作员，不接受 `--offline`。
 
 | 命令 | 参数 | 选项 | 输出 | 初始稳定性 | 备注 |
 |---|---|---|---|---:|---|
-| `holon config credentials set` | `<PROFILE>` | 必填 `--kind <KIND>`；`--stdin` 或 `--material <MATERIAL>` 二选一 | JSON `{ "applied_via": ..., "credential": { "profile": ..., "kind": ..., "configured": true } }` | `stable` JSON | 由 `tests/cli_json_contract.rs` 锁定；`--stdin` 提示写到 stderr；raw `--material` 有意不推荐用于机密。 |
-| `holon config credentials list` | none | none | 带 `profile`、`kind` 和 `configured` 的 JSON 凭据 profile 列表；绝不包含凭据材料 | `stable` JSON | 由 `tests/cli_json_contract.rs` 锁定；绝不能暴露凭据材料。 |
-| `holon config credentials remove` | `<PROFILE>` | none | JSON `{ "applied_via": ..., "credential": { "profile": ..., "kind": ..., "configured": false } }` | `stable` JSON | 由 `tests/cli_json_contract.rs` 锁定；不存在的 profile 返回 `kind: "unknown"` 和 `configured: false`。 |
+| `holon config credentials set` | `<PROFILE>` | `--offline`；必填 `--kind <KIND>`；`--stdin`、`--material` 或结构化字段（如 `--fields-json-stdin`） | JSON `{ "applied_via": ..., "credential": { "profile": ..., "kind": ..., "configured": true } }` | `stable` JSON | 由 `tests/cli_json_contract.rs` 锁定；`--stdin` 提示写到 stderr；raw `--material` 有意不推荐用于机密。 |
+| `holon config credentials import` | `<PROFILE>` | `--offline`; `--from gh`; `--hostname <HOSTNAME>` | 与 `set` 相同，在线成功时含 `reload_generation` | `experimental` | 仅导入 `bearer_token`。 |
+| `holon config credentials list` | none | `--offline` | 带 `profile`、`kind` 和 `configured` 的 JSON 凭据 profile 列表；绝不包含凭据材料 | `stable` JSON | 由 `tests/cli_json_contract.rs` 锁定；绝不能暴露凭据材料。 |
+| `holon config credentials remove` | `<PROFILE>` | `--offline` | JSON `{ "applied_via": ..., "credential": { "profile": ..., "kind": ..., "configured": false } }` | `stable` JSON | 由 `tests/cli_json_contract.rs` 锁定；不存在的 profile 返回 `kind: "unknown"` 和 `configured: false`。 |
 
 ### Agent 交互与检查
 

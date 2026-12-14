@@ -77,7 +77,9 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
    `material`, `username`, or `password`, or
    `holon config credentials import <profile> --from gh` for an explicit
    GitHub CLI token import. Prefer stdin over command-line arguments for
-   secrets. Profiles stay under `$HOLON_HOME`.
+   secrets. Profiles stay under `$HOLON_HOME`. Both commands require a running
+   local daemon by default. For local store maintenance with the daemon stopped,
+   add `--offline`; this does not update a running connector.
 2. Register a trusted plugin with `holon config mcp add <connector_id>
    --stdio <program>` or `--http <url>`. Use `--description <text>` for the
    catalog summary and `--credential <profile>` to bind credentials. For

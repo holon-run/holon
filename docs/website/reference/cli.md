@@ -600,6 +600,17 @@ holon docs models --json         # Structured JSON output (also --output json)
 
 ### Credential setup
 
+`holon config credentials set/import/list/remove` require an authorized local
+daemon for the same home and config path. Use a Unix socket or a loopback IP
+literal such as `127.0.0.1`, not a hostname. Writes wait for runtime reload;
+if a write was committed but not applied, inspect the stored profile and reload
+status before retrying. No error triggers an offline fallback.
+
+For local maintenance, stop the daemon first and use, for example,
+`holon config credentials --offline list`. This mode requires the exclusive
+maintenance lock and never requests a reload. OAuth remains a local
+operator-only workflow and does not accept `--offline`.
+
 ```bash
 holon config credentials set --kind api_key --stdin deepseek
 # Paste key, press Enter, then Ctrl+D
@@ -695,10 +706,9 @@ holon config providers headers set my-proxy --header "X-Custom=value"
 holon config providers headers unset my-proxy --name X-Custom
 ```
 
-When the local daemon is reachable, `holon config providers` and
-`holon config credentials` writes are applied through the daemon configuration
-API and hot-reloaded without restarting the daemon; when no daemon is running,
-they fall back to the offline store.
+`holon config providers` writes use the local daemon configuration API and
+schedule a hot reload when the daemon is reachable. When no daemon is running,
+provider writes fall back to the offline store. Credential commands do not.
 
 ### HTTP server
 
