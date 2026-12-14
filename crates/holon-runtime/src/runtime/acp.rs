@@ -5676,6 +5676,236 @@ mod acp_driver_tests {
         assert!(!envs[4].contains_key("HOLON_EXTERNAL_TRIGGER_URL"));
     }
 
+    #[tokio::test]
+    async fn acp_dispatch_injects_effective_authority_for_self_enqueued_followup_vs_operator_prompt(
+    ) {
+        use crate::runtime::LoopControlOptions;
+        use crate::types::{
+            AdmissionContext, AgentExecutionDriver, AgentExecutionDriverKind, AuthorityClass,
+            MessageBody, MessageDeliverySurface, MessageEnvelope, MessageKind, MessageOrigin,
+            Priority, TOOL_ENQUEUE_SUBSYSTEM,
+        };
+
+        let make_operator_prompt = |text: &str| {
+            MessageEnvelope::new(
+                "default",
+                MessageKind::OperatorPrompt,
+                MessageOrigin::Operator {
+                    actor_id: Some("operator-1".into()),
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Normal,
+                MessageBody::Text {
+                    text: text.to_string(),
+                },
+            )
+            .with_admission(
+                MessageDeliverySurface::HttpControlPrompt,
+                AdmissionContext::ControlAuthenticated,
+            )
+        };
+
+        let make_self_enqueued_followup = |text: &str| {
+            let message = MessageEnvelope::new(
+                "default",
+                MessageKind::InternalFollowup,
+                MessageOrigin::System {
+                    subsystem: TOOL_ENQUEUE_SUBSYSTEM.into(),
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Next,
+                MessageBody::Text {
+                    text: text.to_string(),
+                },
+            )
+            .with_admission(
+                MessageDeliverySurface::RuntimeSystem,
+                AdmissionContext::RuntimeOwned,
+            );
+            assert_eq!(message.authority_class, AuthorityClass::OperatorInstruction);
+            assert_eq!(
+                message.effective_authority_class(),
+                AuthorityClass::RuntimeInstruction
+            );
+            message
+        };
+
+        // 1. Warm transition along the real ACP dispatch path:
+        //    operator prompt -> self-enqueued followup (raw OperatorInstruction) -> operator prompt.
+        let (_home, _workspace, runtime) = acp_continuity_runtime();
+        let peer = install_test_peer(
+            &runtime,
+            TestPeerConfig {
+                supports_resume: true,
+                supports_load: false,
+                resume_missing: false,
+                prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
+            },
+        )
+        .await;
+        runtime
+            .apply_execution_driver(AgentExecutionDriver {
+                kind: AgentExecutionDriverKind::Acp,
+                harness_profile: Some(holon_acp::antigravity::NAME.into()),
+                role: None,
+            })
+            .await
+            .unwrap();
+
+        let operator_msg = make_operator_prompt("normal operator prompt");
+        runtime
+            .process_interactive_message(
+                &operator_msg,
+                LoopControlOptions {
+                    max_tool_rounds: None,
+                },
+            )
+            .await
+            .expect("dispatch operator prompt over ACP");
+
+        assert_eq!(peer.handshakes(), 1);
+        let envs = peer.spawn_envs();
+        assert_eq!(envs.len(), 1);
+        assert_eq!(
+            envs[0]
+                .get("HOLON_CALLER_AUTHORITY_CLASS")
+                .map(String::as_str),
+            Some("operator_instruction")
+        );
+        assert_eq!(
+            envs[0].get("HOLON_AGENT_ID").map(String::as_str),
+            Some("default")
+        );
+        assert_eq!(
+            envs[0].get("HOLON_CALLER_AGENT_ID").map(String::as_str),
+            Some("default")
+        );
+        assert!(!envs[0].contains_key("HOLON_CONTROL_TOKEN"));
+
+        // A self-enqueued followup whose raw authority_class is OperatorInstruction must
+        // inject effective authority (`runtime_instruction`) and rebuild the resident harness
+        // rather than reusing the operator_instruction process.
+        let followup_msg = make_self_enqueued_followup("self-enqueued followup");
+        runtime
+            .process_interactive_message(
+                &followup_msg,
+                LoopControlOptions {
+                    max_tool_rounds: None,
+                },
+            )
+            .await
+            .expect("dispatch self-enqueued followup over ACP");
+
+        // Confirm the persisted queue message kept raw OperatorInstruction so the downgrade
+        // genuinely happened via effective_authority_class() during ACP dispatch.
+        let persisted_followup = runtime
+            .storage()
+            .read_message_by_id(&followup_msg.id)
+            .unwrap()
+            .expect("persisted followup message");
+        assert_eq!(
+            persisted_followup.authority_class,
+            AuthorityClass::OperatorInstruction
+        );
+        assert_eq!(
+            persisted_followup.effective_authority_class(),
+            AuthorityClass::RuntimeInstruction
+        );
+
+        assert_eq!(
+            peer.handshakes(),
+            2,
+            "self-enqueued followup must rebuild the resident harness from operator_instruction to runtime_instruction"
+        );
+        assert_eq!(peer.method_count("session/resume"), 1);
+        let envs = peer.spawn_envs();
+        assert_eq!(envs.len(), 2);
+        assert_eq!(
+            envs[1]
+                .get("HOLON_CALLER_AUTHORITY_CLASS")
+                .map(String::as_str),
+            Some("runtime_instruction")
+        );
+        assert_eq!(
+            envs[1].get("HOLON_AGENT_ID").map(String::as_str),
+            Some("default")
+        );
+        assert_eq!(
+            envs[1].get("HOLON_CALLER_AGENT_ID").map(String::as_str),
+            Some("default")
+        );
+        assert!(!envs[1].contains_key("HOLON_CONTROL_TOKEN"));
+
+        // Subsequent operator prompt rebuilds back to operator_instruction.
+        let operator_msg_2 = make_operator_prompt("second operator prompt");
+        runtime
+            .process_interactive_message(
+                &operator_msg_2,
+                LoopControlOptions {
+                    max_tool_rounds: None,
+                },
+            )
+            .await
+            .expect("dispatch second operator prompt over ACP");
+
+        assert_eq!(peer.handshakes(), 3);
+        assert_eq!(peer.method_count("session/resume"), 2);
+        let envs = peer.spawn_envs();
+        assert_eq!(envs.len(), 3);
+        assert_eq!(
+            envs[2]
+                .get("HOLON_CALLER_AUTHORITY_CLASS")
+                .map(String::as_str),
+            Some("operator_instruction")
+        );
+
+        // 2. Cold start with a self-enqueued followup as the first ACP turn on a fresh
+        //    isolated runtime still injects effective authority (`runtime_instruction`).
+        let (_cold_home, _cold_workspace, cold_runtime) = acp_continuity_runtime();
+        let cold_peer = install_test_peer(
+            &cold_runtime,
+            TestPeerConfig {
+                supports_resume: true,
+                supports_load: false,
+                resume_missing: false,
+                prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
+            },
+        )
+        .await;
+        cold_runtime
+            .apply_execution_driver(AgentExecutionDriver {
+                kind: AgentExecutionDriverKind::Acp,
+                harness_profile: Some(holon_acp::antigravity::NAME.into()),
+                role: None,
+            })
+            .await
+            .unwrap();
+
+        let cold_followup = make_self_enqueued_followup("cold self-enqueued followup");
+        cold_runtime
+            .process_interactive_message(
+                &cold_followup,
+                LoopControlOptions {
+                    max_tool_rounds: None,
+                },
+            )
+            .await
+            .expect("dispatch cold self-enqueued followup over ACP");
+
+        assert_eq!(cold_peer.handshakes(), 1);
+        let cold_envs = cold_peer.spawn_envs();
+        assert_eq!(cold_envs.len(), 1);
+        assert_eq!(
+            cold_envs[0]
+                .get("HOLON_CALLER_AUTHORITY_CLASS")
+                .map(String::as_str),
+            Some("runtime_instruction")
+        );
+    }
+
     #[test]
     fn launch_defaults_disable_telemetry_and_open_the_permission_gate() {
         let dir = tempfile::tempdir().expect("tempdir");
