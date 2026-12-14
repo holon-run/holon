@@ -15,6 +15,9 @@ strip --strip-debug -o "$stage/holon" target/debug/holon
   echo 'FROM scratch AS rust-builder'
   echo 'COPY --chmod=755 holon /tmp/holon'
   sed -n '/^FROM .* AS runtime$/,$p' Dockerfile
+  # Unoptimized Tokio futures need more worker stack during child supervision.
+  echo
+  echo 'ENV RUST_MIN_STACK=16777216'
 } > "$stage/Dockerfile"
 
 docker build --build-arg "OCI_REVISION=$revision" --tag holon:ci-pr "$stage"

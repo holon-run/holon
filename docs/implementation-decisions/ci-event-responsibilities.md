@@ -51,7 +51,10 @@ packages its own binary into the final stage of the production Dockerfile.
 Use the release Linux runner baseline for glibc compatibility. Build Web and
 App SDK assets first and enable `holon-server/embed-assets` so debug builds can
 serve them outside the checkout. The binary must report the clean PR merge
-revision and pass container readiness before artifact upload.
+revision and pass container readiness before artifact upload. Only this
+dev image sets a 16 MiB Rust worker stack. The unoptimized child supervision
+path exhausted the default Tokio worker stack on #5313. Docker-scoped root
+PRs exercise that case on the dev image as well as running release E2E.
 
 Scheduler E2E consumes that image from the same run. Its scheduler, lifecycle
 and task-result tests and revision checks remain mandatory. This uses a dev
