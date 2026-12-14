@@ -735,6 +735,7 @@ class HolonHttpClientTest {
             assertEquals("root", child.rootSupervisorAgentId)
             assertEquals("parent", child.directSupervisorAgentId)
             assertEquals("waiting_for_operator", child.operatorAttentionKind)
+            assertEquals("now", child.operatorAttentionSince)
             assertEquals(8, child.foldedSubagentCount)
             assertEquals("/agents/snapshot", server.takeRequest().path)
 

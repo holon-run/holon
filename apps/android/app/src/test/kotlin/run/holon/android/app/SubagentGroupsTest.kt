@@ -9,7 +9,7 @@ class SubagentGroupsTest {
     private val root = agent("root").copy(foldedSubagentCount = 8, incarnation = 1)
     private fun child(id: String) = agent(id).copy(lifecycleAttachment = "supervision_attached", rootSupervisorAgentId = root.id)
 
-    @Test fun `reply raises a collapsed group and descendants stay one level deep`() {
+    @Test fun `running child raises a collapsed group and replies stay visible without jumping ahead`() {
         val nested = child("nested").copy(directSupervisorAgentId = "worker", operatorAttentionKind = "waiting_for_operator")
         val worker = child("worker").copy(schedulingPosture = "active_turn")
         val state = HolonUiState(agents = listOf(agent("aa"), worker, root, nested))
@@ -21,8 +21,29 @@ class SubagentGroupsTest {
         assertTrue(group.children.isEmpty())
         assertFalse(group.loadPage)
         val open = state.copy(subagents = mapOf(root.id to SubagentWindow(expanded = true))).agentGroups().first()
-        assertEquals(listOf(nested, worker), open.children)
+        assertEquals(listOf(worker, nested), open.children)
         assertTrue(open.loadPage)
+    }
+
+    @Test fun `active children contribute tier and activity independently but folded pages never do`() {
+        val running = child("worker").copy(schedulingPosture = "active_turn")
+        val other = agent("other").copy(schedulingPosture = "active_turn")
+        val reply = child("reply").copy(operatorAttentionKind = "waiting_for_operator")
+        val folded = child("history").copy(runtimeStatus = "booting")
+        val state = HolonUiState(
+            agents = listOf(other, root, running, reply),
+            operatorPreviews = mapOf(
+                "other" to OperatorPreview("other", "2026-09-20T12:00:00Z"),
+                "reply" to OperatorPreview("reply", "2026-09-20T13:00:00Z"),
+                "history" to OperatorPreview("history", "2026-09-20T14:00:00Z"),
+            ),
+        )
+        assertEquals(root, state.agentGroups().first().root)
+        val page = SubagentWindow(expanded = true, page = FoldedSubagentPage(listOf(folded), null))
+        val open = state.copy(subagents = mapOf(root.id to page))
+        assertEquals(listOf(running, reply, folded), open.agentGroups().first().children)
+        assertEquals(other, open.copy(agents = listOf(other, root, running)).agentGroups().first().root)
+        assertEquals(other, open.copy(agents = listOf(other, root, reply)).agentGroups().first().root)
     }
 
     @Test fun `old servers independent agents and orphans never lose rows`() {
