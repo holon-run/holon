@@ -35,6 +35,19 @@ use tokio::{
     time::{Duration, Instant},
 };
 
+/// Reload resolves models from disk, not the in-memory test provider registry.
+pub fn persist_reload_config(config: &mut AppConfig) -> Result<()> {
+    config.stored_config.model.default = Some("openai/gpt-5.4".into());
+    config.stored_config.providers = serde_json::from_value(serde_json::json!({
+        "openai": {
+            "transport": "openai_chat_completions",
+            "base_url": "http://127.0.0.1:9/v1",
+            "auth": {"source": "none", "kind": "none"}
+        }
+    }))?;
+    holon::config::save_persisted_config_at(&config.config_file_path, &config.stored_config)
+}
+
 pub fn init_test_tracing() {
     static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     INIT.get_or_init(|| {

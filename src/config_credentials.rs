@@ -246,7 +246,7 @@ fn key_value_pairs(values: Vec<String>, flag: &str) -> Result<BTreeMap<String, S
 fn build_profile(kind: CredentialKind, mut input: ProfileInput) -> Result<CredentialProfileFile> {
     let mut material = input.material.take().unwrap_or_default();
     super::trim_trailing_newlines(&mut material);
-    normalize_credential_profile_fields(CredentialProfileFile {
+    let profile = normalize_credential_profile_fields(CredentialProfileFile {
         kind,
         material,
         username: input.username,
@@ -254,5 +254,9 @@ fn build_profile(kind: CredentialKind, mut input: ProfileInput) -> Result<Creden
         fields: input.fields,
         headers: input.headers,
         oauth: None,
-    })
+    })?;
+    if !profile.is_configured() {
+        bail!("credential profile must have non-empty material or fields");
+    }
+    Ok(profile)
 }

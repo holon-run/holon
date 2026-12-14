@@ -28,9 +28,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Result<Self> {
-        let config = TestConfigBuilder::new()
+        let mut config = TestConfigBuilder::new()
             .with_control_token(TOKEN)
             .build_retained();
+        support::persist_reload_config(&mut config)?;
         let (host, base, server) = spawn_server_with_config(config).await?;
         for id in [A, B] {
             host.create_named_agent(id, None).await?;
@@ -144,6 +145,17 @@ async fn credential_modes_preserve_admission_across_callers() -> Result<()> {
     fs::set_permissions(gh, fs::Permissions::from_mode(0o700))?;
     let sentinel = "synthetic-credential-marker";
     for offline in [false, true] {
+        let mut empty = f.command(None, &["config", "credentials"]);
+        if offline {
+            empty.arg("--offline");
+        }
+        let out = empty
+            .env("HOLON_HOME", if offline { stopped } else { &running })
+            .args(["set", B, "--kind", "bearer_token", "--material", ""])
+            .output()
+            .await?;
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("non-empty material or fields"));
         let mut malformed = f.command(Some("bad/id"), &["config", "credentials"]);
         if offline {
             malformed.arg("--offline");
